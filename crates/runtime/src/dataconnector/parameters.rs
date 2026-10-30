@@ -23,6 +23,7 @@ limitations under the License.
 use std::sync::Arc;
 
 use app::App;
+use app::spicepod::component::runtime::RuntimeMode;
 use arrow_schema::SchemaRef;
 use async_trait::async_trait;
 pub(crate) use data_connector_api::parameters::{ConnectorContext, ConnectorParams, Validator};
@@ -106,6 +107,10 @@ impl ConnectorContext for RuntimeConnectorContext {
 
     fn runtime_status(&self) -> Arc<crate::status::RuntimeStatus> {
         self.runtime.status()
+    }
+
+    fn runtime_mode(&self) -> RuntimeMode {
+        self.runtime.mode
     }
 
     fn http_rate_control_registry(&self) -> Arc<HttpRateControlRegistry> {

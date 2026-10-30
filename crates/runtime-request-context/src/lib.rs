@@ -28,3 +28,5 @@ pub mod trace_id;
 pub use trace_id::*;
 pub mod traceparent;
 pub use traceparent::*;
+pub mod task_context;
+pub use task_context::*;
