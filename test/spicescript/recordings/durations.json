@@ -3,5 +3,7 @@
   "hive-null-partition": 2,
   "hive-null-partition-upgrade": 2,
   "ordering-window-join-semantics": 12,
-  "refresh-api-overrides": 6
+  "refresh-api-overrides": 6,
+  "sidecar-cluster": 129,
+  "sidecar-substrait-field-metadata": 3
 }
