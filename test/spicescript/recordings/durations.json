@@ -4,6 +4,7 @@
   "hive-null-partition-upgrade": 2,
   "ordering-window-join-semantics": 12,
   "refresh-api-overrides": 6,
+  "sidecar-append-stream": 35,
   "sidecar-cluster": 129,
   "sidecar-parameterized-lookups": 6,
   "sidecar-substrait-field-metadata": 3
