@@ -12372,8 +12372,13 @@ impl CayenneTableProvider {
         // Protected snapshots are those with sequence > max_delete_sequence.
         // They contain data written after deletions and should skip deletion filtering.
         let protected_snapshots =
-            Self::load_protected_snapshots(Arc::clone(&catalog), &table_id, &pk_deletion_strategy)
-                .await?;
+            Self::load_protected_snapshots(
+                Arc::clone(&catalog),
+                &table_id,
+                &pk_deletion_strategy,
+                table_metadata.primary_key.is_empty(),
+            )
+            .await?;
         // One read for both inline tables: the corpus row count seeds the
         // memtable counters, the tombstone bytes seed the reclamation budget so
         // garbage inherited from a prior process is reclaimed on this table's
@@ -35670,6 +35675,7 @@ impl CayenneTableProvider {
             Arc::clone(&self.catalog),
             &self.table_metadata.table_id,
             &self.pk_deletion_strategy,
+            self.table_metadata.primary_key.is_empty(),
         )
         .await
         .map_err(|e| Error::Internal {
@@ -36053,6 +36059,7 @@ impl CayenneTableProvider {
             Arc::clone(&self.catalog),
             &self.table_metadata.table_id,
             &fresh_strategy,
+            self.table_metadata.primary_key.is_empty(),
         )
         .await
         .map_err(|source| Error::Catalog { source })?;
@@ -44273,21 +44280,23 @@ impl CayenneTableProvider {
         catalog: Arc<dyn MetadataCatalog>,
         table_id: &str,
         strategy: &PkDeletionStrategyWithCache,
+        keyless: bool,
     ) -> CatalogResult<HashMap<String, i64>> {
         // Only PK-based strategies support sequence-ordered snapshot protection.
         // Position-based deletion vectors are per-file and don't need protected
-        // snapshots. In the object-native metastore a protected snapshot is a file
-        // group, and the current snapshot is the files in no group, so a table
-        // without a primary key still has one wherever a staged write committed
-        // its files as a snapshot of their own (a transaction's write, or a write
-        // across a partitioned table's partitions): those files are the table's
-        // rows, and a reopen that skipped them would drop rows its last process
-        // served.
-        let object_native = catalog
-            .as_any()
-            .downcast_ref::<crate::metastore::object_native::ObjectNativeCatalog>()
-            .is_some();
-        if strategy.is_position_based() && !object_native {
+        // snapshots. A table without a primary key in the object-native metastore
+        // is the exception: there a protected snapshot is a file group, and the
+        // current snapshot is the files in no group, so such a table has one
+        // wherever a staged write committed its files as a snapshot of their own
+        // (a transaction's write, or a write across a partitioned table's
+        // partitions). Those files are the table's rows, and a reopen that skipped
+        // them would drop rows its last process served.
+        let keyless_object_native = keyless
+            && catalog
+                .as_any()
+                .downcast_ref::<crate::metastore::object_native::ObjectNativeCatalog>()
+                .is_some();
+        if strategy.is_position_based() && !keyless_object_native {
             return Ok(HashMap::new());
         }
 
