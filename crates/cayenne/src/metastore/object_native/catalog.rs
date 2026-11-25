@@ -529,9 +529,11 @@ impl MetadataCatalog for ObjectNativeCatalog {
             .await
     }
     async fn add_partition(&self, partition: PartitionMetadata) -> CatalogResult<String> {
-        self.for_table(&partition.table_id)
-            .add_partition(partition)
-            .await
+        let domain = self.for_table(&partition.table_id);
+        let id = domain.add_partition(partition).await?;
+        // The partition's child table is created next, on its parent's log.
+        self.refresh_routes(&domain).await;
+        Ok(id)
     }
     async fn upsert_table_statistics(&self, stats: &TableStatistics) -> CatalogResult<()> {
         self.for_table(&stats.table_id)

@@ -710,14 +710,21 @@ impl MetadataCatalog for Domain {
             return Ok(id.clone());
         }
         let id = generated_id;
+        // Recorded relative to the location, as a table's data path is, so a copy
+        // of the location opened at another URL finds its partitions' data.
+        let (path, path_is_relative) = if partition.path_is_relative {
+            (partition.path, true)
+        } else {
+            super::super::state_reader::stored_path(inner.reader.anchor.as_deref(), &partition.path)
+        };
         inner
             .commit(vec![Action::new(Kind::AddPartition(proto::AddPartition {
                 table_id: partition.table_id,
                 partition_id: id.clone(),
                 columns: partition.partition_columns,
                 values: partition.partition_values,
-                path: partition.path,
-                path_is_relative: partition.path_is_relative,
+                path,
+                path_is_relative,
                 record_count: partition.record_count,
                 size: partition.file_size_bytes,
             }))])

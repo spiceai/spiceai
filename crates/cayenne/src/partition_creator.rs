@@ -173,6 +173,18 @@ impl CayennePartitionCreator {
         }
     }
 
+    /// The catalog every partition's child table is opened against.
+    #[must_use]
+    pub fn catalog(&self) -> &Arc<dyn MetadataCatalog> {
+        &self.catalog
+    }
+
+    /// The partitioned (parent) table's id.
+    #[must_use]
+    pub fn table_id(&self) -> &str {
+        &self.table_id
+    }
+
     /// Run each partition's background compaction through `semaphore`, so every
     /// partition of this table draws on one shared concurrency budget.
     #[must_use]
@@ -242,7 +254,18 @@ impl CayennePartitionCreator {
         crate::partition_naming::partition_child_table_name(&self.table_name, partition_key)
     }
 
+    /// The data path of the child table holding `partition_values`. A table in
+    /// an object-native location keeps every partition's child under one path,
+    /// `…/data/<parent table id>`, where each child's files are under its own
+    /// table id ([`crate::metastore_layout::partition_children_data_path`]). Any
+    /// other table gives each partition a Hive-style directory.
     fn partition_dir(&self, partition_values: &[ScalarValue]) -> Result<PathBuf, creator::Error> {
+        if let Some(children) = crate::metastore_layout::partition_children_data_path(
+            &self.base_path.to_string_lossy(),
+            &self.table_id,
+        ) {
+            return Ok(PathBuf::from(children));
+        }
         let pairings: Vec<(PartitionedBy, ScalarValue)> = self
             .partition_by
             .iter()
@@ -299,17 +322,24 @@ impl PartitionCreator for CayennePartitionCreator {
             .context(creator::CreatePartitionSnafu)?;
 
         tracing::debug!("creating Cayenne partition at {partition_path}");
-        tokio::fs::create_dir_all(&partition_dir)
-            .await
-            .boxed()
-            .context(creator::CreatePartitionSnafu)?;
+        // A data path in an object store (a URL, as every object-native location
+        // records it) has no directory to create: its objects are written at
+        // their keys.
+        let local = !crate::is_object_store_path(&partition_path);
+        if local {
+            tokio::fs::create_dir_all(&partition_dir)
+                .await
+                .boxed()
+                .context(creator::CreatePartitionSnafu)?;
+        }
 
         // For local FS, sync the parent (table base_path) after creating a new
         // partition sub-directory so its directory entry is durable before we
         // record the partition in the catalog via add_partition. This follows
         // the same uniform contract as snapshot directories, _partitioned_wal/,
         // deletions/ subdirs, and initial table creation.
-        if self.object_store_config.is_none()
+        if local
+            && self.object_store_config.is_none()
             && let Some(parent) = partition_dir.parent()
         {
             let parent = parent.to_path_buf();

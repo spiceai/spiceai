@@ -430,7 +430,9 @@ mod tests {
 
 /// Whether `path` (a table's data path) is a dataset folder's `data` prefix in an
 /// object-native location: `s3://<bucket>/…/v1/datasets/<folder>/data`, or
-/// `file:///<directory>/…/v1/datasets/<folder>/data` for a local directory.
+/// `file:///<directory>/…/v1/datasets/<folder>/data` for a local directory. The
+/// child tables of a partitioned dataset's partitions have the data path
+/// `…/data/<parent table id>` ([`partition_children_data_path`]).
 ///
 /// This is where Cayenne puts a dataset's data files when the dataset is created
 /// with its data in `runtime.state.location`, and the table path the metastore
@@ -449,7 +451,28 @@ pub fn is_object_native_data_path(path: &str) -> bool {
     matches!(
         segments.as_slice(),
         [.., "v1", "datasets", folder, "data"] if !folder.is_empty()
+    ) || matches!(
+        segments.as_slice(),
+        [.., "v1", "datasets", folder, "data", parent] if !folder.is_empty() && !parent.is_empty()
     )
+}
+
+/// The data path of the partitions' child tables of the partitioned table whose
+/// data path is `parent_path` and id is `parent_table_id`, when `parent_path` is a
+/// dataset folder's `data` prefix in an object-native location:
+/// `…/datasets/<folder>/data/<parent table id>`. A child keeps its files under
+/// its own id below that, `…/data/<parent table id>/<child table id>/`, so the
+/// whole dataset is one prefix and no name encodes a partition value. `None` for
+/// any other data path, whose partitions keep their Hive-style directories.
+#[must_use]
+pub fn partition_children_data_path(parent_path: &str, parent_table_id: &str) -> Option<String> {
+    let url = url::Url::parse(parent_path).ok()?;
+    let segments: Vec<&str> = url.path().trim_matches('/').split('/').collect();
+    matches!(
+        segments.as_slice(),
+        [.., "v1", "datasets", folder, "data"] if !folder.is_empty()
+    )
+    .then(|| format!("{}/{parent_table_id}", parent_path.trim_end_matches('/')))
 }
 
 #[cfg(test)]
@@ -475,5 +498,33 @@ mod object_native_data_path_tests {
         assert!(!is_object_native_data_path(
             "file:///var/spice/data/orders/"
         ));
+        // A partition's child table, under its parent's id, and nothing deeper.
+        assert!(is_object_native_data_path(
+            "s3://bucket/cayenne/v1/datasets/orders-x/data/0190c2c4"
+        ));
+        assert!(!is_object_native_data_path(
+            "s3://bucket/cayenne/v1/datasets/orders-x/data/0190c2c4/child"
+        ));
+    }
+
+    #[test]
+    fn partition_children_go_under_the_parent_table_id() {
+        assert_eq!(
+            super::partition_children_data_path(
+                "file:///var/spice/state/cayenne/v1/datasets/orders-x/data/",
+                "parent-id"
+            )
+            .as_deref(),
+            Some("file:///var/spice/state/cayenne/v1/datasets/orders-x/data/parent-id")
+        );
+        // Outside the location, partitions keep their Hive-style directories.
+        assert_eq!(
+            super::partition_children_data_path("/var/spice/data/orders", "parent-id"),
+            None
+        );
+        assert_eq!(
+            super::partition_children_data_path("s3://bucket/cayenne/orders/", "parent-id"),
+            None
+        );
     }
 }

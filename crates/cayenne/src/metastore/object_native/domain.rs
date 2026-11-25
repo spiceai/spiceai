@@ -276,9 +276,10 @@ impl Domain {
             .await
     }
 
-    /// Every table on this log: its id, its name, and whether it partitions
-    /// into child tables.
-    pub(super) async fn tables(&self) -> Vec<(String, String, bool)> {
+    /// Every table on this log: its id, its name, and the names its partitions'
+    /// child tables may take (empty for a table with no partitions), so a child
+    /// created later goes on its parent's log.
+    pub(super) async fn tables(&self) -> Vec<(String, String, Vec<String>)> {
         self.inner
             .take()
             .await
@@ -287,11 +288,17 @@ impl Domain {
             .tables
             .iter()
             .map(|(id, table)| {
-                (
-                    id.clone(),
-                    table.name.clone(),
-                    table.partition_column.is_some(),
-                )
+                let children = table
+                    .partitions
+                    .values()
+                    .flat_map(|partition| {
+                        crate::partition_naming::partition_child_candidate_names(
+                            &table.name,
+                            &partition.values,
+                        )
+                    })
+                    .collect();
+                (id.clone(), table.name.clone(), children)
             })
             .collect()
     }
@@ -335,6 +342,11 @@ impl Domain {
             return Ok(());
         }
         self.inner.take().await.commit(actions).await
+    }
+
+    /// Drop the buffered changes and stop the log; see `ObjectNativeCatalog::abandon_pending`.
+    pub(super) async fn abandon_pending(&self) {
+        self.inner.take().await.abandon_pending();
     }
 
     /// The transactions prepared on this log and not yet resolved, with their

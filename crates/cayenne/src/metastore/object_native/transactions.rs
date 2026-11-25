@@ -833,6 +833,13 @@ impl ObjectNativeCatalog {
             }
         });
     }
+    /// Discard every change buffered on the log that holds `table_id` and stop
+    /// it until a background reopen reads back what committed. For a write that
+    /// buffered changes for several tables in a deferred scope and failed before
+    /// recording all of them: none of them may commit.
+    pub async fn abandon_pending(&self, table_id: &str) {
+        self.for_table(table_id).abandon_pending().await;
+    }
     /// Whether a transaction across datasets is prepared, and not yet resolved,
     /// with `table_id` in its footprint: its commit would add the files its
     /// `Prepare` names, so nothing may reclaim them meanwhile.

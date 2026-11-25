@@ -114,18 +114,47 @@ impl Inner {
                             .map(|(id, _)| id.clone())
                     })
                     .unwrap_or_default(),
-                _ => action.table_id().unwrap_or_default().to_string(),
+                _ => action
+                    .table_id()
+                    .map(|table_id| self.dataset_table(table_id))
+                    .unwrap_or_default(),
             })
             .collect()
+    }
+
+    /// The table that stands for `table_id`'s dataset when changes are grouped:
+    /// a partition's child table groups with its parent, so a write to several
+    /// partitions and the source position recorded for the parent commit in one
+    /// record, and a commit for any of them takes the others' buffered changes.
+    fn dataset_table(&self, table_id: &str) -> String {
+        let tables = &self.reader.state.tables;
+        let Some(child) = tables.get(table_id) else {
+            return table_id.to_string();
+        };
+        tables
+            .iter()
+            .find(|(_, parent)| {
+                parent.partitions.values().any(|partition| {
+                    crate::partition_naming::partition_child_candidate_names(
+                        &parent.name,
+                        &partition.values,
+                    )
+                    .contains(&child.name)
+                })
+            })
+            .map_or_else(|| table_id.to_string(), |(parent_id, _)| parent_id.clone())
     }
 
     /// Commit the buffers touching `table_id` as one record, with the changes no
     /// table owns: a position whose key names no table cannot wait for an
     /// acknowledgement point of its own.
     pub(super) async fn flush_table(&mut self, table_id: &str) -> CatalogResult<()> {
+        let dataset_table = self.dataset_table(table_id);
         let (due, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending)
             .into_iter()
-            .partition(|buffer| buffer.tables.contains(table_id) || buffer.tables.contains(""));
+            .partition(|buffer| {
+                buffer.tables.contains(&dataset_table) || buffer.tables.contains("")
+            });
         self.pending = kept;
         self.publish_buffers(due).await
     }
@@ -455,9 +484,21 @@ impl Inner {
     }
     /// Whether a change to `table_id` is applied here but not yet committed.
     pub(super) fn has_uncommitted(&self, table_id: &str) -> bool {
+        let dataset_table = self.dataset_table(table_id);
         self.pending
             .iter()
-            .any(|buffer| buffer.tables.contains(table_id) || buffer.tables.contains(""))
+            .any(|buffer| buffer.tables.contains(&dataset_table) || buffer.tables.contains(""))
+    }
+    /// Drop every buffered change, which is applied here but never committed,
+    /// and stop the log until it is reopened from what did commit: a write that
+    /// buffered changes for several tables and then failed must commit none.
+    pub(super) fn abandon_pending(&mut self) {
+        if self.pending.is_empty() {
+            return;
+        }
+        self.pending.clear();
+        let cause = "a write across several tables failed before all of its changes were recorded";
+        let _ = self.unresolved(cause);
     }
     /// Whether an unresolved transaction across datasets reserves `table_id`.
     pub(super) fn reserved(&self, table_id: &str) -> bool {

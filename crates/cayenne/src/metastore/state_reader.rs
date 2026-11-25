@@ -276,15 +276,19 @@ impl DatasetStateReader {
         self.rows(table_id)
             .partitions
             .iter()
-            .map(|(id, p)| PartitionMetadata {
-                partition_id: id.clone(),
-                table_id: table_id.to_string(),
-                partition_columns: p.columns.clone(),
-                partition_values: p.values.clone(),
-                path: p.path.clone(),
-                path_is_relative: p.path_is_relative,
-                record_count: p.record_count,
-                file_size_bytes: p.size,
+            .map(|(id, p)| {
+                let (path, path_is_relative) =
+                    resolved_path(self.anchor.as_deref(), &p.path, p.path_is_relative);
+                PartitionMetadata {
+                    partition_id: id.clone(),
+                    table_id: table_id.to_string(),
+                    partition_columns: p.columns.clone(),
+                    partition_values: p.values.clone(),
+                    path,
+                    path_is_relative,
+                    record_count: p.record_count,
+                    file_size_bytes: p.size,
+                }
             })
             .collect()
     }

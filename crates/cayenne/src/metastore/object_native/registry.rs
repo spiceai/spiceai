@@ -78,24 +78,25 @@ pub struct ObjectNativeCatalog {
 struct Routes {
     by_name: HashMap<String, Arc<Domain>>,
     by_table: HashMap<String, Arc<Domain>>,
-    /// Tables whose partitions are child tables on the same log.
-    partitioned: HashSet<String>,
+    /// The names a partition's child table may take, each routed to its
+    /// parent's log, so a partitioned dataset commits through one head.
+    children: HashMap<String, Arc<Domain>>,
     /// Each dataset's own log, by dataset name.
     datasets: HashMap<String, Arc<Domain>>,
 }
 
 impl Routes {
     /// Route every table of `domain` to it, replacing what was routed there.
-    fn refresh(&mut self, domain: &Arc<Domain>, tables: Vec<(String, String, bool)>) {
+    fn refresh(&mut self, domain: &Arc<Domain>, tables: Vec<(String, String, Vec<String>)>) {
         self.by_name
             .retain(|_, routed| !Arc::ptr_eq(routed, domain));
         self.by_table
             .retain(|_, routed| !Arc::ptr_eq(routed, domain));
-        for (id, name, partitioned) in tables {
-            if partitioned {
-                self.partitioned.insert(name.clone());
-            } else {
-                self.partitioned.remove(&name);
+        self.children
+            .retain(|_, routed| !Arc::ptr_eq(routed, domain));
+        for (id, name, children) in tables {
+            for child in children {
+                self.children.insert(child, Arc::clone(domain));
             }
             self.by_table.insert(id, Arc::clone(domain));
             self.by_name.insert(name, Arc::clone(domain));
@@ -360,6 +361,13 @@ impl ObjectNativeCatalog {
             .map(|domain| self.datasets.clone().join(domain.folder.as_str()))
     }
 
+    /// Route every table of `domain`, and the child tables its partitions name,
+    /// to it again.
+    pub(super) async fn refresh_routes(&self, domain: &Arc<Domain>) {
+        let tables = domain.tables().await;
+        self.routes.write().refresh(domain, tables);
+    }
+
     pub(super) fn for_table(&self, table_id: &str) -> Arc<Domain> {
         self.routes
             .read()
@@ -414,18 +422,19 @@ impl ObjectNativeCatalog {
         let name = options.table_name.clone();
         // Another instance writes the registry: it creates the dataset when it
         // loads it, and this instance opens what it created.
-        if !self.registry.data_writes.allows() && !self.routes.read().by_name.contains_key(&name) {
+        let routed = {
+            let routes = self.routes.read();
+            routes.by_name.contains_key(&name) || routes.children.contains_key(&name)
+        };
+        if !self.registry.data_writes.allows() && !routed {
             self.wait_for_registration(&name).await?;
         }
         let (existing, parent) = {
             let routes = self.routes.read();
-            let parent = routes
-                .partitioned
-                .iter()
-                .find(|parent| name.starts_with(&format!("{parent}_")))
-                .and_then(|parent| routes.by_name.get(parent))
-                .cloned();
-            (routes.by_name.get(&name).cloned(), parent)
+            (
+                routes.by_name.get(&name).cloned(),
+                routes.children.get(&name).cloned(),
+            )
         };
         if let Some(domain) = existing.or(parent) {
             let id = domain.create_table(options).await?;
