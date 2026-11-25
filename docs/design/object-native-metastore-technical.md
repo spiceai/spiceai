@@ -908,8 +908,10 @@ it matters only for a production local mode, which is not planned.
   or `cayenne_datalake_location`, keeps its data path, with an info line that
   names the reason. A dataset already in the destination that gains one of
   these settings fails to load with an error that names the setting and
-  `mode: file_create`. A `partition_by` dataset stays on the SQLite metastore,
-  and `mode: memory` keeps its data in memory.
+  `mode: file_create`. `mode: memory` keeps its data in memory. A
+  `partition_by` dataset is placed like any other outside a cluster; in a
+  cluster every dataset stays on the SQLite metastore until partitions are
+  write units of their own ([#16205](https://github.com/spiceai/spiceai/issues/16205)).
 - **Local directories** hold data the same way. **GCS and Azure
   destinations** do not hold data yet: a dataset's files stay at its data path.
 - **The table path is the placement record** (decision 1.14). The table entry
@@ -923,10 +925,25 @@ it matters only for a production local mode, which is not planned.
   earlier build as `<snapshot_id>/<name>` keeps resolving. The retirement
   record and the writer's record work by file, commit or snapshot
   id, none of which needs a folder, and the orphan sweep lists the data path
-  once either way. A partitioned dataset's child tables are proposed under
-  `data/<parent_table_id>/<child_table_id>/`, so the dataset is one prefix to
-  inspect, with no `col=val` encoding, still to be settled
-  ([Layout](#layout)). **Why:** a folder per snapshot makes every subset
+  once either way. **Partitions** (decided in
+  [#16137](https://github.com/spiceai/spiceai/issues/16137)): each partition
+  is a child table on the dataset's own log, added by `AddPartition` and
+  `CreateTable` records, with its own `seq` allocator. Its files are under
+  `data/<parent_table_id>/<child_table_id>/`: the dataset is one prefix to
+  inspect and drop, and no name encodes a partition value (`col=val`), so a
+  value cannot collide with a path or leak into a name. The child's recorded
+  data path is `datasets/<folder>/data/<parent_table_id>`, relative to the
+  location like the parent's, and so is the partition's. The parent's orphan
+  sweep lists `<parent_table_id>/` but classifies only its own flat files,
+  deletion vectors and staging, so it never takes a child's files; each child
+  sweeps `<parent_table_id>/<child_table_id>/`. A write across partitions
+  commits as one record of the dataset's log: an overwrite buffers each
+  partition's replacement and commits them together, an append or upsert
+  stages each partition's files at their final keys and commits them as a
+  multi-table transaction does, and CDC commits a batch's last change, across
+  every partition it reaches, in the record that advances the source position.
+  A failure before that record is written discards every partition's buffered
+  change. **Why:** a folder per snapshot makes every subset
   compaction copy the files it does not rewrite (about one copy per file in the
   table), copy its picked files into a scratch folder, and copy late appends
   while writers wait. On S3 the copies run one at a time, and the copied files'
@@ -1561,6 +1578,7 @@ Model: `window-storage*`.
     data/                                  # the data path, recorded relative to the location
       <table_id>/<write_id>_<n>.vortex     # flat per table; manifest rows store table-relative paths
       <table_id>/deletions/delete_<uuidv7>.arrow
+      <parent_table_id>/<child_table_id>/… # a partition's child table, laid out as any table
     leases/writer.json                     # object_store_occ::lease records
     leases/gc.json
   transactions/<id>/intent                 # cross-dataset transactions: participants, their leases, deadline
@@ -1591,7 +1609,9 @@ Model: `window-storage*`.
   its upload ([Writing at final keys](#writing-at-final-keys)); a compaction
   names a file it carries unchanged in place.
 - **Flat per table** under the data path, not a folder per snapshot
-  ([Placement and the data path](#placement-and-the-data-path)).
+  ([Placement and the data path](#placement-and-the-data-path)). A
+  partitioned dataset's child tables are under its parent's table id, and no
+  name encodes a partition value.
 - **A data path outside the destination is a full URL** (decision 1.14). No
   file reference carries a location id; multiple data locations are out of
   scope.
