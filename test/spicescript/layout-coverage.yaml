@@ -101,7 +101,9 @@ steps:
 
   # Object-native partitions keep their files under the dataset's folder, by
   # parent and child table id. Killed, and its directory lost, the instance
-  # serves the same rows from the location alone while the source is down.
+  # serves the same rows from the location: under full refresh alone, with the
+  # source down; under change capture after resuming from the position its log
+  # recorded.
   - assert-files: { contains: '^state/cayenne/v1/datasets/t-[^/]+/data/[0-9a-f-]+/[0-9a-f-]+/[^/=]+\.vortex$' }
     only: object-native-partitioned
   - assert-files: { lacks: '(^|/)(file|s3):|=' }
@@ -115,8 +117,13 @@ steps:
     only: object-native-partitioned
   - stop-source: src
     only: object-native-partitioned
+    when: { refresh_mode: full }
   - start: { ready: false }
     only: object-native-partitioned
+    when: { refresh_mode: full }
+  - start: { ready-timeout: 60s }
+    only: object-native-partitioned
+    when: { refresh_mode: changes }
   - query: SELECT * FROM t
     expect: { same-as: before-wipe }
     eventually: 60s

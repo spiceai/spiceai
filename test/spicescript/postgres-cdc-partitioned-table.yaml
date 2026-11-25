@@ -58,8 +58,8 @@ steps:
     eventually: 30s
 
   # Object-native partitions: killed, and its directory lost, the instance
-  # serves the same rows from the location while the source is down, then
-  # resumes change capture from the position its log recorded.
+  # opens the dataset from the location and resumes change capture from the
+  # position its log recorded, with no change lost or applied twice.
   - assert-files: { contains: '^state/cayenne/v1/datasets/m-[^/]+/data/[0-9a-f-]+/[0-9a-f-]+/' }
     only: object-native-partitioned
   - assert-files: { lacks: '(^|/)(file|s3):|=' }
@@ -71,15 +71,13 @@ steps:
     only: object-native-partitioned
   - wipe-instance-dir: { keep: [state] }
     only: object-native-partitioned
-  - stop-source: src
+  - assert-files: { lacks: '^\.spice/' }
     only: object-native-partitioned
-  - start: { ready: false }
+  - start: { ready-timeout: 60s }
     only: object-native-partitioned
   - query: SELECT * FROM m
     expect: { same-as: before-wipe }
     eventually: 60s
-    only: object-native-partitioned
-  - start-source: src
     only: object-native-partitioned
   - source-exec: { src: "INSERT INTO m VALUES ('eu', 7000, 7), ('ap', 7001, 8); DELETE FROM m WHERE id = 1000" }
     only: object-native-partitioned

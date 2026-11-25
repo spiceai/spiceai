@@ -25,13 +25,13 @@ variants:
   # The accelerations also partitioned by the day, on SQLite and with
   # object-native data.
   partitioned:
-    datasets: { '*': { acceleration: { partition_by: [day] } } }
+    datasets: { '*': { acceleration: { partition_by: [day_text] } } }
   object-native-partitioned:
     spicepod:
       runtime:
         params: { cayenne_vnext: enabled }
         state: { location: 'file://${instance.dir}/state/' }
-    datasets: { '*': { acceleration: { partition_by: [day] } } }
+    datasets: { '*': { acceleration: { partition_by: [day_text] } } }
 
 spicepod:
   version: v1
