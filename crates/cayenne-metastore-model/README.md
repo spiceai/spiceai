@@ -9,8 +9,9 @@ placements preserving warm-subset and cold-file witnesses. Live-row counts are
 checked independently of value selection and count identical physical rows.
 No model check runs through `cargo test`; it runs the Explorer render test and
 the mem-tier trace replays.
-The `seq-order-two-writers-*` runs are the concurrent-ingest scenarios of
-Milestone 3.
+The `seq-order-two-writers-*` runs check shared-table concurrent ingest;
+`partition-writers*` composes disjoint partition ingest, reassignment, replicas
+and remote maintenance for Milestone 3.
 
 ```sh
 nice -n 10 cargo run --release -p cayenne-metastore-model -- list
@@ -107,7 +108,7 @@ properties.
 |---|---|---|
 | Object store | The head (floor, batch index, inline window) with arrows to the batch objects it indexes and the checkpoint root; staged roots, observed cuts and unreferenced or collected batches; a running query's or reader's captured head and the batches it still needs | `window`, `floors`, `commits`, `transactions`, `concurrent`, the byte window of `lifecycle-composed` |
 | Table layout | The dataset head (sequence highs, delete vectors, key page, prepared operations) with arrows to each file by tier, the files each delete vector hides, and stored objects the head does not reference (or references but are missing); in-flight maintenance plans, checkpoints and queries | `dataset-lifecycle`, `remote-maintenance`, `cold-promotion`, `lifecycle-composed`; `mem-tier` draws its durable catalog, memory tier and restart result the same way |
-| Trace timeline | One lane per actor (instances, writers, the lease object, heads, GC, replication, readers) and one row per step, with the current state in boxes above | `standby`, `intent-roll-forward` (with each intent in A pointing at the record that applies it in B), `reads`, `retention`, `replicas`, `source-positions`, `seq-order`, `read-programs`, `mem-tier`; `object-names` draws head references pointing at named objects, and `data-files` draws the head's live and retired files pointing at the stored files (orphans, deletes in flight, and missing files in red) above a timeline of writers, the store, readers and the sweep |
+| Trace timeline | One lane per actor (instances, writers, the lease object, heads, GC, replication, readers) and one row per step, with the current state in boxes above | `partition-writers`, `standby`, `intent-roll-forward` (with each intent in A pointing at the record that applies it in B), `reads`, `retention`, `replicas`, `source-positions`, `seq-order`, `read-programs`, `mem-tier`; `object-names` draws head references pointing at named objects, and `data-files` draws the head's live and retired files pointing at the stored files (orphans, deletes in flight, and missing files in red) above a timeline of writers, the store, readers and the sweep |
 
 Colors: white is committed (referenced by the authoritative head), dashed yellow
 is written but not referenced or in flight, grey is collected or superseded, red
@@ -173,6 +174,7 @@ transaction and byte-storage compositions use the same variable-size `Store`.
 
 | Run prefix | Protocol components and checked properties | Bounds |
 |---|---|---|
+| `partition-writers*` | One exact-base dataset head, two independently leased partition children and a parent, per-table allocators/high-water marks, unchanged disjoint retries, atomic (source, partition) positions, unknown-CAS head resolution, crash/recovery, unit takeover, replica prefix reads and remote guarded file-set compaction; I2/I9/I10, replay, multiplicity and mandatory progress/witnesses | `partition-writers` (quick): 1 event/partition; `partition-writers-exhaust`: 2 events/partition; controls: 1 event/partition. 3 instances (2 initial writers, 1 replacement for P), 1 takeover, 1 crash/restart, 1 unknown CAS (committed or absent), 1 maintainer/plan/publication on P, 1 replica; 540-second watchdog |
 | `remote-maintenance*` | Milestone 2: one ingest writer, remote file-set maintenance plans, guarded CAS retries without sequence shifting, warm subsets, warm-to-cold promotion, cold rewrites, coverage and PK checkpoints; optional Prepare cap; I4/I6/I8/I9 and multiplicity | 2 tables/keys, 2 drawn operations (minimal: 1), 3 accepted records (Prepare: 4), 1 or 2 maintainers; 2 plans/node, at most 2 commits with one maintainer or 1/node with two; one lease turnover/node; directed clear-retry uses 4 records |
 | `read-transaction-*` | BEGIN, two explicit statements over the BEGIN snapshot plus own overlay, one publication with union footprints, whole-transaction validation/re-plan, independent transaction-program replay; I9 and multiplicity | Fixed necessity pairs; widened pairs of 28 programs per dependent writer against 15 two-table blind programs, 2 writers plus blind, exhaustive 1/2 selected transactions or blind records, 3 attempts; 3 selections sampled |
 | `position-delete*` | Position deletes racing one compaction with changed output positions; either winner order, retained row mapping, exact target visibility and multiplicity; proven prior deletion completes as a no-op | 1 input/output file, 3 row identities, 2 output permutations, 1 position delete; optional prior deletion, every committed version |
@@ -1283,3 +1285,68 @@ The mem-tier family uses DFS, including controls, so a control with no failure c
 exhaust without retaining a breadth-first frontier. All safety predicates remain
 unchanged. These are bounded symbolic protocol checks, not additional engine
 reproductions.
+
+
+## Partition writers on one dataset head
+
+`partition-writers` and `partition-writers-exhaust` exhaust the bounded graph;
+`quick` includes the former. Each child owns one key and an independent allocator.
+The initial P table has high-water 2 and a live row at sequence 2; Q starts empty
+at high-water 0, and the parent is empty at 0. This deliberately unequal starting
+point distinguishes the per-table rule from a dataset-wide comparison. Source
+`cdc` alternates deletes/upserts on P and upserts/deletes on Q. Buffering reserves
+a delete sequence and, for an upsert, a higher insert sequence. A source event is
+one buffered record; the larger bound covers two records per partition.
+Buffering is additionally disabled after `2 * bound + 2` successful data
+publications, counting duplicate applies in controls; already buffered records
+can still finish.
+
+Each writer holds `leases/writer-<partition>.json`. One successful reassignment
+of P to the replacement is a head commit, raising P's generation in dataset state.
+The old handle can still issue requests: apply validates the record's generation
+against that state. Q keeps its generation and singleton head-lease value.
+Lease acquisition and its successful head publication are abstracted as one step;
+lease clocks and failed takeover CAS attempts are outside this graph. Every data
+and maintenance publication uses its exact observed log length as the head version.
+The log is retained; it is also the evidence resolving an unknown CAS result.
+Crash drops local buffers and pending responses. Restart and reassignment recover
+the allocator and `(cdc, partition)` cursor from committed records. Source events
+are absolute-value mutations, not relative operations or cross-partition key moves.
+
+A CAS loser reads all intervening records, checks whether they touched its table
+or raised its unit generation, and either retries the identical record (including
+sequences), discards it to re-plan, or stops the fenced handle. A retry does not
+shift sequences across disjoint tables. The parent has its own high-water but no
+writes in this composition. Takeover is only on P; symmetry of partition takeover,
+multiple sources, parent/child atomic writes, multi-event buffers, source handoff,
+object delivery, checkpoints and GC are outside the graph.
+
+One remote maintainer holds a lease over P's captured file set. It captures live
+inputs and visible output rows at the committed cutoff, revalidates inputs live
+and the file-set generation after a lost race, and uses exact-base CAS. Output
+rows inherit input sequences; tail rows and newer deletes survive. One plan and
+no maintenance turnover bound this composition; overlapping maintainers and their
+turnovers are covered separately by `remote-maintenance*`.
+
+The replica follows one committed record at a time and serves its adopted prefix.
+The source oracle interprets source positions without sequences or physical files;
+visibility preserves physical multiplicity. All positive `sometimes` properties
+are required, including both unknown outcomes, Q committing after P takeover with
+at most one retry, and (at bound 2) the replacement committing P's second event
+after the old owner committed its first. The eventual source-completion property
+checks terminal progress in this finite graph; it is not an unbounded fairness or
+wall-clock guarantee. Controls with a named failure use the shared checker's
+stop-after-discovery policy; the rule-not-required control exhausts its graph.
+
+| Control | Mutation | Required failure / classification |
+|---|---|---|
+| `partition-writers-no-unit-generation` | Apply ignores the dataset state's unit generation, retaining lease-object reassignment | `no stale-unit-generation commit accepted` (`rule-required`) |
+| `partition-writers-retry-without-reading-winner` | Rebase the same record onto the new head without inspecting intervening records | none: `rule-not-required` within this graph; apply still checks unit generation and per-table sequence order, disjoint partition writes commute, and the one compaction preserves tail writes |
+| `partition-writers-dataset-seq-rule` | Compare a child's new sequence against every table's high-water | `all partitions can finish their source prefix` (`rule-required`); Q's correctly allocated record is refused and its independent allocator cannot advance by retrying |
+| `partition-writers-takeover-raises-head-lease` | Raise the singleton head lease on P takeover instead of P's unit generation | `all partitions can finish their source prefix` (`rule-required`); Q is fenced and the Q-after-takeover witness is unreachable |
+| `partition-writers-position-separate-commit` | Publish data first and its source position in a separate record | `I10 each partition applies each source change once` (`rule-required`); crash/restart between the records redelivers already committed data |
+
+The retry control does **not** establish that winner inspection can be removed
+from general OCC: this graph retains apply-time fencing and sequence validation,
+has no read-dependent writes, and maintenance never changes logical values.
+These runs check the design abstraction, not the engine implementation.

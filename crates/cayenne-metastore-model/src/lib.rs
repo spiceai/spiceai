@@ -16,6 +16,7 @@ mod intent_partitioned;
 mod intent_roll_forward;
 mod mem_tier;
 mod object_names;
+mod partition_writers;
 mod position_deletes;
 mod read_programs;
 mod reads;
@@ -83,7 +84,8 @@ impl Kind {
 }
 
 /// Runs that remove a safeguard or an assumption and still hold.
-const RULE_NOT_REQUIRED: [&str; 14] = [
+const RULE_NOT_REQUIRED: [&str; 15] = [
+    "partition-writers-retry-without-reading-winner",
     "transactions-txn-no-owner-resolve-1-exhaust",
     "dataset-byte-window-metadata-prefix-no-sealed-floor-without-readers",
     "dataset-query-expiry-no-delete-selection",
@@ -1816,9 +1818,48 @@ pub fn runs() -> Vec<Run> {
             failure,
         });
     }
+    declared.extend(partition_writer_runs());
     declared.extend(program_family_runs());
     declared.extend(concurrent_maintenance_runs());
     declared
+}
+
+fn partition_writer_runs() -> Vec<Run> {
+    [
+        ("partition-writers", 1, ""),
+        ("partition-writers-exhaust", 2, ""),
+        (
+            "partition-writers-no-unit-generation",
+            1,
+            "no stale-unit-generation commit accepted",
+        ),
+        ("partition-writers-retry-without-reading-winner", 1, ""),
+        (
+            "partition-writers-dataset-seq-rule",
+            1,
+            "all partitions can finish their source prefix",
+        ),
+        (
+            "partition-writers-takeover-raises-head-lease",
+            1,
+            "all partitions can finish their source prefix",
+        ),
+        (
+            "partition-writers-position-separate-commit",
+            1,
+            "I10 each partition applies each source change once",
+        ),
+    ]
+    .into_iter()
+    .map(|(name, bound, failure)| Run {
+        name,
+        family: "partition-writers",
+        mode: name,
+        bound,
+        seed: None,
+        failure,
+    })
+    .collect()
 }
 
 fn concurrent_maintenance_runs() -> Vec<Run> {
@@ -2994,6 +3035,7 @@ where
         || run.family == "read-delivery"
         || run.family == "remote-maintenance"
         || run.family == "position-deletes"
+        || run.family == "partition-writers"
         || run.family == "mem-tier"
         || run.family.ends_with("-progress")
         || run.mode.contains("symmetry")
@@ -3199,7 +3241,10 @@ fn required_witness(run: &Run, name: &str, expectation: &Expectation) -> bool {
                 | "expired reader of an older head finds an object collected"
                 | "collector restarted after losing a stamp collects"
         );
-    window_required
+    (run.family == "partition-writers"
+        && run.failure.is_empty()
+        && *expectation == Expectation::Sometimes)
+        || window_required
         || (run.family == "mem-tier"
             && run.failure.is_empty()
             && matches!(
@@ -3453,6 +3498,7 @@ fn dispatch(r: Run, v: &mut impl Visitor) -> Option<bool> {
             r,
             None,
         ),
+        "partition-writers" => v.visit(partition_writers::Protocol::new(r.mode, r.bound), r, None),
         "position-deletes" => v.visit(position_deletes::Protocol::new(r.mode), r, None),
         "lifecycle-composed" => v.visit(
             dataset_lifecycle::composed::Protocol::new(r.mode, r.bound),
@@ -3889,7 +3935,7 @@ mod explorer_tests {
             .filter(|f| !TEXT_ONLY.contains(f))
             .collect();
         assert_eq!(render.drawn, expected);
-        assert_eq!(render.families.len(), 25, "{:?}", render.families);
+        assert_eq!(render.families.len(), 26, "{:?}", render.families);
         assert!(
             render.steps > 10_000,
             "only {} steps rendered",

@@ -355,7 +355,7 @@ replay, and the old writer's unacknowledged buffer is discarded.
   After the holder fails, some instance is ingesting again within the lease
   duration.
 
-Model: `commit-no-lease`, `commits-commit*`; standbys: `standby`, `standby-three`, `standby-early-safety` (early acquisition stays safe), `standby-no-generation` (fencing by the lease object alone accepts a stale commit), `standby-early-acquire`, `standby-no-renew`.
+Model: `partition-writers`, `partition-writers-exhaust`, `partition-writers-no-unit-generation`, `partition-writers-takeover-raises-head-lease`; single-writer and standby checks: `commit-no-lease`, `commits-commit*`; standbys: `standby`, `standby-three`, `standby-early-safety` (early acquisition stays safe), `standby-no-generation` (fencing by the lease object alone accepts a stale commit), `standby-early-acquire`, `standby-no-renew`.
 
 ## Readers
 
@@ -1815,6 +1815,8 @@ writers. Milestone 3 therefore needs randomized backoff and group commit, or
 routes a dataset's commits through one committer. More throughput per dataset is
 the "several logs per dataset" future work. Footprints count against the head
 budget. Readers in other processes poll at the dataset's freshness interval.
+
+Model: `partition-writers`, `partition-writers-exhaust` (bounded partition writers, takeover, replica reads and one remote maintainer); `partition-writers-retry-without-reading-winner` (winner inspection is not required in this disjoint-write graph with apply-time guards retained), `partition-writers-dataset-seq-rule`, `partition-writers-position-separate-commit`.
 
 ```mermaid
 flowchart LR
