@@ -22,6 +22,16 @@ variants:
       old: { time_column: ms, time_format: unix_millis }
   # The spicepod as written, with the prototype object-native Cayenne metastore.
   object-native: object-native
+  # The accelerations also partitioned by the day, on SQLite and with
+  # object-native data.
+  partitioned:
+    datasets: { '*': { acceleration: { partition_by: [day] } } }
+  object-native-partitioned:
+    spicepod:
+      runtime:
+        params: { cayenne_vnext: enabled }
+        state: { location: 'file://${instance.dir}/state/' }
+    datasets: { '*': { acceleration: { partition_by: [day] } } }
 
 spicepod:
   version: v1
@@ -67,7 +77,7 @@ steps:
   - start: {}
   - query: SELECT * FROM events
   - query: SELECT * FROM old
-    only: [ts-and-day, object-native, day-only]
+    only: [ts-and-day, object-native, day-only, partitioned, object-native-partitioned]
 
   # Later the same day, and the next day.
   - source-exec: { src: "SELECT add_rows('events', ARRAY['2031-05-01 12:00Z', '2031-05-02 01:00Z']::timestamptz[])" }
@@ -87,18 +97,52 @@ steps:
   # 1969, and into 1970. (Epoch milliseconds before 1970 fail the refresh:
   # known-failing/append-and-retention/append-negative-epoch.yaml.)
   - source-exec: { src: "SELECT add_rows('old', ARRAY['1969-12-30 12:00Z', '1969-12-31 23:59:59Z']::timestamptz[])" }
-    only: [ts-and-day, object-native, day-only]
+    only: [ts-and-day, object-native, day-only, partitioned, object-native-partitioned]
   - refresh: old
-    only: [ts-and-day, object-native, day-only]
+    only: [ts-and-day, object-native, day-only, partitioned, object-native-partitioned]
   - query: SELECT * FROM old
-    only: [ts-and-day, object-native, day-only]
+    only: [ts-and-day, object-native, day-only, partitioned, object-native-partitioned]
   - source-exec: { src: "SELECT add_rows('old', ARRAY['1969-12-31 23:59:59.5Z', '1970-01-01 00:00Z', '1970-01-01 00:00:01Z']::timestamptz[])" }
-    only: [ts-and-day, object-native, day-only]
+    only: [ts-and-day, object-native, day-only, partitioned, object-native-partitioned]
   - refresh: old
-    only: [ts-and-day, object-native, day-only]
+    only: [ts-and-day, object-native, day-only, partitioned, object-native-partitioned]
   - query: SELECT * FROM old
-    only: [ts-and-day, object-native, day-only]
+    only: [ts-and-day, object-native, day-only, partitioned, object-native-partitioned]
   - refresh: old
-    only: [ts-and-day, object-native, day-only]
+    only: [ts-and-day, object-native, day-only, partitioned, object-native-partitioned]
   - query: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM old
-    only: [ts-and-day, object-native, day-only]
+    only: [ts-and-day, object-native, day-only, partitioned, object-native-partitioned]
+
+  # Object-native partitions: killed, and its directory lost, the instance
+  # serves the same rows from the location while the source is down, and
+  # appends only what is new once the source is back.
+  - assert-files: { contains: '^state/cayenne/v1/datasets/events-[^/]+/head$' }
+    only: object-native-partitioned
+  - assert-files: { lacks: '(^|/)(file|s3):|=' }
+    only: object-native-partitioned
+  - query: SELECT * FROM events
+    id: before-wipe
+    only: object-native-partitioned
+  - kill-spiced: {}
+    only: object-native-partitioned
+  - wipe-instance-dir: { keep: [state] }
+    only: object-native-partitioned
+  - stop-source: src
+    only: object-native-partitioned
+  - start: { ready: false }
+    only: object-native-partitioned
+  - query: SELECT * FROM events
+    expect: { same-as: before-wipe }
+    eventually: 60s
+    only: object-native-partitioned
+  - start-source: src
+    only: object-native-partitioned
+  - source-exec: { src: "SELECT add_rows('events', ARRAY['2031-05-03 01:00Z']::timestamptz[])" }
+    only: object-native-partitioned
+  - refresh: events
+    only: object-native-partitioned
+  - query: SELECT * FROM events
+    eventually: 60s
+    only: object-native-partitioned
+  - query: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM events
+    only: object-native-partitioned

@@ -7,11 +7,23 @@ description: >
   later.
 sources:
   src: { kind: postgres }
-# The spicepod as written, and the same with the prototype object-native
-# Cayenne metastore (`runtime.params.cayenne_vnext`) in place of SQLite.
+# The spicepod as written, the same with the prototype object-native Cayenne
+# metastore (`runtime.params.cayenne_vnext`) in place of SQLite, and each also
+# partitioned by region.
 variants:
   as-written: federated
   object-native: object-native
+  # The acceleration also partitioned by region, on SQLite and with
+  # object-native data, where each batch's source position commits in the
+  # same record as the rows it covers.
+  partitioned:
+    datasets: { m: { acceleration: { partition_by: [region] } } }
+  object-native-partitioned:
+    spicepod:
+      runtime:
+        params: { cayenne_vnext: enabled }
+        state: { location: 'file://${instance.dir}/state/' }
+    datasets: { m: { acceleration: { partition_by: [region] } } }
 
 spicepod:
   version: v1
@@ -44,3 +56,33 @@ steps:
   - source-exec: { src: "CREATE TABLE m_ap PARTITION OF m FOR VALUES IN ('ap'); INSERT INTO m VALUES ('ap', 5000, 5)" }
   - query: SELECT * FROM m
     eventually: 30s
+
+  # Object-native partitions: killed, and its directory lost, the instance
+  # serves the same rows from the location while the source is down, then
+  # resumes change capture from the position its log recorded.
+  - assert-files: { contains: '^state/cayenne/v1/datasets/m-[^/]+/data/[0-9a-f-]+/[0-9a-f-]+/' }
+    only: object-native-partitioned
+  - assert-files: { lacks: '(^|/)(file|s3):|=' }
+    only: object-native-partitioned
+  - query: SELECT * FROM m
+    id: before-wipe
+    only: object-native-partitioned
+  - kill-spiced: {}
+    only: object-native-partitioned
+  - wipe-instance-dir: { keep: [state] }
+    only: object-native-partitioned
+  - stop-source: src
+    only: object-native-partitioned
+  - start: { ready: false }
+    only: object-native-partitioned
+  - query: SELECT * FROM m
+    expect: { same-as: before-wipe }
+    eventually: 60s
+    only: object-native-partitioned
+  - start-source: src
+    only: object-native-partitioned
+  - source-exec: { src: "INSERT INTO m VALUES ('eu', 7000, 7), ('ap', 7001, 8); DELETE FROM m WHERE id = 1000" }
+    only: object-native-partitioned
+  - query: SELECT * FROM m
+    eventually: 60s
+    only: object-native-partitioned

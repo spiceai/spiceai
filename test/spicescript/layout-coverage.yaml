@@ -21,6 +21,14 @@ variants:
   cayenne-indexed: { datasets: { t: { acceleration: { indexes: { i: enabled, dt: enabled } } } } }
   # The spicepod as written, with the prototype object-native Cayenne metastore.
   object-native: object-native
+  # `cayenne-partitioned` with object-native data: the partitions' child tables
+  # on the dataset's log, their files in its folder of the state location.
+  object-native-partitioned:
+    spicepod:
+      runtime:
+        params: { cayenne_vnext: enabled }
+        state: { location: 'file://${instance.dir}/state/' }
+    datasets: { t: { acceleration: { partition_by: ['bucket(4, id)'] } } }
 
 spicepod:
   version: v1
@@ -90,3 +98,26 @@ steps:
   # arithmetic between a decimal and an integer
   # (known-failing/cayenne/cayenne-decimal-int-filter.yaml).
   - tlp: { table: t, seed: 4, queries: 150, depth: 3, aggregate: d, oracle: src, avoid: [decimal-int] }
+
+  # Object-native partitions keep their files under the dataset's folder, by
+  # parent and child table id. Killed, and its directory lost, the instance
+  # serves the same rows from the location alone while the source is down.
+  - assert-files: { contains: '^state/cayenne/v1/datasets/t-[^/]+/data/[0-9a-f-]+/[0-9a-f-]+/[^/=]+\.vortex$' }
+    only: object-native-partitioned
+  - assert-files: { lacks: '(^|/)(file|s3):|=' }
+    only: object-native-partitioned
+  - query: SELECT * FROM t
+    id: before-wipe
+    only: object-native-partitioned
+  - kill-spiced: {}
+    only: object-native-partitioned
+  - wipe-instance-dir: { keep: [state] }
+    only: object-native-partitioned
+  - stop-source: src
+    only: object-native-partitioned
+  - start: { ready: false }
+    only: object-native-partitioned
+  - query: SELECT * FROM t
+    expect: { same-as: before-wipe }
+    eventually: 60s
+    only: object-native-partitioned

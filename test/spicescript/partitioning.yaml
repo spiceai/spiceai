@@ -18,6 +18,25 @@ variants:
   cayenne-plain: {}
   # The spicepod as written, with the prototype object-native Cayenne metastore.
   object-native: object-native
+  # Each partitioning above with object-native data: the partitions' child
+  # tables are on the dataset's log and their files in its folder of the state
+  # location (variants.yaml `object-native`), under
+  # `data/<parent table id>/<child table id>/`.
+  object-native-bucket:
+    spicepod: &object-native-pod
+      runtime:
+        params: { cayenne_vnext: enabled }
+        state: { location: 'file://${instance.dir}/state/' }
+    datasets: { t: { acceleration: { partition_by: ['bucket(4, id)'] } } }
+  object-native-multi:
+    spicepod: *object-native-pod
+    datasets: { t: { acceleration: { partition_by: ['bucket(3, id)', 'bucket(2, score)'] } } }
+  object-native-name:
+    spicepod: *object-native-pod
+    datasets: { t: { acceleration: { partition_by: ['bucket(3, name)'] } } }
+  object-native-date:
+    spicepod: *object-native-pod
+    datasets: { t: { acceleration: { partition_by: ["date_part('month', order_date)"] } } }
 
 spicepod:
   version: v1
@@ -51,6 +70,38 @@ steps:
   - corpus: corpus/partitioning.sql
   - query: SELECT id FROM b ORDER BY id
     expect: { rows: [['7'], ['8'], ['10']] }
+
+  # Object-native partitions: every child table's files are in the dataset's
+  # folder of the location, under the parent's table id, with no partition
+  # value in any name and nothing outside the location. Killed, and its
+  # directory lost, the instance serves the same rows from the location alone
+  # while the source is down.
+  - assert-files: { contains: '^state/cayenne/v1/datasets/t-[^/]+/data/[0-9a-f-]+/[0-9a-f-]+/[^/=]+\.vortex$' }
+    only: &object-native-partitioned [object-native-bucket, object-native-multi, object-native-name, object-native-date]
+  - assert-files: { lacks: '(^|/)(file|s3):|=' }
+    only: *object-native-partitioned
+  - query: SELECT * FROM t
+    id: before-wipe
+    only: *object-native-partitioned
+  - kill-spiced: {}
+    only: *object-native-partitioned
+  - wipe-instance-dir: { keep: [state] }
+    only: *object-native-partitioned
+  - assert-files: { lacks: '^\.spice/' }
+    only: *object-native-partitioned
+  - stop-source: src
+    only: *object-native-partitioned
+  - start: { ready: false }
+    only: *object-native-partitioned
+  - query: SELECT * FROM t
+    expect: { same-as: before-wipe }
+    eventually: 60s
+    only: *object-native-partitioned
+  - start-source: src
+    only: *object-native-partitioned
+  - corpus: corpus/partitioning.sql
+    eventually: 60s
+    only: *object-native-partitioned
 
   # A full refresh narrowed by refresh_sql removes the rows it no longer reads.
   - refresh: { dataset: t, refresh-sql: SELECT * FROM t WHERE id = 1 }
