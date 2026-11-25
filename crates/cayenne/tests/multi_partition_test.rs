@@ -79,12 +79,10 @@ async fn test_two_level_partition_basic_impl(
     };
 
     let ctx = SessionContext::new();
-    let table = fixture.data_store.create(
-        Arc::clone(catalog),
-        ctx.runtime_env(),
-        table_options,
-    )
-    .await?;
+    let table = fixture
+        .data_store
+        .create(Arc::clone(catalog), ctx.runtime_env(), table_options)
+        .await?;
 
     ctx.register_table("two_level_partitioned", Arc::new(table))?;
 
@@ -175,12 +173,10 @@ async fn test_three_level_partition_basic_impl(
     };
 
     let ctx = SessionContext::new();
-    let table = fixture.data_store.create(
-        Arc::clone(catalog),
-        ctx.runtime_env(),
-        table_options,
-    )
-    .await?;
+    let table = fixture
+        .data_store
+        .create(Arc::clone(catalog), ctx.runtime_env(), table_options)
+        .await?;
 
     ctx.register_table("three_level_partitioned", Arc::new(table))?;
 
@@ -294,12 +290,10 @@ async fn test_mixed_type_partition_impl(
     };
 
     let ctx = SessionContext::new();
-    let table = fixture.data_store.create(
-        Arc::clone(catalog),
-        ctx.runtime_env(),
-        table_options,
-    )
-    .await?;
+    let table = fixture
+        .data_store
+        .create(Arc::clone(catalog), ctx.runtime_env(), table_options)
+        .await?;
     println!("✓ Created table with mixed-type partitioning (region=string, year=int)");
 
     ctx.register_table("mixed_type_partitioned", Arc::new(table))?;
@@ -403,12 +397,10 @@ async fn test_composite_partition_metadata_impl(
     };
 
     let ctx = SessionContext::new();
-    let table = fixture.data_store.create(
-        Arc::clone(catalog),
-        ctx.runtime_env(),
-        table_options,
-    )
-    .await?;
+    let table = fixture
+        .data_store
+        .create(Arc::clone(catalog), ctx.runtime_env(), table_options)
+        .await?;
 
     ctx.register_table("metadata_test", Arc::new(table))?;
 
@@ -507,12 +499,10 @@ async fn test_partition_data_isolation_impl(
     };
 
     let ctx = SessionContext::new();
-    let table = fixture.data_store.create(
-        Arc::clone(catalog),
-        ctx.runtime_env(),
-        table_options,
-    )
-    .await?;
+    let table = fixture
+        .data_store
+        .create(Arc::clone(catalog), ctx.runtime_env(), table_options)
+        .await?;
 
     ctx.register_table("isolation_test", Arc::new(table))?;
 
@@ -631,12 +621,10 @@ async fn test_multi_partition_stress_impl(
     };
 
     let ctx = SessionContext::new();
-    let table = fixture.data_store.create(
-        Arc::clone(catalog),
-        ctx.runtime_env(),
-        table_options,
-    )
-    .await?;
+    let table = fixture
+        .data_store
+        .create(Arc::clone(catalog), ctx.runtime_env(), table_options)
+        .await?;
 
     ctx.register_table("stress_test", Arc::new(table))?;
 
@@ -756,12 +744,10 @@ async fn test_partition_value_edge_cases_impl(
     };
 
     let ctx = SessionContext::new();
-    let table = fixture.data_store.create(
-        Arc::clone(catalog),
-        ctx.runtime_env(),
-        table_options,
-    )
-    .await?;
+    let table = fixture
+        .data_store
+        .create(Arc::clone(catalog), ctx.runtime_env(), table_options)
+        .await?;
 
     ctx.register_table("edge_cases", Arc::new(table))?;
 
@@ -852,12 +838,10 @@ async fn test_aggregation_across_partitions_impl(
     };
 
     let ctx = SessionContext::new();
-    let table = fixture.data_store.create(
-        Arc::clone(catalog),
-        ctx.runtime_env(),
-        table_options,
-    )
-    .await?;
+    let table = fixture
+        .data_store
+        .create(Arc::clone(catalog), ctx.runtime_env(), table_options)
+        .await?;
 
     ctx.register_table("sales_data", Arc::new(table))?;
 

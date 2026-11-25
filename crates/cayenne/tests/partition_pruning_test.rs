@@ -28,7 +28,6 @@ use arrow::record_batch::RecordBatch;
 
 use cayenne::metadata::CreateTableOptions;
 
-
 use datafusion::datasource::TableProvider;
 
 use datafusion::execution::config::SessionConfig;
@@ -104,12 +103,10 @@ async fn test_cayenne_partition_pruning_impl(
     };
 
     let ctx = SessionContext::new();
-    let table = fixture.data_store.create(
-        Arc::clone(catalog),
-        ctx.runtime_env(),
-        table_options,
-    )
-    .await?;
+    let table = fixture
+        .data_store
+        .create(Arc::clone(catalog), ctx.runtime_env(), table_options)
+        .await?;
     println!("✓ Partitioned table created with partition_by: region");
 
     // Register with DataFusion context
@@ -390,12 +387,10 @@ async fn test_cayenne_scan_uses_target_partitions_impl(
 
     let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(4));
     let table = Arc::new(
-        fixture.data_store.create(
-            Arc::clone(catalog),
-            ctx.runtime_env(),
-            table_options,
-        )
-        .await?,
+        fixture
+            .data_store
+            .create(Arc::clone(catalog), ctx.runtime_env(), table_options)
+            .await?,
     );
     let registered_table = Arc::clone(&table) as Arc<dyn TableProvider>;
     ctx.register_table("target_partitioned_table", registered_table)?;
@@ -471,12 +466,10 @@ async fn test_cayenne_bucket_partitioning_impl(
     };
 
     let ctx = SessionContext::new();
-    let table = fixture.data_store.create(
-        Arc::clone(catalog),
-        ctx.runtime_env(),
-        table_options,
-    )
-    .await?;
+    let table = fixture
+        .data_store
+        .create(Arc::clone(catalog), ctx.runtime_env(), table_options)
+        .await?;
     println!("✓ Table created with partition column: id");
 
     // Register with DataFusion context

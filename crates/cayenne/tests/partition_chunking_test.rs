@@ -26,7 +26,6 @@ use arrow::datatypes::{DataType, Field, Schema};
 
 use cayenne::metadata::{CreateTableOptions, VortexConfig};
 
-
 use datafusion::prelude::*;
 
 use std::sync::Arc;
@@ -63,12 +62,10 @@ async fn test_partitioned_table_with_chunking_impl(
 
     // Create Cayenne table provider
     let ctx = SessionContext::new();
-    let table = fixture.data_store.create(
-        Arc::clone(catalog),
-        ctx.runtime_env(),
-        table_options,
-    )
-    .await?;
+    let table = fixture
+        .data_store
+        .create(Arc::clone(catalog), ctx.runtime_env(), table_options)
+        .await?;
     println!("✓ Partitioned table created");
 
     // Register with DataFusion
@@ -284,12 +281,10 @@ async fn test_partitioned_table_with_large_chunks_impl(
     };
 
     let ctx = SessionContext::new();
-    let table = fixture.data_store.create(
-        Arc::clone(catalog),
-        ctx.runtime_env(),
-        table_options,
-    )
-    .await?;
+    let table = fixture
+        .data_store
+        .create(Arc::clone(catalog), ctx.runtime_env(), table_options)
+        .await?;
 
     ctx.register_table("large_chunk_table", Arc::new(table))?;
 
@@ -356,12 +351,10 @@ async fn test_timestamp_partition_with_date_part_impl(
     };
 
     let ctx = SessionContext::new();
-    let table = fixture.data_store.create(
-        Arc::clone(catalog),
-        ctx.runtime_env(),
-        table_options,
-    )
-    .await?;
+    let table = fixture
+        .data_store
+        .create(Arc::clone(catalog), ctx.runtime_env(), table_options)
+        .await?;
     println!("✓ Timestamp-partitioned table created");
 
     ctx.register_table("timestamp_partitioned_table", Arc::new(table))?;

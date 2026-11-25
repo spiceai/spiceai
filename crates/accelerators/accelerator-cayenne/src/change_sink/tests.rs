@@ -853,7 +853,10 @@ fn partitioned_changes(schema: &SchemaRef, changes: &[(&str, i64, &str)]) -> Cha
                 changes.iter().map(|(_, id, _)| *id).collect::<Vec<_>>(),
             )),
             Arc::new(StringArray::from(
-                changes.iter().map(|(_, _, region)| *region).collect::<Vec<_>>(),
+                changes
+                    .iter()
+                    .map(|(_, _, region)| *region)
+                    .collect::<Vec<_>>(),
             )),
         ],
     )
@@ -986,16 +989,27 @@ async fn an_object_native_partitioned_cdc_write_commits_its_position_with_its_da
     // into two partitions and deletes from a third.
     let batches = [
         (
-            vec![("c", 1, "eu"), ("c", 2, "us"), ("c", 3, "ap"), ("c", 4, "eu")],
+            vec![
+                ("c", 1, "eu"),
+                ("c", 2, "us"),
+                ("c", 3, "ap"),
+                ("c", 4, "eu"),
+            ],
             "lsn 7",
         ),
-        (vec![("u", 1, "eu"), ("c", 5, "us"), ("d", 3, "ap")], "lsn 8"),
+        (
+            vec![("u", 1, "eu"), ("c", 5, "us"), ("d", 3, "ap")],
+            "lsn 8",
+        ),
     ];
     for (changes, lsn) in batches {
         let saver = Arc::clone(&catalog);
         let position: runtime_acceleration::change_sink::PositionWrite = Box::pin(async move {
             saver
-                .set_sidecar_value("spice_sys_applied_lsn/regions", Some(lsn.as_bytes().to_vec()))
+                .set_sidecar_value(
+                    "spice_sys_applied_lsn/regions",
+                    Some(lsn.as_bytes().to_vec()),
+                )
                 .await
                 .map_err(|error| Box::new(error) as Box<dyn std::error::Error + Send + Sync>)
         });

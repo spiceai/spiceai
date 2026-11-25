@@ -702,10 +702,10 @@ impl CayennePartitionedChangeSinkBackend {
     }
 
     async fn abandon_pending(&self) {
-        if let Some(native) = self
-            .catalog
-            .as_any()
-            .downcast_ref::<cayenne::metastore::object_native::ObjectNativeCatalog>()
+        if let Some(native) =
+            self.catalog
+                .as_any()
+                .downcast_ref::<cayenne::metastore::object_native::ObjectNativeCatalog>()
         {
             native.abandon_pending(&self.table_id).await;
         }

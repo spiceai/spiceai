@@ -38,9 +38,8 @@ use tokio_stream::wrappers::ReceiverStream;
 
 use super::{
     CompositePartitionKey, PARTITION_WRITER_CHANNEL_DEPTH, PartitionCommits, WriteFanoutFailure,
-    downcast_to_cayenne,
-    get_or_create_partition_provider, join_writer_handles, poison_open_writer_channels,
-    resolve_write_error,
+    downcast_to_cayenne, get_or_create_partition_provider, join_writer_handles,
+    poison_open_writer_channels, resolve_write_error,
 };
 
 /// `DataSink` that fans the input stream out by partition key, stages every
@@ -438,18 +437,17 @@ impl CayennePartitionedOverwriteSink {
         if let Err(error) = buffered {
             if let Some(native) = catalog
                 .as_any()
-                .downcast_ref::<cayenne::metastore::object_native::ObjectNativeCatalog>()
-            {
+                .downcast_ref::<cayenne::metastore::object_native::ObjectNativeCatalog>(
+            ) {
                 native.abandon_pending(table_id).await;
             }
             return Err(OneRecordFailure::NotRecorded(DataFusionError::External(
                 Box::new(error),
             )));
         }
-        catalog
-            .commit_pending_for(table_id)
-            .await
-            .map_err(|error| OneRecordFailure::OutcomeUnknown(DataFusionError::External(Box::new(error))))
+        catalog.commit_pending_for(table_id).await.map_err(|error| {
+            OneRecordFailure::OutcomeUnknown(DataFusionError::External(Box::new(error)))
+        })
     }
 
     /// Resolve the per-partition [`cayenne::CayenneTableProvider`] and spawn

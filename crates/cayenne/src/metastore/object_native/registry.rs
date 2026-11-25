@@ -422,11 +422,11 @@ impl ObjectNativeCatalog {
         let name = options.table_name.clone();
         // Another instance writes the registry: it creates the dataset when it
         // loads it, and this instance opens what it created.
-        let routed = {
+        let known_name = {
             let routes = self.routes.read();
             routes.by_name.contains_key(&name) || routes.children.contains_key(&name)
         };
-        if !self.registry.data_writes.allows() && !routed {
+        if !self.registry.data_writes.allows() && !known_name {
             self.wait_for_registration(&name).await?;
         }
         let (existing, parent) = {

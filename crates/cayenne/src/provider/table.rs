@@ -12371,14 +12371,13 @@ impl CayenneTableProvider {
         // Load protected snapshots from catalog.
         // Protected snapshots are those with sequence > max_delete_sequence.
         // They contain data written after deletions and should skip deletion filtering.
-        let protected_snapshots =
-            Self::load_protected_snapshots(
-                Arc::clone(&catalog),
-                &table_id,
-                &pk_deletion_strategy,
-                table_metadata.primary_key.is_empty(),
-            )
-            .await?;
+        let protected_snapshots = Self::load_protected_snapshots(
+            Arc::clone(&catalog),
+            &table_id,
+            &pk_deletion_strategy,
+            table_metadata.primary_key.is_empty(),
+        )
+        .await?;
         // One read for both inline tables: the corpus row count seeds the
         // memtable counters, the tombstone bytes seed the reclamation budget so
         // garbage inherited from a prior process is reclaimed on this table's

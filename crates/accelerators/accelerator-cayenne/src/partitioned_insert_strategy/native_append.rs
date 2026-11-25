@@ -133,8 +133,10 @@ impl ObjectNativePartitionedAppendSink {
         );
         let schema = Arc::clone(&self.schema);
         let handle = tokio::spawn(async move {
-            let stream: SendableRecordBatchStream =
-                Box::pin(RecordBatchStreamAdapter::new(schema, ReceiverStream::new(rx)));
+            let stream: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(
+                schema,
+                ReceiverStream::new(rx),
+            ));
             // Taken before the rows are staged: the commit refuses the write if
             // another one changed the keys it writes since.
             let token = provider.transaction_write_token().await;
@@ -219,7 +221,8 @@ impl DataSink for ObjectNativePartitionedAppendSink {
         drop(senders);
 
         let (staged, genuine_task_err, poisoned_task_err) = join_writer_handles(handles).await;
-        if let Some(error) = resolve_write_error(fanout_failure, genuine_task_err, poisoned_task_err)
+        if let Some(error) =
+            resolve_write_error(fanout_failure, genuine_task_err, poisoned_task_err)
         {
             for partition in staged {
                 if let Err(rollback_error) = partition.staged.rollback().await {
