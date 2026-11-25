@@ -20,7 +20,7 @@ use std::sync::Arc;
 use arrow::array::RecordBatch;
 use arrow_schema::SchemaRef;
 use async_trait::async_trait;
-use cayenne::{CayenneCatalog, PreparedOverwrite};
+use cayenne::{CayenneCatalog, MetadataCatalog, PreparedOverwrite};
 use datafusion::error::DataFusionError;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::PhysicalExpr;
@@ -37,7 +37,8 @@ use tokio::task::JoinHandle;
 use tokio_stream::wrappers::ReceiverStream;
 
 use super::{
-    CompositePartitionKey, PARTITION_WRITER_CHANNEL_DEPTH, WriteFanoutFailure, downcast_to_cayenne,
+    CompositePartitionKey, PARTITION_WRITER_CHANNEL_DEPTH, PartitionCommits, WriteFanoutFailure,
+    downcast_to_cayenne,
     get_or_create_partition_provider, join_writer_handles, poison_open_writer_channels,
     resolve_write_error,
 };
@@ -59,11 +60,13 @@ use super::{
 ///    returns a [`PreparedOverwrite`] receipt. Every existing partition the
 ///    input never reached — all of them, for an empty input — gets an empty
 ///    overwrite, because an overwrite replaces the whole table.
-/// 2. **Apply** (single shared transaction): open one transaction on the
+/// 2. **Apply** (one commit): on SQLite, open one transaction on the
 ///    shared [`CayenneCatalog`]. For every receipt, call
 ///    `PreparedOverwrite::apply_in_txn` inside that transaction. Commit
 ///    once. Retries on transient `SQLITE_BUSY` / `SQLITE_LOCKED`
-///    conflicts with bounded backoff.
+///    conflicts with bounded backoff. In the object-native metastore, every
+///    receipt's change is buffered on the dataset's log, which holds every
+///    partition's child table, and the log commits them as one record.
 /// 3. **Finish** (parallel-safe per partition): for every receipt, run
 ///    `PreparedOverwrite::finish` to publish the new snapshot in-memory and
 ///    trigger old-snapshot GC.
@@ -73,7 +76,7 @@ use super::{
 /// not roll back — the catalog has already committed, so readers see the new
 /// state via the next scan.
 pub(super) struct CayennePartitionedOverwriteSink {
-    catalog: Arc<CayenneCatalog>,
+    commits: PartitionCommits,
     /// See [`super::CayennePartitionedInsertStrategy::coordinator_lock`].
     coordinator_lock: Arc<tokio::sync::Mutex<()>>,
     creator: Arc<dyn runtime_table_partition::creator::PartitionCreator>,
@@ -250,7 +253,7 @@ impl DataSink for CayennePartitionedOverwriteSink {
         // this handle: the metastore may still commit, and the task still
         // publishes every partition the catalog then points at, or rolls them all
         // back if the commit failed.
-        let catalog = Arc::clone(&self.catalog);
+        let commits = self.commits.clone();
         let completion = tokio::spawn(async move {
             let _coordinator_guard = coordinator_guard;
 
@@ -258,7 +261,26 @@ impl DataSink for CayennePartitionedOverwriteSink {
             // mutation, commit once. If any apply fails, roll back the prepared
             // overwrites (cleanup of the staged snapshot directories) and return
             // the error; the txn is auto-rolled-back when its handle drops.
-            if let Err(err) = Self::commit_in_one_txn(&catalog, &prepared).await {
+            let committed = match &commits {
+                PartitionCommits::Sqlite(catalog) => {
+                    Self::commit_in_one_txn(catalog, &prepared).await
+                }
+                PartitionCommits::ObjectNative { catalog, table_id } => {
+                    match Self::commit_in_one_record(catalog, table_id, &prepared).await {
+                        Ok(()) => Ok(()),
+                        Err(OneRecordFailure::NotRecorded(error)) => Err(error),
+                        // The record may have committed and name the new files,
+                        // so they are kept: the orphan sweep reclaims them if it
+                        // did not. The log reads back what committed before it
+                        // accepts another change.
+                        Err(OneRecordFailure::OutcomeUnknown(error)) => {
+                            drop(prepared);
+                            return Err(error);
+                        }
+                    }
+                }
+            };
+            if let Err(err) = committed {
                 for prep in prepared {
                     let table_id = prep.table_id().to_string();
                     if let Err(rollback_err) = prep.rollback().await {
@@ -301,7 +323,7 @@ impl DataSink for CayennePartitionedOverwriteSink {
 
 impl CayennePartitionedOverwriteSink {
     pub(super) fn new(
-        catalog: Arc<CayenneCatalog>,
+        commits: PartitionCommits,
         coordinator_lock: Arc<tokio::sync::Mutex<()>>,
         creator: Arc<dyn runtime_table_partition::creator::PartitionCreator>,
         partitions: Arc<tokio::sync::RwLock<HashMap<CompositePartitionKey, Partition>>>,
@@ -309,7 +331,7 @@ impl CayennePartitionedOverwriteSink {
         physical_exprs: Vec<Arc<dyn PhysicalExpr>>,
     ) -> Self {
         Self {
-            catalog,
+            commits,
             coordinator_lock,
             creator,
             partitions,
@@ -396,6 +418,40 @@ impl CayennePartitionedOverwriteSink {
         )))
     }
 
+    /// Buffer every partition's overwrite on the object-native dataset log that
+    /// holds the partitioned table `table_id` and all its child tables, then
+    /// commit them as one record. A change that cannot be buffered discards the
+    /// ones buffered before it, so the record either holds every partition's
+    /// overwrite or is never written.
+    async fn commit_in_one_record(
+        catalog: &Arc<dyn MetadataCatalog>,
+        table_id: &str,
+        prepared: &[PreparedOverwrite],
+    ) -> Result<(), OneRecordFailure> {
+        let buffered = cayenne::catalog::with_deferred_commits(async {
+            for prep in prepared {
+                prep.apply_owned_txn().await?;
+            }
+            Ok::<(), cayenne::CatalogError>(())
+        })
+        .await;
+        if let Err(error) = buffered {
+            if let Some(native) = catalog
+                .as_any()
+                .downcast_ref::<cayenne::metastore::object_native::ObjectNativeCatalog>()
+            {
+                native.abandon_pending(table_id).await;
+            }
+            return Err(OneRecordFailure::NotRecorded(DataFusionError::External(
+                Box::new(error),
+            )));
+        }
+        catalog
+            .commit_pending_for(table_id)
+            .await
+            .map_err(|error| OneRecordFailure::OutcomeUnknown(DataFusionError::External(Box::new(error))))
+    }
+
     /// Resolve the per-partition [`cayenne::CayenneTableProvider`] and spawn
     /// its writer task.
     async fn prepare_new_provider_for_partition(
@@ -439,4 +495,12 @@ impl CayennePartitionedOverwriteSink {
         });
         Ok((handle, tx))
     }
+}
+
+/// Why a write across partitions did not commit in the object-native metastore.
+enum OneRecordFailure {
+    /// Nothing was recorded: the staged files may go.
+    NotRecorded(DataFusionError),
+    /// The record was sent and its outcome is unknown: the staged files stay.
+    OutcomeUnknown(DataFusionError),
 }

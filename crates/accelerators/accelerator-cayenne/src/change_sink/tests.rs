@@ -830,3 +830,257 @@ async fn an_object_native_durable_cdc_write_commits_its_position_with_its_data()
         Some(b"lsn 7".to_vec())
     );
 }
+
+/// A CDC batch of `changes` (`(op, id, region)`, `op` one of `c`, `u`, `d`) for
+/// a table of `schema`, keyed by `id`.
+fn partitioned_changes(schema: &SchemaRef, changes: &[(&str, i64, &str)]) -> ChangeBatch {
+    use arrow::{
+        array::{ListArray, StructArray},
+        buffer::OffsetBuffer,
+    };
+    let count = i32::try_from(changes.len()).expect("few changes");
+    let keys = ListArray::try_new(
+        Arc::new(Field::new("item", DataType::Utf8, false)),
+        OffsetBuffer::new((0..=count).collect::<Vec<_>>().into()),
+        Arc::new(StringArray::from(vec!["id"; changes.len()])),
+        None,
+    )
+    .expect("keys");
+    let rows = RecordBatch::try_new(
+        Arc::clone(schema),
+        vec![
+            Arc::new(Int64Array::from(
+                changes.iter().map(|(_, id, _)| *id).collect::<Vec<_>>(),
+            )),
+            Arc::new(StringArray::from(
+                changes.iter().map(|(_, _, region)| *region).collect::<Vec<_>>(),
+            )),
+        ],
+    )
+    .expect("rows");
+    let record = RecordBatch::try_new(
+        Arc::new(data_components::cdc::changes_schema(schema)),
+        vec![
+            Arc::new(StringArray::from(
+                changes.iter().map(|(op, _, _)| *op).collect::<Vec<_>>(),
+            )),
+            Arc::new(keys),
+            Arc::new(StructArray::from(rows)),
+        ],
+    )
+    .expect("source changes");
+    ChangeBatch::cdc(CdcBatch::try_new(record).expect("CDC batch"))
+}
+
+/// With the object-native metastore, a CDC batch into a partitioned table whose
+/// rows land in several partitions commits its last change, across every
+/// partition it reaches, in one record of the dataset's log with the batch's
+/// source position, and the partitions' child tables are on that one log. No
+/// record holds the position without data, and every row is there afterwards.
+#[tokio::test]
+async fn an_object_native_partitioned_cdc_write_commits_its_position_with_its_data() {
+    use cayenne::metastore::object_native::{ObjectNativeCatalog, new_dataset_folder};
+    use runtime_table_partition::expression::PartitionedBy;
+
+    let ctx = SessionContext::new();
+    let store: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let catalog = Arc::new(
+        ObjectNativeCatalog::open_or_create_at(
+            Arc::clone(&store),
+            object_store::path::Path::from("state/cayenne/v1/catalog"),
+            "s3://bucket/state/cayenne/v1",
+        )
+        .await
+        .expect("object-native catalog"),
+    );
+    let data_url = format!(
+        "s3://bucket/{}/{}/data",
+        catalog.datasets_prefix(),
+        new_dataset_folder("regions")
+    );
+    let object_store = cayenne::metadata::ObjectStoreConfig {
+        url: url::Url::parse(&data_url).expect("data url"),
+        store: Arc::clone(&store),
+    };
+    let schema: SchemaRef = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("region", DataType::Utf8, false),
+    ]));
+    let on_conflict = Some(OnConflict::Upsert(ColumnReference::new(vec!["id".into()])));
+    let vortex_config = VortexConfig {
+        cdc_durability: CdcDurability::File,
+        deletion_mode: DeletionMode::Key,
+        compaction_background_interval_ms: 0,
+        ..VortexConfig::default()
+    };
+    let parent = CayenneTableProviderBuilder::new(
+        Arc::clone(&catalog) as Arc<dyn MetadataCatalog>,
+        ctx.runtime_env(),
+    )
+    .with_object_store(object_store.clone())
+    .create(CreateTableOptions {
+        table_name: "regions".into(),
+        schema: Arc::clone(&schema),
+        primary_key: vec!["id".into()],
+        on_conflict: on_conflict.clone(),
+        base_path: data_url.clone(),
+        partition_column: None,
+        vortex_config: vortex_config.clone(),
+    })
+    .await
+    .expect("create the partitioned table");
+    let parent_id = parent.table_id().to_string();
+    let partition_by = vec![PartitionedBy {
+        name: "region".into(),
+        expression: col("region"),
+    }];
+    let creator = Arc::new(
+        cayenne::CayennePartitionCreator::new(
+            "regions".into(),
+            std::path::PathBuf::from(&data_url),
+            partition_by.clone(),
+            Arc::clone(&schema),
+            Arc::clone(&catalog) as Arc<dyn MetadataCatalog>,
+            parent_id.clone(),
+            datafusion_table_providers::UnsupportedTypeAction::Error,
+            Vec::new(),
+            None,
+            vortex_config,
+            Some(object_store),
+            vec!["id".into()],
+            on_conflict,
+            ctx.runtime_env(),
+        )
+        .with_direct_partition_writes(),
+    );
+    let partitioned = PartitionTableProvider::new(creator, partition_by, Arc::clone(&schema))
+        .await
+        .expect("partitioned table");
+    let strategy = Arc::new(
+        crate::partitioned_insert_strategy::CayennePartitionedInsertStrategy::new(
+            crate::partitioned_insert_strategy::PartitionCommits::ObjectNative {
+                catalog: Arc::clone(&catalog) as Arc<dyn MetadataCatalog>,
+                table_id: parent_id.clone(),
+            },
+            std::path::PathBuf::from(&data_url),
+            partitioned.write_coordinator(),
+        ),
+    );
+    let table: Arc<dyn TableProvider> = Arc::new(partitioned.with_insert_strategy(strategy));
+    let backend = CayennePartitionedChangeSinkBackend::try_new(&ChangeSinkContext::new(
+        TableReference::bare("regions"),
+        Arc::clone(&table),
+    ))
+    .expect("partitioned object-native backend");
+    let sink = ChangeSink::new(backend, ctx.clone(), &Handle::current(), 2);
+
+    let (reader, _) = object_store_occ::headlog::Reader::open(
+        Arc::clone(&store),
+        object_native_log(&store, "regions").await,
+    )
+    .await
+    .expect("open head log");
+    let before = reader.state().head.commit;
+
+    // An insert-only batch across three partitions, then a batch that upserts
+    // into two partitions and deletes from a third.
+    let batches = [
+        (
+            vec![("c", 1, "eu"), ("c", 2, "us"), ("c", 3, "ap"), ("c", 4, "eu")],
+            "lsn 7",
+        ),
+        (vec![("u", 1, "eu"), ("c", 5, "us"), ("d", 3, "ap")], "lsn 8"),
+    ];
+    for (changes, lsn) in batches {
+        let saver = Arc::clone(&catalog);
+        let position: runtime_acceleration::change_sink::PositionWrite = Box::pin(async move {
+            saver
+                .set_sidecar_value("spice_sys_applied_lsn/regions", Some(lsn.as_bytes().to_vec()))
+                .await
+                .map_err(|error| Box::new(error) as Box<dyn std::error::Error + Send + Sync>)
+        });
+        let receipt = sink
+            .reserve()
+            .await
+            .expect("capacity")
+            .submit_with_position(
+                partitioned_changes(&schema, &changes),
+                WriteOptions {
+                    recovery: Recovery::Durable,
+                    ..WriteOptions::default()
+                },
+                Some(position),
+            )
+            .expect("admit CDC")
+            .wait()
+            .await
+            .expect("CDC receipt");
+        receipt.published().await.expect("CDC publication");
+    }
+
+    let records = object_native_records_after(&store, "regions", before).await;
+    let with_position: Vec<_> = records
+        .iter()
+        .filter(|kinds| kinds.contains(&"AdvanceSourcePosition"))
+        .collect();
+    assert_eq!(with_position.len(), 2, "records: {records:?}");
+    for record in &with_position {
+        assert!(
+            record.iter().any(|kind| *kind != "AdvanceSourcePosition"
+                && *kind != "AdvanceSeq"
+                && *kind != "CreateTable"
+                && *kind != "AddPartition"),
+            "the position must commit with the data it covers, records: {records:?}"
+        );
+    }
+    // The first batch's one change reached three partitions: one record holds
+    // all of them with its position.
+    assert!(
+        with_position[0]
+            .iter()
+            .filter(|kind| **kind != "AdvanceSourcePosition" && **kind != "AdvanceSeq")
+            .count()
+            >= 3,
+        "the first batch's record must hold every partition's write, records: {records:?}"
+    );
+    assert_eq!(
+        catalog
+            .sidecar_value("spice_sys_applied_lsn/regions")
+            .await
+            .expect("read"),
+        Some(b"lsn 8".to_vec())
+    );
+    // The three partitions' child tables are on the dataset's one log.
+    assert!(
+        records
+            .iter()
+            .flatten()
+            .filter(|kind| **kind == "CreateTable")
+            .count()
+            == 3,
+        "records: {records:?}"
+    );
+    let rows = collect(
+        ctx.read_table(Arc::clone(&table))
+            .expect("read")
+            .sort(vec![col("id").sort(true, false)])
+            .expect("sort")
+            .create_physical_plan()
+            .await
+            .expect("plan"),
+        ctx.task_ctx(),
+    )
+    .await
+    .expect("rows");
+    let ids: Vec<i64> = rows
+        .iter()
+        .flat_map(|batch| {
+            batch
+                .column(0)
+                .as_primitive::<arrow::datatypes::Int64Type>()
+                .values()
+                .to_vec()
+        })
+        .collect();
+    assert_eq!(ids, vec![1, 2, 4, 5]);
+}

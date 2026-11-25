@@ -594,3 +594,175 @@ impl ChangeSinkBackend for CayenneChangeSinkBackend {
             .map_err(DataFusionError::from)
     }
 }
+
+/// CDC into a partitioned Cayenne table whose metastore commits source
+/// positions (the object-native metastore). Every partition's child table is on
+/// the dataset's log. A batch's groups apply in order through the partitioned
+/// table's own write paths, each committed before the next, and the batch's
+/// last group commits in one record with the source positions of the batch's
+/// inputs: no record holds a position before the rows it covers, and a position
+/// is never saved without them. A batch with a truncate commits each change on
+/// its own, and the committers save the positions afterwards.
+pub struct CayennePartitionedChangeSinkBackend {
+    provider: ProviderChangeSinkBackend,
+    catalog: Arc<dyn cayenne::MetadataCatalog>,
+    /// The partitioned (parent) table's id: a commit for it takes every child
+    /// table's buffered changes with it.
+    table_id: String,
+}
+
+impl CayennePartitionedChangeSinkBackend {
+    /// The backend for `context`'s table when it is a partitioned Cayenne table
+    /// whose metastore commits source positions; `None` otherwise.
+    #[must_use]
+    pub fn try_new(context: &ChangeSinkContext) -> Option<Arc<dyn ChangeSinkBackend>> {
+        let partitioned =
+            find_concrete::<PartitionTableProvider>(context.table.as_ref(), LayerWalk::Write)?;
+        let creator = partitioned
+            .creator()
+            .as_any()
+            .downcast_ref::<cayenne::CayennePartitionCreator>()?;
+        if !creator.catalog().commits_source_positions() {
+            return None;
+        }
+        let provider = ProviderChangeSinkBackend::new(context.clone())
+            .with_ordered_replacement()
+            .with_schema_evolution(provider_schema_evolution(&context.table));
+        Some(Arc::new(Self {
+            provider,
+            catalog: Arc::clone(creator.catalog()),
+            table_id: creator.table_id().to_string(),
+        }))
+    }
+
+    async fn apply_group(
+        &self,
+        batch: &CdcBatch,
+        op: ChangeOperationType,
+        rows: &[usize],
+        options: WriteOptions,
+        ctx: &SessionContext,
+    ) -> Result<()> {
+        match op {
+            ChangeOperationType::Upsert => self.provider.append_cdc(batch, rows, ctx).await,
+            ChangeOperationType::Delete => {
+                self.provider.delete_cdc(batch, rows, options, ctx).await
+            }
+            ChangeOperationType::Truncate => self.provider.truncate(ctx).await,
+            ChangeOperationType::Unknown => Err(DataFusionError::Internal(
+                "a change of an unknown kind reached the partitioned CDC apply".to_string(),
+            )),
+        }
+    }
+
+    /// Apply the batch's last group and record `positions` in the same record of
+    /// the dataset's log. Nothing the group changes becomes visible before that
+    /// record commits.
+    async fn apply_with_positions(
+        &self,
+        batch: &CdcBatch,
+        (op, rows): (ChangeOperationType, Vec<usize>),
+        options: WriteOptions,
+        ctx: &SessionContext,
+        positions: Vec<PositionWrite>,
+    ) -> Result<()> {
+        let (applied, after_commit) = cayenne::catalog::with_same_record_commits(
+            self.apply_group(batch, op, &rows, options, ctx),
+        )
+        .await;
+        let recorded = match applied {
+            Ok(()) => {
+                // The data goes into the record first, then the positions.
+                let (recorded, positions_after_commit) = after_commit
+                    .continue_scope(async move {
+                        for position in positions {
+                            position.await.map_err(DataFusionError::External)?;
+                        }
+                        Ok::<(), DataFusionError>(())
+                    })
+                    .await;
+                after_commit.extend(positions_after_commit);
+                recorded
+            }
+            Err(error) => Err(error),
+        };
+        if let Err(error) = recorded {
+            // Whatever the group buffered must not commit without the rest.
+            self.abandon_pending().await;
+            return Err(error);
+        }
+        self.catalog
+            .commit_pending_for(&self.table_id)
+            .await
+            .map_err(|error| DataFusionError::External(Box::new(error)))?;
+        // Only now that the record has committed do the rows become visible. The
+        // source is acknowledged after this returns.
+        after_commit.run().await;
+        Ok(())
+    }
+
+    async fn abandon_pending(&self) {
+        if let Some(native) = self
+            .catalog
+            .as_any()
+            .downcast_ref::<cayenne::metastore::object_native::ObjectNativeCatalog>()
+        {
+            native.abandon_pending(&self.table_id).await;
+        }
+    }
+}
+
+#[async_trait]
+impl ChangeSinkBackend for CayennePartitionedChangeSinkBackend {
+    fn schema(&self) -> SchemaRef {
+        self.provider.schema()
+    }
+
+    fn capabilities(&self) -> ChangeCapabilities {
+        self.provider.capabilities()
+    }
+
+    async fn apply(
+        &self,
+        write: ChangeWrite,
+        options: WriteOptions,
+        ctx: &SessionContext,
+        positions: Vec<PositionWrite>,
+    ) -> Result<BackendWrite> {
+        let ChangeWrite::Cdc(rows) = write else {
+            return self.provider.apply(write, options, ctx, positions).await;
+        };
+        let batch = rows.into_built().map_err(before_mutation)?;
+        let mut groups = group_into_sub_batches(&batch);
+        reject_unknown_operations(&groups)?;
+        let changed = !groups.is_empty();
+        let same_record = !positions.is_empty()
+            && !groups
+                .iter()
+                .any(|(op, _)| matches!(op, ChangeOperationType::Truncate));
+        let last = if same_record { groups.pop() } else { None };
+        for (op, rows) in groups {
+            self.apply_group(&batch, op, &rows, options, ctx).await?;
+        }
+        if let Some(last) = last {
+            self.apply_with_positions(&batch, last, options, ctx, positions)
+                .await?;
+        }
+        Ok(BackendWrite::complete(
+            changed,
+            StorageDurability::NotPromised,
+        ))
+    }
+
+    fn set_durability_observer(&self, observer: Arc<dyn DurabilityObserver>) {
+        self.provider.set_durability_observer(observer);
+    }
+
+    async fn flush(&self) -> Result<()> {
+        self.provider.flush().await
+    }
+
+    async fn evolve_schema(&self, plan: &WideningPlan) -> Result<()> {
+        self.provider.evolve_schema(plan).await
+    }
+}

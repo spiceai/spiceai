@@ -144,11 +144,12 @@ impl CayenneAccelerator {
         PathBuf::from(metadata_db_path).exists()
     }
 
-    /// Open a concrete catalog for transactions spanning a dataset's partitions.
+    /// Open a concrete SQLite catalog for transactions spanning a dataset's
+    /// partitions, for a partitioned dataset the metastore selection keeps on
+    /// SQLite.
     pub(super) async fn open_partition_catalog(
         metadata_dir: &str,
     ) -> Result<Arc<cayenne::CayenneCatalog>> {
-        // Relies on metastore selection keeping `partition_by` on SQLite.
         let catalog_connection_string = format!("sqlite://{metadata_dir}/{METASTORE_DB_FILE}");
         let catalog_concrete: Arc<cayenne::CayenneCatalog> = Arc::new(
             cayenne::CayenneCatalog::new(catalog_connection_string)
@@ -284,8 +285,7 @@ impl CayenneAccelerator {
     /// to the object-native metastore and one already on SQLite is an error naming
     /// the dataset and the fix, except under `mode: file_create`, which recreates it
     /// from its source in the object-native metastore. Every dataset of a cluster
-    /// scheduler or executor stays on SQLite under the flag; outside a cluster a
-    /// partitioned dataset is refused under it.
+    /// scheduler or executor stays on SQLite under the flag.
     pub(super) async fn metastore_type_for(
         &self,
         source: &dyn AccelerationSource,
@@ -296,7 +296,6 @@ impl CayenneAccelerator {
             return Ok(Metastore::Sqlite);
         }
         let requested = Self::vnext_enabled(source)?;
-        self.ensure_partition_by_supported(source)?;
         // A cluster scheduler or executor keeps SQLite under the flag. The
         // executors of a cluster share `runtime.state.location`, while the
         // object-native metastore allows one writer per dataset log, so each
@@ -307,9 +306,6 @@ impl CayenneAccelerator {
             .acceleration()
             .is_some_and(|acceleration| acceleration.mode == Mode::FileCreate);
         let table_name = source.name().to_string();
-        let partitioned = source
-            .acceleration()
-            .is_some_and(|acceleration| !acceleration.partition_by.is_empty());
         if vnext {
             ensure_setting_supported(&table_name, object_native_data_unsupported(source))?;
             let location_supported = url::Url::parse(
@@ -377,18 +373,6 @@ impl CayenneAccelerator {
                 }
             );
         }
-        // The object-native metastore does not hold partitioned tables yet. One that
-        // gained `partition_by` while in it (outside a cluster it is refused above
-        // with the flag on) is refused rather than moved to a new, empty SQLite table
-        // that would strand its rows.
-        ensure!(
-            !partitioned,
-            InvalidConfigurationSnafu {
-                detail: Arc::from(format!(
-                    "Dataset '{table_name}' is in the object-native Cayenne metastore, which does not support `partition_by` yet. Remove `partition_by` to keep serving it, or delete its acceleration so it rebuilds on SQLite."
-                )),
-            }
-        );
         // `mode: file_create` with the flag disabled drops the object-native copy
         // and recreates the table, which then lands in SQLite.
         Ok(Metastore::ObjectNative)
