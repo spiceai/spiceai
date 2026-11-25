@@ -26,20 +26,18 @@ use arrow::datatypes::{DataType, Field, Schema};
 
 use cayenne::metadata::{CreateTableOptions, VortexConfig};
 
-use cayenne::CayenneTableProvider;
 
 use datafusion::prelude::*;
 
 use std::sync::Arc;
 
 // Generate test variants for each backend
-test_with_backends!(test_partitioned_table_with_chunking_impl);
+test_on_data_store!(test_partitioned_table_with_chunking_impl);
 
 async fn test_partitioned_table_with_chunking_impl(
     fixture: common::TestFixture,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let catalog = &fixture.catalog;
-    let data_path = &fixture.data_path;
 
     println!("✓ Catalog initialized");
 
@@ -55,7 +53,7 @@ async fn test_partitioned_table_with_chunking_impl(
         schema: Arc::clone(&schema),
         primary_key: vec![],
         on_conflict: None,
-        base_path: data_path.to_string_lossy().to_string(),
+        base_path: fixture.data_store.base_path("partitioned_table"),
         partition_column: Some("category".to_string()),
         vortex_config: VortexConfig {
             target_vortex_file_size_mb: 1, // 1 MB chunks to test chunking with small data
@@ -65,10 +63,10 @@ async fn test_partitioned_table_with_chunking_impl(
 
     // Create Cayenne table provider
     let ctx = SessionContext::new();
-    let table = CayenneTableProvider::create_table(
-        Arc::<common::FixtureCatalog>::clone(catalog),
-        table_options,
+    let table = fixture.data_store.create(
+        Arc::clone(catalog),
         ctx.runtime_env(),
+        table_options,
     )
     .await?;
     println!("✓ Partitioned table created");
@@ -258,14 +256,13 @@ async fn test_partitioned_table_with_chunking_impl(
 }
 
 // Generate test variants for second test
-test_with_backends!(test_partitioned_table_with_large_chunks_impl);
+test_on_data_store!(test_partitioned_table_with_large_chunks_impl);
 
 async fn test_partitioned_table_with_large_chunks_impl(
     fixture: common::TestFixture,
 ) -> Result<(), Box<dyn std::error::Error>> {
     // Test with larger chunk size to ensure single file per partition works
     let catalog = &fixture.catalog;
-    let data_path = &fixture.data_path;
 
     let schema = Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int64, false),
@@ -278,7 +275,7 @@ async fn test_partitioned_table_with_large_chunks_impl(
         schema: Arc::clone(&schema),
         primary_key: vec![],
         on_conflict: None,
-        base_path: data_path.to_string_lossy().to_string(),
+        base_path: fixture.data_store.base_path("large_chunk_table"),
         partition_column: Some("region".to_string()),
         vortex_config: VortexConfig {
             target_vortex_file_size_mb: 512, // Large chunk size
@@ -287,10 +284,10 @@ async fn test_partitioned_table_with_large_chunks_impl(
     };
 
     let ctx = SessionContext::new();
-    let table = CayenneTableProvider::create_table(
-        Arc::<common::FixtureCatalog>::clone(catalog),
-        table_options,
+    let table = fixture.data_store.create(
+        Arc::clone(catalog),
         ctx.runtime_env(),
+        table_options,
     )
     .await?;
 
@@ -322,7 +319,7 @@ async fn test_partitioned_table_with_large_chunks_impl(
 }
 
 // Generate test variants for timestamp partitioning test
-test_with_backends!(test_timestamp_partition_with_date_part_impl);
+test_on_data_store!(test_timestamp_partition_with_date_part_impl);
 
 async fn test_timestamp_partition_with_date_part_impl(
     fixture: common::TestFixture,
@@ -333,7 +330,6 @@ async fn test_timestamp_partition_with_date_part_impl(
     // This test simulates what the runtime would do: compute the partition value and
     // include it as a column for Cayenne to partition on.
     let catalog = &fixture.catalog;
-    let data_path = &fixture.data_path;
 
     let schema = Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int64, false),
@@ -351,7 +347,7 @@ async fn test_timestamp_partition_with_date_part_impl(
         schema: Arc::clone(&schema),
         primary_key: vec![],
         on_conflict: None,
-        base_path: data_path.to_string_lossy().to_string(),
+        base_path: fixture.data_store.base_path("timestamp_partitioned_table"),
         partition_column: Some("month".to_string()), // Simple column partitioning
         vortex_config: VortexConfig {
             target_vortex_file_size_mb: 1, // Small chunks to test chunking
@@ -360,10 +356,10 @@ async fn test_timestamp_partition_with_date_part_impl(
     };
 
     let ctx = SessionContext::new();
-    let table = CayenneTableProvider::create_table(
-        Arc::<common::FixtureCatalog>::clone(catalog),
-        table_options,
+    let table = fixture.data_store.create(
+        Arc::clone(catalog),
         ctx.runtime_env(),
+        table_options,
     )
     .await?;
     println!("✓ Timestamp-partitioned table created");
