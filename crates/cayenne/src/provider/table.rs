@@ -44275,8 +44275,19 @@ impl CayenneTableProvider {
         strategy: &PkDeletionStrategyWithCache,
     ) -> CatalogResult<HashMap<String, i64>> {
         // Only PK-based strategies support sequence-ordered snapshot protection.
-        // Position-based deletion vectors are per-file and don't need protected snapshots.
-        if strategy.is_position_based() {
+        // Position-based deletion vectors are per-file and don't need protected
+        // snapshots. In the object-native metastore a protected snapshot is a file
+        // group, and the current snapshot is the files in no group, so a table
+        // without a primary key still has one wherever a staged write committed
+        // its files as a snapshot of their own (a transaction's write, or a write
+        // across a partitioned table's partitions): those files are the table's
+        // rows, and a reopen that skipped them would drop rows its last process
+        // served.
+        let object_native = catalog
+            .as_any()
+            .downcast_ref::<crate::metastore::object_native::ObjectNativeCatalog>()
+            .is_some();
+        if strategy.is_position_based() && !object_native {
             return Ok(HashMap::new());
         }
 
