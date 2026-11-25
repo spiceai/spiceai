@@ -409,25 +409,70 @@ impl CayenneTransaction {
             Err(FusedFailure::Unknown(e)) => return Err(e),
         }
 
+        let left_to_scope_owner = crate::catalog::commit_left_to_scope_owner();
+        let prepared_tables: Vec<CayenneTableProvider> = if left_to_scope_owner {
+            prepared
+                .iter()
+                .map(|pc| pc.provider().clone_for_write_operations())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut summary = TransactionCommit::empty();
+        for pc in &prepared {
+            summary.row_count += pc.row_count();
+            summary.written_tables.push(pc.table_id().to_string());
+        }
         // 5. Flip in-memory visibility under the held fences. The durable write
         //    already committed, so a finish failure is logged, not fatal (reopen
-        //    reconstructs the same state from the catalog).
-        let mut summary = TransactionCommit::empty();
-        for pc in prepared {
-            let table_id = pc.table_id().to_string();
-            let rows = pc.row_count();
-            if let Err(e) = pc.finish() {
-                tracing::warn!(
-                    "transaction: in-memory publish for table '{table_id}' failed after durable \
-                     commit (reopen will reconcile): {e}"
-                );
+        //    reconstructs the same state from the catalog). Inside a same-record
+        //    scope the record is not committed yet: the flip, with the locks it
+        //    runs under, waits for the scope's owner to commit it. Nothing else
+        //    in the scope may write these tables meanwhile.
+        let publish = move || {
+            for pc in prepared {
+                let table_id = pc.table_id().to_string();
+                if let Err(e) = pc.finish() {
+                    tracing::warn!(
+                        "transaction: in-memory publish for table '{table_id}' failed after durable \
+                         commit (reopen will reconcile): {e}"
+                    );
+                }
             }
-            summary.row_count += rows;
-            summary.written_tables.push(table_id);
+            drop(fence_guards);
+            drop(visibility_guards);
+            drop(write_guards);
+        };
+        if left_to_scope_owner {
+            let state = Arc::new(parking_lot::Mutex::new(Some(publish)));
+            let run = {
+                let state = Arc::clone(&state);
+                Box::pin(async move {
+                    let taken = state.lock().take();
+                    if let Some(publish) = taken {
+                        publish();
+                    }
+                }) as futures::future::BoxFuture<'static, ()>
+            };
+            let tables: Vec<CayenneTableProvider> = prepared_tables;
+            let abandon = Box::new(move || {
+                // The record may still commit, or may have: its fate is unknown
+                // here, so the staged files are kept and each table refuses
+                // work until it is reloaded from its catalog.
+                drop(state.lock().take());
+                for table in tables {
+                    table
+                        .publication_outcome_unknown()
+                        .store(true, Ordering::Release);
+                    table.clear_cached_pk_keyset();
+                }
+            });
+            if let Some(run) = crate::catalog::publish_after_commit(run, abandon) {
+                run.await;
+            }
+            return Ok(summary);
         }
-        drop(fence_guards);
-        drop(visibility_guards);
-        drop(write_guards);
+        publish();
         Ok(summary)
     }
 }

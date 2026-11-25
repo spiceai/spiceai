@@ -740,6 +740,29 @@ async fn same_record_scope<F: std::future::Future>(
     (output, after.take())
 }
 
+/// `work`, run in the commit scope ([`with_deferred_commits`],
+/// [`with_same_record_commits`]) of the task that calls this, for a write that
+/// finishes on a task of its own: a task-local scope does not follow a spawned
+/// task, so without this the spawned part would commit on its own.
+pub fn in_current_commit_scope<F>(work: F) -> impl std::future::Future<Output = F::Output>
+where
+    F: std::future::Future,
+{
+    let scope = DEFERRED_COMMITS.try_with(|scope| *scope).ok();
+    let after = AFTER_COMMIT.try_with(Arc::clone).ok();
+    async move {
+        match (scope, after) {
+            (Some(scope), Some(after)) => {
+                DEFERRED_COMMITS
+                    .scope(scope, AFTER_COMMIT.scope(after, work))
+                    .await
+            }
+            (Some(scope), None) => DEFERRED_COMMITS.scope(scope, work).await,
+            (None, _) => work.await,
+        }
+    }
+}
+
 /// Whether the current task is inside [`with_deferred_commits`] or
 /// [`with_same_record_commits`].
 #[must_use]
