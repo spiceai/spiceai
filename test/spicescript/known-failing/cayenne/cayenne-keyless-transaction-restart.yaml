@@ -1,0 +1,39 @@
+# Known failing on the SQLite metastore: the rows a committed SQL transaction
+# inserted into a Cayenne acceleration without a primary key are gone after a
+# graceful restart. The transaction commits them as a protected snapshot, which
+# a table without a primary key does not load when it opens. The object-native
+# metastore loads it and keeps the rows.
+name: cayenne-keyless-transaction-restart
+description: >
+  A row a committed transaction inserted into a Cayenne acceleration without a
+  primary key is still there after a graceful restart.
+sources:
+  src: { kind: postgres }
+variants:
+  sqlite: {}
+  object-native: object-native
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: cayenne-keyless-transaction-restart
+  datasets:
+    - from: postgres:public.notes
+      name: notes
+      params: ${sources.src.params}
+      access: read_write
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, refresh_check_interval: 1h, write_mode: acceleration }
+defaults:
+  compare-variants: false
+steps:
+  - source-exec:
+      src: CREATE TABLE notes (id bigint NOT NULL, body text); INSERT INTO notes VALUES (1, 'a');
+  - start: {}
+  - spice-exec: 'BEGIN; INSERT INTO notes VALUES (2, ''b''); COMMIT;'
+  - query: SELECT id, body FROM notes ORDER BY id
+    expect: { rows: [['1', 'a'], ['2', 'b']] }
+  # The restart does not refresh (the next refresh is an hour away), so the
+  # rows come from the acceleration alone.
+  - restart: {}
+  - query: SELECT id, body FROM notes ORDER BY id
+    expect: { rows: [['1', 'a'], ['2', 'b']] }
+    eventually: 30s
