@@ -104,6 +104,18 @@ pub enum Outcome {
     Fenced { head_lease: u64 },
 }
 
+/// What [`Writer::poll_appended`] found at the head.
+#[derive(Debug)]
+pub enum Appended {
+    /// The head is as this writer last observed it.
+    Unchanged,
+    /// The records appended under this writer's lease since it last observed
+    /// the head, in commit order; empty when only the head's version moved.
+    Records(Vec<RecordWithCommit>),
+    /// A later writer took the head over; this writer's state is unchanged.
+    Fenced { head_lease: u64 },
+}
+
 /// A decoded head together with the exact conditional-write version.
 #[derive(Clone, Debug)]
 pub struct HeadState {
@@ -548,6 +560,70 @@ impl Writer {
             }
         }
         Ok(outcome)
+    }
+
+    /// Read the head again with one conditional read and take in the records
+    /// other processes appended under this writer's lease ([`append`]) since
+    /// this writer last observed it: they are returned in commit order, and
+    /// this writer's next attempt commits on top of them. A staged checkpoint
+    /// at a boundary the newer head still lists still publishes, as after a
+    /// `Rejected` outcome.
+    /// # Errors
+    /// Returns an error while an attempt is pending, on a replaced or
+    /// regressing head, or when the head or a record cannot be read.
+    pub async fn poll_appended(&mut self) -> Result<Appended> {
+        if self.pending.is_some() {
+            return invalid("resolve the pending attempt before reading the head again");
+        }
+        let options = object_store::GetOptions {
+            if_none_match: self.state.version.e_tag.clone(),
+            ..object_store::GetOptions::default()
+        };
+        let result = match self
+            .store
+            .get_opts(&self.prefix.clone().join("head"), options)
+            .await
+        {
+            Ok(result) => result,
+            Err(object_store::Error::NotModified { .. }) => return Ok(Appended::Unchanged),
+            Err(error) => return Err(error.into()),
+        };
+        let state = decode_head(result).await?;
+        let observed = &self.state.head;
+        if state.head.incarnation != observed.incarnation || state.head.commit < observed.commit {
+            return invalid("writer observed a replaced or regressing log");
+        }
+        if state.head.lease > self.generation {
+            return Ok(Appended::Fenced {
+                head_lease: state.head.lease,
+            });
+        }
+        if state.head.lease != self.generation || state.head.floor > observed.commit {
+            return invalid("writer observed a head it did not write under its lease");
+        }
+        let records = reader::records_since(
+            self.store.as_ref(),
+            &self.prefix,
+            &state.head,
+            observed.commit,
+            reader::DEFAULT_READ_CONCURRENCY,
+        )
+        .await?;
+        let records = reader::resolve_spilled(
+            self.store.as_ref(),
+            &self.prefix,
+            records,
+            reader::DEFAULT_READ_CONCURRENCY,
+        )
+        .await?;
+        let head = &state.head;
+        if !self.checkpoint.is_some_and(|at| {
+            at > head.floor && (head.batches.contains(&at) || at == head.window_start() - 1)
+        }) {
+            self.checkpoint = None;
+        }
+        self.state = state;
+        Ok(Appended::Records(records))
     }
 
     /// The records committed after `after`, as of the head this writer last
