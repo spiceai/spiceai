@@ -25,9 +25,10 @@ use crate::{
 use cayenne_metastore_actions::proto;
 use futures::{StreamExt, TryStreamExt};
 use object_store::{ObjectStore, ObjectStoreExt, PutPayload, path::Path};
+use object_store_occ::headlog::HeadLog;
 use parking_lot::RwLock;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     sync::Arc,
 };
 
@@ -58,7 +59,14 @@ pub struct ObjectNativeCatalog {
     pub(super) transactions: Path,
     routes: RwLock<Routes>,
     /// Child names registered durably in the parent, including logs not created yet.
-    partition_folders: RwLock<HashMap<String, String>>,
+    partition_folders: RwLock<HashMap<String, PartitionEntry>>,
+    /// The partitions of each dataset assigned to this instance
+    /// ([`Self::hold_partitions`]), by their values: under a writer lease it
+    /// writes these partitions' logs, and only these.
+    held: parking_lot::Mutex<HashMap<String, BTreeSet<Vec<String>>>>,
+    /// Datasets that cannot load, with the reason: a dataset whose partition
+    /// logs cannot be routed fails alone, not the whole catalog.
+    unloadable: RwLock<HashMap<String, String>>,
     /// [`Self::location_id`], once read: it never changes after it is recorded.
     location_id: std::sync::OnceLock<String>,
     /// The write units and their leases, under [`super::Access::Leased`].
@@ -75,6 +83,18 @@ pub struct ObjectNativeCatalog {
     /// and resolved against it on every read, so a copy of the location opened
     /// at another URL reads its own data.
     anchor: Option<Arc<str>>,
+}
+
+/// A partition registered with its own log.
+#[derive(Clone, Debug)]
+struct PartitionEntry {
+    /// Its log's folder under `datasets/`.
+    folder: String,
+    /// The dataset it is a partition of.
+    dataset: String,
+    values: Vec<String>,
+    /// How it is named in what Spice reports ([`super::partition_label`]).
+    label: String,
 }
 
 /// Which log holds each table.
@@ -339,6 +359,8 @@ impl ObjectNativeCatalog {
             transactions,
             routes: RwLock::new(routes),
             partition_folders: RwLock::new(HashMap::new()),
+            held: parking_lot::Mutex::new(HashMap::new()),
+            unloadable: RwLock::new(HashMap::new()),
             location_id: std::sync::OnceLock::new(),
             units,
             ddl: Arc::new(tokio::sync::Mutex::new(())),
@@ -454,9 +476,18 @@ impl ObjectNativeCatalog {
                 routes.children.get(&name).cloned(),
             )
         };
-        let partition_folder = self.partition_folders.read().get(&name).cloned();
-        if let Some(folder) = partition_folder {
-            return self.create_partition_table(options, &folder).await;
+        let partition = self.partition_folders.read().get(&name).cloned();
+        if let Some(message) = self
+            .unloadable
+            .read()
+            .get(partition.as_ref().map_or(&name, |entry| &entry.dataset))
+        {
+            return Err(CatalogError::InvalidOperationNoSource {
+                message: message.clone(),
+            });
+        }
+        if let Some(entry) = partition {
+            return self.create_partition_table(options, &entry).await;
         }
         let has_existing = existing.is_some();
         if let Some(domain) = existing.or(parent) {
@@ -592,7 +623,8 @@ impl ObjectNativeCatalog {
                     .retain(|folder, _| !folder.starts_with(&partition_prefix));
                 self.partition_folders
                     .write()
-                    .retain(|_, folder| !folder.starts_with(&partition_prefix));
+                    .retain(|_, entry| !entry.folder.starts_with(&partition_prefix));
+                self.held.lock().remove(name);
             }
             let readers: Vec<TableDeletionHolds> = {
                 let mut registered = self.deletion_holds.lock();
@@ -1097,7 +1129,7 @@ impl ObjectNativeCatalog {
         names
             .iter()
             .find_map(|name| folders.get(name))
-            .map(|folder| self.log_prefix(folder.as_str()))
+            .map(|entry| self.log_prefix(entry.folder.as_str()))
     }
 
     /// Resolve a folder containing path separators without encoding them as
@@ -1107,11 +1139,23 @@ impl ObjectNativeCatalog {
     }
 
     /// Recover registered partitions, completing an interrupted empty-log
-    /// creation before partition discovery opens their child providers.
+    /// creation before partition discovery opens their child providers. A
+    /// dataset whose partition's table name another dataset already uses
+    /// cannot load, and is refused alone; every other dataset opens.
     pub(super) async fn open_partition_logs(&self) -> CatalogResult<()> {
         let parents: Vec<_> = self.routes.read().datasets.values().cloned().collect();
         for parent in parents {
-            self.open_partitions_of(&parent).await?;
+            for (id, name, _) in parent.tables().await {
+                match self.open_partitions_of_table(&parent, &id, &name).await {
+                    Ok(()) => {}
+                    Err(CatalogError::TableAlreadyExists { table_name }) => {
+                        let message = super::partition_name_taken_message(&name, &table_name);
+                        tracing::warn!("{message}");
+                        self.unloadable.write().insert(name, message);
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
         }
         Ok(())
     }
@@ -1139,156 +1183,286 @@ impl ObjectNativeCatalog {
     /// every parent through `open_partition_logs`.
     pub(super) async fn open_partitions_of(&self, parent: &Arc<Domain>) -> CatalogResult<()> {
         for (id, name, _) in parent.tables().await {
-            let folders: HashMap<_, _> = {
-                let inner = parent.inner.take().await;
-                inner
-                    .table(&id)?
-                    .partitions
-                    .iter()
-                    .filter_map(|(id, p)| {
-                        p.log_folder
-                            .as_ref()
-                            .map(|folder| (id.clone(), folder.clone()))
-                    })
-                    .collect()
+            self.open_partitions_of_table(parent, &id, &name).await?;
+        }
+        Ok(())
+    }
+
+    /// Whether this instance completes partition `values` of `dataset`, whose
+    /// log may have no head or child table yet (a crash between its
+    /// registration and its creation): the instance that writes it does. A
+    /// replica completes none, and under a writer lease the instance the
+    /// partition is assigned to completes it, since it is the one that writes it.
+    fn completes(&self, dataset: &str, values: &[String]) -> bool {
+        match self.config.access {
+            super::Access::Writer => true,
+            super::Access::Replica => false,
+            super::Access::Leased(_) => self.holds(dataset, values),
+        }
+    }
+
+    fn holds(&self, dataset: &str, values: &[String]) -> bool {
+        self.held
+            .lock()
+            .get(dataset)
+            .is_some_and(|held| held.contains(values))
+    }
+
+    async fn open_partitions_of_table(
+        &self,
+        parent: &Arc<Domain>,
+        id: &str,
+        name: &str,
+    ) -> CatalogResult<()> {
+        let folders: HashMap<_, _> = {
+            let inner = parent.inner.take().await;
+            inner
+                .table(id)?
+                .partitions
+                .iter()
+                .filter_map(|(id, p)| {
+                    p.log_folder
+                        .as_ref()
+                        .map(|folder| (id.clone(), folder.clone()))
+                })
+                .collect()
+        };
+        if folders.is_empty() {
+            return Ok(());
+        }
+        let table = parent.get_table(name).await?;
+        for partition in parent.get_partitions(id).await? {
+            let Some(folder) = folders.get(&partition.partition_id) else {
+                continue;
             };
-            if folders.is_empty() {
+            // This shape has no legacy children: preserve standalone names
+            // that happen to match the shared-log shape's legacy alias.
+            let child = crate::partition_naming::partition_child_candidate_names(
+                name,
+                &partition.partition_values,
+            )[0]
+            .clone();
+            self.check_partition_child_route(&child, folder)?;
+            let entry = PartitionEntry {
+                folder: folder.clone(),
+                dataset: name.to_string(),
+                label: super::partition_label(
+                    &partition.partition_columns,
+                    &partition.partition_values,
+                ),
+                values: partition.partition_values.clone(),
+            };
+            self.partition_folders
+                .write()
+                .insert(child.clone(), entry.clone());
+            if self.routes.read().partitions.contains_key(folder) {
                 continue;
             }
-            let table = parent.get_table(&name).await?;
-            for partition in parent.get_partitions(&id).await? {
-                let Some(folder) = folders.get(&partition.partition_id) else {
-                    continue;
-                };
-                // This shape has no legacy children: preserve standalone names
-                // that happen to match the shared-log shape's legacy alias.
-                let child = crate::partition_naming::partition_child_candidate_names(
-                    &name,
-                    &partition.partition_values,
-                )[0]
-                .clone();
-                self.check_partition_child_route(&child, folder)?;
-                self.partition_folders
-                    .write()
-                    .insert(child.clone(), folder.clone());
-                if self.routes.read().partitions.contains_key(folder) {
-                    continue;
+            let completes = self.completes(name, &entry.values);
+            let prefix = self.log_prefix(folder);
+            match self.store.head(&prefix.clone().join("head")).await {
+                Ok(_) => {
+                    self.open_partition_log(&entry, false).await?;
                 }
-                let prefix = self.log_prefix(folder);
-                match self.store.head(&prefix.clone().join("head")).await {
-                    Ok(_) => {
-                        let mut domain = Domain::open_with_config(
-                            Arc::clone(&self.store),
-                            prefix,
-                            self.config,
-                            self.config.commit_each_change,
-                            self.anchor.clone(),
-                            &name,
-                            None,
-                        )
-                        .await?;
-                        domain.folder.clone_from(folder);
-                        let domain = Arc::new(domain);
-                        self.refresh_routes(&domain).await;
-                        self.routes
-                            .write()
-                            .partitions
-                            .insert(folder.clone(), domain);
-                    }
-                    Err(object_store::Error::NotFound { .. })
-                        if self.config.access == super::Access::Writer => {}
-                    Err(object_store::Error::NotFound { .. }) => continue,
-                    Err(error) => return Err(invalid(error)),
-                }
-                let missing_child = !self.routes.read().by_name.contains_key(&child);
-                if self.config.access == super::Access::Writer && missing_child {
-                    self.create_partition_table(
-                        CreateTableOptions {
-                            table_name: child,
-                            schema: Arc::clone(&table.schema),
-                            primary_key: table.primary_key.clone(),
-                            on_conflict: table.on_conflict.clone(),
-                            base_path: partition.path,
-                            partition_column: None,
-                            vortex_config: table.vortex_config.clone(),
-                        },
-                        folder,
-                    )
-                    .await?;
-                }
+                // Registered, and its log not created yet: the instance that
+                // writes the partition creates it, below.
+                Err(object_store::Error::NotFound { .. }) if completes => {}
+                Err(object_store::Error::NotFound { .. }) => continue,
+                Err(error) => return Err(invalid(error)),
+            }
+            let missing_child = !self.routes.read().by_name.contains_key(&child);
+            if completes && missing_child {
+                self.create_partition_table(
+                    CreateTableOptions {
+                        table_name: child,
+                        schema: Arc::clone(&table.schema),
+                        primary_key: table.primary_key.clone(),
+                        on_conflict: table.on_conflict.clone(),
+                        base_path: partition.path,
+                        partition_column: None,
+                        vortex_config: table.vortex_config.clone(),
+                    },
+                    &entry,
+                )
+                .await?;
             }
         }
         Ok(())
     }
 
+    /// Open partition `entry`'s log, creating it first when `create` (or when
+    /// a concurrent creator already did), and route it. Under a writer lease it
+    /// is written under the partition's own unit, as the writer only when the
+    /// partition is assigned to this instance.
+    async fn open_partition_log(
+        &self,
+        entry: &PartitionEntry,
+        create: bool,
+    ) -> CatalogResult<Arc<Domain>> {
+        let prefix = self.log_prefix(&entry.folder);
+        if create
+            && let Err(error) =
+                HeadLog::create(Arc::clone(&self.store), prefix.clone(), self.config.log).await
+        {
+            // A concurrent creator, or an uncertain create, may already have
+            // published the create-if-absent head.
+            self.store
+                .head(&prefix.clone().join("head"))
+                .await
+                .map_err(|_| invalid(error))?;
+        }
+        let unit = super::Domain::unit_of(
+            self.config,
+            &entry.dataset,
+            self.units.as_ref().map(|units| {
+                units.partition_unit(
+                    &entry.dataset,
+                    &entry.label,
+                    &prefix,
+                    self.holds(&entry.dataset, &entry.values),
+                )
+            }),
+        )?;
+        let mut domain = Domain::open_with_unit(
+            Arc::clone(&self.store),
+            prefix,
+            self.config,
+            self.config.commit_each_change,
+            self.anchor.clone(),
+            &entry.dataset,
+            unit,
+        )
+        .await?;
+        domain.folder.clone_from(&entry.folder);
+        domain.partition = Some(Arc::from(entry.label.as_str()));
+        let domain = Arc::new(domain);
+        self.routes
+            .write()
+            .partitions
+            .insert(entry.folder.clone(), Arc::clone(&domain));
+        self.refresh_routes(&domain).await;
+        domain.join_unit().await;
+        Ok(domain)
+    }
+
     async fn create_partition_table(
         &self,
         options: CreateTableOptions,
-        folder: &str,
+        entry: &PartitionEntry,
     ) -> CatalogResult<String> {
-        let existing = self.routes.read().partitions.get(folder).cloned();
+        let existing = self.routes.read().partitions.get(&entry.folder).cloned();
         let domain = if let Some(domain) = existing {
             domain
         } else {
-            let prefix = self.log_prefix(folder);
-            let mut domain = match self.store.head(&prefix.clone().join("head")).await {
-                Ok(_) => {
-                    Domain::open_with_config(
-                        Arc::clone(&self.store),
-                        prefix,
-                        self.config,
-                        self.config.commit_each_change,
-                        self.anchor.clone(),
-                        &options.table_name,
-                        None,
-                    )
-                    .await?
-                }
-                Err(object_store::Error::NotFound { .. }) => {
-                    match Domain::create_with_config(
-                        Arc::clone(&self.store),
-                        prefix.clone(),
-                        self.config,
-                        self.config.commit_each_change,
-                        self.anchor.clone(),
-                        &options.table_name,
-                        None,
-                    )
-                    .await
-                    {
-                        Ok(domain) => domain,
-                        Err(error) => {
-                            // A concurrent creator, or an uncertain create, may
-                            // already have published the create-if-absent head.
-                            self.store
-                                .head(&prefix.clone().join("head"))
-                                .await
-                                .map_err(|_| error)?;
-                            Domain::open_with_config(
-                                Arc::clone(&self.store),
-                                prefix,
-                                self.config,
-                                self.config.commit_each_change,
-                                self.anchor.clone(),
-                                &options.table_name,
-                                None,
-                            )
-                            .await?
-                        }
-                    }
-                }
+            let prefix = self.log_prefix(&entry.folder);
+            let exists = match self.store.head(&prefix.join("head")).await {
+                Ok(_) => true,
+                Err(object_store::Error::NotFound { .. }) => false,
                 Err(error) => return Err(invalid(error)),
             };
-            domain.folder = folder.to_string();
-            let domain = Arc::new(domain);
-            self.routes
-                .write()
-                .partitions
-                .insert(folder.to_string(), Arc::clone(&domain));
-            domain
+            // Only the instance that writes a partition creates its log.
+            if !exists && !self.completes(&entry.dataset, &entry.values) {
+                return Err(CatalogError::InvalidOperationNoSource {
+                    message: super::partition_not_held_message(&entry.dataset, &entry.label),
+                });
+            }
+            self.open_partition_log(entry, !exists).await?
         };
         let id = domain.create_table(options).await?;
         self.refresh_routes(&domain).await;
         Ok(id)
+    }
+
+    /// The partition log of `values` of `dataset`, once this instance opened it.
+    fn partition_domain(&self, dataset: &str, values: &[String]) -> Option<Arc<Domain>> {
+        let child =
+            crate::partition_naming::partition_child_candidate_names(dataset, values)[0].clone();
+        let folder = self.partition_folders.read().get(&child)?.folder.clone();
+        self.routes.read().partitions.get(&folder).cloned()
+    }
+
+    /// Write exactly the partitions `partitions` (each by its values, in the
+    /// dataset's partition column order) of dataset `dataset` from now on,
+    /// as an assignment tells this instance to. Each partition newly held is
+    /// taken over at once, whoever wrote it: from its log's committed state,
+    /// at a new lease generation that fences the previous writer's next
+    /// commit; a registered partition whose log was never created is created
+    /// here. A partition no longer held is handed back at a commit boundary:
+    /// its data writes close, what it accepted commits, and it follows the
+    /// committed state as a replica. A partition not registered yet is taken
+    /// once it is. Internal: the runtime calls it with the partitions it is
+    /// assigned.
+    ///
+    /// Without a writer lease the assignment is recorded and changes nothing:
+    /// a writer writes every partition, and a replica none.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the dataset's log cannot be read, or a newly held
+    /// partition could not be taken over; that partition is taken over at a
+    /// later renewal of its lease for as long as it stays held.
+    pub async fn hold_partitions(
+        &self,
+        dataset: &str,
+        partitions: &[Vec<String>],
+    ) -> CatalogResult<()> {
+        let _ddl = self.ddl.lock().await;
+        let wanted: BTreeSet<Vec<String>> = partitions.iter().cloned().collect();
+        let previous = std::mem::replace(
+            self.held.lock().entry(dataset.to_string()).or_default(),
+            wanted.clone(),
+        );
+        if self.units.is_none() {
+            return Ok(());
+        }
+        for values in previous.difference(&wanted) {
+            if let Some(unit) = self
+                .partition_domain(dataset, values)
+                .and_then(|domain| domain.unit.clone())
+            {
+                unit.release().await;
+            }
+        }
+        let gained: Vec<&Vec<String>> = wanted.difference(&previous).collect();
+        if gained.is_empty() {
+            return Ok(());
+        }
+        // Partitions registered since this instance last read the dataset's
+        // log, by the instance that writes it.
+        let parent = self.routes.read().datasets.get(dataset).cloned();
+        if let Some(parent) = parent {
+            if !parent.data_writes.allows() {
+                parent.follow_commits("").await?;
+                self.refresh_routes(&parent).await;
+            }
+            self.open_partitions_of(&parent).await?;
+        }
+        let mut failed = None;
+        for values in gained {
+            let Some(unit) = self
+                .partition_domain(dataset, values)
+                .and_then(|domain| domain.unit.clone())
+            else {
+                continue;
+            };
+            if let Err(error) = unit.hold().await {
+                tracing::warn!("{error}");
+                failed.get_or_insert(error);
+            }
+        }
+        failed.map_or(Ok(()), Err)
+    }
+
+    /// Follow whether this instance writes partition `values` of dataset
+    /// `dataset`, as [`Self::writer_watch`] does for a dataset's own log.
+    /// `None` until this instance opened the partition's log.
+    #[must_use]
+    pub fn partition_writer_watch(
+        &self,
+        dataset: &str,
+        values: &[String],
+    ) -> Option<tokio::sync::watch::Receiver<bool>> {
+        self.partition_domain(dataset, values)
+            .map(|domain| domain.data_writes.watch())
     }
 }

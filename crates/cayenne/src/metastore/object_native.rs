@@ -56,6 +56,8 @@ struct Domain {
     unit: Option<Arc<unit::UnitLease>>,
     /// The dataset this log holds; empty for the name registry.
     name: Arc<str>,
+    /// The partition a partition log holds, as [`partition_label`] names it.
+    partition: Option<Arc<str>>,
 }
 
 /// What opening the catalog found, for the startup log.
@@ -356,12 +358,128 @@ pub(crate) fn took_over_message(dataset: &str, location: &str) -> String {
     )
 }
 
+/// How a partition is named in what Spice reports: each partition column with
+/// its value, `region='us'`, or `(region='us', day='2024-01-01')` for several.
+pub(crate) fn partition_label(columns: &[String], values: &[String]) -> String {
+    let pairs: Vec<String> = columns
+        .iter()
+        .zip(values)
+        .map(|(column, value)| format!("{column}='{value}'"))
+        .collect();
+    match pairs.as_slice() {
+        [one] => one.clone(),
+        _ => format!("({})", pairs.join(", ")),
+    }
+}
+
+/// *Took over writing* (#16245), for one partition of a dataset written by
+/// several executors, one partition each.
+pub(crate) fn partition_took_over_message(
+    dataset: &str,
+    partition: &str,
+    location: &str,
+) -> String {
+    format!(
+        "{} partition {partition} is now written by this executor, resuming its source from the last commit at '{location}'.",
+        subject(dataset)
+    )
+}
+
+/// *Handed over writing* (#16245), for one partition: another executor, named
+/// when its lease does, was assigned the partition and took it over.
+pub(crate) fn partition_handed_over_message(
+    dataset: &str,
+    partition: &str,
+    holder: Option<&str>,
+) -> String {
+    let writer = holder.map_or_else(
+        || "another executor".to_string(),
+        |holder| format!("executor '{holder}'"),
+    );
+    format!(
+        "{} partition {partition} is now written by {writer}; this executor stops writing it.",
+        subject(dataset)
+    )
+}
+
+/// Logged when this executor hands a partition back because it is no longer
+/// assigned to it, or because it shuts down.
+pub(crate) fn partition_handed_back_message(dataset: &str, partition: &str) -> String {
+    format!(
+        "{} partition {partition} is no longer written by this executor, which saved its accepted changes first; the executor it is assigned to takes it over.",
+        subject(dataset)
+    )
+}
+
+/// The refusal to create a partition's log or table on an instance it is not
+/// assigned to.
+pub(crate) fn partition_not_held_message(dataset: &str, partition: &str) -> String {
+    format!(
+        "{} partition {partition} is not assigned to this executor, so this executor does not write it; the executor it is assigned to creates and writes it.",
+        subject(dataset)
+    )
+}
+
+/// The error a dataset gets when the table name one of its partitions takes
+/// is already another dataset's in the same location.
+pub(crate) fn partition_name_taken_message(dataset: &str, child: &str) -> String {
+    format!(
+        "{} cannot load, because the table name '{child}' of one of its partitions is already used by another dataset in the same state location, so its partitions would not be found. Drop the dataset '{child}', then restart Spice.",
+        subject(dataset)
+    )
+}
+
 /// The refusal a replica gives a change: another instance writes the dataset.
 pub(crate) fn replica_change_message(dataset: &str) -> String {
     format!(
         "{} is written by another Spice instance; this instance serves its queries from the saved state and accepts no change.",
         subject(dataset)
     )
+}
+
+#[cfg(test)]
+mod partition_message_tests {
+    use super::{
+        partition_handed_back_message, partition_handed_over_message, partition_label,
+        partition_name_taken_message, partition_not_held_message, partition_took_over_message,
+    };
+
+    #[test]
+    fn each_partition_message_names_the_dataset_and_the_partition() {
+        let one = partition_label(&["region".into()], &["us".into()]);
+        assert_eq!(one, "region='us'");
+        assert_eq!(
+            partition_label(
+                &["region".into(), "day".into()],
+                &["us".into(), "2024-01-01".into()]
+            ),
+            "(region='us', day='2024-01-01')"
+        );
+        assert_eq!(
+            partition_took_over_message("orders", &one, "s3://bucket/state"),
+            "Dataset 'orders' (cayenne) partition region='us' is now written by this executor, resuming its source from the last commit at 's3://bucket/state'."
+        );
+        assert_eq!(
+            partition_handed_over_message("orders", &one, Some("executor-2")),
+            "Dataset 'orders' (cayenne) partition region='us' is now written by executor 'executor-2'; this executor stops writing it."
+        );
+        assert_eq!(
+            partition_handed_over_message("orders", &one, None),
+            "Dataset 'orders' (cayenne) partition region='us' is now written by another executor; this executor stops writing it."
+        );
+        assert_eq!(
+            partition_handed_back_message("orders", &one),
+            "Dataset 'orders' (cayenne) partition region='us' is no longer written by this executor, which saved its accepted changes first; the executor it is assigned to takes it over."
+        );
+        assert_eq!(
+            partition_not_held_message("orders", &one),
+            "Dataset 'orders' (cayenne) partition region='us' is not assigned to this executor, so this executor does not write it; the executor it is assigned to creates and writes it."
+        );
+        assert_eq!(
+            partition_name_taken_message("orders", "orders_p6561737"),
+            "Dataset 'orders' (cayenne) cannot load, because the table name 'orders_p6561737' of one of its partitions is already used by another dataset in the same state location, so its partitions would not be found. Drop the dataset 'orders_p6561737', then restart Spice."
+        );
+    }
 }
 
 #[cfg(test)]

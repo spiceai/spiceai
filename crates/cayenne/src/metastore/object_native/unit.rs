@@ -37,6 +37,12 @@ limitations under the License.
 //! - **Shutdown.** A graceful shutdown hands every unit it writes back the
 //!   same way before anything else stops, so another instance takes over
 //!   without waiting for the leases to lapse.
+//! - **Partitions.** A partition log of a dataset written by several
+//!   executors is a unit of its own, with its lease in the log's folder. It is
+//!   never balanced and never taken over on a lapse: the instance it is
+//!   assigned to ([`UnitLease::hold`]) takes it over at once, whoever holds it,
+//!   which fences the previous holder at its next commit; that holder steps
+//!   down at its next renewal, when the lease names another instance.
 
 use super::{Domain, LeaseSettings, invalid, subject};
 use crate::catalog::CatalogResult;
@@ -175,9 +181,51 @@ impl Units {
         if let Some(unit) = by_key.get(&key).and_then(Weak::upgrade) {
             return unit;
         }
+        let unit = Arc::new(self.new_unit(path, label, expected, balanced, None));
+        by_key.retain(|_, unit| unit.strong_count() > 0);
+        by_key.insert(key, Arc::downgrade(&unit));
+        unit
+    }
+
+    /// The unit of partition `partition` of dataset `dataset`, whose log is
+    /// at `prefix`: its lease is in the log's folder, and this instance holds
+    /// it only while the partition is assigned to it, `assigned` to begin with.
+    pub(super) fn partition_unit(
+        self: &Arc<Self>,
+        dataset: &str,
+        partition: &str,
+        prefix: &Path,
+        assigned: bool,
+    ) -> Arc<UnitLease> {
+        let key = format!("partition:{prefix}");
+        let mut by_key = self.by_key.lock();
+        if let Some(unit) = by_key.get(&key).and_then(Weak::upgrade) {
+            return unit;
+        }
+        let path = prefix.clone().join("leases").join("writer.json");
+        let unit = Arc::new(self.new_unit(
+            path,
+            Arc::from(dataset),
+            BTreeSet::from([dataset.to_string()]),
+            false,
+            Some((Arc::from(partition), assigned)),
+        ));
+        by_key.retain(|_, unit| unit.strong_count() > 0);
+        by_key.insert(key, Arc::downgrade(&unit));
+        unit
+    }
+
+    fn new_unit(
+        self: &Arc<Self>,
+        path: Path,
+        label: Arc<str>,
+        expected: BTreeSet<String>,
+        balanced: bool,
+        partition: Option<(Arc<str>, bool)>,
+    ) -> UnitLease {
         let holder = Holder::new(Arc::clone(&self.identity), uuid::Uuid::now_v7().to_string());
         let request = request_path(&path);
-        let unit = Arc::new(UnitLease {
+        UnitLease {
             units: Arc::downgrade(self),
             lease: Lease::new(holder, self.settings.duration),
             store: Arc::clone(&self.store),
@@ -186,6 +234,10 @@ impl Units {
             label,
             expected,
             balanced,
+            assigned: partition
+                .as_ref()
+                .map(|(_, assigned)| AtomicBool::new(*assigned)),
+            partition: partition.map(|(partition, _)| partition),
             prefixes: Mutex::new(BTreeSet::new()),
             members: Mutex::new(Vec::new()),
             held: tokio::sync::Mutex::new(Held::default()),
@@ -194,10 +246,7 @@ impl Units {
             last_handoff: Mutex::new(None),
             keeper: AtomicBool::new(false),
             deadline: Mutex::new(None),
-        });
-        by_key.retain(|_, unit| unit.strong_count() > 0);
-        by_key.insert(key, Arc::downgrade(&unit));
-        unit
+        }
     }
 
     fn live_units(&self) -> Vec<Arc<UnitLease>> {
@@ -386,6 +435,12 @@ pub(super) struct UnitLease {
     expected: BTreeSet<String>,
     /// Counted when spreading units over instances.
     balanced: bool,
+    /// For a partition's unit, whether the partition is assigned to this
+    /// instance: it holds the lease only then, and takes it over at once
+    /// rather than when it lapses. `None` for every other unit.
+    assigned: Option<AtomicBool>,
+    /// The partition a partition's unit holds, for what it reports.
+    partition: Option<Arc<str>>,
     /// The log prefix of every member opened, for the generation's floor.
     prefixes: Mutex<BTreeSet<String>>,
     members: Mutex<Vec<Weak<Domain>>>,
@@ -418,6 +473,9 @@ enum Found {
 
 impl UnitLease {
     fn subject(&self) -> String {
+        if let Some(partition) = &self.partition {
+            return format!("{} partition {partition}", subject(&self.label));
+        }
         if self.expected.len() == 1
             && let Some(dataset) = self.expected.first()
         {
@@ -472,21 +530,46 @@ impl UnitLease {
     /// no member has been taken over at when it needs one.
     async fn find(&self, held: &mut Held, also: Option<&Path>) -> CatalogResult<Found> {
         let started = Instant::now();
-        let role = self
-            .lease
-            .acquire(
-                self.store.as_ref(),
-                &self.path,
-                &object_store_occ::ConflictRetry::default(),
-                |previous| self.next_generation(previous, also),
-            )
-            .await
-            .map_err(|error| {
-                invalid(format!(
-                    "{} could not read or write its writer lease: {error}",
-                    self.subject()
-                ))
-            })?;
+        let failed = |error: &dyn std::fmt::Display| {
+            invalid(format!(
+                "{} could not read or write its writer lease: {error}",
+                self.subject()
+            ))
+        };
+        let retry = object_store_occ::ConflictRetry::default();
+        let role = match &self.assigned {
+            None => self
+                .lease
+                .acquire(self.store.as_ref(), &self.path, &retry, |previous| {
+                    self.next_generation(previous, also)
+                })
+                .await
+                .map_err(|error| failed(&error))?,
+            // Not assigned here: the lease is another instance's to take, and
+            // this one reads nothing.
+            Some(assigned) if !assigned.load(Ordering::Acquire) => {
+                held.generation = 0;
+                *self.deadline.lock() = None;
+                return Ok(Found::Standby {
+                    holder: self.holder.lock().clone(),
+                });
+            }
+            // Assigned and not holding it: take it, whoever holds it.
+            Some(_) if held.generation == 0 => self
+                .lease
+                .take_over(self.store.as_ref(), &self.path, &retry, |previous| {
+                    self.next_generation(previous, also)
+                })
+                .await
+                .map_err(|error| failed(&error))?,
+            // Holding it: renew it, or find the instance it was assigned to
+            // since, which took it over.
+            Some(_) => self
+                .lease
+                .renew(self.store.as_ref(), &self.path, &retry)
+                .await
+                .map_err(|error| failed(&error))?,
+        };
         let valid_until = started + self.lease.duration();
         let (generation, fresh) = match role {
             Role::Holder {
@@ -568,6 +651,9 @@ impl UnitLease {
             return Ok(OpenAs::Replica);
         }
         let mut held = self.held.lock().await;
+        // Known before this instance first holds the lease, so a takeover's
+        // generation also passes a head written under no lease of this unit.
+        self.prefixes.lock().insert(prefix.to_string());
         let usable =
             held.generation != 0 && held.valid_until.is_some_and(|until| until > Instant::now());
         let generation = if usable {
@@ -748,6 +834,7 @@ impl UnitLease {
         if self.units.upgrade().is_none_or(|units| units.closing()) {
             return;
         }
+        let was_holder = held.generation != 0;
         let found = match self.find(&mut held, None).await {
             Ok(found) => found,
             Err(error) => {
@@ -761,6 +848,12 @@ impl UnitLease {
         };
         match found {
             Found::Standby { holder } => {
+                // A partition another instance took over was assigned to it
+                // since: this instance takes it again only once it is assigned
+                // the partition anew, never by itself.
+                if was_holder && let Some(assigned) = &self.assigned {
+                    assigned.store(false, Ordering::Release);
+                }
                 self.holder.lock().clone_from(&holder);
                 for member in self.members() {
                     member.step_down(holder.as_deref()).await;
@@ -775,7 +868,10 @@ impl UnitLease {
                 if !fresh && self.complete(generation).await {
                     self.open_writes(Some(valid_until));
                     drop(held);
-                    self.answer_handoff_request().await;
+                    // A partition moves only when it is assigned elsewhere.
+                    if self.assigned.is_none() {
+                        self.answer_handoff_request().await;
+                    }
                     return;
                 }
                 // Some member is not written at this generation (a failed
@@ -797,17 +893,16 @@ impl UnitLease {
                 self.close_writes();
                 for member in self.members() {
                     match member.take_over_at(generation).await {
-                        Ok(true) => tracing::info!(
-                            "{}",
-                            super::took_over_message(
-                                member.dataset_name(),
-                                &member.location().await
-                            )
-                        ),
+                        Ok(true) => {
+                            tracing::info!(
+                                "{}",
+                                member.took_over_message(&member.location().await)
+                            );
+                        }
                         Ok(false) => {}
                         Err(error) => tracing::warn!(
                             "{} holds its writer lease but could not take the dataset over, so it keeps serving queries as a replica and retries. Cause: {error}",
-                            subject(member.dataset_name())
+                            member.subject()
                         ),
                     }
                 }
@@ -817,6 +912,35 @@ impl UnitLease {
                 }
             }
         }
+    }
+
+    /// Take a partition's unit as the instance it is assigned to: take its
+    /// lease over at once, whoever holds it, then its log's head at the
+    /// lease's generation, from the log's committed state, and open its data
+    /// writes. The previous holder's next commit is refused at publication.
+    /// Returns an error when the takeover did not finish; the unit retries at
+    /// its next renewal for as long as the partition stays assigned here.
+    pub(super) async fn hold(self: &Arc<Self>) -> CatalogResult<()> {
+        let Some(assigned) = &self.assigned else {
+            return Ok(());
+        };
+        assigned.store(true, Ordering::Release);
+        self.keep().await;
+        let generation = self.held.lock().await.generation;
+        if self.complete(generation).await {
+            return Ok(());
+        }
+        Err(invalid(format!(
+            "{} is assigned to this executor, which could not take it over yet; it keeps serving queries from the saved state and retries at its next writer lease renewal",
+            self.subject()
+        )))
+    }
+
+    /// Hand a partition's unit back, as the instance it is no longer
+    /// assigned to: stop its data writes, commit what it accepted, follow its
+    /// committed state as a replica, and release the lease.
+    pub(super) async fn release(&self) {
+        self.hand_over_as(None, true).await;
     }
 
     /// Hand the unit to the instance whose request is waiting beside the
@@ -861,7 +985,17 @@ impl UnitLease {
     /// committed state as a replica, and release the lease: to `to`, which
     /// takes it over at once, or to whichever instance renews first.
     pub(super) async fn hand_over(&self, to: Option<&str>) {
+        self.hand_over_as(to, false).await;
+    }
+
+    /// [`Self::hand_over`]; `unassign` marks a partition's unit no longer
+    /// assigned here under the same lock, so a renewal in between neither
+    /// renews it nor drops what it accepted without committing it.
+    async fn hand_over_as(&self, to: Option<&str>, unassign: bool) {
         let mut held = self.held.lock().await;
+        if unassign && let Some(assigned) = &self.assigned {
+            assigned.store(false, Ordering::Release);
+        }
         if held.generation == 0 {
             return;
         }

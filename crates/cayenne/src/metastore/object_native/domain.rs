@@ -82,12 +82,47 @@ impl Domain {
         }
         match inner.reload_committed().await {
             Ok(()) => {
-                tracing::info!("{}", super::handed_over_message(&self.name, holder));
+                tracing::info!("{}", self.handed_over_message(holder));
             }
             Err(error) => {
                 inner.stop = Some(Stop::Fenced);
-                tracing::warn!("{} {error}", super::handed_over_message(&self.name, holder));
+                tracing::warn!("{} {error}", self.handed_over_message(holder));
             }
+        }
+    }
+
+    /// How this log's owner is named in what it reports: its dataset, and
+    /// the partition of a partition log.
+    pub(super) fn subject(&self) -> String {
+        match &self.partition {
+            Some(partition) => format!("{} partition {partition}", subject(&self.name)),
+            None => subject(&self.name),
+        }
+    }
+
+    /// *Took over writing* for this log, resuming from `location`.
+    pub(super) fn took_over_message(&self, location: &str) -> String {
+        match &self.partition {
+            Some(partition) => super::partition_took_over_message(&self.name, partition, location),
+            None => super::took_over_message(&self.name, location),
+        }
+    }
+
+    /// *Handed over writing* for this log, to `holder` when its lease names it.
+    fn handed_over_message(&self, holder: Option<&str>) -> String {
+        match &self.partition {
+            Some(partition) => super::partition_handed_over_message(&self.name, partition, holder),
+            None => super::handed_over_message(&self.name, holder),
+        }
+    }
+
+    /// What this log reports when it stops writing at a commit boundary, for
+    /// `to`, or for no instance in particular: a partition is handed back to
+    /// whichever executor it is assigned to.
+    fn handed_back_message(&self, to: Option<&str>) -> String {
+        match (&self.partition, to) {
+            (Some(partition), None) => super::partition_handed_back_message(&self.name, partition),
+            _ => self.handed_over_message(to),
         }
     }
 
@@ -103,14 +138,14 @@ impl Domain {
         if let Err(error) = inner.flush().await {
             tracing::warn!(
                 "{} could not save its latest changes before handing writing over, so the next writer resumes its source from the last saved change. Cause: {error}",
-                subject(&self.name)
+                self.subject()
             );
         }
         match inner.reload_committed().await {
-            Ok(()) => tracing::info!("{}", super::handed_over_message(&self.name, to)),
+            Ok(()) => tracing::info!("{}", self.handed_back_message(to)),
             Err(error) => {
                 inner.stop = Some(Stop::Fenced);
-                tracing::warn!("{} {error}", super::handed_over_message(&self.name, to));
+                tracing::warn!("{} {error}", self.handed_back_message(to));
             }
         }
     }
@@ -315,16 +350,43 @@ impl Domain {
         dataset: &str,
         units: Option<&Arc<Units>>,
     ) -> CatalogResult<Self> {
-        let unit = match (config.access, units) {
-            (Access::Leased(_), Some(units)) => Some(units.unit_for(dataset, &prefix)),
-            (Access::Leased(_), None) => {
-                return Err(invalid(format!(
-                    "{} has a writer lease but no write unit",
-                    subject(dataset)
-                )));
-            }
-            (Access::Writer | Access::Replica, _) => None,
-        };
+        let unit = Self::unit_of(
+            config,
+            dataset,
+            units.map(|units| units.unit_for(dataset, &prefix)),
+        )?;
+        Self::open_with_unit(store, prefix, config, immediate, anchor, dataset, unit).await
+    }
+
+    /// The write unit a log opened with `config` is written under: `unit`
+    /// under [`Access::Leased`], and none otherwise.
+    pub(super) fn unit_of(
+        config: NativeCatalogConfig,
+        dataset: &str,
+        unit: Option<Arc<super::unit::UnitLease>>,
+    ) -> CatalogResult<Option<Arc<super::unit::UnitLease>>> {
+        match (config.access, unit) {
+            (Access::Leased(_), Some(unit)) => Ok(Some(unit)),
+            (Access::Leased(_), None) => Err(invalid(format!(
+                "{} has a writer lease but no write unit",
+                subject(dataset)
+            ))),
+            (Access::Writer | Access::Replica, _) => Ok(None),
+        }
+    }
+
+    /// [`Self::open_with_config`], written under `unit` when it has one.
+    /// # Errors
+    /// Returns an error on invalid history, takeover conflict, or storage failure.
+    pub(super) async fn open_with_unit(
+        store: Arc<dyn ObjectStore>,
+        prefix: Path,
+        config: NativeCatalogConfig,
+        immediate: bool,
+        anchor: Option<Arc<str>>,
+        dataset: &str,
+        unit: Option<Arc<super::unit::UnitLease>>,
+    ) -> CatalogResult<Self> {
         let mut config = config;
         let mut generation = None;
         let mut valid_until = None;
@@ -373,6 +435,7 @@ impl Domain {
             data_writes,
             unit,
             name: Arc::from(dataset),
+            partition: None,
             inner: Arc::new(StateSlot {
                 available: Notify::new(),
                 reserved: std::sync::atomic::AtomicBool::new(false),
