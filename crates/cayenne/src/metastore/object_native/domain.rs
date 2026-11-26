@@ -624,7 +624,7 @@ impl Inner {
         // catalog's own checks should have caught, and leaves the state partly
         // changed, so the log stops until the process restarts.
         self.revision += 1;
-        if let Err(error) = self.reader.state.apply_in_place(&record) {
+        if let Err(error) = self.reader.apply_in_place(&record) {
             self.stop = Some(Stop::Refused);
             let message = refused_change_message(&self.dataset, &error.to_string());
             tracing::error!("{message}");
@@ -1393,7 +1393,7 @@ impl Inner {
                     return Ok(self.revision);
                 }
                 self.revision += 1;
-                if let Err(error) = Self::apply_followed(&mut self.reader.state, entries) {
+                if let Err(error) = Self::apply_followed(&mut self.reader, entries) {
                     self.reread = true;
                     return Err(error);
                 }
@@ -1417,7 +1417,7 @@ impl Inner {
                 .await
                 .map_err(invalid)?;
         let replayed = replay_state(opened)?;
-        self.reader.state = replayed.state;
+        self.reader.replace_state(replayed.state);
         self.revision += 1;
         self.floor_state = replayed.floor_state;
         self.since_floor = replayed.since_floor;
@@ -1427,7 +1427,7 @@ impl Inner {
 
     /// Apply records followed from the writer, in order.
     fn apply_followed(
-        state: &mut DatasetState,
+        reader: &mut DatasetStateReader,
         entries: Vec<object_store_occ::headlog::RecordWithCommit>,
     ) -> CatalogResult<()> {
         for entry in entries {
@@ -1436,7 +1436,7 @@ impl Inner {
                 .payloads
             {
                 let record = Record::decode(payload).map_err(invalid)?;
-                state.apply(&record).map_err(invalid)?;
+                reader.apply(&record).map_err(invalid)?;
             }
         }
         Ok(())

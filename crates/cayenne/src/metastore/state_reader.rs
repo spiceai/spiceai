@@ -31,7 +31,10 @@ use crate::{
         TableStatistics, TableStorageStats,
     },
 };
-use cayenne_metastore_actions::{DatasetState, ObjRef, TableState};
+use cayenne_metastore_actions::{ApplyError, DatasetState, ObjRef, Record, TableState};
+
+mod grouping;
+use grouping::GroupingIndex;
 use object_store::{ObjectStore, ObjectStoreExt, path::Path};
 use std::{collections::HashMap, sync::Arc};
 
@@ -40,6 +43,7 @@ use std::{collections::HashMap, sync::Arc};
 pub(crate) struct DatasetStateReader {
     pub(crate) state: DatasetState,
     empty: TableState,
+    grouping: GroupingIndex,
     pub(crate) store: Arc<dyn ObjectStore>,
     pub(crate) prefix: Path,
     /// The URL of the folder the catalog's `datasets/` folder is in: a data path
@@ -83,12 +87,45 @@ impl DatasetStateReader {
         prefix: Path,
     ) -> Self {
         Self {
+            grouping: GroupingIndex::from_state(&state),
             state,
             empty: TableState::default(),
             store,
             prefix,
             anchor: None,
         }
+    }
+
+    /// Apply an atomic record and maintain the derived lookup indexes.
+    pub(crate) fn apply(&mut self, record: &Record) -> Result<(), ApplyError> {
+        self.state.apply(record)?;
+        self.grouping.update(&self.state, record);
+        Ok(())
+    }
+
+    /// Apply a writer's record, keeping indexes consistent even on a refused
+    /// partial change (the owning domain stops accepting work in that case).
+    pub(crate) fn apply_in_place(&mut self, record: &Record) -> Result<(), ApplyError> {
+        let result = self.state.apply_in_place(record);
+        if result.is_ok() {
+            self.grouping.update(&self.state, record);
+        } else {
+            self.grouping = GroupingIndex::from_state(&self.state);
+        }
+        result
+    }
+
+    pub(crate) fn replace_state(&mut self, state: DatasetState) {
+        self.grouping = GroupingIndex::from_state(&state);
+        self.state = state;
+    }
+
+    pub(crate) fn dataset_table<'a>(&'a self, id: &'a str) -> &'a str {
+        self.grouping.dataset_table(id)
+    }
+
+    pub(crate) fn table_named(&self, name: &str) -> Option<&String> {
+        self.grouping.table_named(name)
     }
 
     /// This reader with relative data paths resolved against `anchor`.

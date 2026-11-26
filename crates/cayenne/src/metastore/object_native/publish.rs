@@ -105,14 +105,7 @@ impl Inner {
                 Some(Kind::AdvanceSourcePosition(position)) => position
                     .source
                     .split_once('/')
-                    .and_then(|(_, dataset)| {
-                        self.reader
-                            .state
-                            .tables
-                            .iter()
-                            .find(|(_, table)| table.name == dataset)
-                            .map(|(id, _)| id.clone())
-                    })
+                    .and_then(|(_, dataset)| self.reader.table_named(dataset).cloned())
                     .unwrap_or_default(),
                 _ => action
                     .table_id()
@@ -127,22 +120,7 @@ impl Inner {
     /// partitions and the source position recorded for the parent commit in one
     /// record, and a commit for any of them takes the others' buffered changes.
     fn dataset_table(&self, table_id: &str) -> String {
-        let tables = &self.reader.state.tables;
-        let Some(child) = tables.get(table_id) else {
-            return table_id.to_string();
-        };
-        tables
-            .iter()
-            .find(|(_, parent)| {
-                parent.partitions.values().any(|partition| {
-                    crate::partition_naming::partition_child_candidate_names(
-                        &parent.name,
-                        &partition.values,
-                    )
-                    .contains(&child.name)
-                })
-            })
-            .map_or_else(|| table_id.to_string(), |(parent_id, _)| parent_id.clone())
+        self.reader.dataset_table(table_id).to_string()
     }
 
     /// Commit the buffers touching `table_id` as one record, with the changes no
@@ -249,7 +227,7 @@ impl Inner {
             actions: vec![action],
         };
         self.revision += 1;
-        self.reader.state.apply(&record).map_err(invalid)?;
+        self.reader.apply(&record).map_err(invalid)?;
         self.publish_buffers(vec![Pending {
             tables: std::collections::BTreeSet::new(),
             actions: record.actions,

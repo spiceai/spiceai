@@ -27,6 +27,10 @@ use std::sync::Arc;
 mod catalog;
 mod domain;
 mod domain_catalog;
+#[doc(hidden)]
+pub mod grouping_bench;
+#[cfg(test)]
+mod grouping_tests;
 mod publish;
 mod registry;
 mod slot;

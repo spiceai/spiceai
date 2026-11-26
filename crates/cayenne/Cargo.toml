@@ -586,3 +586,7 @@ path = "tests/isolated.rs"
 name = "result_correctness_vs_chdb_test"
 path = "tests/result_correctness_vs_chdb_test.rs"
 required-features = ["result-correctness-chdb"]
+
+[[bench]]
+name = "object_native_grouping"
+harness = false
