@@ -471,6 +471,12 @@ pub struct AddPartition {
     pub record_count: i64,
     #[prost(int64, tag = "8")]
     pub size: i64,
+    /// The writer lease generation of the partition's own write unit that
+    /// registered it; absent when no writer lease decides who writes it. A
+    /// registration below the one the state holds is refused, so an executor
+    /// the partition was taken from cannot register it again.
+    #[prost(uint64, optional, tag = "10")]
+    pub writer_generation: Option<u64>,
 }
 
 #[derive(Clone, PartialEq, Eq, prost::Message)]

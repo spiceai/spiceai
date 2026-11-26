@@ -735,7 +735,7 @@ impl MetadataCatalog for Domain {
         self.inner.take().await.commit(batch).await
     }
     async fn add_partition(&self, partition: PartitionMetadata) -> CatalogResult<String> {
-        self.add_partition_with_folder(partition, None).await
+        self.add_partition_with_folder(partition, None, None).await
     }
     async fn upsert_table_statistics(&self, stats: &TableStatistics) -> CatalogResult<()> {
         let mut inner = self.inner.take().await;
@@ -1645,10 +1645,17 @@ impl Domain {
 }
 
 impl Domain {
+    /// Register `partition`, with its own log at `log_folder` in the
+    /// partition-log shape, under the writer lease generation
+    /// `writer_generation` of the partition's own unit. The instance that
+    /// writes the dataset's log commits it as any other change; an executor
+    /// that writes only the partition, under a writer lease, appends it to
+    /// the dataset's log itself ([`super::Inner::register_partition`]).
     pub(super) async fn add_partition_with_folder(
         &self,
         partition: PartitionMetadata,
         log_folder: Option<String>,
+        writer_generation: Option<u64>,
     ) -> CatalogResult<String> {
         if partition.partition_columns.is_empty()
             || partition.partition_values.is_empty()
@@ -1664,17 +1671,26 @@ impl Domain {
             .and_then(|folder| folder.rsplit('/').next())
             .map_or_else(|| uuid::Uuid::now_v7().to_string(), ToString::to_string);
         let mut inner = self.inner.take().await;
-        if let Some((id, _)) = inner
+        let label =
+            super::partition_label(&partition.partition_columns, &partition.partition_values);
+        // Under a writer lease (this log has a unit), an instance that does
+        // not write the dataset's log registers the partitions it writes.
+        let by_partition_writer =
+            log_folder.is_some() && self.unit.is_some() && inner.writer().is_err();
+        if by_partition_writer {
+            // Newer registrations by other executors, before deciding whether
+            // this one is already registered.
+            inner.follow().await?;
+        }
+        let existing = inner
             .table(&partition.table_id)?
             .partitions
             .iter()
             .find(|(_, p)| {
                 p.columns == partition.partition_columns && p.values == partition.partition_values
             })
-        {
-            return Ok(id.clone());
-        }
-        let id = generated_id;
+            .map(|(id, _)| id.clone());
+        let id = existing.unwrap_or(generated_id);
         // Recorded relative to the location, as a table's data path is, so a copy
         // of the location opened at another URL finds its partitions' data.
         let (path, path_is_relative) = if partition.path_is_relative {
@@ -1682,18 +1698,59 @@ impl Domain {
         } else {
             super::super::state_reader::stored_path(inner.reader.anchor.as_deref(), &partition.path)
         };
+        let registration = proto::AddPartition {
+            log_folder,
+            table_id: partition.table_id,
+            partition_id: id.clone(),
+            columns: partition.partition_columns,
+            values: partition.partition_values,
+            path,
+            path_is_relative,
+            record_count: partition.record_count,
+            size: partition.file_size_bytes,
+            writer_generation,
+        };
+        if by_partition_writer {
+            if writer_generation.is_none() {
+                let registered = inner
+                    .table(&registration.table_id)?
+                    .partitions
+                    .contains_key(&id);
+                if registered {
+                    return Ok(id);
+                }
+                return Err(CatalogError::InvalidOperationNoSource {
+                    message: super::partition_not_held_message(&inner.dataset, &label),
+                });
+            }
+            inner.register_partition(registration, &label).await?;
+            return Ok(id);
+        }
+        if inner
+            .table(&registration.table_id)?
+            .partitions
+            .contains_key(&id)
+        {
+            // Registered already: done, unless this instance claims the
+            // partition at a generation the registration has passed.
+            if writer_generation.is_none() {
+                return Ok(id);
+            }
+            inner
+                .reader
+                .state
+                .check_registration(&registration)
+                .map_err(|error| CatalogError::InvalidOperationNoSource {
+                    message: super::partition_registration_refused_message(
+                        &inner.dataset,
+                        &label,
+                        &error.to_string(),
+                    ),
+                })?;
+            return Ok(id);
+        }
         inner
-            .commit(vec![Action::new(Kind::AddPartition(proto::AddPartition {
-                log_folder,
-                table_id: partition.table_id,
-                partition_id: id.clone(),
-                columns: partition.partition_columns,
-                values: partition.partition_values,
-                path,
-                path_is_relative,
-                record_count: partition.record_count,
-                size: partition.file_size_bytes,
-            }))])
+            .commit(vec![Action::new(Kind::AddPartition(registration))])
             .await?;
         Ok(id)
     }

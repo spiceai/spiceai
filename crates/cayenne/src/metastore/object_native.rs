@@ -420,6 +420,34 @@ pub(crate) fn partition_not_held_message(dataset: &str, partition: &str) -> Stri
     )
 }
 
+/// The refusal of a partition's registration by the guard on its writer
+/// generation or its log folder: another executor took the partition over and
+/// registered it since, or it is registered with another log.
+pub(crate) fn partition_registration_refused_message(
+    dataset: &str,
+    partition: &str,
+    cause: &str,
+) -> String {
+    format!(
+        "{} partition {partition} was not registered, so this executor does not write it: another executor was assigned the partition and registered it since, or it is registered with another log. Cause: {cause}",
+        subject(dataset)
+    )
+}
+
+/// The error of a write that adds a partition whose registration kept losing
+/// its race to other changes of the dataset's log.
+pub(crate) fn partition_registration_exhausted_message(
+    dataset: &str,
+    partition: &str,
+    attempts: usize,
+    cause: &str,
+) -> String {
+    format!(
+        "{} partition {partition} could not be registered in the dataset's log after {attempts} attempts, so the write that adds it fails; retry the write. Cause: {cause}",
+        subject(dataset)
+    )
+}
+
 /// The error a dataset gets when the table name one of its partitions takes
 /// is already another dataset's in the same location.
 pub(crate) fn partition_name_taken_message(dataset: &str, child: &str) -> String {
@@ -441,7 +469,9 @@ pub(crate) fn replica_change_message(dataset: &str) -> String {
 mod partition_message_tests {
     use super::{
         partition_handed_back_message, partition_handed_over_message, partition_label,
-        partition_name_taken_message, partition_not_held_message, partition_took_over_message,
+        partition_name_taken_message, partition_not_held_message,
+        partition_registration_exhausted_message, partition_registration_refused_message,
+        partition_took_over_message,
     };
 
     #[test]
@@ -474,6 +504,14 @@ mod partition_message_tests {
         assert_eq!(
             partition_not_held_message("orders", &one),
             "Dataset 'orders' (cayenne) partition region='us' is not assigned to this executor, so this executor does not write it; the executor it is assigned to creates and writes it."
+        );
+        assert_eq!(
+            partition_registration_refused_message("orders", &one, "guard failed"),
+            "Dataset 'orders' (cayenne) partition region='us' was not registered, so this executor does not write it: another executor was assigned the partition and registered it since, or it is registered with another log. Cause: guard failed"
+        );
+        assert_eq!(
+            partition_registration_exhausted_message("orders", &one, 32, "connection reset"),
+            "Dataset 'orders' (cayenne) partition region='us' could not be registered in the dataset's log after 32 attempts, so the write that adds it fails; retry the write. Cause: connection reset"
         );
         assert_eq!(
             partition_name_taken_message("orders", "orders_p6561737"),

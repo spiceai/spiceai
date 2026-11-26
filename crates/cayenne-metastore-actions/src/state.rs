@@ -86,6 +86,9 @@ pub struct Partition {
     pub path_is_relative: bool,
     pub record_count: i64,
     pub size: i64,
+    /// The highest writer lease generation of the partition's write unit that
+    /// registered it ([`DatasetState::check_registration`]).
+    pub writer_generation: Option<u64>,
 }
 
 /// Everything the SQL metastore holds for one table.
@@ -256,6 +259,81 @@ fn selects(select_kind: Select, ids: &[String], id: &str) -> bool {
 }
 
 impl DatasetState {
+    /// The guard of an `AddPartition`, which [`Self::apply`] runs and which a
+    /// partition writer runs before it publishes one. A partition's
+    /// registration is guarded by the partition's own write unit, not by the
+    /// writer of the log it is recorded in: several executors register their
+    /// partitions in one dataset log, each under the lease of the partition
+    /// it writes (the `partition-writers` family in
+    /// `crates/cayenne-metastore-model/src/partition_writers.rs`, whose
+    /// `no-unit-generation` mutant commits a stale writer's record). It is
+    /// refused when:
+    ///
+    /// - the table is missing, or an unresolved transaction reserves it;
+    /// - the partition is registered at a higher writer generation than the
+    ///   record's: the executor it was taken from cannot register it again;
+    /// - the partition is registered with another log folder: its log never
+    ///   moves, so every executor finds the same one.
+    ///
+    /// A registration carries no sequence number, so the per-table sequence
+    /// rule the same model checks for data writes has nothing to guard here.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ApplyError`] naming the failed guard.
+    pub fn check_registration(&self, a: &crate::proto::AddPartition) -> Result<()> {
+        const NAME: &str = "AddPartition";
+        let table = self
+            .tables
+            .get(&a.table_id)
+            .ok_or_else(|| ApplyError::NoTable {
+                action: NAME,
+                table_id: a.table_id.clone(),
+            })?;
+        if let Some((txn, _)) = self
+            .prepared
+            .iter()
+            .find(|(_, prepared)| prepared.footprint.contains(&a.table_id))
+        {
+            return GuardSnafu {
+                action: NAME,
+                table_id: a.table_id.clone(),
+                guard: format!("no unresolved transaction '{txn}' reserves the table"),
+            }
+            .fail();
+        }
+        let Some(registered) = table.partitions.get(&a.partition_id) else {
+            return Ok(());
+        };
+        let (held, offered) = (
+            registered.writer_generation.unwrap_or(0),
+            a.writer_generation.unwrap_or(0),
+        );
+        ensure!(
+            offered >= held,
+            GuardSnafu {
+                action: NAME,
+                table_id: a.table_id.clone(),
+                guard: format!(
+                    "partition {} is registered at writer generation {held}, above the record's {offered}",
+                    a.partition_id
+                ),
+            }
+        );
+        ensure!(
+            registered.log_folder == a.log_folder,
+            GuardSnafu {
+                action: NAME,
+                table_id: a.table_id.clone(),
+                guard: format!(
+                    "partition {} keeps its log folder {:?}, not {:?}",
+                    a.partition_id, registered.log_folder, a.log_folder
+                ),
+            }
+        );
+        Ok(())
+    }
+
     fn table(&mut self, action: &'static str, table_id: &str) -> Result<&mut TableState> {
         self.tables
             .get_mut(table_id)
@@ -810,7 +888,13 @@ impl DatasetState {
                 }
             }
             Kind::AddPartition(a) => {
+                self.check_registration(a)?;
                 let table = self.table(name, &a.table_id)?;
+                let writer_generation = table
+                    .partitions
+                    .get(&a.partition_id)
+                    .and_then(|p| p.writer_generation)
+                    .max(a.writer_generation);
                 table.partitions.insert(
                     a.partition_id.clone(),
                     Partition {
@@ -821,6 +905,7 @@ impl DatasetState {
                         path_is_relative: a.path_is_relative,
                         record_count: a.record_count,
                         size: a.size,
+                        writer_generation,
                     },
                 );
             }
@@ -1718,5 +1803,83 @@ mod tests {
         let table = &state.tables["t"];
         assert_eq!(table.log_shape, crate::proto::LogShape::Dataset as i32);
         assert_eq!(table.partitions["p"].log_folder, None);
+    }
+
+    fn register(folder: &str, generation: Option<u64>) -> Action {
+        Action::new(Kind::AddPartition(crate::proto::AddPartition {
+            log_folder: Some(folder.into()),
+            table_id: "t".into(),
+            partition_id: "p".into(),
+            columns: vec!["region".into()],
+            values: vec!["east".into()],
+            writer_generation: generation,
+            ..crate::proto::AddPartition::default()
+        }))
+    }
+
+    /// A partition's registration is guarded by its own writer generation: the
+    /// executor it was taken from cannot register it again, at its own folder
+    /// or another; the same registration at the same or a later generation
+    /// applies and leaves one entry at the highest generation; and no
+    /// registration moves the partition's log folder. Each refusal leaves the
+    /// state as it was.
+    #[test]
+    fn a_registration_is_refused_below_the_partitions_writer_generation_or_at_another_folder() {
+        let mut state = DatasetState::default();
+        state.apply(&one(create("t"))).expect("create");
+        state
+            .apply(&one(register("orders/partitions/p", Some(2))))
+            .expect("registered at generation 2");
+        let registered = state.clone();
+
+        let below = state.apply(&one(register("orders/partitions/p", Some(1))));
+        assert!(
+            refused_as(
+                &below,
+                "partition p is registered at writer generation 2, above the record's 1"
+            ),
+            "{below:?}"
+        );
+        let unleased = state.apply(&one(register("orders/partitions/p", None)));
+        assert!(
+            refused_as(
+                &unleased,
+                "partition p is registered at writer generation 2, above the record's 0"
+            ),
+            "{unleased:?}"
+        );
+        let moved = state.apply(&one(register("orders/partitions/other", Some(3))));
+        assert!(
+            refused_as(
+                &moved,
+                "partition p keeps its log folder Some(\"orders/partitions/p\"), not Some(\"orders/partitions/other\")"
+            ),
+            "{moved:?}"
+        );
+        assert_eq!(
+            state, registered,
+            "every refusal leaves the state as it was"
+        );
+
+        state
+            .apply(&one(register("orders/partitions/p", Some(2))))
+            .expect("the same registration again");
+        state
+            .apply(&one(register("orders/partitions/p", Some(5))))
+            .expect("a later writer's registration");
+        let table = &state.tables["t"];
+        assert_eq!(table.partitions.len(), 1);
+        assert_eq!(table.partitions["p"].writer_generation, Some(5));
+        assert_eq!(
+            table.partitions["p"].log_folder.as_deref(),
+            Some("orders/partitions/p")
+        );
+        assert!(
+            refused_as(
+                &state.apply(&one(register("orders/partitions/p", Some(4)))),
+                "partition p is registered at writer generation 5, above the record's 4"
+            ),
+            "the raised generation guards the next registration"
+        );
     }
 }

@@ -1201,6 +1201,32 @@ impl ObjectNativeCatalog {
         }
     }
 
+    /// The writer lease generation that registers partition `values` of
+    /// `dataset`, whose log is at `folder`, with the partition's unit, which
+    /// the caller keeps until the partition's log is open: under a writer
+    /// lease, the instance the partition is assigned to takes the partition's
+    /// lease first, so its registration is guarded by that lease, and a
+    /// takeover since fences it at publication. `None` without a lease, or on
+    /// an instance the partition is not assigned to.
+    pub(super) async fn partition_registration_lease(
+        &self,
+        dataset: &str,
+        label: &str,
+        values: &[String],
+        folder: &str,
+    ) -> CatalogResult<(Option<Arc<super::unit::UnitLease>>, Option<u64>)> {
+        let Some(units) = &self.units else {
+            return Ok((None, None));
+        };
+        let prefix = self.log_prefix(folder);
+        let unit = units.partition_unit(dataset, label, &prefix, self.holds(dataset, values));
+        let generation = match unit.open_as(&prefix).await? {
+            super::unit::OpenAs::Writer { generation, .. } => Some(generation),
+            super::unit::OpenAs::Replica => None,
+        };
+        Ok((Some(unit), generation))
+    }
+
     fn holds(&self, dataset: &str, values: &[String]) -> bool {
         self.held
             .lock()

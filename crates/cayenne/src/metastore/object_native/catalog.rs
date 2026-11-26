@@ -557,7 +557,7 @@ impl MetadataCatalog for ObjectNativeCatalog {
     }
     async fn add_partition(&self, partition: PartitionMetadata) -> CatalogResult<String> {
         let domain = self.for_table(&partition.table_id);
-        let (folder, child_name) = {
+        let (folder, child_name, dataset) = {
             let inner = domain.inner.take().await;
             let table = inner.table(&partition.table_id)?;
             if table.log_shape == cayenne_metastore_actions::proto::LogShape::Partition as i32 {
@@ -576,9 +576,10 @@ impl MetadataCatalog for ObjectNativeCatalog {
                 (
                     Some(format!("{}/partitions/{id}", domain.folder)),
                     Some(child),
+                    table.name.clone(),
                 )
             } else {
-                (None, None)
+                (None, None, table.name.clone())
             }
         };
         let partition_logs = folder.is_some();
@@ -593,7 +594,27 @@ impl MetadataCatalog for ObjectNativeCatalog {
         if let (Some(folder), Some(child)) = (&folder, &child_name) {
             self.check_partition_child_route(child, folder)?;
         }
-        let id = domain.add_partition_with_folder(partition, folder).await?;
+        // Kept until the partition's log is open below, so that log is taken
+        // over at the generation its registration was made under.
+        let (_unit, writer_generation) = match &folder {
+            Some(folder) => {
+                let label = super::partition_label(
+                    &partition.partition_columns,
+                    &partition.partition_values,
+                );
+                self.partition_registration_lease(
+                    &dataset,
+                    &label,
+                    &partition.partition_values,
+                    folder,
+                )
+                .await?
+            }
+            None => (None, None),
+        };
+        let id = domain
+            .add_partition_with_folder(partition, folder, writer_generation)
+            .await?;
         // Crash order: the registration (the `AddPartition` naming the log
         // folder) commits on the dataset log, even inside a deferred scope,
         // before the partition's head is created and so before any of its data

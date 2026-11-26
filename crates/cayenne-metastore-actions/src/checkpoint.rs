@@ -143,6 +143,7 @@ pub fn state_as_record(s: &TableState, table_id: &str) -> Record {
             path_is_relative: part.path_is_relative,
             record_count: part.record_count,
             size: part.size,
+            writer_generation: part.writer_generation,
         })));
     }
     Record { actions }
@@ -280,6 +281,7 @@ mod tests {
                 path_is_relative: true,
                 record_count: 1,
                 size: 2,
+                writer_generation: Some(3),
             },
         );
         s.log_shape = p::LogShape::Partition as i32;
