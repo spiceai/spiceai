@@ -37,6 +37,70 @@ use async_trait::async_trait;
 use cayenne_metastore_actions::{Action, Kind, ObjRef, proto};
 use std::collections::HashMap;
 
+/// One table's overwrite, as [`MetadataCatalog::commit_overwrite`] takes it.
+pub struct OverwriteCommit<'a> {
+    /// The table whose snapshot the overwrite replaces.
+    pub table_id: &'a str,
+    /// The snapshot that becomes the table's current one.
+    pub new_snapshot_id: &'a str,
+    /// The overwrite's rows, when they are kept in the metastore.
+    pub inlined: Option<&'a InlinedData>,
+    /// Deletion vectors over the new snapshot's files.
+    pub delete_files: &'a [DeleteFile],
+    /// The new snapshot's files, when the commit records them.
+    pub files: Option<&'a [SnapshotFile]>,
+}
+
+/// The actions that replace `overwrite.table_id`'s rows with the new snapshot.
+fn overwrite_actions(overwrite: &OverwriteCommit<'_>) -> CatalogResult<Vec<Action>> {
+    let OverwriteCommit {
+        table_id,
+        new_snapshot_id,
+        inlined,
+        delete_files,
+        files,
+    } = *overwrite;
+    validate_uuid("table_id", table_id)?;
+    validate_uuid("new_snapshot_id", new_snapshot_id)?;
+    let manifest = files
+        .map(|files| snapshot_manifest_action(table_id, new_snapshot_id, files, false))
+        .transpose()?;
+    let mut batch = actions::overwrite_clear(table_id, new_snapshot_id);
+    // After the flip, so the record checks the new snapshot's files against
+    // the files it retires.
+    batch.extend(manifest);
+    if let Some(data) = inlined {
+        batch.push(actions::add_inlined(
+            table_id,
+            data,
+            &data.inlined_id,
+            data.sequence_number,
+        ));
+    }
+    batch.push(actions::add_delete_files(table_id, delete_files));
+    Ok(batch)
+}
+
+impl Domain {
+    /// Commit every overwrite in `overwrites`, tables of this log, in one
+    /// record, as one change: built in full before the state is taken, and
+    /// committed under one hold of it, so no change another task makes on this
+    /// log can commit some of the overwrites without the others.
+    pub(super) async fn commit_overwrites(
+        &self,
+        overwrites: &[OverwriteCommit<'_>],
+    ) -> CatalogResult<()> {
+        let mut batch = Vec::new();
+        for overwrite in overwrites {
+            batch.extend(overwrite_actions(overwrite)?);
+        }
+        if batch.is_empty() {
+            return Ok(());
+        }
+        self.inner.take().await.commit(batch).await
+    }
+}
+
 #[async_trait]
 impl MetadataCatalog for Domain {
     fn as_any(&self) -> &dyn std::any::Any {
@@ -666,26 +730,14 @@ impl MetadataCatalog for Domain {
         delete_files: &[crate::metadata::DeleteFile],
         files: Option<&[SnapshotFile]>,
     ) -> CatalogResult<()> {
-        validate_uuid("table_id", table_id)?;
-        validate_uuid("new_snapshot_id", new_snapshot_id)?;
-        let manifest = files
-            .map(|files| snapshot_manifest_action(table_id, new_snapshot_id, files, false))
-            .transpose()?;
-        let mut inner = self.inner.take().await;
-        let mut batch = actions::overwrite_clear(table_id, new_snapshot_id);
-        // After the flip, so the record checks the new snapshot's files against
-        // the files it retires.
-        batch.extend(manifest);
-        if let Some(data) = inlined {
-            batch.push(actions::add_inlined(
-                table_id,
-                data,
-                &data.inlined_id,
-                data.sequence_number,
-            ));
-        }
-        batch.push(actions::add_delete_files(table_id, delete_files));
-        inner.commit(batch).await
+        let batch = overwrite_actions(&OverwriteCommit {
+            table_id,
+            new_snapshot_id,
+            inlined,
+            delete_files,
+            files,
+        })?;
+        self.inner.take().await.commit(batch).await
     }
     async fn add_partition(&self, partition: PartitionMetadata) -> CatalogResult<String> {
         if partition.partition_columns.is_empty()

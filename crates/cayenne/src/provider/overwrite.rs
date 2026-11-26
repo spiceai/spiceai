@@ -247,6 +247,42 @@ impl PreparedOverwrite {
         committed
     }
 
+    /// Record `prepared`, the overwrites of a partitioned table's partitions in
+    /// the object-native metastore, as one change of the dataset's log, which
+    /// holds every partition's overwrite: a change another task makes to the
+    /// dataset meanwhile commits all of them or none, never some partitions at
+    /// a new generation and the rest at the old one. Inside a deferred scope the
+    /// change waits for the scope's commit, as each overwrite's own would.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when an overwrite is invalid, the tables are on
+    /// different logs, or the change cannot be recorded.
+    pub async fn apply_together(
+        prepared: &[Self],
+        catalog: &crate::metastore::object_native::ObjectNativeCatalog,
+    ) -> CatalogResult<()> {
+        let overwrites: Vec<_> = prepared
+            .iter()
+            .map(|prep| crate::metastore::object_native::OverwriteCommit {
+                table_id: prep.table_id(),
+                new_snapshot_id: &prep.new_snapshot_id,
+                inlined: prep.inlined.as_ref(),
+                delete_files: &prep.delete_files,
+                files: prep.manifest.as_deref(),
+            })
+            .collect();
+        let committed = catalog.commit_overwrites(&overwrites).await;
+        // As in `apply_owned_txn`: once the change is made, the files are no
+        // longer a write in flight on either outcome.
+        for prep in prepared {
+            if prep.manifest.is_some() {
+                prep.table.uncommitted_files().forget(&prep.new_snapshot_id);
+            }
+        }
+        committed
+    }
+
     /// Publish the new snapshot in memory after the caller's transaction has
     /// committed.
     ///

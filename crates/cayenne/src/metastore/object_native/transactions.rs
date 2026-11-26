@@ -833,6 +833,31 @@ impl ObjectNativeCatalog {
             }
         });
     }
+    /// Commit `overwrites`, tables of one dataset (a partitioned table's
+    /// partitions), in one record of its log, which holds every one of them or
+    /// none: another task's change to the dataset cannot commit some of them
+    /// without the rest.
+    /// # Errors
+    /// Returns an error when the tables are on different logs, an overwrite is
+    /// invalid, or the record does not commit.
+    pub async fn commit_overwrites(
+        &self,
+        overwrites: &[super::OverwriteCommit<'_>],
+    ) -> CatalogResult<()> {
+        let Some(first) = overwrites.first() else {
+            return Ok(());
+        };
+        let domain = self.for_table(first.table_id);
+        if overwrites
+            .iter()
+            .any(|overwrite| !Arc::ptr_eq(&self.for_table(overwrite.table_id), &domain))
+        {
+            return Err(invalid(
+                "overwrites committed together must belong to one dataset",
+            ));
+        }
+        domain.commit_overwrites(overwrites).await
+    }
     /// Discard every change buffered on the log that holds `table_id` and stop
     /// it until a background reopen reads back what committed. For a write that
     /// buffered changes for several tables in a deferred scope and failed before

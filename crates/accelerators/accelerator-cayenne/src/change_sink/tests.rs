@@ -875,17 +875,22 @@ fn partitioned_changes(schema: &SchemaRef, changes: &[(&str, i64, &str)]) -> Cha
     ChangeBatch::cdc(CdcBatch::try_new(record).expect("CDC batch"))
 }
 
-/// With the object-native metastore, a CDC batch into a partitioned table whose
-/// rows land in several partitions commits its last change, across every
-/// partition it reaches, in one record of the dataset's log with the batch's
-/// source position, and the partitions' child tables are on that one log. No
-/// record holds the position without data, and every row is there afterwards.
-#[tokio::test]
-async fn an_object_native_partitioned_cdc_write_commits_its_position_with_its_data() {
+/// A table partitioned by `region` in the object-native metastore, on an
+/// in-memory store, with the insert strategy the accelerator gives it.
+struct ObjectNativePartitioned {
+    store: Arc<dyn object_store::ObjectStore>,
+    catalog: Arc<cayenne::metastore::object_native::ObjectNativeCatalog>,
+    parent_id: String,
+    schema: SchemaRef,
+    table: Arc<dyn TableProvider>,
+}
+
+/// [`ObjectNativePartitioned`] named `regions`, of `id` and `region`, keyed by
+/// `id` (upsert).
+async fn object_native_partitioned(ctx: &SessionContext) -> ObjectNativePartitioned {
     use cayenne::metastore::object_native::{ObjectNativeCatalog, new_dataset_folder};
     use runtime_table_partition::expression::PartitionedBy;
 
-    let ctx = SessionContext::new();
     let store: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());
     let catalog = Arc::new(
         ObjectNativeCatalog::open_or_create_at(
@@ -970,6 +975,30 @@ async fn an_object_native_partitioned_cdc_write_commits_its_position_with_its_da
         ),
     );
     let table: Arc<dyn TableProvider> = Arc::new(partitioned.with_insert_strategy(strategy));
+    ObjectNativePartitioned {
+        store,
+        catalog,
+        parent_id,
+        schema,
+        table,
+    }
+}
+
+/// With the object-native metastore, a CDC batch into a partitioned table whose
+/// rows land in several partitions commits its last change, across every
+/// partition it reaches, in one record of the dataset's log with the batch's
+/// source position, and the partitions' child tables are on that one log. No
+/// record holds the position without data, and every row is there afterwards.
+#[tokio::test]
+async fn an_object_native_partitioned_cdc_write_commits_its_position_with_its_data() {
+    let ctx = SessionContext::new();
+    let ObjectNativePartitioned {
+        store,
+        catalog,
+        schema,
+        table,
+        ..
+    } = object_native_partitioned(&ctx).await;
     let backend = CayennePartitionedChangeSinkBackend::try_new(&ChangeSinkContext::new(
         TableReference::bare("regions"),
         Arc::clone(&table),
@@ -1097,4 +1126,177 @@ async fn an_object_native_partitioned_cdc_write_commits_its_position_with_its_da
         })
         .collect();
     assert_eq!(ids, vec![1, 2, 4, 5]);
+}
+
+/// Rows `(id, region)` for a table of `schema`.
+fn region_rows(schema: &SchemaRef, rows: &[(i64, &str)]) -> RecordBatch {
+    RecordBatch::try_new(
+        Arc::clone(schema),
+        vec![
+            Arc::new(Int64Array::from(
+                rows.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            )),
+            Arc::new(StringArray::from(
+                rows.iter().map(|(_, region)| *region).collect::<Vec<_>>(),
+            )),
+        ],
+    )
+    .expect("rows")
+}
+
+/// Write `rows` into `table` with `op` and wait for the write to finish.
+async fn write_regions(
+    ctx: &SessionContext,
+    table: &Arc<dyn TableProvider>,
+    schema: &SchemaRef,
+    rows: &[(i64, &str)],
+    op: InsertOp,
+) {
+    let input = MemorySourceConfig::try_new_exec(
+        &[vec![region_rows(schema, rows)]],
+        Arc::clone(schema),
+        None,
+    )
+    .expect("input");
+    let plan = table
+        .insert_into(&ctx.state(), input, op)
+        .await
+        .expect("insert plan");
+    collect(plan, ctx.task_ctx()).await.expect("write");
+}
+
+/// The ids `table` answers with, in order.
+async fn region_ids(ctx: &SessionContext, table: &Arc<dyn TableProvider>) -> Vec<i64> {
+    let rows = collect(
+        ctx.read_table(Arc::clone(table))
+            .expect("read")
+            .sort(vec![col("id").sort(true, false)])
+            .expect("sort")
+            .create_physical_plan()
+            .await
+            .expect("plan"),
+        ctx.task_ctx(),
+    )
+    .await
+    .expect("rows");
+    rows.iter()
+        .flat_map(|batch| {
+            batch
+                .column(0)
+                .as_primitive::<arrow::datatypes::Int64Type>()
+                .values()
+                .to_vec()
+        })
+        .collect()
+}
+
+/// With the object-native metastore, an overwrite of a partitioned table
+/// commits every partition's overwrite in one record of the dataset's log,
+/// even when another task commits a change to one of the dataset's tables
+/// (here a statistics write, as the background maintenance after a write
+/// makes) while the overwrite is recording its partitions: no record holds
+/// some partitions' overwrite without the others, so a crash never leaves the
+/// partitions at different generations.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_object_native_partitioned_overwrite_commits_every_partition_in_one_record() {
+    let ctx = SessionContext::new();
+    let ObjectNativePartitioned {
+        store,
+        catalog,
+        parent_id,
+        schema,
+        table,
+    } = object_native_partitioned(&ctx).await;
+    write_regions(
+        &ctx,
+        &table,
+        &schema,
+        &[(1, "eu"), (2, "us"), (3, "eu"), (4, "us")],
+        InsertOp::Append,
+    )
+    .await;
+    let partitions = catalog
+        .get_partitions(&parent_id)
+        .await
+        .expect("the partitions");
+    assert_eq!(partitions.len(), 2, "partitions: {partitions:?}");
+    let child = catalog
+        .get_table(&cayenne::partition_naming::partition_child_table_name(
+            "regions",
+            &partitions[0].composite_key(),
+        ))
+        .await
+        .expect("a partition's table");
+
+    let (reader, _) = object_store_occ::headlog::Reader::open(
+        Arc::clone(&store),
+        object_native_log(&store, "regions").await,
+    )
+    .await
+    .expect("open head log");
+    let before = reader.state().head.commit;
+
+    // Between the partitions' overwrites, a task outside the write commits
+    // statistics for one of the partitions.
+    let writer = Arc::clone(&catalog);
+    let (ran_tx, ran_rx) = tokio::sync::oneshot::channel();
+    crate::partitioned_insert_strategy::DURING_PARTITION_OVERWRITE_COMMIT
+        .lock()
+        .push((
+            parent_id.clone(),
+            Box::pin(async move {
+                tokio::spawn(async move {
+                    writer
+                        .upsert_table_statistics(&cayenne::metadata::TableStatistics {
+                            table_id: child.table_id,
+                            statistics_blob: vec![1, 2, 3],
+                            num_rows: 2,
+                            num_rows_exact: true,
+                            ndv_sketches: None,
+                        })
+                        .await
+                        .expect("statistics write");
+                })
+                .await
+                .expect("statistics task");
+                let _ = ran_tx.send(());
+            }),
+        ));
+
+    write_regions(
+        &ctx,
+        &table,
+        &schema,
+        &[(10, "eu"), (11, "us")],
+        InsertOp::Overwrite,
+    )
+    .await;
+    ran_rx
+        .await
+        .expect("the statistics write ran between the partitions' overwrites");
+
+    let records = object_native_records_after(&store, "regions", before).await;
+    let overwrites: Vec<usize> = records
+        .iter()
+        .map(|kinds| {
+            kinds
+                .iter()
+                .filter(|kind| **kind == "SetCurrentSnapshot")
+                .count()
+        })
+        .filter(|count| *count > 0)
+        .collect();
+    assert_eq!(
+        overwrites,
+        vec![2],
+        "both partitions' overwrites must be in one record, records: {records:?}"
+    );
+    assert!(
+        records
+            .iter()
+            .flatten()
+            .any(|kind| *kind == "SetTableStats"),
+        "the statistics write committed, records: {records:?}"
+    );
+    assert_eq!(region_ids(&ctx, &table).await, vec![10, 11]);
 }

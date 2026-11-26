@@ -53,6 +53,9 @@ mod append;
 mod insert;
 mod native_append;
 
+#[cfg(test)]
+pub(crate) use insert::DURING_PARTITION_OVERWRITE_COMMIT;
+
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;

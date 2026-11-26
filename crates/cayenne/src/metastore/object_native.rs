@@ -31,6 +31,7 @@ mod publish;
 mod registry;
 mod slot;
 mod transactions;
+pub use domain_catalog::OverwriteCommit;
 pub use registry::{ObjectNativeCatalog, TableDeletionHolds, dataset_log_at, new_dataset_folder};
 
 /// One head log: a serial writer and its last acknowledged state. The catalog

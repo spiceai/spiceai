@@ -417,30 +417,31 @@ impl CayennePartitionedOverwriteSink {
         )))
     }
 
-    /// Buffer every partition's overwrite on the object-native dataset log that
-    /// holds the partitioned table `table_id` and all its child tables, then
-    /// commit them as one record. A change that cannot be buffered discards the
-    /// ones buffered before it, so the record either holds every partition's
-    /// overwrite or is never written.
+    /// Record every partition's overwrite on the object-native dataset log that
+    /// holds the partitioned table `table_id` and all its child tables as one
+    /// change, then commit it: the record holds every partition's overwrite or
+    /// is never written, whatever another task commits on the log meanwhile.
     async fn commit_in_one_record(
         catalog: &Arc<dyn MetadataCatalog>,
         table_id: &str,
         prepared: &[PreparedOverwrite],
     ) -> Result<(), OneRecordFailure> {
-        let buffered = cayenne::catalog::with_deferred_commits(async {
-            for prep in prepared {
-                prep.apply_owned_txn().await?;
-            }
-            Ok::<(), cayenne::CatalogError>(())
-        })
+        let Some(native) = catalog
+            .as_any()
+            .downcast_ref::<cayenne::metastore::object_native::ObjectNativeCatalog>()
+        else {
+            return Err(OneRecordFailure::NotRecorded(DataFusionError::Internal(
+                "a partitioned table's object-native write was given another metastore".to_string(),
+            )));
+        };
+        #[cfg(test)]
+        during_partition_overwrite_commit_hook(table_id).await;
+        let buffered = cayenne::catalog::with_deferred_commits(PreparedOverwrite::apply_together(
+            prepared, native,
+        ))
         .await;
         if let Err(error) = buffered {
-            if let Some(native) = catalog
-                .as_any()
-                .downcast_ref::<cayenne::metastore::object_native::ObjectNativeCatalog>(
-            ) {
-                native.abandon_pending(table_id).await;
-            }
+            native.abandon_pending(table_id).await;
             return Err(OneRecordFailure::NotRecorded(DataFusionError::External(
                 Box::new(error),
             )));
@@ -492,6 +493,28 @@ impl CayennePartitionedOverwriteSink {
                 .await
         });
         Ok((handle, tx))
+    }
+}
+
+/// Work a test runs while an object-native write across partitions records its
+/// partitions' overwrites, by the partitioned table's id: what another task
+/// does on the dataset's log meanwhile.
+#[cfg(test)]
+pub(crate) static DURING_PARTITION_OVERWRITE_COMMIT: parking_lot::Mutex<
+    Vec<(String, futures::future::BoxFuture<'static, ()>)>,
+> = parking_lot::Mutex::new(Vec::new());
+
+#[cfg(test)]
+async fn during_partition_overwrite_commit_hook(table_id: &str) {
+    let hook = {
+        let mut hooks = DURING_PARTITION_OVERWRITE_COMMIT.lock();
+        hooks
+            .iter()
+            .position(|(id, _)| id == table_id)
+            .map(|index| hooks.swap_remove(index).1)
+    };
+    if let Some(hook) = hook {
+        hook.await;
     }
 }
 
