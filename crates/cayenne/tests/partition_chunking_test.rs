@@ -249,6 +249,7 @@ async fn test_partitioned_table_with_chunking_impl(
 
     println!("\n✓ All partition + chunking tests passed!");
 
+    common::assert_no_partition_logs(catalog.as_ref()).await?;
     Ok(())
 }
 
@@ -310,6 +311,7 @@ async fn test_partitioned_table_with_large_chunks_impl(
         count_array.value(0)
     );
 
+    common::assert_no_partition_logs(catalog.as_ref()).await?;
     Ok(())
 }
 
@@ -496,5 +498,6 @@ async fn test_timestamp_partition_with_date_part_impl(
 
     println!("\n✓ Timestamp partition + chunking test passed!");
 
+    common::assert_no_partition_logs(catalog.as_ref()).await?;
     Ok(())
 }

@@ -1250,3 +1250,42 @@ pub fn one_file(table_id: &str, snapshot: &str) -> [cayenne::metadata::SnapshotF
         digest: None,
     }]
 }
+
+/// Check that a control fixture using the dataset-log shape created no partition
+/// log folders. `SQLite` fixtures have no object-native logs to inspect.
+/// # Errors
+/// Returns a store listing error.
+/// # Panics
+/// Panics if a partition-log folder exists.
+pub async fn assert_no_partition_logs(
+    catalog: &dyn MetadataCatalog,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use futures::TryStreamExt;
+    let Some(native) = catalog.as_any().downcast_ref::<ObjectNativeCatalog>() else {
+        return Ok(());
+    };
+    let prefix = native.datasets_prefix();
+    let objects: Vec<_> = native
+        .store()
+        .list(Some(prefix))
+        .map_ok(|meta| meta.location)
+        .try_collect()
+        .await?;
+    let partition_logs: Vec<_> = objects
+        .into_iter()
+        .filter(|key| {
+            key.prefix_match(prefix).is_some_and(|mut parts| {
+                parts.next();
+                parts
+                    .next()
+                    .is_some_and(|part| part.as_ref() == "partitions")
+            })
+        })
+        .collect();
+    assert_eq!(
+        partition_logs,
+        Vec::<object_store::path::Path>::new(),
+        "the dataset-log shape must not create partition log folders"
+    );
+    Ok(())
+}

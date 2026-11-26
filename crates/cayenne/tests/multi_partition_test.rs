@@ -130,6 +130,7 @@ async fn test_two_level_partition_basic_impl(
     println!("✓ Year+month filter returned {total_rows} rows");
 
     println!("\n✅ Two-level partition basic test passed with {backend_name}!");
+    common::assert_no_partition_logs(catalog.as_ref()).await?;
     Ok(())
 }
 
@@ -246,6 +247,7 @@ async fn test_three_level_partition_basic_impl(
     println!("✓ Range filter (month >= 6) returned {total_rows} rows");
 
     println!("\n✅ Three-level partition basic test passed with {backend_name}!");
+    common::assert_no_partition_logs(catalog.as_ref()).await?;
     Ok(())
 }
 
@@ -355,6 +357,7 @@ async fn test_mixed_type_partition_impl(
     println!("✓ Aggregation by year across regions returned {total_rows} rows");
 
     println!("\n✅ Mixed-type partition test passed with {backend_name}!");
+    common::assert_no_partition_logs(catalog.as_ref()).await?;
     Ok(())
 }
 
@@ -458,6 +461,7 @@ async fn test_composite_partition_metadata_impl(
     println!("✓ Single partition backward compatibility verified");
 
     println!("\n✅ Composite partition metadata test passed with {backend_name}!");
+    common::assert_no_partition_logs(catalog.as_ref()).await?;
     Ok(())
 }
 
@@ -580,6 +584,7 @@ async fn test_partition_data_isolation_impl(
     println!("✓ Partition isolation verified: partition_a={count_a}, partition_b={count_b}");
 
     println!("\n✅ Partition data isolation test passed with {backend_name}!");
+    common::assert_no_partition_logs(catalog.as_ref()).await?;
     Ok(())
 }
 
@@ -703,6 +708,7 @@ async fn test_multi_partition_stress_impl(
     println!("✓ Range query across partitions verified: {count} rows");
 
     println!("\n✅ Multi-partition stress test passed with {backend_name}!");
+    common::assert_no_partition_logs(catalog.as_ref()).await?;
     Ok(())
 }
 
@@ -796,6 +802,7 @@ async fn test_partition_value_edge_cases_impl(
     println!("✓ Total row count verified: {total_rows}");
 
     println!("\n✅ Partition value edge cases test passed with {backend_name}!");
+    common::assert_no_partition_logs(catalog.as_ref()).await?;
     Ok(())
 }
 
@@ -975,5 +982,6 @@ async fn test_aggregation_across_partitions_impl(
     println!("✓ North region total: {north_total}");
 
     println!("\n✅ Aggregation across partitions test passed with {backend_name}!");
+    common::assert_no_partition_logs(catalog.as_ref()).await?;
     Ok(())
 }

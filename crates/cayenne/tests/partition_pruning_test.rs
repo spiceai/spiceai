@@ -361,6 +361,7 @@ async fn test_cayenne_partition_pruning_impl(
     assert_eq!(count_array.value(0), 6, "Full scan should return 6 rows");
     println!("✓ Full table scan returned correct count");
 
+    common::assert_no_partition_logs(catalog.as_ref()).await?;
     Ok(())
 }
 
@@ -425,6 +426,7 @@ async fn test_cayenne_scan_uses_target_partitions_impl(
     let total_rows: usize = results.iter().map(RecordBatch::num_rows).sum();
     assert_eq!(total_rows, 8, "Expected all rows from full scan");
 
+    common::assert_no_partition_logs(catalog.as_ref()).await?;
     Ok(())
 }
 
@@ -667,5 +669,6 @@ async fn test_cayenne_bucket_partitioning_impl(
     assert_eq!(ids, vec![4, 5, 6], "Should return rows with id=4,5,6");
     println!("✓ Query correctly applied combined filters");
 
+    common::assert_no_partition_logs(catalog.as_ref()).await?;
     Ok(())
 }
