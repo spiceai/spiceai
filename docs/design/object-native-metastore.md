@@ -684,7 +684,16 @@ partitions it reaches only through the transaction. Model: `partition-logs*`.
   against 0.10–0.24 s, 1 attempt and 1.03 requests with a head per writer. A
   shared head commits no faster than one writer can (about 15–30 commits per
   second at 20 ms), even two writers lose about half their first attempts, and
-  the head log's jittered backoff starves writers from 8 on.
+  the head log's jittered backoff starves writers from 8 on. With the design's
+  own conflict handling (retry at once on the head the lost attempt read, and
+  group commit), a sweep over 12 to 64 writers found the same ceiling: up to
+  about 16 writers each change commits within the 1 s cadence at about 6 store
+  requests per change; from about 16 to 20 a run either holds or tips into
+  multi-second latency (three of five 16-writer runs held); from 24 on every
+  run collapsed, and group commit made it unfair rather than slow (some
+  writers' changes waited up to a minute while total throughput kept up). The
+  limit is on writers, not partitions: about (1 ÷ one GET and one conditional
+  write) × each writer's commit interval.
 - *Alternative: one committer per dataset* that every instance sends its
   changes to. Rejected: it is a new role that has to fail over, it puts every
   commit across the network, and it contradicts decision 3.3's independent

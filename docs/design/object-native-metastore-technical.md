@@ -1825,6 +1825,27 @@ tails are upper bounds):
 | 16 | one shared head, re-read after backoff | 1.08–1.80 s | 4.6–6.3 s | 10–12 | 6.8–6.9 |
 | 16 | a head per writer | 49–82 ms | 100–244 ms | 1 | 1.03 |
 
+With the design's conflict handling, the retry commits at once on the head
+the lost attempt read (one GET and one CAS), and group commit folds a waiting
+writer's later changes into its next record. Latency per change, from the
+change's arrival to its commit, same store and cadence, 60–90 s runs; a run
+holds when its P99.9 stays within the 1 s cadence:
+
+| Writers | P99 | P99.9 | Max attempts | Store requests per change | Runs that held |
+|---|---|---|---|---|---|
+| 8 | 213–254 ms | 302–355 ms | 6–7 | 4.0 | 4 of 4 |
+| 12 | 400 ms | 537 ms | 10 | 5.4 | 1 of 1 |
+| 16 | 0.44–14.9 s | 0.68–16.9 s | 13–60 | 5.8–10.7 | 3 of 5 |
+| 20 | 0.71–18.2 s | 1.5–23.9 s | 28–137 | 7.8–12.2 | 0 of 3 |
+| 24 to 64 | 5.8–91 s | 7.1–99 s | 105–735 | 12–25 | 0 of 10 |
+| 64, a head per writer | 43 ms | 81 ms | 1 | 1.02 | 1 of 1 |
+
+Below the ceiling a shared head costs requests, not freshness; near it a run
+is bistable, and past it group commit bounds the commit rate but not
+fairness: losing writers' batches grow to about 50 changes and wait up to a
+minute. The ceiling is on writers, about (1 ÷ one GET and one CAS) × each
+writer's commit interval, so a slower store or a faster cadence lowers it.
+
 Shorter runs show the same shape. A shared head commits no faster than one
 writer can, about 15–30 commits per second at 20 ms whatever the writer count,
 and even two writers lose about half their first attempts, because a writer's
