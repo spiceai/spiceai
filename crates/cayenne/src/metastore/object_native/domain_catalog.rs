@@ -52,7 +52,7 @@ pub struct OverwriteCommit<'a> {
 }
 
 /// The actions that replace `overwrite.table_id`'s rows with the new snapshot.
-fn overwrite_actions(overwrite: &OverwriteCommit<'_>) -> CatalogResult<Vec<Action>> {
+pub(super) fn overwrite_actions(overwrite: &OverwriteCommit<'_>) -> CatalogResult<Vec<Action>> {
     let OverwriteCommit {
         table_id,
         new_snapshot_id,
@@ -735,48 +735,7 @@ impl MetadataCatalog for Domain {
         self.inner.take().await.commit(batch).await
     }
     async fn add_partition(&self, partition: PartitionMetadata) -> CatalogResult<String> {
-        if partition.partition_columns.is_empty()
-            || partition.partition_values.is_empty()
-            || partition.partition_columns.len() != partition.partition_values.len()
-        {
-            return Err(CatalogError::InvalidPartitionMetadata {
-                message: "partition columns and values must be nonempty and have equal lengths"
-                    .to_string(),
-            });
-        }
-        let generated_id = uuid::Uuid::now_v7().to_string();
-        let mut inner = self.inner.take().await;
-        if let Some((id, _)) = inner
-            .table(&partition.table_id)?
-            .partitions
-            .iter()
-            .find(|(_, p)| {
-                p.columns == partition.partition_columns && p.values == partition.partition_values
-            })
-        {
-            return Ok(id.clone());
-        }
-        let id = generated_id;
-        // Recorded relative to the location, as a table's data path is, so a copy
-        // of the location opened at another URL finds its partitions' data.
-        let (path, path_is_relative) = if partition.path_is_relative {
-            (partition.path, true)
-        } else {
-            super::super::state_reader::stored_path(inner.reader.anchor.as_deref(), &partition.path)
-        };
-        inner
-            .commit(vec![Action::new(Kind::AddPartition(proto::AddPartition {
-                table_id: partition.table_id,
-                partition_id: id.clone(),
-                columns: partition.partition_columns,
-                values: partition.partition_values,
-                path,
-                path_is_relative,
-                record_count: partition.record_count,
-                size: partition.file_size_bytes,
-            }))])
-            .await?;
-        Ok(id)
+        self.add_partition_with_folder(partition, None).await
     }
     async fn upsert_table_statistics(&self, stats: &TableStatistics) -> CatalogResult<()> {
         let mut inner = self.inner.take().await;
@@ -1682,5 +1641,60 @@ impl Domain {
             .commit(vec![actions::retire_files(table_id, &keys)])
             .await?;
         Ok(Some(keys))
+    }
+}
+
+impl Domain {
+    pub(super) async fn add_partition_with_folder(
+        &self,
+        partition: PartitionMetadata,
+        log_folder: Option<String>,
+    ) -> CatalogResult<String> {
+        if partition.partition_columns.is_empty()
+            || partition.partition_values.is_empty()
+            || partition.partition_columns.len() != partition.partition_values.len()
+        {
+            return Err(CatalogError::InvalidPartitionMetadata {
+                message: "partition columns and values must be nonempty and have equal lengths"
+                    .to_string(),
+            });
+        }
+        let generated_id = log_folder
+            .as_deref()
+            .and_then(|folder| folder.rsplit('/').next())
+            .map_or_else(|| uuid::Uuid::now_v7().to_string(), ToString::to_string);
+        let mut inner = self.inner.take().await;
+        if let Some((id, _)) = inner
+            .table(&partition.table_id)?
+            .partitions
+            .iter()
+            .find(|(_, p)| {
+                p.columns == partition.partition_columns && p.values == partition.partition_values
+            })
+        {
+            return Ok(id.clone());
+        }
+        let id = generated_id;
+        // Recorded relative to the location, as a table's data path is, so a copy
+        // of the location opened at another URL finds its partitions' data.
+        let (path, path_is_relative) = if partition.path_is_relative {
+            (partition.path, true)
+        } else {
+            super::super::state_reader::stored_path(inner.reader.anchor.as_deref(), &partition.path)
+        };
+        inner
+            .commit(vec![Action::new(Kind::AddPartition(proto::AddPartition {
+                log_folder,
+                table_id: partition.table_id,
+                partition_id: id.clone(),
+                columns: partition.partition_columns,
+                values: partition.partition_values,
+                path,
+                path_is_relative,
+                record_count: partition.record_count,
+                size: partition.file_size_bytes,
+            }))])
+            .await?;
+        Ok(id)
     }
 }

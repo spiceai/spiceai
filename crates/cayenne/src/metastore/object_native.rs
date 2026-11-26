@@ -14,7 +14,7 @@ limitations under the License.
 */
 
 //! SQL-free catalog backed by conditional-write head logs: one for the name
-//! registry and one per dataset.
+//! registry, one per dataset, and optionally one per partition.
 
 use super::state_reader::DatasetStateReader;
 use crate::catalog::{CatalogError, CatalogResult};
@@ -36,6 +36,7 @@ mod registry;
 mod slot;
 mod transactions;
 mod unit;
+pub use cayenne_metastore_actions::proto::LogShape;
 pub use domain_catalog::OverwriteCommit;
 pub use registry::{ObjectNativeCatalog, TableDeletionHolds, dataset_log_at, new_dataset_folder};
 pub use unit::WriteUnits;
@@ -400,4 +401,38 @@ mod commit_outcome_message_tests {
             "The outcome of this change to dataset 'orders' (cayenne) is unknown: Spice could not confirm whether it was saved, so check whether its rows are visible before retrying it. The dataset accepts no change until it has read its state back, which it retries in the background. Cause: connection reset"
         );
     }
+}
+
+/// Explain why a dataset cannot be opened using the requested storage shape.
+fn log_shape_mismatch_message(dataset: &str, stored: proto::LogShape) -> String {
+    match stored {
+        proto::LogShape::Partition => format!(
+            "Dataset '{dataset}' (cayenne) was written by a Spice cluster, which keeps one log per partition, so a single Spice instance cannot open it. Run it in the cluster, or start it once with `acceleration.mode: file_create` to reload it from its source."
+        ),
+        proto::LogShape::Dataset => format!(
+            "Dataset '{dataset}' (cayenne) was written by a single Spice instance, which keeps every partition in one log, so a cluster's executors cannot each write their partitions. Run it outside the cluster, or start it once with `acceleration.mode: file_create` to reload it from its source."
+        ),
+    }
+}
+
+#[cfg(test)]
+mod shape_message_tests {
+    use super::*;
+    #[test]
+    fn object_native_shape_messages() {
+        assert_eq!(
+            log_shape_mismatch_message("orders", proto::LogShape::Partition),
+            "Dataset 'orders' (cayenne) was written by a Spice cluster, which keeps one log per partition, so a single Spice instance cannot open it. Run it in the cluster, or start it once with `acceleration.mode: file_create` to reload it from its source."
+        );
+        assert_eq!(
+            log_shape_mismatch_message("orders", proto::LogShape::Dataset),
+            "Dataset 'orders' (cayenne) was written by a single Spice instance, which keeps every partition in one log, so a cluster's executors cannot each write their partitions. Run it outside the cluster, or start it once with `acceleration.mode: file_create` to reload it from its source."
+        );
+    }
+}
+
+/// A participant's changes, built while its transaction reservation is held.
+pub(super) enum TransactionChanges<'a> {
+    Publications(Vec<crate::catalog::CatalogPublication<'a>>),
+    Overwrites(Vec<&'a OverwriteCommit<'a>>),
 }

@@ -339,7 +339,12 @@ impl Replay {
             1 => {
                 let reservation = handle.inner.reserve().await;
                 let footprint = handle
-                    .prepare(TXN, &[publication(&table, "txn", sequence)])
+                    .prepare(
+                        TXN,
+                        &super::super::TransactionChanges::Publications(vec![publication(
+                            &table, "txn", sequence,
+                        )]),
+                    )
                     .await;
                 drop(reservation);
                 self.participants[i].footprint = Some(footprint?);

@@ -65,7 +65,20 @@ impl MetadataCatalog for ObjectNativeCatalog {
                 let (domain, publications) = groups.remove(0);
                 domain.commit_publications(&publications).await
             }
-            _ => self.commit_across(groups).await,
+            _ => {
+                self.commit_across(
+                    groups
+                        .into_iter()
+                        .map(|(domain, publications)| {
+                            (
+                                domain,
+                                super::TransactionChanges::Publications(publications),
+                            )
+                        })
+                        .collect(),
+                )
+                .await
+            }
         }
     }
 
@@ -108,7 +121,8 @@ impl MetadataCatalog for ObjectNativeCatalog {
             // A create that names a folder whose deletion is pending keeps it.
             self.dropping.lock().remove(&folder);
         }
-        self.create_dataset(options).await
+        self.create_dataset(options, cayenne_metastore_actions::proto::LogShape::Dataset)
+            .await
     }
 
     async fn drop_table(&self, table_name: &str) -> CatalogResult<bool> {
@@ -161,7 +175,17 @@ impl MetadataCatalog for ObjectNativeCatalog {
     }
 
     async fn commit_pending_for(&self, table_id: &str) -> CatalogResult<()> {
-        self.for_table(table_id).commit_pending_for(table_id).await
+        let parent = self.for_table(table_id);
+        parent.commit_pending_for(table_id).await?;
+        for domain in self.domains() {
+            if domain
+                .folder
+                .starts_with(&format!("{}/partitions/", parent.folder))
+            {
+                domain.commit_pending().await?;
+            }
+        }
+        Ok(())
     }
 
     fn commits_source_positions(&self) -> bool {
@@ -533,9 +557,57 @@ impl MetadataCatalog for ObjectNativeCatalog {
     }
     async fn add_partition(&self, partition: PartitionMetadata) -> CatalogResult<String> {
         let domain = self.for_table(&partition.table_id);
-        let id = domain.add_partition(partition).await?;
-        // The partition's child table is created next, on its parent's log.
+        let (folder, child_name) = {
+            let inner = domain.inner.take().await;
+            let table = inner.table(&partition.table_id)?;
+            if table.log_shape == cayenne_metastore_actions::proto::LogShape::Partition as i32 {
+                let namespace = uuid::Uuid::parse_str(&partition.table_id).map_err(invalid)?;
+                let key = crate::metadata::composite_partition_key(&partition.partition_values);
+                // The ordered labels and length-prefixed key retain tuple
+                // boundaries in the UUID namespace's UTF-8 JSON name.
+                let identity =
+                    serde_json::to_vec(&(&partition.partition_columns, key)).map_err(invalid)?;
+                let id = uuid::Uuid::new_v5(&namespace, &identity);
+                let child = crate::partition_naming::partition_child_candidate_names(
+                    &table.name,
+                    &partition.partition_values,
+                )[0]
+                .clone();
+                (
+                    Some(format!("{}/partitions/{id}", domain.folder)),
+                    Some(child),
+                )
+            } else {
+                (None, None)
+            }
+        };
+        let partition_logs = folder.is_some();
+        // Only the partition-log shape creates a log here, so only it serializes
+        // with the catalog's other log creations; the dataset-log shape records
+        // its partition as it always has.
+        let _ddl = if partition_logs {
+            Some(self.ddl.lock().await)
+        } else {
+            None
+        };
+        if let (Some(folder), Some(child)) = (&folder, &child_name) {
+            self.check_partition_child_route(child, folder)?;
+        }
+        let id = domain.add_partition_with_folder(partition, folder).await?;
+        // Crash order: the registration (the `AddPartition` naming the log
+        // folder) commits on the dataset log, even inside a deferred scope,
+        // before the partition's head is created and so before any of its data
+        // can commit. A crash in between therefore never leaves a partition log
+        // the dataset log does not name: it leaves a registered partition whose
+        // log has no head, or no child table yet, and a writer's next open
+        // (`open_partition_logs`) creates both, empty.
+        if partition_logs {
+            domain.commit_pending().await?;
+        }
         self.refresh_routes(&domain).await;
+        if partition_logs {
+            self.open_partitions_of(&domain).await?;
+        }
         Ok(id)
     }
     async fn upsert_table_statistics(&self, stats: &TableStatistics) -> CatalogResult<()> {

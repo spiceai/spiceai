@@ -239,7 +239,8 @@ pub struct DeleteFile {
 /// corresponds to the i-th partition value.
 #[derive(Debug, Clone)]
 pub struct PartitionMetadata {
-    /// Unique identifier for this partition (`UUIDv7`)
+    /// Unique identifier for this partition (`UUIDv5` for object-native partition
+    /// logs, `UUIDv7` for shared logs).
     pub partition_id: String,
     /// Table this partition belongs to (`UUIDv7`)
     pub table_id: String,

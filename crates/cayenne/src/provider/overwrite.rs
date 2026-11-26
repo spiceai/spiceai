@@ -247,17 +247,13 @@ impl PreparedOverwrite {
         committed
     }
 
-    /// Record `prepared`, the overwrites of a partitioned table's partitions in
-    /// the object-native metastore, as one change of the dataset's log, which
-    /// holds every partition's overwrite: a change another task makes to the
-    /// dataset meanwhile commits all of them or none, never some partitions at
-    /// a new generation and the rest at the old one. Inside a deferred scope the
-    /// change waits for the scope's commit, as each overwrite's own would.
+    /// Record the partition overwrites atomically. A shared-log change buffers
+    /// inside a deferred scope; a cross-log change runs the intent protocol.
+    /// Callers must retain prepared files after any cross-log error, because a
+    /// decision may already have committed even if its acknowledgement was lost.
     ///
     /// # Errors
-    ///
-    /// Returns an error when an overwrite is invalid, the tables are on
-    /// different logs, or the change cannot be recorded.
+    /// Returns an error when an overwrite is invalid or its commit cannot be acknowledged.
     pub async fn apply_together(
         prepared: &[Self],
         catalog: &crate::metastore::object_native::ObjectNativeCatalog,

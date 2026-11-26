@@ -56,6 +56,10 @@ pub enum CatalogError {
         table_name: String,
     },
 
+    /// The requested dataset storage shape differs from its durable entry.
+    #[snafu(display("{message}"), visibility(pub(crate)))]
+    LogShapeMismatch { message: String },
+
     /// Invalid operation
     #[snafu(display("Invalid operation: {message} {source}"))]
     InvalidOperation {

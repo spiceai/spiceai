@@ -440,7 +440,7 @@ impl ObjectNativeCatalog {
     /// wait on each other.
     pub(super) async fn commit_across(
         &self,
-        mut groups: Vec<(Arc<Domain>, Vec<crate::catalog::CatalogPublication<'_>>)>,
+        mut groups: Vec<(Arc<Domain>, super::TransactionChanges<'_>)>,
     ) -> CatalogResult<()> {
         groups.sort_by(|(a, _), (b, _)| a.folder.cmp(&b.folder));
         let mut reservations = Vec::with_capacity(groups.len());
@@ -558,7 +558,7 @@ impl ObjectNativeCatalog {
         if folder.is_empty() {
             self.prefix.clone()
         } else {
-            self.datasets.clone().join(folder)
+            self.log_prefix(folder)
         }
     }
 
@@ -789,7 +789,7 @@ impl ObjectNativeCatalog {
     ) {
         let store = Arc::clone(&self.store);
         let data_store = self.data_store();
-        let prefix = self.datasets.clone().join(folder);
+        let prefix = self.log_prefix(folder);
         let grace = self.config.dropped_grace;
         let name = name.to_string();
         let folder = folder.to_string();
@@ -833,13 +833,23 @@ impl ObjectNativeCatalog {
             }
         });
     }
-    /// Commit `overwrites`, tables of one dataset (a partitioned table's
-    /// partitions), in one record of its log, which holds every one of them or
-    /// none: another task's change to the dataset cannot commit some of them
-    /// without the rest.
+    /// Whether all tables route to one log. Empty inputs share no commit work.
+    /// Partitioned overwrite callers use this to retain prepared files whenever
+    /// a cross-log attempt fails: its durable decision may already be a commit.
+    #[must_use]
+    pub fn tables_share_log<'a>(&self, tables: impl IntoIterator<Item = &'a str>) -> bool {
+        let mut tables = tables.into_iter();
+        let Some(first) = tables.next() else {
+            return true;
+        };
+        let domain = self.for_table(first);
+        tables.all(|id| Arc::ptr_eq(&domain, &self.for_table(id)))
+    }
+
+    /// Commit `overwrites` atomically: one record when the tables share a log,
+    /// otherwise the intent protocol across their logs.
     /// # Errors
-    /// Returns an error when the tables are on different logs, an overwrite is
-    /// invalid, or the record does not commit.
+    /// Returns an error when an overwrite is invalid or the transaction cannot commit.
     pub async fn commit_overwrites(
         &self,
         overwrites: &[super::OverwriteCommit<'_>],
@@ -852,9 +862,28 @@ impl ObjectNativeCatalog {
             .iter()
             .any(|overwrite| !Arc::ptr_eq(&self.for_table(overwrite.table_id), &domain))
         {
-            return Err(invalid(
-                "overwrites committed together must belong to one dataset",
-            ));
+            let mut groups: Vec<(Arc<Domain>, Vec<&super::OverwriteCommit<'_>>)> = Vec::new();
+            for overwrite in overwrites {
+                let domain = self.for_table(overwrite.table_id);
+                if let Some((_, entries)) = groups
+                    .iter_mut()
+                    .find(|(entry, _)| Arc::ptr_eq(entry, &domain))
+                {
+                    entries.push(overwrite);
+                } else {
+                    groups.push((domain, vec![overwrite]));
+                }
+            }
+            return self
+                .commit_across(
+                    groups
+                        .into_iter()
+                        .map(|(domain, entries)| {
+                            (domain, super::TransactionChanges::Overwrites(entries))
+                        })
+                        .collect(),
+                )
+                .await;
         }
         domain.commit_overwrites(overwrites).await
     }

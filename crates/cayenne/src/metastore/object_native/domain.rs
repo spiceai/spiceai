@@ -124,15 +124,26 @@ impl Domain {
     }
 
     /// This log's part of a transaction across datasets: commit its buffered
-    /// changes, then a `Prepare` holding the publications' actions. Returns the
+    /// changes, then a `Prepare` holding this participant's actions. Returns the
     /// footprint. The caller holds [`StateSlot::reserve`].
     pub(super) async fn prepare(
         &self,
         txn: &str,
-        publications: &[crate::catalog::CatalogPublication<'_>],
+        changes: &super::TransactionChanges<'_>,
     ) -> CatalogResult<Vec<String>> {
         let mut inner = self.inner.take_reserved().await;
-        let mut batch = inner.publication_actions(publications)?;
+        let mut batch = match changes {
+            super::TransactionChanges::Publications(publications) => {
+                inner.publication_actions(publications)?
+            }
+            super::TransactionChanges::Overwrites(overwrites) => {
+                let mut batch = Vec::new();
+                for overwrite in overwrites {
+                    batch.extend(super::domain_catalog::overwrite_actions(overwrite)?);
+                }
+                batch
+            }
+        };
         inner.stamp(&mut batch);
         let footprint: std::collections::BTreeSet<String> = batch
             .iter()
@@ -169,7 +180,7 @@ impl Domain {
 
     /// Every table on this log: its id, its name, and the names its partitions'
     /// child tables may take (empty for a table with no partitions), so a child
-    /// created later goes on its parent's log.
+    /// accepted when creating its registered children.
     pub(super) async fn tables(&self) -> Vec<(String, String, Vec<String>)> {
         self.inner
             .take()
@@ -179,6 +190,11 @@ impl Domain {
             .tables
             .iter()
             .map(|(id, table)| {
+                let accepted_names = if table.log_shape == proto::LogShape::Partition as i32 {
+                    1
+                } else {
+                    2
+                };
                 let children = table
                     .partitions
                     .values()
@@ -187,6 +203,8 @@ impl Domain {
                             &table.name,
                             &partition.values,
                         )
+                        .into_iter()
+                        .take(accepted_names)
                     })
                     .collect();
                 (id.clone(), table.name.clone(), children)
@@ -736,9 +754,20 @@ impl Domain {
 
     pub(crate) async fn create_identified(
         &self,
+        options: CreateTableOptions,
+        id: String,
+        snapshot: String,
+    ) -> CatalogResult<String> {
+        self.create_identified_with_shape(options, id, snapshot, proto::LogShape::Dataset)
+            .await
+    }
+
+    pub(super) async fn create_identified_with_shape(
+        &self,
         mut options: CreateTableOptions,
         id: String,
         snapshot: String,
+        shape: proto::LogShape,
     ) -> CatalogResult<String> {
         if !crate::metastore_layout::is_object_native_data_path(&options.base_path) {
             return Err(CatalogError::InvalidOperationNoSource {
@@ -791,6 +820,7 @@ impl Domain {
                 vortex_config_json,
                 current_snapshot_id: snapshot,
                 seq: 0,
+                log_shape: shape as i32,
             }))])
             .await?;
         Ok(id)
@@ -985,11 +1015,19 @@ impl Inner {
 }
 
 /// The `transactions/` folder beside the catalog a log at `prefix` belongs to:
-/// the registry's log is `<root>/catalog`, a dataset's `<root>/datasets/<folder>`.
+/// the registry's log is `<root>/catalog`, a dataset's `<root>/datasets/<folder>`,
+/// and a partition's `<root>/datasets/<folder>/partitions/<id>`.
 fn transactions_beside(prefix: &Path, registry: bool) -> Path {
     let mut parts: Vec<_> = prefix.parts().collect();
     parts.pop();
     if !registry {
+        if parts
+            .last()
+            .is_some_and(|part| part.as_ref() == "partitions")
+        {
+            parts.pop();
+            parts.pop();
+        }
         parts.pop();
     }
     Path::from_iter(parts).join("transactions")
