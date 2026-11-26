@@ -441,6 +441,25 @@ impl ObjectNativeCatalog {
         )
     }
 
+    /// Make partition data durable before accepting a position on its parent.
+    /// A failed or cancelled drain leaves no new parent position buffered for
+    /// an independent parent flush (registration or lease handover) to publish.
+    async fn position_domain(&self, key: &str) -> CatalogResult<Arc<Domain>> {
+        let domain = self.for_key(key);
+        self.flush_partitions_of(&domain).await?;
+        Ok(domain)
+    }
+
+    pub(super) async fn flush_partitions_of(&self, parent: &Arc<Domain>) -> CatalogResult<()> {
+        let prefix = format!("{}/partitions/", parent.folder);
+        for domain in self.partition_domains() {
+            if domain.folder.starts_with(&prefix) {
+                domain.commit_pending().await?;
+            }
+        }
+        Ok(())
+    }
+
     /// Every partition log this instance opened.
     pub(super) fn partition_domains(&self) -> Vec<Arc<Domain>> {
         self.routes.read().partitions.values().cloned().collect()
@@ -692,7 +711,8 @@ impl ObjectNativeCatalog {
         key: &str,
         counters: &[(String, i64)],
     ) -> CatalogResult<()> {
-        self.for_key(key)
+        self.position_domain(key)
+            .await?
             .set_sidecar_value_and_counters(key, ValueChange::Keep, counters)
             .await
     }
@@ -712,7 +732,8 @@ impl ObjectNativeCatalog {
             Some(Some(value)) => ValueChange::Set(value),
             Some(None) => ValueChange::Remove,
         };
-        self.for_key(key)
+        self.position_domain(key)
+            .await?
             .set_sidecar_value_and_counters(key, value, counters)
             .await
     }
@@ -722,7 +743,10 @@ impl ObjectNativeCatalog {
     /// # Errors
     /// Returns an error when the commit is not accepted.
     pub async fn set_sidecar_value(&self, key: &str, value: Option<Vec<u8>>) -> CatalogResult<()> {
-        self.for_key(key).set_sidecar_value(key, value).await
+        self.position_domain(key)
+            .await?
+            .set_sidecar_value(key, value)
+            .await
     }
 }
 
@@ -1164,8 +1188,9 @@ impl ObjectNativeCatalog {
 
     /// Recover registered partitions, completing an interrupted empty-log
     /// creation before partition discovery opens their child providers. A
-    /// dataset whose partition's table name another dataset already uses
-    /// cannot load, and is refused alone; every other dataset opens.
+    /// dataset whose partition cannot be read or whose partition's table name
+    /// another dataset already uses is refused alone; other datasets open.
+    /// Registry and shared transaction failures remain location-wide errors.
     pub(super) async fn open_partition_logs(&self) -> CatalogResult<()> {
         let parents: Vec<_> = self.routes.read().datasets.values().cloned().collect();
         for parent in parents {
@@ -1177,7 +1202,15 @@ impl ObjectNativeCatalog {
                         tracing::warn!("{message}");
                         self.unloadable.write().insert(name, message);
                     }
-                    Err(error) => return Err(error),
+                    Err(error) => {
+                        // The registry and parent log were already read. This
+                        // failure belongs to one dataset's partition history;
+                        // it does not prevent routing independent datasets.
+                        let message =
+                            super::partition_read_failed_message(&name, &error.to_string());
+                        tracing::warn!("{message}");
+                        self.unloadable.write().insert(name, message);
+                    }
                 }
             }
         }
@@ -1473,7 +1506,15 @@ impl ObjectNativeCatalog {
                 unit.release().await;
             }
         }
-        let gained: Vec<&Vec<String>> = wanted.difference(&previous).collect();
+        let gained: Vec<&Vec<String>> = wanted
+            .iter()
+            .filter(|values| {
+                !previous.contains(*values)
+                    || self
+                        .partition_domain(dataset, values)
+                        .is_none_or(|domain| !domain.data_writes.allows())
+            })
+            .collect();
         if gained.is_empty() {
             return Ok(());
         }

@@ -759,3 +759,123 @@ async fn catalog_with_legacy_registry_entry(fixture: &Fixture) -> ObjectNativeCa
     );
     fixture.reopen().await
 }
+
+/// A crash while a partition publication is in flight cannot leave its parent
+/// source position durable. Exercise both acknowledgement entry points.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_parent_position_never_precedes_its_partition_data() {
+    for local in [false, true] {
+        for all in [false, true] {
+            let fixture = Fixture::new(local, LogShape::Partition).await;
+            let child = fixture.child("east").await;
+            let head = fixture
+                .catalog
+                .partition_log("orders", &["east".into()])
+                .expect("partition log")
+                .join("head");
+            fixture
+                .faults
+                .arm(Op::Cas, move |path| path == &head, Fault::Hold);
+            let task = tokio::spawn({
+                let catalog = Arc::clone(&fixture.catalog);
+                let child = child.clone();
+                let parent = fixture.parent.clone();
+                async move {
+                    cayenne::catalog::with_deferred_commits(async {
+                        catalog
+                            .add_inlined_data(data(&child, &[7, 8]))
+                            .await
+                            .expect("stage rows");
+                        catalog
+                            .set_sidecar_value("pg/orders", Some(b"lsn-8".to_vec()))
+                            .await
+                            .expect("stage parent position");
+                        if all {
+                            catalog.commit_pending().await
+                        } else {
+                            catalog.commit_pending_for(&parent).await
+                        }
+                    })
+                    .await
+                }
+            });
+            let request =
+                tokio::time::timeout(Duration::from_secs(30), fixture.faults.wait_held(None))
+                    .await
+                    .expect("partition publication sent");
+            task.abort();
+            assert!(
+                task.await
+                    .expect_err("simulated process loss")
+                    .is_cancelled()
+            );
+            fixture.faults.clear_rules();
+            fixture
+                .faults
+                .drop_response(request)
+                .expect("discard response to stopped process");
+            // Registration flushes the parent independently of the failed child.
+            // It must not publish a position left behind by the cancelled call.
+            fixture.register("west").await;
+            let reopened = fixture.reopen().await;
+            let position = reopened
+                .sidecar_value("pg/orders")
+                .await
+                .expect("durable position");
+            assert_eq!(
+                rows(reopened, std::slice::from_ref(&child)).await,
+                Vec::<i64>::new(),
+                "local={local}, all={all}: unpublished partition rows"
+            );
+            assert_eq!(
+                position, None,
+                "local={local}, all={all}: source position must not precede rows"
+            );
+            let writer = fixture.reopen().await;
+            cayenne::catalog::with_deferred_commits(async {
+                writer
+                    .add_inlined_data(data(&child, &[7, 8]))
+                    .await
+                    .expect("restage rows");
+                writer
+                    .set_sidecar_value_and_counters(
+                        "pg/orders",
+                        Some(Some(b"lsn-8".to_vec())),
+                        &[("epoch".into(), 8)],
+                    )
+                    .await
+                    .expect("stage position after data");
+                writer
+                    .advance_sidecar_counters("pg/orders", &[("epoch".into(), 9)])
+                    .await
+                    .expect("advance counter after data");
+                if all {
+                    writer.commit_pending().await
+                } else {
+                    writer.commit_pending_for(&fixture.parent).await
+                }
+            })
+            .await
+            .expect("acknowledge rows and position");
+            let reopened = fixture.reopen().await;
+            assert_eq!(
+                reopened
+                    .sidecar_value("pg/orders")
+                    .await
+                    .expect("saved position"),
+                Some(b"lsn-8".to_vec())
+            );
+            assert_eq!(
+                reopened
+                    .sidecar_counters("pg/orders")
+                    .await
+                    .expect("saved counter"),
+                vec![("epoch".into(), 9)]
+            );
+            assert_eq!(
+                rows(reopened, std::slice::from_ref(&child)).await,
+                vec![7, 8]
+            );
+        }
+    }
+}

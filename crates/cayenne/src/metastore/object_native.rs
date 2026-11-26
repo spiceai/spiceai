@@ -474,6 +474,14 @@ pub(crate) fn partition_name_taken_message(dataset: &str, child: &str) -> String
     )
 }
 
+/// A dataset's partition history cannot be loaded, independently of other datasets.
+fn partition_read_failed_message(dataset: &str, cause: &str) -> String {
+    format!(
+        "{} failed to read its partition data, so this dataset cannot load; other datasets in this state location remain available. Check access to the dataset's storage and restore any missing or damaged files, then restart Spice. See: https://spiceai.org/docs/components/data-accelerators/cayenne. Cause: {cause}",
+        subject(dataset)
+    )
+}
+
 /// The refusal a replica gives a change: another instance writes the dataset.
 pub(crate) fn replica_change_message(dataset: &str) -> String {
     format!(

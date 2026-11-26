@@ -149,12 +149,28 @@ struct Instance {
 
 impl Instance {
     async fn start(location: &Location, identity: &'static str, lease: Duration) -> Self {
+        Self::start_with_log(
+            location,
+            identity,
+            lease,
+            object_store_occ::headlog::HeadLogConfig::default(),
+        )
+        .await
+    }
+
+    async fn start_with_log(
+        location: &Location,
+        identity: &'static str,
+        lease: Duration,
+        log: object_store_occ::headlog::HeadLogConfig,
+    ) -> Self {
         let requests = Arc::new(FaultStore::new(Arc::clone(&location.objects)));
         let catalog = ObjectNativeCatalog::open_or_create_at_with_config(
             Arc::clone(&requests) as Arc<dyn ObjectStore>,
             Path::from(crate::common::LOCATION_CATALOG),
             LOCATION,
             NativeCatalogConfig {
+                log,
                 access: Access::Leased(LeaseSettings {
                     duration: lease,
                     identity: Some(identity),
@@ -1246,5 +1262,324 @@ async fn an_idle_dataset_writer_follows_the_partitions_other_executors_register(
             writes_before,
             "local={local}: following sent no write of the dataset's head"
         );
+    }
+}
+
+/// An accepted write with a lost response must also replay registrations that
+/// overtake it, including when those registrations are checkpointed away.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_accepted_overtaken_write_preserves_registrations_through_checkpoint() {
+    for local in [false, true] {
+        let location = Location::new(local);
+        let config = object_store_occ::headlog::HeadLogConfig {
+            batch_max_records: 1,
+            ..object_store_occ::headlog::HeadLogConfig::default()
+        };
+        let a = Arc::new(Instance::start_with_log(&location, "a", LONG_LEASE, config).await);
+        a.create_empty().await;
+        let log = dataset_log(&location).await;
+        let head = log.clone().join("head");
+        let b = Instance::start_with_log(&location, "b", LONG_LEASE, config).await;
+        b.hold(&[EAST]).await.expect("B holds east");
+        let (request, task) = a
+            .hold_dataset_head_write(&head, {
+                let a = Arc::clone(&a);
+                async move {
+                    a.catalog
+                        .set_sidecar_value("pg/orders", Some(b"1".to_vec()))
+                        .await
+                }
+            })
+            .await;
+        a.requests.deliver(request).await.expect("A's write lands");
+        b.register(EAST)
+            .await
+            .expect("B registers east after A's commit");
+        b.commit(EAST, &[7, 8], None)
+            .await
+            .expect("B acknowledges rows");
+        let registration_commit =
+            object_store_occ::headlog::Reader::open(Arc::clone(&location.objects), log.clone())
+                .await
+                .expect("head")
+                .0
+                .state()
+                .head
+                .commit;
+        a.requests.clear_rules();
+        a.requests
+            .drop_response(request)
+            .expect("lose A's response");
+        task.await.expect("A task").expect("A resolves accepted");
+        let parent = a.catalog.get_table(DATASET).await.expect("parent").table_id;
+        assert_eq!(
+            a.catalog
+                .get_partitions(&parent)
+                .await
+                .expect("partitions")
+                .into_iter()
+                .map(|p| p.partition_values)
+                .collect::<Vec<_>>(),
+            vec![values(EAST)],
+            "local={local}: overtaking registration applied"
+        );
+        assert_eq!(
+            served(&location.committed().await, EAST).await.0,
+            vec![7, 8],
+            "rows before checkpoint"
+        );
+        for i in 0..4 {
+            a.catalog
+                .set_sidecar_value("pg/orders", Some(vec![i]))
+                .await
+                .expect("advance checkpoint");
+        }
+        let (reader, _) =
+            object_store_occ::headlog::Reader::open(Arc::clone(&location.objects), log)
+                .await
+                .expect("checkpointed head");
+        assert!(
+            reader.state().head.floor >= registration_commit,
+            "checkpoint covers registration"
+        );
+        let reopened = location.committed().await;
+        assert_eq!(
+            reopened
+                .get_partitions(&parent)
+                .await
+                .expect("reopened partitions")
+                .into_iter()
+                .map(|p| p.partition_values)
+                .collect::<Vec<_>>(),
+            vec![values(EAST)]
+        );
+        assert_eq!(served(&reopened, EAST).await.0, vec![7, 8]);
+    }
+}
+
+/// An unchanged assignment retries a partition whose first head creation
+/// failed before it could join a lease renewal unit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_identical_assignment_retries_a_partition_without_a_joined_writer() {
+    for local in [false, true] {
+        let location = Location::new(local);
+        let a = Instance::start(&location, "a", LONG_LEASE).await;
+        a.create(&[]).await;
+        let b = Instance::start(&location, "b", LONG_LEASE).await;
+        let head = location.partition_log(WEST).await.join("head");
+        b.requests.arm(
+            Op::Create,
+            {
+                let head = head.clone();
+                move |path| path == &head
+            },
+            Fault::Fail,
+        );
+        let error = b
+            .hold(&[WEST])
+            .await
+            .expect_err("initial head creation fails");
+        assert!(
+            matches!(
+                error,
+                cayenne::CatalogError::InvalidOperationNoSource { .. }
+            ),
+            "{error}"
+        );
+        assert_eq!(
+            b.requests
+                .blocked()
+                .iter()
+                .map(|(path, _, _)| path.clone())
+                .collect::<Vec<_>>(),
+            vec![head.clone()]
+        );
+        assert_eq!(
+            b.catalog
+                .partition_writer_watch(DATASET, &values(WEST))
+                .map(|watch| *watch.borrow()),
+            None,
+            "no joined domain"
+        );
+        b.requests.clear_rules();
+        b.hold(&[WEST])
+            .await
+            .expect("retry the identical assignment");
+        assert_eq!(
+            b.catalog
+                .partition_writer_watch(DATASET, &values(WEST))
+                .map(|watch| *watch.borrow()),
+            Some(true),
+            "local={local}: repeated assignment must create and join writer"
+        );
+        b.commit(WEST, &[7, 8], Some("lsn-8"))
+            .await
+            .expect("write after retry");
+        assert_eq!(
+            served(&location.committed().await, WEST).await,
+            (vec![7, 8], Some("lsn-8".into()))
+        );
+    }
+}
+
+/// An unreadable partition belongs to its dataset, while an unreadable registry
+/// prevents opening the location. Healthy datasets retain their exact rows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dataset_with_an_unreadable_partition_fails_alone() {
+    for local in [false, true] {
+        for damage in ["read", "decode", "missing"] {
+            for access in [Access::Replica, Access::Writer] {
+                let location = Location::new(local);
+                let config = object_store_occ::headlog::HeadLogConfig {
+                    batch_max_records: 1,
+                    ..object_store_occ::headlog::HeadLogConfig::default()
+                };
+                let a = Instance::start_with_log(&location, "a", LONG_LEASE, config).await;
+                a.create(&[EAST, WEST]).await;
+                a.commit(EAST, &[7, 8], None)
+                    .await
+                    .expect("acknowledged partition rows");
+                a.commit(EAST, &[9], None)
+                    .await
+                    .expect("publish checkpoint floor");
+                let healthy = a
+                    .catalog
+                    .create_table(options("healthy", false))
+                    .await
+                    .expect("healthy dataset");
+                let sequence = a
+                    .catalog
+                    .reserve_sequence_numbers(&healthy, 1)
+                    .await
+                    .expect("sequence");
+                let inline = data(&healthy, &[99, 100], sequence);
+                let expected = inline.data_ipc.clone();
+                a.catalog
+                    .add_inlined_data(inline)
+                    .await
+                    .expect("acknowledged healthy rows");
+                a.catalog.release_writer_leases().await;
+                let log = location.partition_log(EAST).await;
+                let head = log.clone().join("head");
+                let faults = Arc::new(FaultStore::new(Arc::clone(&location.objects)));
+                match damage {
+                    "read" => faults.fail_while(Op::Get, {
+                        let head = head.clone();
+                        move |path| path == &head
+                    }),
+                    "decode" => {
+                        location
+                            .objects
+                            .put(&head, vec![255].into())
+                            .await
+                            .expect("corrupt partition head");
+                    }
+                    "missing" => {
+                        let (reader, _) = object_store_occ::headlog::Reader::open(
+                            Arc::clone(&location.objects),
+                            log.clone(),
+                        )
+                        .await
+                        .expect("committed log");
+                        let floor = reader.state().head.floor;
+                        assert!(floor > 0, "the log references a checkpoint");
+                        let checkpoint = location
+                            .objects
+                            .list(Some(&log))
+                            .try_collect::<Vec<_>>()
+                            .await
+                            .expect("objects")
+                            .into_iter()
+                            .find(|meta| {
+                                meta.location.as_ref().contains("/checkpoints/")
+                                    && meta.location.as_ref().ends_with(&format!("{floor:020}"))
+                            })
+                            .expect("referenced checkpoint");
+                        location
+                            .objects
+                            .delete(&checkpoint.location)
+                            .await
+                            .expect("remove referenced checkpoint");
+                    }
+                    _ => unreachable!(),
+                }
+                let cause = object_store_occ::headlog::Reader::open(
+                    Arc::clone(&faults) as Arc<dyn ObjectStore>,
+                    log,
+                )
+                .await
+                .expect_err("targeted partition read fails")
+                .to_string();
+                let result = ObjectNativeCatalog::open_or_create_at_with_config(
+                    Arc::clone(&faults) as Arc<dyn ObjectStore>,
+                    Path::from(crate::common::LOCATION_CATALOG),
+                    LOCATION,
+                    NativeCatalogConfig {
+                        access,
+                        log: config,
+                        ..NativeCatalogConfig::default()
+                    },
+                )
+                .await;
+                let catalog = result.unwrap_or_else(|error| {
+                    panic!("local={local}, damage={damage}: healthy dataset must open: {error}")
+                });
+                let error = catalog
+                    .create_table_with_log_shape(options(DATASET, true), LogShape::Partition)
+                    .await
+                    .expect_err("damaged dataset refused");
+                let message = match error {
+                    cayenne::CatalogError::InvalidOperationNoSource { message } => message,
+                    other => panic!("unexpected dataset error: {other}"),
+                };
+                assert_eq!(
+                    message,
+                    format!(
+                        "Dataset 'orders' (cayenne) failed to read its partition data, so this dataset cannot load; other datasets in this state location remain available. Check access to the dataset's storage and restore any missing or damaged files, then restart Spice. See: https://spiceai.org/docs/components/data-accelerators/cayenne. Cause: Invalid operation: {cause}"
+                    )
+                );
+                assert_eq!(
+                    catalog
+                        .create_table(options("healthy", false))
+                        .await
+                        .expect("healthy opens"),
+                    healthy
+                );
+                assert_eq!(
+                    catalog
+                        .get_inlined_data(&healthy)
+                        .await
+                        .expect("healthy rows")
+                        .into_iter()
+                        .map(|row| row.data_ipc)
+                        .collect::<Vec<_>>(),
+                    vec![expected]
+                );
+
+                // Unlike a partition, the registry identifies every dataset.
+                faults.clear_rules();
+                let registry_head = Path::from(crate::common::LOCATION_CATALOG).join("head");
+                faults.fail_while(Op::Get, move |path| path == &registry_head);
+                let error = ObjectNativeCatalog::open_or_create_at_with_config(
+                    faults as Arc<dyn ObjectStore>,
+                    Path::from(crate::common::LOCATION_CATALOG),
+                    LOCATION,
+                    NativeCatalogConfig {
+                        access,
+                        ..NativeCatalogConfig::default()
+                    },
+                )
+                .await
+                .err()
+                .expect("unreadable registry fails location");
+                assert!(
+                    matches!(
+                        error,
+                        cayenne::CatalogError::InvalidOperationNoSource { .. }
+                    ),
+                    "{error}"
+                );
+            }
+        }
     }
 }

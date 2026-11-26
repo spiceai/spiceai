@@ -38,9 +38,16 @@ impl MetadataCatalog for ObjectNativeCatalog {
     }
 
     async fn commit_pending(&self) -> CatalogResult<()> {
-        self.on_every_log(|domain| async move { domain.commit_pending().await })
-            .await
-            .map(|_| ())
+        // Parent source positions cannot publish before their partition data.
+        for domain in self.partition_domains() {
+            domain.commit_pending().await?;
+        }
+        for domain in self.domains() {
+            if super::views::dataset_folder_of(&domain.folder).is_none() {
+                domain.commit_pending().await?;
+            }
+        }
+        Ok(())
     }
 
     async fn commit_publications(
@@ -192,15 +199,8 @@ impl MetadataCatalog for ObjectNativeCatalog {
 
     async fn commit_pending_for(&self, table_id: &str) -> CatalogResult<()> {
         let parent = self.for_table(table_id);
+        self.flush_partitions_of(&parent).await?;
         parent.commit_pending_for(table_id).await?;
-        for domain in self.domains() {
-            if domain
-                .folder
-                .starts_with(&format!("{}/partitions/", parent.folder))
-            {
-                domain.commit_pending().await?;
-            }
-        }
         Ok(())
     }
 

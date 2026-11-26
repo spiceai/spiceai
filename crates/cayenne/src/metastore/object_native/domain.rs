@@ -1513,7 +1513,7 @@ impl Inner {
     }
 
     /// Apply the records [`Self::follow_appended`] read, in commit order.
-    fn take_appended(
+    pub(super) fn take_appended(
         &mut self,
         entries: Vec<object_store_occ::headlog::RecordWithCommit>,
     ) -> CatalogResult<()> {

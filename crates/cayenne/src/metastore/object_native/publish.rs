@@ -201,8 +201,16 @@ impl Inner {
         };
         match outcome {
             Outcome::Accepted { commit } => {
-                self.stop = None;
                 self.since_floor.push((commit, vec![record]));
+                // Resolution can adopt a head beyond our accepted record. Replay
+                // that suffix before using the head as a base or checkpointing it.
+                let entries = self
+                    .writer()?
+                    .records_after(commit)
+                    .await
+                    .map_err(invalid)?;
+                self.take_appended(entries)?;
+                self.stop = None;
                 // The commit is acknowledged whatever happens to the checkpoint: a
                 // failed one leaves the batch index to grow until a later one lands.
                 if let Err(error) = self.maybe_checkpoint().await {
