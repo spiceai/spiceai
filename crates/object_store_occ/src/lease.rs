@@ -327,6 +327,62 @@ pub fn plan(
     }
 }
 
+/// Which of [`Lease`]'s claims on a lease a holder makes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Claim {
+    /// [`Lease::acquire`]: follow [`plan`].
+    Acquire,
+    /// [`Lease::take_over`]: take the lease whoever holds it.
+    TakeOver,
+    /// [`Lease::renew`]: renew a lease this holder holds, nothing else.
+    Renew,
+}
+
+impl Claim {
+    /// What this claim does with the lease [`plan`] decided on.
+    fn adjust(
+        self,
+        planned: Plan,
+        observed: Option<&ObservedLease>,
+        unchanged_for: Duration,
+        duration: Duration,
+    ) -> Plan {
+        match (self, planned) {
+            (Self::Acquire, planned)
+            | (Self::TakeOver, planned @ (Plan::Create | Plan::TakeOver { .. }))
+            | (Self::Renew, planned @ (Plan::Renew { .. } | Plan::Standby { .. })) => planned,
+            (Self::TakeOver, Plan::Renew { version, record }) => Plan::TakeOver {
+                version,
+                holder: Some(record.holder_identity),
+                unrenewed_for: unchanged_for,
+                previous_generation: record.generation,
+            },
+            (Self::TakeOver, Plan::Standby { .. }) => match observed {
+                Some(observed) => Plan::TakeOver {
+                    version: observed.version.clone(),
+                    holder: observed
+                        .record
+                        .as_ref()
+                        .map(|record| record.holder_identity.clone()),
+                    unrenewed_for: unchanged_for,
+                    previous_generation: observed.record.as_ref().map_or(0, |r| r.generation),
+                },
+                None => Plan::Create,
+            },
+            (Self::Renew, Plan::Create) => Plan::Standby {
+                holder: None,
+                lease_duration: duration,
+            },
+            (Self::Renew, Plan::TakeOver { holder, .. }) => Plan::Standby {
+                holder,
+                lease_duration: observed
+                    .and_then(|observed| observed.record.as_ref())
+                    .map_or(duration, LeaseRecord::lease_duration),
+            },
+        }
+    }
+}
+
 /// What [`Lease::acquire`] found this holder may do.
 #[derive(Debug, PartialEq)]
 pub enum Role {
@@ -522,6 +578,76 @@ impl Lease {
         F: Fn(u64) -> Fut,
         Fut: Future<Output = Result<u64, E>>,
     {
+        self.claim(io, path, policy, next_generation, Claim::Acquire)
+            .await
+    }
+
+    /// Takes the lease at `path` over at the next generation whoever holds
+    /// it, live or not, by a conditional write on the version read: the
+    /// holder is told it no longer writes at its next renewal, and the state
+    /// the lease guards fences its writes from the takeover on. For an
+    /// instance an assignment names as the writer, which does not wait for
+    /// the previous holder to stop. Creates the lease when there is none. A
+    /// conflicting write makes it read the lease again and take that over.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LeaseError`] when a read or write fails, or when
+    /// `next_generation` does.
+    pub async fn take_over<I, E, F, Fut>(
+        &self,
+        io: &I,
+        path: &Path,
+        policy: &ConflictRetry,
+        next_generation: F,
+    ) -> Result<Role, LeaseError<E>>
+    where
+        I: LeaseIo + ?Sized,
+        F: Fn(u64) -> Fut,
+        Fut: Future<Output = Result<u64, E>>,
+    {
+        self.claim(io, path, policy, next_generation, Claim::TakeOver)
+            .await
+    }
+
+    /// Renews the lease at `path` when it is held under this holder's
+    /// identity, and otherwise stands by: it never creates the lease, nor takes
+    /// it over, even once it lapses. For an instance that holds the lease only
+    /// while an assignment names it, so an instance whose lease another took
+    /// over stops writing rather than take it back.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LeaseError`] when a read or write fails.
+    pub async fn renew<I: LeaseIo + ?Sized>(
+        &self,
+        io: &I,
+        path: &Path,
+        policy: &ConflictRetry,
+    ) -> Result<Role, LeaseError<std::convert::Infallible>> {
+        self.claim(
+            io,
+            path,
+            policy,
+            |previous| async move { Ok(next_generation(previous)) },
+            Claim::Renew,
+        )
+        .await
+    }
+
+    async fn claim<I, E, F, Fut>(
+        &self,
+        io: &I,
+        path: &Path,
+        policy: &ConflictRetry,
+        next_generation: F,
+        claim: Claim,
+    ) -> Result<Role, LeaseError<E>>
+    where
+        I: LeaseIo + ?Sized,
+        F: Fn(u64) -> Fut,
+        Fut: Future<Output = Result<u64, E>>,
+    {
         // The lease as this holder last tried to write it, when the store
         // refused the write.
         let refused: Mutex<Option<(LeaseRecord, Acquired)>> = Mutex::new(None);
@@ -551,57 +677,59 @@ impl Lease {
 
             let unchanged_for = self.unchanged_for(observed.as_ref(), read_at);
             let now_ms = self.next_renew_time_ms();
-            let (expected, record, acquired) = match plan(
+            let planned = plan(
                 observed.as_ref(),
                 &self.holder,
                 self.duration,
                 unchanged_for,
-            ) {
-                Plan::Standby {
-                    holder,
-                    lease_duration,
-                } => {
-                    return Ok(Attempt::Done(Role::Standby {
+            );
+            let (expected, record, acquired) =
+                match claim.adjust(planned, observed.as_ref(), unchanged_for, self.duration) {
+                    Plan::Standby {
                         holder,
                         lease_duration,
-                    }));
-                }
-                Plan::Create => (
-                    Expected::Absent,
-                    self.record(
-                        next_generation(0).await.map_err(LeaseError::Generation)?,
-                        now_ms,
-                        now_ms,
+                    } => {
+                        return Ok(Attempt::Done(Role::Standby {
+                            holder,
+                            lease_duration,
+                        }));
+                    }
+                    Plan::Create => (
+                        Expected::Absent,
+                        self.record(
+                            next_generation(0).await.map_err(LeaseError::Generation)?,
+                            now_ms,
+                            now_ms,
+                        ),
+                        Acquired::Created,
                     ),
-                    Acquired::Created,
-                ),
-                Plan::Renew { version, record } => (
-                    Expected::Version(version),
-                    self.record(record.generation, record.acquire_time_ms, now_ms),
-                    Acquired::Renewed {
-                        by_other_process: record.holder_process != self.holder.process(),
-                    },
-                ),
-                Plan::TakeOver {
-                    version,
-                    holder,
-                    unrenewed_for,
-                    previous_generation,
-                } => (
-                    Expected::Version(version),
-                    self.record(
-                        next_generation(previous_generation)
-                            .await
-                            .map_err(LeaseError::Generation)?,
-                        now_ms,
-                        now_ms,
+                    Plan::Renew { version, record } => (
+                        Expected::Version(version),
+                        self.record(record.generation, record.acquire_time_ms, now_ms),
+                        Acquired::Renewed {
+                            by_other_process: record.holder_process != self.holder.process(),
+                        },
                     ),
-                    Acquired::TookOver {
+                    Plan::TakeOver {
+                        version,
                         holder,
                         unrenewed_for,
-                    },
-                ),
-            };
+                        previous_generation,
+                    } => (
+                        Expected::Version(version),
+                        self.record(
+                            next_generation(previous_generation)
+                                .await
+                                .map_err(LeaseError::Generation)?,
+                            now_ms,
+                            now_ms,
+                        ),
+                        Acquired::TookOver {
+                            holder,
+                            unrenewed_for,
+                        },
+                    ),
+                };
 
             let body =
                 serde_json::to_vec_pretty(&record).map_err(|source| LeaseError::Serialize {
@@ -1454,6 +1582,110 @@ mod tests {
                 acquired: Acquired::TookOver { .. }
             }
         ));
+    }
+
+    #[tokio::test]
+    async fn a_take_over_takes_a_live_lease_at_the_next_generation() {
+        let store = memory();
+        let a = Lease::new(holder("a"), Duration::from_secs(60));
+        let b = Lease::new(holder("b"), Duration::from_secs(60));
+        acquire(&a, &store).await;
+        // Live: an acquire leaves it to its holder, a take-over does not.
+        assert!(matches!(acquire(&b, &store).await, Role::Standby { .. }));
+        let taken = b
+            .take_over(store.as_ref(), &path(), &fast(), after)
+            .await
+            .expect("take over");
+        assert!(
+            matches!(
+                &taken,
+                Role::Holder {
+                    generation: 2,
+                    acquired: Acquired::TookOver { holder: Some(holder), .. },
+                } if holder == "a"
+            ),
+            "{taken:?}"
+        );
+        let taken = stored(&store).await;
+        assert_eq!((taken.holder_identity.as_str(), taken.generation), ("b", 2));
+        // The former holder's next renewal finds the new holder.
+        assert_eq!(
+            a.renew(store.as_ref(), &path(), &fast())
+                .await
+                .expect("renew"),
+            Role::Standby {
+                holder: Some("b".to_string()),
+                lease_duration: Duration::from_secs(60),
+            }
+        );
+        assert_eq!(stored(&store).await, taken, "a standby writes nothing");
+        // A take-over of a lease this holder holds moves it to a new generation.
+        assert!(matches!(
+            b.take_over(store.as_ref(), &path(), &fast(), after)
+                .await
+                .expect("take over"),
+            Role::Holder { generation: 3, .. }
+        ));
+        // On an absent lease, a take-over creates it.
+        let other = Path::from("leases/other.json");
+        assert_eq!(
+            a.take_over(store.as_ref(), &other, &fast(), after)
+                .await
+                .expect("create"),
+            Role::Holder {
+                generation: 1,
+                acquired: Acquired::Created,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn a_renewal_never_creates_or_takes_over_a_lease() {
+        let store = memory();
+        let a = Lease::new(holder("a"), Duration::from_secs(30));
+        let b = Lease::new(holder("b"), Duration::from_secs(30));
+        assert_eq!(
+            b.renew(store.as_ref(), &path(), &fast())
+                .await
+                .expect("renew"),
+            Role::Standby {
+                holder: None,
+                lease_duration: Duration::from_secs(30),
+            }
+        );
+        assert!(
+            matches!(
+                store.head(&path()).await,
+                Err(object_store::Error::NotFound { .. })
+            ),
+            "a renewal created no lease"
+        );
+        acquire(&a, &store).await;
+        assert_eq!(
+            a.renew(store.as_ref(), &path(), &fast())
+                .await
+                .expect("renew"),
+            Role::Holder {
+                generation: 1,
+                acquired: Acquired::Renewed {
+                    by_other_process: false
+                },
+            }
+        );
+        // Released, the lease lapses at once: an acquire takes it, a renewal
+        // of another instance does not.
+        assert!(a.release(store.as_ref(), &path()).await.expect("release"));
+        let released = stored(&store).await;
+        assert_eq!(
+            b.renew(store.as_ref(), &path(), &fast())
+                .await
+                .expect("renew"),
+            Role::Standby {
+                holder: Some("a".to_string()),
+                lease_duration: Duration::ZERO,
+            }
+        );
+        assert_eq!(stored(&store).await, released, "a standby writes nothing");
     }
 
     #[tokio::test]
