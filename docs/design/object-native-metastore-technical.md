@@ -355,7 +355,7 @@ replay, and the old writer's unacknowledged buffer is discarded.
   After the holder fails, some instance is ingesting again within the lease
   duration.
 
-Model: `partition-writers`, `partition-writers-exhaust`, `partition-writers-no-unit-generation`, `partition-writers-takeover-raises-head-lease`; single-writer and standby checks: `commit-no-lease`, `commits-commit*`; standbys: `standby`, `standby-three`, `standby-early-safety` (early acquisition stays safe), `standby-no-generation` (fencing by the lease object alone accepts a stale commit), `standby-early-acquire`, `standby-no-renew`.
+Model: one log per partition: `partition-logs`, `partition-logs-exhaust`, `partition-logs-no-generation-check` (a partition log that ignores generations accepts the old owner's commit), `partition-logs-one-lease` (one lease for every partition log fences Q's owner on P's takeover); one shared head: `partition-writers`, `partition-writers-exhaust`, `partition-writers-no-unit-generation`, `partition-writers-takeover-raises-head-lease`; single-writer and standby checks: `commit-no-lease`, `commits-commit*`; standbys: `standby`, `standby-three`, `standby-early-safety` (early acquisition stays safe), `standby-no-generation` (fencing by the lease object alone accepts a stale commit), `standby-early-acquire`, `standby-no-renew`.
 
 ## Readers
 
@@ -1816,7 +1816,7 @@ routes a dataset's commits through one committer. More throughput per dataset is
 the "several logs per dataset" future work. Footprints count against the head
 budget. Readers in other processes poll at the dataset's freshness interval.
 
-Model: `partition-writers`, `partition-writers-exhaust` (bounded partition writers, takeover, replica reads and one remote maintainer); `partition-writers-retry-without-reading-winner` (winner inspection is not required in this disjoint-write graph with apply-time guards retained), `partition-writers-dataset-seq-rule`, `partition-writers-position-separate-commit`.
+Model: one log per partition: `partition-logs`, `partition-logs-exhaust` (partition writers on their own logs, takeover, crash, unknown outcomes, one cross-partition transaction and a replica that resolves it); `partition-logs-position-separate-commit` (a position committed apart from its data is redelivered), `partition-logs-txn-without-intent`, `partition-logs-reader-ignores-intents`, `partition-logs-reader-without-closure` (each shows a committed cross-partition transaction in one partition only); the rejected shared head: `partition-writers`, `partition-writers-exhaust` (bounded partition writers, takeover, replica reads and one remote maintainer); `partition-writers-retry-without-reading-winner` (winner inspection is not required in this disjoint-write graph with apply-time guards retained), `partition-writers-dataset-seq-rule`, `partition-writers-position-separate-commit`.
 
 ```mermaid
 flowchart LR
