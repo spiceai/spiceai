@@ -14,6 +14,7 @@ pub fn state_as_record(s: &TableState, table_id: &str) -> Record {
     let mut actions = vec![Action::new(Kind::CreateTable(p::CreateTable {
         table_id: t(),
         name: s.name.clone(),
+        log_shape: s.log_shape,
         path: s.path.clone(),
         path_is_relative: s.path_is_relative,
         schema: s.schema.clone(),
@@ -135,6 +136,7 @@ pub fn state_as_record(s: &TableState, table_id: &str) -> Record {
         actions.push(Action::new(Kind::AddPartition(p::AddPartition {
             table_id: t(),
             partition_id: id.clone(),
+            log_folder: part.log_folder.clone(),
             columns: part.columns.clone(),
             values: part.values.clone(),
             path: part.path.clone(),
@@ -271,6 +273,7 @@ mod tests {
         s.partitions.insert(
             "p".into(),
             Partition {
+                log_folder: Some("orders/partitions/p".into()),
                 columns: vec!["id".into()],
                 values: vec!["1".into()],
                 path: "p".into(),
@@ -279,6 +282,7 @@ mod tests {
                 size: 2,
             },
         );
+        s.log_shape = p::LogShape::Partition as i32;
         let mut rebuilt = DatasetState::default();
         rebuilt
             .apply(&state_as_record(&s, "id"))

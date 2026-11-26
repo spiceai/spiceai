@@ -139,6 +139,19 @@ pub enum Select {
     AllExcept = 2,
 }
 
+/// The logs used by a dataset. Zero preserves the layout of existing records.
+/// `Dataset` must stay the first variant and zero: prost decodes an absent
+/// field as the first variant, so every record written before this field
+/// existed reads as the one-log shape.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, prost::Enumeration)]
+#[repr(i32)]
+pub enum LogShape {
+    /// All children share the dataset log.
+    Dataset = 0,
+    /// Each partition has its own log.
+    Partition = 1,
+}
+
 #[derive(Clone, PartialEq, Eq, prost::Message)]
 pub struct CreateTable {
     #[prost(string, tag = "1")]
@@ -164,6 +177,8 @@ pub struct CreateTable {
     #[prost(int64, tag = "11")]
     pub seq: i64,
     // Tag 12 is reserved.
+    #[prost(enumeration = "LogShape", tag = "13")]
+    pub log_shape: i32,
 }
 
 #[derive(Clone, PartialEq, Eq, prost::Message)]
@@ -437,6 +452,9 @@ pub struct ClearInsertRecords {
 
 #[derive(Clone, PartialEq, Eq, prost::Message)]
 pub struct AddPartition {
+    /// Folder relative to `datasets/`; absent for the dataset-log shape.
+    #[prost(string, optional, tag = "9")]
+    pub log_folder: Option<String>,
     #[prost(string, tag = "1")]
     pub table_id: String,
     #[prost(string, tag = "2")]

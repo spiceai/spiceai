@@ -79,6 +79,7 @@ pub struct InlinedDel {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Partition {
+    pub log_folder: Option<String>,
     pub columns: Vec<String>,
     pub values: Vec<String>,
     pub path: String,
@@ -90,6 +91,7 @@ pub struct Partition {
 /// Everything the SQL metastore holds for one table.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct TableState {
+    pub log_shape: i32,
     pub name: String,
     pub path: String,
     pub path_is_relative: bool,
@@ -448,6 +450,14 @@ impl DatasetState {
         match kind {
             Kind::CreateTable(a) => {
                 ensure!(
+                    crate::proto::LogShape::try_from(a.log_shape).is_ok(),
+                    GuardSnafu {
+                        action: name,
+                        table_id: a.table_id.clone(),
+                        guard: format!("known log shape, found {}", a.log_shape),
+                    }
+                );
+                ensure!(
                     !self.tables.contains_key(&a.table_id)
                         && !self.tables.values().any(|t| t.name == a.name),
                     GuardSnafu {
@@ -461,6 +471,7 @@ impl DatasetState {
                     a.table_id.clone(),
                     TableState {
                         name: a.name.clone(),
+                        log_shape: a.log_shape,
                         path: a.path.clone(),
                         path_is_relative: a.path_is_relative,
                         schema: a.schema.clone(),
@@ -803,6 +814,7 @@ impl DatasetState {
                 table.partitions.insert(
                     a.partition_id.clone(),
                     Partition {
+                        log_folder: a.log_folder.clone(),
                         columns: a.columns.clone(),
                         values: a.values.clone(),
                         path: a.path.clone(),
@@ -1590,5 +1602,121 @@ mod tests {
             refused > 5_000 && accepted > 5_000,
             "refused {refused}, accepted {accepted}"
         );
+    }
+
+    /// The `CreateTable` and `AddPartition` wire format written before the log
+    /// shape and the partition log folder existed, copied from that format.
+    mod previous_format {
+        #[derive(Clone, PartialEq, prost::Message)]
+        pub struct CreateTable {
+            #[prost(string, tag = "1")]
+            pub table_id: String,
+            #[prost(string, tag = "2")]
+            pub name: String,
+            #[prost(string, tag = "3")]
+            pub path: String,
+            #[prost(bool, tag = "4")]
+            pub path_is_relative: bool,
+            #[prost(string, optional, tag = "8")]
+            pub partition_column: Option<String>,
+            #[prost(string, tag = "10")]
+            pub current_snapshot_id: String,
+            #[prost(int64, tag = "11")]
+            pub seq: i64,
+        }
+        #[derive(Clone, PartialEq, prost::Message)]
+        pub struct AddPartition {
+            #[prost(string, tag = "1")]
+            pub table_id: String,
+            #[prost(string, tag = "2")]
+            pub partition_id: String,
+            #[prost(string, repeated, tag = "3")]
+            pub columns: Vec<String>,
+            #[prost(string, repeated, tag = "4")]
+            pub values: Vec<String>,
+            #[prost(string, tag = "5")]
+            pub path: String,
+            #[prost(bool, tag = "6")]
+            pub path_is_relative: bool,
+            #[prost(int64, tag = "7")]
+            pub record_count: i64,
+            #[prost(int64, tag = "8")]
+            pub size: i64,
+        }
+        #[derive(Clone, PartialEq, prost::Oneof)]
+        pub enum Kind {
+            #[prost(message, tag = "1")]
+            CreateTable(CreateTable),
+            #[prost(message, tag = "34")]
+            AddPartition(AddPartition),
+        }
+        #[derive(Clone, PartialEq, prost::Message)]
+        pub struct Action {
+            #[prost(oneof = "Kind", tags = "1, 34")]
+            pub kind: Option<Kind>,
+        }
+        #[derive(Clone, PartialEq, prost::Message)]
+        pub struct Record {
+            #[prost(message, repeated, tag = "1")]
+            pub actions: Vec<Action>,
+        }
+    }
+
+    /// A log written before the shape field existed decodes as the one-log shape
+    /// with no partition log folder, and a one-log writer still writes exactly
+    /// the bytes the previous format wrote.
+    #[test]
+    fn a_record_in_the_previous_format_decodes_as_the_dataset_log_shape() {
+        use prost::Message;
+        let previous = previous_format::Record {
+            actions: vec![
+                previous_format::Action {
+                    kind: Some(previous_format::Kind::CreateTable(
+                        previous_format::CreateTable {
+                            table_id: "t".into(),
+                            name: "orders".into(),
+                            path: "datasets/orders/data".into(),
+                            path_is_relative: true,
+                            partition_column: Some("region".into()),
+                            current_snapshot_id: "s".into(),
+                            seq: 0,
+                        },
+                    )),
+                },
+                previous_format::Action {
+                    kind: Some(previous_format::Kind::AddPartition(
+                        previous_format::AddPartition {
+                            table_id: "t".into(),
+                            partition_id: "p".into(),
+                            columns: vec!["region".into()],
+                            values: vec!["east".into()],
+                            path: "datasets/orders/data".into(),
+                            path_is_relative: true,
+                            record_count: 0,
+                            size: 0,
+                        },
+                    )),
+                },
+            ],
+        }
+        .encode_to_vec();
+        let decoded = Record::decode(previous.as_slice()).expect("decode the previous format");
+        let Some(Kind::CreateTable(create)) = &decoded.actions[0].kind else {
+            panic!("first action is CreateTable: {decoded:?}");
+        };
+        assert_eq!(
+            crate::proto::LogShape::try_from(create.log_shape),
+            Ok(crate::proto::LogShape::Dataset)
+        );
+        let Some(Kind::AddPartition(partition)) = &decoded.actions[1].kind else {
+            panic!("second action is AddPartition: {decoded:?}");
+        };
+        assert_eq!(partition.log_folder, None);
+        assert_eq!(decoded.encode_to_vec(), previous);
+        let mut state = DatasetState::default();
+        state.apply(&decoded).expect("apply the previous format");
+        let table = &state.tables["t"];
+        assert_eq!(table.log_shape, crate::proto::LogShape::Dataset as i32);
+        assert_eq!(table.partitions["p"].log_folder, None);
     }
 }
