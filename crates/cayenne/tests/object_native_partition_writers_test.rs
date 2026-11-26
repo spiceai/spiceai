@@ -38,7 +38,7 @@ use object_store::memory::InMemory;
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt};
 use object_store_sim::Op;
-use object_store_sim::fault::FaultStore;
+use object_store_sim::fault::{Fault, FaultStore};
 
 const LOCATION: &str = "s3://bucket/state/cayenne/v1";
 const DATASET: &str = "orders";
@@ -189,6 +189,57 @@ impl Instance {
                 .await
                 .expect("register the partition");
         }
+    }
+
+    /// Create the dataset in the partition-log shape with no partition.
+    async fn create_empty(&self) {
+        self.catalog
+            .create_table_with_log_shape(options(DATASET, true), LogShape::Partition)
+            .await
+            .expect("create the dataset");
+    }
+
+    /// Register partition `value`, as the write that first adds a row to it
+    /// does on the instance it is assigned to.
+    async fn register(&self, value: &str) -> cayenne::CatalogResult<String> {
+        let parent = self.catalog.get_table(DATASET).await?.table_id;
+        self.catalog
+            .add_partition(PartitionMetadata::new_composite(
+                parent,
+                vec!["region".into()],
+                values(value),
+                DATA.into(),
+                false,
+            ))
+            .await
+    }
+
+    /// Hold this instance's next conditional write of the dataset log's head
+    /// in flight, and return its request once it is sent by `sending`.
+    async fn hold_dataset_head_write<F>(
+        &self,
+        head: &Path,
+        sending: F,
+    ) -> (u64, tokio::task::JoinHandle<F::Output>)
+    where
+        F: std::future::Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        let head = head.clone();
+        self.requests
+            .arm(Op::Cas, move |path: &Path| path == &head, Fault::Hold);
+        let task = tokio::spawn(sending);
+        let id = tokio::time::timeout(Duration::from_secs(30), self.requests.wait_held(None))
+            .await
+            .expect("the dataset log head write is sent");
+        (id, task)
+    }
+
+    /// Send the held request `id` now and give its sender the answer.
+    async fn release(&self, id: u64) {
+        self.requests.clear_rules();
+        let _ = self.requests.deliver(id).await;
+        self.requests.respond(id).expect("release the response");
     }
 
     async fn hold(&self, held: &[&str]) -> cayenne::CatalogResult<()> {
@@ -797,4 +848,342 @@ async fn log_state(location: &Location, prefix: Path) -> cayenne_metastore_actio
         }
     }
     state
+}
+
+/// The dataset log's prefix.
+async fn dataset_log(location: &Location) -> Path {
+    location
+        .committed()
+        .await
+        .dataset_log(DATASET)
+        .expect("the dataset has a log")
+}
+
+/// The generation of the writer lease of partition `value`, read before the
+/// partition is registered: from its folder, the only partition one of the
+/// dataset log's folder holds a lease in.
+async fn partition_lease_generation(location: &Location, log: &Path) -> u64 {
+    let leases: Vec<_> = location
+        .objects
+        .list(Some(&log.clone().join("partitions")))
+        .try_collect::<Vec<_>>()
+        .await
+        .expect("list")
+        .into_iter()
+        .filter(|meta| meta.location.as_ref().ends_with("/leases/writer.json"))
+        .collect();
+    assert_eq!(leases.len(), 1, "one partition lease: {leases:?}");
+    let bytes = location
+        .objects
+        .get(&leases[0].location)
+        .await
+        .expect("lease")
+        .bytes()
+        .await
+        .expect("read lease");
+    object_store_occ::lease::LeaseRecord::parse(&bytes)
+        .expect("a lease record")
+        .generation
+}
+
+/// Every `AddPartition` the dataset log holds after its floor, in commit order.
+async fn registrations(
+    location: &Location,
+    log: &Path,
+) -> (u64, Vec<cayenne_metastore_actions::proto::AddPartition>) {
+    use cayenne_metastore_actions::{Kind, Record};
+    use prost::Message;
+    let (_, opened) =
+        object_store_occ::headlog::Reader::open(Arc::clone(&location.objects), log.clone())
+            .await
+            .expect("read the dataset log");
+    let mut found = Vec::new();
+    for record in opened.records {
+        for payload in object_store_occ::headlog::Group::decode(record.record.payload)
+            .expect("group")
+            .payloads
+        {
+            for action in Record::decode(payload).expect("record").actions {
+                if let Some(Kind::AddPartition(registration)) = action.kind {
+                    found.push(registration);
+                }
+            }
+        }
+    }
+    (opened.floor, found)
+}
+
+/// A holds the dataset log's writer lease and commits to it throughout; B and
+/// C write only partitions, and register each new one in the dataset log
+/// themselves. A's commit held in flight while B and C register loses its
+/// base to their registrations and commits on top of them, unfenced; B's
+/// registration held in flight while C registers loses to C's and lands on
+/// the next attempt. Then all three commit at once. After a reopen every
+/// partition is registered, A still writes the dataset, and every row and
+/// position each instance was told was saved is there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn partitions_registered_by_different_instances_all_land() {
+    const NEW: usize = 4;
+    for local in [false, true] {
+        let location = Location::new(local);
+        let a = Arc::new(Instance::start(&location, "a", LONG_LEASE).await);
+        a.create_empty().await;
+        a.hold(&[EAST]).await.expect("A holds east");
+        a.register(EAST).await.expect("A registers east");
+        let head = dataset_log(&location).await.join("head");
+        let b = Arc::new(Instance::start(&location, "b", LONG_LEASE).await);
+        let c = Arc::new(Instance::start(&location, "c", LONG_LEASE).await);
+        let b_values: Vec<String> = (0..NEW).map(|i| format!("b{i}")).collect();
+        let c_values: Vec<String> = (0..NEW).map(|i| format!("c{i}")).collect();
+        let assigned =
+            |values: &[String]| values.iter().map(|v| vec![v.clone()]).collect::<Vec<_>>();
+        b.catalog
+            .hold_partitions(DATASET, &assigned(&b_values))
+            .await
+            .expect("B holds its partitions");
+        c.catalog
+            .hold_partitions(DATASET, &assigned(&c_values))
+            .await
+            .expect("C holds its partitions");
+
+        // A's commit in flight while B and C register; B's in flight while C
+        // registers.
+        let (a_request, a_commit) = a
+            .hold_dataset_head_write(&head, {
+                let a = Arc::clone(&a);
+                async move {
+                    a.catalog
+                        .set_sidecar_value("pg/orders", Some(b"lsn-0".to_vec()))
+                        .await
+                }
+            })
+            .await;
+        let (b_request, b_register) = b
+            .hold_dataset_head_write(&head, {
+                let b = Arc::clone(&b);
+                let value = b_values[0].clone();
+                async move { b.register(&value).await }
+            })
+            .await;
+        c.register(&c_values[0]).await.expect("C registers c0");
+        b.release(b_request).await;
+        b_register
+            .await
+            .expect("B's task")
+            .expect("B's registration lands after losing to C's");
+        a.release(a_request).await;
+        a_commit
+            .await
+            .expect("A's task")
+            .expect("A's commit lands on top of the registrations");
+        let (_, lost) = a.head_writes(&head);
+        assert!(lost >= 1, "A lost its base to a registration: {lost}");
+        let (_, lost) = b.head_writes(&head);
+        assert!(lost >= 1, "B lost its base to C's registration: {lost}");
+
+        // All three at once: A commits positions to the dataset log and rows
+        // to east, while B and C register and write their partitions.
+        let writer = tokio::spawn({
+            let a = Arc::clone(&a);
+            async move {
+                for i in 1..=20 {
+                    a.catalog
+                        .set_sidecar_value("pg/orders", Some(format!("lsn-{i}").into_bytes()))
+                        .await
+                        .expect("A commits to the dataset log, never fenced");
+                    a.commit(EAST, &[i], None).await.expect("A writes east");
+                }
+            }
+        });
+        let partition_writer = |instance: Arc<Instance>, values: Vec<String>, first: bool| {
+            tokio::spawn(async move {
+                for (i, value) in values.iter().enumerate() {
+                    if i > 0 || !first {
+                        instance.register(value).await.expect("register");
+                    }
+                    let id = i64::try_from(i).expect("id");
+                    instance
+                        .commit(value, &[id, id + 100], None)
+                        .await
+                        .expect("write the partition");
+                }
+            })
+        };
+        let b_writer = partition_writer(Arc::clone(&b), b_values.clone(), true);
+        let c_writer = partition_writer(Arc::clone(&c), c_values.clone(), true);
+        writer.await.expect("A");
+        b_writer.await.expect("B");
+        c_writer.await.expect("C");
+        assert!(
+            a.catalog
+                .writer_watch(DATASET)
+                .is_some_and(|watch| *watch.borrow()),
+            "A still writes the dataset"
+        );
+
+        let committed = location.committed().await;
+        for value in b_values.iter().chain(&c_values) {
+            assert!(
+                committed.partition_log(DATASET, &values(value)).is_some(),
+                "{value} is registered"
+            );
+            let i = value[1..].parse::<i64>().expect("index");
+            assert_eq!(
+                served(&committed, value).await.0,
+                vec![i, i + 100],
+                "{value}"
+            );
+        }
+        assert_eq!(
+            served(&committed, EAST).await.0,
+            (1..=20).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            committed
+                .sidecar_value("pg/orders")
+                .await
+                .expect("position"),
+            Some(b"lsn-20".to_vec())
+        );
+        let (_, found) = registrations(&location, &dataset_log(&location).await).await;
+        let mut registered: Vec<&str> = found.iter().map(|r| r.values[0].as_str()).collect();
+        registered.sort_unstable();
+        let mut expected: Vec<&str> = std::iter::once(EAST)
+            .chain(b_values.iter().map(String::as_str))
+            .chain(c_values.iter().map(String::as_str))
+            .collect();
+        expected.sort_unstable();
+        assert_eq!(registered, expected, "each partition registered once");
+    }
+}
+
+/// B is assigned `east` and takes its lease, and its registration is held in
+/// flight; C is assigned `east` meanwhile, takes it over and registers it at
+/// its newer generation. B's registration, sent again on the newer state, is
+/// refused by the partition's writer generation; once B is no longer
+/// assigned `east`, it finds it registered and sends nothing. B never writes `east`, and the dataset log
+/// keeps C's registration alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stale_partition_owner_cannot_register_or_reregister() {
+    for local in [false, true] {
+        let location = Location::new(local);
+        let a = Instance::start(&location, "a", LONG_LEASE).await;
+        a.create_empty().await;
+        let log = dataset_log(&location).await;
+        let head = log.clone().join("head");
+        let b = Arc::new(Instance::start(&location, "b", LONG_LEASE).await);
+        b.hold(&[EAST]).await.expect("B holds east");
+        let (b_request, b_register) = b
+            .hold_dataset_head_write(&head, {
+                let b = Arc::clone(&b);
+                async move { b.register(EAST).await }
+            })
+            .await;
+        let stale = partition_lease_generation(&location, &log).await;
+
+        let c = Instance::start(&location, "c", LONG_LEASE).await;
+        c.hold(&[EAST]).await.expect("C holds east");
+        c.register(EAST).await.expect("C registers east");
+        let current = location.lease(EAST).await.generation;
+        assert!(current > stale, "C took east over: {stale} -> {current}");
+        let partition = location
+            .partition_log(EAST)
+            .await
+            .as_ref()
+            .rsplit('/')
+            .next()
+            .expect("partition id")
+            .to_string();
+        let parent = c.catalog.get_table(DATASET).await.expect("parent").table_id;
+
+        b.release(b_request).await;
+        let refused = b_register
+            .await
+            .expect("B's task")
+            .expect_err("B's registration is refused");
+        assert_eq!(
+            refused.to_string(),
+            format!(
+                "Invalid operation: Dataset 'orders' (cayenne) partition region='east' was not registered, so this executor does not write it: another executor was assigned the partition and registered it since, or it is registered with another log. Cause: action AddPartition on table {parent}: guard failed: partition {partition} is registered at writer generation {current}, above the record's {stale}"
+            )
+        );
+        // Once `east` is no longer assigned to B, a write to it on B finds it
+        // registered, by C, and B sends no registration of its own.
+        b.hold(&[]).await.expect("B no longer holds east");
+        let sent = b.head_writes(&head);
+        let again = b.register(EAST).await.expect("east is registered");
+        assert_eq!(again, partition);
+        assert_eq!(b.head_writes(&head), sent, "B sent no registration");
+
+        let (floor, found) = registrations(&location, &log).await;
+        assert_eq!(floor, 0, "every record is still in the log");
+        assert_eq!(found.len(), 1, "C's registration alone: {found:?}");
+        assert_eq!(found[0].writer_generation, Some(current));
+        assert!(!b.writes(EAST), "B does not write east");
+        assert!(c.writes(EAST), "C writes east");
+        c.commit(EAST, &[1], None).await.expect("C writes east");
+        assert_eq!(served(&location.committed().await, EAST).await.0, vec![1]);
+    }
+}
+
+/// B and C are both assigned `east` in turn, and both registrations are in
+/// flight at once; B's lands first. C's, sent again on the newer state, finds
+/// `east` registered with the same log and is done: the dataset log holds one
+/// registration, with one log folder, and C writes `east`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_registration_that_loses_a_race_to_the_same_registration_is_done() {
+    for local in [false, true] {
+        let location = Location::new(local);
+        let a = Instance::start(&location, "a", LONG_LEASE).await;
+        a.create_empty().await;
+        let log = dataset_log(&location).await;
+        let head = log.clone().join("head");
+        let b = Arc::new(Instance::start(&location, "b", LONG_LEASE).await);
+        let c = Arc::new(Instance::start(&location, "c", LONG_LEASE).await);
+        b.hold(&[EAST]).await.expect("B holds east");
+        let (b_request, b_register) = b
+            .hold_dataset_head_write(&head, {
+                let b = Arc::clone(&b);
+                async move { b.register(EAST).await }
+            })
+            .await;
+        c.hold(&[EAST]).await.expect("C holds east");
+        let (c_request, c_register) = c
+            .hold_dataset_head_write(&head, {
+                let c = Arc::clone(&c);
+                async move { c.register(EAST).await }
+            })
+            .await;
+        b.release(b_request).await;
+        let b_id = b_register
+            .await
+            .expect("B's task")
+            .expect("B's registration lands");
+        c.release(c_request).await;
+        let c_id = c_register
+            .await
+            .expect("C's task")
+            .expect("C's registration is done");
+        assert_eq!(b_id, c_id);
+        let (_, lost) = c.head_writes(&head);
+        assert_eq!(lost, 1, "C's registration lost its race once");
+
+        let (floor, found) = registrations(&location, &log).await;
+        assert_eq!(floor, 0, "every record is still in the log");
+        assert_eq!(found.len(), 1, "one registration: {found:?}");
+        let folder = location.partition_log(EAST).await;
+        assert_eq!(
+            Path::from(format!(
+                "{}/datasets/{}",
+                log.as_ref().rsplit_once("/datasets/").expect("datasets").0,
+                found[0].log_folder.as_deref().expect("a log folder")
+            )),
+            folder
+        );
+        let state = log_state(&location, log.clone()).await;
+        let parent = c.catalog.get_table(DATASET).await.expect("parent").table_id;
+        assert_eq!(state.tables[&parent].partitions.len(), 1);
+        c.commit(EAST, &[5], None).await.expect("C writes east");
+        assert_eq!(served(&location.committed().await, EAST).await.0, vec![5]);
+    }
 }
