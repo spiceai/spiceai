@@ -1326,3 +1326,116 @@ async fn headlog_open_overtaken_by_collection_reopens_from_the_newer_head() {
         );
     }
 }
+
+/// Records appended without the writer's lease ([`object_store_occ::headlog::append`])
+/// commit on exactly the head they read, sealing batches as the writer does,
+/// and a stale head loses. The writer's next commit loses its base to them
+/// and reports `Rejected`, never `Fenced`; it reads exactly those records back,
+/// commits the same payload on top, and its staged checkpoint still publishes.
+#[tokio::test]
+async fn headlog_append_without_the_lease_rejects_the_writer_without_fencing_it() {
+    for backend in backends() {
+        let mut writer = writer(&backend).await;
+        for _ in 0..8 {
+            append(&mut writer, Bytes::from_static(b"writer")).await;
+        }
+        let floor = *writer.state().head.batches.last().expect("a sealed batch");
+        writer
+            .publish_checkpoint(floor, Bytes::from_static(b"root"))
+            .await
+            .expect("stage checkpoint");
+        let base = writer.state().head.commit;
+
+        // Five appends in a row fill the window, so they seal batches too.
+        let mut appended = Vec::new();
+        for i in 0..5_u8 {
+            let (reader, _) = Reader::open(Arc::clone(&backend.store), backend.prefix.clone())
+                .await
+                .expect("read the head");
+            let stale = reader.state().clone();
+            assert_eq!(
+                object_store_occ::headlog::append(
+                    backend.store.as_ref(),
+                    &backend.prefix,
+                    config(),
+                    reader.state(),
+                    Bytes::from(vec![b'g', i]),
+                )
+                .await
+                .expect("append"),
+                Outcome::Accepted {
+                    commit: base + 1 + u64::from(i)
+                }
+            );
+            appended.push(vec![b'g', i]);
+            assert_eq!(
+                object_store_occ::headlog::append(
+                    backend.store.as_ref(),
+                    &backend.prefix,
+                    config(),
+                    &stale,
+                    Bytes::from_static(b"stale"),
+                )
+                .await
+                .expect("append on a stale head"),
+                Outcome::Rejected
+            );
+        }
+
+        let attempt = writer
+            .prepare(Bytes::from_static(b"mine"))
+            .await
+            .expect("prepare");
+        assert_eq!(
+            writer.commit(&attempt).await.expect("commit"),
+            Outcome::Rejected
+        );
+        let taken = writer.records_after(base).await.expect("records after");
+        assert_eq!(
+            taken
+                .iter()
+                .map(|entry| (
+                    entry.commit,
+                    entry.record.generation,
+                    entry.record.payload.to_vec()
+                ))
+                .collect::<Vec<_>>(),
+            appended
+                .iter()
+                .enumerate()
+                .map(|(i, payload)| (base + 1 + i as u64, 1, payload.clone()))
+                .collect::<Vec<_>>()
+        );
+        let attempt = writer
+            .prepare(Bytes::from_static(b"mine"))
+            .await
+            .expect("prepare on the newer head");
+        assert_eq!(
+            writer.commit(&attempt).await.expect("commit"),
+            Outcome::Accepted { commit: base + 6 }
+        );
+        assert_eq!(
+            writer.state().head.floor,
+            floor,
+            "the staged checkpoint published"
+        );
+        assert_eq!(writer.state().head.lease, 1);
+
+        let (_, opened) = Reader::open(Arc::clone(&backend.store), backend.prefix.clone())
+            .await
+            .expect("cold open");
+        assert_eq!(opened.checkpoint_root, Some(Bytes::from_static(b"root")));
+        let mut expected: Vec<Vec<u8>> =
+            vec![b"writer".to_vec(); usize::try_from(base - floor).expect("count")];
+        expected.extend(appended);
+        expected.push(b"mine".to_vec());
+        assert_eq!(
+            opened
+                .records
+                .iter()
+                .map(|entry| entry.record.payload.to_vec())
+                .collect::<Vec<_>>(),
+            expected
+        );
+    }
+}

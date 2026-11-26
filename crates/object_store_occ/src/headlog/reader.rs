@@ -258,7 +258,7 @@ pub(super) async fn records_since(
 
 /// Replace each spilled reference with its payload, verified by length and
 /// BLAKE3 digest. Order is preserved.
-async fn resolve_spilled(
+pub(super) async fn resolve_spilled(
     store: &dyn ObjectStore,
     prefix: &Path,
     records: Vec<RecordWithCommit>,

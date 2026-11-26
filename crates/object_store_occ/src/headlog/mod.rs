@@ -520,46 +520,8 @@ impl Writer {
         attempt: &PreparedAttempt,
         state: HeadState,
     ) -> Result<Option<Outcome>> {
+        let outcome = classify_attempt(self.store.as_ref(), &self.prefix, attempt, &state).await?;
         let head = &state.head;
-        if head.incarnation != attempt.incarnation {
-            return invalid("log incarnation changed");
-        }
-        let target = attempt.base_commit + 1;
-        let outcome = if target <= head.floor {
-            let checkpoint = load_checkpoint(self.store.as_ref(), &self.prefix, head).await?;
-            if checkpoint.attempts.contains(&attempt.attempt_id) {
-                Some(Outcome::Accepted { commit: target })
-            } else {
-                Some(Outcome::Unresolved)
-            }
-        } else if head.commit >= target {
-            let records = reader::records_since(
-                self.store.as_ref(),
-                &self.prefix,
-                head,
-                target - 1,
-                reader::DEFAULT_READ_CONCURRENCY,
-            )
-            .await?;
-            let record = records.first().ok_or_else(|| Error::Invalid {
-                reason: "resolution record missing".into(),
-            })?;
-            Some(if record.record.attempt_id == attempt.attempt_id {
-                Outcome::Accepted { commit: target }
-            } else {
-                Outcome::Rejected
-            })
-        } else if head.commit == attempt.base_commit
-            && state.version
-                == match attempt.expected() {
-                    Expected::Version(v) => v,
-                    Expected::Absent => unreachable!(),
-                }
-        {
-            None
-        } else {
-            Some(Outcome::Rejected)
-        };
         let outcome = match outcome {
             Some(Outcome::Accepted { commit }) => Some(Outcome::Accepted { commit }),
             _ if head.lease > self.generation => Some(Outcome::Fenced {
@@ -567,15 +529,52 @@ impl Writer {
             }),
             other => other,
         };
+        // A record another process appended under this writer's lease
+        // ([`append`]) leaves the batch index as it was, or sealed further: a
+        // staged checkpoint at a boundary it still lists still publishes with
+        // the next commit.
+        let keep_checkpoint = matches!(outcome, Some(Outcome::Rejected))
+            && self.checkpoint.is_some_and(|at| {
+                at > head.floor && (head.batches.contains(&at) || at == head.window_start() - 1)
+            });
         self.state = state;
         if matches!(
             outcome,
             Some(Outcome::Accepted { .. } | Outcome::Rejected | Outcome::Fenced { .. })
         ) {
             self.pending = None;
-            self.checkpoint = None;
+            if !keep_checkpoint {
+                self.checkpoint = None;
+            }
         }
         Ok(outcome)
+    }
+
+    /// The records committed after `after`, as of the head this writer last
+    /// observed: after a `Rejected` outcome, the records that took its base.
+    /// # Errors
+    /// Returns an error when `after` is below the head's floor, or a listed
+    /// object cannot be read.
+    pub async fn records_after(&self, after: u64) -> Result<Vec<RecordWithCommit>> {
+        let head = &self.state.head;
+        if after < head.floor {
+            return invalid("records below the floor are no longer listed");
+        }
+        let records = reader::records_since(
+            self.store.as_ref(),
+            &self.prefix,
+            head,
+            after,
+            reader::DEFAULT_READ_CONCURRENCY,
+        )
+        .await?;
+        reader::resolve_spilled(
+            self.store.as_ref(),
+            &self.prefix,
+            records,
+            reader::DEFAULT_READ_CONCURRENCY,
+        )
+        .await
     }
 
     /// Make sure the deterministic FINAL prefix of the observed head exists as
@@ -607,33 +606,7 @@ impl Writer {
     /// The oldest final batch of the observed head: its first commit, record
     /// count and encoding. The prefix depends only on the oldest records.
     fn plan_seal(&self) -> Result<Option<(u64, usize, Bytes)>> {
-        let head = &self.state.head;
-        let mut size = 0usize;
-        let mut count = 0;
-        for entry in head.window.iter().take(self.config.batch_max_records) {
-            if entry.encoded.len() > self.config.batch_budget_bytes {
-                return invalid("observed record exceeds batch budget");
-            }
-            if entry.encoded.len() > self.config.batch_budget_bytes - size {
-                break;
-            }
-            size += entry.encoded.len();
-            count += 1;
-        }
-        if count == 0 || (count == head.window.len() && count < self.config.batch_max_records) {
-            return Ok(None);
-        }
-        let batch = Batch {
-            records: head.window[..count]
-                .iter()
-                .map(|entry| entry.encoded.clone())
-                .collect(),
-        };
-        Ok(Some((
-            head.window_start(),
-            count,
-            batch.encode_to_vec().into(),
-        )))
+        plan_seal(&self.state.head, self.config)
     }
 
     /// Upload immutable caller data into this writer's generation. No garbage
@@ -737,6 +710,193 @@ impl Writer {
         self.checkpoint = Some(at);
         Ok(())
     }
+}
+
+/// The oldest final batch of `head`: its first commit, record count and
+/// encoding. The prefix depends only on the oldest records, so every process
+/// that seals it writes the same bytes.
+fn plan_seal(head: &Head, config: HeadLogConfig) -> Result<Option<(u64, usize, Bytes)>> {
+    let mut size = 0usize;
+    let mut count = 0;
+    for entry in head.window.iter().take(config.batch_max_records) {
+        if entry.encoded.len() > config.batch_budget_bytes {
+            return invalid("observed record exceeds batch budget");
+        }
+        if entry.encoded.len() > config.batch_budget_bytes - size {
+            break;
+        }
+        size += entry.encoded.len();
+        count += 1;
+    }
+    if count == 0 || (count == head.window.len() && count < config.batch_max_records) {
+        return Ok(None);
+    }
+    let batch = Batch {
+        records: head.window[..count]
+            .iter()
+            .map(|entry| entry.encoded.clone())
+            .collect(),
+    };
+    Ok(Some((
+        head.window_start(),
+        count,
+        batch.encode_to_vec().into(),
+    )))
+}
+
+/// Whether `attempt` was accepted, from the head `state` read after it was
+/// sent: `None` while its base is still the head, so the same bytes may be
+/// sent again. A writer's lease is not considered here.
+async fn classify_attempt(
+    store: &dyn ObjectStore,
+    prefix: &Path,
+    attempt: &PreparedAttempt,
+    state: &HeadState,
+) -> Result<Option<Outcome>> {
+    let head = &state.head;
+    if head.incarnation != attempt.incarnation {
+        return invalid("log incarnation changed");
+    }
+    let target = attempt.base_commit + 1;
+    Ok(if target <= head.floor {
+        let checkpoint = load_checkpoint(store, prefix, head).await?;
+        if checkpoint.attempts.contains(&attempt.attempt_id) {
+            Some(Outcome::Accepted { commit: target })
+        } else {
+            Some(Outcome::Unresolved)
+        }
+    } else if head.commit >= target {
+        let records = reader::records_since(
+            store,
+            prefix,
+            head,
+            target - 1,
+            reader::DEFAULT_READ_CONCURRENCY,
+        )
+        .await?;
+        let record = records.first().ok_or_else(|| Error::Invalid {
+            reason: "resolution record missing".into(),
+        })?;
+        Some(if record.record.attempt_id == attempt.attempt_id {
+            Outcome::Accepted { commit: target }
+        } else {
+            Outcome::Rejected
+        })
+    } else if head.commit == attempt.base_commit
+        && Expected::Version(state.version.clone()) == attempt.expected()
+    {
+        None
+    } else {
+        Some(Outcome::Rejected)
+    })
+}
+
+/// Append one record to the log at `prefix` without its writer lease, on
+/// exactly the head `observed`: for a record that is not the writer's to
+/// make but is guarded by state of its own (a partition's registration in its
+/// dataset's log, guarded by the partition's own lease). The record carries
+/// the head's lease generation, which it leaves as it is, so the writer keeps
+/// writing: its next commit loses its base to this record and reports
+/// `Rejected`, never `Fenced`.
+///
+/// Returns `Accepted` once the record is the head's next commit, `Rejected`
+/// when another commit took the base first, and `Unresolved` when neither can
+/// be told yet. The caller decides on the state at the newer head whether to
+/// append the record again; an append never retries on another base.
+/// # Errors
+/// Returns an error when a bound is exceeded or the location cannot be read.
+pub async fn append(
+    store: &dyn ObjectStore,
+    prefix: &Path,
+    config: HeadLogConfig,
+    observed: &HeadState,
+    payload: Bytes,
+) -> Result<Outcome> {
+    config.validate()?;
+    ensure_version(&observed.version)?;
+    let generation = observed.head.lease;
+    let attempt_id = uuid::Uuid::new_v4().as_bytes().to_vec();
+    let mut record = Record {
+        attempt_id: attempt_id.clone(),
+        generation,
+        payload,
+        spilled: None,
+    };
+    let mut encoded = record.encode_to_vec();
+    if encoded.len() > config.spill_above_bytes
+        && config.spill_above_bytes < config.max_record_bytes
+    {
+        let digest = blake3::hash(&record.payload);
+        let spilled = Spilled {
+            digest: digest.as_bytes().to_vec(),
+            len: record.payload.len() as u64,
+        };
+        immutable(
+            store,
+            &spilled_path(prefix, observed.head.commit + 1, &attempt_id),
+            std::mem::take(&mut record.payload),
+        )
+        .await?;
+        record.spilled = Some(spilled);
+        encoded = record.encode_to_vec();
+    }
+    if encoded.len() > config.max_record_bytes {
+        return invalid("encoded record exceeds max_record_bytes");
+    }
+    let observed_start = observed.head.window_start();
+    let mut head = observed.head.clone();
+    head.commit = head.commit.checked_add(1).ok_or_else(|| Error::Invalid {
+        reason: "commit overflow".into(),
+    })?;
+    head.window.push(WindowRecord { encoded });
+    if head.window.len() > config.batch_max_records || head.encoded_len() > config.head_budget_bytes
+    {
+        let (start, count, bytes) =
+            plan_seal(&observed.head, config)?.ok_or_else(|| Error::Invalid {
+                reason:
+                    "head budget exhausted without a final batch; checkpoint or increase budgets"
+                        .into(),
+            })?;
+        immutable(store, &numbered(prefix, BATCHES, start), bytes).await?;
+        head.window.drain(..count);
+        head.batches.push(observed_start + count as u64 - 1);
+        if head.batches.len() > config.max_listed_batches {
+            return invalid("batch index is full; publish a checkpoint before committing");
+        }
+    }
+    head.validate()?;
+    let head_bytes = Bytes::from(head.encode_to_vec());
+    check_budget(&head_bytes, config)?;
+    let attempt = PreparedAttempt {
+        prefix: prefix.to_string(),
+        incarnation: observed.head.incarnation.clone(),
+        base_commit: observed.head.commit,
+        generation,
+        attempt_id,
+        e_tag: observed.version.e_tag.clone(),
+        version: observed.version.version.clone(),
+        head_bytes,
+    };
+    for _ in 0..3 {
+        if conditional_put(
+            store,
+            &prefix.clone().join("head"),
+            attempt.head_bytes.clone().into(),
+            &attempt.expected(),
+        )
+        .await
+        .is_ok()
+        {
+            return Ok(Outcome::Accepted {
+                commit: attempt.base_commit + 1,
+            });
+        }
+        let state = read_head(store, prefix).await?;
+        if let Some(outcome) = classify_attempt(store, prefix, &attempt, &state).await? {
+            return Ok(outcome);
+        }
+    }
+    Ok(Outcome::Unresolved)
 }
 
 /// An immutable upload's location and content digest.
