@@ -233,8 +233,13 @@ safe, but it can report a conflict under heavy ingestion.
 
 - **One log per dataset caps its commit rate** at about `1 / (conditional-write
   latency)`: on the order of 20 per second on S3 Standard, hundreds on S3
-  Express or a local disk. At a 2 s cadence, tens of writers per dataset
-  approach it, and each lost race adds a read and a write.
+  Express or a local disk. Measured on the head log against a store 20 ms
+  away, writers sharing one head (retrying after re-reading it) stay within twice a single writer's commit
+  P99.9 up to about 4 at a 1 s cadence, are borderline at 8 and fail at 16;
+  each lost race adds a read and a write. A partitioned dataset written by
+  several instances avoids the cap with a log per partition (decision 3.6);
+  several appenders or key-disjoint writers on one unpartitioned table still
+  share one head.
 - **Cross-region writers pay cross-region latency per commit** and depend on
   the bucket's home region.
 - **Overlapping keys still need a resolution:** abort and retry, or key
@@ -246,7 +251,8 @@ None of these is scheduled. They are listed so the planned milestones keep
 them possible.
 
 - **Several logs per dataset,** if one log's commit rate saturates or each
-  region should commit to its own. A snapshot becomes a position in each log.
+  region should commit to its own. Adopted for partitioned datasets written by
+  several instances (decision 3.6); still future for an unpartitioned table. A snapshot becomes a position in each log.
   Kept possible by opaque snapshot positions and the decision-object protocol
   (decision 1.3) and by footprints (3.1). Placement and atomicity across logs
   need their own design; a cross-log commit costs an extra round trip.
@@ -603,8 +609,9 @@ such as remapping a position delete onto a compaction's outputs), retryable
 never carry values computed from what was read.
 
 **2.2 Leases coordinate work; guards guarantee correctness.** CDC writers hold
-one lease per source partition, and maintenance nodes lease a deterministic
-unit. A lost lease or a racing node fails its guard and wastes work; it cannot
+one lease per source partition (on the partition's own log when several
+instances write the dataset, decision 3.6), and maintenance nodes lease a
+deterministic unit. A lost lease or a racing node fails its guard and wastes work; it cannot
 corrupt state. A lease turnover is a head commit, because the unit's
 generation is in the dataset's state, so a plan from an older generation loses
 its CAS. A retry checks the unit's generation in the head it lost to before
@@ -623,7 +630,8 @@ deferred until a concrete use case justifies its semantics and surface.
 **3.3 Distributed execution writes by source partition, not table partition.**
 A distributed query commits once with every successful task's output;
 distributed ingest gives each executor source partitions, as an independent
-writer.
+writer. Where those are a partitioned dataset's partitions, each has its own
+log (decision 3.6).
 
 **3.4 Open: how a writer that loses a race keeps `seq` order.** Its buffered
 `seq`s are below the winner's, and decision 1.8's per-table rule must hold.
@@ -652,6 +660,35 @@ conflict.
 - *Alternative: one read-dependent write at a time,* with blind writes checked
   only by footprints. Rejected: a blind upsert can turn a row into one the
   predicate matches, so validation against blind writers is needed anyway.
+
+**3.6 Several instances writing one partitioned dataset write one log per
+partition.** A single instance keeps one log per dataset and commits every
+partition it writes in one record. When several instances write one
+partitioned dataset, as the executors of a cluster do, each partition has its
+own log with its own lease and generation in that log's head, and its source
+positions commit in that log with its data. The dataset's own log keeps the
+dataset entry and the partition registry. A takeover of a partition fences
+only that partition's log. A write that spans partitions commits through the
+cross-log transaction protocol (decision 1.3), and a reader reads each
+partition's log; a committed cross-partition transaction is visible in every
+partition it wrote once the reader resolves its intents, including intents on
+partitions it reaches only through the transaction. Model: `partition-logs*`.
+*Details:* [Several writers on one head](object-native-metastore-technical.md#several-writers-on-one-head).
+
+- *Alternative: every partition writer commits to the dataset's one head*,
+  retrying a lost race with its record unchanged (safe: `partition-writers*`).
+  Rejected on a measurement of the real head log with 16 writers each committing
+  every second against a store 20 ms away (about 10,000 commits per run, two
+  runs per arm, on a loaded machine, so the tails are upper bounds): commit
+  P99.9 4.6–6.3 s, up to 12 attempts and about 6.9 store requests per commit,
+  against 0.10–0.24 s, 1 attempt and 1.03 requests with a head per writer. A
+  shared head commits no faster than one writer can (about 15–30 commits per
+  second at 20 ms), even two writers lose about half their first attempts, and
+  the head log's jittered backoff starves writers from 8 on.
+- *Alternative: one committer per dataset* that every instance sends its
+  changes to. Rejected: it is a new role that has to fail over, it puts every
+  commit across the network, and it contradicts decision 3.3's independent
+  writers.
 
 ---
 

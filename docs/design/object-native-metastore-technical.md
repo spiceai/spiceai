@@ -127,7 +127,7 @@ The head is a small object, bounded by the byte budget H, holding:
 | `inline_records` | The newest accepted records, ending at `commit`, oldest first, in full. `first_inline` is the commit number of the oldest. | One-request polls, two-round-trip commits, and records leave in batches. |
 | `batches` | The last commit number of each sealed batch and its sealer's owner, in order, covering `checkpoint + 1 .. first_inline − 1`. A batch's name derives from its first commit and that owner. | Variable-length batches cannot be named by arithmetic, and readers fetch only what is listed. |
 | `checkpoint` | The commit number of the newest published checkpoint, and the owner that wrote its root. | Readers start from it, and GC reclaims below it. |
-| `lease` | The generation of the ingest writer's lease, `leases/writer.json`. Whoever takes that lease raises it, with one CAS of the head. Object names include it, as the ingest writer's owner `w0.<generation>`. | A stale writer learns it must stop, a takeover changes the head even with nothing committed, and names from different owners never collide. Other leased units, such as maintenance units and source partitions from Milestone 2, keep their generations in the dataset state ([Ownership and fencing](#ownership-and-fencing)). |
+| `lease` | The generation of the ingest writer's lease, `leases/writer.json`. Whoever takes that lease raises it, with one CAS of the head. Object names include it, as the ingest writer's owner `w0.<generation>`. | A stale writer learns it must stop, a takeover changes the head even with nothing committed, and names from different owners never collide. Other leased units, such as maintenance units from Milestone 2, keep their generations in the dataset state ([Ownership and fencing](#ownership-and-fencing)). When several instances write a partitioned dataset, each partition has its own log, so this field is that partition's writer's generation ([Several writers on one head](#several-writers-on-one-head)). |
 
 Each record holds the attempt id, the writer's lease generation, the actions with
 their guards, the BLAKE3 digest of every object they reference, and any inline
@@ -337,12 +337,17 @@ replay, and the old writer's unacknowledged buffer is discarded.
   handle is closed when its session ends (a dataset reloaded or recreated in the
   same process), even if a task still holds it.
 - **With several writers (Milestones 2 and 3),** the head's `lease` stays the
-  ingest writer's generation. Each other unit, a maintenance unit or a source
-  partition, has its own lease and its generation in the dataset state; a
+  ingest writer's generation. Each other unit, such as a maintenance unit, has
+  its own lease and its generation in the dataset state; a
   turnover is a head commit that raises it, and `apply` refuses a record whose
   unit generation is below the state's. A takeover therefore fences only that
   unit's older owner; writers of other units just lose one race and retry
   ([decision 2.2](object-native-metastore.md#milestones-2-and-3)).
+- **Partitions written by several instances have a log each** ([decision 3.6](object-native-metastore.md#milestones-2-and-3)).
+  A partition's writer holds that log's lease, and its generation is that
+  log's head `lease`, exactly as for a dataset with one writer, so a takeover
+  of one partition fences only that partition's old owner and other
+  partitions' writers lose no race at all.
 - **Safety comes from the head, not from lease timing.** A new generation in the
   head fences every older writer, so an instance told it is the writer, such as a
   restarted pod or a replacement node, takes over at once. A standby is not told:
@@ -809,7 +814,10 @@ record as the state it covers (decision 1.9):
 - a source-side position may trail the log, so on restart the source replays a
   little, and changes at or below the logged position are skipped, including
   changes already buffered at recovery or any head refresh;
-- in Milestone 3, each source partition's position lives in its writer's records.
+- in Milestone 3, each source partition's position lives in its writer's
+  records; for a partitioned dataset written by several instances, in that
+  partition's own log, in the record with the data it covers (model:
+  `partition-logs-position-separate-commit`).
 
 **Backfill versus live CDC.** A backfill (an initial snapshot, a re-bootstrap
 after slot loss, a repair) reflects the source as of its snapshot position P.
@@ -1805,16 +1813,42 @@ partition drained). A handoff action records that point.
 **Several writers on one head.** The protocol is optimistic, for mostly
 non-conflicting writes. The CAS serializes writers, and any writer may seal a
 final batch. A lost race costs one GET and a retry CAS; the inline records
-hold the records to check. At a 2 s cadence and about 50 ms per conditional write, about
-10% of commits race with 4 writers and about 40% with 20. A race between
-independent writers costs a retry, not an abort, but only with randomized backoff
-and group commit. A prototype measured 6.0–6.1 and 11.8–12.6 requests per commit
-with 2 and 4 writers appending back to back, and without backoff some writers
-starved: up to 207 attempts for one commit, and commit P99 of 2.5–7.6 s at 4
-writers. Milestone 3 therefore needs randomized backoff and group commit, or
-routes a dataset's commits through one committer. More throughput per dataset is
-the "several logs per dataset" future work. Footprints count against the head
-budget. Readers in other processes poll at the dataset's freshness interval.
+hold the records to check. A race between independent writers costs a retry,
+not an abort, but a shared head does not scale with writers. Measured on the
+real head log (`object_store_occ`'s `Writer`, default `HeadLogConfig`, 2 KiB
+records, a store 20 ms away, each writer committing every second; about
+10,000 commits per run and two runs per arm, on a loaded machine, so the
+tails are upper bounds):
+
+| Writers | Shape | Commit P99 | Commit P99.9 | Max attempts | Store requests per commit |
+|---|---|---|---|---|---|
+| 16 | one shared head, re-read after backoff | 1.08–1.80 s | 4.6–6.3 s | 10–12 | 6.8–6.9 |
+| 16 | a head per writer | 49–82 ms | 100–244 ms | 1 | 1.03 |
+
+Shorter runs show the same shape. A shared head commits no faster than one
+writer can, about 15–30 commits per second at 20 ms whatever the writer count,
+and even two writers lose about half their first attempts, because a writer's
+cached version is stale whenever another committed since. With the head log's
+jittered backoff as shipped, writers starve from 8 on (one made 2 commits in a
+run); only a retry that re-reads the head after its backoff stays near a single
+writer, up to about 4 writers, and fails at 16. A prototype had earlier
+measured 6.0–6.1 and 11.8–12.6 requests per commit with 2 and 4 writers
+appending back to back, and starvation without backoff.
+
+So a partitioned dataset written by several instances gets **one log per
+partition** ([decision 3.6](object-native-metastore.md#milestones-2-and-3)): each partition's writer commits to its own head
+with its own lease, as a single writer does, and the dataset's own log keeps
+the dataset entry and the partition registry. A write spanning partitions
+commits through the cross-log protocol of
+[Multi-table transactions across datasets](#multi-table-transactions-across-datasets),
+and a reader of the dataset reads each partition's log: a committed
+cross-partition transaction is visible in every partition it wrote once the
+reader has resolved its intents, following them to every partition they name.
+A single instance keeps one log per dataset and commits every partition it
+writes in one record. Appenders or key-disjoint writers on one unpartitioned
+table still share one head; for them Milestone 3 needs group commit or one
+committer per dataset. Footprints count against the head budget. Readers in
+other processes poll at the dataset's freshness interval.
 
 Model: one log per partition: `partition-logs`, `partition-logs-exhaust` (partition writers on their own logs, takeover, crash, unknown outcomes, one cross-partition transaction and a replica that resolves it); `partition-logs-position-separate-commit` (a position committed apart from its data is redelivered), `partition-logs-txn-without-intent`, `partition-logs-reader-ignores-intents`, `partition-logs-reader-without-closure` (each shows a committed cross-partition transaction in one partition only); the rejected shared head: `partition-writers`, `partition-writers-exhaust` (bounded partition writers, takeover, replica reads and one remote maintainer); `partition-writers-retry-without-reading-winner` (winner inspection is not required in this disjoint-write graph with apply-time guards retained), `partition-writers-dataset-seq-rule`, `partition-writers-position-separate-commit`.
 
@@ -1842,7 +1876,7 @@ flowchart LR
     Q -->|"R3 · scan files"| DF
 ```
 
-*Diagram 5: Milestones 2 and 3. Maintenance nodes and, in Milestone 3, several writers commit to one dataset head; each commit carries the footprint that proves its independence. Edge numbers give each actor's order (W = writer, M = maintenance, R = reader). Leases come first, then files and objects, then the record.*
+*Diagram 5: Milestones 2 and 3. Maintenance nodes and, in Milestone 3, several writers commit to one dataset head (a partitioned dataset written by several instances has one such log per partition, each written by one partition writer); each commit carries the footprint that proves its independence. Edge numbers give each actor's order (W = writer, M = maintenance, R = reader). Leases come first, then files and objects, then the record.*
 
 ### Lost races and `seq` order
 
@@ -2210,12 +2244,16 @@ These build on the object-native path only.
   Code: `crates/cayenne` (`provider/mem_tier.rs`, `pk_index.rs`,
   `deletion_index.rs`).
 - **M3a, appenders with backoff and group commit.** Exit: lost-race rate and
-  commit P99.9 at N writers on one head at a 2 s cadence.
+  commit P99.9 at N writers on one head at a 2 s cadence. The head-log
+  measurement under [Several writers on one head](#several-writers-on-one-head)
+  moved partitioned datasets with several writers to a log per partition;
+  M3a remains for appenders to one unpartitioned table.
 - **M3b, disjoint-key footprints.** Code: the same `crates/cayenne` files as the
   gate. Exit: a property test that the check never reports independence for
   intersecting key sets; the model-based test extended with concurrent keyed
   writes, with the conflict rules as the model.
-- **M3c, partitioned CDC with handoff.** Needs the backfill rule. Exit: the
+- **M3c, partitioned CDC with handoff.** Each partition's writer commits to
+  that partition's log ([decision 3.6](object-native-metastore.md#milestones-2-and-3)). Needs the backfill rule. Exit: the
   model-based test with handoff; a spicescript scenario extending
   `kafka-partitions.yaml` that kills a writer during a handoff, against the source.
 - **M3d, distributed query writes.** Needs the cluster acceleration flow mapped.
