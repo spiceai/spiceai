@@ -107,7 +107,7 @@ async fn object_native_grouping_index_matches_scan_across_checkpoint_reopen() {
         ..Default::default()
     };
     let mut domain =
-        Domain::create_with_config(Arc::clone(&store), prefix.clone(), config, false, None, "a")
+        Domain::create_with_config(Arc::clone(&store), prefix.clone(), config, false, None, "a", None)
             .await
             .expect("create log");
     // Both candidate forms, ambiguous legacy names, duplicate partition values,
@@ -260,6 +260,7 @@ async fn object_native_grouping_index_matches_scan_across_checkpoint_reopen() {
         false,
         None,
         "a",
+        None,
     )
     .await
     .expect("open replica");
@@ -364,6 +365,7 @@ async fn object_native_grouping_index_matches_scan_across_checkpoint_reopen() {
                 false,
                 None,
                 "a",
+                None,
             )
             .await
             .expect("checkpoint reopen");

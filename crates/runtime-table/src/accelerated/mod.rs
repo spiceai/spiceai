@@ -389,6 +389,9 @@ pub struct AcceleratedTable {
 
     // Async background tasks relevant to the accelerated table (i.e should be stopped when the table is dropped).
     pub handlers: parking_lot::Mutex<Vec<JoinHandle<()>>>,
+    /// For an acceleration shared through one location: `true` while this
+    /// instance may write it, which a table built as a replica never may.
+    shared_writes: Option<tokio::sync::watch::Receiver<bool>>,
     initial_snapshot: parking_lot::Mutex<Option<refresh::InitialSnapshot>>,
     changes_drain: std::sync::OnceLock<runtime_acceleration::change_sink::Publication>,
     zero_results_action: ZeroResultsAction,
@@ -490,6 +493,117 @@ pub enum SnapshotCreateTrigger {
 
 /// The decision behind [`AcceleratedTable::scan_readiness`], as a function of
 /// only the state it depends on so it can be exercised exhaustively.
+/// An acceleration shared with other instances through one location: which
+/// role this instance has, and where the writer records its completed initial
+/// load.
+pub enum SharedAcceleration {
+    /// This instance writes the acceleration and records its completed
+    /// initial load in `initial_load` for the replicas.
+    Writer {
+        initial_load: Arc<dyn runtime_checkpoint_api::BlobCheckpointStore>,
+        /// `true` while this instance may write the acceleration. The moment
+        /// it turns `false` (another instance took writing over, or this one
+        /// handed it over) the refresh stops, releasing its change stream for
+        /// the new writer at once rather than when the dataset reloads.
+        writes: tokio::sync::watch::Receiver<bool>,
+        /// Asks for the dataset to be reloaded once its refresh is stopped, so
+        /// a table whose refresh stopped is replaced even when writing comes
+        /// back to this instance before the change of role is seen.
+        reload: Arc<dyn Fn() + Send + Sync>,
+    },
+    /// Another instance writes it: this one serves what that instance
+    /// committed, starts no refresh, and is ready once `initial_load` holds the
+    /// writer's record.
+    Replica {
+        initial_load: Arc<dyn runtime_checkpoint_api::BlobCheckpointStore>,
+    },
+}
+
+/// Abort the refresh of a shared acceleration this instance writes as soon as
+/// it may no longer write it, so its change stream (a `PostgreSQL` replication
+/// slot, say) is released for the new writer at once. The dataset reloads as a
+/// replica afterwards, and that reload would stop the refresh too, but only
+/// once it reaches this dataset. Nothing the refresh had not committed was
+/// acknowledged to its source, so the new writer resumes from the last commit.
+async fn stop_refresh_when_writes_stop(
+    mut writes: tokio::sync::watch::Receiver<bool>,
+    refresh: tokio::task::AbortHandle,
+    reload: Arc<dyn Fn() + Send + Sync>,
+    dataset: TableReference,
+) {
+    if writes.wait_for(|writes| !*writes).await.is_ok() {
+        tracing::debug!(
+            "Dataset '{dataset}' is no longer written by this instance; stopping its refresh"
+        );
+        // The change stream stops on purpose, not because its consumer stalled.
+        data_components::cdc::release_dataset(&dataset.to_string());
+        refresh.abort();
+        // This table no longer refreshes, whatever role the instance has
+        // later: ask until a reload replaces it, which ends this task with the
+        // table's other handlers.
+        loop {
+            reload();
+            tokio::time::sleep(STOPPED_REFRESH_RELOAD_RETRY).await;
+        }
+    }
+}
+
+/// How often a table whose refresh was stopped asks again to be reloaded.
+const STOPPED_REFRESH_RELOAD_RETRY: Duration = Duration::from_secs(5);
+
+/// How often a replica checks whether the instance that writes its
+/// acceleration has loaded it, and the writer whether its initial load has
+/// completed.
+const SHARED_LOAD_POLL: Duration = Duration::from_secs(1);
+
+/// Mark a replica's dataset ready once the instance that writes its
+/// acceleration has recorded its completed initial load in the shared
+/// location. Until then the replica's scans are refused (`ready_state:
+/// on_load`) or served by the source, as during any initial load, rather than
+/// answered from a partial acceleration.
+async fn wait_for_writer_load(
+    initial_load: Arc<dyn runtime_checkpoint_api::BlobCheckpointStore>,
+    refresher: Arc<refresh::Refresher>,
+    runtime_status: Arc<status::RuntimeStatus>,
+    dataset_name: TableReference,
+) {
+    while !matches!(initial_load.get().await, Ok(Some(_))) {
+        tokio::time::sleep(SHARED_LOAD_POLL).await;
+    }
+    refresher.set_initial_load_completed(true);
+    runtime_status.update_dataset(&dataset_name, status::ComponentStatus::Ready);
+}
+
+/// Record, once this instance has loaded an acceleration other instances
+/// share, that its initial load completed, so they serve the dataset from it.
+async fn record_initial_load(
+    initial_load: Arc<dyn runtime_checkpoint_api::BlobCheckpointStore>,
+    refresher: Arc<refresh::Refresher>,
+    dataset_name: TableReference,
+) {
+    while !refresher.initial_load_completed() {
+        tokio::time::sleep(SHARED_LOAD_POLL).await;
+    }
+    loop {
+        let recorded = match initial_load.get().await {
+            Ok(Some(_)) => return,
+            Ok(None) => initial_load.upsert("loaded").await,
+            Err(error) => Err(error),
+        };
+        match recorded {
+            Ok(()) => return,
+            Err(error) => {
+                tracing::debug!(
+                    dataset = %dataset_name,
+                    %error,
+                    "Did not record the completed initial load for the instances sharing the acceleration; retrying"
+                );
+                tokio::time::sleep(SHARED_LOAD_POLL).await;
+            }
+        }
+    }
+}
+
 fn scan_readiness_for(
     cluster_role: Option<&ClusterRole>,
     initial_load_completed: bool,
@@ -586,6 +700,9 @@ pub struct Builder {
     engine_type_rewrites: arrow_tools::type_rewrite::TypeRewriteRules,
     acceleration_layout: Option<runtime_acceleration::snapshot::AccelerationLayout>,
     cluster_role: Option<ClusterRole>,
+    /// The acceleration is shared with other instances through one location;
+    /// see [`SharedAcceleration`].
+    shared: Option<SharedAcceleration>,
     user_facing_schema: Option<SchemaRef>,
     accelerator_write_mutex: Arc<Mutex<()>>,
     /// Per-dataset `cdc_*` overrides drawn from `dataset.acceleration.params`.
@@ -656,6 +773,7 @@ impl Builder {
             is_s3_express_acceleration: false,
             engine_type_rewrites: &[],
             cluster_role: None,
+            shared: None,
             accelerator_write_mutex: Arc::new(Mutex::new(())), // can be overridden
             user_facing_schema: None,
             cdc_param_overrides: None,
@@ -694,6 +812,18 @@ impl Builder {
     pub fn cluster_role(&mut self, role: Option<ClusterRole>) -> &mut Self {
         self.cluster_role = role;
         self
+    }
+
+    /// The acceleration is shared with other instances through one location,
+    /// and this instance is its writer or a replica (see
+    /// `DataAccelerator::writer_role`).
+    pub fn shared(&mut self, shared: SharedAcceleration) -> &mut Self {
+        self.shared = Some(shared);
+        self
+    }
+
+    fn is_replica(&self) -> bool {
+        matches!(self.shared, Some(SharedAcceleration::Replica { .. }))
     }
 
     pub fn acceleration_layout(
@@ -1062,6 +1192,7 @@ impl Builder {
     /// stream supplied for a non-`changes` refresh mode, a retention policy without
     /// a time column, or a refresh SQL that does not plan against the schema.
     pub async fn build(self) -> AcceleratedTableBuilderResult<AcceleratedTable> {
+        let replica = self.is_replica();
         if self.refresh.mode != RefreshMode::Changes && self.changes_stream.is_some() {
             return ExpectedChangesModeForChangesStreamSnafu.fail();
         }
@@ -1404,46 +1535,75 @@ impl Builder {
             None
         };
 
-        let (refresh_handle, refresh_trigger) =
-            if matches!(self.cluster_role, Some(ClusterRole::Scheduler)) {
-                // Accelerated tables aren't loaded locally on the scheduler —
-                // executors do. Don't start a refresh task, and leave the
-                // dataset status as `Refreshing` (set by the caller before
-                // this point). The scheduler flips the dataset to `Ready`
-                // only after executors confirm via `PartitionsLoaded` acks
-                // that every assigned partition is loaded; see
-                // `runtime_cluster::PartitionLoadTracker` and the
-                // `PartitionsLoaded` handler in `cluster::service`.
-                // Previously this branch flipped the dataset to `Ready`
-                // immediately, which made `/v1/ready` claim the cluster was
-                // queryable before any data had been loaded on executors.
-                //
-                // `refresh_trigger` is None because the receiver will be
-                // dropped (refresher.start() is not called).
-                //
-                // No refresh will ever be recorded for this table here, so
-                // close the completion signal: the schedule-creation path and
-                // every other caller resolves at once instead of waiting on a
-                // refresh that cannot arrive. Dataset readiness is a separate
-                // concern handled above.
-                refresh_completion.close();
-                (None, None)
-            } else {
-                (
-                    refresher
-                        .start(acceleration_refresh_mode)
-                        .await
-                        .map_err(|source| AcceleratedTableBuilderError::FailedAfterStart {
-                            source,
-                        })?,
-                    refresh_trigger,
-                )
-            };
+        let (refresh_handle, refresh_trigger) = if replica
+            || matches!(self.cluster_role, Some(ClusterRole::Scheduler))
+        {
+            // A replica starts no refresh: the instance that writes the
+            // acceleration refreshes it, and the replica is ready once that
+            // instance has loaded it (see `wait_for_writer_load`).
+            //
+            // Accelerated tables aren't loaded locally on the scheduler —
+            // executors do. Don't start a refresh task, and leave the
+            // dataset status as `Refreshing` (set by the caller before
+            // this point). The scheduler flips the dataset to `Ready`
+            // only after executors confirm via `PartitionsLoaded` acks
+            // that every assigned partition is loaded; see
+            // `runtime_cluster::PartitionLoadTracker` and the
+            // `PartitionsLoaded` handler in `cluster::service`.
+            // Previously this branch flipped the dataset to `Ready`
+            // immediately, which made `/v1/ready` claim the cluster was
+            // queryable before any data had been loaded on executors.
+            //
+            // `refresh_trigger` is None because the receiver will be
+            // dropped (refresher.start() is not called).
+            //
+            // No refresh will ever be recorded for this table here, so
+            // close the completion signal: the schedule-creation path and
+            // every other caller resolves at once instead of waiting on a
+            // refresh that cannot arrive. Dataset readiness is a separate
+            // concern handled above.
+            refresh_completion.close();
+            (None, None)
+        } else {
+            (
+                refresher
+                    .start(acceleration_refresh_mode)
+                    .await
+                    .map_err(|source| AcceleratedTableBuilderError::FailedAfterStart { source })?,
+                refresh_trigger,
+            )
+        };
         let mut handlers = refresher.take_background_tasks();
         let initial_snapshot = refresher.take_initial_snapshot();
         let refresher = Arc::new(refresher);
         if let Some(refresh_handle) = refresh_handle {
+            if let Some(SharedAcceleration::Writer { writes, reload, .. }) = &self.shared {
+                handlers.push(tokio::spawn(stop_refresh_when_writes_stop(
+                    writes.clone(),
+                    refresh_handle.abort_handle(),
+                    Arc::clone(reload),
+                    self.dataset_name.clone(),
+                )));
+            }
             handlers.push(refresh_handle);
+        }
+        match &self.shared {
+            Some(SharedAcceleration::Replica { initial_load }) => {
+                handlers.push(tokio::spawn(wait_for_writer_load(
+                    Arc::clone(initial_load),
+                    Arc::clone(&refresher),
+                    Arc::clone(&self.runtime_status),
+                    self.dataset_name.clone(),
+                )));
+            }
+            Some(SharedAcceleration::Writer { initial_load, .. }) => {
+                handlers.push(tokio::spawn(record_initial_load(
+                    Arc::clone(initial_load),
+                    Arc::clone(&refresher),
+                    self.dataset_name.clone(),
+                )));
+            }
+            None => {}
         }
 
         // In caching mode, `on_zero_results` is effectively a no-op: the
@@ -1517,7 +1677,9 @@ impl Builder {
             self.retention
         };
 
-        if let Some(retention) = retention {
+        // Retention deletes rows: the instance that writes the acceleration
+        // runs it, and a replica serves what that instance kept.
+        if let Some(retention) = retention.filter(|_| !replica) {
             let retention_check_handle = tokio::spawn(AcceleratedTable::start_retention_check(
                 self.dataset_name.clone(),
                 Arc::clone(&self.accelerator),
@@ -1615,6 +1777,14 @@ impl Builder {
             partition_scope: self.partition_scope,
             reload_trigger,
             handlers: parking_lot::Mutex::new(handlers),
+            shared_writes: match &self.shared {
+                Some(SharedAcceleration::Writer { writes, .. }) => Some(writes.clone()),
+                // A replica never writes the acceleration.
+                Some(SharedAcceleration::Replica { .. }) => {
+                    Some(tokio::sync::watch::channel(false).1)
+                }
+                None => None,
+            },
             initial_snapshot: parking_lot::Mutex::new(initial_snapshot),
             changes_drain: std::sync::OnceLock::new(),
             zero_results_action: self.zero_results_action,
@@ -1710,6 +1880,7 @@ impl AcceleratedTable {
                     .then(|| self.synchronized_with.clone())
                     .flatten();
                 let claims = Arc::clone(&self.in_flight_revalidations);
+                let shared_writes = self.shared_writes.clone();
                 let accelerator = Arc::clone(&self.accelerator);
                 let (sender, receiver) = tokio::sync::watch::channel(None);
                 self.io_runtime.spawn(async move {
@@ -1743,6 +1914,19 @@ impl AcceleratedTable {
                     let storage_result = match publication {
                         Some(publication) => publication.wait().await,
                         None => Ok(()),
+                    };
+                    // Another instance writes the acceleration now: what this
+                    // table accepted but did not commit was never acknowledged
+                    // to its source, and the new writer resumes from the last
+                    // commit, so a publication the storage refused is expected.
+                    let storage_result = match (storage_result, &shared_writes) {
+                        (Err(error), Some(writes)) if !*writes.borrow() => {
+                            tracing::debug!(
+                                "Dataset '{dataset}' is written by another instance, so the changes it had not saved are left to that instance: {error}"
+                            );
+                            Ok(())
+                        }
+                        (result, _) => result,
                     };
                     // The accelerator's own background maintenance — compaction,
                     // sweeps, checkpoints — is not a change producer, so nothing

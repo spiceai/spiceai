@@ -52,6 +52,13 @@ pub(super) struct OpenedCatalog {
     native: Option<Arc<ObjectNativeCatalog>>,
 }
 
+impl OpenedCatalog {
+    /// The object-native catalog, when the dataset is in the state location.
+    pub(super) fn native(&self) -> Option<&Arc<ObjectNativeCatalog>> {
+        self.native.as_ref()
+    }
+}
+
 const OBJECT_NATIVE_DIR: &str = "object_native";
 
 /// `runtime.params` key that puts new file-mode Cayenne datasets on the
@@ -493,7 +500,8 @@ impl CayenneAccelerator {
         metadata_dir: &str,
         source: &dyn AccelerationSource,
     ) -> Result<Arc<cayenne::metastore::object_native::ObjectNativeCatalog>> {
-        let location = effective_state_location(&source.app())?;
+        let app = source.app();
+        let location = effective_state_location(&app)?;
         let location_url = location.location.clone();
         let secrets = source.secrets();
         let catalog = cell
@@ -516,14 +524,34 @@ impl CayenneAccelerator {
                     Arc::clone(&store),
                     runtime_state_location::StateFeature::CayenneData,
                 );
-                let native =
-                    cayenne::metastore::object_native::ObjectNativeCatalog::open_or_create_at(
+                // Instances on one location share its accelerations: a writer
+                // lease on each dataset decides which instance writes it, and
+                // the others serve it as replicas until it lapses.
+                let config = cayenne::metastore::object_native::NativeCatalogConfig {
+                    access: cayenne::metastore::object_native::Access::Leased(
+                        cayenne::metastore::object_native::LeaseSettings::default(),
+                    ),
+                    ..cayenne::metastore::object_native::NativeCatalogConfig::default()
+                };
+                // Datasets that share a change source's consumer are written
+                // by one instance together, so a consumer is never split.
+                let mut groups = cayenne::metastore::object_native::WriteUnits::default();
+                for dataset in &app.datasets {
+                    if let Some(consumer) =
+                        runtime_acceleration::acceleration::shared_change_consumer(dataset)
+                    {
+                        groups.insert(dataset.name.clone(), consumer);
+                    }
+                }
+                let native = cayenne::metastore::object_native::ObjectNativeCatalog::open_or_create_at_with_units(
                         runtime_state_location::metrics::metered(
                             store,
                             runtime_state_location::StateFeature::CayenneMetastore,
                         ),
                         prefix.join("v1").join("catalog"),
                         &format!("{}/cayenne/v1", location.location.trim_end_matches('/')),
+                        config,
+                        groups,
                     )
                     .await
                     .map(|native| native.with_data_store(data_store));

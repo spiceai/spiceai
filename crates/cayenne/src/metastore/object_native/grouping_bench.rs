@@ -40,6 +40,7 @@ impl GroupingBench {
             false,
             None,
             "events",
+            None,
         )
         .await?;
         let create = |id: String, name: String| {
