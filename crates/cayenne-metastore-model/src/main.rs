@@ -46,6 +46,7 @@ fn main() -> Result<(), String> {
         Some("quick") => {
             let mut failed = false;
             for name in [
+                "partition-logs",
                 "partition-writers",
                 "remote-maintenance-minimal",
                 "read-transaction-widened-1",

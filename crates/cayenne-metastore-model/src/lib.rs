@@ -16,6 +16,7 @@ mod intent_partitioned;
 mod intent_roll_forward;
 mod mem_tier;
 mod object_names;
+mod partition_logs;
 mod partition_writers;
 mod position_deletes;
 mod read_programs;
@@ -1819,6 +1820,7 @@ pub fn runs() -> Vec<Run> {
         });
     }
     declared.extend(partition_writer_runs());
+    declared.extend(partition_log_runs());
     declared.extend(program_family_runs());
     declared.extend(concurrent_maintenance_runs());
     declared
@@ -1854,6 +1856,54 @@ fn partition_writer_runs() -> Vec<Run> {
     .map(|(name, bound, failure)| Run {
         name,
         family: "partition-writers",
+        mode: name,
+        bound,
+        seed: None,
+        failure,
+    })
+    .collect()
+}
+
+/// One log per partition: the design for several writers on one dataset.
+fn partition_log_runs() -> Vec<Run> {
+    [
+        ("partition-logs", 1, ""),
+        ("partition-logs-exhaust", 2, ""),
+        (
+            "partition-logs-no-generation-check",
+            1,
+            "no stale-generation commit accepted on any partition log",
+        ),
+        (
+            "partition-logs-position-separate-commit",
+            1,
+            "I10 each partition applies each source change once",
+        ),
+        (
+            "partition-logs-txn-without-intent",
+            1,
+            "cross-partition transaction atomic for resolving readers",
+        ),
+        (
+            "partition-logs-reader-ignores-intents",
+            1,
+            "cross-partition transaction atomic for resolving readers",
+        ),
+        (
+            "partition-logs-reader-without-closure",
+            1,
+            "cross-partition transaction atomic for resolving readers",
+        ),
+        (
+            "partition-logs-one-lease",
+            1,
+            "a takeover of P never blocks Q",
+        ),
+    ]
+    .into_iter()
+    .map(|(name, bound, failure)| Run {
+        name,
+        family: "partition-logs",
         mode: name,
         bound,
         seed: None,
@@ -3036,6 +3086,7 @@ where
         || run.family == "remote-maintenance"
         || run.family == "position-deletes"
         || run.family == "partition-writers"
+        || run.family == "partition-logs"
         || run.family == "mem-tier"
         || run.family.ends_with("-progress")
         || run.mode.contains("symmetry")
@@ -3241,7 +3292,7 @@ fn required_witness(run: &Run, name: &str, expectation: &Expectation) -> bool {
                 | "expired reader of an older head finds an object collected"
                 | "collector restarted after losing a stamp collects"
         );
-    (run.family == "partition-writers"
+    (matches!(run.family, "partition-writers" | "partition-logs")
         && run.failure.is_empty()
         && *expectation == Expectation::Sometimes)
         || window_required
@@ -3499,6 +3550,7 @@ fn dispatch(r: Run, v: &mut impl Visitor) -> Option<bool> {
             None,
         ),
         "partition-writers" => v.visit(partition_writers::Protocol::new(r.mode, r.bound), r, None),
+        "partition-logs" => v.visit(partition_logs::Protocol::new(r.mode, r.bound), r, None),
         "position-deletes" => v.visit(position_deletes::Protocol::new(r.mode), r, None),
         "lifecycle-composed" => v.visit(
             dataset_lifecycle::composed::Protocol::new(r.mode, r.bound),
@@ -3935,7 +3987,7 @@ mod explorer_tests {
             .filter(|f| !TEXT_ONLY.contains(f))
             .collect();
         assert_eq!(render.drawn, expected);
-        assert_eq!(render.families.len(), 26, "{:?}", render.families);
+        assert_eq!(render.families.len(), 27, "{:?}", render.families);
         assert!(
             render.steps > 10_000,
             "only {} steps rendered",
