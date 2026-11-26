@@ -301,8 +301,8 @@ pub enum PartitionCommits {
     /// The SQLite metastore: one `MetastoreTransaction` on this catalog, the
     /// one every partition was opened against.
     Sqlite(Arc<CayenneCatalog>),
-    /// The object-native metastore: every partition's child table is on the
-    /// dataset's log, so the write's changes commit as one record of it.
+    /// The object-native metastore: children share a dataset log or each have
+    /// a partition log. The catalog commits them atomically in either shape.
     ObjectNative {
         /// The catalog every partition was opened against.
         catalog: Arc<dyn MetadataCatalog>,
@@ -384,8 +384,8 @@ impl CayennePartitionedInsertStrategy {
         &self,
         providers: &[Arc<dyn datafusion::catalog::TableProvider>],
     ) -> Result<(), DataFusionError> {
-        // The object-native metastore commits a write across partitions as one
-        // record naming files written at their final keys, so it leaves no
+        // The object-native metastore commits the manifests atomically on its
+        // logs, naming files written at their final keys, so it leaves no
         // cross-partition WAL to reconcile.
         let PartitionCommits::Sqlite(catalog) = &self.commits else {
             return Ok(());

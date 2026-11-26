@@ -417,10 +417,8 @@ impl CayennePartitionedOverwriteSink {
         )))
     }
 
-    /// Record every partition's overwrite on the object-native dataset log that
-    /// holds the partitioned table `table_id` and all its child tables as one
-    /// change, then commit it: the record holds every partition's overwrite or
-    /// is never written, whatever another task commits on the log meanwhile.
+    /// Commit the partition overwrites through the object-native catalog: one
+    /// deferred record for a shared log, or an intent across partition logs.
     async fn commit_in_one_record(
         catalog: &Arc<dyn MetadataCatalog>,
         table_id: &str,
@@ -436,15 +434,29 @@ impl CayennePartitionedOverwriteSink {
         };
         #[cfg(test)]
         during_partition_overwrite_commit_hook(table_id).await;
+        let shared_log = native.tables_share_log(prepared.iter().map(PreparedOverwrite::table_id));
         let buffered = cayenne::catalog::with_deferred_commits(PreparedOverwrite::apply_together(
             prepared, native,
         ))
         .await;
         if let Err(error) = buffered {
+            if !shared_log {
+                // Cross-log apply may have published a durable decision before
+                // returning an error. Keep its prepared files; recovery or the
+                // orphan sweep determines which files remain live.
+                return Err(OneRecordFailure::OutcomeUnknown(DataFusionError::External(
+                    Box::new(error),
+                )));
+            }
             native.abandon_pending(table_id).await;
             return Err(OneRecordFailure::NotRecorded(DataFusionError::External(
                 Box::new(error),
             )));
+        }
+        if !shared_log {
+            // The intent protocol already committed each participant. A parent
+            // flush would also publish buffers on partitions outside this write.
+            return Ok(());
         }
         catalog.commit_pending_for(table_id).await.map_err(|error| {
             OneRecordFailure::OutcomeUnknown(DataFusionError::External(Box::new(error)))
