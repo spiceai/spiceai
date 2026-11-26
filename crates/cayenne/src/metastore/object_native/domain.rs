@@ -1397,6 +1397,8 @@ impl Inner {
                 staged_checkpoint: 0,
                 pending: Vec::new(),
                 immediate,
+                served_ahead: std::collections::BTreeSet::new(),
+                shown: super::Shown::default(),
             },
             opened,
         )
@@ -1426,11 +1428,13 @@ impl Inner {
     }
 
     /// On a replica, apply the commits the writer made since this log last
-    /// read its head: one conditional GET when nothing changed. Returns the
-    /// log's revision afterwards. The writer's own state is always current.
+    /// read its head: one conditional GET when nothing changed. On the writer
+    /// of a dataset log in the partition-log shape, take in the partitions
+    /// other executors registered since ([`Self::follow_appended`]). Returns
+    /// the log's revision afterwards.
     pub(super) async fn follow(&mut self) -> CatalogResult<u64> {
         let Head::Replica(reader) = &mut self.head else {
-            return Ok(self.revision);
+            return self.follow_appended().await;
         };
         let poll = if self.reread {
             Poll::Reopen
@@ -1444,7 +1448,12 @@ impl Inner {
                     return Ok(self.revision);
                 }
                 self.revision += 1;
-                if let Err(error) = Self::apply_followed(&mut self.reader, entries) {
+                if let Err(error) = Self::apply_followed(
+                    &mut self.reader,
+                    &mut self.served_ahead,
+                    &mut self.shown,
+                    entries,
+                ) {
                     self.reread = true;
                     return Err(error);
                 }
@@ -1460,6 +1469,91 @@ impl Inner {
         Ok(self.revision)
     }
 
+    /// Whether other processes append to this log under its writer's lease:
+    /// a dataset log in the partition-log shape, where the executors that
+    /// write its partitions register them.
+    fn takes_appends(&self) -> bool {
+        self.reader
+            .state
+            .tables
+            .values()
+            .any(|table| table.log_shape == proto::LogShape::Partition as i32)
+    }
+
+    /// On this log's writer, take in what other executors appended to its head
+    /// since this writer last observed it: one conditional GET when nothing
+    /// changed, and only on a log that takes appends, with nothing buffered (a
+    /// flush takes them in when it commits on top of them). Each appended
+    /// record only registers partitions, which commutes with what this writer
+    /// committed; a head taken over by a later writer fences this one.
+    async fn follow_appended(&mut self) -> CatalogResult<u64> {
+        if self.stop.is_some() || !self.pending.is_empty() || !self.takes_appends() {
+            return Ok(self.revision);
+        }
+        let polled = self.writer_mut()?.poll_appended().await.map_err(invalid)?;
+        let entries = match polled {
+            object_store_occ::headlog::Appended::Unchanged => return Ok(self.revision),
+            object_store_occ::headlog::Appended::Fenced { .. } => {
+                tracing::info!("{}", fenced_message(&self.dataset));
+                self.stop = Some(Stop::Fenced);
+                self.reload_committed().await?;
+                return Ok(self.revision);
+            }
+            object_store_occ::headlog::Appended::Records(entries) => entries,
+        };
+        // The writer now commits on top of these records: one this state
+        // cannot take leaves the log to be read back before it writes again.
+        match self.take_appended(entries) {
+            Ok(()) => Ok(self.revision),
+            Err(error) => {
+                self.stop = Some(Stop::Unresolved);
+                Err(error)
+            }
+        }
+    }
+
+    /// Apply the records [`Self::follow_appended`] read, in commit order.
+    fn take_appended(
+        &mut self,
+        entries: Vec<object_store_occ::headlog::RecordWithCommit>,
+    ) -> CatalogResult<()> {
+        let mut taken = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let mut records = Vec::new();
+            for payload in Group::decode(entry.record.payload)
+                .map_err(invalid)?
+                .payloads
+            {
+                records.push(Record::decode(payload).map_err(invalid)?);
+            }
+            taken.push((entry.commit, records));
+        }
+        let registrations_only = taken.iter().flat_map(|(_, records)| records).all(|record| {
+            record
+                .actions
+                .iter()
+                .all(|action| matches!(action.kind, Some(Kind::AddPartition(_))))
+        });
+        if !registrations_only {
+            // Only this writer commits anything else under its lease.
+            return Err(invalid(format!(
+                "{} found a change it did not make under its own writer lease, so it reads its state back and accepts no change until that finishes",
+                subject(&self.dataset)
+            )));
+        }
+        if taken.is_empty() {
+            return Ok(());
+        }
+        self.revision += 1;
+        for (commit, records) in taken {
+            for record in &records {
+                self.reader.apply(record).map_err(invalid)?;
+            }
+            self.since_floor.push((commit, records));
+        }
+        Ok(())
+    }
+
     /// Read the committed log again from its head and follow it from there as
     /// a replica.
     async fn reread_as_replica(&mut self) -> CatalogResult<()> {
@@ -1473,12 +1567,20 @@ impl Inner {
         self.floor_state = replayed.floor_state;
         self.since_floor = replayed.since_floor;
         self.head = Head::Replica(Box::new(reader));
+        // The state is the log's own again: what was served ahead of a
+        // `Resolve` is served again once the catalog finds its decision.
+        self.served_ahead.clear();
+        self.shown.reread = true;
         Ok(())
     }
 
-    /// Apply records followed from the writer, in order.
+    /// Apply records followed from the writer, in order. A `Resolve` of a
+    /// transaction served ahead is dropped, since its actions already apply;
+    /// one that commits another transaction is noted in `shown`.
     fn apply_followed(
         reader: &mut DatasetStateReader,
+        served_ahead: &mut std::collections::BTreeSet<String>,
+        shown: &mut super::Shown,
         entries: Vec<object_store_occ::headlog::RecordWithCommit>,
     ) -> CatalogResult<()> {
         for entry in entries {
@@ -1486,11 +1588,70 @@ impl Inner {
                 .map_err(invalid)?
                 .payloads
             {
-                let record = Record::decode(payload).map_err(invalid)?;
+                let mut record = Record::decode(payload).map_err(invalid)?;
+                let mut aborted_ahead = None;
+                record.actions.retain(|action| match &action.kind {
+                    Some(Kind::Resolve(resolve)) if served_ahead.remove(&resolve.txn) => {
+                        if !resolve.commit {
+                            aborted_ahead = Some(resolve.txn.clone());
+                        }
+                        false
+                    }
+                    Some(Kind::Resolve(resolve)) => {
+                        shown.resolved |= resolve.commit;
+                        true
+                    }
+                    _ => true,
+                });
+                if let Some(txn) = aborted_ahead {
+                    return Err(invalid(format!(
+                        "transaction {txn} was served as committed from its decision, but its log resolves it as aborted"
+                    )));
+                }
+                if record.actions.is_empty() {
+                    continue;
+                }
                 reader.apply(&record).map_err(invalid)?;
             }
         }
         Ok(())
+    }
+
+    /// What following changed in the transactions across logs this replica
+    /// shows since the last call, and the transactions it holds prepared and
+    /// unresolved.
+    pub(super) fn take_shown(&mut self) -> (super::Shown, Vec<String>) {
+        let unresolved = self.reader.state.prepared.keys().cloned().collect();
+        (std::mem::take(&mut self.shown), unresolved)
+    }
+
+    /// Serve the prepared actions of `txn`, whose decision committed, before
+    /// this replica follows its `Resolve`.
+    pub(super) fn serve_committed(&mut self, txn: &str) -> CatalogResult<()> {
+        let Some(prepared) = self.reader.state.prepared.get(txn) else {
+            return Ok(());
+        };
+        let record = Record {
+            actions: vec![Action::new(Kind::Resolve(proto::Resolve {
+                txn: txn.to_string(),
+                footprint: prepared.footprint.iter().cloned().collect(),
+                commit: true,
+            }))],
+        };
+        self.reader.apply(&record).map_err(invalid)?;
+        self.served_ahead.insert(txn.to_string());
+        self.revision += 1;
+        Ok(())
+    }
+
+    /// Where this log's transactions across logs keep their records.
+    pub(super) fn transactions(&self) -> Path {
+        transactions_beside(&self.reader.prefix, self.dataset.is_empty())
+    }
+
+    /// Whether this instance follows the log rather than writes it.
+    pub(super) fn is_replica(&self) -> bool {
+        matches!(self.head, Head::Replica(_))
     }
 }
 

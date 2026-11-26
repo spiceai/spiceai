@@ -900,6 +900,16 @@ pub trait MetadataCatalog: Send + Sync {
     /// commits.
     async fn follow_commits(&self, table_id: &str) -> CatalogResult<u64>;
 
+    /// The snapshot the partitions of partitioned table `table_id` are read
+    /// at, when each partition is read on its own and a write may change
+    /// several at once: a scan that reads the same number before and after it
+    /// plans the partitions read them all at one snapshot, and plans them
+    /// again otherwise. `None` when the partitions are read together.
+    ///
+    /// No default: a wrapper must forward it, or a scan of a partitioned
+    /// table can show a write in some of its partitions and not the others.
+    async fn partition_snapshot(&self, table_id: &str) -> CatalogResult<Option<u64>>;
+
     /// Whether this instance may write `table_id`'s data to its location: open
     /// while it writes the table, closed while another instance does. Every
     /// data-file write and delete of a table checks it first, so an instance

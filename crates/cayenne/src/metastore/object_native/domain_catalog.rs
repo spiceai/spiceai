@@ -171,6 +171,10 @@ impl MetadataCatalog for Domain {
     fn data_write_gate(&self, _table_id: &str) -> crate::catalog::DataWriteGate {
         self.data_writes.clone()
     }
+    async fn partition_snapshot(&self, _table_id: &str) -> CatalogResult<Option<u64>> {
+        // One log holds every partition of its tables, read together.
+        Ok(None)
+    }
     async fn follow_commits(&self, _table_id: &str) -> CatalogResult<u64> {
         // Only a table that may not write asks: a replica's, or one opened
         // before this instance last became the writer.

@@ -86,7 +86,23 @@ impl MetadataCatalog for ObjectNativeCatalog {
         self.for_table(table_id).data_write_gate(table_id)
     }
     async fn follow_commits(&self, table_id: &str) -> CatalogResult<u64> {
-        self.for_table(table_id).follow_commits(table_id).await
+        let domain = self.for_table(table_id);
+        if super::views::dataset_folder_of(&domain.folder).is_some() {
+            return self.follow_partition(&domain).await;
+        }
+        let before = domain.inner.take().await.revision;
+        let revision = domain.follow_commits(table_id).await?;
+        // Partitions other executors registered since: open their logs, so
+        // this instance serves their rows.
+        if revision != before && self.is_dataset_log(&domain) {
+            let _ddl = self.ddl.lock().await;
+            self.refresh_routes(&domain).await;
+            self.open_partitions_of(&domain).await?;
+        }
+        Ok(revision)
+    }
+    async fn partition_snapshot(&self, table_id: &str) -> CatalogResult<Option<u64>> {
+        ObjectNativeCatalog::partition_snapshot(self, table_id).await
     }
     async fn init(&self) -> CatalogResult<()> {
         self.on_every_log(|domain| async move { domain.init().await })

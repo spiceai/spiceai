@@ -50,6 +50,8 @@ pub enum Error {
         "The 'partition_by' expressions are different from the expressions used to create the existing partition files. Revert the 'partition_by' expressions, delete the partition files, or change the location the partition files are stored to create new partitions."
     ))]
     PartitionByExpressionsChanged,
+    #[snafu(display("Failed to read the partitions at one snapshot: {source}"))]
+    ReadingSnapshot { source: StdError },
 }
 
 #[async_trait]
@@ -95,5 +97,29 @@ pub trait PartitionCreator: AsAny + Debug + Send + Sync {
     /// Returns the constraints (primary key, unique, etc.) for partitions.
     fn constraints(&self) -> Option<&Constraints> {
         None
+    }
+
+    /// The snapshot the partitions are read at, when each partition is read on
+    /// its own and one write may change several of them: a scan plans every
+    /// partition between two reads of it, and plans them again when they
+    /// differ, so the plan never shows such a write in some partitions only.
+    /// `None` (the default) when partitions are read independently of each
+    /// other, as a creator whose writes change one partition at a time does.
+    ///
+    /// # Errors
+    /// Returns an error when the snapshot cannot be read.
+    async fn read_snapshot(&self) -> Result<Option<u64>, Error> {
+        Ok(None)
+    }
+
+    /// The error a scan returns when the snapshot moved at every one of its
+    /// `attempts` to plan the partitions.
+    fn snapshot_unsettled(&self, attempts: usize) -> Error {
+        Error::ReadingSnapshot {
+            source: format!(
+                "writes across partitions changed them during each of {attempts} attempts to plan a scan; retry the query"
+            )
+            .into(),
+        }
     }
 }

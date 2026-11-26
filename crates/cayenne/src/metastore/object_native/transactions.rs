@@ -101,6 +101,39 @@ pub(super) async fn read_decision(
         .transpose()
 }
 
+/// What a reader found of a transaction it holds prepared.
+pub(super) enum Seen {
+    /// Its decision commits, read while its intent exists.
+    Commit,
+    /// Its decision aborts.
+    Abort,
+    /// No decision is recorded yet: it has not committed.
+    Undecided,
+    /// Its records are gone, so every participant resolved it.
+    Gone,
+}
+
+/// The outcome a reader holding `txn` prepared serves: its decision, then its
+/// intent. The intent is removed only once every participant resolved, and
+/// before the decision, so a decision read before an intent that is still
+/// there is the transaction's one outcome, and an intent still there after no
+/// decision was read means none was recorded then.
+pub(super) async fn read_outcome(
+    store: &Arc<dyn ObjectStore>,
+    transactions: &Path,
+    txn: &str,
+) -> CatalogResult<Seen> {
+    let decision = read_decision(store, transactions, txn).await?;
+    if !intent_exists(store, transactions, txn).await? {
+        return Ok(Seen::Gone);
+    }
+    Ok(match decision {
+        Some(true) => Seen::Commit,
+        Some(false) => Seen::Abort,
+        None => Seen::Undecided,
+    })
+}
+
 /// Record `commit` as the outcome of `txn` under `transactions` unless one is
 /// recorded, and return the recorded outcome. Exactly one outcome is recorded
 /// while the transaction's records exist.
@@ -649,6 +682,11 @@ impl ObjectNativeCatalog {
     /// decision, and its records are removed once storage shows no participant
     /// needs them ([`remove_if_finished`]).
     pub(super) async fn recover(&self) -> CatalogResult<()> {
+        // A replica writes nothing: it serves what is prepared from each
+        // transaction's decision instead (see `views`).
+        if self.config.access == super::Access::Replica {
+            return Ok(());
+        }
         let listed = self
             .store
             .list_with_delimiter(Some(&self.transactions))
@@ -665,6 +703,9 @@ impl ObjectNativeCatalog {
         // Records survive while a log holds their transaction prepared, so a
         // prepared transaction without them means its outcome is lost.
         for domain in self.domains() {
+            if domain.writer_generation().await.is_none() {
+                continue;
+            }
             if let Some((txn, _)) = domain
                 .unresolved()
                 .await
@@ -692,7 +733,10 @@ impl ObjectNativeCatalog {
             };
             if let Some(commit) = decision {
                 for domain in self.domains() {
-                    if !prepared.contains(&domain.folder) {
+                    // A log another instance writes is resolved by that instance.
+                    if !prepared.contains(&domain.folder)
+                        || domain.writer_generation().await.is_none()
+                    {
                         continue;
                     }
                     for (_, footprint) in domain

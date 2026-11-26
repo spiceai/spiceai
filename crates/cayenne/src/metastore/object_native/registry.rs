@@ -83,6 +83,10 @@ pub struct ObjectNativeCatalog {
     /// and resolved against it on every read, so a copy of the location opened
     /// at another URL reads its own data.
     anchor: Option<Arc<str>>,
+    /// How each dataset's partition logs are read at one snapshot, by the
+    /// dataset's folder ([`super::views`]).
+    pub(super) partition_views:
+        parking_lot::Mutex<HashMap<String, Arc<super::views::PartitionView>>>,
 }
 
 /// A partition registered with its own log.
@@ -367,9 +371,15 @@ impl ObjectNativeCatalog {
             dropping: Arc::new(parking_lot::Mutex::new(HashSet::new())),
             deletion_holds: parking_lot::Mutex::new(HashMap::new()),
             anchor,
+            partition_views: parking_lot::Mutex::new(HashMap::new()),
         };
         catalog.open_partition_logs().await?;
         catalog.recover().await?;
+        // What a replica serves of each dataset's partitions is whole from
+        // its first read: what a crash left prepared shows from its decision.
+        if catalog.config.access != super::Access::Writer {
+            catalog.resolve_every_partition().await?;
+        }
         catalog.reclaim().await?;
         Ok(catalog)
     }
@@ -429,6 +439,20 @@ impl ObjectNativeCatalog {
             || Arc::clone(&self.registry),
             |(_, dataset)| self.for_name(dataset),
         )
+    }
+
+    /// Every partition log this instance opened.
+    pub(super) fn partition_domains(&self) -> Vec<Arc<Domain>> {
+        self.routes.read().partitions.values().cloned().collect()
+    }
+
+    /// Whether `domain` is a dataset's own log.
+    pub(super) fn is_dataset_log(&self, domain: &Arc<Domain>) -> bool {
+        self.routes
+            .read()
+            .datasets
+            .values()
+            .any(|dataset| Arc::ptr_eq(dataset, domain))
     }
 
     /// The registry and every dataset's log.
@@ -1457,10 +1481,8 @@ impl ObjectNativeCatalog {
         // log, by the instance that writes it.
         let parent = self.routes.read().datasets.get(dataset).cloned();
         if let Some(parent) = parent {
-            if !parent.data_writes.allows() {
-                parent.follow_commits("").await?;
-                self.refresh_routes(&parent).await;
-            }
+            parent.follow_commits("").await?;
+            self.refresh_routes(&parent).await;
             self.open_partitions_of(&parent).await?;
         }
         let mut failed = None;

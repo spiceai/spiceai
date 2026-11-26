@@ -1187,3 +1187,64 @@ async fn a_registration_that_loses_a_race_to_the_same_registration_is_done() {
         assert_eq!(served(&location.committed().await, EAST).await.0, vec![5]);
     }
 }
+
+/// A writes the dataset's log and then stays idle: it commits nothing more
+/// to it. B registers a new partition in that log and writes rows to the
+/// partition. A's next follow of the dataset shows the partition and serves
+/// its rows, with no conditional write of the dataset's head of its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_idle_dataset_writer_follows_the_partitions_other_executors_register() {
+    for local in [false, true] {
+        let location = Location::new(local);
+        let a = Instance::start(&location, "a", LONG_LEASE).await;
+        a.create_empty().await;
+        let parent = a
+            .catalog
+            .get_table(DATASET)
+            .await
+            .expect("the dataset")
+            .table_id;
+        let head = dataset_log(&location).await.join("head");
+        let b = Instance::start(&location, "b", LONG_LEASE).await;
+        b.hold(&["b0"]).await.expect("B holds b0");
+        b.register("b0").await.expect("B registers b0");
+        b.commit("b0", &[7, 8], Some("lsn-b0"))
+            .await
+            .expect("B writes b0");
+        assert!(
+            a.catalog
+                .writer_watch(DATASET)
+                .is_some_and(|watch| *watch.borrow()),
+            "local={local}: A still writes the dataset"
+        );
+        let writes_before = a.head_writes(&head);
+
+        a.catalog
+            .follow_commits(&parent)
+            .await
+            .expect("A follows the dataset");
+        let partitions: Vec<Vec<String>> = a
+            .catalog
+            .get_partitions(&parent)
+            .await
+            .expect("A's partitions")
+            .into_iter()
+            .map(|partition| partition.partition_values)
+            .collect();
+        assert_eq!(
+            partitions,
+            vec![values("b0")],
+            "local={local}: A's dataset shows the partition B registered"
+        );
+        assert_eq!(
+            served(&a.catalog, "b0").await,
+            (vec![7, 8], Some("lsn-b0".to_string())),
+            "local={local}: A serves the rows B wrote"
+        );
+        assert_eq!(
+            a.head_writes(&head),
+            writes_before,
+            "local={local}: following sent no write of the dataset's head"
+        );
+    }
+}

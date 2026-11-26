@@ -1,0 +1,181 @@
+/*
+Copyright 2024-2026 The Spice.ai OSS Authors
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+     https://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+//! Reading the partition logs of a dataset as replicas, at one snapshot.
+//!
+//! A write across partitions commits through a transaction across logs: a
+//! `Prepare` in each partition's log, a decision, then a `Resolve` in each.
+//! A replica follows each partition's log on its own, so it can hold one
+//! partition's `Resolve` while another's log holds only the `Prepare`, or
+//! nothing yet. Two rules keep the transaction whole in what it serves:
+//!
+//! - **Resolution.** A `Prepare` its log has not resolved is served from the
+//!   transaction's decision: read the decision, then the intent. A committed
+//!   decision read while the intent exists is the transaction's outcome, and
+//!   the prepared actions are served before the log's `Resolve` is followed;
+//!   an aborted or absent one hides them. With the intent gone, every
+//!   participant has resolved, so the log is followed again for its `Resolve`.
+//! - **Closure.** Follows of one dataset's partitions take turns, and each one
+//!   that may change which transactions show (a committing `Resolve` followed,
+//!   a `Prepare` served from its decision, the log read again) raises the
+//!   dataset's snapshot number. A scan of the partitioned table reads the
+//!   number before and after it plans its partitions, and plans them all again
+//!   when it moved. A replica's scan follows each partition's log before it
+//!   reads it, so a plan between two equal numbers read every partition after
+//!   the last change: a transaction shown in one partition had its decision
+//!   recorded before that change, and so before every other partition's
+//!   follow, which found its `Prepare` or its `Resolve` and shows it too.
+
+use super::{Domain, registry::ObjectNativeCatalog, transactions};
+use crate::catalog::{CatalogError, CatalogResult};
+use std::sync::Arc;
+
+/// How many times one partition's log is followed again for the `Resolve` of
+/// a transaction whose records were removed.
+const MAX_REREADS: usize = 4;
+/// How long a scan or a follow waits for another follow of the same dataset's
+/// partitions.
+const WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// A dataset's partition logs as this instance serves them.
+#[derive(Default)]
+pub(super) struct PartitionView {
+    /// Rises at each step that may change which transactions show; held for
+    /// the length of each step.
+    snapshot: tokio::sync::Mutex<u64>,
+}
+
+/// The dataset folder of a partition log's folder `<dataset>/partitions/<id>`.
+pub(super) fn dataset_folder_of(folder: &str) -> Option<&str> {
+    folder
+        .split_once("/partitions/")
+        .map(|(dataset, _)| dataset)
+}
+
+fn snapshot_wait_error(dataset: &str) -> CatalogError {
+    CatalogError::InvalidOperationNoSource {
+        message: format!(
+            "Failed to read the partitions of dataset '{dataset}' at one snapshot: another read of its partitions did not finish within {}s, so the query was not answered. Retry the query; if it keeps failing, check that the dataset's location answers requests.",
+            WAIT.as_secs()
+        ),
+    }
+}
+
+fn snapshot_unsettled_error(dataset: &str, cause: &str) -> CatalogError {
+    CatalogError::InvalidOperationNoSource {
+        message: format!(
+            "Failed to read the partitions of dataset '{dataset}' at one snapshot ({cause}), so the query was not answered rather than show a write across its partitions in only some of them. Retry the query."
+        ),
+    }
+}
+
+impl ObjectNativeCatalog {
+    fn partition_view(&self, dataset_folder: &str) -> Arc<PartitionView> {
+        Arc::clone(
+            self.partition_views
+                .lock()
+                .entry(dataset_folder.to_string())
+                .or_default(),
+        )
+    }
+
+    /// The snapshot number of the partitions of the dataset that holds table
+    /// `table_id`, once no step of theirs is running: equal before and after a
+    /// scan plans them exactly when no step that could change which
+    /// transactions show ran in between. `None` for the name registry's tables.
+    pub(super) async fn partition_snapshot(&self, table_id: &str) -> CatalogResult<Option<u64>> {
+        let domain = self.for_table(table_id);
+        let folder = dataset_folder_of(&domain.folder).unwrap_or(&domain.folder);
+        if folder.is_empty() {
+            return Ok(None);
+        }
+        let view = self.partition_view(folder);
+        let snapshot = tokio::time::timeout(WAIT, view.snapshot.lock())
+            .await
+            .map_err(|_| snapshot_wait_error(domain.dataset_name()))?;
+        Ok(Some(*snapshot))
+    }
+
+    /// Follow partition log `domain` as one turn of its dataset's partitions
+    /// (see the module documentation), and return its revision.
+    pub(super) async fn follow_partition(&self, domain: &Arc<Domain>) -> CatalogResult<u64> {
+        let Some(dataset) = dataset_folder_of(&domain.folder) else {
+            return domain.inner.take().await.follow().await;
+        };
+        let view = self.partition_view(dataset);
+        let mut snapshot = tokio::time::timeout(WAIT, view.snapshot.lock())
+            .await
+            .map_err(|_| snapshot_wait_error(domain.dataset_name()))?;
+        self.follow_resolving(domain, &mut snapshot).await
+    }
+
+    /// Follow every partition log of every dataset this instance opened, as a
+    /// catalog opened as a replica does before it serves them, so what a crash
+    /// left prepared shows from its decision on the first read.
+    pub(super) async fn resolve_every_partition(&self) -> CatalogResult<()> {
+        for domain in self.partition_domains() {
+            self.follow_partition(&domain).await?;
+        }
+        Ok(())
+    }
+
+    /// Follow one partition log and resolve what it holds prepared from each
+    /// transaction's decision, raising `snapshot` when what it shows of the
+    /// transactions across logs may have changed. Returns its revision.
+    async fn follow_resolving(
+        &self,
+        domain: &Arc<Domain>,
+        snapshot: &mut u64,
+    ) -> CatalogResult<u64> {
+        let mut inner = domain.inner.take().await;
+        if !inner.is_replica() {
+            // The instance that writes a partition's log serves its own state.
+            return inner.follow().await;
+        }
+        let transactions_path = inner.transactions();
+        for _ in 0..MAX_REREADS {
+            // Raised before anything can change, so a step cancelled midway
+            // still moves the number; lowered again when nothing changed.
+            *snapshot += 1;
+            inner.follow().await?;
+            let (shown, unresolved) = inner.take_shown();
+            let mut changed = shown.reread || shown.resolved;
+            let mut gone = false;
+            for txn in unresolved {
+                match transactions::read_outcome(&self.store, &transactions_path, &txn).await? {
+                    transactions::Seen::Commit => {
+                        inner.serve_committed(&txn)?;
+                        changed = true;
+                    }
+                    transactions::Seen::Abort | transactions::Seen::Undecided => {}
+                    transactions::Seen::Gone => gone = true,
+                }
+            }
+            if !changed {
+                *snapshot -= 1;
+            }
+            if !gone {
+                return Ok(inner.revision);
+            }
+        }
+        Err(snapshot_unsettled_error(
+            domain.dataset_name(),
+            &format!(
+                "the records of a write across its partitions were removed, and its log did not show the write's outcome after {MAX_REREADS} reads"
+            ),
+        ))
+    }
+}

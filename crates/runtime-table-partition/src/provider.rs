@@ -106,6 +106,83 @@ pub struct PartitionTableProvider {
 }
 
 impl PartitionTableProvider {
+    /// The scans of every partition `partition_filters` keeps, planned between
+    /// two equal reads of the creator's snapshot ([`PartitionCreator::read_snapshot`]):
+    /// planned again, up to [`Self::SNAPSHOT_ATTEMPTS`] times, while it moves.
+    async fn plan_partitions_at_one_snapshot(
+        &self,
+        state: &dyn Session,
+        projection: Option<&Vec<usize>>,
+        partition_filters: &[Expr],
+        data_filters: &[Expr],
+        limit: Option<usize>,
+    ) -> Result<Vec<Arc<dyn ExecutionPlan>>, DataFusionError> {
+        let snapshot_error =
+            |error: super::creator::Error| DataFusionError::External(Box::new(error));
+        for _ in 0..Self::SNAPSHOT_ATTEMPTS {
+            let before = self.creator.read_snapshot().await.map_err(snapshot_error)?;
+            let plans = self
+                .plan_partitions(state, projection, partition_filters, data_filters, limit)
+                .await?;
+            if before.is_none()
+                || self.creator.read_snapshot().await.map_err(snapshot_error)? == before
+            {
+                return Ok(plans);
+            }
+        }
+        Err(snapshot_error(
+            self.creator.snapshot_unsettled(Self::SNAPSHOT_ATTEMPTS),
+        ))
+    }
+
+    /// How many times a scan plans its partitions while their snapshot moves.
+    const SNAPSHOT_ATTEMPTS: usize = 16;
+
+    /// The scans of every partition `partition_filters` keeps.
+    async fn plan_partitions(
+        &self,
+        state: &dyn Session,
+        projection: Option<&Vec<usize>>,
+        partition_filters: &[Expr],
+        data_filters: &[Expr],
+        limit: Option<usize>,
+    ) -> Result<Vec<Arc<dyn ExecutionPlan>>, DataFusionError> {
+        let partitions = self.partitions.read().await;
+        let mut plans = Vec::with_capacity(partitions.len());
+        for partition in partitions.values() {
+            // Check if this partition should be pruned based on ANY partition expression
+            let mut should_prune = false;
+            for (idx, partition_expr) in self.partition_by.iter().enumerate() {
+                // Get the partition value for this expression
+                let partition_value = partition.partition_values.get(idx).ok_or_else(|| {
+                    DataFusionError::Internal(format!("Partition missing value at index {idx}"))
+                })?;
+
+                if prune_partition(
+                    partition_filters,
+                    &partition_expr.expression,
+                    partition_value,
+                    &self.schema,
+                )? {
+                    should_prune = true;
+                    break;
+                }
+            }
+
+            if should_prune {
+                continue;
+            }
+
+            let plan = partition
+                .table_provider
+                .scan(state, projection, data_filters, limit)
+                .await?;
+            plans.push(plan);
+        }
+
+        Ok(plans)
+    }
+
     /// Checks if a filter expression contains or references any of the partition expressions.
     /// This is used to identify filters that can be used for partition pruning.
     fn filter_contains_any_partition_expr(
@@ -431,39 +508,15 @@ impl TableProvider for PartitionTableProvider {
             .map(|(filter, _)| filter.clone())
             .collect();
 
-        let partitions = self.partitions.read().await;
-        let mut plans = Vec::with_capacity(partitions.len());
-        for partition in partitions.values() {
-            // Check if this partition should be pruned based on ANY partition expression
-            let mut should_prune = false;
-            for (idx, partition_expr) in self.partition_by.iter().enumerate() {
-                // Get the partition value for this expression
-                let partition_value = partition.partition_values.get(idx).ok_or_else(|| {
-                    DataFusionError::Internal(format!("Partition missing value at index {idx}"))
-                })?;
-
-                if prune_partition(
-                    &partition_filters,
-                    &partition_expr.expression,
-                    partition_value,
-                    &self.schema,
-                )? {
-                    should_prune = true;
-                    break;
-                }
-            }
-
-            if should_prune {
-                continue;
-            }
-
-            let plan = partition
-                .table_provider
-                .scan(state, projection, &data_filters, limit)
-                .await?;
-            plans.push(plan);
-        }
-
+        let plans = self
+            .plan_partitions_at_one_snapshot(
+                state,
+                projection,
+                &partition_filters,
+                &data_filters,
+                limit,
+            )
+            .await?;
         let plan = match plans {
             plans if plans.is_empty() => {
                 let projected_schema = project_schema(&self.schema, projection)?;

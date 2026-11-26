@@ -477,6 +477,28 @@ impl PartitionCreator for CayennePartitionCreator {
         Ok(result)
     }
 
+    /// Partitions of a dataset in an object-native location in the partition-log
+    /// shape each have a log of their own, which a replica follows on its own;
+    /// the catalog numbers the snapshots at which a write across them shows in
+    /// all or none ([`MetadataCatalog::partition_snapshot`]).
+    async fn read_snapshot(&self) -> Result<Option<u64>, creator::Error> {
+        self.catalog
+            .partition_snapshot(&self.table_id)
+            .await
+            .boxed()
+            .context(creator::ReadingSnapshotSnafu)
+    }
+
+    fn snapshot_unsettled(&self, attempts: usize) -> creator::Error {
+        creator::Error::ReadingSnapshot {
+            source: format!(
+                "writes across the partitions of dataset '{}' changed them during each of {attempts} attempts to plan a scan, so the query was not answered rather than show such a write in only some partitions; retry the query",
+                self.table_name
+            )
+            .into(),
+        }
+    }
+
     /// This creator reports every filter `Inexact`, so a filter it is asked about
     /// stays available to `scan()`, where the partition providers use it to prune
     /// files, prune the mem-tier, and detect primary-key point lookups.

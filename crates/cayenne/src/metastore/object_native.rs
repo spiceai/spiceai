@@ -36,6 +36,7 @@ mod registry;
 mod slot;
 mod transactions;
 mod unit;
+mod views;
 pub use cayenne_metastore_actions::proto::LogShape;
 pub use domain_catalog::OverwriteCommit;
 pub use registry::{ObjectNativeCatalog, TableDeletionHolds, dataset_log_at, new_dataset_folder};
@@ -153,6 +154,22 @@ struct Inner {
     /// Deletes the log's objects below its floor, off the commit path: at
     /// most one collection runs at a time, started after a checkpoint.
     collector: Arc<tokio::sync::Mutex<Collector>>,
+    /// On a replica, the transactions across logs whose decision committed and
+    /// whose prepared actions this log serves before its own `Resolve` is
+    /// followed; that `Resolve` then changes nothing.
+    served_ahead: std::collections::BTreeSet<String>,
+    /// What following this replica changed in the transactions across logs it
+    /// shows, since the catalog last took it ([`Inner::take_shown`]).
+    shown: Shown,
+}
+
+/// The transactions across logs a replica's follow started to show.
+#[derive(Default)]
+struct Shown {
+    /// A committing `Resolve` was followed for a transaction not served ahead.
+    resolved: bool,
+    /// The state was read again from the head, so any transaction may show now.
+    reread: bool,
 }
 
 /// Buffered changes for a set of tables. Actions on different tables commute,
