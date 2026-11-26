@@ -1,0 +1,800 @@
+/*
+Copyright 2024-2026 The Spice.ai OSS Authors
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+     https://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+//! Several instances writing one dataset, one partition log each, under a
+//! writer lease per partition: the instance a partition is assigned to
+//! ([`ObjectNativeCatalog::hold_partitions`]) takes it over at once, the
+//! previous writer is fenced at its next commit and steps down at its next
+//! renewal, and every other partition keeps its writer undisturbed. Each test
+//! runs on an in-memory store and on a local directory.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use arrow::array::Int64Array;
+use arrow::datatypes::{DataType, Field, Schema};
+use arrow::record_batch::RecordBatch;
+use cayenne::MetadataCatalog;
+use cayenne::metadata::{CreateTableOptions, InlinedData, PartitionMetadata, VortexConfig};
+use cayenne::metastore::object_native::{
+    Access, LeaseSettings, NativeCatalogConfig, ObjectNativeCatalog,
+};
+use cayenne_metastore_actions::proto::LogShape;
+use futures::TryStreamExt;
+use object_store::memory::InMemory;
+use object_store::path::Path;
+use object_store::{ObjectStore, ObjectStoreExt};
+use object_store_sim::Op;
+use object_store_sim::fault::FaultStore;
+
+const LOCATION: &str = "s3://bucket/state/cayenne/v1";
+const DATASET: &str = "orders";
+const DATA: &str = "s3://bucket/state/cayenne/v1/datasets/orders/data";
+/// Short, so a renewal comes every 200ms.
+const LEASE: Duration = Duration::from_millis(600);
+/// Long, so a test that passes within it waited for no lapse.
+const LONG_LEASE: Duration = Duration::from_secs(60);
+const EAST: &str = "east";
+const WEST: &str = "west";
+
+fn options(name: &str, partitioned: bool) -> CreateTableOptions {
+    CreateTableOptions {
+        table_name: name.into(),
+        schema: Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)])),
+        primary_key: vec![],
+        on_conflict: None,
+        base_path: DATA.into(),
+        partition_column: partitioned.then(|| "region".into()),
+        vortex_config: VortexConfig::default(),
+    }
+}
+
+fn values(value: &str) -> Vec<String> {
+    vec![value.to_string()]
+}
+
+fn child_name(value: &str) -> String {
+    cayenne::partition_naming::partition_child_candidate_names(DATASET, &values(value))[0].clone()
+}
+
+/// The source position key of a partition's child table.
+fn position_key(value: &str) -> String {
+    format!("pg/{}", child_name(value))
+}
+
+/// The objects every instance shares: in memory, or in a local directory.
+struct Location {
+    _directory: tempfile::TempDir,
+    objects: Arc<dyn ObjectStore>,
+}
+
+impl Location {
+    fn new(local: bool) -> Self {
+        let directory = tempfile::tempdir().expect("directory");
+        let objects: Arc<dyn ObjectStore> = if local {
+            Arc::new(
+                object_store_occ::LocalConditionalPut::new_durable(directory.path())
+                    .expect("local store"),
+            )
+        } else {
+            Arc::new(InMemory::new())
+        };
+        Self {
+            _directory: directory,
+            objects,
+        }
+    }
+
+    /// A catalog that reads every log without taking anything over, for
+    /// what is committed, read straight from the location.
+    async fn committed(&self) -> ObjectNativeCatalog {
+        ObjectNativeCatalog::open_or_create_at_with_config(
+            Arc::clone(&self.objects),
+            Path::from(crate::common::LOCATION_CATALOG),
+            LOCATION,
+            NativeCatalogConfig {
+                access: Access::Replica,
+                ..NativeCatalogConfig::default()
+            },
+        )
+        .await
+        .expect("open a replica")
+    }
+
+    /// The prefix of partition `value`'s log.
+    async fn partition_log(&self, value: &str) -> Path {
+        self.committed()
+            .await
+            .partition_log(DATASET, &values(value))
+            .expect("the partition is registered")
+    }
+
+    async fn lease(&self, value: &str) -> object_store_occ::lease::LeaseRecord {
+        let path = self
+            .partition_log(value)
+            .await
+            .join("leases")
+            .join("writer.json");
+        let bytes = self
+            .objects
+            .get(&path)
+            .await
+            .expect("lease stored")
+            .bytes()
+            .await
+            .expect("read lease");
+        object_store_occ::lease::LeaseRecord::parse(&bytes).expect("a lease record")
+    }
+}
+
+/// One instance: its own identity, and its requests through its own
+/// `FaultStore`, whose log shows what it sent.
+struct Instance {
+    requests: Arc<FaultStore>,
+    catalog: ObjectNativeCatalog,
+}
+
+impl Instance {
+    async fn start(location: &Location, identity: &'static str, lease: Duration) -> Self {
+        let requests = Arc::new(FaultStore::new(Arc::clone(&location.objects)));
+        let catalog = ObjectNativeCatalog::open_or_create_at_with_config(
+            Arc::clone(&requests) as Arc<dyn ObjectStore>,
+            Path::from(crate::common::LOCATION_CATALOG),
+            LOCATION,
+            NativeCatalogConfig {
+                access: Access::Leased(LeaseSettings {
+                    duration: lease,
+                    identity: Some(identity),
+                }),
+                ..NativeCatalogConfig::default()
+            },
+        )
+        .await
+        .expect("open the object-native catalog");
+        catalog.init().await.expect("init");
+        Self { requests, catalog }
+    }
+
+    /// Create the dataset in the partition-log shape and register `east` and
+    /// `west`; this instance holds the partitions `held`.
+    async fn create(&self, held: &[&str]) {
+        let parent = self
+            .catalog
+            .create_table_with_log_shape(options(DATASET, true), LogShape::Partition)
+            .await
+            .expect("create the dataset");
+        self.hold(held).await.expect("hold before registration");
+        for value in [EAST, WEST] {
+            self.catalog
+                .add_partition(PartitionMetadata::new_composite(
+                    parent.clone(),
+                    vec!["region".into()],
+                    values(value),
+                    DATA.into(),
+                    false,
+                ))
+                .await
+                .expect("register the partition");
+        }
+    }
+
+    async fn hold(&self, held: &[&str]) -> cayenne::CatalogResult<()> {
+        let held: Vec<Vec<String>> = held.iter().map(|value| values(value)).collect();
+        self.catalog.hold_partitions(DATASET, &held).await
+    }
+
+    async fn child(&self, value: &str) -> String {
+        self.catalog
+            .get_table(&child_name(value))
+            .await
+            .expect("the partition's child table")
+            .table_id
+    }
+
+    /// Commit rows `ids` to partition `value`, with source position
+    /// `position` in the same record when given.
+    async fn commit(
+        &self,
+        value: &str,
+        ids: &[i64],
+        position: Option<&str>,
+    ) -> cayenne::CatalogResult<()> {
+        let child = self.child(value).await;
+        cayenne::catalog::with_deferred_commits(async {
+            self.stage(&child, value, ids, position).await?;
+            self.catalog.commit_pending_for(&child).await
+        })
+        .await
+    }
+
+    /// Stage rows and a position without committing them.
+    async fn stage(
+        &self,
+        child: &str,
+        value: &str,
+        ids: &[i64],
+        position: Option<&str>,
+    ) -> cayenne::CatalogResult<()> {
+        let sequence = self.catalog.reserve_sequence_numbers(child, 1).await?;
+        self.catalog
+            .add_inlined_data(data(child, ids, sequence))
+            .await?;
+        if let Some(position) = position {
+            self.catalog
+                .set_sidecar_value(&position_key(value), Some(position.as_bytes().to_vec()))
+                .await?;
+        }
+        Ok(())
+    }
+
+    fn writes(&self, value: &str) -> bool {
+        self.catalog
+            .partition_writer_watch(DATASET, &values(value))
+            .is_some_and(|watch| *watch.borrow())
+    }
+
+    /// Conditional writes of the head at `head`: `(accepted, refused)`.
+    fn head_writes(&self, head: &Path) -> (usize, usize) {
+        let log = self.requests.log();
+        let cas = log
+            .iter()
+            .filter(|request| request.op == Op::Cas && &request.path == head);
+        let refused = cas
+            .clone()
+            .filter(|request| request.result.is_err())
+            .count();
+        (cas.count() - refused, refused)
+    }
+}
+
+fn data(table: &str, ids: &[i64], sequence: i64) -> InlinedData {
+    let schema = options("unused", false).schema;
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![Arc::new(Int64Array::from(ids.to_vec()))],
+    )
+    .expect("batch");
+    let mut ipc = Vec::new();
+    {
+        let mut writer =
+            arrow::ipc::writer::StreamWriter::try_new(&mut ipc, &schema).expect("writer");
+        writer.write(&batch).expect("write IPC");
+        writer.finish().expect("finish IPC");
+    }
+    InlinedData {
+        inlined_id: uuid::Uuid::now_v7().to_string(),
+        table_id: table.into(),
+        partition_key: None,
+        data_ipc: ipc,
+        record_count: i64::try_from(ids.len()).expect("row count"),
+        sequence_number: sequence,
+        created_at: String::new(),
+    }
+}
+
+/// The rows of partition `value` and its source position, as `catalog` serves
+/// them, sorted.
+async fn served(catalog: &ObjectNativeCatalog, value: &str) -> (Vec<i64>, Option<String>) {
+    let child = catalog
+        .get_table(&child_name(value))
+        .await
+        .expect("the partition's child table")
+        .table_id;
+    catalog.follow_commits(&child).await.expect("follow");
+    let mut rows = Vec::new();
+    for entry in catalog.get_inlined_data(&child).await.expect("rows") {
+        for batch in
+            arrow::ipc::reader::StreamReader::try_new(std::io::Cursor::new(entry.data_ipc), None)
+                .expect("IPC")
+        {
+            rows.extend(
+                batch
+                    .expect("batch")
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .expect("id")
+                    .values()
+                    .iter()
+                    .copied(),
+            );
+        }
+    }
+    rows.sort_unstable();
+    let position = catalog
+        .sidecar_value(&position_key(value))
+        .await
+        .expect("position")
+        .map(|bytes| String::from_utf8(bytes).expect("text position"));
+    (rows, position)
+}
+
+async fn wait_for(limit: Duration, what: &str, mut condition: impl FnMut() -> bool) {
+    let deadline = Instant::now() + limit;
+    while !condition() {
+        assert!(Instant::now() < deadline, "{what} within {limit:?}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+fn fenced(error: &cayenne::CatalogError) -> bool {
+    let text = error.to_string();
+    text.contains("is now written by another instance") && text.contains("Fenced")
+}
+
+/// A holds `east` and B `west`; C is assigned `east` and takes it over at
+/// once while A's lease is live. A's next commit to `east` is refused at
+/// publication and changes nothing; B commits `west` throughout without one
+/// conditional write of its head refused; each partition ends with exactly
+/// the rows its writers were told were saved.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_instances_write_different_partitions_and_a_takeover_fences_only_its_former_writer() {
+    for local in [false, true] {
+        let location = Location::new(local);
+        let a = Instance::start(&location, "a", LONG_LEASE).await;
+        a.create(&[EAST]).await;
+        let b = Arc::new(Instance::start(&location, "b", LONG_LEASE).await);
+        b.hold(&[WEST]).await.expect("B holds west");
+        assert!(a.writes(EAST) && !a.writes(WEST), "A writes east only");
+        assert!(b.writes(WEST) && !b.writes(EAST), "B writes west only");
+        a.commit(EAST, &[1, 2], None).await.expect("A writes east");
+        b.commit(WEST, &[100], None).await.expect("B writes west");
+
+        // B keeps committing west while C takes east over.
+        let west_head = location.partition_log(WEST).await.join("head");
+        let (go, ready) = tokio::sync::oneshot::channel::<()>();
+        let writer = tokio::spawn({
+            let b = Arc::clone(&b);
+            async move {
+                let mut acknowledged = vec![100];
+                let mut go = Some(ready);
+                for id in 101..=130 {
+                    b.commit(WEST, &[id], None)
+                        .await
+                        .expect("B keeps writing west");
+                    acknowledged.push(id);
+                    if id == 105
+                        && let Some(go) = go.take()
+                    {
+                        go.await.expect("C starts");
+                    }
+                }
+                acknowledged
+            }
+        });
+        let c = Instance::start(&location, "c", LONG_LEASE).await;
+        go.send(()).expect("B waits");
+        let started = Instant::now();
+        c.hold(&[EAST]).await.expect("C takes east over");
+        assert!(
+            started.elapsed() < LONG_LEASE / 4,
+            "C waited for no lapse: {:?}",
+            started.elapsed()
+        );
+        let refused = a
+            .commit(EAST, &[3], None)
+            .await
+            .expect_err("A's next commit to east is fenced");
+        assert!(fenced(&refused), "{refused}");
+        assert!(c.writes(EAST), "C writes east");
+        assert_eq!(
+            served(&a.catalog, EAST).await.0,
+            vec![1, 2],
+            "A shows no change"
+        );
+        c.commit(EAST, &[4], None).await.expect("C writes east");
+        let acknowledged = writer.await.expect("B's writer");
+
+        let (accepted, lost) = b.head_writes(&west_head);
+        assert_eq!(lost, 0, "B lost no conditional write of west's head");
+        assert!(accepted >= acknowledged.len(), "{accepted} head commits");
+        let committed = location.committed().await;
+        assert_eq!(served(&committed, EAST).await.0, vec![1, 2, 4]);
+        assert_eq!(served(&committed, WEST).await.0, acknowledged);
+        let lease = location.lease(EAST).await;
+        assert_eq!(lease.holder_identity, "c");
+        let head = object_store_occ::headlog::head_generation(
+            location.objects.as_ref(),
+            &location.partition_log(EAST).await,
+        )
+        .await
+        .expect("read the head")
+        .expect("a head");
+        assert_eq!(
+            lease.generation, head,
+            "the head is at the lease's generation"
+        );
+    }
+}
+
+/// A writer whose partition another instance took over stops sending data
+/// writes at its next renewal, without trying to commit first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fenced_partition_writer_closes_its_gate_at_its_next_renewal() {
+    for local in [false, true] {
+        let location = Location::new(local);
+        let a = Instance::start(&location, "a", LEASE).await;
+        a.create(&[EAST]).await;
+        a.commit(EAST, &[1], None).await.expect("A writes east");
+        let c = Instance::start(&location, "c", LEASE).await;
+        // Several renewals pass with A writing east and C not assigned it.
+        tokio::time::sleep(LEASE).await;
+        assert!(a.writes(EAST) && !c.writes(EAST));
+        c.hold(&[EAST]).await.expect("C takes east over");
+        assert!(c.writes(EAST));
+        wait_for(LEASE, "A stops writing east", || !a.writes(EAST)).await;
+        // It stays stopped, and C writes on.
+        tokio::time::sleep(LEASE).await;
+        assert!(!a.writes(EAST) && c.writes(EAST));
+        c.commit(EAST, &[2], None).await.expect("C writes east");
+        assert_eq!(served(&a.catalog, EAST).await.0, vec![1, 2], "A follows C");
+    }
+}
+
+/// The instance a partition is reassigned to resumes it from exactly what
+/// the previous writer committed: its rows and the source position in its
+/// log. What the previous writer accepted but had not committed never appears.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reassigned_partition_resumes_its_committed_state() {
+    for local in [false, true] {
+        let location = Location::new(local);
+        let a = Instance::start(&location, "a", LONG_LEASE).await;
+        a.create(&[EAST]).await;
+        // C opens before A commits, so its view of east is behind.
+        let c = Instance::start(&location, "c", LONG_LEASE).await;
+        a.commit(EAST, &[1, 2], Some("lsn-2"))
+            .await
+            .expect("A writes east");
+        a.commit(EAST, &[3], Some("lsn-3"))
+            .await
+            .expect("A writes east");
+        // Accepted and not committed: never acknowledged to the source.
+        let child = a.child(EAST).await;
+        cayenne::catalog::with_deferred_commits(a.stage(&child, EAST, &[4], Some("lsn-4")))
+            .await
+            .expect("A stages east");
+
+        c.hold(&[EAST]).await.expect("C takes east over");
+        assert_eq!(
+            served(&c.catalog, EAST).await,
+            (vec![1, 2, 3], Some("lsn-3".to_string()))
+        );
+        let refused = a
+            .catalog
+            .commit_pending_for(&child)
+            .await
+            .expect_err("A's staged change is fenced");
+        assert!(fenced(&refused), "{refused}");
+        // The position is the partition log's own.
+        let log = location.partition_log(EAST).await;
+        let state = log_state(&location, log).await;
+        assert_eq!(
+            state
+                .positions
+                .get(&(position_key(EAST), String::new()))
+                .map(Vec::as_slice),
+            Some(b"lsn-3".as_slice())
+        );
+        c.commit(EAST, &[5], Some("lsn-5"))
+            .await
+            .expect("C writes east");
+        assert_eq!(
+            served(&location.committed().await, EAST).await,
+            (vec![1, 2, 3, 5], Some("lsn-5".to_string()))
+        );
+    }
+}
+
+/// An instance no longer assigned a partition hands it back at a commit
+/// boundary: what it accepted commits, its lease is released, and it stops
+/// writing. The instance assigned it next takes it over at once, with a lease
+/// that would take a minute to lapse.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn handing_back_a_partition_releases_its_lease_and_another_instance_takes_it_without_waiting_for_lapse()
+ {
+    for local in [false, true] {
+        let location = Location::new(local);
+        let a = Instance::start(&location, "a", LONG_LEASE).await;
+        a.create(&[EAST]).await;
+        a.commit(EAST, &[1], None).await.expect("A writes east");
+        let child = a.child(EAST).await;
+        cayenne::catalog::with_deferred_commits(a.stage(&child, EAST, &[2], None))
+            .await
+            .expect("A stages east");
+
+        a.hold(&[]).await.expect("A hands east back");
+        assert!(!a.writes(EAST), "A stops writing east");
+        let released = location.lease(EAST).await;
+        assert_eq!(
+            (
+                released.holder_identity.as_str(),
+                released.lease_duration_ms
+            ),
+            ("a", 0),
+            "A released its lease"
+        );
+        assert_eq!(
+            served(&location.committed().await, EAST).await.0,
+            vec![1, 2],
+            "what A accepted committed"
+        );
+
+        let c = Instance::start(&location, "c", LONG_LEASE).await;
+        let started = Instant::now();
+        c.hold(&[EAST]).await.expect("C takes east");
+        c.commit(EAST, &[3], None).await.expect("C writes east");
+        assert!(
+            started.elapsed() < LONG_LEASE / 4,
+            "C waited {:?}",
+            started.elapsed()
+        );
+        let refused = a
+            .commit(EAST, &[9], None)
+            .await
+            .expect_err("A no longer writes east");
+        assert!(
+            refused
+                .to_string()
+                .contains("written by another Spice instance"),
+            "{refused}"
+        );
+        assert_eq!(
+            served(&location.committed().await, EAST).await.0,
+            vec![1, 2, 3]
+        );
+    }
+}
+
+/// An instance never takes a partition it is not assigned, even once the
+/// lease of the instance writing it lapses, and balancing never moves one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unassigned_instance_never_takes_a_partition_over() {
+    for local in [false, true] {
+        let location = Location::new(local);
+        let a = Instance::start(&location, "a", LEASE).await;
+        a.create(&[EAST, WEST]).await;
+        let b = Instance::start(&location, "b", LEASE).await;
+        // B writes nothing while A, writing both, would be over its share.
+        tokio::time::sleep(LEASE * 4).await;
+        assert!(a.writes(EAST) && a.writes(WEST), "A keeps both");
+        assert!(!b.writes(EAST) && !b.writes(WEST), "B takes neither");
+        // A stops; its leases lapse; B still takes neither.
+        drop(a);
+        tokio::time::sleep(LEASE * 4).await;
+        assert!(!b.writes(EAST) && !b.writes(WEST), "B takes neither");
+        let partition_writes: Vec<String> = b
+            .requests
+            .log()
+            .into_iter()
+            .filter(|request| {
+                request.path.as_ref().contains("/partitions/")
+                    && !matches!(
+                        request.op,
+                        Op::Get | Op::GetConditional | Op::Head | Op::List
+                    )
+            })
+            .map(|request| format!("{:?} {}", request.op, request.path))
+            .collect();
+        assert_eq!(partition_writes, Vec::<String>::new());
+        assert_eq!(location.lease(EAST).await.holder_identity, "a");
+    }
+}
+
+/// A partition registered while no instance was assigned it has no log yet.
+/// An instance it is not assigned to, or a replica, leaves it so; the
+/// instance it is assigned to creates it, empty, and writes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_registered_partition_without_a_log_is_created_by_the_instance_it_is_assigned_to() {
+    for local in [false, true] {
+        let location = Location::new(local);
+        let a = Instance::start(&location, "a", LONG_LEASE).await;
+        a.create(&[]).await;
+        let b = Instance::start(&location, "b", LONG_LEASE).await;
+        let committed = location.committed().await;
+        let log = committed
+            .partition_log(DATASET, &values(WEST))
+            .expect("registered");
+        let heads = || async {
+            location
+                .objects
+                .list(Some(&log))
+                .try_collect::<Vec<_>>()
+                .await
+                .expect("list")
+                .into_iter()
+                .filter(|meta| meta.location.as_ref().ends_with("/head"))
+                .count()
+        };
+        assert_eq!(heads().await, 0, "no instance created west's log");
+        let refused = a
+            .catalog
+            .create_table(options(&child_name(WEST), false))
+            .await
+            .expect_err("A is not assigned west");
+        assert_eq!(
+            refused.to_string(),
+            "Invalid operation: Dataset 'orders' (cayenne) partition region='west' is not assigned to this executor, so this executor does not write it; the executor it is assigned to creates and writes it."
+        );
+        assert_eq!(heads().await, 0, "the refusal created nothing");
+
+        b.hold(&[WEST]).await.expect("B holds west");
+        assert_eq!(heads().await, 1, "B created west's log");
+        assert!(b.writes(WEST));
+        assert_eq!(served(&b.catalog, WEST).await.0, Vec::<i64>::new());
+        b.commit(WEST, &[7], Some("lsn-7"))
+            .await
+            .expect("B writes west");
+        assert_eq!(
+            served(&location.committed().await, WEST).await,
+            (vec![7], Some("lsn-7".to_string()))
+        );
+    }
+}
+
+/// A dataset one of whose partitions takes a table name another dataset in
+/// the location already has cannot load; every other dataset still opens.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dataset_whose_partition_name_is_taken_fails_alone() {
+    for local in [false, true] {
+        let location = Location::new(local);
+        let taken = child_name(EAST);
+        // The location holds a dataset named as `east`'s child table would be.
+        let standalone_id = {
+            let catalog = Instance::start(&location, "a", LONG_LEASE).await.catalog;
+            let id = catalog
+                .create_table(options(&taken, false))
+                .await
+                .expect("standalone");
+            let sequence = catalog
+                .reserve_sequence_numbers(&id, 1)
+                .await
+                .expect("sequence");
+            catalog
+                .add_inlined_data(data(&id, &[99], sequence))
+                .await
+                .expect("standalone rows");
+            catalog.release_writer_leases().await;
+            id
+        };
+        // A partitioned `orders` written elsewhere, whose folder is then
+        // registered in this location.
+        let elsewhere = Location::new(false);
+        let writer = Instance::start(&elsewhere, "a", LONG_LEASE).await;
+        writer.create(&[EAST]).await;
+        let folder = elsewhere
+            .committed()
+            .await
+            .dataset_log(DATASET)
+            .expect("dataset log");
+        for meta in elsewhere
+            .objects
+            .list(Some(&folder))
+            .try_collect::<Vec<_>>()
+            .await
+            .expect("list")
+        {
+            let bytes = elsewhere
+                .objects
+                .get(&meta.location)
+                .await
+                .expect("get")
+                .bytes()
+                .await
+                .expect("bytes");
+            location
+                .objects
+                .put(&meta.location, bytes.into())
+                .await
+                .expect("copy");
+        }
+        register(&location, &folder).await;
+
+        let catalog = Instance::start(&location, "a", LONG_LEASE).await.catalog;
+        let refused = catalog
+            .create_table_with_log_shape(options(DATASET, true), LogShape::Partition)
+            .await
+            .expect_err("orders cannot load");
+        assert_eq!(
+            refused.to_string(),
+            format!(
+                "Invalid operation: Dataset 'orders' (cayenne) cannot load, because the table name '{taken}' of one of its partitions is already used by another dataset in the same state location, so its partitions would not be found. Drop the dataset '{taken}', then restart Spice."
+            )
+        );
+        assert_eq!(
+            catalog
+                .create_table(options(&taken, false))
+                .await
+                .expect("the standalone dataset opens"),
+            standalone_id
+        );
+        let rows = catalog
+            .get_inlined_data(&standalone_id)
+            .await
+            .expect("standalone rows");
+        assert_eq!(rows.iter().map(|r| r.record_count).sum::<i64>(), 1);
+    }
+}
+
+/// Name `folder` (`…/datasets/<folder>`) as dataset `orders` in the
+/// location's registry, as its writer does when it creates the dataset.
+async fn register(location: &Location, folder: &Path) {
+    use cayenne_metastore_actions::{Action, Kind, Record, proto};
+    use object_store_occ::headlog::{HeadLogConfig, Outcome, Reader, Writer};
+    use prost::Message;
+    let folder = folder
+        .as_ref()
+        .rsplit_once("/datasets/")
+        .expect("a dataset folder")
+        .1
+        .to_string();
+    let prefix = Path::from(crate::common::LOCATION_CATALOG);
+    let (reader, _) = Reader::open(Arc::clone(&location.objects), prefix.clone())
+        .await
+        .expect("registry head");
+    let before = reader.state().head.commit;
+    let mut writer = Writer::take_over(
+        Arc::clone(&location.objects),
+        prefix,
+        HeadLogConfig::default(),
+        reader.state().head.lease + 1,
+    )
+    .await
+    .expect("take the registry over");
+    let record = Record {
+        actions: vec![Action::new(Kind::AdvanceSourcePosition(
+            proto::AdvanceSourcePosition {
+                source: "cayenne:datasets".into(),
+                partition: DATASET.into(),
+                position: folder.into_bytes(),
+                clear: false,
+            },
+        ))],
+    };
+    let attempt = writer
+        .prepare_group(vec![record.encode_to_vec().into()])
+        .await
+        .expect("prepare");
+    assert_eq!(
+        writer.commit(&attempt).await.expect("register"),
+        Outcome::Accepted { commit: before + 1 }
+    );
+}
+
+/// The state of the log at `prefix`, replayed from storage alone.
+async fn log_state(location: &Location, prefix: Path) -> cayenne_metastore_actions::DatasetState {
+    use prost::Message;
+    let (_, opened) =
+        object_store_occ::headlog::Reader::open(Arc::clone(&location.objects), prefix)
+            .await
+            .expect("read log");
+    let mut state = cayenne_metastore_actions::DatasetState::default();
+    if let Some(root) = opened.checkpoint_root {
+        state
+            .apply(&cayenne_metastore_actions::Record::decode(root.as_ref()).expect("checkpoint"))
+            .expect("apply checkpoint");
+    }
+    for record in opened.records {
+        for payload in object_store_occ::headlog::Group::decode(record.record.payload)
+            .expect("group")
+            .payloads
+        {
+            state
+                .apply(&cayenne_metastore_actions::Record::decode(payload).expect("record"))
+                .expect("apply record");
+        }
+    }
+    state
+}
