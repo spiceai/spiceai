@@ -242,6 +242,17 @@ async fn try_decide(
     }
 }
 
+/// Record an abort of `txn` unless a decision is recorded, for a process that
+/// took over a log holding it prepared and undecided, and return its outcome
+/// ([`confirmed_outcome`]): `None` when its records are gone.
+pub(super) async fn abort_unless_decided(
+    store: &Arc<dyn ObjectStore>,
+    transactions: &Path,
+    txn: &str,
+) -> CatalogResult<Option<bool>> {
+    try_decide(store, transactions, txn, false).await
+}
+
 /// What a coordinator learned of its transaction's decision.
 enum Decided {
     /// The transaction's decision.

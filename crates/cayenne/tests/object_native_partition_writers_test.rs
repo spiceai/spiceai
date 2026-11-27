@@ -30,7 +30,7 @@ use arrow::record_batch::RecordBatch;
 use cayenne::MetadataCatalog;
 use cayenne::metadata::{CreateTableOptions, InlinedData, PartitionMetadata, VortexConfig};
 use cayenne::metastore::object_native::{
-    Access, LeaseSettings, NativeCatalogConfig, ObjectNativeCatalog,
+    Access, LeaseSettings, NativeCatalogConfig, ObjectNativeCatalog, OverwriteCommit,
 };
 use cayenne_metastore_actions::proto::LogShape;
 use futures::TryStreamExt;
@@ -49,6 +49,7 @@ const LEASE: Duration = Duration::from_millis(600);
 const LONG_LEASE: Duration = Duration::from_secs(60);
 const EAST: &str = "east";
 const WEST: &str = "west";
+const WAIT: Duration = Duration::from_secs(30);
 
 fn options(name: &str, partitioned: bool) -> CreateTableOptions {
     CreateTableOptions {
@@ -307,6 +308,54 @@ impl Instance {
         Ok(())
     }
 
+    /// Replace `east`'s rows with `east` and `west`'s with `west` in one
+    /// write across both partition logs, which commits through a transaction.
+    async fn overwrite(&self, east: &[i64], west: &[i64]) -> cayenne::CatalogResult<()> {
+        let (east_id, west_id) = (self.child(EAST).await, self.child(WEST).await);
+        let east_seq = self.catalog.reserve_sequence_numbers(&east_id, 1).await?;
+        let west_seq = self.catalog.reserve_sequence_numbers(&west_id, 1).await?;
+        let east_rows = data(&east_id, east, east_seq);
+        let west_rows = data(&west_id, west, west_seq);
+        let east_snapshot = uuid::Uuid::now_v7().to_string();
+        let west_snapshot = uuid::Uuid::now_v7().to_string();
+        self.catalog
+            .commit_overwrites(&[
+                OverwriteCommit {
+                    table_id: &east_id,
+                    new_snapshot_id: &east_snapshot,
+                    inlined: Some(&east_rows),
+                    delete_files: &[],
+                    files: None,
+                },
+                OverwriteCommit {
+                    table_id: &west_id,
+                    new_snapshot_id: &west_snapshot,
+                    inlined: Some(&west_rows),
+                    delete_files: &[],
+                    files: None,
+                },
+            ])
+            .await
+    }
+
+    /// Start an overwrite of both partitions with its decision held in
+    /// flight: it returns once both partitions hold the write prepared.
+    async fn overwrite_until_decision(
+        self: &Arc<Self>,
+        east: &'static [i64],
+        west: &'static [i64],
+    ) -> (u64, tokio::task::JoinHandle<cayenne::CatalogResult<()>>) {
+        self.requests.arm(Op::Create, is_decision, Fault::Hold);
+        let write = tokio::spawn({
+            let instance = Arc::clone(self);
+            async move { instance.overwrite(east, west).await }
+        });
+        let decision = tokio::time::timeout(WAIT, self.requests.wait_held(None))
+            .await
+            .expect("the decision is sent");
+        (decision, write)
+    }
+
     fn writes(&self, value: &str) -> bool {
         self.catalog
             .partition_writer_watch(DATASET, &values(value))
@@ -395,6 +444,18 @@ async fn wait_for(limit: Duration, what: &str, mut condition: impl FnMut() -> bo
         assert!(Instant::now() < deadline, "{what} within {limit:?}");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+}
+
+fn is_decision(path: &Path) -> bool {
+    path.as_ref().ends_with("/decision")
+}
+
+/// The transactions partition `value`'s log holds prepared and unresolved.
+async fn prepared(location: &Location, value: &str) -> usize {
+    log_state(location, location.partition_log(value).await)
+        .await
+        .prepared
+        .len()
 }
 
 fn fenced(error: &cayenne::CatalogError) -> bool {
@@ -1581,5 +1642,123 @@ async fn a_dataset_with_an_unreadable_partition_fails_alone() {
                 );
             }
         }
+    }
+}
+
+/// regression test: a partition taken over while a write across partitions is
+/// prepared and undecided is settled by its new writer. A writes `east` and
+/// `west` and overwrites both in one transaction; with both prepared and the
+/// decision not yet recorded, B is assigned `west` and takes it over. Every
+/// executor then shows all of the write or none of it, as A reports it, and
+/// each partition's writer commits to it again: neither stays reserved by a
+/// transaction nobody resolves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_partition_taken_over_mid_transaction_is_settled_by_its_new_writer() {
+    for local in [false, true] {
+        let location = Location::new(local);
+        let a = Arc::new(Instance::start(&location, "a", LONG_LEASE).await);
+        a.create(&[EAST, WEST]).await;
+        a.commit(EAST, &[1], None).await.expect("A writes east");
+        a.commit(WEST, &[2], None).await.expect("A writes west");
+        let b = Instance::start(&location, "b", LONG_LEASE).await;
+
+        let (decision, write) = a.overwrite_until_decision(&[10, 11], &[20]).await;
+        assert_eq!(prepared(&location, EAST).await, 1, "east holds the Prepare");
+        assert_eq!(prepared(&location, WEST).await, 1, "west holds the Prepare");
+        b.hold(&[WEST]).await.expect("B takes west over");
+        a.release(decision).await;
+        let outcome = tokio::time::timeout(WAIT, write)
+            .await
+            .expect("the write finishes")
+            .expect("the write's task");
+        // B recorded the abort when it took west over, before A's decision.
+        assert!(
+            outcome
+                .as_ref()
+                .is_err_and(|error| error.to_string().contains("was aborted")),
+            "local={local}: A reports the abort: {outcome:?}"
+        );
+
+        let expected = if outcome.is_ok() {
+            (vec![10, 11], vec![20])
+        } else {
+            (vec![1], vec![2])
+        };
+        assert_eq!(
+            (
+                served(&a.catalog, EAST).await.0,
+                served(&b.catalog, WEST).await.0
+            ),
+            expected,
+            "local={local}: A's east and B's west both show the outcome A reported ({outcome:?})"
+        );
+        assert_eq!(prepared(&location, WEST).await, 0, "west resolved");
+        b.commit(WEST, &[30], None)
+            .await
+            .expect("B writes west after taking it over");
+        a.commit(EAST, &[40], None)
+            .await
+            .expect("A keeps writing east");
+        let committed = location.committed().await;
+        assert_eq!(served(&committed, EAST).await.0, {
+            let mut east = expected.0.clone();
+            east.push(40);
+            east
+        });
+        assert_eq!(served(&committed, WEST).await.0, {
+            let mut west = expected.1.clone();
+            west.push(30);
+            west
+        });
+    }
+}
+
+/// regression test: a coordinator that stops with a write across partitions
+/// prepared and undecided leaves it to the partitions' next writer. A stops
+/// once both partitions hold its overwrite prepared and before it records a
+/// decision; B, assigned both, takes them over while A's leases are still live,
+/// aborts the transaction, serves neither partition's new rows, and commits to
+/// both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_transaction_whose_coordinator_stopped_after_prepare_is_aborted_by_the_next_writer() {
+    for local in [false, true] {
+        let location = Location::new(local);
+        let a = Arc::new(Instance::start(&location, "a", LONG_LEASE).await);
+        a.create(&[EAST, WEST]).await;
+        a.commit(EAST, &[1], None).await.expect("A writes east");
+        a.commit(WEST, &[2], None).await.expect("A writes west");
+
+        let (_decision, write) = a.overwrite_until_decision(&[10, 11], &[20]).await;
+        // A stops here: nothing it sends lands any more.
+        for op in [Op::Create, Op::Cas, Op::Put, Op::Delete] {
+            a.requests.fail_while(op, |_| true);
+        }
+        write.abort();
+        assert!(write.await.expect_err("stopped").is_cancelled());
+        drop(a);
+
+        let b = Instance::start(&location, "b", LONG_LEASE).await;
+        b.hold(&[EAST, WEST]).await.expect("B takes both over");
+        assert_eq!(
+            (
+                served(&b.catalog, EAST).await.0,
+                served(&b.catalog, WEST).await.0
+            ),
+            (vec![1], vec![2]),
+            "local={local}: B serves neither partition's new rows"
+        );
+        assert_eq!(prepared(&location, EAST).await, 0, "east resolved");
+        assert_eq!(prepared(&location, WEST).await, 0, "west resolved");
+        b.commit(EAST, &[3], None).await.expect("B writes east");
+        b.commit(WEST, &[4], None).await.expect("B writes west");
+        let committed = location.committed().await;
+        assert_eq!(
+            (
+                served(&committed, EAST).await.0,
+                served(&committed, WEST).await.0
+            ),
+            (vec![1, 3], vec![2, 4]),
+            "local={local}"
+        );
     }
 }

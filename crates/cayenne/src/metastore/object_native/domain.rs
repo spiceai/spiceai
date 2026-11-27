@@ -1253,7 +1253,7 @@ impl Inner {
                         // Changes buffered but never committed were never
                         // acknowledged; the reopened state is what committed.
                         *self = reopened;
-                        self.resolve_decided_transactions().await?;
+                        self.resolve_decided_transactions(false).await?;
                         tracing::info!(
                             "{} read its state back after an unconfirmed change and accepts changes again.",
                             subject(&self.dataset)
@@ -1277,9 +1277,22 @@ impl Inner {
     /// Apply the recorded outcome of every transaction across datasets the
     /// reopened log holds prepared, as opening the catalog does: a `Resolve`
     /// that did not land (its commit's outcome was unknown) would otherwise keep
-    /// the transaction's tables reserved until a restart. A transaction with no
-    /// recorded outcome is left to its coordinator.
-    async fn resolve_decided_transactions(&mut self) -> CatalogResult<()> {
+    /// the transaction's tables reserved until a restart.
+    ///
+    /// A transaction with no recorded outcome is left to its coordinator when
+    /// the log was reopened at the generation it was written under. With
+    /// `taken_over`, this process just took the log over at a new generation,
+    /// which refuses the coordinator's `Resolve` here, so nobody else can
+    /// resolve it: it records an abort unless a decision is recorded by then
+    /// (create-if-absent, so the coordinator's commit and this abort cannot both
+    /// stand) and applies the transaction's one outcome. It aborts at once
+    /// rather than at the intent's deadline: the coordinator can no longer
+    /// write this participant's `Resolve`, so waiting only delays the same
+    /// outcome and keeps the log's tables reserved meanwhile, and a coordinator
+    /// that crashed is covered without a timer. Each participant taken over
+    /// settles itself this way, and a coordinator that restarts resolves the
+    /// logs it writes, so every participant is resolved.
+    async fn resolve_decided_transactions(&mut self, taken_over: bool) -> CatalogResult<()> {
         let prepared: Vec<(String, Vec<String>)> = self
             .reader
             .state
@@ -1292,10 +1305,29 @@ impl Inner {
         }
         let transactions = transactions_beside(&self.reader.prefix, self.dataset.is_empty());
         for (txn, footprint) in prepared {
-            let Some(commit) =
-                super::transactions::read_decision(&self.reader.store, &transactions, &txn).await?
-            else {
-                continue;
+            let commit = match super::transactions::read_decision(
+                &self.reader.store,
+                &transactions,
+                &txn,
+            )
+            .await?
+            {
+                Some(commit) => commit,
+                None if taken_over => {
+                    super::transactions::abort_unless_decided(
+                        &self.reader.store,
+                        &transactions,
+                        &txn,
+                    )
+                    .await?
+                    .ok_or_else(|| {
+                        invalid(format!(
+                            "transaction {txn} is prepared on the dataset log '{}' but its records under `transactions/` are gone, so its outcome is unknown",
+                            self.reader.prefix
+                        ))
+                    })?
+                }
+                None => continue,
             };
             self.commit_now(Action::new(Kind::Resolve(proto::Resolve {
                 txn: txn.clone(),
@@ -1348,7 +1380,7 @@ impl Inner {
         writer.retake = self.retake;
         writer.revision = self.revision + 1;
         *self = writer;
-        self.resolve_decided_transactions().await
+        self.resolve_decided_transactions(true).await
     }
     /// The error a caller gets from a log stopped for `stop`.
     fn stopped(&self, stop: Stop) -> CatalogError {
