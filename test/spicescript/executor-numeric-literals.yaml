@@ -7,6 +7,14 @@ description: >
 sources:
   src: { kind: postgres }
 
+# The spicepod as written, and the same with the object-native Cayenne
+# metastore (`runtime.params.cayenne_vnext`), which a cluster's executors
+# write as one log per partition, or for a `changes` dataset one log with one
+# writer (#16205).
+variants:
+  as-written: federated
+  object-native: object-native
+
 spicepod:
   version: v1
   kind: Spicepod
@@ -74,3 +82,15 @@ steps:
     expect: { rows: [['1'], ['4'], ['5'], ['7'], ['8'], ['10']] }
   - explain: SELECT id FROM e WHERE arrow_cast(n, 'Decimal128(38, -2)') = arrow_cast(0, 'Decimal128(38, -2)') ORDER BY id
     contains: [FilterExec, FlightSqlExec]
+
+  # Object-native: one log per partition, written by the executors; no writer
+  # lease in the state location names the scheduler, which only reads it, and
+  # no cluster process falls back to SQLite.
+  - assert-files:
+      contains: ['^state/cayenne/v1/datasets/e-[^/]+/partitions/[0-9a-f-]{36}/head$']
+      lacks-content: { '^state/cayenne/.*/leases/writer\.json$': '"holder-identity": "[^"]*[0-9]-[0-9]+"' }
+    only: object-native
+  - assert-log: { lacks: ['uses the SQLite Cayenne metastore', 'does not support cluster mode yet'] }
+    only: object-native
+  - assert-log: { lacks: ['uses the SQLite Cayenne metastore', 'does not support cluster mode yet', 'Fenced'], executors: true }
+    only: object-native
