@@ -1603,10 +1603,15 @@ impl ObjectNativeCatalog {
     ) -> CatalogResult<()> {
         let _ddl = self.ddl.lock().await;
         let wanted: BTreeSet<Vec<String>> = partitions.iter().cloned().collect();
-        self.first_held
-            .lock()
-            .entry(dataset.to_string())
-            .or_insert_with(|| wanted.clone());
+        // The first hold that takes a partition is the first assignment
+        // (`file_create` recreates its partitions); a hold of none, as at
+        // startup before any assignment arrives, is not it.
+        if !wanted.is_empty() {
+            self.first_held
+                .lock()
+                .entry(dataset.to_string())
+                .or_insert_with(|| wanted.clone());
+        }
         let previous = std::mem::replace(
             self.held.lock().entry(dataset.to_string()).or_default(),
             wanted.clone(),

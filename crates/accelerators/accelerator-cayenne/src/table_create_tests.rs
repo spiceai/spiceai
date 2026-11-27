@@ -1204,3 +1204,31 @@ async fn cluster_assignment_whose_takeover_fails_once_is_held_and_loaded_at_rene
     a.release_writer_leases().await;
     b.release_writer_leases().await;
 }
+
+/// regression test: the hold an executor makes at startup before it has an
+/// assignment holds nothing, and is not its first hold for `file_create`: the
+/// partitions of its first assignment are recreated.
+#[tokio::test]
+async fn cluster_file_create_after_an_empty_startup_hold_recreates_the_first_assignment() {
+    use runtime_component::ClusterRole;
+    let base = tempfile::tempdir().expect("directory");
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let source = cluster_source(base.path(), Mode::File, RefreshMode::Full);
+    let first = cluster_accelerator(&store, ClusterRole::Executor, "empty-a").await;
+    let (_, table) = start_with(Arc::clone(&first), &source).await;
+    assign_ids(&first, &source, &table, &[1, 2]).await;
+    load(&first, &source, &table, 1..3).await;
+    first.release_writer_leases().await;
+    drop((table, first));
+    let recreate = cluster_source(base.path(), Mode::FileCreate, RefreshMode::Full);
+    let second = cluster_accelerator(&store, ClusterRole::Executor, "empty-b").await;
+    let (_, table) = start_with(Arc::clone(&second), &recreate).await;
+    assign_ids(&second, &recreate, &table, &[]).await;
+    assign_ids(&second, &recreate, &table, &[1]).await;
+    assert_eq!(
+        row_count(&table).await,
+        0,
+        "the first assignment's partition is recreated"
+    );
+    second.release_writer_leases().await;
+}
