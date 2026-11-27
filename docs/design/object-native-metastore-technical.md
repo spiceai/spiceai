@@ -785,6 +785,19 @@ attempts to record an abort, whatever storage does:
 - **Ownership changes** do not invalidate an accepted `Prepare`. The new owner
   inherits every unresolved one, resolves each from its decision, and may abort
   one past its deadline or once every participant has been taken over.
+  For a partition taken over after its `Prepare`, the code today resolves
+  only a transaction already decided when it takes the log over, and the
+  coordinator's own `Resolve` on that log is fenced, so the partition stays
+  prepared and refuses writes; a resolving reader still sees the transaction in
+  every partition or none. In the model, progress needs the new holder to keep
+  resolving after its takeover, from the decision or by an abort after the
+  deadline; refusing a commit decision once a participant's lease moved adds
+  neither safety nor progress, and a `Resolve` with a lease guard blocks the
+  partition (model: `partition-logs-takeover-txn-current`,
+  `partition-logs-takeover-txn-current-coordinator-crash`,
+  `partition-logs-takeover-txn-current-safety`,
+  `partition-logs-takeover-txn-holder-resolves*`,
+  `partition-logs-takeover-txn-decision-checks-leases*`).
 
 Today CDC applies each dataset separately, and this path serves SQL
 `BEGIN … COMMIT` (code inspection). Making a CDC transaction that spans datasets
@@ -1884,6 +1897,23 @@ writes in one record. Appenders or key-disjoint writers on one unpartitioned
 table still share one head; for them Milestone 3 needs group commit or one
 committer per dataset. Footprints count against the head budget. Readers in
 other processes poll at the dataset's freshness interval.
+
+A partition writer that does not hold the dataset log's lease registers its
+partition itself: it appends `AddPartition`, carrying its partition lease's
+generation, to the dataset log's head by an exact-base conditional write that
+leaves the head's lease as it is, and the state refuses a registration below
+the partition's stored generation. The dataset log's writer, on losing its base
+only to registrations that change nothing its record changes, applies them and
+commits the same record on top; an accepted record whose head has moved on
+applies the records after it before the writer uses that head as a base or
+checkpoints it. Registration commits before the partition's head is created, and
+the instance holding a registered partition with no head creates it. A
+refresh's completion markers live in the logs of the partitions it loaded: a
+refresh checkpoints only if the assignment it captured is still current, and an
+assignment change waits for a checkpoint in progress.
+
+Model: registrations: `partition-logs-registrations*`; partition creation:
+`partition-logs-creation*`; refresh markers: `partition-logs-refresh-markers*`.
 
 Model: one log per partition: `partition-logs`, `partition-logs-exhaust` (partition writers on their own logs, takeover, crash, unknown outcomes, one cross-partition transaction and a replica that resolves it); `partition-logs-position-separate-commit` (a position committed apart from its data is redelivered), `partition-logs-txn-without-intent`, `partition-logs-reader-ignores-intents`, `partition-logs-reader-without-closure` (each shows a committed cross-partition transaction in one partition only); the rejected shared head: `partition-writers`, `partition-writers-exhaust` (bounded partition writers, takeover, replica reads and one remote maintainer); `partition-writers-retry-without-reading-winner` (winner inspection is not required in this disjoint-write graph with apply-time guards retained), `partition-writers-dataset-seq-rule`, `partition-writers-position-separate-commit`.
 

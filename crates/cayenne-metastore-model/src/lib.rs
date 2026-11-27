@@ -17,11 +17,15 @@ mod intent_partitioned;
 mod intent_roll_forward;
 mod mem_tier;
 mod object_names;
+mod partition_creation;
 mod partition_logs;
+mod partition_registrations;
+mod partition_txn;
 mod partition_writers;
 mod position_deletes;
 mod read_programs;
 mod reads;
+mod refresh_markers;
 mod replicas;
 mod retention;
 mod seq_order;
@@ -86,7 +90,8 @@ impl Kind {
 }
 
 /// Runs that remove a safeguard or an assumption and still hold.
-const RULE_NOT_REQUIRED: [&str; 15] = [
+const RULE_NOT_REQUIRED: [&str; 16] = [
+    "partition-logs-registrations-any-lost-race-registration-only",
     "partition-writers-retry-without-reading-winner",
     "transactions-txn-no-owner-resolve-1-exhaust",
     "dataset-byte-window-metadata-prefix-no-sealed-floor-without-readers",
@@ -105,10 +110,19 @@ const RULE_NOT_REQUIRED: [&str; 15] = [
 ];
 
 /// Runs that check a property stronger than the design guarantees, and fail it.
-const STRONGER_PROPERTIES: [&str; 1] = ["replicas-readers-adoption-all-present"];
+const STRONGER_PROPERTIES: [&str; 2] = [
+    "replicas-readers-adoption-all-present",
+    "partition-logs-registrations-stale-owner-registers",
+];
 
 /// Runs that model the current code and reproduce a known defect in it.
-const CURRENT_DEFECTS: [&str; 1] = ["mem-tier-current-3-exhaust"];
+const CURRENT_DEFECTS: [&str; 5] = [
+    "mem-tier-current-3-exhaust",
+    "partition-logs-takeover-txn-holder-reads-without-takeover",
+    "partition-logs-takeover-txn-current",
+    "partition-logs-takeover-txn-current-coordinator-crash",
+    "partition-logs-takeover-txn-holder-reads",
+];
 
 /// Runs whose traces are replayed against the implementation: the trace files
 /// under `crates/cayenne/tests/traces` and `crates/object_store_occ/tests/traces`
@@ -1920,6 +1934,147 @@ fn partition_log_runs() -> Vec<Run> {
             1,
             "a takeover of P never blocks Q",
         ),
+        // Registrations on the dataset log by partition writers.
+        ("partition-logs-registrations", 1, ""),
+        ("partition-logs-registrations-2", 2, ""),
+        ("partition-logs-registrations-dataset-takeover", 1, ""),
+        (
+            "partition-logs-registrations-no-registration-guard",
+            1,
+            "no stale owner told its registration holds",
+        ),
+        (
+            "partition-logs-registrations-rebase-without-applying",
+            1,
+            "no registration lost: a reopened holder holds every accepted registration",
+        ),
+        (
+            "partition-logs-registrations-no-rebase",
+            1,
+            "the dataset holder is never fenced by a registration",
+        ),
+        (
+            "partition-logs-registrations-no-conflict-check",
+            1,
+            "every acknowledged holder record applies at replay",
+        ),
+        (
+            "partition-logs-registrations-any-lost-race-registration-only",
+            1,
+            "",
+        ),
+        (
+            "partition-logs-registrations-accepted-without-suffix",
+            1,
+            "no registration lost: a reopened holder holds every accepted registration",
+        ),
+        (
+            "partition-logs-registrations-stale-owner-registers",
+            1,
+            "a registration is appended only while its writer holds the partition",
+        ),
+        // A partition's registration before its log exists.
+        ("partition-logs-creation", 1, ""),
+        (
+            "partition-logs-creation-head-before-registration",
+            1,
+            "no unregistered partition log with acknowledged data",
+        ),
+        (
+            "partition-logs-creation-no-headless-completion",
+            1,
+            "every registered partition eventually accepts writes",
+        ),
+        // F1: a prepared cross-partition transaction after a participant's takeover.
+        (
+            "partition-logs-takeover-txn-current",
+            1,
+            "every partition eventually accepts writes again",
+        ),
+        (
+            "partition-logs-takeover-txn-current-coordinator-crash",
+            1,
+            "every partition eventually accepts writes again",
+        ),
+        ("partition-logs-takeover-txn-holder-resolves", 1, ""),
+        (
+            "partition-logs-takeover-txn-holder-resolves-coordinator-crash",
+            1,
+            "",
+        ),
+        (
+            "partition-logs-takeover-txn-decision-checks-leases",
+            1,
+            "every partition eventually accepts writes again",
+        ),
+        (
+            "partition-logs-takeover-txn-decision-checks-leases-coordinator-crash",
+            1,
+            "every partition eventually accepts writes again",
+        ),
+        (
+            "partition-logs-takeover-txn-holder-resolves-decision-checks-leases",
+            1,
+            "",
+        ),
+        (
+            "partition-logs-takeover-txn-holder-resolves-decision-checks-leases-coordinator-crash",
+            1,
+            "",
+        ),
+        (
+            "partition-logs-takeover-txn-holder-resolves-resolve-checks-leases",
+            1,
+            "every partition eventually accepts writes again",
+        ),
+        (
+            "partition-logs-takeover-txn-holder-reads",
+            1,
+            "holders serve a cross-partition transaction in every partition or none",
+        ),
+        (
+            "partition-logs-takeover-txn-holder-reads-without-takeover",
+            1,
+            "holders serve a cross-partition transaction in every partition or none",
+        ),
+        ("partition-logs-takeover-txn-current-safety", 1, ""),
+        (
+            "partition-logs-takeover-txn-current-coordinator-crash-safety",
+            1,
+            "",
+        ),
+        (
+            "partition-logs-takeover-txn-decision-checks-leases-safety",
+            1,
+            "",
+        ),
+        (
+            "partition-logs-takeover-txn-decision-checks-leases-coordinator-crash-safety",
+            1,
+            "",
+        ),
+        (
+            "partition-logs-takeover-txn-holder-resolves-resolve-checks-leases-safety",
+            1,
+            "",
+        ),
+        // Refresh completion markers in partition logs under an assignment change.
+        ("partition-logs-refresh-markers", 1, ""),
+        (
+            "partition-logs-refresh-markers-no-generation-check",
+            1,
+            "no partition is marked loaded without its rows",
+        ),
+        (
+            "partition-logs-refresh-markers-no-read-lock",
+            1,
+            "no partition is marked loaded without its rows",
+        ),
+        (
+            "partition-logs-refresh-markers-partial-as-loaded",
+            1,
+            "a restart read as loaded serves every held partition's rows",
+        ),
     ]
     .into_iter()
     .map(|(name, bound, failure)| Run {
@@ -3618,6 +3773,20 @@ fn dispatch(r: Run, v: &mut impl Visitor) -> Option<bool> {
             None,
         ),
         "partition-writers" => v.visit(partition_writers::Protocol::new(r.mode, r.bound), r, None),
+        "partition-logs" if r.mode.contains("-registrations") => v.visit(
+            partition_registrations::Protocol::new(r.mode, r.bound),
+            r,
+            None,
+        ),
+        "partition-logs" if r.mode.contains("-creation") => {
+            v.visit(partition_creation::Protocol::new(r.mode), r, None)
+        }
+        "partition-logs" if r.mode.contains("-takeover-txn") => {
+            v.visit(partition_txn::Protocol::new(r.mode), r, None)
+        }
+        "partition-logs" if r.mode.contains("-refresh-markers") => {
+            v.visit(refresh_markers::Protocol::new(r.mode), r, None)
+        }
         "partition-logs" => v.visit(partition_logs::Protocol::new(r.mode, r.bound), r, None),
         "position-deletes" => v.visit(position_deletes::Protocol::new(r.mode), r, None),
         "lifecycle-composed" => v.visit(

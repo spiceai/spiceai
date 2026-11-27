@@ -47,6 +47,10 @@ fn main() -> Result<(), String> {
             let mut failed = false;
             for name in [
                 "partition-logs",
+                "partition-logs-registrations",
+                "partition-logs-creation",
+                "partition-logs-takeover-txn-holder-resolves-coordinator-crash",
+                "partition-logs-refresh-markers",
                 "partition-writers",
                 "remote-maintenance-minimal",
                 "read-transaction-widened-1",
