@@ -1508,6 +1508,16 @@ result.
 | (i) alone | holds | holds: `partition-logs-takeover-txn-holder-resolves` | holds: `partition-logs-takeover-txn-holder-resolves-coordinator-crash` |
 | (i) + (ii) | holds | holds: `partition-logs-takeover-txn-holder-resolves-decision-checks-leases` | holds: `partition-logs-takeover-txn-holder-resolves-decision-checks-leases-coordinator-crash` |
 | (i) + (ii-b) | holds: `partition-logs-takeover-txn-holder-resolves-resolve-checks-leases-safety` | fails: `partition-logs-takeover-txn-holder-resolves-resolve-checks-leases` (`rule-required`: a `Resolve` must carry no lease guard) | not run |
+| Shipped fix: abort at takeover | holds | holds: `partition-logs-takeover-txn-holder-aborts-at-takeover` | holds: `partition-logs-takeover-txn-holder-aborts-at-takeover-coordinator-crash` |
+
+The shipped fix (d91652224b) is neither (i) nor (ii): a new holder's takeover
+(`take_over_at`, then `resolve_decided_transactions` with `taken_over`) records
+an abort create-if-absent for a transaction its log holds prepared with no
+decision, at once rather than at the intent's deadline, and applies the one
+outcome it reads back while the intent exists. A coordinator's later commit
+decision then finds the abort and reports it; the catalog open on the
+coordinator's restart is unchanged. Both runs require the witness `a takeover
+aborts an undecided transaction and every partition finishes`.
 
 The decision object alone gives one outcome, so (ii) adds no safety; it does not
 let P's new holder abort early either, since the coordinator's lease read and its

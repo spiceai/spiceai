@@ -27,6 +27,16 @@
 //! records the leases and a committing `Resolve` is refused on a log whose head
 //! lease differs from the recorded one.
 //!
+//! `holder-aborts-at-takeover` is the shipped fix (d91652224b): the new
+//! holder's takeover (`take_over_at`, then `resolve_decided_transactions` with
+//! `taken_over`) records an abort create-if-absent for every transaction its
+//! log holds prepared with no decision, at once and not at the intent's
+//! deadline, and then applies the transaction's one outcome read back while
+//! the intent exists (`try_decide`). The decision read, the create and the
+//! `Resolve` are one step here: the new holder alone writes its log, so only
+//! the decision's create can race, and create-if-absent returns whichever
+//! decision stands. A catalog open (the coordinator's restart) is unchanged.
+//!
 //! The reader reads each partition log's head separately and resolves and
 //! closes over the transaction as `partition-logs` does; `holder-reads` adds a
 //! scan of what each holder serves from its own state, which the code does for
@@ -168,6 +178,7 @@ pub(crate) struct State {
     resolved_by_holder: bool,
     aborted_by_holder: bool,
     resolved_at_takeover: bool,
+    aborted_at_takeover: bool,
     read_resolved_prepare: bool,
     closed: bool,
 }
@@ -213,6 +224,9 @@ impl Protocol {
     }
     fn coordinator_crash(&self) -> bool {
         self.has("coordinator-crash")
+    }
+    fn aborts_at_takeover(&self) -> bool {
+        self.has("holder-aborts-at-takeover")
     }
     fn holder_reads(&self) -> bool {
         self.has("holder-reads")
@@ -303,6 +317,7 @@ impl Model for Protocol {
             resolved_by_holder: false,
             aborted_by_holder: false,
             resolved_at_takeover: false,
+            aborted_at_takeover: false,
             read_resolved_prepare: false,
             closed: false,
         }]
@@ -523,9 +538,31 @@ impl Model for Protocol {
                 } else {
                     next.y.takeover_pending = false;
                 }
-                // Only an already-decided transaction is resolved here.
-                if let Some(commit) = s.txn.decision
-                    && self.admits_resolve(s, p, commit)
+                // With the fix, a transaction the log holds prepared and
+                // undecided is aborted create-if-absent first; the outcome
+                // applied is the decision read back while the intent exists.
+                // Otherwise only an already-decided transaction is resolved.
+                if self.aborts_at_takeover() && unresolved(&s.logs[p]) && s.txn.decision.is_none() {
+                    // Create-if-absent on the decision object alone: a second
+                    // creation is counted, so `one outcome` would catch it.
+                    next.txn.decision = Some(false);
+                    next.txn.decision_leases = s.txn.intent;
+                    next.txn.decisions_created += 1;
+                    next.txn.outcome = next.txn.outcome.or(Some(false));
+                    next.aborted_at_takeover = true;
+                }
+                // A decision read first is applied as read; an abort this
+                // takeover created is applied only while the intent exists
+                // (`try_decide`), and is otherwise an error.
+                let read_back = match s.txn.decision {
+                    Some(commit) => Some(commit),
+                    None if next.aborted_at_takeover && !s.aborted_at_takeover => {
+                        next.txn.decision.filter(|_| s.txn.intent.is_some())
+                    }
+                    None => None,
+                };
+                if let Some(commit) = read_back
+                    && self.admits_resolve(&next, p, commit)
                 {
                     next.logs[p].push(Rec::Resolve { commit });
                     next.resolved_at_takeover = true;
@@ -725,6 +762,12 @@ impl Model for Protocol {
                 ),
             ]);
         }
+        if self.aborts_at_takeover() {
+            properties.push(Property::sometimes(
+                "a takeover aborts an undecided transaction and every partition finishes",
+                |_, s: &State| s.aborted_at_takeover && Protocol::finished(s),
+            ));
+        }
         if self.coordinator_crash() {
             properties.push(Property::sometimes(
                 "crashed coordinator's prepared transaction finished",
@@ -823,6 +866,7 @@ impl Model for Protocol {
                 ("records removed early", s.records_removed_early),
                 ("resolved by a holder", s.resolved_by_holder),
                 ("aborted by a holder", s.aborted_by_holder),
+                ("aborted at takeover", s.aborted_at_takeover),
             ]),
         ]))
     }

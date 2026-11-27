@@ -1997,6 +1997,18 @@ fn partition_log_runs() -> Vec<Run> {
             "every partition eventually accepts writes again",
         ),
         ("partition-logs-takeover-txn-holder-resolves", 1, ""),
+        // The shipped fix: the new holder aborts an undecided transaction at
+        // its takeover.
+        (
+            "partition-logs-takeover-txn-holder-aborts-at-takeover",
+            1,
+            "",
+        ),
+        (
+            "partition-logs-takeover-txn-holder-aborts-at-takeover-coordinator-crash",
+            1,
+            "",
+        ),
         (
             "partition-logs-takeover-txn-holder-resolves-coordinator-crash",
             1,
