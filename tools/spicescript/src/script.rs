@@ -908,10 +908,21 @@ pub struct LogStep {
     pub lacks: Vec<regex::Regex>,
     /// The number of lines matching each pattern.
     pub count: Vec<(regex::Regex, LineCount)>,
-    /// Check every cluster executor's log instead of the instance's: each
-    /// executor started so far must satisfy the step on its own.
-    pub executors: bool,
+    /// Check cluster executors' logs instead of the instance's.
+    pub executors: Option<ExecutorLogs>,
     pub timing: Timing,
+}
+
+/// Which cluster executors' logs `assert-log: { executors }` checks, among
+/// those started so far.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExecutorLogs {
+    /// Each must satisfy the step on its own (`true` or `all`).
+    All,
+    /// At least one must (`any`).
+    Any,
+    /// This one must (its position, from 0).
+    One(usize),
 }
 
 /// Which cluster executor a step acts on: its position (from 0), or the
@@ -2479,7 +2490,18 @@ fn parse_step(index: usize, step: Value, base: &Path) -> Result<Step> {
                     .collect::<Result<_>>()?,
                 Some(v) => bail!("`count` maps a pattern to a number of lines, not {v}"),
             };
-            let executors = inner.bool("executors")?;
+            let executors = match inner.take("executors") {
+                None | Some(Value::Bool(false)) => None,
+                Some(Value::Bool(true)) => Some(ExecutorLogs::All),
+                Some(Value::String(s)) if s == "all" => Some(ExecutorLogs::All),
+                Some(Value::String(s)) if s == "any" => Some(ExecutorLogs::Any),
+                Some(Value::Number(n)) if n.as_u64().is_some() => Some(ExecutorLogs::One(
+                    usize::try_from(n.as_u64().unwrap_or_default())?,
+                )),
+                Some(v) => bail!(
+                    "`executors` is `true` or `all`, `any`, or an executor's position, not {v}"
+                ),
+            };
             inner.finish()?;
             ensure!(
                 clean || !contains.is_empty() || !lacks.is_empty() || !count.is_empty(),

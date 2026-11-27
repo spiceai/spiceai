@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 
-use crate::script::{LogStep, MetricCondition, MetricWait, StatusStep};
+use crate::script::{ExecutorLogs, LogStep, MetricCondition, MetricWait, StatusStep};
 use crate::spiced::Spiced;
 
 use super::{Instance, POLL, Sources, namespace, one_line, settled};
@@ -102,8 +102,8 @@ pub(super) fn assert_files(
 pub(super) async fn assert_log(instance: &Instance, step: &LogStep) -> Result<String> {
     let started = Instant::now();
     loop {
-        let result = if step.executors {
-            check_executor_logs(instance, step)
+        let result = if let Some(which) = step.executors {
+            check_executor_logs(instance, step, which)
         } else {
             check_log(&instance.spiced.log_path(), step)
         };
@@ -114,9 +114,18 @@ pub(super) async fn assert_log(instance: &Instance, step: &LogStep) -> Result<St
     }
 }
 
-/// `assert-log: { executors: true }`: every cluster executor that has started
-/// (and so has a log) must satisfy the step on its own.
-fn check_executor_logs(instance: &Instance, step: &LogStep) -> Result<String> {
+/// `assert-log: { executors }`: the started cluster executors' logs (those
+/// that exist) must satisfy the step, each of them, any one, or the one named.
+fn check_executor_logs(instance: &Instance, step: &LogStep, which: ExecutorLogs) -> Result<String> {
+    if let ExecutorLogs::One(n) = which {
+        let executor = instance.executors.get(n).with_context(|| {
+            format!(
+                "no executor {n}; this instance has {}",
+                instance.executors.len()
+            )
+        })?;
+        return check_log(&executor.log_path(), step).map(|shown| format!("executor {n}: {shown}"));
+    }
     let logs: Vec<std::path::PathBuf> = instance
         .executors
         .iter()
@@ -125,14 +134,25 @@ fn check_executor_logs(instance: &Instance, step: &LogStep) -> Result<String> {
         .collect();
     ensure!(
         !logs.is_empty(),
-        "`assert-log: {{ executors: true }}` needs a cluster executor that has started, and this instance has none"
+        "`assert-log: {{ executors }}` needs a cluster executor that has started, and this instance has none"
     );
     let mut shown = Vec::new();
+    let mut problems = Vec::new();
     for log in &logs {
-        shown.push(check_log(log, step)?);
+        match check_log(log, step) {
+            Ok(s) => shown.push(s),
+            Err(e) if which == ExecutorLogs::Any => problems.push(format!("{e:#}")),
+            Err(e) => return Err(e),
+        }
     }
+    ensure!(
+        !shown.is_empty(),
+        "no executor log satisfies the step: {}",
+        problems.join("; ")
+    );
     Ok(format!(
-        "{} executor logs: {}",
+        "{} of {} executor logs: {}",
+        shown.len(),
         logs.len(),
         shown.join("; ")
     ))
