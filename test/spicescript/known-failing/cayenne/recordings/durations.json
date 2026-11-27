@@ -4,6 +4,7 @@
   "cayenne-partition-key-move": 67,
   "cayenne-partitioned-append-key-only": 35,
   "cayenne-torn-reads": 77,
+  "cayenne-update-partition-column": 5,
   "cayenne-writes-known": 107,
   "location-special-characters": 91,
   "maintained-aggregates-served": 12,

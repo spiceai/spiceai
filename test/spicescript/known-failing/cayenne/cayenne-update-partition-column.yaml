@@ -1,0 +1,89 @@
+# Known failing (group #15540): a SQL UPDATE that changes the partition
+# column of a partitioned Cayenne acceleration rewrites the row's value but
+# leaves it in the partition of its old value, so a query filtering on the
+# new value prunes to the new partition and misses it (wrong rows), while a
+# full scan shows it. With or without a primary key, on the SQLite metastore
+# and on object-native data; an unpartitioned table is right.
+name: cayenne-update-partition-column
+description: >
+  A SQL UPDATE through Spice that changes the partition column of rows in a
+  partitioned Cayenne acceleration (`access: read_write`, `write_mode:
+  acceleration`) leaves each row once, in the partition of its new value, as
+  PostgreSQL holds the same rows after the same UPDATE: a scan, a filter on
+  the new value and a filter on the old one all agree with PostgreSQL, with
+  and without a primary key, on the SQLite metastore and on object-native
+  data.
+
+sources:
+  src: { kind: postgres }
+
+matrix:
+  key: [primary-key, none]
+
+variants:
+  plain: { when: { key: primary-key }, datasets: { ev: { acceleration: { primary_key: id } } } }
+  partitioned: { when: { key: primary-key }, datasets: { ev: { acceleration: { primary_key: id, partition_by: [region] } } } }
+  object-native-partitioned:
+    when: { key: primary-key }
+    spicepod:
+      runtime:
+        params: { cayenne_vnext: enabled }
+        state: { location: 'file://${instance.dir}/state/' }
+    datasets: { ev: { acceleration: { primary_key: id, partition_by: [region] } } }
+  plain-keyless: { when: { key: none }, datasets: {} }
+  partitioned-keyless: { when: { key: none }, datasets: { ev: { acceleration: { partition_by: [region] } } } }
+  object-native-partitioned-keyless:
+    when: { key: none }
+    spicepod:
+      runtime:
+        params: { cayenne_vnext: enabled }
+        state: { location: 'file://${instance.dir}/state/' }
+    datasets: { ev: { acceleration: { partition_by: [region] } } }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: cayenne-update-partition-column
+  datasets:
+    - from: postgres:public.src
+      name: ev
+      params: ${sources.src.params}
+      access: read_write
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, refresh_check_interval: 1h, write_mode: acceleration }
+
+defaults:
+  expect: { oracle: src }
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE src (id bigint, region text NOT NULL, v bigint);
+        INSERT INTO src VALUES (1, 'us', 10), (2, 'us', 20), (3, 'eu', 30), (4, 'eu', 40), (5, 'asia', 50);
+        CREATE TABLE model AS SELECT * FROM src;
+  - start: {}
+  - query: SELECT id, region, v FROM ev
+    oracle-sql: SELECT id, region, v FROM model
+
+  # One row to a partition that exists, then rows to one that does not yet.
+  - spice-exec: "UPDATE ev SET region = 'eu' WHERE id = 1"
+  - source-exec: { src: "UPDATE model SET region = 'eu' WHERE id = 1" }
+  - query: SELECT id, region, v FROM ev
+    oracle-sql: SELECT id, region, v FROM model
+  - query: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM ev
+    oracle-sql: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM model
+  - query: SELECT id, v FROM ev WHERE region = 'eu'
+    oracle-sql: SELECT id, v FROM model WHERE region = 'eu'
+  - query: SELECT id, v FROM ev WHERE region = 'us'
+    oracle-sql: SELECT id, v FROM model WHERE region = 'us'
+  - spice-exec: "UPDATE ev SET region = 'sa', v = v + 1 WHERE region = 'eu'"
+  - source-exec: { src: "UPDATE model SET region = 'sa', v = v + 1 WHERE region = 'eu'" }
+  - query: SELECT id, region, v FROM ev
+    oracle-sql: SELECT id, region, v FROM model
+  - query: SELECT id, v FROM ev WHERE region = 'sa'
+    oracle-sql: SELECT id, v FROM model WHERE region = 'sa'
+  - query: SELECT id, v FROM ev WHERE region = 'eu'
+    oracle-sql: SELECT id, v FROM model WHERE region = 'eu'
+    expect-empty: true
+  - query: SELECT region, count(*) AS n FROM ev GROUP BY region
+    oracle-sql: SELECT region, count(*) AS n FROM model GROUP BY region
+
