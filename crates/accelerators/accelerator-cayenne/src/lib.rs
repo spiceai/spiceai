@@ -550,6 +550,11 @@ pub struct CayenneAccelerator {
     /// The provider serving each dataset's restored snapshot, which the snapshot
     /// engine quiesces before extracting a newer one.
     serving_snapshot_providers: Arc<crate::snapshot_engine::ServingProviders>,
+    /// The partitioned table of each dataset whose partitions this cluster
+    /// executor writes, by dataset name, so a partition taken over after its
+    /// table opened is opened again ([`Self::hold_cluster_partitions`]).
+    cluster_partition_tables:
+        Arc<parking_lot::Mutex<HashMap<String, std::sync::Weak<PartitionTableProvider>>>>,
 }
 
 /// Removes a dataset's hand-off entry when dropped, so a reload the refresh
@@ -1662,6 +1667,7 @@ impl CayenneAccelerator {
             compaction_semaphore: cayenne::compaction_budget(),
             inherited_snapshot_dir_pins: parking_lot::Mutex::new(HashMap::new()),
             serving_snapshot_providers: Arc::default(),
+            cluster_partition_tables: Arc::default(),
         }
     }
 
@@ -4722,6 +4728,11 @@ impl DataAccelerator for CayenneAccelerator {
             }
             let partition_provider =
                 Arc::new(partition_provider.with_insert_strategy(insert_strategy));
+            if self.partitions_on_executor(source) {
+                self.cluster_partition_tables
+                    .lock()
+                    .insert(table_name.clone(), Arc::downgrade(&partition_provider));
+            }
 
             // Each partition resolves the keys its writes repeat per `on_conflict`.
             let write_provider: Arc<dyn TableProvider> = partition_provider;

@@ -138,10 +138,51 @@ impl CayenneAccelerator {
                 assigned.push(values);
             }
         }
-        native
-            .hold_partitions(&source.name().to_string(), &assigned)
-            .await?;
+        let dataset = source.name().to_string();
+        native.hold_partitions(&dataset, &assigned).await?;
+        self.reopen_partitions_once_taken_over(native, &dataset, &assigned);
         Ok(())
+    }
+
+    /// A partition held but not taken over yet (its takeover failed, and its
+    /// unit retries at a renewal of its lease) is served by a table opened as
+    /// a replica, which refuses writes. Once this executor writes the
+    /// partition, open the dataset's partitions again, so the reload its
+    /// assignment owes writes it.
+    fn reopen_partitions_once_taken_over(
+        &self,
+        native: &cayenne::metastore::object_native::ObjectNativeCatalog,
+        dataset: &str,
+        assigned: &[Vec<String>],
+    ) {
+        let Some(table) = self.cluster_partition_tables.lock().get(dataset).cloned() else {
+            return;
+        };
+        for values in assigned {
+            let Some(mut writes) = native.partition_writer_watch(dataset, values) else {
+                continue;
+            };
+            if *writes.borrow_and_update() {
+                continue;
+            }
+            let table = std::sync::Weak::clone(&table);
+            let dataset = dataset.to_string();
+            tokio::spawn(async move {
+                while !*writes.borrow_and_update() {
+                    if writes.changed().await.is_err() {
+                        return;
+                    }
+                }
+                let Some(table) = table.upgrade() else {
+                    return;
+                };
+                if let Err(error) = table.reload_partitions().await {
+                    tracing::warn!(
+                        "Dataset '{dataset}' (cayenne) took over a partition assigned to this executor but could not open it again, so its refreshes fail until its assignment changes. Cause: {error}"
+                    );
+                }
+            });
+        }
     }
 }
 

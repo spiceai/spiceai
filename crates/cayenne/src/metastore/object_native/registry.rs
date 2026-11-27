@@ -1591,9 +1591,11 @@ impl ObjectNativeCatalog {
     ///
     /// # Errors
     ///
-    /// Returns an error when the dataset's log cannot be read, or a newly held
-    /// partition could not be taken over; that partition is taken over at a
-    /// later renewal of its lease for as long as it stays held.
+    /// Returns an error when the dataset's log cannot be read. A newly held
+    /// partition that could not be taken over is no error: it stays held and
+    /// serves its committed state, and its unit takes it over at a later
+    /// renewal of its lease for as long as it stays held, so the caller serves
+    /// and loads the assignment as it would any other.
     pub async fn hold_partitions(
         &self,
         dataset: &str,
@@ -1640,7 +1642,6 @@ impl ObjectNativeCatalog {
             self.refresh_routes(&parent).await;
             self.open_partitions_of(&parent).await?;
         }
-        let mut failed = None;
         for values in gained {
             let Some(unit) = self
                 .partition_domain(dataset, values)
@@ -1650,10 +1651,9 @@ impl ObjectNativeCatalog {
             };
             if let Err(error) = unit.hold().await {
                 tracing::warn!("{error}");
-                failed.get_or_insert(error);
             }
         }
-        failed.map_or(Ok(()), Err)
+        Ok(())
     }
 
     /// Follow whether this instance writes partition `values` of dataset

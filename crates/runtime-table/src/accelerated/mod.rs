@@ -2354,12 +2354,17 @@ impl AcceleratedTable {
         // filters. A refresh checkpoints under their read lock, and only when no reload has
         // been owed since its run began, so it never records a partition it did not load.
         let mut refresh = self.refresh_params.write().await;
+        let mut assigned = Ok(());
         if let Some(update) = &self.partition_assignment {
             // Owed before the change, so a change that fails partway still owes the reload.
             refresh.owe_reload();
-            update(filters.clone().unwrap_or_default())
+            // A change that fails partway may already have handed back the
+            // partitions no longer assigned: the refresh is scoped to the new
+            // assignment either way, and the error is returned after, so the
+            // assignment is sent again.
+            assigned = update(filters.clone().unwrap_or_default())
                 .await
-                .map_err(|source| Error::FailedToWriteData { source })?;
+                .map_err(|source| Error::FailedToWriteData { source });
         }
         if let Some(scope) = &self.partition_scope {
             scope.set(
@@ -2383,7 +2388,7 @@ impl AcceleratedTable {
             refresh.sql = Some(sql);
         }
         refresh.owe_reload();
-        Ok(())
+        assigned
     }
 
     /// Whether assignments change only this shared changes replica's read scope.
@@ -4591,6 +4596,61 @@ mod tests {
             vec![5],
             "a table that is not partitioned"
         );
+    }
+
+    /// An ownership change that fails partway may already have handed back the
+    /// partitions no longer assigned, so the refresh is scoped to the new
+    /// assignment anyway, and the error is returned so the assignment is sent
+    /// again.
+    #[tokio::test]
+    async fn a_failed_ownership_change_still_scopes_the_refresh_to_the_new_assignment() {
+        let schema = write_lock_test_schema();
+        let source = Arc::new(
+            data_components::arrow::write::MemTable::try_new(Arc::clone(&schema), vec![vec![]])
+                .expect("source table builds"),
+        );
+        let accelerator = Arc::new(
+            data_components::arrow::write::MemTable::try_new(schema, vec![vec![]])
+                .expect("accelerator table builds"),
+        ) as Arc<dyn TableProvider>;
+        let mut builder = Builder::new(
+            status::RuntimeStatus::new(),
+            TableReference::bare("assignment_test"),
+            Arc::new(FederatedTable::new_unchecked(source)),
+            "mem_table".to_string(),
+            accelerator,
+            refresh::Refresh::new(RefreshMode::Full),
+            Handle::current(),
+        );
+        builder.cluster_role(Some(ClusterRole::Executor));
+        builder.partition_assignment(Arc::new(|_| {
+            Box::pin(async {
+                Err(datafusion::error::DataFusionError::Execution(
+                    "the hold failed partway".to_string(),
+                ))
+            })
+        }));
+        let table = builder.build().await.expect("accelerated table builds");
+        let filters = vec![col("id").eq(lit("2"))];
+        let error = table
+            .update_partition_filters(Some(filters.clone()))
+            .await
+            .expect_err("the failed change is reported");
+        assert!(
+            error.to_string().contains("the hold failed partway"),
+            "{error}"
+        );
+        let parameters = table.refresh_params();
+        let refresh = parameters.read().await;
+        assert_eq!(
+            refresh
+                .sql
+                .as_ref()
+                .and_then(|sql| sql.partition_filters().map(<[_]>::to_vec)),
+            Some(filters),
+            "the refresh loads the new assignment"
+        );
+        assert!(refresh.reload, "the new assignment is owed a reload");
     }
 
     #[tokio::test]

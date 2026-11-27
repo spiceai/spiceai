@@ -1052,3 +1052,155 @@ async fn cluster_assignment_waits_for_the_previous_refresh_checkpoint() {
     assert_eq!(cluster_rows(&storage).await, vec![(2, 20)]);
     accelerator.release_writer_leases().await;
 }
+
+/// [`cluster_accelerator`] with a writer lease short enough that a renewal
+/// comes every 200ms.
+async fn cluster_accelerator_short_lease(
+    store: &Arc<dyn ObjectStore>,
+    identity: &'static str,
+) -> Arc<CayenneAccelerator> {
+    use cayenne::metastore::object_native::{Access, LeaseSettings, ObjectNativeCatalog};
+    let role = runtime_component::ClusterRole::Executor;
+    let mut config = crate::metastore::native_catalog_config(Some(&role), Some(identity));
+    config.access = Access::Leased(LeaseSettings {
+        duration: std::time::Duration::from_millis(600),
+        identity: Some(identity),
+    });
+    let catalog = ObjectNativeCatalog::open_or_create_at_with_config(
+        Arc::clone(store),
+        StorePath::from("state/cayenne/v1/catalog"),
+        "s3://bucket/state/cayenne/v1",
+        config,
+    )
+    .await
+    .expect("cluster catalog")
+    .with_data_store(Arc::clone(store));
+    let accelerator = Arc::new(CayenneAccelerator::from_runtime_config(
+        &data_accelerator_api::CayenneRuntimeConfig {
+            cluster_role: Some(role),
+            ..Default::default()
+        },
+    ));
+    assert!(
+        accelerator.native_catalog.set(Arc::new(catalog)).is_ok(),
+        "catalog installed once"
+    );
+    accelerator
+}
+
+/// An executor assigned a partition whose takeover fails once still takes the
+/// assignment: holding it is not an error (at startup that would fail the
+/// dataset), the partition it lost leaves its table and the one it gained is
+/// served at once from what its previous writer committed, and its unit takes
+/// it over at its next renewal, so the reload the assignment owes succeeds
+/// without another assignment.
+#[tokio::test]
+async fn cluster_assignment_whose_takeover_fails_once_is_held_and_loaded_at_renewal() {
+    use datafusion::prelude::{col, lit};
+    use object_store_sim::{Op, fault::Fault, fault::FaultStore};
+    let base = tempfile::tempdir().expect("directory");
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let faults = Arc::new(FaultStore::new(Arc::clone(&store)));
+    let source = cluster_source(base.path(), Mode::File, RefreshMode::Full);
+    let a =
+        cluster_accelerator_short_lease(&(Arc::clone(&faults) as Arc<dyn ObjectStore>), "a").await;
+    let (_, a_table) = start_with(Arc::clone(&a), &source).await;
+    assign_ids(&a, &source, &a_table, &[1]).await;
+    load(&a, &source, &a_table, 1..2).await;
+    let b = cluster_accelerator_short_lease(&store, "b").await;
+    let (_, b_table) = start_with(Arc::clone(&b), &source).await;
+    assign_ids(&b, &source, &b_table, &[2]).await;
+    load(&b, &source, &b_table, 2..3).await;
+    assert_eq!(cluster_rows(&a_table).await, vec![(1, 10)]);
+
+    // A is assigned 2 instead of 1, and its first two conditional writes of
+    // 2's head fail: the takeover when A opens 2's log, and the one the hold
+    // tries next. Only a renewal of 2's lease takes it over.
+    let key = runtime_table_partition::creator::filename::encode_key(
+        &datafusion::common::ScalarValue::Int64(Some(2)),
+    )
+    .expect("partition key");
+    let head = b
+        .native_catalog
+        .get()
+        .expect("catalog")
+        .partition_log("cluster_orders", &[key.clone()])
+        .expect("partition 2's log")
+        .join("head");
+    for _ in 0..2 {
+        let head = head.clone();
+        faults.arm(Op::Cas, move |path| path == &head, Fault::Fail);
+    }
+    a.hold_partitions(&source, &[col("id").eq(lit("2"))])
+        .await
+        .expect("an assignment whose takeover fails is held, and retried at renewal");
+    let writes = a
+        .native_catalog
+        .get()
+        .expect("catalog")
+        .partition_writer_watch("cluster_orders", &[key.clone()])
+        .expect("A opened partition 2's log");
+    assert!(!*writes.borrow(), "the takeover has not finished yet");
+    spice_table::find_concrete::<runtime_table_partition::provider::PartitionTableProvider>(
+        a_table.as_ref(),
+        spice_table::LayerWalk::Write,
+    )
+    .expect("partitioned executor")
+    .reload_partitions()
+    .await
+    .expect("open the assigned partitions");
+    assert_eq!(
+        cluster_rows(&a_table).await,
+        vec![(2, 20)],
+        "A serves exactly its new assignment, from what B committed"
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let mut writes = writes;
+        while !*writes.borrow() {
+            writes.changed().await.expect("writer watch");
+        }
+    })
+    .await
+    .expect("A takes partition 2 over at a renewal, with no new assignment");
+    // The table opens partition 2 again once A writes it; the reload the
+    // assignment owes is retried until then, as the refresh retries it.
+    let reload = RecordBatch::try_new(
+        schema(),
+        vec![
+            Arc::new(Int64Array::from(vec![2])),
+            Arc::new(Int64Array::from(vec![21])),
+        ],
+    )
+    .expect("batch");
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let ctx = SessionContext::new();
+            let input = MemorySourceConfig::try_new_exec(&[vec![reload.clone()]], schema(), None)
+                .expect("input");
+            let written = async {
+                let plan = a_table
+                    .insert_into(&ctx.state(), input, InsertOp::Overwrite)
+                    .await?;
+                collect(plan, ctx.task_ctx()).await
+            }
+            .await;
+            match written {
+                Ok(_) => break,
+                Err(error) => {
+                    assert!(
+                        error
+                            .to_string()
+                            .contains("accepts no change from this table"),
+                        "{error}"
+                    );
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            }
+        }
+    })
+    .await
+    .expect("A's reload of partition 2 is accepted once A writes it");
+    assert_eq!(cluster_rows(&a_table).await, vec![(2, 21)]);
+    a.release_writer_leases().await;
+    b.release_writer_leases().await;
+}

@@ -5455,10 +5455,10 @@ impl DataFusion {
                         )));
                     };
                     let source = crate::component::dataset::Dataset { spec, app, runtime };
-                    engine
-                        .hold_partitions(&source, &partitions)
-                        .await
-                        .map_err(DataFusionError::External)?;
+                    // A hold that fails partway may already have handed back the
+                    // partitions no longer assigned, so the table serves what is
+                    // held now either way, and the hold's error is reported after.
+                    let held = engine.hold_partitions(&source, &partitions).await;
                     if let Some(partitioned) =
                         spice_table::find_concrete::<
                             runtime_table_partition::provider::PartitionTableProvider,
@@ -5469,7 +5469,7 @@ impl DataFusion {
                             .await
                             .map_err(|source| DataFusionError::External(Box::new(source)))?;
                     }
-                    Ok(())
+                    held.map_err(DataFusionError::External)
                 })
             }));
         }

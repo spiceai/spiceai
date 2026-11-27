@@ -411,17 +411,43 @@ impl Domain {
         if let Some(until) = valid_until {
             data_writes.hold_until(until);
         }
-        let (inner, opened) = Inner::open(
-            store,
-            prefix,
+        let opening = Inner::open(
+            Arc::clone(&store),
+            prefix.clone(),
             config,
             immediate,
-            anchor,
+            anchor.clone(),
             Arc::from(dataset),
             generation,
             None,
         )
-        .await?;
+        .await;
+        let (inner, opened) = match opening {
+            // The unit holds the lease but this log could not be taken over
+            // (a store error, or a head a later writer moved past): open it as
+            // a replica instead, so the dataset loads and serves what is
+            // committed. The unit finds this member not written at its
+            // generation at its next renewal and takes it over then.
+            Err(error) if unit.is_some() && config.access == Access::Writer => {
+                tracing::warn!(
+                    "{} holds its writer lease but could not take the dataset over, so it keeps serving queries as a replica and retries. Cause: {error}",
+                    subject(dataset)
+                );
+                config.access = Access::Replica;
+                Inner::open(
+                    store,
+                    prefix,
+                    config,
+                    immediate,
+                    anchor,
+                    Arc::from(dataset),
+                    None,
+                    None,
+                )
+                .await?
+            }
+            opened => opened?,
+        };
         let mut inner = inner;
         inner.data_writes = data_writes.clone();
         inner.retake = if unit.is_some() {
