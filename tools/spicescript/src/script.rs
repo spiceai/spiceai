@@ -473,8 +473,12 @@ pub enum Action {
         expect_error: bool,
         error_contains: Option<String>,
     },
-    /// Kill one cluster executor (by its position, from 0).
-    KillExecutor(usize),
+    /// Kill one cluster executor.
+    KillExecutor(ExecutorRef),
+    /// Freeze one cluster executor with SIGSTOP, so it keeps its connections
+    /// and files but does nothing, or, with `false`, let a frozen one run on
+    /// (SIGCONT).
+    PauseExecutor(ExecutorRef, bool),
     /// Start every cluster executor that is not running, and wait for the
     /// scheduler to see them.
     StartExecutors,
@@ -609,6 +613,7 @@ impl Action {
                 | Self::Restart { .. }
                 | Self::WaitReady { .. }
                 | Self::KillExecutor(_)
+                | Self::PauseExecutor(..)
                 | Self::StartExecutors
                 | Self::AddExecutor
                 | Self::EditSpicepod(_)
@@ -900,7 +905,49 @@ pub struct LogStep {
     pub lacks: Vec<regex::Regex>,
     /// The number of lines matching each pattern.
     pub count: Vec<(regex::Regex, LineCount)>,
+    /// Check every cluster executor's log instead of the instance's: each
+    /// executor started so far must satisfy the step on its own.
+    pub executors: bool,
     pub timing: Timing,
+}
+
+/// Which cluster executor a step acts on: its position (from 0), or the
+/// first running executor whose log has a line matching a pattern, for the
+/// one that took on a role the script cannot place in advance (the dataset's
+/// writer, say).
+#[derive(Debug, Clone)]
+pub enum ExecutorRef {
+    Position(usize),
+    LogMatches(regex::Regex),
+}
+
+impl std::fmt::Display for ExecutorRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Position(n) => write!(f, "{n}"),
+            Self::LogMatches(pattern) => write!(f, "with log /{pattern}/"),
+        }
+    }
+}
+
+impl ExecutorRef {
+    fn parse(name: &str, arg: &Value) -> Result<Self> {
+        if let Some(n) = arg.as_u64() {
+            return Ok(Self::Position(usize::try_from(n)?));
+        }
+        let pattern = arg
+            .get("log-contains")
+            .and_then(Value::as_str)
+            .filter(|_| arg.as_object().is_some_and(|m| m.len() == 1))
+            .with_context(|| {
+                format!(
+                    "`{name}` takes the executor's position, from 0, or `{{ log-contains: <regex> }}`"
+                )
+            })?;
+        Ok(Self::LogMatches(regex::Regex::new(pattern).with_context(
+            || format!("invalid `log-contains` pattern '{pattern}'"),
+        )?))
+    }
 }
 
 /// How many log lines a `count` pattern should match: `3`, `'>=3'` or `'<=3'`.
@@ -1629,6 +1676,8 @@ const ACTIONS: &[&str] = &[
     "flight-put",
     "flight-exec",
     "kill-executor",
+    "pause-executor",
+    "unpause-executor",
     "start-executors",
     "add-executor",
     "start-source",
@@ -1685,6 +1734,8 @@ const REACH_NO_SPICED: &[&str] = &[
 const UPSTREAM_ONLY: &[&str] = &[
     "upgrade",
     "kill-executor",
+    "pause-executor",
+    "unpause-executor",
     "start-executors",
     "add-executor",
     "edit-spicepod",
@@ -1700,6 +1751,8 @@ const FAULT_ACTIONS: &[&str] = &[
     "upgrade",
     "wait-ready",
     "kill-executor",
+    "pause-executor",
+    "unpause-executor",
     "start-executors",
     "add-executor",
 ];
@@ -1812,10 +1865,10 @@ fn parse_step(index: usize, step: Value, base: &Path) -> Result<Step> {
             ready_timeout: opts.duration_in(&arg, "ready-timeout")?,
             upgrade: name == "upgrade",
         },
-        "kill-executor" => Action::KillExecutor(
-            serde_json::from_value(arg.clone())
-                .context("`kill-executor` takes the executor's position, from 0")?,
-        ),
+        "kill-executor" => Action::KillExecutor(ExecutorRef::parse(name, &arg)?),
+        "pause-executor" | "unpause-executor" => {
+            Action::PauseExecutor(ExecutorRef::parse(name, &arg)?, name == "pause-executor")
+        }
         "start-executors" => Action::StartExecutors,
         "add-executor" => Action::AddExecutor,
         "flight-put" => {
@@ -2397,6 +2450,7 @@ fn parse_step(index: usize, step: Value, base: &Path) -> Result<Step> {
                     .collect::<Result<_>>()?,
                 Some(v) => bail!("`count` maps a pattern to a number of lines, not {v}"),
             };
+            let executors = inner.bool("executors")?;
             inner.finish()?;
             ensure!(
                 clean || !contains.is_empty() || !lacks.is_empty() || !count.is_empty(),
@@ -2409,6 +2463,7 @@ fn parse_step(index: usize, step: Value, base: &Path) -> Result<Step> {
                 contains,
                 lacks,
                 count,
+                executors,
                 timing,
             })
         }
@@ -3684,7 +3739,7 @@ steps:
             ),
             (
                 "{ queries: [SELECT 1], duration: 5s, recover-within: 1s, faults: [{ at: 1s, query: SELECT 1 }] }",
-                "a fault runs one of start, stop, kill-spiced, restart, upgrade, wait-ready, kill-executor, start-executors, add-executor, not `query`",
+                "a fault runs one of start, stop, kill-spiced, restart, upgrade, wait-ready, kill-executor, pause-executor, unpause-executor, start-executors, add-executor, not `query`",
             ),
             (
                 "{ queries: [SELECT 1], duration: 5s, recover-within: 1s, faults: [{ kill-executor: 0 }] }",

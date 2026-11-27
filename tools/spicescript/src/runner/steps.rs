@@ -20,7 +20,7 @@ limitations under the License.
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, anyhow, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;
 
 use crate::reap::PID_FILE;
@@ -49,6 +49,8 @@ pub(super) fn describe(action: &Action) -> String {
         }
         Action::WaitReady { .. } => "wait-ready".into(),
         Action::KillExecutor(n) => format!("kill-executor {n}"),
+        Action::PauseExecutor(n, true) => format!("pause-executor {n}"),
+        Action::PauseExecutor(n, false) => format!("unpause-executor {n}"),
         Action::StartExecutors => "start-executors".into(),
         Action::AddExecutor => "add-executor".into(),
         Action::EditSpicepod(_) => "edit-spicepod".into(),
@@ -463,14 +465,15 @@ async fn run_step(
             start_sidecar(instance, timeout, *wait_ready).await?;
         }
         Action::WaitReady { timeout } => instance.spiced.wait_ready(*timeout).await?,
-        Action::KillExecutor(n) => {
-            let count = instance.executors.len();
-            instance
-                .executors
-                .get_mut(*n)
-                .ok_or_else(|| anyhow!("no executor {n}; this instance has {count}"))?
-                .kill(false)
-                .await?;
+        Action::KillExecutor(which) => {
+            let n = resolve_executor(instance, which)?;
+            instance.executors[n].kill(false).await?;
+            return Ok(format!(" (executor {n})"));
+        }
+        Action::PauseExecutor(which, freeze) => {
+            let n = resolve_executor(instance, which)?;
+            instance.executors[n].pause(*freeze).await?;
+            return Ok(format!(" (executor {n})"));
         }
         Action::StartExecutors => start_executors(instance, ready_default, false).await?,
         Action::AddExecutor => {
@@ -960,6 +963,33 @@ fn flat_series(samples: &[u64]) -> std::result::Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// The position of the executor `which` names on this instance.
+fn resolve_executor(instance: &mut Instance, which: &crate::script::ExecutorRef) -> Result<usize> {
+    use crate::script::ExecutorRef;
+    let count = instance.executors.len();
+    match which {
+        ExecutorRef::Position(n) => {
+            ensure!(*n < count, "no executor {n}; this instance has {count}");
+            Ok(*n)
+        }
+        ExecutorRef::LogMatches(pattern) => {
+            for (n, executor) in instance.executors.iter_mut().enumerate() {
+                if !executor.is_running() {
+                    continue;
+                }
+                let text = std::fs::read_to_string(executor.log_path()).unwrap_or_default();
+                if text
+                    .lines()
+                    .any(|l| pattern.is_match(&super::checks::strip_ansi(l)))
+                {
+                    return Ok(n);
+                }
+            }
+            anyhow::bail!("no running executor of {count} has a log line matching /{pattern}/")
+        }
+    }
 }
 
 #[cfg(test)]

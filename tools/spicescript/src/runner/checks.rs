@@ -24,6 +24,7 @@ use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 
 use crate::script::{LogStep, MetricCondition, MetricWait, StatusStep};
+use crate::spiced::Spiced;
 
 use super::{Instance, POLL, Sources, namespace, one_line, settled};
 
@@ -85,12 +86,40 @@ pub(super) fn assert_files(
 pub(super) async fn assert_log(instance: &Instance, step: &LogStep) -> Result<String> {
     let started = Instant::now();
     loop {
-        let result = check_log(&instance.spiced.log_path(), step);
+        let result = if step.executors {
+            check_executor_logs(instance, step)
+        } else {
+            check_log(&instance.spiced.log_path(), step)
+        };
         if let Some(outcome) = settled(step.timing, started, result) {
             return outcome;
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
+}
+
+/// `assert-log: { executors: true }`: every cluster executor that has started
+/// (and so has a log) must satisfy the step on its own.
+fn check_executor_logs(instance: &Instance, step: &LogStep) -> Result<String> {
+    let logs: Vec<std::path::PathBuf> = instance
+        .executors
+        .iter()
+        .map(Spiced::log_path)
+        .filter(|p| p.exists())
+        .collect();
+    ensure!(
+        !logs.is_empty(),
+        "`assert-log: {{ executors: true }}` needs a cluster executor that has started, and this instance has none"
+    );
+    let mut shown = Vec::new();
+    for log in &logs {
+        shown.push(check_log(log, step)?);
+    }
+    Ok(format!(
+        "{} executor logs: {}",
+        logs.len(),
+        shown.join("; ")
+    ))
 }
 
 pub(super) fn check_log(path: &std::path::Path, step: &LogStep) -> Result<String> {

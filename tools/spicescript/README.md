@@ -304,7 +304,7 @@ Spice's own `${secrets:…}` and `${env:…}` pass through to `spiced`.
 | `refresh: <dataset>` | Trigger a refresh and wait for it to finish; `expect-error`; `wait: false` only triggers it. |
 | `explain: <sql>` | `EXPLAIN` (`analyze: true`), requiring `contains:` fragments or the absence of `omits:` ones. |
 | `assert-status: { dataset, status, message-contains, ready, has, lacks }` | Check a dataset's status from `/v1/datasets`. |
-| `assert-log: { contains, lacks, count, clean, allow }` | Check the instance's `spiced.log` with regular expressions; `count: { <pattern>: N \| '>=N' }`. |
+| `assert-log: { contains, lacks, count, clean, allow, executors }` | Check the instance's `spiced.log` with regular expressions; `count: { <pattern>: N \| '>=N' }`. `executors: true` checks each cluster executor's log instead (every executor started so far, spares included), each of which must satisfy the step on its own. |
 | `assert-files: { contains, lacks, lacks-dirs }` | Check files under the instance's directory, by path relative to it (files only, not empty directories); `lacks-dirs` checks directories, empty ones included, as `<path>/`. |
 | `wipe-instance-dir: { keep }` | Delete everything `spiced` wrote in the instance's directory (`.spice/`, data and metastore files), as if the instance had lost its disk, keeping the spicepod, `spiced.log` and the `keep` paths (relative to the directory, such as a local state location). Refused while `spiced` or an executor runs; put `stop` or `kill-spiced` before it. |
 | `assert-objects: { source, prefix, contains, min, max }` | Require objects under a prefix of an object store or files source; `contains` counts only keys containing that text. `min` defaults to 1, or to 0 when `max` is given (`max: 0` requires none). |
@@ -314,7 +314,8 @@ Spice's own `${secrets:…}` and `${env:…}` pass through to `spiced`.
 | `background: { id, query \| source-exec, concurrency, every, expect, measure }` | Loop a query or a source write until `stop-background: <id>`. `expect: { column: value }` is an invariant every answer must keep. `measure: <column>` (or `{ column, below }`) samples a numeric column of every answer; `stop-background` prints the samples' count, P99, P99.9 and maximum, and fails when one reached `below`. `${round}` counts iterations. |
 | `stop-background: { id, allow }` | Stop it; fails on any error not matching `allow`. Prints the iteration count, the P99 latency and the commonest allowed errors. |
 | `load: { queries \| corpus, clients, duration \| count, expect, faults, recover-within, … }` | Queries from many clients at once, every answer checked, with faults applied while they run (see [Load](#load)). |
-| `kill-executor: n`, `start-executors: {}`, `add-executor: {}` | Cluster: kill executor n, restart the stopped ones, or start a spare (`defaults.cluster.spare`). |
+| `kill-executor: n`, `start-executors: {}`, `add-executor: {}` | Cluster: kill executor n, restart the stopped ones, or start a spare (`defaults.cluster.spare`). In place of `n`, `{ log-contains: <regex> }` names the first running executor whose log has a matching line, for one that took a role the script cannot place in advance, such as a dataset's writer (`is now written by this instance`). |
+| `pause-executor: n`, `unpause-executor: n` | Cluster: freeze executor n (or `{ log-contains }`, as for `kill-executor`; SIGSTOP, or `docker pause` in a container), so it keeps its connections and files open but sends nothing and commits nothing, then let it run on, as an executor stalled by a long pause would. Unpause it before the script ends: a frozen executor cannot shut down. |
 | `corpus: <file.sql>` | One `query` per statement in the file (see Corpora). |
 | `slt-setup` / `slt: { file, source }` | Run a sqllogictest file: statements on the source, then its queries through Spice against the recorded answers. |
 | `tlp: { table, seed, queries, depth, aggregate, oracle, avoid }` | Ternary logic partitioning over random predicates. |
@@ -477,7 +478,7 @@ and counts as one more process toward `--jobs`.
 
 Steps reach the sidecar, as the application would, except the ones that
 start, stop or wait on processes (`start`, `stop`, `kill-spiced`, `restart`,
-`upgrade`, `wait-ready`, `kill-executor`, `start-executors`,
+`upgrade`, `wait-ready`, `kill-executor`, `pause-executor`, `unpause-executor`, `start-executors`,
 `add-executor`, `edit-spicepod`), which reach the upstream and keep their
 meaning there:
 
@@ -487,7 +488,7 @@ meaning there:
 | `stop` | Stops the sidecar, then the upstream. |
 | `kill-spiced` | Kills the upstream; the sidecar keeps running, as an application's would. |
 | `restart`, `upgrade` | Restart the upstream under the running sidecar, then start the sidecar if a `stop` stopped it. |
-| `kill-executor`, `start-executors`, `add-executor` | Act on the upstream's executors. |
+| `kill-executor`, `pause-executor`, `unpause-executor`, `start-executors`, `add-executor` | Act on the upstream's executors. |
 
 `on: upstream` sends any other step to the upstream instead: a query there is
 an oracle for the same query through the sidecar (`id:` on one, `expect: {
@@ -552,7 +553,7 @@ instance (`on:` chooses).
   before its next query, as a retrying application would, and keeps its
   connection, which reconnects by itself.
 - **Faults** are steps (`start`, `stop`, `kill-spiced`, `restart`,
-  `upgrade`, `wait-ready`, `kill-executor`, `start-executors`,
+  `upgrade`, `wait-ready`, `kill-executor`, `pause-executor`, `unpause-executor`, `start-executors`,
   `add-executor`) with an `at:` offset, run in order of `at` (or once the
   one before finishes), on the instance as the steps around the load see it;
   each takes `on:`, `cluster:`, `when:`, `only:` and `except:`. Faults need a

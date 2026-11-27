@@ -750,6 +750,40 @@ impl Spiced {
         outcome
     }
 
+    /// Freezes `spiced` (SIGSTOP, or `docker pause` for a container) with
+    /// `freeze`, or lets a frozen one run on (SIGCONT, `docker unpause`). A
+    /// frozen process keeps its sockets and files open but does nothing: no
+    /// heartbeat, no commit, until it is let run on.
+    pub async fn pause(&mut self, freeze: bool) -> Result<()> {
+        ensure!(self.is_running(), "spiced is not running");
+        if let Some(run) = &self.container {
+            let verb = if freeze { "pause" } else { "unpause" };
+            let output = Command::new("docker")
+                .args([verb, &run.name])
+                .output()
+                .await?;
+            ensure!(
+                output.status.success(),
+                "docker {verb} {} failed: {}",
+                run.name,
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+            return Ok(());
+        }
+        let pid = self
+            .child
+            .as_ref()
+            .and_then(Child::id)
+            .context("spiced has no process id")?;
+        let signal = if freeze {
+            Signal::SIGSTOP
+        } else {
+            Signal::SIGCONT
+        };
+        nix::sys::signal::kill(Pid::from_raw(pid.cast_signed()), signal)?;
+        Ok(())
+    }
+
     /// Kills `spiced` without letting it shut down. With `freeze_first` it is
     /// sent SIGSTOP first, so it is frozen at one point before it dies.
     pub async fn kill(&mut self, freeze_first: bool) -> Result<()> {
