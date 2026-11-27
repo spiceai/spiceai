@@ -852,3 +852,204 @@ async fn cluster_two_executors_checkpoint_their_own_partitions() {
     first.release_writer_leases().await;
     second.release_writer_leases().await;
 }
+
+struct AssignmentCheckpoint {
+    inner: Arc<dyn runtime_acceleration::dataset_checkpoint::DatasetCheckpointer>,
+    first: std::sync::atomic::AtomicBool,
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+    finished: tokio::sync::Notify,
+}
+
+#[async_trait::async_trait]
+impl runtime_acceleration::dataset_checkpoint::DatasetCheckpointer for AssignmentCheckpoint {
+    async fn exists(&self) -> bool {
+        self.inner.exists().await
+    }
+    async fn checkpoint(
+        &self,
+        schema: &SchemaRef,
+        sql: Option<&str>,
+    ) -> runtime_acceleration::dataset_checkpoint::Result<()> {
+        let first = self.first.swap(false, std::sync::atomic::Ordering::AcqRel);
+        if first {
+            self.entered.notify_one();
+            self.release.notified().await;
+        }
+        self.inner.checkpoint(schema, sql).await?;
+        if first {
+            self.finished.notify_one();
+        }
+        Ok(())
+    }
+    async fn get_schema(
+        &self,
+    ) -> runtime_acceleration::dataset_checkpoint::Result<Option<SchemaRef>> {
+        self.inner.get_schema().await
+    }
+    async fn last_checkpoint_time(
+        &self,
+    ) -> runtime_acceleration::dataset_checkpoint::Result<Option<std::time::SystemTime>> {
+        self.inner.last_checkpoint_time().await
+    }
+    async fn get_refresh_sql(
+        &self,
+    ) -> runtime_acceleration::dataset_checkpoint::Result<Option<String>> {
+        self.inner.get_refresh_sql().await
+    }
+    async fn set_schema(
+        &self,
+        schema: &SchemaRef,
+    ) -> runtime_acceleration::dataset_checkpoint::Result<()> {
+        self.inner.set_schema(schema).await
+    }
+    async fn delete(&self) -> runtime_acceleration::dataset_checkpoint::Result<()> {
+        self.inner.delete().await
+    }
+}
+
+#[tokio::test]
+async fn cluster_assignment_waits_for_the_previous_refresh_checkpoint() {
+    use datafusion::prelude::{col, lit};
+    use runtime_component::ClusterRole;
+    use runtime_table::accelerated::refresh::{Refresh, RefreshSQL, RefreshSQLColumns};
+    let base = tempfile::tempdir().expect("directory");
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let source = cluster_source(base.path(), Mode::File, RefreshMode::Full);
+    let accelerator =
+        cluster_accelerator(&store, ClusterRole::Executor, "checkpoint-handoff").await;
+    let (_, storage) = start_with(Arc::clone(&accelerator), &source).await;
+    assign_ids(&accelerator, &source, &storage, &[1]).await;
+    let checkpoint = Arc::new(AssignmentCheckpoint {
+        inner: accelerator
+            .sidecar(&source, OpenOption::CreateIfNotExists)
+            .await
+            .expect("sidecar")
+            .dataset_checkpointer(SnapshotBehavior::Disabled)
+            .await
+            .expect("checkpointer"),
+        first: std::sync::atomic::AtomicBool::new(true),
+        entered: tokio::sync::Notify::new(),
+        release: tokio::sync::Notify::new(),
+        finished: tokio::sync::Notify::new(),
+    });
+    let rows = RecordBatch::try_new(
+        schema(),
+        vec![
+            Arc::new(Int64Array::from(vec![1, 2])),
+            Arc::new(Int64Array::from(vec![10, 20])),
+        ],
+    )
+    .expect("source rows");
+    let read: Arc<dyn TableProvider> = Arc::new(
+        datafusion::datasource::MemTable::try_new(schema(), vec![vec![rows]]).expect("source"),
+    );
+    let mut sql = RefreshSQL::new(source.name().clone(), RefreshSQLColumns::All, vec![], None);
+    sql.set_partition_filters(Some(vec![col("id").eq(lit("1"))]));
+    let mut builder = runtime_table::accelerated::AcceleratedTable::builder(
+        runtime_status::RuntimeStatus::new(),
+        source.name().clone(),
+        Arc::new(runtime_table::federated::FederatedTable::new_unchecked(
+            read,
+        )),
+        "mem_table".into(),
+        Arc::clone(&storage),
+        Refresh::new(RefreshMode::Full).refresh_sql(sql),
+        tokio::runtime::Handle::current(),
+    );
+    builder.checkpointer(Arc::clone(&checkpoint)
+        as Arc<dyn runtime_acceleration::dataset_checkpoint::DatasetCheckpointer>);
+    let callback_entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let entered = Arc::clone(&callback_entered);
+    let engine = Arc::clone(&accelerator);
+    let assigned_source = source.clone();
+    let target = Arc::clone(&storage);
+    builder.partition_assignment(Arc::new(move |partitions| {
+        entered.store(true, std::sync::atomic::Ordering::Release);
+        let engine = Arc::clone(&engine);
+        let source = assigned_source.clone();
+        let target = Arc::clone(&target);
+        Box::pin(async move {
+            use runtime_table_partition::provider::PartitionTableProvider;
+            engine
+                .hold_partitions(&source, &partitions)
+                .await
+                .map_err(datafusion::error::DataFusionError::External)?;
+            let partitioned = spice_table::find_concrete::<PartitionTableProvider>(
+                target.as_ref(),
+                spice_table::LayerWalk::Write,
+            )
+            .expect("partitioned target");
+            partitioned
+                .reload_partitions()
+                .await
+                .map_err(|source| datafusion::error::DataFusionError::External(Box::new(source)))?;
+            Ok(())
+        })
+    }));
+    let table = builder.build().await.expect("accelerated table");
+    tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        checkpoint.entered.notified(),
+    )
+    .await
+    .expect("first refresh reached checkpoint");
+    assert_eq!(cluster_rows(&storage).await, vec![(1, 10)]);
+    let mut update = Box::pin(table.update_partition_filters(Some(vec![col("id").eq(lit("2"))])));
+    let mut completed = match futures::poll!(update.as_mut()) {
+        std::task::Poll::Ready(result) => Some(result),
+        std::task::Poll::Pending => None,
+    };
+    let entered_before_checkpoint = callback_entered.load(std::sync::atomic::Ordering::Acquire);
+    if entered_before_checkpoint {
+        if let Some(result) = completed.take() {
+            result.expect("update");
+        } else {
+            tokio::time::timeout(std::time::Duration::from_secs(30), update.as_mut())
+                .await
+                .expect("assignment completed before checkpoint control")
+                .expect("update");
+        }
+    }
+    checkpoint.release.notify_one();
+    if !entered_before_checkpoint {
+        tokio::time::timeout(std::time::Duration::from_secs(30), update.as_mut())
+            .await
+            .expect("assignment resumed after checkpoint")
+            .expect("update");
+    }
+    tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        checkpoint.finished.notified(),
+    )
+    .await
+    .expect("first checkpoint completed");
+    let loaded = marked_loaded(&accelerator, &source).await;
+    let rows = cluster_rows(&storage).await;
+    eprintln!(
+        "assignment entered before checkpoint: {entered_before_checkpoint}; newly assigned id=2 marked loaded: {loaded}; stored rows: {rows:?}"
+    );
+    assert_eq!(
+        (entered_before_checkpoint, loaded, rows),
+        (false, false, vec![]),
+        "an old refresh must not mark a newly assigned empty partition loaded"
+    );
+    let completion = table.refresher().refresh_completion().expect("completion");
+    let waiter = completion.next();
+    table
+        .trigger_refresh(None)
+        .await
+        .expect("load new assignment");
+    tokio::time::timeout(std::time::Duration::from_secs(30), waiter.wait())
+        .await
+        .expect("new refresh completes");
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        while !marked_loaded(&accelerator, &source).await {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("new assignment checkpoint");
+    assert_eq!(cluster_rows(&storage).await, vec![(2, 20)]);
+    accelerator.release_writer_leases().await;
+}

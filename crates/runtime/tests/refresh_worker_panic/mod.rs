@@ -179,7 +179,7 @@ async fn refresh_worker_recovers_from_panic() -> Result<(), String> {
         .await
         .map_err(|e| e.to_string())?;
 
-    let (first_id, first_result) = timeout(Duration::from_secs(10), on_refresh_complete.recv())
+    let (first_id, first_result, _) = timeout(Duration::from_secs(10), on_refresh_complete.recv())
         .await
         .map_err(|_| "timed out waiting for panic result".to_string())?
         .ok_or_else(|| "refresh worker channel closed unexpectedly".to_string())?;
@@ -209,7 +209,7 @@ async fn refresh_worker_recovers_from_panic() -> Result<(), String> {
         .await
         .map_err(|e| e.to_string())?;
 
-    let (second_id, second_result) = timeout(Duration::from_secs(10), on_refresh_complete.recv())
+    let (second_id, second_result, _) = timeout(Duration::from_secs(10), on_refresh_complete.recv())
         .await
         .map_err(|_| "timed out waiting for successful refresh".to_string())?
         .ok_or_else(|| "refresh worker channel closed unexpectedly".to_string())?;
@@ -353,7 +353,7 @@ async fn a_runner_takes_requests_while_its_completions_are_unread() -> Result<()
 
     let mut completed = Vec::new();
     while completed.len() < 4 {
-        let (request_id, result) = timeout(Duration::from_secs(10), on_refresh_complete.recv())
+        let (request_id, result, _) = timeout(Duration::from_secs(10), on_refresh_complete.recv())
             .await
             .map_err(|_| format!("timed out after completions {completed:?}"))?
             .ok_or_else(|| "refresh worker channel closed unexpectedly".to_string())?;
@@ -393,7 +393,7 @@ async fn a_refresh_waiting_to_retry_leaves_the_shared_refresh_slot_free() -> Res
         .await
         .map_err(|e| e.to_string())?;
 
-    let (_, result) = timeout(Duration::from_secs(10), healthy_completions.recv())
+    let (_, result, _) = timeout(Duration::from_secs(10), healthy_completions.recv())
         .await
         .map_err(|_| "the healthy refresh waited on the retrying one".to_string())?
         .ok_or_else(|| "refresh worker channel closed unexpectedly".to_string())?;

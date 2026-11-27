@@ -1736,7 +1736,7 @@ impl Refresher {
                             tracing::error!("Failed to execute refresh: {err}");
                         }
                     },
-                    Some((request_id, res)) = on_refresh_complete.recv() => {
+                    Some((request_id, res, run_generation)) = on_refresh_complete.recv() => {
                         tracing::debug!("Received refresh task completion callback for request {request_id}: {res:?}");
 
                         let refresh_succeeded = res.is_ok();
@@ -1789,8 +1789,14 @@ impl Refresher {
                             ),
                         ).await;
 
-                        if refresh_succeeded && checkpoint_counting_enabled.load(Ordering::Acquire) && create_checkpoint_snapshot_after_refresh && let Some(checkpointer) = &checkpointer {
-                            let refresh_sql = refresh.read().await.sql.as_ref().map(RefreshSQL::to_sql);
+                        if refresh_succeeded && checkpoint_counting_enabled.load(Ordering::Acquire) && create_checkpoint_snapshot_after_refresh && let Some(checkpointer) = &checkpointer
+                            && let Some(parameters) = parameters_to_checkpoint(&dataset_name, &refresh, run_generation).await
+                        {
+                            // The parameters stay read-locked through the checkpoint: a
+                            // partition assignment changes under their write lock, so the
+                            // partitions this checkpoint records loaded are the ones the
+                            // refresh loaded.
+                            let refresh_sql = parameters.sql.as_ref().map(RefreshSQL::to_sql);
                             create_checkpoint_and_snapshot(
                                 checkpointer,
                                 snapshot_manager.as_ref(),
@@ -1803,6 +1809,7 @@ impl Refresher {
                                 None,
                                 refresh_sql.as_deref(),
                             ).await;
+                            drop(parameters);
                         }
 
                         // The initial load has completed, let's synchronize further refreshes with the existing table and shutdown this refresher
@@ -2073,6 +2080,27 @@ async fn record_last_refresh_metric(
 /// A failed refresh records a terminal-failure outcome so warmup and the
 /// ready-hold can settle, without publishing the last-refresh metric or
 /// answering success waiters.
+/// The refresh parameters a refresh that captured its own at `run_generation` may
+/// checkpoint under, held read-locked, or `None` when a reload has been owed since. Only a
+/// change of partition assignment owes a reload while the refresher runs, so `None` means
+/// the refresh loaded partitions this instance no longer serves and the reload the change
+/// owes checkpoints in its place.
+async fn parameters_to_checkpoint<'a>(
+    dataset_name: &TableReference,
+    refresh: &'a Arc<RwLock<Refresh>>,
+    run_generation: u64,
+) -> Option<tokio::sync::RwLockReadGuard<'a, Refresh>> {
+    let parameters = refresh.read().await;
+    if parameters.reload_generation == run_generation {
+        Some(parameters)
+    } else {
+        tracing::debug!(
+            "Dataset '{dataset_name}' finished a refresh after its partition assignment changed, so it records no checkpoint; the reload of the new assignment records one"
+        );
+        None
+    }
+}
+
 async fn record_refresh_done(
     dataset_name: &TableReference,
     refresh: &Arc<RwLock<Refresh>>,
@@ -2611,6 +2639,29 @@ mod tests {
             recorded.load(Ordering::Relaxed),
             "a one-shot failure must record a terminal-failure outcome so warmup does not hang"
         );
+    }
+
+    /// A refresh that finished after a partition assignment changed records no checkpoint:
+    /// the partitions it loaded are not the ones this instance now serves.
+    #[tokio::test]
+    async fn a_refresh_overtaken_by_an_assignment_change_records_no_checkpoint() {
+        let refresh = Arc::new(RwLock::new(Refresh::new(RefreshMode::Full)));
+        let dataset = TableReference::bare("orders");
+        let run_generation = refresh.read().await.reload_generation;
+        let current = parameters_to_checkpoint(&dataset, &refresh, run_generation)
+            .await
+            .map(|parameters| parameters.reload_generation);
+        assert_eq!(current, Some(run_generation));
+        refresh.write().await.owe_reload();
+        let overtaken = parameters_to_checkpoint(&dataset, &refresh, run_generation)
+            .await
+            .map(|parameters| parameters.reload_generation);
+        assert_eq!(overtaken, None);
+        let reload_generation = refresh.read().await.reload_generation;
+        let reload = parameters_to_checkpoint(&dataset, &refresh, reload_generation)
+            .await
+            .map(|parameters| parameters.reload_generation);
+        assert_eq!(reload, Some(run_generation + 1));
     }
 
     #[tokio::test]

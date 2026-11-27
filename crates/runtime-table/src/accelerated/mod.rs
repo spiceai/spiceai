@@ -2350,7 +2350,13 @@ impl AcceleratedTable {
                 .unwrap_or_else(|| vec![datafusion_expr::lit(false)]);
             return Ok(());
         }
+        // The refresh parameters stay write-locked from the ownership change to the new
+        // filters. A refresh checkpoints under their read lock, and only when no reload has
+        // been owed since its run began, so it never records a partition it did not load.
+        let mut refresh = self.refresh_params.write().await;
         if let Some(update) = &self.partition_assignment {
+            // Owed before the change, so a change that fails partway still owes the reload.
+            refresh.owe_reload();
             update(filters.clone().unwrap_or_default())
                 .await
                 .map_err(|source| Error::FailedToWriteData { source })?;
@@ -2362,7 +2368,6 @@ impl AcceleratedTable {
                     .unwrap_or_else(|| vec![datafusion_expr::lit(true)]),
             );
         }
-        let mut refresh = self.refresh_params.write().await;
         if let Some(ref mut sql) = refresh.sql {
             sql.set_partition_filters(filters);
         } else {
