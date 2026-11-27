@@ -64,6 +64,13 @@ struct Rule {
     repeat: bool,
 }
 
+/// How storage refused a delivered request by its condition.
+#[derive(Clone, Copy, Debug)]
+enum Refusal {
+    AlreadyExists,
+    Precondition,
+}
+
 /// A captured request that `deliver` can apply, possibly more than once.
 #[derive(Clone)]
 enum Request {
@@ -81,6 +88,9 @@ struct Held {
     request: Request,
     response: Option<oneshot::Sender<object_store::Result<PutResult>>>,
     first: Option<Result<PutResult, String>>,
+    /// The first delivery's refusal by a condition, when it was one: what
+    /// [`FaultStore::respond_as_stored`] returns in place of a generic error.
+    refusal: Option<Refusal>,
     hook: Option<BeforeHook>,
 }
 
@@ -183,6 +193,7 @@ impl Shared {
                     request,
                     response: Some(sender),
                     first: None,
+                    refusal: None,
                     hook: None,
                 },
             );
@@ -326,6 +337,18 @@ impl FaultStore {
     #[must_use]
     pub fn held_ids(&self) -> Vec<u64> {
         self.shared.state.lock().held.keys().copied().collect()
+    }
+
+    /// Each held request's id and path, in capture order.
+    #[must_use]
+    pub fn held_paths(&self) -> Vec<(u64, Path)> {
+        self.shared
+            .state
+            .lock()
+            .held
+            .iter()
+            .map(|(id, held)| (*id, held.path.clone()))
+            .collect()
     }
 
     /// Wait for a newly captured request without polling the executor.
@@ -488,6 +511,11 @@ impl FaultStore {
             && held.first.is_none()
         {
             held.first = Some(result.as_ref().cloned().map_err(ToString::to_string));
+            held.refusal = match &result {
+                Err(object_store::Error::AlreadyExists { .. }) => Some(Refusal::AlreadyExists),
+                Err(object_store::Error::Precondition { .. }) => Some(Refusal::Precondition),
+                _ => None,
+            };
         }
         result
     }
@@ -510,6 +538,43 @@ impl FaultStore {
             .take()
             .ok_or_else(|| injected("response already released"))?;
         let _ = sender.send(result.map_err(injected));
+        Ok(())
+    }
+
+    /// Release the first delivery's response as storage gave it: a create
+    /// refused because the object exists, or a write refused by its
+    /// condition, reaches the sender as that refusal rather than as the
+    /// generic error [`Self::respond`] returns, so it takes the path a real
+    /// store's refusal takes.
+    /// # Errors
+    /// Unknown id, undelivered request, or already released response.
+    pub fn respond_as_stored(&self, id: u64) -> object_store::Result<()> {
+        let mut state = self.shared.state.lock();
+        let held = state
+            .held
+            .get_mut(&id)
+            .ok_or_else(|| injected("unknown request"))?;
+        let result = held
+            .first
+            .clone()
+            .ok_or_else(|| injected("not delivered"))?;
+        let path = held.path.to_string();
+        let refusal = held.refusal;
+        let sender = held
+            .response
+            .take()
+            .ok_or_else(|| injected("response already released"))?;
+        let _ = sender.send(result.map_err(|message| {
+            let source = std::io::Error::other(message).into();
+            match refusal {
+                Some(Refusal::AlreadyExists) => object_store::Error::AlreadyExists { path, source },
+                Some(Refusal::Precondition) => object_store::Error::Precondition { path, source },
+                None => object_store::Error::Generic {
+                    store: "FaultStore",
+                    source,
+                },
+            }
+        }));
         Ok(())
     }
 

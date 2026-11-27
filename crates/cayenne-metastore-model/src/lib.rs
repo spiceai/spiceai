@@ -129,7 +129,7 @@ const CURRENT_DEFECTS: [&str; 5] = [
 /// (including the data-file replay),
 /// and the runs `crates/cayenne`'s mem-tier replay names directly. A test keeps
 /// this list equal to the runs those files name.
-const REPLAYED_AGAINST_CODE: [&str; 40] = [
+const REPLAYED_AGAINST_CODE: [&str; 56] = [
     "commits-restart-no-persist-before-send",
     "commits-restart-turnover",
     "data-files",
@@ -153,6 +153,22 @@ const REPLAYED_AGAINST_CODE: [&str; 40] = [
     "mem-tier-no-pruned-floor",
     "mem-tier-seal-delete-only",
     "mem-tier-seal-delete-only-sqlite",
+    "partition-logs-registrations",
+    "partition-logs-registrations-2",
+    "partition-logs-registrations-accepted-without-suffix",
+    "partition-logs-registrations-any-lost-race-registration-only",
+    "partition-logs-registrations-dataset-takeover",
+    "partition-logs-registrations-no-conflict-check",
+    "partition-logs-registrations-no-rebase",
+    "partition-logs-registrations-no-registration-guard",
+    "partition-logs-registrations-rebase-without-applying",
+    "partition-logs-registrations-stale-owner-registers",
+    "partition-logs-takeover-txn-current",
+    "partition-logs-takeover-txn-current-coordinator-crash",
+    "partition-logs-takeover-txn-holder-aborts-at-takeover",
+    "partition-logs-takeover-txn-holder-aborts-at-takeover-coordinator-crash",
+    "partition-logs-takeover-txn-holder-resolves",
+    "partition-logs-takeover-txn-holder-resolves-coordinator-crash",
     "source-ack-before-acceptance",
     "source-no-redelivery-skip",
     "source-position-before-data",
@@ -3155,6 +3171,31 @@ where
     }
     Some(state)
 }
+/// Step `actions`, each written as a trace prints it (`{:?}`), through `model`
+/// from its first initial state: each action with the states before and after
+/// it. `None` when one is not enabled where it occurs.
+pub(crate) fn debug_steps<M: Model>(
+    model: &M,
+    actions: &[String],
+) -> Option<Vec<(M::State, M::State)>>
+where
+    M::Action: std::fmt::Debug,
+    M::State: Clone,
+{
+    let mut state = model.init_states().into_iter().next()?;
+    let mut out = Vec::with_capacity(actions.len());
+    for text in actions {
+        let mut listed = vec![];
+        model.actions(&state, &mut listed);
+        let action = listed
+            .into_iter()
+            .find(|action| format!("{action:?}") == *text)?;
+        let next = model.next_state(&state, action)?;
+        out.push((state, next.clone()));
+        state = next;
+    }
+    Some(out)
+}
 /// Set while a simulation run is checked. Models list candidate actions and
 /// reject the disabled ones in `next_state`, which the exhaustive checkers
 /// handle at no extra cost. Stateright's simulation checker records a
@@ -3975,6 +4016,43 @@ pub fn data_file_steps(run: &str, actions: &[String]) -> Option<Vec<DataFileStep
         .into_iter()
         .find(|r| r.name == run && r.family == "data-files")?;
     data_files::steps(run.mode, run.bound, actions)
+}
+
+pub use partition_registrations::Step as PartitionRegistrationStep;
+
+/// What each action of a `partition-logs-registrations*` trace from `run` does
+/// in the model, for a replay through the real dataset log: what each
+/// registrant was told, the dataset holder's status and acknowledged records,
+/// the registrations the dataset log replays to, and what a reopened holder
+/// holds. `None` for an unknown run, a run of another family, or an action the
+/// run does not enable where it occurs.
+#[must_use]
+pub fn partition_registration_steps(
+    run: &str,
+    actions: &[String],
+) -> Option<Vec<PartitionRegistrationStep>> {
+    let run = runs()
+        .into_iter()
+        .find(|r| r.name == run && r.mode.contains("-registrations"))?;
+    partition_registrations::steps(run.mode, run.bound, actions)
+}
+
+pub use partition_txn::Step as PartitionTakeoverTxnStep;
+
+/// What each action of a `partition-logs-takeover-txn*` trace does when it is
+/// stepped through `run`'s model: each partition log's generation, holder and
+/// state of the transaction, the decision and intent objects, what the
+/// coordinator learned and what a reader served. `None` for an unknown run, a
+/// run of another family, or an action the run does not enable where it occurs.
+#[must_use]
+pub fn partition_takeover_txn_steps(
+    run: &str,
+    actions: &[String],
+) -> Option<Vec<PartitionTakeoverTxnStep>> {
+    let run = runs()
+        .into_iter()
+        .find(|r| r.name == run && r.mode.contains("-takeover-txn"))?;
+    partition_txn::steps(run.mode, actions)
 }
 
 pub use standby::{

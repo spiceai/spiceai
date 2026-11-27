@@ -843,3 +843,108 @@ impl Model for Protocol {
 fn name(p: usize) -> &'static str {
     if p == P { "P" } else { "Q" }
 }
+
+/// What one action of a trace leaves, as a replay through the real dataset
+/// log compares it. Partitions are 0 (P) and 1 (Q); generations are the
+/// model's (1, or 2 after a takeover).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Step {
+    pub action: String,
+    /// `Plan` buffered a record that registers Q (the holder's first record).
+    pub planned_registration: bool,
+    /// The holder after the action: `running`, `fenced`, `unresolved` or
+    /// `crashed`.
+    pub holder: &'static str,
+    /// The holder's record in flight, if any, and whether its response is lost.
+    pub pending: Option<bool>,
+    /// The holder's record that landed in the dataset log with this action.
+    pub landed: bool,
+    /// The holder's acknowledged records.
+    pub acked: Vec<usize>,
+    /// A registration a partition writer appended with this action.
+    pub appended: Option<(usize, usize)>,
+    /// Each registrant: the partition and generation it registers, and what
+    /// it was told (`true` registered, `false` refused).
+    pub registrants: [Option<(usize, usize, Option<bool>)>; 3],
+    /// Each partition's registered writer generation, replaying the dataset
+    /// log whole.
+    pub registered: [Option<usize>; 2],
+    /// The registrations in the holder's own state.
+    pub holder_registered: [Option<usize>; 2],
+    /// After a `Reopen`: the registrations the reopened holder holds.
+    pub reopened: Option<[Option<usize>; 2]>,
+    /// A reopen lost an accepted registration (the controls' failure).
+    pub lost_after_reopen: bool,
+    /// The checkpoint's registrations, once one is published.
+    pub checkpoint: Option<[Option<usize>; 2]>,
+}
+
+/// Step `actions` through the model in `mode`, or `None` when one is not
+/// enabled where it occurs.
+#[must_use]
+pub fn steps(mode: &str, bound: usize, actions: &[String]) -> Option<Vec<Step>> {
+    let protocol = Protocol::new(mode, bound);
+    let stepped = crate::debug_steps(&protocol, actions)?;
+    Some(
+        stepped
+            .into_iter()
+            .zip(actions)
+            .map(|((before, after), action)| {
+                let holder = match after.h.stop {
+                    Stop::Running => "running",
+                    Stop::Fenced => "fenced",
+                    Stop::Unresolved => "unresolved",
+                    Stop::Crashed => "crashed",
+                };
+                let landed = after.log.len() > before.log.len()
+                    && matches!(after.log.last(), Some(Rec::Own { by: H, .. }));
+                let appended = (after.log.len() > before.log.len())
+                    .then(|| match after.log.last() {
+                        Some(Rec::Reg {
+                            partition,
+                            generation,
+                        }) => Some((*partition, *generation)),
+                        _ => None,
+                    })
+                    .flatten();
+                let planned_registration = action == "Plan"
+                    && matches!(
+                        after.h.pending,
+                        Some(Pending {
+                            rec: Rec::Own { reg: Some(_), .. },
+                            ..
+                        })
+                    );
+                let told = |r: &Option<Registrant>| {
+                    r.map(|r| {
+                        (
+                            r.partition,
+                            r.generation,
+                            r.told.map(|t| t == Told::Registered),
+                        )
+                    })
+                };
+                let reopened = (action == "Reopen").then_some(after.h.state.regs);
+                Step {
+                    action: action.clone(),
+                    planned_registration,
+                    holder,
+                    pending: after.h.pending.map(|p| p.unknown),
+                    landed,
+                    acked: after.h.acked.clone(),
+                    appended,
+                    registrants: [
+                        told(&after.registrants[0]),
+                        told(&after.registrants[1]),
+                        told(&after.registrants[2]),
+                    ],
+                    registered: protocol.replay(&after.log).regs,
+                    holder_registered: after.h.state.regs,
+                    reopened,
+                    lost_after_reopen: after.lost_after_reopen,
+                    checkpoint: after.checkpoint.as_ref().map(|(_, state)| state.regs),
+                }
+            })
+            .collect(),
+    )
+}

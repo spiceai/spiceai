@@ -41,18 +41,18 @@ use object_store_sim::Op;
 use object_store_sim::fault::{Fault, FaultStore};
 use tracing::instrument::WithSubscriber;
 
-const LOCATION: &str = "s3://bucket/state/cayenne/v1";
-const DATASET: &str = "orders";
-const DATA: &str = "s3://bucket/state/cayenne/v1/datasets/orders/data";
+pub(crate) const LOCATION: &str = "s3://bucket/state/cayenne/v1";
+pub(crate) const DATASET: &str = "orders";
+pub(crate) const DATA: &str = "s3://bucket/state/cayenne/v1/datasets/orders/data";
 /// Short, so a renewal comes every 200ms.
-const LEASE: Duration = Duration::from_millis(600);
+pub(crate) const LEASE: Duration = Duration::from_millis(600);
 /// Long, so a test that passes within it waited for no lapse.
-const LONG_LEASE: Duration = Duration::from_secs(60);
-const EAST: &str = "east";
-const WEST: &str = "west";
-const WAIT: Duration = Duration::from_secs(30);
+pub(crate) const LONG_LEASE: Duration = Duration::from_secs(60);
+pub(crate) const EAST: &str = "east";
+pub(crate) const WEST: &str = "west";
+pub(crate) const WAIT: Duration = Duration::from_secs(30);
 
-fn options(name: &str, partitioned: bool) -> CreateTableOptions {
+pub(crate) fn options(name: &str, partitioned: bool) -> CreateTableOptions {
     CreateTableOptions {
         table_name: name.into(),
         schema: Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)])),
@@ -64,27 +64,27 @@ fn options(name: &str, partitioned: bool) -> CreateTableOptions {
     }
 }
 
-fn values(value: &str) -> Vec<String> {
+pub(crate) fn values(value: &str) -> Vec<String> {
     vec![value.to_string()]
 }
 
-fn child_name(value: &str) -> String {
+pub(crate) fn child_name(value: &str) -> String {
     cayenne::partition_naming::partition_child_candidate_names(DATASET, &values(value))[0].clone()
 }
 
 /// The source position key of a partition's child table.
-fn position_key(value: &str) -> String {
+pub(crate) fn position_key(value: &str) -> String {
     format!("pg/{}", child_name(value))
 }
 
 /// The objects every instance shares: in memory, or in a local directory.
-struct Location {
+pub(crate) struct Location {
     _directory: tempfile::TempDir,
-    objects: Arc<dyn ObjectStore>,
+    pub(crate) objects: Arc<dyn ObjectStore>,
 }
 
 impl Location {
-    fn new(local: bool) -> Self {
+    pub(crate) fn new(local: bool) -> Self {
         let directory = tempfile::tempdir().expect("directory");
         let objects: Arc<dyn ObjectStore> = if local {
             Arc::new(
@@ -102,7 +102,7 @@ impl Location {
 
     /// A catalog that reads every log without taking anything over, for
     /// what is committed, read straight from the location.
-    async fn committed(&self) -> ObjectNativeCatalog {
+    pub(crate) async fn committed(&self) -> ObjectNativeCatalog {
         ObjectNativeCatalog::open_or_create_at_with_config(
             Arc::clone(&self.objects),
             Path::from(crate::common::LOCATION_CATALOG),
@@ -117,14 +117,14 @@ impl Location {
     }
 
     /// The prefix of partition `value`'s log.
-    async fn partition_log(&self, value: &str) -> Path {
+    pub(crate) async fn partition_log(&self, value: &str) -> Path {
         self.committed()
             .await
             .partition_log(DATASET, &values(value))
             .expect("the partition is registered")
     }
 
-    async fn lease(&self, value: &str) -> object_store_occ::lease::LeaseRecord {
+    pub(crate) async fn lease(&self, value: &str) -> object_store_occ::lease::LeaseRecord {
         let path = self
             .partition_log(value)
             .await
@@ -144,13 +144,17 @@ impl Location {
 
 /// One instance: its own identity, and its requests through its own
 /// `FaultStore`, whose log shows what it sent.
-struct Instance {
-    requests: Arc<FaultStore>,
-    catalog: ObjectNativeCatalog,
+pub(crate) struct Instance {
+    pub(crate) requests: Arc<FaultStore>,
+    pub(crate) catalog: ObjectNativeCatalog,
 }
 
 impl Instance {
-    async fn start(location: &Location, identity: &'static str, lease: Duration) -> Self {
+    pub(crate) async fn start(
+        location: &Location,
+        identity: &'static str,
+        lease: Duration,
+    ) -> Self {
         Self::start_with_log(
             location,
             identity,
@@ -160,7 +164,7 @@ impl Instance {
         .await
     }
 
-    async fn start_with_log(
+    pub(crate) async fn start_with_log(
         location: &Location,
         identity: &'static str,
         lease: Duration,
@@ -188,7 +192,7 @@ impl Instance {
 
     /// Create the dataset in the partition-log shape and register `east` and
     /// `west`; this instance holds the partitions `held`.
-    async fn create(&self, held: &[&str]) {
+    pub(crate) async fn create(&self, held: &[&str]) {
         let parent = self
             .catalog
             .create_table_with_log_shape(options(DATASET, true), LogShape::Partition)
@@ -210,7 +214,7 @@ impl Instance {
     }
 
     /// Create the dataset in the partition-log shape with no partition.
-    async fn create_empty(&self) {
+    pub(crate) async fn create_empty(&self) {
         self.catalog
             .create_table_with_log_shape(options(DATASET, true), LogShape::Partition)
             .await
@@ -219,7 +223,7 @@ impl Instance {
 
     /// Register partition `value`, as the write that first adds a row to it
     /// does on the instance it is assigned to.
-    async fn register(&self, value: &str) -> cayenne::CatalogResult<String> {
+    pub(crate) async fn register(&self, value: &str) -> cayenne::CatalogResult<String> {
         let parent = self.catalog.get_table(DATASET).await?.table_id;
         self.catalog
             .add_partition(PartitionMetadata::new_composite(
@@ -234,7 +238,7 @@ impl Instance {
 
     /// Hold this instance's next conditional write of the dataset log's head
     /// in flight, and return its request once it is sent by `sending`.
-    async fn hold_dataset_head_write<F>(
+    pub(crate) async fn hold_dataset_head_write<F>(
         &self,
         head: &Path,
         sending: F,
@@ -254,18 +258,18 @@ impl Instance {
     }
 
     /// Send the held request `id` now and give its sender the answer.
-    async fn release(&self, id: u64) {
+    pub(crate) async fn release(&self, id: u64) {
         self.requests.clear_rules();
         let _ = self.requests.deliver(id).await;
         self.requests.respond(id).expect("release the response");
     }
 
-    async fn hold(&self, held: &[&str]) -> cayenne::CatalogResult<()> {
+    pub(crate) async fn hold(&self, held: &[&str]) -> cayenne::CatalogResult<()> {
         let held: Vec<Vec<String>> = held.iter().map(|value| values(value)).collect();
         self.catalog.hold_partitions(DATASET, &held).await
     }
 
-    async fn child(&self, value: &str) -> String {
+    pub(crate) async fn child(&self, value: &str) -> String {
         self.catalog
             .get_table(&child_name(value))
             .await
@@ -275,7 +279,7 @@ impl Instance {
 
     /// Commit rows `ids` to partition `value`, with source position
     /// `position` in the same record when given.
-    async fn commit(
+    pub(crate) async fn commit(
         &self,
         value: &str,
         ids: &[i64],
@@ -290,7 +294,7 @@ impl Instance {
     }
 
     /// Stage rows and a position without committing them.
-    async fn stage(
+    pub(crate) async fn stage(
         &self,
         child: &str,
         value: &str,
@@ -311,7 +315,7 @@ impl Instance {
 
     /// Replace `east`'s rows with `east` and `west`'s with `west` in one
     /// write across both partition logs, which commits through a transaction.
-    async fn overwrite(&self, east: &[i64], west: &[i64]) -> cayenne::CatalogResult<()> {
+    pub(crate) async fn overwrite(&self, east: &[i64], west: &[i64]) -> cayenne::CatalogResult<()> {
         let (east_id, west_id) = (self.child(EAST).await, self.child(WEST).await);
         let east_seq = self.catalog.reserve_sequence_numbers(&east_id, 1).await?;
         let west_seq = self.catalog.reserve_sequence_numbers(&west_id, 1).await?;
@@ -341,7 +345,7 @@ impl Instance {
 
     /// Start an overwrite of both partitions with its decision held in
     /// flight: it returns once both partitions hold the write prepared.
-    async fn overwrite_until_decision(
+    pub(crate) async fn overwrite_until_decision(
         self: &Arc<Self>,
         east: &'static [i64],
         west: &'static [i64],
@@ -360,14 +364,14 @@ impl Instance {
         (decision, write)
     }
 
-    fn writes(&self, value: &str) -> bool {
+    pub(crate) fn writes(&self, value: &str) -> bool {
         self.catalog
             .partition_writer_watch(DATASET, &values(value))
             .is_some_and(|watch| *watch.borrow())
     }
 
     /// Conditional writes of the head at `head`: `(accepted, refused)`.
-    fn head_writes(&self, head: &Path) -> (usize, usize) {
+    pub(crate) fn head_writes(&self, head: &Path) -> (usize, usize) {
         let log = self.requests.log();
         let cas = log
             .iter()
@@ -380,7 +384,7 @@ impl Instance {
     }
 }
 
-fn data(table: &str, ids: &[i64], sequence: i64) -> InlinedData {
+pub(crate) fn data(table: &str, ids: &[i64], sequence: i64) -> InlinedData {
     let schema = options("unused", false).schema;
     let batch = RecordBatch::try_new(
         Arc::clone(&schema),
@@ -407,7 +411,10 @@ fn data(table: &str, ids: &[i64], sequence: i64) -> InlinedData {
 
 /// The rows of partition `value` and its source position, as `catalog` serves
 /// them, sorted.
-async fn served(catalog: &ObjectNativeCatalog, value: &str) -> (Vec<i64>, Option<String>) {
+pub(crate) async fn served(
+    catalog: &ObjectNativeCatalog,
+    value: &str,
+) -> (Vec<i64>, Option<String>) {
     let child = catalog
         .get_table(&child_name(value))
         .await
@@ -442,7 +449,7 @@ async fn served(catalog: &ObjectNativeCatalog, value: &str) -> (Vec<i64>, Option
     (rows, position)
 }
 
-async fn wait_for(limit: Duration, what: &str, mut condition: impl FnMut() -> bool) {
+pub(crate) async fn wait_for(limit: Duration, what: &str, mut condition: impl FnMut() -> bool) {
     let deadline = Instant::now() + limit;
     while !condition() {
         assert!(Instant::now() < deadline, "{what} within {limit:?}");
@@ -450,19 +457,19 @@ async fn wait_for(limit: Duration, what: &str, mut condition: impl FnMut() -> bo
     }
 }
 
-fn is_decision(path: &Path) -> bool {
+pub(crate) fn is_decision(path: &Path) -> bool {
     path.as_ref().ends_with("/decision")
 }
 
 /// The transactions partition `value`'s log holds prepared and unresolved.
-async fn prepared(location: &Location, value: &str) -> usize {
+pub(crate) async fn prepared(location: &Location, value: &str) -> usize {
     log_state(location, location.partition_log(value).await)
         .await
         .prepared
         .len()
 }
 
-fn fenced(error: &cayenne::CatalogError) -> bool {
+pub(crate) fn fenced(error: &cayenne::CatalogError) -> bool {
     let text = error.to_string();
     text.contains("is now written by another instance") && text.contains("Fenced")
 }
@@ -906,7 +913,10 @@ async fn register(location: &Location, folder: &Path) {
 }
 
 /// The state of the log at `prefix`, replayed from storage alone.
-async fn log_state(location: &Location, prefix: Path) -> cayenne_metastore_actions::DatasetState {
+pub(crate) async fn log_state(
+    location: &Location,
+    prefix: Path,
+) -> cayenne_metastore_actions::DatasetState {
     use prost::Message;
     let (_, opened) =
         object_store_occ::headlog::Reader::open(Arc::clone(&location.objects), prefix)
@@ -932,7 +942,7 @@ async fn log_state(location: &Location, prefix: Path) -> cayenne_metastore_actio
 }
 
 /// The dataset log's prefix.
-async fn dataset_log(location: &Location) -> Path {
+pub(crate) async fn dataset_log(location: &Location) -> Path {
     location
         .committed()
         .await
@@ -943,7 +953,7 @@ async fn dataset_log(location: &Location) -> Path {
 /// The generation of the writer lease of partition `value`, read before the
 /// partition is registered: from its folder, the only partition one of the
 /// dataset log's folder holds a lease in.
-async fn partition_lease_generation(location: &Location, log: &Path) -> u64 {
+pub(crate) async fn partition_lease_generation(location: &Location, log: &Path) -> u64 {
     let leases: Vec<_> = location
         .objects
         .list(Some(&log.clone().join("partitions")))
@@ -968,7 +978,7 @@ async fn partition_lease_generation(location: &Location, log: &Path) -> u64 {
 }
 
 /// Every `AddPartition` the dataset log holds after its floor, in commit order.
-async fn registrations(
+pub(crate) async fn registrations(
     location: &Location,
     log: &Path,
 ) -> (u64, Vec<cayenne_metastore_actions::proto::AddPartition>) {

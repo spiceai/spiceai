@@ -969,3 +969,79 @@ impl Model for Protocol {
 fn name(p: usize) -> &'static str {
     if p == P { "P" } else { "Q" }
 }
+
+/// One partition log of a [`Step`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LogView {
+    /// The generation in the log's head (1 until a takeover).
+    pub generation: usize,
+    /// The instance holding the partition: 0 the coordinator, 1 P's new
+    /// holder, 2 Q's new holder.
+    pub holder: usize,
+    /// The log holds the transaction's `Prepare`.
+    pub prepared: bool,
+    /// The log's `Resolve`, if any: `true` commit.
+    pub resolved: Option<bool>,
+}
+
+/// What one action of a trace leaves, as a replay through real partition logs
+/// compares it. Partitions are 0 (P) and 1 (Q).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Step {
+    pub action: String,
+    pub logs: [LogView; 2],
+    /// The decision object: `true` commit.
+    pub decision: Option<bool>,
+    pub intent: bool,
+    /// The transaction's one outcome: the first decision created.
+    pub outcome: Option<bool>,
+    /// Each coordinator `Prepare`'s result.
+    pub coordinator_prepared: [Option<bool>; 2],
+    /// The outcome the coordinator read back after deciding.
+    pub coordinator_decided: Option<bool>,
+    /// Each coordinator `Resolve`'s result: landed, or refused.
+    pub coordinator_resolved: [Option<bool>; 2],
+    pub coordinator_crashed: bool,
+    pub coordinator_restarted: bool,
+    /// What the reader served of each partition, once it served.
+    pub served: Option<[bool; 2]>,
+    /// No log holds the transaction prepared and the coordinator prepares
+    /// nothing more: every partition accepts writes.
+    pub finished: bool,
+}
+
+/// Step `actions` through the model in `mode`, or `None` when one is not
+/// enabled where it occurs.
+#[must_use]
+pub fn steps(mode: &str, actions: &[String]) -> Option<Vec<Step>> {
+    let protocol = Protocol::new(mode);
+    let stepped = crate::debug_steps(&protocol, actions)?;
+    Some(
+        stepped
+            .into_iter()
+            .zip(actions)
+            .map(|((_, s), action)| {
+                let log = |p: usize| LogView {
+                    generation: generation(&s.logs[p]),
+                    holder: s.holder[p],
+                    prepared: has_prepare(&s.logs[p]),
+                    resolved: resolution(&s.logs[p]),
+                };
+                Step {
+                    action: action.clone(),
+                    logs: [log(P), log(Q)],
+                    decision: s.txn.decision,
+                    intent: s.txn.intent.is_some(),
+                    outcome: s.txn.outcome,
+                    coordinator_prepared: s.c.prepared,
+                    coordinator_decided: s.c.decided,
+                    coordinator_resolved: s.c.resolved,
+                    coordinator_crashed: s.c.crashed,
+                    coordinator_restarted: s.c.restarted,
+                    served: s.reader.served,
+                    finished: Protocol::finished(&s),
+                }
+            })
+            .collect(),
+    )
+}

@@ -119,6 +119,7 @@ mod object_native_data_test;
 mod object_native_local_location_test;
 mod object_native_log_collection_test;
 mod object_native_mem_tier_publication_test;
+mod object_native_partition_logs_replay;
 mod object_native_partition_logs_test;
 mod object_native_partition_reads_test;
 mod object_native_partition_writers_test;
