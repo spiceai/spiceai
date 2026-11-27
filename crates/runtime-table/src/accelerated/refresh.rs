@@ -1636,13 +1636,8 @@ impl Refresher {
                         return;
                     }
                     if !bootstrap_status.is_bootstrapped() {
-                        let refresh_sql = refresh_clone
-                            .read()
-                            .await
-                            .sql
-                            .as_ref()
-                            .map(RefreshSQL::to_sql);
-                        create_checkpoint_and_snapshot(
+                        super::snapshots::snapshot_task_checkpoint(
+                            &refresh_clone,
                             &checkpointer,
                             snapshot_manager_clone.as_ref(),
                             &checkpoint_schema_clone,
@@ -1654,7 +1649,6 @@ impl Refresher {
                             // Non-changes path: no live evolution, so the
                             // start-time checkpoint schema is current.
                             None,
-                            refresh_sql.as_deref(),
                         )
                         .await;
                     }

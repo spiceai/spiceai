@@ -278,6 +278,52 @@ fn live_accelerator_checkpoint_schema(
     ))
 }
 
+/// A checkpoint and snapshot a snapshot task takes, on its own schedule rather
+/// than after a refresh, with the refresh parameters read-locked through it so
+/// the partitions it records loaded are the ones the acceleration holds. None
+/// is taken while a reload is owed: a partition assignment changed and the
+/// acceleration lacks the newly assigned partitions, so a checkpoint would
+/// mark them loaded; the reload's own checkpoint records them.
+#[expect(clippy::too_many_arguments)]
+pub(crate) async fn snapshot_task_checkpoint(
+    refresh: &Arc<RwLock<Refresh>>,
+    checkpointer: &Arc<dyn DatasetCheckpointer>,
+    snapshot_manager: Option<&Arc<SnapshotManager>>,
+    checkpoint_schema: &Arc<Schema>,
+    accelerator_write_mutex: &Arc<Mutex<()>>,
+    dataset_name: &TableReference,
+    last_updated_at: &Arc<AtomicI64>,
+    force_create: ForceCreate,
+    accelerator: Option<&Arc<dyn TableProvider>>,
+    federated_schema: Option<&Arc<Schema>>,
+) {
+    let parameters = refresh.read().await;
+    if parameters.reload {
+        tracing::debug!(
+            "Dataset '{dataset_name}' owes a reload of its partitions, so its snapshot task records no checkpoint; the reload records one"
+        );
+        return;
+    }
+    let refresh_sql = parameters
+        .sql
+        .as_ref()
+        .map(super::refresh::RefreshSQL::to_sql);
+    create_checkpoint_and_snapshot(
+        checkpointer,
+        snapshot_manager,
+        checkpoint_schema,
+        accelerator_write_mutex,
+        dataset_name,
+        last_updated_at,
+        force_create,
+        accelerator,
+        federated_schema,
+        refresh_sql.as_deref(),
+    )
+    .await;
+    drop(parameters);
+}
+
 /// Spawns a task that periodically creates snapshots at the specified interval.
 ///
 /// The task uses the checkpointer's `last_checkpoint_time()` to determine when the next
@@ -340,13 +386,8 @@ pub fn spawn_snapshot_interval_task(
             tokio::time::sleep(initial_delay).await;
         }
 
-        let refresh_sql = refresh
-            .read()
-            .await
-            .sql
-            .as_ref()
-            .map(super::refresh::RefreshSQL::to_sql);
-        create_checkpoint_and_snapshot(
+        snapshot_task_checkpoint(
+            &refresh,
             &checkpointer,
             Some(&snapshot_manager),
             &checkpoint_schema,
@@ -360,7 +401,6 @@ pub fn spawn_snapshot_interval_task(
             ForceCreate(initial_delay.is_zero()),
             accelerator.as_ref(),
             Some(&federated_schema),
-            refresh_sql.as_deref(),
         )
         .await;
 
@@ -372,13 +412,8 @@ pub fn spawn_snapshot_interval_task(
             // Wait for the next snapshot interval (accounting for time spent during previous snapshot creation)
             ticker.tick().await;
 
-            let refresh_sql = refresh
-                .read()
-                .await
-                .sql
-                .as_ref()
-                .map(super::refresh::RefreshSQL::to_sql);
-            create_checkpoint_and_snapshot(
+            snapshot_task_checkpoint(
+                &refresh,
                 &checkpointer,
                 Some(&snapshot_manager),
                 &checkpoint_schema,
@@ -388,7 +423,6 @@ pub fn spawn_snapshot_interval_task(
                 ForceCreate(false),
                 accelerator.as_ref(),
                 Some(&federated_schema),
-                refresh_sql.as_deref(),
             )
             .await;
         }
@@ -446,13 +480,8 @@ pub fn create_periodic_snapshot_callback(
                     return;
                 }
                 if !bootstrap_status.is_bootstrapped() {
-                    let refresh_sql = refresh_clone
-                        .read()
-                        .await
-                        .sql
-                        .as_ref()
-                        .map(super::refresh::RefreshSQL::to_sql);
-                    create_checkpoint_and_snapshot(
+                    snapshot_task_checkpoint(
+                        &refresh_clone,
                         &checkpointer_clone,
                         Some(&snapshot_manager_clone),
                         &checkpoint_schema_clone,
@@ -462,7 +491,6 @@ pub fn create_periodic_snapshot_callback(
                         ForceCreate(true),
                         accelerator_clone.as_ref(),
                         Some(&federated_schema_clone),
-                        refresh_sql.as_deref(),
                     )
                     .await;
                 }
@@ -497,13 +525,8 @@ pub fn create_periodic_snapshot_callback(
                     if *batches_processed_value >= batches {
                         *batches_processed_value = 0;
 
-                        let refresh_sql = refresh
-                            .read()
-                            .await
-                            .sql
-                            .as_ref()
-                            .map(super::refresh::RefreshSQL::to_sql);
-                        create_checkpoint_and_snapshot(
+                        snapshot_task_checkpoint(
+                            &refresh,
                             &checkpointer,
                             Some(&snapshot_manager),
                             &checkpoint_schema,
@@ -513,7 +536,6 @@ pub fn create_periodic_snapshot_callback(
                             ForceCreate(false),
                             accelerator.as_ref(),
                             Some(&federated_schema),
-                            refresh_sql.as_deref(),
                         )
                         .await;
                     }
@@ -954,6 +976,56 @@ mod tests {
         async fn delete(&self) -> CheckpointResult<()> {
             Ok(())
         }
+    }
+
+    /// regression test: a snapshot task records no checkpoint while a reload
+    /// is owed (a partition assignment changed and the acceleration does not
+    /// hold the new partitions yet); once the reload succeeded it does.
+    #[tokio::test]
+    async fn a_snapshot_task_records_no_checkpoint_while_a_reload_is_owed() {
+        let counted = Arc::new(FlakyCheckpointer {
+            failures: 0,
+            calls: AtomicUsize::new(0),
+        });
+        let checkpointer: Arc<dyn DatasetCheckpointer> = Arc::clone(&counted) as _;
+        let refresh = Arc::new(RwLock::new(Refresh::new(
+            runtime_acceleration::acceleration::RefreshMode::Full,
+        )));
+        let (schema, mutex, dataset, updated) = (
+            Arc::new(Schema::empty()),
+            Arc::new(Mutex::new(())),
+            TableReference::bare("orders"),
+            Arc::new(AtomicI64::new(0)),
+        );
+        let checkpoint = || {
+            snapshot_task_checkpoint(
+                &refresh,
+                &checkpointer,
+                None,
+                &schema,
+                &mutex,
+                &dataset,
+                &updated,
+                ForceCreate(true),
+                None,
+                None,
+            )
+        };
+        refresh.write().await.owe_reload();
+        checkpoint().await;
+        assert_eq!(
+            counted.calls.load(Ordering::SeqCst),
+            0,
+            "no checkpoint while the reload is owed"
+        );
+        let generation = refresh.read().await.reload_generation;
+        refresh.write().await.reload_succeeded(generation);
+        checkpoint().await;
+        assert_eq!(
+            counted.calls.load(Ordering::SeqCst),
+            1,
+            "a checkpoint once the reload succeeded"
+        );
     }
 
     #[tokio::test(start_paused = true)]
