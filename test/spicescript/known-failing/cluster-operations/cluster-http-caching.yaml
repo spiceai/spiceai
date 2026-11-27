@@ -11,6 +11,9 @@ description: >
 sources:
   api: { kind: mock-http }
 
+# No object-native variant: `refresh_mode: caching` is refused under
+# `runtime.params.cayenne_vnext` on any Spice, clustered or not ("is not
+# supported yet with `runtime.params.cayenne_vnext` enabled").
 spicepod:
   version: v1
   kind: Spicepod

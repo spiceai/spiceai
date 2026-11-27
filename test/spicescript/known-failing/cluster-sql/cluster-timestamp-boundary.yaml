@@ -15,6 +15,14 @@ sources:
     ready: awslocal dynamodb list-tables
 
 
+# The spicepod as written, and the same with the object-native Cayenne
+# metastore (`runtime.params.cayenne_vnext`), which a cluster's executors
+# write as one log per partition, or for a `changes` dataset one log with one
+# writer (#16205).
+variants:
+  as-written: federated
+  object-native: object-native
+
 spicepod:
   version: v1
   kind: Spicepod
