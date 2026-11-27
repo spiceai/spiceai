@@ -862,10 +862,29 @@ impl ObjectNativeCatalog {
                 Self::open_at(store, prefix, config, anchor, groups).await?,
                 "Opened",
             ),
-            Err(object_store::Error::NotFound { .. }) => (
-                Self::create_at(store, prefix, config, anchor, groups).await?,
-                "Created",
-            ),
+            Err(object_store::Error::NotFound { .. }) => {
+                match Self::create_at(
+                    Arc::clone(&store),
+                    prefix.clone(),
+                    config,
+                    anchor.clone(),
+                    groups.clone(),
+                )
+                .await
+                {
+                    Ok(created) => (created, "Created"),
+                    // Another instance created the metastore since the head
+                    // was read (or this create landed with its answer lost):
+                    // open the one that exists.
+                    Err(error) => match store.head(&prefix.clone().join("head")).await {
+                        Ok(_) => (
+                            Self::open_at(store, prefix, config, anchor, groups).await?,
+                            "Opened",
+                        ),
+                        Err(_) => return Err(error),
+                    },
+                }
+            }
             Err(error) => return Err(invalid(error)),
         };
         let (datasets, tables, replayed) = catalog.summary();
