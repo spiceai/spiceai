@@ -3988,6 +3988,7 @@ pub(crate) enum RewriteScope {
 /// ```
 #[derive(Clone)]
 pub struct CayenneTableProviderBuilder {
+    log_shape: crate::metastore::object_native::LogShape,
     catalog: Arc<dyn MetadataCatalog>,
     runtime_env: Arc<RuntimeEnv>,
     retention_filters: Vec<Expr>,
@@ -4239,6 +4240,7 @@ impl CayenneTableProviderBuilder {
     #[must_use]
     pub fn new(catalog: Arc<dyn MetadataCatalog>, runtime_env: Arc<RuntimeEnv>) -> Self {
         Self {
+            log_shape: crate::metastore::object_native::LogShape::Dataset,
             catalog,
             runtime_env,
             retention_filters: Vec::new(),
@@ -4257,6 +4259,13 @@ impl CayenneTableProviderBuilder {
             snapshot_dir_pins: None,
             partitioned_table_conflict_detection: None,
         }
+    }
+
+    /// Select the dataset's durable log shape. Child tables use their registered log.
+    #[must_use]
+    pub fn with_log_shape(mut self, shape: crate::metastore::object_native::LogShape) -> Self {
+        self.log_shape = shape;
+        self
     }
 
     /// Open or create a partition of a partitioned table whose metastore row records
@@ -4469,7 +4478,17 @@ impl CayenneTableProviderBuilder {
         // every table again); an error reading it counts as a new table, which
         // only skips the orphan sweep at open.
         let existed = self.catalog.get_table(&table_name).await.is_ok();
-        let _table_id = self.catalog.create_table(options).await?;
+        let _table_id = if let Some(native) =
+            self.catalog
+                .as_any()
+                .downcast_ref::<crate::metastore::object_native::ObjectNativeCatalog>()
+        {
+            native
+                .create_table_with_log_shape(options, self.log_shape)
+                .await?
+        } else {
+            self.catalog.create_table(options).await?
+        };
         let options = CayenneTableProviderOpenOptions {
             retention_filters: self.retention_filters,
             time_retention_filter_builder: self.time_retention_filter_builder,

@@ -46,6 +46,14 @@ struct MockCreator {
 
 #[async_trait]
 impl PartitionCreator for MockCreator {
+    async fn validate_mutation(
+        &self,
+        _filters: &[datafusion::prelude::Expr],
+        _assignments: &[(String, datafusion::prelude::Expr)],
+    ) -> Result<(), datafusion::error::DataFusionError> {
+        Ok(())
+    }
+
     async fn create_partition(
         &self,
         _partition_values: Vec<ScalarValue>,

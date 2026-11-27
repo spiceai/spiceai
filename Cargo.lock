@@ -61,6 +61,7 @@ dependencies = [
  "runtime-resources",
  "runtime-secrets",
  "runtime-state-location",
+ "runtime-status",
  "runtime-table",
  "runtime-table-partition",
  "rusqlite",

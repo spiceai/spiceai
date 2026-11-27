@@ -221,8 +221,10 @@ fn evaluate_expr(
     }
 }
 
-/// Evaluates if a filter expression excludes a partition value based on the partition-by expression.
-pub(crate) fn prune_partition(
+/// Whether the filters exclude this partition, using its partition-by expression and typed value.
+/// # Errors
+/// Returns an error if partition predicates cannot be evaluated.
+pub fn prune_partition(
     filters: &[Expr],
     partition_by: &Expr,
     partition_value: &ScalarValue,

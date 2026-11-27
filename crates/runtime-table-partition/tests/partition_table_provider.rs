@@ -217,6 +217,14 @@ impl TestPartitionCreator {
 
 #[async_trait]
 impl PartitionCreator for TestPartitionCreator {
+    async fn validate_mutation(
+        &self,
+        _filters: &[datafusion::prelude::Expr],
+        _assignments: &[(String, datafusion::prelude::Expr)],
+    ) -> Result<(), datafusion::error::DataFusionError> {
+        Ok(())
+    }
+
     async fn create_partition(
         &self,
         partition_values: Vec<ScalarValue>,
@@ -1820,6 +1828,14 @@ impl DeletableTestPartitionCreator {
 
 #[async_trait]
 impl PartitionCreator for DeletableTestPartitionCreator {
+    async fn validate_mutation(
+        &self,
+        _filters: &[datafusion::prelude::Expr],
+        _assignments: &[(String, datafusion::prelude::Expr)],
+    ) -> Result<(), datafusion::error::DataFusionError> {
+        Ok(())
+    }
+
     async fn create_partition(
         &self,
         partition_values: Vec<ScalarValue>,
@@ -2155,6 +2171,14 @@ impl NonDeletablePartitionCreator {
 
 #[async_trait]
 impl PartitionCreator for NonDeletablePartitionCreator {
+    async fn validate_mutation(
+        &self,
+        _filters: &[datafusion::prelude::Expr],
+        _assignments: &[(String, datafusion::prelude::Expr)],
+    ) -> Result<(), datafusion::error::DataFusionError> {
+        Ok(())
+    }
+
     async fn create_partition(
         &self,
         partition_values: Vec<ScalarValue>,

@@ -2244,8 +2244,9 @@ impl Runtime {
     /// Resolve executor partition scoping for `ds` before creating its accelerated table.
     ///
     /// On an executor node (partition assignments present) with a `partition_by`
-    /// configured dataset, returns the dataset with `partition_by` cleared and its
-    /// engine converted to unpartitioned, plus `Some` partition expressions, one
+    /// configured dataset, preserves physical partitions when the engine supports
+    /// executor ownership; otherwise clears `partition_by` and converts the engine
+    /// to unpartitioned. Returns `Some` partition expressions, one
     /// per partition assigned to this executor; `combine_partition_exprs` turns
     /// them into the load's filter. `Some(empty)` — no partition assigned —
     /// resolves downstream to a `false` predicate (load no rows) rather than an
@@ -2277,6 +2278,17 @@ impl Runtime {
             ds.name,
             assigned.len(),
         );
+
+        drop(assignments);
+        if let Some(acceleration) = &ds.acceleration
+            && let Some(engine) = self
+                .accelerator_engine_registry
+                .get_accelerator_engine(acceleration.engine)
+                .await
+            && engine.partitions_on_executor(ds.as_ref())
+        {
+            return (ds, Some(assigned));
+        }
 
         // Clear partition_by and convert engine to unpartitioned.
         let mut ds_mod = (*ds).clone();
@@ -6508,6 +6520,21 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
 
     #[async_trait::async_trait]
     impl data_accelerator_api::DataAccelerator for RecordingAccelerator {
+        fn partitions_on_executor(
+            &self,
+            _source: &dyn data_accelerator_api::AccelerationSource,
+        ) -> bool {
+            false
+        }
+
+        async fn hold_partitions(
+            &self,
+            _source: &dyn data_accelerator_api::AccelerationSource,
+            _partitions: &[datafusion::prelude::Expr],
+        ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+            Ok(())
+        }
+
         async fn writer_role(
             &self,
             _source: &dyn data_accelerator_api::AccelerationSource,

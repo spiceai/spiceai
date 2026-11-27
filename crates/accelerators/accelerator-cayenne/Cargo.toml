@@ -82,6 +82,7 @@ snafu.workspace = true
 tokio = { workspace = true, features = ["sync", "rt", "fs"] }
 
 [dev-dependencies]
+runtime-status = { path = "../../runtime-status" }
 criterion = { version = "0.7", features = ["html_reports", "async_tokio"] }
 # Test-only, and deliberately dev-only: these sit in the `runtime` tier, so a normal
 # dependency would be an upward edge. The cache-refresh tests live here because they

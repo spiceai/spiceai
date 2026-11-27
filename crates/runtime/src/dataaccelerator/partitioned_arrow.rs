@@ -64,6 +64,14 @@ impl ArrowPartitionCreator {
 
 #[async_trait]
 impl PartitionCreator for ArrowPartitionCreator {
+    async fn validate_mutation(
+        &self,
+        _filters: &[datafusion::prelude::Expr],
+        _assignments: &[(String, datafusion::prelude::Expr)],
+    ) -> Result<(), datafusion::error::DataFusionError> {
+        Ok(())
+    }
+
     async fn create_partition(
         &self,
         partition_values: Vec<ScalarValue>,
@@ -137,6 +145,21 @@ const PARAMETERS: &[ParameterSpec] = &[
 
 #[async_trait]
 impl DataAccelerator for PartitionedArrowAccelerator {
+    fn partitions_on_executor(
+        &self,
+        _source: &dyn data_accelerator_api::AccelerationSource,
+    ) -> bool {
+        false
+    }
+
+    async fn hold_partitions(
+        &self,
+        _source: &dyn data_accelerator_api::AccelerationSource,
+        _partitions: &[datafusion::prelude::Expr],
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        Ok(())
+    }
+
     async fn writer_role(
         &self,
         _source: &dyn data_accelerator_api::AccelerationSource,

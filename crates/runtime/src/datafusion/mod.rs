@@ -4089,6 +4089,10 @@ impl DataFusion {
             Arc::downgrade(&owner),
         );
         let registry = self.accelerator_engine_registry();
+        let scheduler = matches!(
+            self.cluster_config.effective_role(),
+            Some(crate::config::ClusterRole::Scheduler)
+        );
         let initialized = permit
             .construct(&self.io_runtime, async move {
                 let status = accelerator.init(dataset.as_ref()).await.map_err(|source| {
@@ -4102,6 +4106,12 @@ impl DataFusion {
                 if dataset.acceleration.as_ref().is_some_and(|acceleration| {
                     acceleration.mode == crate::component::dataset::acceleration::Mode::FileCreate
                 }) && matches!(status, BootstrapStatus::None)
+                    && !scheduler
+                    && !accelerator.partitions_on_executor(dataset.as_ref())
+                    && accelerator
+                        .writer_role(dataset.as_ref())
+                        .await
+                        .is_none_or(|role| *role.borrow())
                 {
                     clear_recreated_acceleration_state(dataset.as_ref(), registry)
                         .await
@@ -4672,6 +4682,57 @@ impl DataFusion {
             None => None,
         };
 
+        let assignment_engine = self
+            .accelerator_engine_registry
+            .get_accelerator_engine(acceleration_settings.engine)
+            .await;
+        if let Some(engine) = &assignment_engine
+            && engine.partitions_on_executor(dataset)
+        {
+            engine
+                .hold_partitions(
+                    dataset,
+                    initial_partition_filters.as_deref().unwrap_or_default(),
+                )
+                .await
+                .map_err(|source| Error::UnableToCreateDataAccelerator {
+                    source: crate::dataaccelerator::Error::InvalidConfiguration {
+                        msg: source.to_string(),
+                    },
+                })?;
+            if let Some(partitioned) = spice_table::find_concrete::<
+                runtime_table_partition::provider::PartitionTableProvider,
+            >(
+                accelerated_table_provider.as_ref(),
+                spice_table::LayerWalk::Write,
+            ) {
+                partitioned.reload_partitions().await.map_err(|source| {
+                    Error::UnableToCreateDataAccelerator {
+                        source: crate::dataaccelerator::Error::InvalidConfiguration {
+                            msg: source.to_string(),
+                        },
+                    }
+                })?;
+            }
+        }
+        let shared_changes = refresh_mode == RefreshMode::Changes
+            && matches!(
+                self.cluster_config.effective_role(),
+                Some(crate::config::ClusterRole::Executor)
+            )
+            && if let Some(engine) = &assignment_engine {
+                engine.writer_role(dataset).await.is_some()
+            } else {
+                false
+            };
+        let served_partitions =
+            shared_changes.then(|| initial_partition_filters.clone().unwrap_or_default());
+        let initial_partition_filters = if shared_changes {
+            None
+        } else {
+            initial_partition_filters
+        };
+
         // If we already have an existing dataset checkpoint table that has been checkpointed,
         // it means there is data from a previous acceleration and we don't need
         // to wait for the first refresh to complete to mark it ready.
@@ -4751,6 +4812,13 @@ impl DataFusion {
                 "refresh_mode: snapshot - using default refresh_check_interval"
             );
             refresh = refresh.check_interval(DEFAULT_SNAPSHOT_REFRESH_CHECK_INTERVAL);
+        }
+        if assignment_engine
+            .as_ref()
+            .is_some_and(|engine| engine.partitions_on_executor(dataset))
+            && (!initial_load_complete || refresh_mode == RefreshMode::Append)
+        {
+            refresh.require_partition_reload();
         }
         if let Some(max_jitter) = dataset.refresh_max_jitter() {
             refresh = refresh.max_jitter(max_jitter);
@@ -4853,6 +4921,9 @@ impl DataFusion {
             refresh,
             self.io_runtime.clone(),
         );
+        if let Some(filters) = served_partitions {
+            accelerated_table_builder.served_partitions(filters);
+        }
         accelerated_table_builder.cpu_runtime(self.refresh_runtime().cloned());
         accelerated_table_builder.cdc_apply_runtime(self.cdc_apply_runtime().cloned());
         accelerated_table_builder.cluster_role(self.cluster_config.effective_role());
@@ -5186,7 +5257,10 @@ impl DataFusion {
             Some(engine) => engine.writer_role(dataset).await,
             None => None,
         };
-        let replica = writer_role.as_ref().is_some_and(|role| !*role.borrow());
+        let replica = matches!(
+            self.cluster_config.effective_role(),
+            Some(crate::config::ClusterRole::Scheduler)
+        ) || writer_role.as_ref().is_some_and(|role| !*role.borrow());
         if let Some(role) = &writer_role {
             // The writer records its completed initial load in the location;
             // a replica is ready from then on.
@@ -5356,6 +5430,49 @@ impl DataFusion {
             |accel| accel.type_rewrite_rules(),
         );
         accelerated_table_builder.engine_type_rewrites(engine_type_rewrites);
+        if let Some(engine) = &assignment_engine
+            && engine.partitions_on_executor(dataset)
+        {
+            let engine = Arc::clone(engine);
+            let runtime = Arc::downgrade(&dataset.runtime);
+            let spec = dataset.spec.clone();
+            let app = Arc::clone(&dataset.app);
+            let storage = Arc::clone(&accelerated_table_provider);
+            accelerated_table_builder.partition_assignment(Arc::new(move |partitions| {
+                let engine = Arc::clone(&engine);
+                let runtime = runtime.clone();
+                let spec = spec.clone();
+                let app = Arc::clone(&app);
+                let storage = Arc::clone(&storage);
+                Box::pin(async move {
+                    let Some(runtime) = runtime.upgrade() else {
+                        return Err(DataFusionError::External(Box::new(
+                            runtime_table::accelerated::Error::RefreshNotApplied {
+                                message: partition_assignment_stopped_message(
+                                    &spec.name.to_string(),
+                                ),
+                            },
+                        )));
+                    };
+                    let source = crate::component::dataset::Dataset { spec, app, runtime };
+                    engine
+                        .hold_partitions(&source, &partitions)
+                        .await
+                        .map_err(DataFusionError::External)?;
+                    if let Some(partitioned) =
+                        spice_table::find_concrete::<
+                            runtime_table_partition::provider::PartitionTableProvider,
+                        >(storage.as_ref(), spice_table::LayerWalk::Write)
+                    {
+                        partitioned
+                            .reload_partitions()
+                            .await
+                            .map_err(|source| DataFusionError::External(Box::new(source)))?;
+                    }
+                    Ok(())
+                })
+            }));
+        }
         accelerated_table_builder.change_sink_engine(change_sink_engine);
         accelerated_table_builder.cache_memory_pool(Arc::clone(self.ctx.task_ctx().memory_pool()));
 
@@ -6672,6 +6789,31 @@ impl DataFusion {
             return Err(error);
         }
         Ok(())
+    }
+
+    /// Refresh newly assigned data, or wait for a shared changes replica's initial load.
+    pub(crate) async fn refresh_partition_assignment(
+        self: &Arc<Self>,
+        dataset_name: &TableReference,
+    ) -> Result<Option<RefreshCompletionWaiter>> {
+        let table = self
+            .get_accelerated_table_provider(&dataset_name.to_string())
+            .await?;
+        if let Some(accelerated) = spice_table::find_layer::<AcceleratedTable>(
+            table.as_ref(),
+            spice_table::LayerWalk::Read,
+        ) && accelerated.has_shared_partition_reads()
+        {
+            return Ok(if accelerated.refresher().initial_load_completed() {
+                None
+            } else {
+                accelerated
+                    .refresher()
+                    .refresh_completion()
+                    .map(|completion| completion.any())
+            });
+        }
+        self.refresh_table(dataset_name, None).await
     }
 
     pub async fn refresh_table(
@@ -10541,5 +10683,22 @@ mod qualify_dataset_reference_tests {
         );
         let placed = TableReference::full("pg", "public", "events");
         assert_eq!(qualify_dataset_reference(placed.clone()), placed);
+    }
+}
+
+fn partition_assignment_stopped_message(dataset: &str) -> String {
+    format!(
+        "Dataset '{dataset}' cannot take new partition assignments because this executor has stopped. Start the executor and let the scheduler assign its partitions again. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+    )
+}
+
+#[cfg(test)]
+mod partition_assignment_message_tests {
+    #[test]
+    fn a_stopped_executor_names_the_dataset_and_fix() {
+        assert_eq!(
+            super::partition_assignment_stopped_message("orders"),
+            "Dataset 'orders' cannot take new partition assignments because this executor has stopped. Start the executor and let the scheduler assign its partitions again. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+        );
     }
 }

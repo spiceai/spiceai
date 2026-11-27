@@ -19,6 +19,7 @@ limitations under the License.
 // the same hardware-derived profile this accelerator path uses.
 pub(crate) mod autotune;
 mod change_sink;
+mod cluster;
 mod imds;
 mod metastore;
 use metastore::{effective_state_location, location_datasets_url, object_native_data_unsupported};
@@ -30,7 +31,7 @@ pub mod snapshot_engine;
 mod table_create_tests;
 
 use std::any::Any;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
@@ -522,9 +523,6 @@ pub struct CayenneAccelerator {
     /// `runtime.params.cayenne_vnext: enabled`, new datasets go here while
     /// datasets already in the SQL metastore stay there.
     native_catalog: Arc<OnceCell<Arc<cayenne::metastore::object_native::ObjectNativeCatalog>>>,
-    /// Datasets already told that they stay on SQLite under `cayenne_vnext`, so
-    /// the line is logged once per dataset, not on every metastore lookup.
-    vnext_notices: parking_lot::Mutex<HashSet<String>>,
     /// Separate catalog for `mode: memory` (in-RAM) tables, backed by an in-memory
     /// `SQLite` `memdb` metastore. File-mode and memory-mode tables cannot share one
     /// metastore (memory-mode data must never touch disk), so memory tables use this.
@@ -534,8 +532,7 @@ pub struct CayenneAccelerator {
     /// one in-memory database.
     instance_id: u64,
     footer_cache_mb: Option<usize>,
-    /// The cluster membership of this process. A scheduler or executor keeps the
-    /// SQLite metastore under `cayenne_vnext` (see [`Self::metastore_type_for`]).
+    /// The cluster membership decides native log shape and catalog access.
     cluster_role: Option<runtime_component::ClusterRole>,
     /// The process-wide semaphore that bounds concurrent per-table background
     /// compactions, held here so the registration path can hand it to each
@@ -1657,7 +1654,6 @@ impl CayenneAccelerator {
         Self {
             catalog: Arc::new(OnceCell::new()),
             native_catalog: Arc::new(OnceCell::new()),
-            vnext_notices: parking_lot::Mutex::new(HashSet::new()),
             memory_catalog: Arc::new(OnceCell::new()),
             instance_id: CAYENNE_ACCELERATOR_INSTANCE_COUNTER
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
@@ -3169,6 +3165,7 @@ impl CayenneAccelerator {
 
         // Create CayenneTableProvider with object store for S3 Express One Zone
         let mut builder = CayenneTableProviderBuilder::new(catalog, runtime_env)
+            .with_log_shape(self.requested_log_shape(source))
             .with_context(context)
             .with_retention_filters(retention_filters)
             .with_maintained_aggregates(maintained_aggregate_specs)
@@ -3749,10 +3746,32 @@ const PARAMETERS: &[ParameterSpec] = &concat_arrays::<
 
 #[async_trait]
 impl DataAccelerator for CayenneAccelerator {
+    fn partitions_on_executor(&self, source: &dyn AccelerationSource) -> bool {
+        matches!(
+            self.cluster_role,
+            Some(runtime_component::ClusterRole::Executor)
+        ) && self.cluster_partition_logs(source)
+    }
+
+    async fn hold_partitions(
+        &self,
+        source: &dyn AccelerationSource,
+        partitions: &[Expr],
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        self.hold_cluster_partitions(source, partitions).await
+    }
+
     async fn writer_role(
         &self,
         source: &dyn AccelerationSource,
     ) -> Option<data_accelerator_api::WriterRole> {
+        if matches!(
+            self.cluster_role,
+            Some(runtime_component::ClusterRole::Scheduler)
+        ) || self.cluster_partition_logs(source)
+        {
+            return None;
+        }
         // Only an acceleration in the object-native location is shared with
         // other instances; any other is written by this instance alone.
         self.native_catalog
@@ -3772,7 +3791,13 @@ impl DataAccelerator for CayenneAccelerator {
     ) -> Result<Option<String>, Box<dyn std::error::Error + Send + Sync>> {
         // Only a file-mode acceleration placed in the object-native metastore is
         // shared through the state location.
-        if !source.is_file_accelerated() {
+        if !source.is_file_accelerated()
+            || matches!(
+                self.cluster_role,
+                Some(runtime_component::ClusterRole::Scheduler)
+            )
+            || self.cluster_partition_logs(source)
+        {
             return Ok(None);
         }
         let metadata_dir = Self::resolve_metadata_dir(source.acceleration());
@@ -4017,6 +4042,15 @@ impl DataAccelerator for CayenneAccelerator {
         if !source.is_file_accelerated() {
             return Ok(BootstrapStatus::none());
         }
+        if Self::vnext_enabled(source)?
+            && self.cluster_role.is_some()
+            && self
+                .metastore_type_for(source, &Self::resolve_metadata_dir(source.acceleration()))
+                .await?
+                == metastore::Metastore::ObjectNative
+        {
+            return Ok(BootstrapStatus::none());
+        }
         let dir_path = self.file_path(source)?;
         let is_s3_express = s3::is_s3_express_data_path(source);
 
@@ -4193,10 +4227,8 @@ impl DataAccelerator for CayenneAccelerator {
                     "Dropped existing Cayenne table metadata for '{table_name}' (file_create mode)"
                 );
             }
-            // Moving from SQLite under `runtime.params.cayenne_vnext` (outside a
-            // cluster, which stays on SQLite): the object-native metastore may still hold the copy from before the flag
-            // was turned off, which missed every change since. It is dropped too,
-            // so the table this start creates there is new and empty.
+            // Standalone recreation also discards any older native copy. In a
+            // cluster the shared dataset log must survive every executor's init.
             if catalog
                 .as_any()
                 .downcast_ref::<cayenne::metastore::object_native::ObjectNativeCatalog>()
@@ -4318,6 +4350,20 @@ impl DataAccelerator for CayenneAccelerator {
                 detail: Arc::from("Source required for Cayenne accelerator"),
             }) as Box<dyn std::error::Error + Send + Sync>
         })?;
+
+        if source.is_file_accelerated()
+            && Self::vnext_enabled(source)?
+            && matches!(
+                self.cluster_role,
+                Some(runtime_component::ClusterRole::Scheduler)
+            )
+        {
+            self.metastore_type_for(source, &Self::resolve_metadata_dir(source.acceleration()))
+                .await?;
+            return Ok(Arc::new(datafusion::datasource::empty::EmptyTable::new(
+                Self::transformed_arrow_schema(&cmd, source).boxed()?,
+            )));
+        }
 
         // Memory mode (`mode: memory`) writes no data files, so it needs no storage
         // directory: derive a (never-written) base path and skip directory creation.
@@ -4498,9 +4544,8 @@ impl DataAccelerator for CayenneAccelerator {
             // MetadataCatalog API), while the concrete handle is needed by
             // `CayennePartitionedInsertStrategy` to open a shared
             // MetastoreTransaction across all partitions (issue #10125). In the
-            // object-native metastore, the partitions' child tables are on the
-            // dataset's own log, so a write across partitions commits as one
-            // record of it.
+            // object-native metastore, child tables use the dataset log or their
+            // partition logs, with cross-log writes committed through an intent.
             let selected = self.catalog_for_source(source).await?;
             let native_catalog = selected
                 .as_any()
@@ -4627,6 +4672,13 @@ impl DataAccelerator for CayenneAccelerator {
                 // the dual-write path.
                 .with_background_compaction(Arc::clone(&self.compaction_semaphore))
                 .with_direct_partition_writes()
+                .with_partition_ownership(self.partitions_on_executor(source))
+                .with_recreate_initial_partitions(
+                    self.partitions_on_executor(source)
+                        && source
+                            .acceleration()
+                            .is_some_and(|acceleration| acceleration.mode == Mode::FileCreate),
+                )
                 .with_scan_view_reuse(scan_view_reuse_for(source, freshness_goal_secs))
                 .with_secondary_indexes(secondary_index_columns(source)),
             );
@@ -6963,7 +7015,7 @@ mod tests {
 
     /// With `runtime.params.cayenne_vnext` enabled, a file-mode dataset that sets
     /// `partition_by` passes validation, as it does with the flag off and in memory
-    /// mode. A cluster executor keeps it on SQLite.
+    /// mode. A cluster executor uses partition logs.
     #[tokio::test]
     async fn partition_by_loads_under_the_flag() {
         let partitioned = |flag: &str, mode: Mode| {
@@ -7002,12 +7054,25 @@ mod tests {
                 footer_cache_mb: None,
                 cluster_role: Some(runtime_component::ClusterRole::Executor),
             });
+        let directory = tempfile::tempdir().expect("isolated state");
+        let mut source = partitioned("enabled", Mode::File);
+        let mut app = source.app().as_ref().clone();
+        app.runtime.state = Some(spicepod::component::runtime::RuntimeState {
+            location: url::Url::from_directory_path(directory.path())
+                .expect("location")
+                .to_string(),
+            params: None,
+        });
+        source = source.with_app(Arc::new(app));
         assert_eq!(
             executor
-                .metastore_type_for(&partitioned("enabled", Mode::File), "/nonexistent/metadata")
+                .metastore_type_for(
+                    &source,
+                    &directory.path().join("metadata").display().to_string()
+                )
                 .await
                 .expect("a cluster executor keeps a partitioned dataset"),
-            crate::metastore::Metastore::Sqlite
+            crate::metastore::Metastore::ObjectNative
         );
     }
 

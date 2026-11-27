@@ -79,6 +79,16 @@ pub trait PartitionCreator: AsAny + Debug + Send + Sync {
         partition_values: Vec<ScalarValue>,
     ) -> Result<Partition, Error>;
 
+    /// Refuse a SQL mutation whose filter can touch partitions owned by another executor.
+    /// Implementations and decorators must answer or forward this operation explicitly.
+    /// # Errors
+    /// Returns an error when the filter can touch a partition owned by another executor.
+    async fn validate_mutation(
+        &self,
+        filters: &[Expr],
+        assignments: &[(String, Expr)],
+    ) -> Result<(), DataFusionError>;
+
     /// Find and load previously created [`Partition`]s
     ///
     /// # Errors

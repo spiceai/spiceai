@@ -159,11 +159,6 @@ pub fn combine_partition_exprs(partitions: Vec<Expr>) -> Vec<Expr> {
 /// estimate accurate, and survives the per-executor `UnionExec` (which erases
 /// `distinct_count` but preserves min/max). Dense (events) keys are unaffected.
 ///
-/// Note: in clustered mode an executor's accelerated table is registered
-/// *non-partitioned* (`partition_by` is cleared once the executor has partition
-/// assignments — see `init::dataset`), so this goes through the generic table
-/// provider rather than a `PartitionTableProvider`.
-///
 /// Returns `None` only when the table has no local provider; when the provider
 /// exists but no aggregate/footer statistics are available yet, returns
 /// *unknown* statistics (`num_rows` `Absent`) so the executor still emits a
@@ -184,12 +179,44 @@ pub(crate) async fn local_executor_table_statistics(
     // `TableProvider::statistics` — available even while position-based deletions
     // are pending (the CDC case). Encode NDV into the reported max so it survives
     // `UnionExec` over the per-executor scans.
-    if let Some(cayenne) = provider.downcast_ref::<cayenne::CayenneTableProvider>()
+    let shared_partition_reads = spice_table::find_layer::<
+        runtime_table::accelerated::AcceleratedTable,
+    >(provider.as_ref(), spice_table::LayerWalk::Read)
+    .is_some_and(runtime_table::accelerated::AcceleratedTable::has_shared_partition_reads);
+    if !shared_partition_reads
+        && let Some(cayenne) = spice_table::find_concrete::<cayenne::CayenneTableProvider>(
+            provider.as_ref(),
+            spice_table::LayerWalk::Write,
+        )
         && let Some(mut stats) = cayenne.optimizer_table_statistics()
         && stats.num_rows.get_value().is_some()
     {
         encode_ndv_into_bounds(&mut stats);
         return Some((stats, column_names));
+    }
+
+    if let Some(partitioned) = spice_table::find_concrete::<
+        runtime_table_partition::provider::PartitionTableProvider,
+    >(provider.as_ref(), spice_table::LayerWalk::Write)
+    {
+        let children = partitioned.partition_table_providers().await;
+        let statistics = children
+            .iter()
+            .map(|child| {
+                child
+                    .downcast_ref::<cayenne::CayenneTableProvider>()?
+                    .optimizer_table_statistics()
+            })
+            .collect::<Option<Vec<_>>>();
+        if let Some(statistics) = statistics
+            && !statistics.is_empty()
+            && let Ok(mut stats) =
+                datafusion::common::Statistics::try_merge_iter(statistics.iter(), schema.as_ref())
+            && stats.num_rows.get_value().is_some()
+        {
+            encode_ndv_into_bounds(&mut stats);
+            return Some((stats, column_names));
+        }
     }
 
     // Fallback (non-Cayenne providers, or before any write has populated the

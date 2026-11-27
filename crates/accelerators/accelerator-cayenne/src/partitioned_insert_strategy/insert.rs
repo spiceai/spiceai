@@ -458,9 +458,15 @@ impl CayennePartitionedOverwriteSink {
             // flush would also publish buffers on partitions outside this write.
             return Ok(());
         }
-        catalog.commit_pending_for(table_id).await.map_err(|error| {
-            OneRecordFailure::OutcomeUnknown(DataFusionError::External(Box::new(error)))
-        })
+        let Some(written) = prepared.first() else {
+            return Ok(());
+        };
+        catalog
+            .commit_pending_for(written.table_id())
+            .await
+            .map_err(|error| {
+                OneRecordFailure::OutcomeUnknown(DataFusionError::External(Box::new(error)))
+            })
     }
 
     /// Resolve the per-partition [`cayenne::CayenneTableProvider`] and spawn

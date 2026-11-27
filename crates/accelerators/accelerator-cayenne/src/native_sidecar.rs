@@ -25,6 +25,7 @@ limitations under the License.
 //! position commits with the data it covers.
 
 use std::{
+    collections::BTreeMap,
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -54,51 +55,157 @@ fn store_error(source: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> C
     }
 }
 
-/// The keyed-value view of the native catalog both stores write through.
+#[derive(Debug, snafu::Snafu)]
+enum Error {
+    #[snafu(display("{}", scheduler_checkpoint_refusal(dataset)))]
+    SchedulerCheckpoint { dataset: String },
+}
+
+fn scheduler_checkpoint_refusal(dataset: &str) -> String {
+    format!(
+        "Dataset '{dataset}' (cayenne) is read-only on this cluster scheduler, so it cannot save a refresh checkpoint here. Run the refresh on an executor. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+    )
+}
+
+/// The sidecar values of a dataset, or of each partition currently held here.
 #[derive(Clone)]
 struct Values {
-    catalog: Arc<ObjectNativeCatalog>,
-    key: String,
+    catalog: Option<Arc<ObjectNativeCatalog>>,
+    read_only: bool,
+    partitioned: bool,
+    dataset: String,
+    table: String,
 }
 
 impl Values {
-    async fn get(&self) -> Result<Option<Value>, CheckpointError> {
-        match self
-            .catalog
-            .sidecar_value(&self.key)
-            .await
-            .map_err(store_error)?
-        {
-            Some(bytes) => Ok(Some(serde_json::from_slice(&bytes).map_err(store_error)?)),
-            None => Ok(None),
+    fn keys(&self) -> Vec<String> {
+        if self.partitioned {
+            return self
+                .catalog
+                .as_ref()
+                .map(|catalog| {
+                    catalog
+                        .held_partition_names(&self.dataset)
+                        .iter()
+                        .map(|name| format!("{}/{name}", self.table))
+                        .collect()
+                })
+                .unwrap_or_default();
         }
+        vec![format!("{}/{}", self.table, self.dataset)]
     }
 
-    /// The value and the per-partition offsets, as one commit.
+    fn writable_catalog(&self) -> Result<&Arc<ObjectNativeCatalog>, CheckpointError> {
+        if !self.read_only
+            && let Some(catalog) = &self.catalog
+        {
+            return Ok(catalog);
+        }
+        Err(store_error(Error::SchedulerCheckpoint {
+            dataset: self.dataset.clone(),
+        }))
+    }
+
+    async fn flush_partition_data(
+        &self,
+        catalog: &Arc<ObjectNativeCatalog>,
+    ) -> Result<(), CheckpointError> {
+        if self.partitioned {
+            for name in catalog.held_partition_names(&self.dataset) {
+                let child = cayenne::MetadataCatalog::get_table(catalog.as_ref(), &name)
+                    .await
+                    .map_err(store_error)?;
+                cayenne::MetadataCatalog::commit_pending_for(catalog.as_ref(), &child.table_id)
+                    .await
+                    .map_err(store_error)?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn get(&self) -> Result<Option<Value>, CheckpointError> {
+        let Some(catalog) = &self.catalog else {
+            return Ok(None);
+        };
+        let mut oldest: Option<Value> = None;
+        for key in self.keys() {
+            let Some(bytes) = catalog.sidecar_value(&key).await.map_err(store_error)? else {
+                return Ok(None);
+            };
+            let value: Value = serde_json::from_slice(&bytes).map_err(store_error)?;
+            if let Some(previous) = &oldest {
+                // Refresh times may differ across independently loaded partitions;
+                // every other field must agree before a shared cursor can resume.
+                if !same_checkpoint_payload(previous, &value) {
+                    return Ok(None);
+                }
+                if time_of(previous, "updated_at") <= time_of(&value, "updated_at") {
+                    continue;
+                }
+            }
+            oldest = Some(value);
+        }
+        Ok(oldest)
+    }
+
     async fn set_with_offsets(
         &self,
         value: &Value,
         offsets: &[KafkaOffset],
     ) -> Result<(), CheckpointError> {
+        let catalog = self.writable_catalog()?;
+        self.flush_partition_data(catalog).await?;
         let bytes = serde_json::to_vec(value).map_err(store_error)?;
-        self.catalog
-            .set_sidecar_value_and_counters(&self.key, Some(Some(bytes)), &offset_counters(offsets))
-            .await
-            .map_err(store_error)
+        let offsets = offset_counters(offsets);
+        for key in self.keys() {
+            catalog
+                .set_sidecar_value_and_counters(&key, Some(Some(bytes.clone())), &offsets)
+                .await
+                .map_err(store_error)?;
+        }
+        Ok(())
     }
 
     async fn advance_offsets(&self, offsets: &[KafkaOffset]) -> Result<(), CheckpointError> {
-        self.catalog
-            .advance_sidecar_counters(&self.key, &offset_counters(offsets))
-            .await
-            .map_err(store_error)
+        let catalog = self.writable_catalog()?;
+        self.flush_partition_data(catalog).await?;
+        let offsets = offset_counters(offsets);
+        for key in self.keys() {
+            catalog
+                .advance_sidecar_counters(&key, &offsets)
+                .await
+                .map_err(store_error)?;
+        }
+        Ok(())
     }
 
     async fn offsets(&self) -> Result<Vec<KafkaOffset>, CheckpointError> {
-        self.catalog
-            .sidecar_counters(&self.key)
-            .await
-            .map_err(store_error)?
+        let Some(catalog) = &self.catalog else {
+            return Ok(Vec::new());
+        };
+        let mut minimum: Option<BTreeMap<String, i64>> = None;
+        for key in self.keys() {
+            let current = catalog
+                .sidecar_counters(&key)
+                .await
+                .map_err(store_error)?
+                .into_iter()
+                .collect::<BTreeMap<_, _>>();
+            if let Some(minimum) = &mut minimum {
+                minimum.retain(|name, value| {
+                    if let Some(current) = current.get(name) {
+                        *value = (*value).min(*current);
+                        true
+                    } else {
+                        false
+                    }
+                });
+            } else {
+                minimum = Some(current);
+            }
+        }
+        minimum
+            .unwrap_or_default()
             .into_iter()
             .map(|(name, offset)| {
                 let (topic, partition) = name
@@ -114,14 +221,38 @@ impl Values {
     }
 
     async fn set(&self, value: Option<&Value>) -> Result<(), CheckpointError> {
+        let catalog = self.writable_catalog()?;
+        self.flush_partition_data(catalog).await?;
         let bytes = value
             .map(serde_json::to_vec)
             .transpose()
             .map_err(store_error)?;
-        self.catalog
-            .set_sidecar_value(&self.key, bytes)
-            .await
-            .map_err(store_error)
+        for key in self.keys() {
+            catalog
+                .set_sidecar_value(&key, bytes.clone())
+                .await
+                .map_err(store_error)?;
+        }
+        Ok(())
+    }
+}
+
+fn same_checkpoint_payload(left: &Value, right: &Value) -> bool {
+    match (left.as_object(), right.as_object()) {
+        (Some(left), Some(right)) => {
+            left.iter()
+                .filter(|(key, _)| key.as_str() != "updated_at")
+                .all(|(key, value)| right.get(key) == Some(value))
+                && right
+                    .keys()
+                    .filter(|key| key.as_str() != "updated_at")
+                    .count()
+                    == left
+                        .keys()
+                        .filter(|key| key.as_str() != "updated_at")
+                        .count()
+        }
+        _ => left == right,
     }
 }
 
@@ -150,22 +281,46 @@ fn time_of(value: &Value, field: &str) -> Option<SystemTime> {
 
 /// One dataset's sidecar in the native catalog.
 pub(crate) struct NativeSidecar {
-    catalog: Arc<ObjectNativeCatalog>,
+    catalog: Option<Arc<ObjectNativeCatalog>>,
+    read_only: bool,
+    partitioned: bool,
     dataset_name: String,
 }
 
 impl NativeSidecar {
     pub(crate) fn new(catalog: Arc<ObjectNativeCatalog>, dataset_name: String) -> Self {
         Self {
-            catalog,
+            catalog: Some(catalog),
+            read_only: false,
+            partitioned: false,
             dataset_name,
         }
     }
 
+    pub(crate) fn read_only(
+        catalog: Option<Arc<ObjectNativeCatalog>>,
+        dataset_name: String,
+    ) -> Self {
+        Self {
+            catalog,
+            read_only: true,
+            partitioned: false,
+            dataset_name,
+        }
+    }
+
+    pub(crate) fn with_partition_logs(mut self, enabled: bool) -> Self {
+        self.partitioned = enabled;
+        self
+    }
+
     fn values(&self, table: &str) -> Values {
         Values {
-            catalog: Arc::clone(&self.catalog),
-            key: format!("{table}/{}", self.dataset_name),
+            catalog: self.catalog.clone(),
+            read_only: self.read_only,
+            partitioned: self.partitioned,
+            table: table.to_string(),
+            dataset: self.dataset_name.clone(),
         }
     }
 }
@@ -498,6 +653,14 @@ impl DatasetCheckpointer for NativeDatasetCheckpointer {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn scheduler_checkpoint_message_names_the_dataset_and_fix() {
+        assert_eq!(
+            super::scheduler_checkpoint_refusal("orders"),
+            "Dataset 'orders' (cayenne) is read-only on this cluster scheduler, so it cannot save a refresh checkpoint here. Run the refresh on an executor. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+        );
+    }
+
     use super::*;
     use datafusion_table_providers::sql::db_connection_pool::{
         JoinPushDown, Mode, sqlitepool::SqliteConnectionPool,

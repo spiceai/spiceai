@@ -64,6 +64,7 @@ pub struct ObjectNativeCatalog {
     /// ([`Self::hold_partitions`]), by their values: under a writer lease it
     /// writes these partitions' logs, and only these.
     held: parking_lot::Mutex<HashMap<String, BTreeSet<Vec<String>>>>,
+    first_held: parking_lot::Mutex<HashMap<String, BTreeSet<Vec<String>>>>,
     /// Datasets that cannot load, with the reason: a dataset whose partition
     /// logs cannot be routed fails alone, not the whole catalog.
     unloadable: RwLock<HashMap<String, String>>,
@@ -346,7 +347,9 @@ impl ObjectNativeCatalog {
             routes.refresh(&domain, domain.tables().await);
             routes.datasets.insert(name, domain);
         }
-        if let Some(units) = &units {
+        if let Some(units) = &units
+            && config.balance_writers
+        {
             units.balance_while_open();
         }
         // Only the instance that writes the registry removes its stale entries.
@@ -364,6 +367,7 @@ impl ObjectNativeCatalog {
             routes: RwLock::new(routes),
             partition_folders: RwLock::new(HashMap::new()),
             held: parking_lot::Mutex::new(HashMap::new()),
+            first_held: parking_lot::Mutex::new(HashMap::new()),
             unloadable: RwLock::new(HashMap::new()),
             location_id: std::sync::OnceLock::new(),
             units,
@@ -373,7 +377,9 @@ impl ObjectNativeCatalog {
             anchor,
             partition_views: parking_lot::Mutex::new(HashMap::new()),
         };
-        catalog.open_partition_logs().await?;
+        if config.load_partition_logs {
+            catalog.open_partition_logs().await?;
+        }
         catalog.recover().await?;
         // What a replica serves of each dataset's partitions is whole from
         // its first read: what a crash left prepared shows from its decision.
@@ -668,6 +674,7 @@ impl ObjectNativeCatalog {
                     .write()
                     .retain(|_, entry| !entry.folder.starts_with(&partition_prefix));
                 self.held.lock().remove(name);
+                self.first_held.lock().remove(name);
             }
             let readers: Vec<TableDeletionHolds> = {
                 let mut registered = self.deletion_holds.lock();
@@ -945,7 +952,9 @@ impl ObjectNativeCatalog {
             routes.refresh(&domain, tables);
             routes.datasets.insert(name, domain);
         }
-        self.open_partition_logs().await?;
+        if self.config.load_partition_logs {
+            self.open_partition_logs().await?;
+        }
         Ok(())
     }
 
@@ -1145,6 +1154,21 @@ impl ObjectNativeCatalog {
         self.create_dataset(options, shape).await
     }
 
+    /// Check the stored shape without creating a dataset or waiting for registration.
+    /// # Errors
+    /// Returns the shape mismatch error when a registered dataset has another shape.
+    pub async fn ensure_log_shape(
+        &self,
+        dataset: &str,
+        shape: proto::LogShape,
+    ) -> CatalogResult<()> {
+        let domain = self.routes.read().datasets.get(dataset).cloned();
+        if let Some(domain) = domain {
+            self.check_shape(&domain, dataset, shape).await?;
+        }
+        Ok(())
+    }
+
     async fn check_shape(
         &self,
         domain: &Domain,
@@ -1282,6 +1306,92 @@ impl ObjectNativeCatalog {
             super::unit::OpenAs::Replica => None,
         };
         Ok((Some(unit), generation))
+    }
+
+    /// The values assigned to this instance, including partitions not yet materialized.
+    #[must_use]
+    pub fn held_partition_values(&self, dataset: &str) -> Vec<Vec<String>> {
+        self.held
+            .lock()
+            .get(dataset)
+            .map(|held| held.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// Child names whose load state belongs to this executor's current assignments.
+    #[must_use]
+    pub fn held_partition_names(&self, dataset: &str) -> Vec<String> {
+        self.held_partition_values(dataset)
+            .iter()
+            .map(|values| {
+                let [current, legacy] =
+                    crate::partition_naming::partition_child_candidate_names(dataset, values);
+                if self.routes.read().by_name.contains_key(&current) {
+                    current
+                } else if self.routes.read().by_name.contains_key(&legacy) {
+                    legacy
+                } else {
+                    current
+                }
+            })
+            .collect()
+    }
+
+    /// Clear a recreated partition's source positions after its empty overwrite commits.
+    /// # Errors
+    /// Returns an error if this partition's writer cannot commit the reset.
+    pub async fn clear_table_sidecars(&self, name: &str) -> CatalogResult<()> {
+        let domain = self
+            .routes
+            .read()
+            .by_name
+            .get(name)
+            .cloned()
+            .ok_or_else(|| CatalogError::TableNotFound {
+                table_name: name.to_string(),
+            })?;
+        let actions = domain
+            .positions_of(name)
+            .await
+            .into_iter()
+            .map(|((source, partition), _)| position(&source, &partition, None))
+            .collect();
+        domain.commit_actions(actions).await
+    }
+
+    /// Whether the partition was assigned at this instance's first hold of the dataset.
+    #[must_use]
+    pub fn initially_held_partition(&self, dataset: &str, values: &[String]) -> bool {
+        self.first_held
+            .lock()
+            .get(dataset)
+            .is_some_and(|held| held.contains(values))
+    }
+
+    /// Whether this instance may create and write a partition with these values.
+    #[must_use]
+    pub fn holds_partition(&self, dataset: &str, values: &[String]) -> bool {
+        self.completes(dataset, values)
+    }
+
+    /// Refuse a write to a partition assigned to another executor.
+    /// # Errors
+    /// Returns the partition ownership error when this instance does not hold it.
+    pub fn ensure_partition_held(
+        &self,
+        dataset: &str,
+        labels: &[String],
+        values: &[String],
+    ) -> CatalogResult<()> {
+        if !self.completes(dataset, values) {
+            return Err(CatalogError::InvalidOperationNoSource {
+                message: super::partition_not_held_message(
+                    dataset,
+                    &super::partition_label(labels, values),
+                ),
+            });
+        }
+        Ok(())
     }
 
     fn holds(&self, dataset: &str, values: &[String]) -> bool {
@@ -1491,6 +1601,10 @@ impl ObjectNativeCatalog {
     ) -> CatalogResult<()> {
         let _ddl = self.ddl.lock().await;
         let wanted: BTreeSet<Vec<String>> = partitions.iter().cloned().collect();
+        self.first_held
+            .lock()
+            .entry(dataset.to_string())
+            .or_insert_with(|| wanted.clone());
         let previous = std::mem::replace(
             self.held.lock().entry(dataset.to_string()).or_default(),
             wanted.clone(),

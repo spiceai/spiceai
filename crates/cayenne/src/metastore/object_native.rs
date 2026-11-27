@@ -189,6 +189,10 @@ pub struct NativeCatalogConfig {
     pub log: HeadLogConfig,
     /// Whether this catalog writes its logs or follows another instance's.
     pub access: Access,
+    /// Whether leases may balance between instances instead of following cluster assignments.
+    pub balance_writers: bool,
+    /// Open partition logs for data reads; schedulers inspect only dataset entries.
+    pub load_partition_logs: bool,
     /// Sealed batches listed in the head before the catalog checkpoints at the
     /// newest one.
     pub checkpoint_after_batches: usize,
@@ -229,6 +233,8 @@ impl Default for NativeCatalogConfig {
         Self {
             log: HeadLogConfig::default(),
             access: Access::Writer,
+            balance_writers: true,
+            load_partition_logs: true,
             // Small for the prototype, so short CDC runs checkpoint.
             checkpoint_after_batches: 1,
             attempt_horizon: object_store_occ::headlog::DEFAULT_ATTEMPT_HORIZON,

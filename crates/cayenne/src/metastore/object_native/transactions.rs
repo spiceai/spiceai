@@ -616,6 +616,9 @@ impl ObjectNativeCatalog {
     /// process took it over. The process's clock, and the time in a folder's
     /// name, may be off from the store's by more than `reclaim_after`.
     pub(super) async fn reclaim(&self) -> CatalogResult<()> {
+        if self.config.access == super::Access::Replica {
+            return Ok(());
+        }
         let store_now = self
             .store
             .head(&self.prefix.clone().join("head"))

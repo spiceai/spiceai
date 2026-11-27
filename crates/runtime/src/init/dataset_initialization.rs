@@ -926,7 +926,7 @@ mod tests {
     /// Arrow accelerator whose `init` fails a configured number of times after
     /// `generation_lock` has already revoked the previous owner.
     struct FlakyInitAccelerator {
-        inner: ArrowAccelerator,
+        inner: Arc<dyn DataAccelerator>,
         remaining_init_failures: AtomicUsize,
         init_calls: AtomicUsize,
     }
@@ -934,7 +934,7 @@ mod tests {
     impl FlakyInitAccelerator {
         fn new() -> Self {
             Self {
-                inner: ArrowAccelerator::new(),
+                inner: Arc::new(ArrowAccelerator::new()),
                 remaining_init_failures: AtomicUsize::new(0),
                 init_calls: AtomicUsize::new(0),
             }
@@ -968,6 +968,21 @@ mod tests {
 
     #[async_trait]
     impl DataAccelerator for FlakyInitAccelerator {
+        fn partitions_on_executor(
+            &self,
+            source: &dyn data_accelerator_api::AccelerationSource,
+        ) -> bool {
+            self.inner.partitions_on_executor(source)
+        }
+
+        async fn hold_partitions(
+            &self,
+            source: &dyn data_accelerator_api::AccelerationSource,
+            partitions: &[datafusion::prelude::Expr],
+        ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+            self.inner.hold_partitions(source, partitions).await
+        }
+
         fn as_any(&self) -> &dyn Any {
             self
         }
@@ -1079,6 +1094,132 @@ mod tests {
             }
             Ok(())
         }
+    }
+
+    #[tokio::test]
+    async fn accelerator_wrapper_forwards_partition_ownership() {
+        use arrow::array::{Int64Array, RecordBatch};
+        use data_accelerator_api::{AcceleratorEngineRegistry, CayenneRuntimeConfig};
+        use datafusion::prelude::{SessionContext, lit};
+        use runtime_acceleration::testing::TestAccelerationSource;
+        let directory = tempfile::tempdir().expect("directory");
+        let mut app = app::AppBuilder::new("wrapped-partitions")
+            .with_runtime_params(std::collections::HashMap::from([(
+                "cayenne_vnext".into(),
+                "enabled".into(),
+            )]))
+            .build();
+        app.runtime.state = Some(spicepod::component::runtime::RuntimeState {
+            location: url::Url::from_directory_path(directory.path())
+                .expect("location")
+                .to_string(),
+            params: None,
+        });
+        let acceleration = Acceleration {
+            enabled: true,
+            engine: Engine::Cayenne,
+            mode: runtime_acceleration::acceleration::Mode::File,
+            refresh_mode: Some(runtime_acceleration::acceleration::RefreshMode::Full),
+            partition_by: vec![spicepod::partitioning::PartitionedBy {
+                name: "id".into(),
+                expression: "bucket(4, id)".into(),
+            }],
+            params: std::collections::HashMap::from([(
+                "cayenne_metadata_dir".into(),
+                directory.path().join("metadata").display().to_string(),
+            )]),
+            ..Default::default()
+        };
+        let source = TestAccelerationSource::new("wrapped_orders")
+            .with_app(Arc::new(app))
+            .with_acceleration(acceleration.clone());
+        let mut wrapper = FlakyInitAccelerator::new();
+        wrapper.inner = Arc::new(
+            accelerator_cayenne::CayenneAccelerator::from_runtime_config(&CayenneRuntimeConfig {
+                cluster_role: Some(runtime_component::ClusterRole::Executor),
+                ..Default::default()
+            }),
+        );
+        let wrapper = Arc::new(wrapper);
+        assert!(wrapper.partitions_on_executor(&source));
+        wrapper
+            .init(&source)
+            .await
+            .expect("initialize inner Cayenne");
+        let registry = AcceleratorEngineRegistry::new();
+        registry
+            .register_accelerator_engine(
+                Engine::Cayenne,
+                Arc::clone(&wrapper) as Arc<dyn DataAccelerator>,
+            )
+            .await;
+        let ctx = Arc::new(SessionContext::new());
+        ctx.register_udf(datafusion::logical_expr::ScalarUDF::from(
+            runtime_datafusion_udfs::bucket::Bucket::new(),
+        ));
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let table = registry
+            .create_accelerator_table(
+                "wrapped_orders".into(),
+                Arc::clone(&schema),
+                None,
+                &acceleration,
+                source.secrets(),
+                Some(&source),
+                Arc::clone(&ctx),
+            )
+            .await
+            .expect("wrapped table");
+        let partition_expr = ctx
+            .parse_sql_expr(
+                "bucket(4, id)",
+                &datafusion::common::DFSchema::try_from(Arc::clone(&schema)).expect("schema"),
+            )
+            .expect("scheduler expression");
+        let mut assignments = (0..4)
+            .map(|bucket| partition_expr.clone().eq(lit(bucket.to_string())))
+            .collect::<Vec<_>>();
+        assignments.push(partition_expr.is_null());
+        wrapper
+            .hold_partitions(&source, &assignments)
+            .await
+            .expect("forward hold");
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int64Array::from(vec![1]))],
+        )
+        .expect("batch");
+        let input = datafusion::datasource::memory::MemorySourceConfig::try_new_exec(
+            &[vec![batch]],
+            schema,
+            None,
+        )
+        .expect("input");
+        let plan = table
+            .insert_into(
+                &ctx.state(),
+                input,
+                datafusion::logical_expr::dml::InsertOp::Append,
+            )
+            .await
+            .expect("insert");
+        datafusion::physical_plan::collect(plan, ctx.task_ctx())
+            .await
+            .expect("owned partition is writable through wrapper");
+        let plan = table
+            .scan(&ctx.state(), None, &[], None)
+            .await
+            .expect("scan");
+        let batches = datafusion::physical_plan::collect(plan, ctx.task_ctx())
+            .await
+            .expect("rows");
+        assert_eq!(
+            arrow::util::pretty::pretty_format_batches(&batches)
+                .expect("format")
+                .to_string(),
+            "+----+\n| id |\n+----+\n| 1  |\n+----+"
+        );
+        wrapper.release_writer_leases().await;
     }
 
     async fn accelerated_deferred_dataset(

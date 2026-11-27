@@ -469,3 +469,386 @@ async fn a_file_create_move_back_does_not_serve_the_older_copy_in_the_location()
         "file_create starts empty and unloaded, not from the older copy in the location"
     );
 }
+
+async fn cluster_rows(table: &Arc<dyn TableProvider>) -> Vec<(i64, i64)> {
+    use arrow::array::Array;
+    let ctx = SessionContext::new();
+    let plan = table
+        .scan(&ctx.state(), None, &[], None)
+        .await
+        .expect("scan");
+    let batches = collect(plan, ctx.task_ctx()).await.expect("rows");
+    let mut rows = Vec::new();
+    for batch in batches {
+        let ids = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("id");
+        let values = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("v");
+        assert_eq!(ids.null_count(), 0);
+        assert_eq!(values.null_count(), 0);
+        rows.extend((0..batch.num_rows()).map(|row| (ids.value(row), values.value(row))));
+    }
+    rows.sort_unstable();
+    rows
+}
+
+fn cluster_source(base: &Path, mode: Mode, refresh_mode: RefreshMode) -> TestAccelerationSource {
+    let mut source = placed_dataset(base, "cluster_orders", mode);
+    let mut acceleration = source.acceleration().expect("acceleration").clone();
+    acceleration.refresh_mode = Some(refresh_mode);
+    acceleration.partition_by = vec![spicepod::partitioning::PartitionedBy {
+        name: "id".into(),
+        expression: "id".into(),
+    }];
+    source.set_acceleration(acceleration);
+    source
+}
+
+async fn cluster_accelerator(
+    store: &Arc<dyn ObjectStore>,
+    role: runtime_component::ClusterRole,
+    identity: &'static str,
+) -> Arc<CayenneAccelerator> {
+    use cayenne::metastore::object_native::ObjectNativeCatalog;
+    let catalog = ObjectNativeCatalog::open_or_create_at_with_config(
+        Arc::clone(store),
+        StorePath::from("state/cayenne/v1/catalog"),
+        "s3://bucket/state/cayenne/v1",
+        crate::metastore::native_catalog_config(Some(&role), Some(identity)),
+    )
+    .await
+    .expect("cluster catalog")
+    .with_data_store(Arc::clone(store));
+    let accelerator = Arc::new(CayenneAccelerator::from_runtime_config(
+        &data_accelerator_api::CayenneRuntimeConfig {
+            cluster_role: Some(role),
+            ..Default::default()
+        },
+    ));
+    assert!(
+        accelerator.native_catalog.set(Arc::new(catalog)).is_ok(),
+        "catalog installed once"
+    );
+    accelerator
+}
+
+async fn assign_ids(
+    accelerator: &CayenneAccelerator,
+    source: &TestAccelerationSource,
+    table: &Arc<dyn TableProvider>,
+    ids: &[i64],
+) {
+    let assignments = ids
+        .iter()
+        .map(|id| datafusion::prelude::col("id").eq(datafusion::prelude::lit(id.to_string())))
+        .collect::<Vec<_>>();
+    accelerator
+        .hold_partitions(source, &assignments)
+        .await
+        .expect("hold assigned partitions");
+    spice_table::find_concrete::<runtime_table_partition::provider::PartitionTableProvider>(
+        table.as_ref(),
+        spice_table::LayerWalk::Write,
+    )
+    .expect("partitioned executor")
+    .reload_partitions()
+    .await
+    .expect("open assigned partitions");
+}
+
+#[tokio::test]
+async fn cluster_full_and_append_use_partition_logs_and_refuse_nonheld_sql_writes() {
+    use cayenne::metastore::object_native::LogShape;
+    use runtime_component::ClusterRole;
+    for mode in [RefreshMode::Full, RefreshMode::Append] {
+        let base = tempfile::tempdir().expect("directory");
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let source = cluster_source(base.path(), Mode::File, mode);
+        let first = cluster_accelerator(&store, ClusterRole::Executor, "executor-a").await;
+        let (_, table) = start_with(Arc::clone(&first), &source).await;
+        let native = first.native_catalog.get().expect("native catalog");
+        native
+            .ensure_log_shape("cluster_orders", LogShape::Partition)
+            .await
+            .expect("partition-log shape");
+        assert!(
+            first.writer_role(&source).await.is_none(),
+            "partition leases decide writers"
+        );
+        assert_eq!(
+            first.shared_location_id(&source).await.expect("location"),
+            None
+        );
+        assign_ids(&first, &source, &table, &[1, 2]).await;
+        load(&first, &source, &table, 1..3).await;
+        assert_eq!(cluster_rows(&table).await, vec![(1, 10), (2, 20)]);
+        assign_ids(&first, &source, &table, &[1]).await;
+        assert_eq!(row_count(&table).await, 1);
+        let ctx = SessionContext::new();
+        ctx.register_table("orders", Arc::clone(&table))
+            .expect("register SQL target");
+        for sql in [
+            "INSERT INTO orders VALUES (2, 99)",
+            "INSERT INTO orders VALUES (1, 99), (2, 99)",
+            "UPDATE orders SET v = 99 WHERE id = 2",
+            "DELETE FROM orders WHERE id = 2",
+            "UPDATE orders SET id = 2 WHERE id = 1",
+            "UPDATE orders SET v = 99",
+            "DELETE FROM orders",
+        ] {
+            let result = async { ctx.sql(sql).await?.collect().await }.await;
+            let message = result
+                .expect_err("SQL must refuse a partition this executor does not hold")
+                .to_string();
+            assert!(
+                message.contains("Dataset 'cluster_orders'"),
+                "{sql}: {message}"
+            );
+            assert!(
+                message.contains("partition id='v1.i64.v32' is not assigned to this executor"),
+                "{sql}: {message}"
+            );
+        }
+        assert_eq!(cluster_rows(&table).await, vec![(1, 10)]);
+        // Holding both partitions, an UPDATE that would move a row between them is
+        // refused too: UPDATE rewrites rows within their partition.
+        assign_ids(&first, &source, &table, &[1, 2]).await;
+        assert_eq!(cluster_rows(&table).await, vec![(1, 10), (2, 20)]);
+        for sql in [
+            "UPDATE orders SET id = 2 WHERE id = 1",
+            "UPDATE orders SET id = id + 1 WHERE id = 1",
+        ] {
+            let message = async { ctx.sql(sql).await?.collect().await }
+                .await
+                .expect_err("an UPDATE must not move a row to another partition")
+                .to_string();
+            assert!(
+                message.contains(
+                    "Dataset 'cluster_orders' (cayenne) cannot run an UPDATE that changes 'id', because its rows would move to another partition."
+                ),
+                "{sql}: {message}"
+            );
+        }
+        let updated = async {
+            ctx.sql("UPDATE orders SET v = 11 WHERE id = 1")
+                .await?
+                .collect()
+                .await
+        }
+        .await
+        .expect("an UPDATE within a held partition");
+        assert_eq!(
+            arrow::util::pretty::pretty_format_batches(&updated)
+                .expect("format")
+                .to_string(),
+            "+-------+\n| count |\n+-------+\n| 1     |\n+-------+"
+        );
+        assert_eq!(cluster_rows(&table).await, vec![(1, 11), (2, 20)]);
+        first.release_writer_leases().await;
+    }
+}
+
+#[tokio::test]
+async fn cluster_changes_keeps_one_dataset_log_and_one_writer() {
+    use cayenne::metastore::object_native::LogShape;
+    use runtime_component::ClusterRole;
+    let base = tempfile::tempdir().expect("directory");
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let source = cluster_source(base.path(), Mode::File, RefreshMode::Changes);
+    let first = cluster_accelerator(&store, ClusterRole::Executor, "changes-a").await;
+    let (_, first_table) = start_with(Arc::clone(&first), &source).await;
+    let second = cluster_accelerator(&store, ClusterRole::Executor, "changes-b").await;
+    let (_, second_table) = start_with(Arc::clone(&second), &source).await;
+    first
+        .native_catalog
+        .get()
+        .expect("catalog")
+        .ensure_log_shape("cluster_orders", LogShape::Dataset)
+        .await
+        .expect("one dataset log");
+    assert_eq!(
+        *first
+            .writer_role(&source)
+            .await
+            .expect("writer role")
+            .borrow(),
+        true
+    );
+    assert!(
+        !*second
+            .writer_role(&source)
+            .await
+            .expect("replica role")
+            .borrow()
+    );
+    assert!(!first.partitions_on_executor(&source));
+    assert_eq!(
+        first.shared_location_id(&source).await.expect("location"),
+        second.shared_location_id(&source).await.expect("location")
+    );
+    assert_eq!(row_count(&first_table).await, 0);
+    assert_eq!(row_count(&second_table).await, 0);
+    first.release_writer_leases().await;
+    second.release_writer_leases().await;
+}
+
+#[tokio::test]
+async fn cluster_scheduler_opens_read_only_and_never_writes_the_location() {
+    use runtime_component::ClusterRole;
+    let base = tempfile::tempdir().expect("directory");
+    let counted = Arc::new(object_store_sim::crash::CrashStore::new(Arc::new(
+        InMemory::new(),
+    )));
+    use object_store::ObjectStoreExt;
+    let faults = Arc::new(object_store_sim::fault::FaultStore::new(
+        Arc::clone(&counted) as Arc<dyn ObjectStore>,
+    ));
+    let store: Arc<dyn ObjectStore> = Arc::clone(&faults) as Arc<dyn ObjectStore>;
+    let source = cluster_source(base.path(), Mode::File, RefreshMode::Full);
+    let seed = cluster_accelerator(&store, ClusterRole::Executor, "scheduler-seed").await;
+    let (_, seed_table) = start_with(Arc::clone(&seed), &source).await;
+    assign_ids(&seed, &source, &seed_table, &[1]).await;
+    load(&seed, &source, &seed_table, 1..2).await;
+    seed.release_writer_leases().await;
+    drop((seed_table, seed));
+    faults.set_clock_back(std::time::Duration::from_hours(2));
+    store
+        .put(
+            &StorePath::from("state/cayenne/v1/datasets/abandoned/head"),
+            object_store::PutPayload::new(),
+        )
+        .await
+        .expect("old orphan log");
+    faults.set_clock_back(std::time::Duration::ZERO);
+    let before = counted.writes();
+    let before_requests = faults.log().len();
+    let source = cluster_source(base.path(), Mode::FileCreate, RefreshMode::Full);
+    let scheduler = cluster_accelerator(&store, ClusterRole::Scheduler, "scheduler").await;
+    let (_, table) = start_with(Arc::clone(&scheduler), &source).await;
+    assert!(
+        table
+            .downcast_ref::<datafusion::datasource::empty::EmptyTable>()
+            .is_some()
+    );
+    let sidecar = scheduler
+        .sidecar(&source, OpenOption::CreateIfNotExists)
+        .await
+        .expect("read-only sidecar");
+    let error = sidecar
+        .dataset_checkpointer(SnapshotBehavior::Disabled)
+        .await
+        .expect("checkpointer")
+        .checkpoint(&schema(), None)
+        .await
+        .expect_err("scheduler checkpoints are read-only");
+    assert!(
+        error
+            .to_string()
+            .contains("Dataset 'cluster_orders' (cayenne) is read-only on this cluster scheduler"),
+        "{error}"
+    );
+    assert_eq!(
+        scheduler
+            .shared_location_id(&source)
+            .await
+            .expect("location"),
+        None
+    );
+    assert!(scheduler.writer_role(&source).await.is_none());
+    assert_eq!(
+        counted.writes(),
+        before,
+        "scheduler must issue zero store writes"
+    );
+    let partition_requests = faults
+        .log()
+        .into_iter()
+        .skip(before_requests)
+        .filter(|request| request.path.as_ref().contains("/partitions/"))
+        .map(|request| (request.op, request.path))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        partition_requests,
+        vec![],
+        "scheduler must not open partition logs"
+    );
+}
+
+#[tokio::test]
+async fn cluster_file_create_recreates_only_the_first_held_partitions() {
+    use runtime_component::ClusterRole;
+    let base = tempfile::tempdir().expect("directory");
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let source = cluster_source(base.path(), Mode::File, RefreshMode::Full);
+    let first = cluster_accelerator(&store, ClusterRole::Executor, "create-a").await;
+    let (_, table) = start_with(Arc::clone(&first), &source).await;
+    assign_ids(&first, &source, &table, &[1, 2]).await;
+    load(&first, &source, &table, 1..3).await;
+    let log = first
+        .native_catalog
+        .get()
+        .expect("catalog")
+        .dataset_log("cluster_orders");
+    first.release_writer_leases().await;
+    drop((table, first));
+    let recreate = cluster_source(base.path(), Mode::FileCreate, RefreshMode::Full);
+    let second = cluster_accelerator(&store, ClusterRole::Executor, "create-b").await;
+    let (_, table) = start_with(Arc::clone(&second), &recreate).await;
+    assign_ids(&second, &recreate, &table, &[1]).await;
+    assert_eq!(
+        row_count(&table).await,
+        0,
+        "the first held partition is recreated"
+    );
+    assert_eq!(
+        second
+            .native_catalog
+            .get()
+            .expect("catalog")
+            .dataset_log("cluster_orders"),
+        log,
+        "shared dataset log survives file_create"
+    );
+    assign_ids(&second, &recreate, &table, &[1, 2]).await;
+    assert_eq!(
+        row_count(&table).await,
+        1,
+        "a partition gained after the first hold keeps its rows"
+    );
+    assert_eq!(cluster_rows(&table).await, vec![(2, 20)]);
+    assign_ids(&second, &recreate, &table, &[1, 2]).await;
+    assert_eq!(
+        row_count(&table).await,
+        1,
+        "repeated assignments do not recreate again"
+    );
+    second.release_writer_leases().await;
+}
+
+#[tokio::test]
+async fn cluster_two_executors_checkpoint_their_own_partitions() {
+    use runtime_component::ClusterRole;
+    let base = tempfile::tempdir().expect("directory");
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let source = cluster_source(base.path(), Mode::File, RefreshMode::Full);
+    let first = cluster_accelerator(&store, ClusterRole::Executor, "checkpoint-a").await;
+    let (_, first_table) = start_with(Arc::clone(&first), &source).await;
+    assign_ids(&first, &source, &first_table, &[1]).await;
+    load(&first, &source, &first_table, 1..2).await;
+    let second = cluster_accelerator(&store, ClusterRole::Executor, "checkpoint-b").await;
+    let (_, second_table) = start_with(Arc::clone(&second), &source).await;
+    assign_ids(&second, &source, &second_table, &[2]).await;
+    load(&second, &source, &second_table, 2..3).await;
+    assert_eq!(cluster_rows(&first_table).await, vec![(1, 10)]);
+    assert_eq!(cluster_rows(&second_table).await, vec![(2, 20)]);
+    assert!(marked_loaded(&first, &source).await);
+    assert!(marked_loaded(&second, &source).await);
+    first.release_writer_leases().await;
+    second.release_writer_leases().await;
+}

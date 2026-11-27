@@ -372,11 +372,23 @@ impl AcceleratedTableBuilderError {
     }
 }
 
+/// Takes storage ownership and opens assigned partitions before a refresh changes scope.
+/// The caller must avoid retaining its owning runtime in this callback.
+pub type PartitionAssignmentUpdater = Arc<
+    dyn Fn(Vec<Expr>) -> futures::future::BoxFuture<'static, DataFusionResult<()>> + Send + Sync,
+>;
+
 // An accelerated table consists of a federated table and a local accelerator.
 //
 // The accelerator must support inserts.
 // AcceleratedTable::new returns an instance of the table and a oneshot receiver that will be triggered when the table is ready, right after the initial data refresh finishes.
 pub struct AcceleratedTable {
+    /// The partitions a cluster executor serves of a `changes` dataset another executor
+    /// writes in full; scans are filtered to them.
+    served_partitions: Option<parking_lot::RwLock<Vec<Expr>>>,
+    /// Moves storage ownership to a new partition assignment before its refresh.
+    partition_assignment: Option<PartitionAssignmentUpdater>,
+
     dataset_name: TableReference,
     accelerator: Arc<dyn TableProvider>,
     change_sink: Option<runtime_acceleration::change_sink::ChangeSink>,
@@ -571,6 +583,9 @@ async fn wait_for_writer_load(
         tokio::time::sleep(SHARED_LOAD_POLL).await;
     }
     refresher.set_initial_load_completed(true);
+    if let Some(completion) = refresher.refresh_completion() {
+        completion.record(completion.issue());
+    }
     runtime_status.update_dataset(&dataset_name, status::ComponentStatus::Ready);
 }
 
@@ -645,6 +660,9 @@ pub enum ScanReadiness {
 
 #[expect(clippy::struct_excessive_bools)]
 pub struct Builder {
+    served_partitions: Option<Vec<Expr>>,
+    partition_assignment: Option<PartitionAssignmentUpdater>,
+
     runtime_status: Arc<status::RuntimeStatus>,
     dataset_name: TableReference,
     federated: Arc<FederatedTable>,
@@ -735,6 +753,8 @@ impl Builder {
             federated_source,
             accelerator,
             change_sink_engine: None,
+            partition_assignment: None,
+            served_partitions: None,
             cache_memory_pool: None,
             refresh,
             retention: None,
@@ -790,6 +810,22 @@ impl Builder {
     /// storage column from users.
     pub fn user_facing_schema(&mut self, schema: SchemaRef) -> &mut Self {
         self.user_facing_schema = Some(schema);
+        self
+    }
+
+    /// Scope executor reads while the shared changes writer ingests every partition.
+    pub fn served_partitions(&mut self, filters: Vec<Expr>) -> &mut Self {
+        self.served_partitions = Some(if filters.is_empty() {
+            vec![datafusion_expr::lit(false)]
+        } else {
+            filters
+        });
+        self
+    }
+
+    /// Bind assignment-driven ownership to the engine that stores this dataset.
+    pub fn partition_assignment(&mut self, updater: PartitionAssignmentUpdater) -> &mut Self {
+        self.partition_assignment = Some(updater);
         self
     }
 
@@ -1769,6 +1805,8 @@ impl Builder {
         }
 
         let table = AcceleratedTable {
+            served_partitions: self.served_partitions.map(parking_lot::RwLock::new),
+            partition_assignment: self.partition_assignment,
             dataset_name: self.dataset_name,
             accelerator: self.accelerator,
             change_sink,
@@ -2306,6 +2344,17 @@ impl AcceleratedTable {
         &self,
         filters: Option<Vec<datafusion_expr::Expr>>,
     ) -> Result<()> {
+        if let Some(served) = &self.served_partitions {
+            *served.write() = filters
+                .filter(|filters| !filters.is_empty())
+                .unwrap_or_else(|| vec![datafusion_expr::lit(false)]);
+            return Ok(());
+        }
+        if let Some(update) = &self.partition_assignment {
+            update(filters.clone().unwrap_or_default())
+                .await
+                .map_err(|source| Error::FailedToWriteData { source })?;
+        }
         if let Some(scope) = &self.partition_scope {
             scope.set(
                 filters
@@ -2330,6 +2379,12 @@ impl AcceleratedTable {
         }
         refresh.owe_reload();
         Ok(())
+    }
+
+    /// Whether assignments change only this shared changes replica's read scope.
+    #[must_use]
+    pub fn has_shared_partition_reads(&self) -> bool {
+        self.served_partitions.is_some()
     }
 
     /// Returns the subset of filters that the accelerator does not fully support
@@ -2435,6 +2490,71 @@ impl AcceleratedTable {
         limit: Option<usize>,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
         let is_caching_mode = self.refresh_mode == RefreshMode::Caching;
+        if let Some(served) = &self.served_partitions {
+            let served = served.read().clone();
+            let mut scoped =
+                util::expr::coerce_and_simplify_exprs(served, &self.accelerator.schema())?;
+            scoped.extend_from_slice(filters);
+            let provider = match self.scan_readiness() {
+                ScanReadiness::Accelerated => Arc::clone(&self.accelerator),
+                ScanReadiness::NotReady => return Err(self.acceleration_not_ready_error()),
+                ScanReadiness::Scheduler | ScanReadiness::ReadyStateFallback => {
+                    self.federated.table_provider().await
+                }
+            };
+            // Scan the requested columns and those the read scope filters on; the
+            // scope's columns are projected away after the filter.
+            let table_schema = provider.schema();
+            let scan_projection = projection.map(|projection| {
+                let mut columns = projection
+                    .iter()
+                    .copied()
+                    .collect::<std::collections::BTreeSet<_>>();
+                for filter in &scoped {
+                    for column in filter.column_refs() {
+                        if let Ok(index) = table_schema.index_of(&column.name) {
+                            columns.insert(index);
+                        }
+                    }
+                }
+                columns.into_iter().collect::<Vec<_>>()
+            });
+            let input = provider
+                .scan(state, scan_projection.as_ref(), &scoped, None)
+                .await?;
+            let mut input = wrap_with_filter(input, state, &scoped)?;
+            if let Some(projection) = projection {
+                let schema = input.schema();
+                let expressions = projection
+                    .iter()
+                    .map(|index| {
+                        let name = table_schema.field(*index).name();
+                        Ok((
+                            Arc::new(datafusion::physical_expr::expressions::Column::new(
+                                name,
+                                schema.index_of(name)?,
+                            ))
+                                as Arc<dyn datafusion::physical_expr::PhysicalExpr>,
+                            name.clone(),
+                        ))
+                    })
+                    .collect::<DataFusionResult<Vec<_>>>()?;
+                input = Arc::new(
+                    datafusion::physical_plan::projection::ProjectionExec::try_new(
+                        expressions,
+                        input,
+                    )?,
+                );
+            }
+            if let Some(limit) = limit {
+                input = Arc::new(datafusion::physical_plan::limit::GlobalLimitExec::new(
+                    input,
+                    0,
+                    Some(limit),
+                ));
+            }
+            return Ok(input);
+        }
 
         match self.scan_readiness() {
             ScanReadiness::Accelerated => {}
@@ -4293,6 +4413,85 @@ mod tests {
                 .expect("the insert runs");
             assert_eq!(accelerator_row_count(&accelerator).await, 3, "{case}");
         }
+    }
+
+    /// A `changes` executor that follows the shared writer reads only its assigned
+    /// partitions, and a reassignment moves that scope without a reload.
+    #[tokio::test]
+    async fn shared_changes_reads_only_the_assigned_partitions() {
+        use arrow::array::{Int64Array, RecordBatch};
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("v", DataType::Int64, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2, 3])),
+                Arc::new(Int64Array::from(vec![10, 20, 30])),
+            ],
+        )
+        .expect("batch");
+        let accelerator = Arc::new(
+            data_components::arrow::write::MemTable::try_new(schema, vec![vec![batch]])
+                .expect("shared rows"),
+        ) as Arc<dyn TableProvider>;
+        let mut builder = Builder::new(
+            status::RuntimeStatus::new(),
+            TableReference::bare("shared_orders"),
+            Arc::new(FederatedTable::new_unchecked(Arc::clone(&accelerator))),
+            "mem_table".into(),
+            Arc::clone(&accelerator),
+            refresh::Refresh::new(RefreshMode::Disabled),
+            Handle::current(),
+        );
+        builder.served_partitions(vec![col("id").eq(lit("1")).or(col("id").eq(lit("3")))]);
+        let table = builder.build().await.expect("executor read scope");
+        table.refresher().set_initial_load_completed(true);
+        let ctx = SessionContext::new();
+        let projection = vec![1];
+        let plan = table
+            .scan_plan(&accelerator, &ctx.state(), Some(&projection), &[], None)
+            .await
+            .expect("scoped projected scan");
+        let rows = datafusion::physical_plan::collect(plan, ctx.task_ctx())
+            .await
+            .expect("rows");
+        assert_eq!(
+            arrow::util::pretty::pretty_format_batches(&rows)
+                .expect("format")
+                .to_string(),
+            "+----+\n| v  |\n+----+\n| 10 |\n| 30 |\n+----+"
+        );
+        table
+            .update_partition_filters(Some(vec![]))
+            .await
+            .expect("lose all assignments");
+        let plan = table
+            .scan_plan(&accelerator, &ctx.state(), None, &[], None)
+            .await
+            .expect("empty scope");
+        let rows = datafusion::physical_plan::collect(plan, ctx.task_ctx())
+            .await
+            .expect("rows");
+        assert_eq!(rows.iter().map(RecordBatch::num_rows).sum::<usize>(), 0);
+        table
+            .update_partition_filters(Some(vec![col("id").eq(lit("2"))]))
+            .await
+            .expect("gain another assignment");
+        let plan = table
+            .scan_plan(&accelerator, &ctx.state(), Some(&projection), &[], None)
+            .await
+            .expect("new scope");
+        let rows = datafusion::physical_plan::collect(plan, ctx.task_ctx())
+            .await
+            .expect("rows");
+        assert_eq!(
+            arrow::util::pretty::pretty_format_batches(&rows)
+                .expect("format")
+                .to_string(),
+            "+----+\n| v  |\n+----+\n| 20 |\n+----+"
+        );
     }
 
     /// The ids an `on_zero_results: use_source` table returns for `id = wanted` when its

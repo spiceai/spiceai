@@ -580,6 +580,20 @@ pub type WriterRole = tokio::sync::watch::Receiver<bool>;
 pub trait DataAccelerator: Send + Sync {
     fn as_any(&self) -> &dyn Any;
 
+    /// Whether cluster executors retain this dataset's physical partitioning.
+    /// Decorators must forward this capability to the wrapped accelerator.
+    fn partitions_on_executor(&self, source: &dyn AccelerationSource) -> bool;
+
+    /// Take the assigned partitions before changing refresh filters or starting a load.
+    /// Decorators must forward this operation to the wrapped accelerator.
+    /// # Errors
+    /// Returns an error when an assigned partition cannot be acquired.
+    async fn hold_partitions(
+        &self,
+        source: &dyn AccelerationSource,
+        partitions: &[datafusion::prelude::Expr],
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>>;
+
     /// Binds engine-specific change capabilities to the composed write target.
     /// Wrappers must preserve every write transformation. The caller supplies
     /// a default provider-backed sink when the engine provides no binding.

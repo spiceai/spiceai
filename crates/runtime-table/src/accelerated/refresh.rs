@@ -430,6 +430,12 @@ impl Refresh {
         self
     }
 
+    /// Requires the first refresh to load every assigned partition in full, as
+    /// [`Self::owe_reload`] does, before an append resumes incrementally.
+    pub fn require_partition_reload(&mut self) {
+        self.owe_reload();
+    }
+
     /// Records that the acceleration must be loaded again in full: its partition filters
     /// changed, so it lacks the rows of newly assigned partitions and still holds those of
     /// removed ones. A refresh that skips an unchanged source, or an append that reads only

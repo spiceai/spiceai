@@ -109,6 +109,21 @@ pub(crate) fn enable_hash_index_for_primary_key_or_indexes(cmd: &mut CreateExter
 
 #[async_trait]
 impl DataAccelerator for ArrowAccelerator {
+    fn partitions_on_executor(
+        &self,
+        _source: &dyn data_accelerator_api::AccelerationSource,
+    ) -> bool {
+        false
+    }
+
+    async fn hold_partitions(
+        &self,
+        _source: &dyn data_accelerator_api::AccelerationSource,
+        _partitions: &[datafusion::prelude::Expr],
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        Ok(())
+    }
+
     async fn writer_role(
         &self,
         _source: &dyn data_accelerator_api::AccelerationSource,

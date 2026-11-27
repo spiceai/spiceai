@@ -131,6 +131,32 @@ async fn is_turso_metastore(db_path: &Path) -> bool {
     header[FILE_FORMAT_VERSION_OFFSET..] == MVCC_FILE_FORMAT_VERSION
 }
 
+pub(super) fn native_catalog_config(
+    cluster_role: Option<&runtime_component::ClusterRole>,
+    identity: Option<&'static str>,
+) -> cayenne::metastore::object_native::NativeCatalogConfig {
+    use cayenne::metastore::object_native::{Access, LeaseSettings, NativeCatalogConfig};
+    NativeCatalogConfig {
+        access: if matches!(
+            cluster_role,
+            Some(runtime_component::ClusterRole::Scheduler)
+        ) {
+            Access::Replica
+        } else {
+            Access::Leased(LeaseSettings {
+                identity,
+                ..Default::default()
+            })
+        },
+        balance_writers: cluster_role.is_none(),
+        load_partition_logs: !matches!(
+            cluster_role,
+            Some(runtime_component::ClusterRole::Scheduler)
+        ),
+        ..Default::default()
+    }
+}
+
 impl CayenneAccelerator {
     /// Get or create the shared in-memory (`memdb`) catalog for `mode: memory`
     /// tables. The DSN uses `SQLite`'s `memdb` VFS keyed by this accelerator's
@@ -291,8 +317,7 @@ impl CayenneAccelerator {
     /// object-native metastore is left as it is. With the flag on, a new dataset goes
     /// to the object-native metastore and one already on SQLite is an error naming
     /// the dataset and the fix, except under `mode: file_create`, which recreates it
-    /// from its source in the object-native metastore. Every dataset of a cluster
-    /// scheduler or executor stays on SQLite under the flag.
+    /// from its source in the object-native metastore.
     pub(super) async fn metastore_type_for(
         &self,
         source: &dyn AccelerationSource,
@@ -303,12 +328,7 @@ impl CayenneAccelerator {
             return Ok(Metastore::Sqlite);
         }
         let requested = Self::vnext_enabled(source)?;
-        // A cluster scheduler or executor keeps SQLite under the flag. The
-        // executors of a cluster share `runtime.state.location`, while the
-        // object-native metastore allows one writer per dataset log, so each
-        // executor would fence the others' commits.
-        let clustered = self.cluster_role.is_some();
-        let vnext = requested && !clustered;
+        let vnext = requested;
         let recreated = source
             .acceleration()
             .is_some_and(|acceleration| acceleration.mode == Mode::FileCreate);
@@ -340,9 +360,6 @@ impl CayenneAccelerator {
         // Without the flag, an instance that never used the object-native metastore
         // keeps SQLite after one local check.
         if !vnext && !in_native {
-            if requested {
-                self.vnext_notice(&table_name, "uses the SQLite Cayenne metastore although `runtime.params.cayenne_vnext` is enabled, because the new metastore does not support cluster mode yet.");
-            }
             return Ok(Metastore::Sqlite);
         }
         let in_sqlite = path_exists(format!("{metadata_dir}/cayenne.db")).await
@@ -364,14 +381,6 @@ impl CayenneAccelerator {
         }
         if in_native {
             ensure!(
-                !clustered || recreated,
-                InvalidConfigurationSnafu {
-                    detail: Arc::from(format!(
-                        "Dataset '{table_name}' is accelerated in the object-native Cayenne metastore, which does not support cluster mode yet. Run it outside a cluster to keep serving it, or start it once with `acceleration.mode: file_create` to reload it from its source into the SQLite metastore."
-                    )),
-                }
-            );
-            ensure!(
                 vnext || recreated,
                 InvalidConfigurationSnafu {
                     detail: Arc::from(format!(
@@ -380,17 +389,19 @@ impl CayenneAccelerator {
                 }
             );
         }
+        if in_native
+            && vnext
+            && let Some(native) = self.native_catalog.get()
+        {
+            native
+                .ensure_log_shape(&table_name, self.requested_log_shape(source))
+                .await
+                .boxed()
+                .context(AccelerationInitializationFailedSnafu)?;
+        }
         // `mode: file_create` with the flag disabled drops the object-native copy
         // and recreates the table, which then lands in SQLite.
         Ok(Metastore::ObjectNative)
-    }
-
-    fn vnext_notice(&self, dataset: &str, outcome: &str) {
-        if self.vnext_notices.lock().insert(dataset.to_string()) {
-            // The accelerator crate's own target is below the default log level;
-            // this line is for the operator, like the auto-tuned config line.
-            tracing::info!(target: "spiced::acceleration::cayenne", "Dataset '{dataset}' {outcome}");
-        }
     }
 
     async fn catalog_holds(
@@ -421,9 +432,13 @@ impl CayenneAccelerator {
     ) -> Result<OpenedCatalog> {
         match metastore_type {
             Metastore::ObjectNative => {
-                let native =
-                    Self::init_object_native_catalog(&self.native_catalog, metadata_dir, source)
-                        .await?;
+                let native = Self::init_object_native_catalog(
+                    &self.native_catalog,
+                    metadata_dir,
+                    source,
+                    self.cluster_role.as_ref(),
+                )
+                .await?;
                 Ok(OpenedCatalog {
                     catalog: Arc::clone(&native) as Arc<dyn cayenne::MetadataCatalog>,
                     native: Some(native),
@@ -499,6 +514,7 @@ impl CayenneAccelerator {
         cell: &OnceCell<Arc<cayenne::metastore::object_native::ObjectNativeCatalog>>,
         metadata_dir: &str,
         source: &dyn AccelerationSource,
+        cluster_role: Option<&runtime_component::ClusterRole>,
     ) -> Result<Arc<cayenne::metastore::object_native::ObjectNativeCatalog>> {
         let app = source.app();
         let location = effective_state_location(&app)?;
@@ -527,12 +543,7 @@ impl CayenneAccelerator {
                 // Instances on one location share its accelerations: a writer
                 // lease on each dataset decides which instance writes it, and
                 // the others serve it as replicas until it lapses.
-                let config = cayenne::metastore::object_native::NativeCatalogConfig {
-                    access: cayenne::metastore::object_native::Access::Leased(
-                        cayenne::metastore::object_native::LeaseSettings::default(),
-                    ),
-                    ..cayenne::metastore::object_native::NativeCatalogConfig::default()
-                };
+                let config = native_catalog_config(cluster_role, None);
                 // Datasets that share a change source's consumer are written
                 // by one instance together, so a consumer is never split.
                 let mut groups = cayenne::metastore::object_native::WriteUnits::default();
@@ -646,6 +657,23 @@ impl CayenneAccelerator {
         use datafusion_table_providers::sqlite::SqliteTableProviderFactory;
 
         if metastore_type == Metastore::ObjectNative {
+            let scheduler = matches!(
+                self.cluster_role,
+                Some(runtime_component::ClusterRole::Scheduler)
+            );
+            if scheduler
+                && !self
+                    .existing_native_catalog_holds(metadata_dir, source, &source.name().to_string())
+                    .await
+                    .map_err(|source| CheckpointError::Store {
+                        source: Box::new(source),
+                    })?
+            {
+                return Ok(Arc::new(native_sidecar::NativeSidecar::read_only(
+                    None,
+                    source.name().to_string(),
+                )));
+            }
             // The catalog in the state location is checked when it is opened.
             let opened = self
                 .get_or_create_catalog(metadata_dir, metastore_type, source)
@@ -662,10 +690,12 @@ impl CayenneAccelerator {
                     .into(),
                 });
             };
-            return Ok(Arc::new(native_sidecar::NativeSidecar::new(
-                native,
-                source.name().to_string(),
-            )));
+            return Ok(Arc::new(if scheduler {
+                native_sidecar::NativeSidecar::read_only(Some(native), source.name().to_string())
+            } else {
+                native_sidecar::NativeSidecar::new(native, source.name().to_string())
+                    .with_partition_logs(self.partitions_on_executor(source))
+            }));
         }
 
         let metadata_db_path = format!("{metadata_dir}/{METASTORE_DB_FILE}");
@@ -831,7 +861,7 @@ impl CayenneAccelerator {
             // With the flag off, only an instance that has opened the object-native
             // catalog (its local marker) asks the state location; any other flag-off
             // dataset is decided by one local check and never reads the location.
-            let vnext = Self::vnext_enabled(source)? && self.cluster_role.is_none();
+            let vnext = Self::vnext_enabled(source)?;
             if !vnext && !path_exists(native_marker_dir(metadata_dir)).await {
                 return Ok(false);
             }

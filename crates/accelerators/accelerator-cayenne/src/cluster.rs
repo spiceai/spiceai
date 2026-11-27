@@ -1,0 +1,184 @@
+/*
+Copyright 2024-2026 The Spice.ai OSS Authors
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+     https://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+//! Cluster assignments select the logs an executor may write.
+
+use std::sync::Arc;
+
+use cayenne::metastore::object_native::LogShape;
+use data_accelerator_api::{AccelerationSource, DataAccelerator};
+use datafusion::{
+    common::{
+        DFSchema, ScalarValue,
+        tree_node::{TreeNode, TreeNodeRecursion},
+    },
+    logical_expr::{ExprSchemable, Operator},
+    prelude::Expr,
+};
+use runtime_acceleration::acceleration::RefreshMode;
+use runtime_component::ClusterRole;
+use runtime_table_partition::{
+    creator::filename::encode_key, expression::partition_by_expressions,
+};
+
+use crate::CayenneAccelerator;
+
+impl CayenneAccelerator {
+    pub(super) fn cluster_partition_logs(&self, source: &dyn AccelerationSource) -> bool {
+        matches!(
+            self.cluster_role,
+            Some(ClusterRole::Executor | ClusterRole::Scheduler)
+        ) && source.is_file_accelerated()
+            && Self::vnext_enabled(source).is_ok_and(|enabled| enabled)
+            && source.acceleration().is_some_and(|acceleration| {
+                !acceleration.partition_by.is_empty()
+                    && matches!(
+                        runtime_acceleration::acceleration_source::resolved_refresh_mode(
+                            source,
+                            acceleration
+                        ),
+                        RefreshMode::Full | RefreshMode::Append
+                    )
+            })
+    }
+
+    pub(super) fn requested_log_shape(&self, source: &dyn AccelerationSource) -> LogShape {
+        if self.cluster_partition_logs(source) {
+            LogShape::Partition
+        } else {
+            LogShape::Dataset
+        }
+    }
+
+    pub(super) async fn hold_cluster_partitions(
+        &self,
+        source: &dyn AccelerationSource,
+        partitions: &[Expr],
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        if !self.partitions_on_executor(source) {
+            return Ok(());
+        }
+        let catalog = self.catalog_for_source(source).await?;
+        let Some(native) = catalog
+            .as_any()
+            .downcast_ref::<cayenne::metastore::object_native::ObjectNativeCatalog>()
+        else {
+            return Ok(());
+        };
+        let table = catalog.get_table(&source.name().to_string()).await?;
+        let schema = DFSchema::try_from(Arc::clone(&table.schema))?;
+        if partitions.is_empty()
+            || partitions
+                .iter()
+                .all(|partition| *partition == datafusion::logical_expr::lit(false))
+        {
+            native
+                .hold_partitions(&source.name().to_string(), &[])
+                .await?;
+            return Ok(());
+        }
+        let ctx = util::session_state::session_context();
+        // Assignments carry the same bound scalar functions used by the scheduler,
+        // including Spice partition functions such as bucket.
+        for partition in partitions {
+            partition.apply(|expression| {
+                if let Expr::ScalarFunction(function) = expression {
+                    ctx.register_udf(function.func.as_ref().clone());
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })?;
+        }
+        let partitions =
+            util::expr::coerce_and_simplify_exprs(partitions.iter().cloned(), &table.schema)?;
+        let Some(acceleration) = source.acceleration() else {
+            return Ok(());
+        };
+        let partition_by = partition_by_expressions(&acceleration.partition_by, &ctx, &schema)?;
+        let mut assigned = Vec::new();
+        for expression in &partitions {
+            // Refresh filters may combine assignments with OR. FALSE denotes no assignment.
+            let mut pending = vec![expression];
+            while let Some(expression) = pending.pop() {
+                if let Expr::BinaryExpr(binary) = expression
+                    && binary.op == Operator::Or
+                {
+                    pending.push(binary.left.as_ref());
+                    pending.push(binary.right.as_ref());
+                    continue;
+                }
+                if *expression == datafusion::logical_expr::lit(false) {
+                    continue;
+                }
+                let mut values = Vec::with_capacity(partition_by.len());
+                for partition in &partition_by {
+                    let value =
+                        assignment_value(expression, &partition.expression).ok_or_else(|| {
+                            datafusion::error::DataFusionError::Plan(assignment_refusal(
+                                &source.name().to_string(),
+                                expression,
+                                &partition.expression,
+                            ))
+                        })?;
+                    let data_type = partition.expression.get_type(&schema)?;
+                    values.push(encode_key(&value.cast_to(&data_type)?)?);
+                }
+                assigned.push(values);
+            }
+        }
+        native
+            .hold_partitions(&source.name().to_string(), &assigned)
+            .await?;
+        Ok(())
+    }
+}
+
+fn assignment_value(expression: &Expr, partition: &Expr) -> Option<ScalarValue> {
+    match expression {
+        Expr::BinaryExpr(binary) if binary.op == Operator::And => {
+            assignment_value(&binary.left, partition)
+                .or_else(|| assignment_value(&binary.right, partition))
+        }
+        Expr::BinaryExpr(binary) if binary.op == Operator::Eq => {
+            match (binary.left.as_ref(), binary.right.as_ref()) {
+                (left, Expr::Literal(value, _)) if left == partition => Some(value.clone()),
+                (Expr::Literal(value, _), right) if right == partition => Some(value.clone()),
+                _ => None,
+            }
+        }
+        Expr::IsNull(inner) if inner.as_ref() == partition => Some(ScalarValue::Null),
+        _ => None,
+    }
+}
+
+fn assignment_refusal(dataset: &str, assignment: &Expr, partition: &Expr) -> String {
+    format!(
+        "Dataset '{dataset}' (cayenne) cannot load partition assignment '{assignment}' because it does not specify '{partition}'. Give the dataset the same `partition_by` on the scheduler and on every executor. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use datafusion::prelude::{col, lit};
+
+    #[test]
+    fn partition_assignment_refusal_names_the_dataset_and_fix() {
+        assert_eq!(
+            assignment_refusal("orders", &col("region").eq(lit("us")), &col("day")),
+            r#"Dataset 'orders' (cayenne) cannot load partition assignment 'region = Utf8("us")' because it does not specify 'day'. Give the dataset the same `partition_by` on the scheduler and on every executor. See: https://spiceai.org/docs/components/data-accelerators/cayenne"#
+        );
+    }
+}

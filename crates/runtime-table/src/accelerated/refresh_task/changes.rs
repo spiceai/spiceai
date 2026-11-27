@@ -6125,6 +6125,14 @@ mod tests {
 
     #[async_trait]
     impl PartitionCreator for MemPartitionCreator {
+        async fn validate_mutation(
+            &self,
+            _filters: &[datafusion::prelude::Expr],
+            _assignments: &[(String, datafusion::prelude::Expr)],
+        ) -> Result<(), datafusion::error::DataFusionError> {
+            Ok(())
+        }
+
         fn accepts_direct_partition_writes(&self) -> bool {
             self.direct_writes
         }

@@ -219,6 +219,15 @@ async fn get_or_create_partition_provider(
     partitions: &Arc<tokio::sync::RwLock<HashMap<CompositePartitionKey, Partition>>>,
     partition_values: Vec<ScalarValue>,
 ) -> Result<Arc<dyn datafusion::catalog::TableProvider>, DataFusionError> {
+    if let Some(cayenne) = creator
+        .as_ref()
+        .as_any()
+        .downcast_ref::<cayenne::CayennePartitionCreator>()
+    {
+        cayenne
+            .ensure_partition_held(&partition_values)
+            .map_err(|source| DataFusionError::External(Box::new(source)))?;
+    }
     let partition_key = encode_composite_key(&partition_values)
         .map_err(|e| DataFusionError::Execution(format!("Failed to encode partition key: {e}")))?;
 

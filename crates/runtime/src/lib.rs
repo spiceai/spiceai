@@ -1391,7 +1391,7 @@ impl Runtime {
                 })?;
             tracing::info!("Updated partition assignments for {table}");
             self.datafusion()
-                .refresh_table(&table_ref, None)
+                .refresh_partition_assignment(&table_ref)
                 .await
                 .map_err(|source| Error::UnableToUpdateClusterPartitionFilters {
                     table: table_name.clone(),

@@ -47,7 +47,7 @@ use datafusion::{
     },
     prelude::Expr,
 };
-use pruning::prune_partition;
+pub use pruning::prune_partition;
 use snafu::prelude::*;
 use tokio::sync::RwLock;
 use util::format_datafusion_error;
@@ -333,6 +333,23 @@ impl PartitionTableProvider {
             .collect()
     }
 
+    /// Replace the served partitions after the engine has changed its held assignments.
+    ///
+    /// # Errors
+    /// Returns an error if an assigned partition cannot be opened.
+    pub async fn reload_partitions(&self) -> Result<(), Error> {
+        let _write = self.write_coordinator.lock().await;
+        let replacement = Self::new(
+            Arc::clone(&self.creator),
+            self.partition_by.clone(),
+            Arc::clone(&self.schema),
+        )
+        .await?;
+        let partitions = replacement.partitions.read().await.clone();
+        *self.partitions.write().await = partitions;
+        Ok(())
+    }
+
     /// Collects all partition column references from all partition expressions.
     fn all_partition_columns(&self) -> std::collections::HashSet<&datafusion::common::Column> {
         self.partition_by
@@ -603,6 +620,9 @@ impl TableProvider for PartitionTableProvider {
         assignments: Vec<(String, Expr)>,
         filters: Vec<Expr>,
     ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
+        self.creator
+            .validate_mutation(&filters, &assignments)
+            .await?;
         let session_state = state
             .as_any()
             .downcast_ref::<SessionState>()
@@ -633,6 +653,7 @@ impl TableProvider for PartitionTableProvider {
         state: &dyn Session,
         filters: Vec<Expr>,
     ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
+        self.creator.validate_mutation(&filters, &[]).await?;
         let session_state = state
             .as_any()
             .downcast_ref::<SessionState>()
@@ -1088,6 +1109,14 @@ mod tests {
 
     #[async_trait]
     impl PartitionCreator for MockCreator {
+        async fn validate_mutation(
+            &self,
+            _filters: &[datafusion::prelude::Expr],
+            _assignments: &[(String, datafusion::prelude::Expr)],
+        ) -> Result<(), datafusion::error::DataFusionError> {
+            Ok(())
+        }
+
         async fn create_partition(
             &self,
             _partition_values: Vec<ScalarValue>,
