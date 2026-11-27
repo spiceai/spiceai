@@ -5440,7 +5440,7 @@ impl DataFusion {
             let storage = Arc::clone(&accelerated_table_provider);
             accelerated_table_builder.partition_assignment(Arc::new(move |partitions| {
                 let engine = Arc::clone(&engine);
-                let runtime = runtime.clone();
+                let runtime = std::sync::Weak::clone(&runtime);
                 let spec = spec.clone();
                 let app = Arc::clone(&app);
                 let storage = Arc::clone(&storage);

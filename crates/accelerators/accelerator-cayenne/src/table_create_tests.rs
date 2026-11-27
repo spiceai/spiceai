@@ -672,13 +672,12 @@ async fn cluster_changes_keeps_one_dataset_log_and_one_writer() {
         .ensure_log_shape("cluster_orders", LogShape::Dataset)
         .await
         .expect("one dataset log");
-    assert_eq!(
+    assert!(
         *first
             .writer_role(&source)
             .await
             .expect("writer role")
-            .borrow(),
-        true
+            .borrow()
     );
     assert!(
         !*second
@@ -700,12 +699,12 @@ async fn cluster_changes_keeps_one_dataset_log_and_one_writer() {
 
 #[tokio::test]
 async fn cluster_scheduler_opens_read_only_and_never_writes_the_location() {
+    use object_store::ObjectStoreExt;
     use runtime_component::ClusterRole;
     let base = tempfile::tempdir().expect("directory");
     let counted = Arc::new(object_store_sim::crash::CrashStore::new(Arc::new(
         InMemory::new(),
     )));
-    use object_store::ObjectStoreExt;
     let faults = Arc::new(object_store_sim::fault::FaultStore::new(
         Arc::clone(&counted) as Arc<dyn ObjectStore>,
     ));

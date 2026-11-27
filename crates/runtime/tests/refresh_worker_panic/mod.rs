@@ -209,10 +209,11 @@ async fn refresh_worker_recovers_from_panic() -> Result<(), String> {
         .await
         .map_err(|e| e.to_string())?;
 
-    let (second_id, second_result, _) = timeout(Duration::from_secs(10), on_refresh_complete.recv())
-        .await
-        .map_err(|_| "timed out waiting for successful refresh".to_string())?
-        .ok_or_else(|| "refresh worker channel closed unexpectedly".to_string())?;
+    let (second_id, second_result, _) =
+        timeout(Duration::from_secs(10), on_refresh_complete.recv())
+            .await
+            .map_err(|_| "timed out waiting for successful refresh".to_string())?
+            .ok_or_else(|| "refresh worker channel closed unexpectedly".to_string())?;
 
     assert_eq!(
         second_id, SUCCEEDING_REQUEST,
