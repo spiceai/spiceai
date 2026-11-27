@@ -1124,7 +1124,7 @@ async fn cluster_assignment_whose_takeover_fails_once_is_held_and_loaded_at_rene
         .native_catalog
         .get()
         .expect("catalog")
-        .partition_log("cluster_orders", &[key.clone()])
+        .partition_log("cluster_orders", std::slice::from_ref(&key))
         .expect("partition 2's log")
         .join("head");
     for _ in 0..2 {
@@ -1138,7 +1138,7 @@ async fn cluster_assignment_whose_takeover_fails_once_is_held_and_loaded_at_rene
         .native_catalog
         .get()
         .expect("catalog")
-        .partition_writer_watch("cluster_orders", &[key.clone()])
+        .partition_writer_watch("cluster_orders", std::slice::from_ref(&key))
         .expect("A opened partition 2's log");
     assert!(!*writes.borrow(), "the takeover has not finished yet");
     spice_table::find_concrete::<runtime_table_partition::provider::PartitionTableProvider>(
