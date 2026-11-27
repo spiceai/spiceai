@@ -7,12 +7,13 @@ description: >
 sources:
   src: { kind: postgres }
 
-# The spicepod as written, and the same with the prototype object-native
-# Cayenne metastore (`runtime.params.cayenne_vnext`) enabled. A cluster keeps
-# the SQLite metastore under the flag, since its executors share one state
-# location and the object-native metastore has one writer per dataset log; the
-# variant checks that the cluster still serves every row once (#16205). The
-# other cluster scripts run without it.
+# The spicepod as written, and the same with the object-native Cayenne
+# metastore (`runtime.params.cayenne_vnext`) enabled. Under the flag a cluster
+# `changes` dataset keeps one dataset log with one writer: the executor holding
+# its writer lease consumes the one replication slot, and the other executor
+# serves its partitions from that log as a replica (#16205). No cluster
+# process falls back to the SQLite metastore, and no executor's commit is
+# fenced by another's.
 variants:
   as-written: federated
   object-native: object-native
@@ -42,5 +43,15 @@ steps:
   - source-exec: { src: "UPDATE acct SET bal = 0 WHERE id <= 10; INSERT INTO acct VALUES (1000, 5)" }
   - query: SELECT id, bal FROM acct
     eventually: 30s
-  - assert-log: { contains: 'uses the SQLite Cayenne metastore although `runtime.params.cayenne_vnext` is enabled, because the new metastore does not support cluster mode yet' }
+  - assert-log: { lacks: ['uses the SQLite Cayenne metastore', 'does not support cluster mode yet'] }
+    only: object-native
+  - assert-log: { lacks: ['uses the SQLite Cayenne metastore', 'does not support cluster mode yet', 'Fenced'], executors: true }
+    only: object-native
+  # The dataset is one object-native log in the state location, not one per
+  # partition, written by one executor and followed by the other.
+  - assert-files: { contains: ['^state/cayenne/v1/datasets/acct-[^/]+/head$', '^state/cayenne/v1/datasets/acct-[^/]+/leases/writer\.json$'], lacks: ['^state/cayenne/v1/datasets/acct-[^/]+/partitions/'] }
+    only: object-native
+  # One slot serves the dataset however many executors serve its partitions.
+  - source-query: { src: "SELECT count(*) AS slots FROM pg_replication_slots WHERE database = current_database()" }
+    expect: { rows: [['1']] }
     only: object-native
