@@ -14,6 +14,9 @@ sources:
 variants:
   federated: {}
   cayenne: { datasets: { '*': { acceleration: { enabled: true, engine: cayenne, mode: file, primary_key: id } } } }
+  # The same with the object-native Cayenne metastore, which the executors
+  # write as one log per partition (#16205).
+  cayenne-object-native: { spicepod: { runtime: { params: { cayenne_vnext: enabled } } }, datasets: { '*': { acceleration: { enabled: true, engine: cayenne, mode: file, primary_key: id } } } }
 
 spicepod:
   version: v1
@@ -53,6 +56,14 @@ steps:
           - { name: label, choice: [red, blue, green] }
   - start: {}
   - corpus: corpus/cluster.sql
+  # One object-native log per partition, written by the executors; no writer
+  # lease in the state location names the scheduler, which only reads it.
+  - assert-files:
+      contains: ['^state/cayenne/v1/datasets/t-[^/]+/partitions/[0-9a-f-]{36}/head$', '^state/cayenne/v1/datasets/u-[^/]+/partitions/[0-9a-f-]{36}/head$']
+      lacks-content: { '^state/cayenne/.*/leases/writer\.json$': '"holder-identity": "[^"]*[0-9]-[0-9]+"' }
+    only: cayenne-object-native
+  - assert-log: { lacks: ['uses the SQLite Cayenne metastore', 'does not support cluster mode yet', 'Fenced'], executors: true }
+    only: cayenne-object-native
 
   - background:
       id: reader

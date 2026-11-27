@@ -30,6 +30,10 @@ variants:
             s3_key: ${sources.lake.key}
             s3_secret: ${sources.lake.secret}
             allow_http: 'true'
+  # The same two with the object-native Cayenne metastore, which the
+  # executors write as one log per partition (#16205).
+  object-native: object-native
+  object-native-s3: object-native-s3
 
 spicepod:
   version: v1
@@ -58,6 +62,18 @@ steps:
     expect: { rows: [['6000', '297000']] }
   - assert-objects: { source: lake, prefix: state/, min: 1 }
     only: object-state
+  # One object-native log per partition, written by the executors; no writer
+  # lease in the state location names the scheduler, which only reads it.
+  - assert-files:
+      contains: ['^state/cayenne/v1/datasets/t-[^/]+/partitions/[0-9a-f-]{36}/head$']
+      lacks-content: { '^state/cayenne/.*/leases/writer\.json$': '"holder-identity": "[^"]*[0-9]-[0-9]+"' }
+    only: object-native
+  - assert-log: { lacks: ['uses the SQLite Cayenne metastore', 'does not support cluster mode yet', 'Fenced'], executors: true }
+    only: object-native
+  - assert-objects: { source: lake, prefix: state/cayenne/v1/datasets/t-, contains: /partitions/, min: 4 }
+    only: object-native-s3
+  - assert-log: { lacks: ['uses the SQLite Cayenne metastore', 'does not support cluster mode yet', 'Fenced'], executors: true }
+    only: object-native-s3
 
   - background:
       id: t-reader
@@ -76,3 +92,5 @@ steps:
   - stop-background: { id: t-reader, allow: ['^[45][0-9][0-9] ', 'error sending request', 'connection'] }
   - query: SELECT * FROM t
     eventually: 60s
+  - assert-log: { lacks: ['uses the SQLite Cayenne metastore', 'does not support cluster mode yet', 'Fenced'], executors: true }
+    only: [object-native, object-native-s3]
