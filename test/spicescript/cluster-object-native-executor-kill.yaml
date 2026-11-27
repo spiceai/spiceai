@@ -1,0 +1,136 @@
+name: cluster-object-native-executor-kill
+tags: [long]
+description: >
+  On a cluster of two executors and a spare, with the object-native Cayenne
+  metastore (`runtime.params.cayenne_vnext`), a partitioned PostgreSQL
+  dataset keeps every source row exactly once while the source is written
+  continuously and an executor stops mid-write. An `append` dataset is
+  written as one log per partition: the frozen executor's partitions move to
+  the other executors once the scheduler gives up on it, and when it runs on
+  again none of its commits is accepted, so no row is lost or duplicated. A
+  `changes` dataset keeps one log with one writer: the executor holding its
+  writer lease is killed, another takes the lease and the one replication
+  slot over, and no change is lost or applied twice.
+
+sources:
+  src: { kind: postgres }
+
+matrix:
+  refresh: [append, changes]
+
+variants:
+  object-native: object-native
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: cluster-object-native-executor-kill
+  datasets:
+    - from: postgres:public.t
+      name: t
+      params: ${sources.src.params}
+      time_column: ts
+      time_format: timestamptz
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: ${matrix.refresh}
+        refresh_check_interval: 1s
+        primary_key: id
+
+defaults:
+  cluster: { executors: 2, spare: 1 }
+  cluster-partition-by: { '*': id }
+  expect: { oracle: src }
+
+steps:
+  # Rows carry an increasing timestamp, so an append refresh asks only for
+  # the rows after the newest it holds.
+  - source-exec:
+      src: |
+        CREATE TABLE t (id bigint PRIMARY KEY, ts timestamptz NOT NULL, v int NOT NULL);
+        INSERT INTO t SELECT i, '2031-01-01 00:00Z'::timestamptz + i * interval '1 second', i % 7 FROM generate_series(1, 2000) i;
+  - start: {}
+  - query: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM t
+    expect: { rows: [['2000', '2000']] }
+    eventually: 90s
+  - query: SELECT * FROM t
+
+  # The append dataset is one log per partition, written by the executors;
+  # the changes dataset one log for the dataset.
+  - assert-files:
+      contains: ['^state/cayenne/v1/datasets/t-[^/]+/partitions/[0-9a-f-]{36}/head$']
+      lacks-content: { '^state/cayenne/.*/leases/writer\.json$': '"holder-identity": "[^"]*[0-9]-[0-9]+"' }
+    when: { refresh: append }
+  - assert-files: { contains: ['^state/cayenne/v1/datasets/t-[^/]+/head$'], lacks: ['^state/cayenne/v1/datasets/t-[^/]+/partitions/'] }
+    when: { refresh: changes }
+  - assert-log: { lacks: ['uses the SQLite Cayenne metastore', 'does not support cluster mode yet'] }
+  - assert-log: { lacks: ['uses the SQLite Cayenne metastore', 'does not support cluster mode yet', 'Fenced'], executors: true }
+  - source-query: { src: "SELECT count(*) AS slots FROM pg_replication_slots WHERE database = current_database()" }
+    expect: { rows: [['1']] }
+    when: { refresh: changes }
+
+  # The source is written throughout: 20 new rows every 200 ms, in timestamp
+  # order, and (for changes) an update of rows already loaded.
+  - background:
+      id: writer
+      source-exec: { src: "INSERT INTO t SELECT 100000 + ${round} * 20 + i, '2032-01-01 00:00Z'::timestamptz + (${round} * 20 + i) * interval '1 second', i % 7 FROM generate_series(1, 20) i" }
+      every: 200ms
+    when: { refresh: append }
+  - background:
+      id: writer
+      source-exec: { src: "INSERT INTO t SELECT 100000 + ${round} * 20 + i, '2032-01-01 00:00Z'::timestamptz + (${round} * 20 + i) * interval '1 second', i % 7 FROM generate_series(1, 20) i; UPDATE t SET v = v + 1 WHERE id % 97 = ${round} % 97" }
+      every: 200ms
+    when: { refresh: changes }
+  - background:
+      id: reader
+      concurrency: 2
+      query: SELECT count(*) - count(DISTINCT id) AS dup FROM t
+      expect: { dup: '0' }
+  - sleep: 5s
+
+  # Append: executor 1 freezes mid-write. The scheduler reassigns its
+  # partitions once it has been gone for the departed-executor grace (2 min).
+  - pause-executor: 1
+    when: { refresh: append }
+  - add-executor: {}
+  - assert-log: { contains: ['reassigning its partitions'] }
+    eventually: 240s
+    when: { refresh: append }
+  # Every partition is served again, by the executors still running.
+  - query: SELECT count(*) - count(DISTINCT id) AS dup, CASE WHEN count(*) > 2000 THEN 1 ELSE 0 END AS some FROM t
+    expect: { rows: [['0', '1']] }
+    eventually: 120s
+    when: { refresh: append }
+  # It runs on, with appends it began before it froze and the refreshes it
+  # still thinks are its own; the partition logs refuse every one of them.
+  - unpause-executor: 1
+    when: { refresh: append }
+  - assert-log: { contains: ['accepts no change from this table'], executors: 1 }
+    eventually: 60s
+    when: { refresh: append }
+
+  # Changes: the executor holding the dataset's writer lease dies.
+  # The writer is the executor that consumes the slot.
+  - kill-executor: { log-contains: 'dataset joined shared replication slot dataset=t ' }
+    when: { refresh: changes }
+  - assert-log: { contains: ['is now written by this instance'], executors: any }
+    eventually: 240s
+    when: { refresh: changes }
+  - assert-log: { contains: ['reassigning its partitions'] }
+    eventually: 240s
+    when: { refresh: changes }
+
+  - stop-background: { id: writer }
+  - stop-background: { id: reader, allow: ['^[45][0-9][0-9] ', 'no ready executor serves', 'retry the query', 'error sending request', 'connection'] }
+
+  # Every row of the source, each once.
+  - query: SELECT count(*) AS n, count(DISTINCT id) AS ids, sum(v) AS sv FROM t
+    eventually: 180s
+  - query: SELECT * FROM t
+  - query: SELECT count(*) AS n, count(DISTINCT id) AS ids, sum(v) AS sv FROM t
+    consistently: 20s
+  - source-query: { src: "SELECT count(*) AS slots FROM pg_replication_slots WHERE database = current_database()" }
+    expect: { rows: [['1']] }
+    when: { refresh: changes }
