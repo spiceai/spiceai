@@ -35,6 +35,7 @@ pub(super) fn assert_files(
     contains: &[regex::Regex],
     lacks: &[regex::Regex],
     lacks_dirs: &[regex::Regex],
+    lacks_content: &[(regex::Regex, regex::Regex)],
 ) -> Result<String> {
     let mut files = Vec::new();
     // Directories, empty ones included, as `<relative path>/`.
@@ -64,6 +65,21 @@ pub(super) fn assert_files(
     for pattern in lacks {
         for file in files.iter().filter(|f| pattern.is_match(f)) {
             problems.push(format!("/{pattern}/ matches {file}"));
+        }
+    }
+    for (path_pattern, text_pattern) in lacks_content {
+        for file in files.iter().filter(|f| path_pattern.is_match(f)) {
+            // A file removed since the listing has nothing to check.
+            let Ok(text) = std::fs::read(dir.join(file)) else {
+                continue;
+            };
+            let text = String::from_utf8_lossy(&text);
+            if let Some(line) = text.lines().find(|l| text_pattern.is_match(l)) {
+                problems.push(format!(
+                    "{file} has /{text_pattern}/: {}",
+                    one_line(line, 200)
+                ));
+            }
         }
     }
     for pattern in lacks_dirs {

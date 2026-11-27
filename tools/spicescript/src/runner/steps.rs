@@ -889,8 +889,15 @@ async fn run_step(
             contains,
             lacks,
             lacks_dirs,
+            lacks_content,
         } => {
-            let shown = assert_files(&instance.spiced.dir, contains, lacks, lacks_dirs)?;
+            let shown = assert_files(
+                &instance.spiced.dir,
+                contains,
+                lacks,
+                lacks_dirs,
+                lacks_content,
+            )?;
             return Ok(format!(
                 " ({:.1}s) {shown}",
                 started.elapsed().as_secs_f64()

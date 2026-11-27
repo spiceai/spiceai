@@ -553,6 +553,9 @@ pub enum Action {
         contains: Vec<regex::Regex>,
         lacks: Vec<regex::Regex>,
         lacks_dirs: Vec<regex::Regex>,
+        /// No file whose path matches the first pattern has a line matching
+        /// the second.
+        lacks_content: Vec<(regex::Regex, regex::Regex)>,
     },
     StopBackground {
         id: String,
@@ -2104,20 +2107,46 @@ fn parse_step(index: usize, step: Value, base: &Path) -> Result<Step> {
         "assert-files" => {
             let mut inner = Opts::of_mapping(
                 arg,
-                "`assert-files` takes a mapping with `contains`, `lacks` or `lacks-dirs`",
+                "`assert-files` takes a mapping with `contains`, `lacks`, `lacks-dirs` or `lacks-content`",
             )?;
             let contains = inner.patterns("contains")?;
             let lacks = inner.patterns("lacks")?;
             let lacks_dirs = inner.patterns("lacks-dirs")?;
+            let lacks_content = match inner.take("lacks-content") {
+                None => Vec::new(),
+                Some(Value::Object(m)) => m
+                    .iter()
+                    .map(|(path, text)| {
+                        let text = text.as_str().with_context(|| {
+                            format!(
+                                "`lacks-content` maps a path pattern to a text pattern, not {text}"
+                            )
+                        })?;
+                        Ok((
+                            regex::Regex::new(path).with_context(|| {
+                                format!("invalid `lacks-content` path pattern '{path}'")
+                            })?,
+                            regex::Regex::new(text).with_context(|| {
+                                format!("invalid `lacks-content` text pattern '{text}'")
+                            })?,
+                        ))
+                    })
+                    .collect::<Result<_>>()?,
+                Some(v) => bail!("`lacks-content` maps a path pattern to a text pattern, not {v}"),
+            };
             inner.finish()?;
             ensure!(
-                !contains.is_empty() || !lacks.is_empty() || !lacks_dirs.is_empty(),
-                "`assert-files` needs `contains`, `lacks` or `lacks-dirs`"
+                !contains.is_empty()
+                    || !lacks.is_empty()
+                    || !lacks_dirs.is_empty()
+                    || !lacks_content.is_empty(),
+                "`assert-files` needs `contains`, `lacks`, `lacks-dirs` or `lacks-content`"
             );
             Action::AssertFiles {
                 contains,
                 lacks,
                 lacks_dirs,
+                lacks_content,
             }
         }
         "wipe-instance-dir" => {
