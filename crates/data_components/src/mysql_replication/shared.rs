@@ -830,7 +830,7 @@ fn snapshot_boundary_envelope(
     let schema_mismatch = |e: crate::cdc::ChangeBatchError| Error::SchemaMismatch {
         message: e.to_string(),
     };
-    let (_, batch, _, _) = crate::cdc::build_heartbeat_envelope(schema, None, false)
+    let (_, batch, _, _, _) = crate::cdc::build_heartbeat_envelope(schema, None, false)
         .map_err(schema_mismatch)?
         .into_parts()
         .map_err(schema_mismatch)?;
@@ -844,6 +844,7 @@ fn snapshot_boundary_envelope(
         // Readiness stays lag-based: a member still loading is not ready.
         false,
         history_unavailable,
+        false,
     ))
 }
 
