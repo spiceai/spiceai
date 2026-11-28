@@ -92,6 +92,7 @@ pub(crate) mod file_digest;
 pub(crate) mod file_pruning;
 mod first_load_pk;
 pub(crate) mod fsync_tier;
+pub(crate) mod inline_flush;
 pub(crate) mod inlined_cache;
 pub(crate) mod key_conflicts;
 pub(crate) mod lookup_index;
@@ -151,6 +152,7 @@ pub use compaction::{
     set_compaction_runtime_env, set_compaction_runtime_handle,
 };
 pub use context::CayenneContext;
+pub use inline_flush::InlineFlushEncodeHold;
 pub use mem_tier::SlotAdvancer;
 pub use mem_tier_budget::{
     clear_global_mem_tier_pool_account, global_mem_tier_pool_account_bytes, global_mem_tier_total,

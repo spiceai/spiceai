@@ -3185,6 +3185,9 @@ pub struct CayenneTableProvider {
     /// writer returns, so inline commits do not hold the writer lock while
     /// flushing the memtable to Vortex.
     inline_checkpoint_scheduled: Arc<AtomicBool>,
+    /// The step every inline flush passes through while it encodes its data
+    /// file; see [`Self::hold_inline_flush_encode`].
+    inline_flush_encode_gate: Arc<super::inline_flush::InlineFlushEncodeGate>,
     /// Cached inlined row count. Maintained while the process is running so
     /// append-heavy inline CDC writes don't query the metastore after every
     /// burst just to decide whether to checkpoint.
@@ -12552,6 +12555,7 @@ impl CayenneTableProvider {
             lookup_index_protected_listings: Arc::default(),
             mem_tier_index,
             inline_checkpoint_scheduled: Arc::new(AtomicBool::new(false)),
+            inline_flush_encode_gate: Arc::default(),
             inlined_row_count: Arc::new(AtomicI64::new(inlined_row_count)),
             // At open the mem tier is empty, so the metastore count fetched
             // above is exactly the durable-corpus row count.
@@ -15107,6 +15111,7 @@ impl CayenneTableProvider {
             lookup_index_protected_listings: Arc::clone(&self.lookup_index_protected_listings),
             mem_tier_index: self.mem_tier_index.as_ref().map(Arc::clone),
             inline_checkpoint_scheduled: Arc::clone(&self.inline_checkpoint_scheduled),
+            inline_flush_encode_gate: Arc::clone(&self.inline_flush_encode_gate),
             inlined_row_count: Arc::clone(&self.inlined_row_count),
             durable_inlined_row_count: Arc::clone(&self.durable_inlined_row_count),
             mem_tier_pending_superseded: Arc::clone(&self.mem_tier_pending_superseded),
@@ -35116,6 +35121,14 @@ impl CayenneTableProvider {
         self.visibility_lock_arc().lock_owned().await
     }
 
+    /// Hold every inline flush in the step that encodes its data file until
+    /// the returned hold drops. Exposed for tests of what readers and writers
+    /// can do while a flush encodes.
+    #[doc(hidden)]
+    pub async fn hold_inline_flush_encode(&self) -> super::inline_flush::InlineFlushEncodeHold {
+        self.inline_flush_encode_gate.hold().await
+    }
+
     /// Get the current snapshot ID.
     ///
     /// This returns the live snapshot ID which may differ from `table_metadata.current_snapshot_id`
@@ -43177,6 +43190,7 @@ impl CayenneTableProvider {
         // both copies of the same rows.
         let stats = {
             let _fence = self.listing_fence.write().await;
+            let _encoding = self.inline_flush_encode_gate.enter().await;
 
             let stats = if self.pk_deletion_strategy.is_position_based() {
                 let target_size_bytes = self.context.target_file_size_bytes();

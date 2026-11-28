@@ -1112,14 +1112,22 @@ async fn a_flush_writes_the_inline_rows_it_read_not_an_older_view_another_reader
 
     // A: inline, then read, so the shared cache holds A's generation.
     insert_batch(&provider, id_value_rows(&schema, 0, 100)).await;
-    assert_eq!(provider.cached_inlined_row_count(), 100, "precondition: A is inlined");
+    assert_eq!(
+        provider.cached_inlined_row_count(),
+        100,
+        "precondition: A is inlined"
+    );
     let read_a = provider.read_inlined_batches().await.expect("read A");
     assert_eq!(read_a.iter().map(RecordBatch::num_rows).sum::<usize>(), 100);
     let view_of_a = provider.inlined_cache.load_full();
 
     // B: inline, acknowledged, a newer generation.
     insert_batch(&provider, id_value_rows(&schema, 100, 100)).await;
-    assert_eq!(provider.cached_inlined_row_count(), 200, "precondition: B is inlined");
+    assert_eq!(
+        provider.cached_inlined_row_count(),
+        200,
+        "precondition: B is inlined"
+    );
 
     // A reader that built its view before B stores it after the flush populated the
     // cache for B, before the flush takes the rows to write.
@@ -1133,10 +1141,18 @@ async fn a_flush_writes_the_inline_rows_it_read_not_an_older_view_another_reader
         .checkpoint_inlined_data()
         .await
         .expect("flush the inline rows to a file");
-    assert_eq!(provider.cached_inlined_row_count(), 0, "the flush emptied the inline tier");
+    assert_eq!(
+        provider.cached_inlined_row_count(),
+        0,
+        "the flush emptied the inline tier"
+    );
 
     let expected: Vec<i64> = (0..200).collect();
-    assert_eq!(scan_sorted_ids(&provider).await, expected, "every acknowledged row, scanned");
+    assert_eq!(
+        scan_sorted_ids(&provider).await,
+        expected,
+        "every acknowledged row, scanned"
+    );
     assert_eq!(
         ids_after_reopen(&provider, NAME).await,
         expected,
