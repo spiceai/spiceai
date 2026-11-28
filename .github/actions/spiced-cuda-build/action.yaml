@@ -43,7 +43,9 @@ runs:
         method: 'network'
         use-github-cache: false
         non-cuda-sub-packages: '["libcurand-dev", "libcublas","libcublas-dev"]'
-        sub-packages: '["nvcc","compiler","libraries","libraries-dev","cudart","cudart-dev"]'
+        # nvml-dev carries nvml.h, which llama.cpp's CUDA backend includes; it loads
+        # libnvidia-ml.so.1 at run time, so the build needs only the header.
+        sub-packages: '["nvcc","compiler","libraries","libraries-dev","cudart","cudart-dev","nvml-dev"]'
 
     - name: Verify CUDA prerequisites
       run: |
