@@ -1576,12 +1576,13 @@ fn run_file_of_version(files: &[&str], version: u32) -> (String, Vec<u8>) {
 /// this release cannot load: one of an older and one of a newer format
 /// version, each in the key directory of its format as a release with that
 /// layout writes it, and one whose first bytes are not a run's. A run file of
-/// another version names its covered files the way this one does, so the
-/// orphan sweep reads them and retires the two whose name they confirm; the
-/// retirement sweep deletes them. The damaged file names no data file, so the
-/// run its name stands for could still be built again, and it is left.
+/// an earlier version names its covered files the way this one does, so the
+/// orphan sweep reads it and retires it; the retirement sweep deletes it. What
+/// a later version's file lists is that release's to judge, and the damaged
+/// file names no data file, so the run its name stands for could still be
+/// built again: both are left.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn run_files_of_another_format_version_are_reclaimed_once_their_data_files_are_gone() {
+async fn run_files_of_an_earlier_format_version_are_reclaimed_once_their_data_files_are_gone() {
     let (a, objects, table, table_id) = indexed_instance().await;
     a.insert(1, 100).await.expect("A writes");
     let (registered, stored) =
@@ -1631,16 +1632,10 @@ async fn run_files_of_another_format_version_are_reclaimed_once_their_data_files
     }
 
     let swept = table.sweep_orphan_files_now().await.expect("sweep");
-    let mut retired = swept.retired_index_runs.clone();
-    retired.sort();
-    let mut expected_retired = vec![
-        format!("_lookup_index/{older_key}/{older}"),
-        format!("_lookup_index/{newer_key}/{newer}"),
-    ];
-    expected_retired.sort();
     assert_eq!(
-        retired, expected_retired,
-        "the sweep retires the run files of other versions, and leaves the damaged one"
+        swept.retired_index_runs,
+        vec![format!("_lookup_index/{older_key}/{older}")],
+        "the sweep retires the earlier version's run file, and leaves the later one's and the damaged one"
     );
     table.reclaim_retired_snapshots_now().await;
     let files = stored_run_files(&objects).await;
@@ -1651,17 +1646,17 @@ async fn run_files_of_another_format_version_are_reclaimed_once_their_data_files
             files.contains(&damaged_path.to_string()),
             files.contains(&stored[0]),
         ),
-        (false, false, true, true),
-        "the retirement sweep deletes the two, and keeps the damaged file and the registered run's: {files:?}"
+        (false, true, true, true),
+        "the retirement sweep deletes the earlier version's, and keeps the rest: {files:?}"
     );
 }
 
-/// A registered run whose file is of another format version, in the key
-/// directory of its format, as a release with that layout registers it, cannot
-/// be loaded. When the table opens, the run is unregistered, and its file,
+/// A registered run whose file is of an earlier format version, in the key
+/// directory of its format, as an earlier release registered it, cannot be
+/// loaded. When the table opens, the run is unregistered, and its file,
 /// whose data file is gone, retired; the retirement sweep deletes it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_registered_run_of_another_format_version_is_retired_when_the_table_opens() {
+async fn a_registered_run_of_an_earlier_format_version_is_retired_when_the_table_opens() {
     let (a, objects, _table, table_id) = indexed_instance().await;
     a.insert(1, 100).await.expect("A writes");
     let (registered, stored) =
@@ -1673,7 +1668,7 @@ async fn a_registered_run_of_another_format_version_is_retired_when_the_table_op
     let key = "0000000000000000000000000000000d";
     let (name, bytes) = run_file_of_version(
         &["01b0000000000000000000000000001d_00000.vortex"],
-        key_index::persist::VERSION + 1,
+        key_index::persist::VERSION - 1,
     );
     let path = Path::from(
         stored[0]

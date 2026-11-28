@@ -2859,7 +2859,10 @@ impl PersistedRuns {
                 let files: Vec<String> = run.files().iter().map(ToString::to_string).collect();
                 let id = (key.clone(), name.clone());
                 if existing.remove(&id) {
-                    self.covering.lock().insert(id, files.into());
+                    // Registered, so no longer kept: an earlier registration
+                    // whose outcome was unknown may have committed.
+                    self.covering.lock().insert(id.clone(), files.into());
+                    self.kept.lock().remove(&id);
                     continue;
                 }
                 let row_count = run.len() as u64;
@@ -3375,9 +3378,10 @@ fn distinct_dirs<'a>(mut dirs: impl Iterator<Item = &'a str>) -> bool {
 
 /// The data files the run file at `path` covers, read from its first bytes,
 /// when they name it: they are what its name `name` is derived from. A run
-/// file of another format version, which this release cannot load, is read
+/// file of an earlier format version, which this release cannot load, is read
 /// too ([`IndexRun::describe`]), so its file is reclaimed by the same rule
-/// once a data file it covers is gone.
+/// once a data file it covers is gone; one of a later version is left to the
+/// release that wrote it.
 /// `Ok(None)` when the file is not a run file or its name does not match, and
 /// an error when it cannot be read now. Reads a growing prefix until the file
 /// list ends, never the run's index after it.

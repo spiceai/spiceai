@@ -403,16 +403,16 @@ impl IndexRun {
 
     /// The files and row count a persisted run's file holds, read from the
     /// file's first bytes (`prefix`), or `Ok(None)` when `prefix` ends before
-    /// them. A run file of any format version is read, since its start keeps
-    /// one layout ([`crate::persist::VERSION`]), though only one of this
-    /// version can be loaded. The checksum covers the whole file and is not
+    /// them. A run file of an earlier format version is read too, since its
+    /// start keeps one layout ([`crate::persist::VERSION`]), though only one of
+    /// this version can be loaded; one of a later version is refused. The checksum covers the whole file and is not
     /// checked: compare [`RunDescriptor::file_name`] with the file's name to
     /// trust the result.
     ///
     /// # Errors
     ///
-    /// When `prefix` is not the start of a run file, or names more files than
-    /// a run can cover.
+    /// When `prefix` is not the start of a run file of this version or an
+    /// earlier one, or names more files than a run can cover.
     pub fn describe(prefix: &[u8]) -> crate::persist::Result<Option<RunDescriptor>> {
         use crate::persist::Error;
         let parse = || -> crate::persist::Result<RunDescriptor> {
