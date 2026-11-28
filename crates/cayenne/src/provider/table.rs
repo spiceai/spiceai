@@ -25913,7 +25913,7 @@ impl CayenneTableProvider {
                 timers.entry(key.clone()).or_insert(now);
             }
             drop(timers);
-            self.follow_up_retired_snapshot_dirs(crate::metastore_layout::DATA_FILE_RETENTION);
+            self.follow_up_retired_snapshot_dirs(crate::metastore_layout::data_file_reclaim_after());
             tracing::debug!(
                 table = self.table_name(),
                 retired = retired.len(),
@@ -26029,7 +26029,7 @@ impl CayenneTableProvider {
                     timers.entry(key).or_insert(now);
                 }
                 drop(timers);
-                self.follow_up_retired_snapshot_dirs(crate::metastore_layout::DATA_FILE_RETENTION);
+                self.follow_up_retired_snapshot_dirs(crate::metastore_layout::data_file_reclaim_after());
             }
         }
         retired.sort();
@@ -26097,8 +26097,8 @@ impl CayenneTableProvider {
 
     /// Test-only: [`Self::reclaim_retired_snapshots_now`] with the retention
     /// running on its own clock: a file is deleted only once
-    /// [`crate::metastore_layout::DATA_FILE_RETENTION`] has passed since this
-    /// process first observed it retired.
+    /// [`crate::metastore_layout::data_file_reclaim_after`] has passed since
+    /// this process first observed it retired.
     #[doc(hidden)]
     pub async fn sweep_retired_files_now(&self) {
         self.evict_stale_scan_view(Instant::now() + Self::SCAN_VIEW_EVICTION_INTERVAL * 4);
@@ -26646,7 +26646,7 @@ impl CayenneTableProvider {
     /// The orphaned-deletion-vector reclaim of a dataset in the object-native
     /// location: the rows are removed in one commit, which retires their files,
     /// and nothing is deleted here. The retirement sweep deletes them by name
-    /// once [`crate::metastore_layout::DATA_FILE_RETENTION`] has passed, as it
+    /// once [`crate::metastore_layout::data_file_reclaim_after`] has passed, as it
     /// does a data file, so a query on another instance that loaded the
     /// deletion vectors before the commit still finds them. Its committed state
     /// is the only record of its files, so a deletion vector it still names
