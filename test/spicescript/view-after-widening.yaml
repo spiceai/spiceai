@@ -1,10 +1,5 @@
-# Known failing: a Spicepod view keeps the plan it was registered with, so once
-# its dataset widens a column under CDC (live schema evolution on the writer,
-# adoption of the writer's schema on a replica) every query of the view fails
-# with a schema mismatch until the instance restarts. Move this script to
-# test/spicescript/ once it passes.
 name: view-after-widening
-duration: 72s
+duration: 10s
 description: >
   Two instances share one object-native state location and one Postgres
   source under CDC. The source widens a column of a dataset a view selects

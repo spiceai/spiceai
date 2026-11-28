@@ -26,6 +26,7 @@ use datafusion::{
     catalog::TableProvider,
     common::TableReference,
     datasource::ViewTable,
+    logical_expr::LogicalPlan,
     error::{DataFusionError, Result},
     prelude::SessionContext,
 };
@@ -73,6 +74,114 @@ pub(crate) fn get_view_dependencies(
     tables
 }
 
+/// A Spicepod view that follows the schemas of the tables it reads.
+///
+/// A dataset's schema can change while the view stays registered: a live
+/// schema evolution from a change stream widens a column on the writer, and a
+/// replica takes up the schema its writer committed. A plan built when the view
+/// was registered still reads the old column types, and a query of the view
+/// then fails on the difference in schemas. So whenever a table the plan scans
+/// no longer has the columns the plan was built against, the plan is resolved
+/// again over the tables as they are now, keeping the view's columns: every
+/// scan is rebuilt from its table and every node above it recomputes its
+/// schema. A plan that cannot be resolved again (a column it reads is gone) is
+/// kept, and queries of the view fail as they would have.
+#[derive(Debug)]
+pub(crate) struct SchemaFollowingView {
+    current: parking_lot::RwLock<Arc<ViewTable>>,
+    definition: Option<String>,
+}
+
+impl SchemaFollowingView {
+    pub(crate) fn new(plan: LogicalPlan, definition: Option<String>) -> Self {
+        Self {
+            current: parking_lot::RwLock::new(Arc::new(ViewTable::new(
+                plan,
+                definition.clone(),
+            ))),
+            definition,
+        }
+    }
+
+    /// The view's plan over the tables' current schemas.
+    fn current(&self) -> Arc<ViewTable> {
+        let view = Arc::clone(&self.current.read());
+        if crate::datafusion::plan_matches_scanned_tables(view.logical_plan()) {
+            return view;
+        }
+        match resolve_scans_again(view.logical_plan()) {
+            Ok(plan) => {
+                let resolved = Arc::new(ViewTable::new(plan, self.definition.clone()));
+                *self.current.write() = Arc::clone(&resolved);
+                resolved
+            }
+            Err(error) => {
+                tracing::debug!(
+                    "Keeping the plan of view {:?}: it cannot be resolved over the current schemas of its tables: {error}",
+                    self.definition
+                );
+                view
+            }
+        }
+    }
+}
+
+/// `plan` with every table scan rebuilt from its table's current schema, and
+/// every node above recomputing its schema from its inputs.
+fn resolve_scans_again(plan: &LogicalPlan) -> Result<LogicalPlan> {
+    use datafusion::common::tree_node::Transformed;
+    use datafusion::logical_expr::logical_plan::TableScanBuilder;
+    plan.clone()
+        .transform_up_with_subqueries(|node| match node {
+            LogicalPlan::TableScan(scan) => Ok(Transformed::yes(LogicalPlan::TableScan(
+                TableScanBuilder::new(scan.table_name, scan.source)
+                    .with_projection(scan.projection)
+                    .with_filters(scan.filters)
+                    .with_fetch(scan.fetch)
+                    .with_statistics_requests(scan.statistics_requests)
+                    .build()?,
+            ))),
+            other => Ok(Transformed::yes(other.recompute_schema()?)),
+        })
+        .map(|transformed| transformed.data)
+}
+
+#[async_trait]
+impl TableProvider for SchemaFollowingView {
+    fn schema(&self) -> SchemaRef {
+        self.current().schema()
+    }
+
+    fn table_type(&self) -> datafusion::datasource::TableType {
+        datafusion::datasource::TableType::View
+    }
+
+    fn get_logical_plan(&self) -> Option<std::borrow::Cow<'_, LogicalPlan>> {
+        Some(std::borrow::Cow::Owned(self.current().logical_plan().clone()))
+    }
+
+    fn get_table_definition(&self) -> Option<&str> {
+        self.definition.as_deref()
+    }
+
+    fn supports_filters_pushdown(
+        &self,
+        filters: &[&datafusion::logical_expr::Expr],
+    ) -> Result<Vec<datafusion::logical_expr::TableProviderFilterPushDown>> {
+        self.current().supports_filters_pushdown(filters)
+    }
+
+    async fn scan(
+        &self,
+        state: &dyn datafusion::catalog::Session,
+        projection: Option<&Vec<usize>>,
+        filters: &[datafusion::logical_expr::Expr],
+        limit: Option<usize>,
+    ) -> Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
+        self.current().scan(state, projection, filters, limit).await
+    }
+}
+
 pub(crate) async fn prepare_view(
     ctx: &SessionContext,
     statement: &parser::Statement,
@@ -83,7 +192,7 @@ pub(crate) async fn prepare_view(
     // matches what its SQL says.
     let plan = runtime_datafusion::analyzer_rule::exact_float_decimal_cast::FloatLiteralSpellings::collect(statement)
         .retain(ctx.state().statement_to_plan(statement.clone()).await?)?;
-    let view_table = ViewTable::new(plan, Some(view.sql.to_string()));
+    let view_table = SchemaFollowingView::new(plan, Some(view.sql.to_string()));
     let mut tbl_provider = Arc::new(view_table) as Arc<dyn TableProvider>;
 
     // Add any embedding columns (and vector engine, if applicable)

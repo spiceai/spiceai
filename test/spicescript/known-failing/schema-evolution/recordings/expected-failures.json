@@ -247,24 +247,6 @@
       "may-pass": true
     }
   ],
-  "view-after-widening": [
-    {
-      "run": "view-after-widening",
-      "who": "a",
-      "key": "query: SELECT id, v FROM tv #2",
-      "kind": "error",
-      "signature": "still failing after <n> attempts over <duration>: Spice rejected the query: Query execution failed. Internal error: Assertion failed: compatible: Failed due to a difference in schemas: original schema: DFSchema { inner: Schema { fields: [Field { name: \"id\", data_type: Int32, metadata: {\"source_type\"",
-      "group": "schema-evolution"
-    },
-    {
-      "run": "view-after-widening",
-      "who": "b",
-      "key": "query: SELECT id, v FROM tv #2",
-      "kind": "error",
-      "signature": "still failing after <n> attempts over <duration>: Spice rejected the query: Query execution failed. Internal error: Assertion failed: compatible: Failed due to a difference in schemas: original schema: DFSchema { inner: Schema { fields: [Field { name: \"id\", data_type: Int32, metadata: {\"source_type\"",
-      "group": "schema-evolution"
-    }
-  ],
   "view-redefined-after-restart": [
     {
       "run": "view-redefined-after-restart",
