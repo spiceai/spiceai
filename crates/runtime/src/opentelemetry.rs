@@ -60,7 +60,6 @@ use tonic::Request;
 use tonic::Response;
 use tonic::Status;
 use tonic::async_trait;
-use tonic::codec::CompressionEncoding;
 
 use crate::Runtime;
 use crate::opentelemetry_store::{
@@ -1646,12 +1645,11 @@ pub fn build_metrics_service(
 ///
 /// This is used to add OpenTelemetry metrics ingestion to the Flight gRPC server.
 #[must_use]
-pub fn create_metrics_service(
+pub(crate) fn create_metrics_service(
     datafusion: Arc<dyn QueryEngine>,
     runtime: Option<Weak<Runtime>>,
-) -> MetricsServiceServer<Service> {
-    MetricsServiceServer::new(build_metrics_service(datafusion, runtime))
-        .accept_compressed(CompressionEncoding::Gzip)
+) -> crate::http::v1::otlp::GrpcService<Service> {
+    crate::http::v1::otlp::GrpcService::new(build_metrics_service(datafusion, runtime), None)
 }
 
 #[cfg(test)]
