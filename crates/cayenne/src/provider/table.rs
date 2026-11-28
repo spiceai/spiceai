@@ -25895,6 +25895,8 @@ impl CayenneTableProvider {
         let config = self.require_object_store()?;
         let mut listed: HashSet<String> = HashSet::new();
         let mut retired = Vec::new();
+        // The unregistered run files described, retired together below.
+        let mut unregistered: Vec<(&str, &str, Vec<String>, &str)> = Vec::new();
         for meta in objects {
             let Some(relative) = crate::object_relative(table_prefix, &meta.location) else {
                 continue;
@@ -25948,14 +25950,31 @@ impl CayenneTableProvider {
             let Some(files) = described else {
                 continue;
             };
+            unregistered.push((key, name, files, relative));
+        }
+        if !unregistered.is_empty() {
+            let runs: Vec<crate::metastore::object_native::IndexRunFile<'_>> = unregistered
+                .iter()
+                .map(|(key, name, files, relative)| {
+                    crate::metastore::object_native::IndexRunFile {
+                        index_key: key,
+                        run_name: name,
+                        files,
+                        run_key: relative,
+                    }
+                })
+                .collect();
             let held = self.uncommitted_files.held_keys();
-            if native
-                .retire_index_run(table_id, key, name, &files, relative, &held)
+            let outcome = native
+                .retire_index_runs(table_id, &runs, &held)
                 .await
-                .map_err(|source| Error::Catalog { source })?
-            {
-                retired.push(relative.to_string());
-            }
+                .map_err(|source| Error::Catalog { source })?;
+            retired.extend(
+                runs.iter()
+                    .zip(outcome)
+                    .filter(|(_, retired)| *retired)
+                    .map(|(run, _)| run.run_key.to_string()),
+            );
         }
         self.index_run_covers
             .lock()

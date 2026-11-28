@@ -2657,7 +2657,7 @@ pub(crate) struct PersistedRuns {
     /// In the object-native location: the data files each run this process
     /// registered, loaded or kept covers, by `(key, run name)`. Lock before
     /// `kept` when holding both.
-    covering: Mutex<HashMap<(String, String), Vec<String>>>,
+    covering: Mutex<HashMap<(String, String), Arc<[String]>>>,
     /// In the object-native location: run files kept unregistered because all
     /// the data files they cover can still be read, so the same run may be
     /// built again and register the same file. Each sync retires those whose
@@ -2859,7 +2859,7 @@ impl PersistedRuns {
                 let files: Vec<String> = run.files().iter().map(ToString::to_string).collect();
                 let id = (key.clone(), name.clone());
                 if existing.remove(&id) {
-                    self.covering.lock().insert(id, files);
+                    self.covering.lock().insert(id, files.into());
                     continue;
                 }
                 let row_count = run.len() as u64;
@@ -2900,7 +2900,7 @@ impl PersistedRuns {
                     true
                 };
                 if self.native_catalog().is_some() {
-                    self.covering.lock().insert(id.clone(), files);
+                    self.covering.lock().insert(id.clone(), files.into());
                     if registered {
                         self.kept.lock().remove(&id);
                     } else {
@@ -2947,9 +2947,9 @@ impl PersistedRuns {
         };
         let id = (key.to_string(), name.to_string());
         let known = self.covering.lock().get(&id).cloned();
-        let files = match known {
+        let files: Option<Arc<[String]>> = match known {
             Some(files) => Some(files),
-            None => self.describe(&path, name).await,
+            None => self.describe(&path, name).await.map(Into::into),
         };
         if let Some(files) = &files
             && native
@@ -2979,34 +2979,49 @@ impl PersistedRuns {
         Ok(())
     }
 
-    /// Retires the kept run files one of whose data files has gone since.
+    /// Retires the kept run files one of whose data files has gone since, in
+    /// one commit that judges once which data files are gone.
     async fn retire_kept(&self) -> Result<(), String> {
         let Some(native) = self.native_catalog() else {
             return Ok(());
         };
-        let kept: Vec<((String, String), Vec<String>)> = {
+        let kept: Vec<((String, String), Arc<[String]>)> = {
             let covering = self.covering.lock();
             let kept = self.kept.lock();
             kept.iter()
                 .filter_map(|id| covering.get(id).map(|files| (id.clone(), files.clone())))
                 .collect()
         };
-        for ((key, name), files) in kept {
-            let retired = native
-                .retire_index_run(
-                    &self.table_id,
-                    &key,
-                    &name,
-                    &files,
-                    &Self::retired_key(&key, &name),
-                    &self.in_flight.held_keys(),
-                )
-                .await
-                .map_err(|e| format!("retire {}: {e}", self.path(&key, &name)))?;
+        if kept.is_empty() {
+            return Ok(());
+        }
+        let run_keys: Vec<String> = kept
+            .iter()
+            .map(|((key, name), _)| Self::retired_key(key, name))
+            .collect();
+        let runs: Vec<crate::metastore::object_native::IndexRunFile<'_>> = kept
+            .iter()
+            .zip(&run_keys)
+            .map(
+                |(((key, name), files), run_key)| crate::metastore::object_native::IndexRunFile {
+                    index_key: key,
+                    run_name: name,
+                    files,
+                    run_key,
+                },
+            )
+            .collect();
+        let retired = native
+            .retire_index_runs(&self.table_id, &runs, &self.in_flight.held_keys())
+            .await
+            .map_err(|e| format!("retire {} kept run files: {e}", runs.len()))?;
+        drop(runs);
+        let mut covering = self.covering.lock();
+        let mut kept_ids = self.kept.lock();
+        for ((id, _), retired) in kept.into_iter().zip(retired) {
             if retired {
-                let id = (key, name);
-                self.covering.lock().remove(&id);
-                self.kept.lock().remove(&id);
+                covering.remove(&id);
+                kept_ids.remove(&id);
             }
         }
         Ok(())
@@ -3258,6 +3273,7 @@ impl PersistedRuns {
             }
         };
         if let Some(native) = self.native_catalog() {
+            let mut unregistered: Vec<((String, String), Vec<String>, String)> = Vec::new();
             for meta in listed {
                 if kept.contains(&meta.location) {
                     continue;
@@ -3272,26 +3288,43 @@ impl PersistedRuns {
                     tracing::debug!(table = %self.table_name, run_file = %meta.location, "Leaving an unregistered file under the persisted secondary index that cannot be read as a run");
                     continue;
                 };
-                match native
-                    .retire_index_run(
-                        &self.table_id,
-                        key,
-                        name,
-                        &files,
-                        &Self::retired_key(key, name),
-                        &self.in_flight.held_keys(),
-                    )
-                    .await
-                {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        let id = (key.to_string(), name.to_string());
-                        self.covering.lock().insert(id.clone(), files);
-                        self.kept.lock().insert(id);
+                unregistered.push((
+                    (key.to_string(), name.to_string()),
+                    files,
+                    Self::retired_key(key, name),
+                ));
+            }
+            if unregistered.is_empty() {
+                return;
+            }
+            let runs: Vec<crate::metastore::object_native::IndexRunFile<'_>> = unregistered
+                .iter()
+                .map(
+                    |((key, name), files, run_key)| crate::metastore::object_native::IndexRunFile {
+                        index_key: key,
+                        run_name: name,
+                        files,
+                        run_key,
+                    },
+                )
+                .collect();
+            match native
+                .retire_index_runs(&self.table_id, &runs, &self.in_flight.held_keys())
+                .await
+            {
+                Ok(retired) => {
+                    drop(runs);
+                    let mut covering = self.covering.lock();
+                    let mut kept_ids = self.kept.lock();
+                    for ((id, files, _), retired) in unregistered.into_iter().zip(retired) {
+                        if !retired {
+                            covering.insert(id.clone(), files.into());
+                            kept_ids.insert(id);
+                        }
                     }
-                    Err(error) => {
-                        tracing::debug!(table = %self.table_name, run_file = %meta.location, %error, "An unregistered persisted secondary index run was not retired; the next open retries");
-                    }
+                }
+                Err(error) => {
+                    tracing::debug!(table = %self.table_name, runs = runs.len(), %error, "Unregistered persisted secondary index runs were not retired; the next open retries");
                 }
             }
             return;
@@ -3341,7 +3374,10 @@ fn distinct_dirs<'a>(mut dirs: impl Iterator<Item = &'a str>) -> bool {
 }
 
 /// The data files the run file at `path` covers, read from its first bytes,
-/// when they name it: they are what its name `name` is derived from.
+/// when they name it: they are what its name `name` is derived from. A run
+/// file of another format version, which this release cannot load, is read
+/// too ([`IndexRun::describe`]), so its file is reclaimed by the same rule
+/// once a data file it covers is gone.
 /// `Ok(None)` when the file is not a run file or its name does not match, and
 /// an error when it cannot be read now. Reads a growing prefix until the file
 /// list ends, never the run's index after it.

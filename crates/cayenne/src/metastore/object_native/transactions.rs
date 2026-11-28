@@ -879,8 +879,34 @@ impl ObjectNativeCatalog {
         run_key: &str,
         in_flight: &std::collections::HashSet<String>,
     ) -> CatalogResult<bool> {
+        let run = super::IndexRunFile {
+            index_key,
+            run_name,
+            files,
+            run_key,
+        };
+        Ok(self
+            .retire_index_runs(table_id, &[run], in_flight)
+            .await?
+            .first()
+            .copied()
+            .unwrap_or(false))
+    }
+
+    /// [`Self::retire_index_run`] for every run of `runs`, in one commit, with
+    /// one judgment of which data files are gone. Returns, per run, whether its
+    /// file is retired.
+    /// # Errors
+    /// Returns an error when the commit is not accepted, as when another
+    /// instance has taken writing the table over.
+    pub async fn retire_index_runs(
+        &self,
+        table_id: &str,
+        runs: &[super::IndexRunFile<'_>],
+        in_flight: &std::collections::HashSet<String>,
+    ) -> CatalogResult<Vec<bool>> {
         self.for_table(table_id)
-            .retire_index_run(table_id, index_key, run_name, files, run_key, in_flight)
+            .retire_index_runs(table_id, runs, in_flight)
             .await
     }
 
