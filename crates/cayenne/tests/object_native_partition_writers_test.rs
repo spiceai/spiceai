@@ -39,6 +39,7 @@ use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt};
 use object_store_sim::Op;
 use object_store_sim::fault::{Fault, FaultStore};
+use tracing::instrument::WithSubscriber;
 
 const LOCATION: &str = "s3://bucket/state/cayenne/v1";
 const DATASET: &str = "orders";
@@ -346,10 +347,13 @@ impl Instance {
         west: &'static [i64],
     ) -> (u64, tokio::task::JoinHandle<cayenne::CatalogResult<()>>) {
         self.requests.arm(Op::Create, is_decision, Fault::Hold);
-        let write = tokio::spawn({
-            let instance = Arc::clone(self);
-            async move { instance.overwrite(east, west).await }
-        });
+        let write = tokio::spawn(
+            {
+                let instance = Arc::clone(self);
+                async move { instance.overwrite(east, west).await }
+            }
+            .with_current_subscriber(),
+        );
         let decision = tokio::time::timeout(WAIT, self.requests.wait_held(None))
             .await
             .expect("the decision is sent");
@@ -1654,6 +1658,32 @@ async fn a_dataset_with_an_unreadable_partition_fails_alone() {
 /// transaction nobody resolves.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_partition_taken_over_mid_transaction_is_settled_by_its_new_writer() {
+    #[derive(Clone)]
+    struct Capture(Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Capture {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .map_err(|error| std::io::Error::other(error.to_string()))?
+                .extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let writer = Capture(Arc::clone(&captured));
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .without_time()
+        .with_max_level(tracing::Level::INFO)
+        .with_writer(move || writer.clone())
+        .finish();
+    // A second dispatcher, so callsite interest is read per subscriber rather
+    // than cached from whichever registered first.
+    let _callsite_dispatch = tracing::Dispatch::new(tracing_subscriber::fmt().finish());
+    let _logs = tracing::subscriber::set_default(subscriber);
     for local in [false, true] {
         let location = Location::new(local);
         let a = Arc::new(Instance::start(&location, "a", LONG_LEASE).await);
@@ -1693,6 +1723,29 @@ async fn a_partition_taken_over_mid_transaction_is_settled_by_its_new_writer() {
             "local={local}: A's east and B's west both show the outcome A reported ({outcome:?})"
         );
         assert_eq!(prepared(&location, WEST).await, 0, "west resolved");
+        // Every participant is resolved, west by B: A removes the
+        // transaction's records rather than leaving them to the next open.
+        let objects = Arc::clone(&location.objects);
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let records: Vec<_> = objects
+                .list(None)
+                .try_collect::<Vec<_>>()
+                .await
+                .expect("list the location")
+                .into_iter()
+                .map(|object| object.location.to_string())
+                .filter(|path| path.contains("/transactions/"))
+                .collect();
+            if records.is_empty() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "local={local}: the transaction's records are removed: {records:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
         b.commit(WEST, &[30], None)
             .await
             .expect("B writes west after taking it over");
@@ -1710,6 +1763,24 @@ async fn a_partition_taken_over_mid_transaction_is_settled_by_its_new_writer() {
             west.push(30);
             west
         });
+    }
+    let logs = String::from_utf8(captured.lock().expect("captured log").clone()).expect("UTF-8");
+    let reported: Vec<&str> = logs
+        .lines()
+        .filter(|line| line.contains("recorded the outcome of transaction"))
+        .collect();
+    eprintln!("coordinator log lines: {reported:#?}");
+    assert_eq!(
+        reported.len(),
+        2,
+        "one report per location, of the taken-over participant: {reported:#?}"
+    );
+    for line in reported {
+        assert!(
+            line.contains(" INFO ")
+                && line.contains("across datasets (aborted), and another instance took over writing one of its datasets before this one applied it there; that instance applies the outcome when it takes the dataset over, so no restart is needed"),
+            "{line}"
+        );
     }
 }
 
