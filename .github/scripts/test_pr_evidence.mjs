@@ -681,10 +681,54 @@ test('snapshot workflows key each branch, and its evidence, on one workload', ()
   assert.ok(schema.includes(`    concurrency:\n      group: testoperator-schema-${schemaInputs[1]}\n      cancel-in-progress: false\n`),
     'the schema concurrency group is the same string the branch key hashes');
   assert.equal((schema.match(/bot_pr_evidence\.sh (?:update "\$\{PR_URL\}"|section) "testoperator run schema \$\{INPUT_SPICEPOD_PATH\}"/g) ?? []).length, 2);
-  // The evidence step names the workload by the dispatch input, passed through env.
-  const schemaEvidence = schema.split(/^ {6}- name: /m).find((step) => step.includes('bot_pr_evidence.sh update'));
-  assert.ok(schemaEvidence, 'the schema workflow has a step that records evidence');
-  assert.match(schemaEvidence, /^ {10}INPUT_SPICEPOD_PATH: \$\{\{ inputs\.spicepod_path \}\}$/m);
+  // Both evidence calls run in the one step whose env map carries the dispatch
+  // input, so neither can name the workload by an unset variable. Steps are split
+  // on the list marker, so a step without a name is a step of its own.
+  const schemaEvidence = schema.split(/^ {6}- /m).filter((step) => step.includes('bot_pr_evidence.sh update'));
+  assert.equal(schemaEvidence.length, 1, 'one schema step records evidence');
+  assert.equal((schemaEvidence[0].match(/bot_pr_evidence\.sh (?:update "\$\{PR_URL\}"|section) "testoperator run schema \$\{INPUT_SPICEPOD_PATH\}"/g) ?? []).length, 2,
+    'the update and section calls share the step that binds INPUT_SPICEPOD_PATH');
+  const schemaEnv = /^ {8}env:\n((?: {10}.*\n)+)/m.exec(schemaEvidence[0]);
+  assert.ok(schemaEnv, 'the schema evidence step has an env map');
+  assert.match(schemaEnv[1], /^ {10}INPUT_SPICEPOD_PATH: \$\{\{ inputs\.spicepod_path \}\}$/m,
+    'the schema evidence step binds INPUT_SPICEPOD_PATH in its env map');
+  // The same step hashes the branch key from its own env, so the key cannot fall
+  // back to an empty SNAPSHOT_INPUTS set on another step.
+  assert.ok(schemaEnv[1].includes(`          SNAPSHOT_INPUTS: ${schemaInputs[1]}\n`),
+    'the schema evidence step binds SNAPSHOT_INPUTS, the concurrency group string, in its env map');
+  assert.match(schemaEvidence[0], /^ +SNAPSHOT_KEY="\$\(printf '%s' "\$\{SNAPSHOT_INPUTS\}" \| git hash-object --stdin/m,
+    'the schema evidence step hashes the branch key itself');
+  // The dispatch workflows feed those keys. Every input a called workflow's
+  // concurrency group (and so its branch key) names is optional there, with an
+  // empty default, so a dispatch that stopped declaring or forwarding one would put
+  // every workload on one branch and one evidence entry. The inputs come from the
+  // snapshot job's own group, the one the assertions above pin.
+  for (const [callerName, callee, calleeName, groupPrefix] of [
+    ['testoperator_run_bench.yml', bench, 'testoperator_run_bench_aws.yml', 'testoperator-bench-'],
+    ['testoperator_run_cluster_bench.yml', cluster, 'testoperator_run_cluster_bench_aws.yml', 'testoperator-cluster-bench-'],
+    ['testoperator_run_schema.yml', schema, 'testoperator_run_schema_aws.yml', 'testoperator-schema-'],
+  ]) {
+    const group = new RegExp(`^ {4}concurrency:\\n {6}group: (${groupPrefix}.+)$`, 'm').exec(callee);
+    assert.ok(group, `${calleeName} declares the ${groupPrefix}… concurrency group`);
+    const keyInputs = [...new Set([...group[1].matchAll(/\binputs\.([A-Za-z0-9_-]+)/g)].map((m) => m[1]))];
+    assert.ok(keyInputs.length > 0, `${calleeName}'s concurrency group names its inputs`);
+    const caller = read(callerName);
+    const dispatch = /^ {2}workflow_dispatch:\n {4}inputs:\n((?:(?: {6}.*)?\n)+)/m.exec(caller);
+    assert.ok(dispatch, `${callerName} declares workflow_dispatch inputs`);
+    const jobsAt = caller.search(/^jobs:\s*$/m);
+    assert.ok(jobsAt >= 0, `${callerName} has jobs`);
+    const uses = new RegExp(`^ {4}uses: \\S*/\\.github/workflows/${calleeName.replaceAll('.', '\\.')}@`, 'm');
+    const calls = caller.slice(jobsAt).split(/^(?= {2}[A-Za-z0-9_-]+:\s*(?:#.*)?$)/m).filter((job) => uses.test(job));
+    assert.equal(calls.length, 1, `${callerName} calls ${calleeName} from one job`);
+    const withBlock = /^ {4}with:\n((?:(?: {6}.*)?\n)+)/m.exec(calls[0]);
+    assert.ok(withBlock, `${callerName} passes inputs to ${calleeName}`);
+    for (const name of keyInputs) {
+      assert.match(dispatch[1], new RegExp(`^ {6}${name}:\\s*$`, 'm'),
+        `${callerName} declares ${name}, part of ${calleeName}'s snapshot key, as a dispatch input`);
+      assert.match(withBlock[1], new RegExp(`^ {6}${name}: \\$\\{\\{ (?:github\\.event\\.)?inputs\\.${name} \\}\\}$`, 'm'),
+        `${callerName} forwards ${name}, part of ${calleeName}'s snapshot key`);
+    }
+  }
 });
 
 await runAll();
