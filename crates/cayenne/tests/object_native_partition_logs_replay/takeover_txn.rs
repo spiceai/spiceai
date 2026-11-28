@@ -123,17 +123,32 @@ fn arm(instance: &Instance, op: Op, predicate: impl Fn(&Path) -> bool + Send + S
 }
 
 impl Replay {
-    async fn new(local: bool) -> Self {
+    /// With `late`, the new holders open their catalogs before the partitions
+    /// are registered, so a takeover is the first open of the partition's log.
+    async fn new(local: bool, late: bool) -> Self {
         let location = Location::new(local);
         let c = Arc::new(start(&location, "c", config()).await);
-        c.create(&[EAST, WEST]).await;
+        let (x, y) = if late {
+            c.create_empty().await;
+            c.hold(&[EAST, WEST]).await.expect("c holds both");
+            let x = Arc::new(start(&location, "x", config()).await);
+            let y = Arc::new(start(&location, "y", config()).await);
+            for value in [EAST, WEST] {
+                c.register(value).await.expect("c registers the partition");
+            }
+            (x, y)
+        } else {
+            c.create(&[EAST, WEST]).await;
+            (
+                Arc::new(start(&location, "x", config()).await),
+                Arc::new(start(&location, "y", config()).await),
+            )
+        };
         for p in [P, Q] {
             c.commit(VALUES[p], OLD[p], None)
                 .await
                 .expect("c writes the partition");
         }
-        let x = Arc::new(start(&location, "x", config()).await);
-        let y = Arc::new(start(&location, "y", config()).await);
         let heads = [
             location.partition_log(EAST).await.join("head"),
             location.partition_log(WEST).await.join("head"),
@@ -618,7 +633,7 @@ struct Ended {
     compared_until_restart: Option<usize>,
 }
 
-async fn replay(trace: &Trace, local: bool) -> Result<Ended, String> {
+async fn replay(trace: &Trace, local: bool, late: bool) -> Result<Ended, String> {
     let schedule = code_schedule(trace);
     let crash = trace.run.contains("coordinator-crash");
     let fix = if crash {
@@ -627,7 +642,7 @@ async fn replay(trace: &Trace, local: bool) -> Result<Ended, String> {
         "partition-logs-takeover-txn-holder-aborts-at-takeover"
     };
     let steps = cayenne_metastore_model::partition_takeover_txn_steps(fix, &schedule);
-    let mut replay = Replay::new(local).await;
+    let mut replay = Replay::new(local, late).await;
     let mut restart_at = None;
     for (index, action) in schedule.iter().enumerate() {
         let at = |e: String| format!("{} local={local} step {index} {action}: {e}", trace.label());
@@ -662,6 +677,10 @@ async fn replay(trace: &Trace, local: bool) -> Result<Ended, String> {
 }
 
 async fn replay_file(text: &str) {
+    replay_file_with(text, false).await;
+}
+
+async fn replay_file_with(text: &str, late: bool) {
     let mut failures = Vec::new();
     let mut replayed = 0;
     for trace in traces(text) {
@@ -669,10 +688,12 @@ async fn replay_file(text: &str) {
             continue;
         }
         for local in [false, true] {
-            let replayed_trace =
-                tokio::time::timeout(std::time::Duration::from_secs(120), replay(&trace, local))
-                    .await
-                    .unwrap_or_else(|_| Err(format!("{} local={local}: timed out", trace.label())));
+            let replayed_trace = tokio::time::timeout(
+                std::time::Duration::from_secs(120),
+                replay(&trace, local, late),
+            )
+            .await
+            .unwrap_or_else(|_| Err(format!("{} local={local}: timed out", trace.label())));
             match replayed_trace {
                 Ok(ended) => {
                     replayed += 1;
@@ -726,4 +747,20 @@ async fn takeover_txn_fix_and_holder_resolves_witnesses() {
     ] {
         replay_file(text).await;
     }
+}
+
+/// The current-defect traces with the new holders opening their catalogs
+/// before the partitions are registered: each takeover is then the first open
+/// of the partition's log (`hold_partitions` opens it as its writer through
+/// `open_with_unit`), which does not run the takeover resolution
+/// `take_over_at` runs, so a partition taken over this way mid-transaction
+/// stays prepared. Fails on the code at 012821a427 (F1 by a first open).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "reproduces F1 by a first open of a taken-over partition log; fails until a takeover through open settles undecided transactions"]
+async fn takeover_txn_current_defect_traces_take_over_by_opening() {
+    replay_file_with(
+        include_str!("../traces/partition-logs-takeover-txn-current.jsonl"),
+        true,
+    )
+    .await;
 }
