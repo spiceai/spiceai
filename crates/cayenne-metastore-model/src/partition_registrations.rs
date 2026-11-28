@@ -201,6 +201,10 @@ pub(crate) struct State {
     conflict_reopened: bool,
     reopened_from_checkpoint: bool,
     refused_stale: bool,
+    /// P's first writer followed while it still held P at g1.
+    followed_holding: bool,
+    /// ... and was refused by the guard once a newer registration landed.
+    refused_after_following: bool,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Action {
@@ -341,6 +345,8 @@ impl Model for Protocol {
             conflict_reopened: false,
             reopened_from_checkpoint: false,
             refused_stale: false,
+            followed_holding: false,
+            refused_after_following: false,
         }]
     }
     fn actions(&self, s: &State, actions: &mut Vec<Action>) {
@@ -528,6 +534,7 @@ impl Model for Protocol {
                 if let Some(reg) = next.registrants[i].as_mut() {
                     reg.observed = Some(s.log.len());
                 }
+                next.followed_holding |= i == A && s.leases[P] == 1;
             }
             Action::Decide(i) => {
                 let r = s.registrants[i]?;
@@ -548,6 +555,8 @@ impl Model for Protocol {
                 next.stale_told_registered |= told == Told::Registered
                     && state.regs[r.partition].is_some_and(|g| g > r.generation);
                 next.refused_stale |= told == Told::Refused;
+                next.refused_after_following |=
+                    told == Told::Refused && i == A && s.followed_holding;
                 if let Some(reg) = next.registrants[i].as_mut() {
                     reg.told = Some(told);
                 }
@@ -669,6 +678,10 @@ impl Model for Protocol {
                     >= 2
             }),
             Property::sometimes("stale owner refused", |_, s: &State| s.refused_stale),
+            Property::sometimes(
+                "a writer that followed holding its partition is refused by a newer registration",
+                |_, s: &State| s.refused_after_following,
+            ),
             Property::sometimes(
                 "conflicting registration sends the holder to read its log back",
                 |_, s: &State| s.conflict_reopened && s.h.stop == Stop::Running,

@@ -627,7 +627,9 @@ impl Replay {
                 let i: usize = argument.parse().map_err(|_| "registrant")?;
                 let dataset_head = self.head.clone();
                 let registrant = self.registrants[i].as_mut().ok_or("no registrant")?;
-                if registrant.change.is_some() {
+                // A registration in flight, or one the code already decided
+                // where the model follows again first: its own re-follow.
+                if registrant.change.is_some() || registrant.told.is_some() {
                     self.collapse("re-follow");
                     return Ok(());
                 }
