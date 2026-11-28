@@ -26,6 +26,11 @@ limitations under the License.
 //!
 //! The dataset names only its param and where Cayenne keeps its files: `access`, the time
 //! column and the rest of the acceleration come from the logs dataset defaults.
+//!
+//! Full-text search on `body`, keyed by `trace_id`, must find exactly the records whose body
+//! holds the searched token, with the index in memory or in files, after every export, after
+//! a burst of concurrent exports, and after a restart. The expected records follow from the
+//! bodies the test writes, not from Spice.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -47,6 +52,7 @@ use runtime::Runtime;
 use spicepod::acceleration::Acceleration;
 use spicepod::component::dataset::Dataset;
 use spicepod::param::Params;
+use spicepod::semantic::{Column, FullTextSearchConfig, IndexStore};
 
 use crate::{
     RecordBatch, configure_test_datafusion, init_tracing,
@@ -663,4 +669,293 @@ async fn otlp_logs_dataset_without_cayenne_fails_to_load() -> Result<(), anyhow:
     load.abort();
     rt.shutdown().await;
     Ok(())
+}
+
+/// Log bodies for the full-text search tests. Each record takes one, so which records hold the
+/// token `timeout` follows from these literals (see [`holds_token`]), not from Spice. The
+/// negatives include `time out` as two words.
+const FTS_BODIES: &[&str] = &[
+    "upstream request timeout after 30s",
+    "connection reset by peer",
+    "user signed in from a new device",
+    "db query timeout on shard 3",
+    "cache miss for key session",
+    "time out waiting for the lock",
+    "payment declined by issuer",
+    "health check passed",
+];
+
+const FTS_TOKEN: &str = "timeout";
+
+/// Whether `body` holds `token` as a word, splitting on every non-alphanumeric character.
+fn holds_token(body: &str, token: &str) -> bool {
+    body.split(|c: char| !c.is_alphanumeric())
+        .any(|word| word == token)
+}
+
+/// An export of `records` records with string bodies drawn from [`FTS_BODIES`] and the unique
+/// trace ids `first_trace`, `first_trace + 1`, ..., returned with the trace ids (lowercase hex,
+/// as the table stores them) of the records whose body holds [`FTS_TOKEN`].
+fn fts_export(
+    rng: &mut StdRng,
+    first_time: u64,
+    first_trace: u128,
+    records: usize,
+) -> (ExportLogsServiceRequest, Vec<String>) {
+    let mut matching = Vec::new();
+    let log_records = (0..records)
+        .map(|i| {
+            let body = FTS_BODIES[rng.random_range(0..FTS_BODIES.len())];
+            let trace_id = (first_trace + i as u128).to_be_bytes().to_vec();
+            if holds_token(body, FTS_TOKEN) {
+                matching.push(hex(&trace_id).expect("trace ids are never all zero"));
+            }
+            LogRecord {
+                time_unix_nano: first_time + i as u64,
+                observed_time_unix_nano: 0,
+                severity_number: 17,
+                severity_text: "ERROR".to_string(),
+                body: Some(string(body)),
+                attributes: vec![],
+                dropped_attributes_count: 0,
+                flags: 0,
+                trace_id,
+                span_id: (0..8).map(|_| rng.random()).collect(),
+                event_name: String::new(),
+            }
+        })
+        .collect();
+    let request = ExportLogsServiceRequest {
+        resource_logs: vec![ResourceLogs {
+            resource: Some(Resource {
+                attributes: vec![kv("service.name", string("checkout"))],
+                dropped_attributes_count: 0,
+                entity_refs: vec![],
+            }),
+            scope_logs: vec![ScopeLogs {
+                scope: None,
+                log_records,
+                schema_url: String::new(),
+            }],
+            schema_url: String::new(),
+        }],
+    };
+    (request, matching)
+}
+
+/// The logs dataset with full-text search on `body`, keyed by `trace_id`, as a spicepod writes
+/// it: Cayenne in file mode, appending, with the index in `index_store`.
+fn fts_logs_dataset(
+    data_dir: &str,
+    metadata_dir: &str,
+    index_store: IndexStore,
+    index_dir: &str,
+) -> Dataset {
+    let mut ds = logs_dataset(data_dir, metadata_dir);
+    if let Some(acceleration) = ds.acceleration.as_mut() {
+        acceleration.engine = Some("cayenne".to_string());
+        acceleration.refresh_mode = Some(spicepod::acceleration::RefreshMode::Append);
+    }
+    let mut fts = FullTextSearchConfig::enabled().with_row_id("trace_id");
+    fts.index_store = Some(index_store);
+    if index_store == IndexStore::File {
+        fts.index_directory = Some(index_dir.to_string());
+    }
+    ds.columns = vec![Column::new("body").with_full_text_search(fts)];
+    ds
+}
+
+/// Starts the runtime and waits for it to be ready, failing as soon as the logs dataset
+/// reports an error rather than waiting out the readiness timeout.
+///
+/// The results cache is off: a write to the dataset does not evict a cached `text_search`
+/// answer, which is served until `item_ttl` passes. These tests check the index, so every
+/// search must reach it.
+async fn start_fts_runtime(ds: &Dataset) -> Result<Arc<Runtime>, anyhow::Error> {
+    let app = AppBuilder::new("otel_logs_fts")
+        .with_dataset(ds.clone())
+        .with_sql_cache(spicepod::component::caching::SQLResultsCacheConfig {
+            enabled: false,
+            ..Default::default()
+        })
+        .build();
+    configure_test_datafusion();
+    let rt = Arc::new(Runtime::builder().with_app(app).build().await);
+    let load = tokio::spawn(Arc::clone(&rt).load_components());
+    let name = datafusion::common::TableReference::from(TABLE);
+    let dataset_failed = || {
+        matches!(
+            rt.status().get_dataset_statuses().get(&name),
+            Some(runtime::status::ComponentStatus::Error(_))
+        )
+    };
+    crate::utils::wait_until_true(Duration::from_mins(2), || async {
+        rt.status().is_ready() || dataset_failed()
+    })
+    .await;
+    if !rt.status().is_ready() {
+        let status = rt.status().get_dataset_statuses().get(&name).cloned();
+        load.abort();
+        rt.shutdown().await;
+        anyhow::bail!("the logs dataset with full-text search did not load: {status:?}");
+    }
+    load.await?;
+    Ok(rt)
+}
+
+/// Far above the number of records the tests write, so the limit never truncates a search.
+const FTS_LIMIT: usize = 1_000_000;
+
+/// `text_search` for [`FTS_TOKEN`] returns exactly the trace ids in `expected`.
+async fn assert_search_finds(
+    rt: &Arc<Runtime>,
+    expected: &[String],
+    when: &str,
+) -> Result<(), anyhow::Error> {
+    let batches = run_query(
+        rt,
+        &format!("SELECT trace_id FROM text_search({TABLE}, '{FTS_TOKEN}', body, {FTS_LIMIT})"),
+    )
+    .await?;
+    let mut ids: Vec<String> = batches
+        .iter()
+        .flat_map(|batch| string_column(batch, "trace_id"))
+        .map(|id| id.ok_or_else(|| anyhow::anyhow!("text_search returned a null trace_id")))
+        .collect::<Result<_, _>>()?;
+    ids.sort();
+    let mut expected = expected.to_vec();
+    expected.sort();
+    assert_eq!(
+        ids.len(),
+        expected.len(),
+        "{when}: text_search found {} records whose body holds '{FTS_TOKEN}', expected {}",
+        ids.len(),
+        expected.len()
+    );
+    assert!(
+        ids == expected,
+        "{when}: text_search returned other trace ids than the records whose body holds '{FTS_TOKEN}'"
+    );
+    Ok(())
+}
+
+/// Counting the matches with `text_search` in a subquery, as a count over the whole table
+/// does, counts exactly `expected` rows. The searched column is named in the subquery while
+/// the enclosing query reads the same table, so it also resolves as a column of that query.
+async fn assert_search_counts(
+    rt: &Arc<Runtime>,
+    expected: usize,
+    when: &str,
+) -> Result<(), anyhow::Error> {
+    let counted = run_query(
+        rt,
+        &format!(
+            "SELECT count(*) FROM {TABLE} WHERE trace_id IN \
+             (SELECT trace_id FROM text_search({TABLE}, '{FTS_TOKEN}', body, {FTS_LIMIT}))"
+        ),
+    )
+    .await?;
+    let count = counted[0]
+        .column(0)
+        .as_primitive::<arrow::datatypes::Int64Type>()
+        .value(0);
+    assert_eq!(
+        count,
+        i64::try_from(expected).expect("fits"),
+        "{when}: count of the rows text_search matches"
+    );
+    Ok(())
+}
+
+/// Full-text search over an OTLP logs dataset's `body` finds exactly the records whose body
+/// holds the token: after each of several exports, after a burst of concurrent exports, and
+/// after a restart.
+async fn otlp_logs_full_text_search(index_store: IndexStore) -> Result<(), anyhow::Error> {
+    const RECORDS_PER_EXPORT: usize = 2_000;
+    let _tracing = init_tracing(Some("integration=debug,info"));
+    let seed: u64 = std::env::var("OTEL_LOGS_TEST_SEED")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0x5eed_0f75);
+    eprintln!("seed = {seed}, index_store = {index_store}");
+    let mut rng = StdRng::seed_from_u64(seed);
+
+    let temp_dir = tempfile::tempdir()?;
+    let path = |name: &str| temp_dir.path().join(name).to_string_lossy().to_string();
+    // A configured `index_directory` must exist; the default one is created by Spice.
+    std::fs::create_dir_all(path("fts"))?;
+    let ds = fts_logs_dataset(&path("data"), &path("metadata"), index_store, &path("fts"));
+
+    let mut next_export = 0_u64;
+    let mut make_export = |rng: &mut StdRng| {
+        let n = next_export;
+        next_export += 1;
+        fts_export(
+            rng,
+            1_700_000_000_000_000_000 + n * 1_000_000,
+            1 + u128::from(n) * 1_000_000,
+            RECORDS_PER_EXPORT,
+        )
+    };
+    let mut expected: Vec<String> = Vec::new();
+
+    {
+        register_test_connectors().await;
+        let rt = start_fts_runtime(&ds).await?;
+        assert_search_finds(&rt, &expected, "before any export").await?;
+
+        // Exports one after another, searched after each.
+        for n in 0..3 {
+            let (request, matching) = make_export(&mut rng);
+            export(&rt, request).await?;
+            expected.extend(matching);
+            assert_search_finds(&rt, &expected, &format!("after export {n}")).await?;
+        }
+
+        // A burst of exports at once, as a busy collector sends them.
+        let burst: Vec<_> = (0..8).map(|_| make_export(&mut rng)).collect();
+        let mut writes = Vec::new();
+        for (request, matching) in burst {
+            expected.extend(matching);
+            writes.push(export(&rt, request));
+        }
+        for result in futures::future::join_all(writes).await {
+            result?;
+        }
+        assert_search_finds(&rt, &expected, "after a burst of concurrent exports").await?;
+        assert_search_counts(&rt, expected.len(), "after a burst of concurrent exports").await?;
+        assert!(
+            expected.len() > 1_000,
+            "the test should search a few thousand matches, has {}",
+            expected.len()
+        );
+
+        rt.shutdown().await;
+        drop(rt);
+    }
+
+    // A restart serves the same matches before the next export, and keeps indexing.
+    {
+        register_test_connectors().await;
+        let rt = start_fts_runtime(&ds).await?;
+        assert_search_finds(&rt, &expected, "after a restart").await?;
+        let (request, matching) = make_export(&mut rng);
+        export(&rt, request).await?;
+        expected.extend(matching);
+        assert_search_finds(&rt, &expected, "after an export following the restart").await?;
+        assert_search_counts(&rt, expected.len(), "after an export following the restart").await?;
+        rt.shutdown().await;
+        drop(rt);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn otlp_logs_full_text_search_with_a_file_index() -> Result<(), anyhow::Error> {
+    otlp_logs_full_text_search(IndexStore::File).await
+}
+
+#[tokio::test]
+async fn otlp_logs_full_text_search_with_a_memory_index() -> Result<(), anyhow::Error> {
+    otlp_logs_full_text_search(IndexStore::Memory).await
 }
