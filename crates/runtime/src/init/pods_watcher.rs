@@ -232,6 +232,15 @@ fn start_time_query(query: Option<&Query>) -> Query {
     query
 }
 
+/// The warning for a reload that changes the `secrets:` stores. The stores are
+/// loaded once, when spiced starts, so every component keeps resolving its
+/// references through the stores it started with.
+fn reload_secrets_warning(current: &App, new: &App) -> Option<&'static str> {
+    (current.secrets != new.secrets).then_some(
+        "`secrets` changed, but secret stores are loaded when spiced starts: the previous stores stay in effect, also for the components this reload recreates. Restart spiced to apply it.",
+    )
+}
+
 /// The deprecated-engine warning for a reload from `current` to `new`: it names only the
 /// datasets and views the reload adds or changes, since startup (or an earlier reload)
 /// already named the rest.
@@ -341,6 +350,9 @@ impl Runtime {
             // Most of `runtime.*` sizes or builds something that is already
             // running. Say so rather than silently ignoring the edit.
             warn_on_start_time_only_changes(&current_app.runtime, &new_app.runtime);
+            if let Some(warning) = reload_secrets_warning(current_app, &new_app) {
+                tracing::warn!("{warning}");
+            }
             crate::log_refused_components(&new_app, Some(current_app));
 
             // Startup warned about the components already loaded, so name only the ones
