@@ -336,14 +336,20 @@ impl ExtensionPlanner for IndexTableScanExtensionPlanner {
     }
 }
 
+/// Runs every batch of its input through each index in turn ([`Index::compute_index`]), the
+/// output of one the input of the next, and passes the result on with the input's schema.
+///
+/// Planned over an indexed table's scan, and over the input of a write that reaches the
+/// accelerator directly, whose rows no scan of the source will ever index.
 #[derive(Debug)]
-pub(crate) struct IndexerExec {
+pub struct IndexerExec {
     input_exec: Arc<dyn ExecutionPlan>,
     indexes: Vec<Arc<dyn Index + Send + Sync>>,
 }
 
 impl IndexerExec {
-    pub(crate) fn new(
+    #[must_use]
+    pub fn new(
         input_exec: Arc<dyn ExecutionPlan>,
         indexes: Vec<Arc<dyn Index + Send + Sync>>,
     ) -> Self {

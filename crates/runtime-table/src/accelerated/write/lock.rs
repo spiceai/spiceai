@@ -57,6 +57,16 @@ limitations under the License.
 //!   them. Anything composing writes that way has to decide whether it needs
 //!   the guard across the pair.
 //!
+//! It also owns the write window of the dataset's search indexes for a write
+//! that reaches the accelerator without passing through the source or a
+//! refresh (`write_mode` resolving to accelerator-only, as for a `sink`). Those
+//! rows are indexed on their way into the accelerator, so the window opens here,
+//! under the guard and before the write's input runs, and closes here once the
+//! write's stream has ended: committed when the accelerator has committed the
+//! rows, discarded when the write failed or was abandoned. Opening it anywhere
+//! the guard is not held would let two writes share one index's window, and
+//! the second's start would discard what the first had staged.
+//!
 //! Lock ordering: this is taken *before* any lock the wrapped write takes
 //! (a partitioned Cayenne dual write takes that table's write coordinator
 //! inside its own write), which is the order snapshot creation and refresh
@@ -80,8 +90,28 @@ use datafusion::physical_plan::{
     SendableRecordBatchStream,
 };
 use futures::{StreamExt, TryStreamExt};
-use tokio::sync::Mutex;
+use spice_table::{Index, WriteWindow};
+use tokio::sync::{Mutex, OwnedMutexGuard};
 use util::session_state::SupersededRows;
+
+use crate::accelerated::sink::{finalize_indexes, prepare_indexes, rollback_indexes};
+
+/// Names this write in the index lifecycle's diagnostics.
+const SINK_NAME: &str = "DirectWrite";
+
+/// The search indexes a direct write feeds as its rows flow to the accelerator,
+/// and the kind of write it is.
+#[derive(Debug)]
+pub(crate) struct IndexedWrite {
+    indexes: Vec<Arc<dyn Index + Send + Sync>>,
+    window: WriteWindow,
+}
+
+impl IndexedWrite {
+    pub(crate) fn new(indexes: Vec<Arc<dyn Index + Send + Sync>>, window: WriteWindow) -> Self {
+        Self { indexes, window }
+    }
+}
 
 /// What a write that completed without an error records.
 struct Finished {
@@ -116,6 +146,9 @@ pub(crate) struct AcceleratorWriteLockExec {
     last_updated_at: Option<Arc<AtomicI64>>,
     /// The rows the write did not keep, recorded once it completes.
     superseded: Option<Arc<SupersededRows>>,
+    /// The indexes whose write window this write opens and closes, when its rows
+    /// are indexed on their way into the accelerator.
+    indexed: Option<Arc<IndexedWrite>>,
     dataset_name: TableReference,
     plan_properties: Arc<PlanProperties>,
 }
@@ -130,6 +163,7 @@ impl AcceleratorWriteLockExec {
         accelerator_write_mutex: Arc<Mutex<()>>,
         last_updated_at: Option<Arc<AtomicI64>>,
         superseded: Option<Arc<SupersededRows>>,
+        indexed: Option<Arc<IndexedWrite>>,
         dataset_name: TableReference,
     ) -> Self {
         let plan_properties = Arc::new(
@@ -145,6 +179,7 @@ impl AcceleratorWriteLockExec {
             accelerator_write_mutex,
             last_updated_at,
             superseded,
+            indexed,
             dataset_name,
             plan_properties,
         }
@@ -211,6 +246,7 @@ impl ExecutionPlan for AcceleratorWriteLockExec {
             Arc::clone(&self.accelerator_write_mutex),
             self.last_updated_at.clone(),
             self.superseded.clone(),
+            self.indexed.clone(),
             self.dataset_name.clone(),
         )))
     }
@@ -225,6 +261,7 @@ impl ExecutionPlan for AcceleratorWriteLockExec {
         let accelerator_write_mutex = Arc::clone(&self.accelerator_write_mutex);
         let last_updated_at = self.last_updated_at.clone();
         let superseded = self.superseded.clone();
+        let indexed = self.indexed.clone();
         let dataset_name = self.dataset_name.clone();
 
         // The guard is threaded through the stream's own state, so it is
@@ -236,38 +273,146 @@ impl ExecutionPlan for AcceleratorWriteLockExec {
             tracing::debug!(
                 "Holding the accelerator write lock for a direct write to dataset {dataset_name}"
             );
-            let input_stream = input.execute(partition, context)?;
-            let finished = Finished {
-                last_updated_at,
-                superseded,
-                dataset_name,
-            };
-
-            Ok::<_, DataFusionError>(futures::stream::unfold(
-                (input_stream, guard, finished, false),
-                |(mut input_stream, guard, finished, failed)| async move {
-                    let Some(batch) = input_stream.next().await else {
-                        // The write has finished. Move the freshness marker,
-                        // and record the rows it did not keep, here, under the guard, so the next holder of the lock
-                        // — an acceleration snapshot — reads a timestamp that
-                        // already accounts for these rows.
-                        if !failed {
-                            finished.record();
-                        }
-                        drop(guard);
-                        return None;
-                    };
-
-                    let dataset = finished.dataset_name.table();
-                    let batch =
-                        batch.map_err(|error| rewrite_internal_data_table_error(error, dataset));
-                    let failed = failed || batch.is_err();
-                    Some((batch, (input_stream, guard, finished, failed)))
+            // Open the indexes' window before the input runs: the input indexes
+            // the rows as they flow to the accelerator.
+            if let Some(indexed) = &indexed {
+                prepare_indexes(SINK_NAME, indexed.indexes.iter(), indexed.window).await?;
+            }
+            let mut state = WriteState {
+                input_stream: None,
+                window: indexed,
+                guard: Some(guard),
+                finished: Finished {
+                    last_updated_at,
+                    superseded,
+                    dataset_name,
                 },
-            ))
+                last_batch: None,
+                failed: false,
+                done: false,
+            };
+            match input.execute(partition, context) {
+                Ok(input_stream) => state.input_stream = Some(input_stream),
+                Err(error) => {
+                    state.discard_window().await;
+                    return Err(error);
+                }
+            }
+
+            Ok::<_, DataFusionError>(futures::stream::unfold(state, WriteState::next))
         })
         .try_flatten();
 
         Ok(Box::pin(RecordBatchStreamAdapter::new(schema, stream)))
+    }
+}
+
+/// The state of a guarded write's output stream.
+///
+/// Each batch the input yields is held back until the next one arrives, so the
+/// last — a write sink's row count, which it yields once the accelerator has
+/// committed — is handed on only after the write has been recorded and its
+/// index window committed. A caller that stops reading at the row count has
+/// therefore never left the window open on a committed write.
+struct WriteState {
+    input_stream: Option<SendableRecordBatchStream>,
+    /// Open from before the input runs until the write ends; `None` once closed,
+    /// or when the write indexes nothing.
+    window: Option<Arc<IndexedWrite>>,
+    guard: Option<OwnedMutexGuard<()>>,
+    finished: Finished,
+    last_batch: Option<arrow::array::RecordBatch>,
+    failed: bool,
+    done: bool,
+}
+
+impl WriteState {
+    async fn next(mut self) -> Option<(DataFusionResult<arrow::array::RecordBatch>, WriteState)> {
+        loop {
+            if self.done {
+                return None;
+            }
+            let item = match self.input_stream.as_mut() {
+                Some(input_stream) => input_stream.next().await,
+                None => None,
+            };
+            match item {
+                // After a failure there is nothing left to commit: pass batches on.
+                Some(Ok(batch)) if self.failed => return Some((Ok(batch), self)),
+                Some(Ok(batch)) => {
+                    if let Some(previous) = self.last_batch.replace(batch) {
+                        return Some((Ok(previous), self));
+                    }
+                }
+                Some(Err(error)) => {
+                    // The accelerator did not commit this write: discard what the
+                    // indexes staged for it before the caller sees the failure.
+                    self.discard_window().await;
+                    self.failed = true;
+                    self.last_batch = None;
+                    let dataset = self.finished.dataset_name.table();
+                    return Some((Err(rewrite_internal_data_table_error(error, dataset)), self));
+                }
+                None => {
+                    // The write has finished. Commit the indexes' window, move the
+                    // freshness marker and record the rows the write did not keep
+                    // here, under the guard, so the next holder of the lock — an
+                    // acceleration snapshot — reads a timestamp that already
+                    // accounts for these rows, and the next write opens a window
+                    // on indexes that hold them.
+                    self.done = true;
+                    if self.failed {
+                        self.guard = None;
+                        return None;
+                    }
+                    if let Some(indexed) = self.window.take()
+                        && let Err(error) =
+                            finalize_indexes(SINK_NAME, indexed.indexes.iter()).await
+                    {
+                        self.guard = None;
+                        self.last_batch = None;
+                        return Some((Err(error), self));
+                    }
+                    self.finished.record();
+                    self.guard = None;
+                    let last = self.last_batch.take()?;
+                    return Some((Ok(last), self));
+                }
+            }
+        }
+    }
+
+    /// Closes the indexes' window without committing it.
+    async fn discard_window(&mut self) {
+        if let Some(indexed) = self.window.take() {
+            rollback_indexes(SINK_NAME, indexed.indexes.iter()).await;
+        }
+    }
+}
+
+impl Drop for WriteState {
+    /// A write abandoned before its stream ended was not committed by the
+    /// accelerator, so what the indexes staged for it is discarded. The guard
+    /// moves into that work, so no other write opens a window on these indexes
+    /// before the staged rows are gone.
+    fn drop(&mut self) {
+        let Some(indexed) = self.window.take() else {
+            return;
+        };
+        let guard = self.guard.take();
+        let dataset_name = self.finished.dataset_name.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                rollback_indexes(SINK_NAME, indexed.indexes.iter()).await;
+                drop(guard);
+            });
+        } else {
+            // Every write stream is driven, and dropped, on the runtime. Off it, the
+            // staged rows wait for the next window: a full-text index discards whatever
+            // is staged when its next write starts.
+            tracing::debug!(
+                "A write to dataset {dataset_name} was abandoned outside the async runtime, so its search indexes could not discard the rows staged for it."
+            );
+        }
     }
 }

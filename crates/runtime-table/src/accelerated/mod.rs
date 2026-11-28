@@ -2706,11 +2706,13 @@ impl AcceleratedTable {
     /// for a write its own validation went on to refuse.
     ///
     /// `superseded` holds the rows the write does not keep, recorded with the
-    /// timestamp.
+    /// timestamp. `indexed` names the indexes the write's input feeds, whose
+    /// write window opens under the lock and closes when the write ends.
     fn guard_accelerator_write(
         &self,
         plan: Arc<dyn ExecutionPlan>,
         superseded: Option<Arc<util::session_state::SupersededRows>>,
+        indexed: Option<Arc<write::lock::IndexedWrite>>,
     ) -> Arc<dyn ExecutionPlan> {
         if !self.write_mode.reaches_accelerator() {
             return plan;
@@ -2726,6 +2728,7 @@ impl AcceleratedTable {
             Arc::clone(&self.accelerator_write_mutex),
             last_updated_at,
             superseded,
+            indexed,
             self.dataset_name.clone(),
         ))
     }
@@ -2892,11 +2895,32 @@ impl TableLayer for AcceleratedTable {
         self.stamp_unguarded_write();
 
         let mut superseded = None;
+        let mut indexed = None;
         let plan = match &self.write_mode {
             WriteMode::AcceleratorOnly => {
                 // Writes go only to the accelerator: its source discards them (`sink`).
                 // The accelerator counts the rows the statement does not keep into
                 // the session it runs on; they are recorded once the write completes.
+                //
+                // Nothing else will index these rows: a refresh indexes the rows it reads
+                // from the source and a change stream the rows it carries, but these reach
+                // neither. So they are indexed on their way into the accelerator, in a write
+                // window `guard_accelerator_write` opens under the write lock and commits
+                // once the accelerator has committed the rows.
+                let dataset_indexes =
+                    refresh_task::collect_all_indexes(&self.accelerator, &self.federated);
+                let input = if dataset_indexes.is_empty() {
+                    input
+                } else {
+                    indexed = Some(Arc::new(write::lock::IndexedWrite::new(
+                        dataset_indexes.clone(),
+                        spice_table::WriteWindow::from(overwrite),
+                    )));
+                    Arc::new(runtime_datafusion_index::analyzer::IndexerExec::new(
+                        input,
+                        dataset_indexes,
+                    )) as Arc<dyn ExecutionPlan>
+                };
                 let counting = state
                     .as_any()
                     .downcast_ref::<datafusion::execution::SessionState>()
@@ -2948,7 +2972,7 @@ impl TableLayer for AcceleratedTable {
             )?,
         };
 
-        Ok(self.guard_accelerator_write(plan, superseded))
+        Ok(self.guard_accelerator_write(plan, superseded, indexed))
     }
 
     async fn delete_from(
@@ -2996,7 +3020,7 @@ impl TableLayer for AcceleratedTable {
             }
         };
 
-        Ok(self.guard_accelerator_write(plan, None))
+        Ok(self.guard_accelerator_write(plan, None, None))
     }
 
     async fn update(
@@ -3050,7 +3074,7 @@ impl TableLayer for AcceleratedTable {
             }
         };
 
-        Ok(self.guard_accelerator_write(plan, None))
+        Ok(self.guard_accelerator_write(plan, None, None))
     }
 
     async fn truncate(
@@ -3091,7 +3115,7 @@ impl TableLayer for AcceleratedTable {
             }
         };
 
-        Ok(self.guard_accelerator_write(plan, None))
+        Ok(self.guard_accelerator_write(plan, None, None))
     }
 
     async fn scan_with_args<'a>(
