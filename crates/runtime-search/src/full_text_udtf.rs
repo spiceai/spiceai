@@ -261,6 +261,19 @@ impl<E: TableProviderExplorer> TextSearchTableFunc<E> {
     }
 }
 
+/// The column an identifier argument names.
+///
+/// In a subquery, an identifier such as the searched column resolves against the enclosing
+/// query when that query reads a column of the same name — `body` in
+/// `... WHERE id IN (SELECT id FROM text_search(t, 'q', body))` over `t` — and arrives as an
+/// outer reference. It still only names the column to search.
+fn named_column(expr: &Expr) -> Option<&Column> {
+    match expr {
+        Expr::Column(column) | Expr::OuterReferenceColumn(_, column) => Some(column),
+        _ => None,
+    }
+}
+
 impl<E: TableProviderExplorer> TextSearchTableFunc<E> {
     fn parse_args(args: &[Expr]) -> DataFusionResult<TextSearchTableFuncArgs> {
         // Split args into positional and named. Named args carry a
@@ -285,7 +298,7 @@ impl<E: TableProviderExplorer> TextSearchTableFunc<E> {
             }
         }
         let mut named: std::collections::HashMap<&str, &Expr> = std::collections::HashMap::new();
-        let positional: Vec<&Expr> = args
+        let positional: Vec<Expr> = args
             .iter()
             .filter(|a| {
                 if let Some((name, inner)) = named_param(a) {
@@ -295,8 +308,15 @@ impl<E: TableProviderExplorer> TextSearchTableFunc<E> {
                     true
                 }
             })
+            .enumerate()
+            .map(|(position, arg)| match named_column(arg) {
+                // Only the third argument, the searched column, is an identifier that can
+                // arrive as an outer reference. Its name is all that is used.
+                Some(column) if position == 2 => Expr::Column(Column::from_name(&column.name)),
+                _ => arg.clone(),
+            })
             .collect();
-        let mut args = positional.into_iter();
+        let mut args = positional.iter();
 
         let tbl = args.next();
         let Some(Expr::Column(c)) = tbl else {
@@ -377,7 +397,7 @@ impl<E: TableProviderExplorer> TextSearchTableFunc<E> {
         // Merge in named args for any optional field not set positionally.
         let (mut column, mut limit, mut include_score) = (column, limit, include_score);
         if column.is_none() {
-            if let Some(Expr::Column(Column { name, .. })) = named.get("column") {
+            if let Some(Column { name, .. }) = named.get("column").and_then(|e| named_column(e)) {
                 column = Some(name.clone());
             } else if let Some(Expr::Literal(ScalarValue::Utf8(Some(s)), _)) = named.get("column") {
                 column = Some(s.clone());
