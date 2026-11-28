@@ -155,7 +155,7 @@ pub(crate) fn build_full_text_database_index(
 /// Registers `index` on `inner_table_provider`, reusing an index layer already at
 /// the top of the stack so several indexes compose onto one layer rather than
 /// stacking a layer apiece.
-fn register_index(
+pub(crate) fn register_index(
     inner_table_provider: &Arc<dyn TableProvider>,
     index: Arc<dyn Index + Send + Sync>,
 ) -> Arc<SpiceTable> {

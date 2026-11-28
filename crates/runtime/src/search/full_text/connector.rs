@@ -25,22 +25,67 @@ use crate::component::dataset::DatasetSpec;
 use crate::component::{ComponentInitialization, dataset::acceleration::RefreshMode};
 use crate::dataconnector::{DataConnector, DataConnectorError, DataConnectorResult};
 use crate::federated::FederatedTable;
-use crate::search::full_text::table::{add_full_text_search_to_table, dataset_attaches_stream};
+use crate::search::full_text::table::{
+    build_full_text_database_index, dataset_attaches_stream, register_index,
+};
 use data_connector_api::accelerated::{AcceleratorSetup, RegisteredAcceleratedTable};
 use data_connector_api::federated::FederatedTableProvider;
 use futures::StreamExt;
 use runtime_metrics::component::MetricsProvider;
-use spice_table::LayerWalk;
+use search::generation::text_search::index::FullTextDatabaseIndex;
+use spice_table::{Index, LayerWalk, SpiceTable};
+use std::sync::Weak;
 
 /// A [`DataConnector`] middleware that, for [`Dataset`]s needing full text search capabilies, creates a [`IndexLayer`] using the underlying [`TableProvider`]s and a [`FullTextDatabaseIndex`](search::generation::text_search::index::FullTextDatabaseIndex). If no full text search capabilities are needed it is not unnecessarily nested.
 #[derive(Debug)]
 pub struct FullTextConnector {
     inner_connector: Arc<dyn DataConnector>,
+    /// Every handle on this dataset's full-text index that a provider was given, so a later
+    /// provider shares the index rather than building another.
+    ///
+    /// One dataset asks for more than one provider: a writable accelerated dataset asks for a
+    /// read provider and a read-write provider, and each is wrapped in the dataset's index.
+    /// Building an index per request would give the dataset two indexes — two tantivy writers
+    /// over one `index_store: file` directory, the second of which cannot take the directory's
+    /// writer lock (`LockBusy`), or two unrelated in-memory indexes, where rows indexed through
+    /// one provider are never found through the other. Every provider instead gets a handle on
+    /// the same writer and reader ([`FullTextDatabaseIndex::with_new_base`]).
+    ///
+    /// Held weakly, so the index, and with it the directory lock, is released with the last
+    /// table that uses it.
+    index_handles: parking_lot::Mutex<Vec<Weak<FullTextDatabaseIndex>>>,
 }
 
 impl FullTextConnector {
     pub fn new(inner_connector: Arc<dyn DataConnector>) -> Self {
-        Self { inner_connector }
+        Self {
+            inner_connector,
+            index_handles: parking_lot::Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Wraps `inner` in `dataset`'s full-text index: a handle on the index an earlier provider
+    /// of this connector still uses, or a new index when none is alive.
+    fn add_full_text_search(
+        &self,
+        inner: &Arc<dyn TableProvider>,
+        dataset: &DatasetSpec,
+    ) -> Result<Arc<SpiceTable>, Box<dyn std::error::Error + Send + Sync>> {
+        let mut handles = self.index_handles.lock();
+        handles.retain(|handle| handle.strong_count() > 0);
+        let index = match handles.iter().find_map(Weak::upgrade) {
+            Some(live) => Arc::new(live.with_new_base(Arc::clone(inner))),
+            None => Arc::new(build_full_text_database_index(
+                Arc::clone(inner),
+                &dataset.columns,
+                &dataset.name,
+                None,
+                dataset_attaches_stream(&self.inner_connector, dataset),
+            )?),
+        };
+        handles.push(Arc::downgrade(&index));
+        drop(handles);
+        Ok(register_index(inner, index as Arc<dyn Index + Send + Sync>))
     }
 
     /// The pieces a change/append stream needs from an indexed table: the indexes
@@ -86,19 +131,14 @@ impl DataConnector for FullTextConnector {
         dataset: &DatasetSpec,
     ) -> DataConnectorResult<Arc<dyn TableProvider>> {
         let inner = self.inner_connector.read_provider(context, dataset).await?;
-        add_full_text_search_to_table(
-            &inner,
-            &dataset.columns,
-            &dataset.name,
-            dataset_attaches_stream(&self.inner_connector, dataset),
-        )
-        .map(|idx| idx as Arc<dyn TableProvider>)
-        .map_err(|e| DataConnectorError::InvalidConfiguration {
-            dataconnector: dataset.source().to_string(),
-            message: e.to_string(),
-            connector_component: dataset.into(),
-            source: e,
-        })
+        self.add_full_text_search(&inner, dataset)
+            .map(|idx| idx as Arc<dyn TableProvider>)
+            .map_err(|e| DataConnectorError::InvalidConfiguration {
+                dataconnector: dataset.source().to_string(),
+                message: e.to_string(),
+                connector_component: dataset.into(),
+                source: e,
+            })
     }
 
     async fn read_write_provider(
@@ -112,19 +152,14 @@ impl DataConnector for FullTextConnector {
             .await
         {
             Some(Ok(inner)) => Some(
-                add_full_text_search_to_table(
-                    &inner,
-                    &dataset.columns,
-                    &dataset.name,
-                    dataset_attaches_stream(&self.inner_connector, dataset),
-                )
-                .map(|idx| idx as Arc<dyn TableProvider>)
-                .map_err(|e| DataConnectorError::InvalidConfiguration {
-                    dataconnector: dataset.source().to_string(),
-                    message: e.to_string(),
-                    connector_component: dataset.into(),
-                    source: e,
-                }),
+                self.add_full_text_search(&inner, dataset)
+                    .map(|idx| idx as Arc<dyn TableProvider>)
+                    .map_err(|e| DataConnectorError::InvalidConfiguration {
+                        dataconnector: dataset.source().to_string(),
+                        message: e.to_string(),
+                        connector_component: dataset.into(),
+                        source: e,
+                    }),
             ),
             Some(Err(e)) => Some(Err(e)),
             None => None,
