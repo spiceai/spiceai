@@ -196,9 +196,11 @@ transaction and byte-storage compositions use the same variable-size `Store`.
 | `object-names` | Immutable object names when several leased units create objects: the writer `w0` and maintenance units, each with its own lease generation raised by a head commit when a node takes it; create-if-absent under `<kind><unit>.<generation>-<counter>`, identical retries of a lost upload, references committed under a guard on the unit's generation, and maintenance units retired and created with ids never reused. No name created with different bytes, and every referenced object reads back with its digest; witnesses include two units at one generation, successive holders of one unit, a unit created after another retired, and a fenced holder | Exhaustive: 2 nodes, 3 lease takeovers, 2 objects per holding, 1 unit created, 1 retry |
 | `data-files` / `data-files-3` | Data files uploaded to fresh final keys `<generation>-<id>` under the dataset prefix before the commit that names them: a commit is an exact-base conditional head publication guarded by the lease generation and names only files whose upload returned; readers read the head's committed file set and fetch each file, never listing; a lost response leaves an unknown outcome, resent identically and resolved from the head alone (committed when the head names the files, aborted once the head moved past the request's base); a takeover is a head commit that fences the previous holder, whose uploads still land; a crash forgets the writer's state while its sends still land; an unnamed file of a fenced generation is swept. Committed files exist, a reader sees only files committed at its head version, an aborted or abandoned upload is never visible, and an unknown outcome resolves all-or-nothing; witnesses include an accepted commit, an orphan after an aborted commit, a fenced commit refused, a fenced writer's upload landing after a takeover, unknown outcomes resolved both ways, a reader fetch and an orphan reclaimed | Exhaustive: 2 writers, 2 uploads (`-3`: 3), 3 commit attempts, 2 takeovers, 1 crash, 1 identical resend, 2 head reads |
 | `data-files-intent` | The `data-files` graph with the sweep run by the lease holder and no generation in its rule: a writer records each key before it uploads it and holds it until its commit's outcome resolves, in its own process (a crash or takeover loses the record); the sweep deletes an unnamed file only when the holder's record does not hold it. Same properties and witnesses as `data-files` | As `data-files` |
-| `data-files-retire` / `data-files-retire-3` | Per-file retirement of committed data files (I15), carried files, retention T, local scan with S = 0, restore-point holds, late/failed deletes and `ForgetRetired`. Local scans never hold back the sweep; every fetch within T succeeds, and later fetches may fail but cannot return another file’s rows. See [reader protection](#data-file-retirement-and-reader-protection). | 2 uploads, 1 takeover, 1 scan, 1 failed delete, 1 restore point, 3 ticks; `-3`: 3 uploads, no restore point, 2 ticks |
+| `data-files-retire` / `data-files-retire-3` | Per-file retirement of committed data files (I15), carried files, retention T, local scan with S = 0, restore-point holds, late/failed deletes and `ForgetRetired`. Any writer that believes it holds the lease runs the orphan sweep, including one a takeover fenced unknown to it, which judges from its view as of the takeover; its `RetireFiles` commit is refused by the lease generation (witness: fenced writer's orphan sweep refused). The holder's own retire-then-delete is collapsed into one step that deletes a file no head has named, which reaches the same states of every checked property; `data-files-retire-lean-orphan-commits` models it in full. Local scans never hold back the sweep; every fetch within T succeeds, and later fetches may fail but cannot return another file’s rows. See [reader protection](#data-file-retirement-and-reader-protection). | 2 uploads, 1 takeover, 1 scan, 1 failed delete, 1 restore point, 3 ticks; `-3`: 3 uploads, no restore point, 2 ticks |
 | `data-files-retire-remote` / `data-files-retire-remote-3` | The `data-files-retire` graph with a logical clock and a reader on another instance instead of local scans and restore points: the sweep starts an in-memory timer when it first observes a retired file (a crash or takeover loses it, and the next holder restarts it) and deletes the file once T has passed on it; the remote reader confirms the head with a GET, starts its query within S of the GET, and fetches its files, late ones included. Adds: a data file is deleted no earlier than T after the record that removed it, and the remote reader finds every file it fetches within T − S of its start; witnesses add the remote reader reading a file removed after its confirmation, and a fetch past T − S finding its file deleted (the bound is reached) | Exhaustive: T = 2 and S = 1 ticks, one remote query; the clock advances only while a holder timer or the query runs; 2 uploads and 3 ticks (`-3`: 3 uploads, 2 ticks, no crash) |
 | `data-files-retire-prepared` / `data-files-retire-prepared-lean-3` | The `data-files-retire` graph where a commit can record a prepared transaction (a compaction of every live file, applied when a later resolve commits it and retiring those files then, or discarded); while it is unresolved the table refuses other changes and both sweeps decline. Witnesses add a transaction committed and aborted. Prepared graphs omit restore points; the base `data-files-retire` graph and `data-files-retire-ignores-restore-hold` control cover the deletion hold. `lean` also omits scans | Exhaustive: 2 uploads; `lean-3`: 3 uploads |
+| `data-files-retire-lean-orphan-commits` | The `data-files-retire` graph without scans, restore points or remote readers, with the lease holder's orphan sweep modelled in full: a `RetireFiles` commit conditional on the lease generation, then the retirement sweep's timer, delete and forget. Witnesses add an orphan retired by a commit and then reclaimed, and a fenced writer's orphan sweep refused | Exhaustive: 2 uploads |
+| `index-runs` | Persisted lookup-index runs whose file names are a function of the data files they cover, so a run built again has the same name and file. Data files go absent, uploaded (held only in its writer's process's record of uploads), manifested (named by a snapshot not yet live) or discarded, live or abandoned, retired, gone; a writer's crash or a takeover loses its uploads; a build can finish after one of its files is gone; a run file can be retired at any point its rule allows, as the orphan sweep can between a sync's write and registration; a writer fenced by a takeover keeps uploading and deleting; deletes can land late or twice. A file is gone, as a writer judges it, once no manifest, live set or retired set names it and its own process does not hold it as an upload. A registration is accepted only while none of the run's data files is gone and its name is not retired; a run file is retired (with its unregistration) only once one of its data files is gone, then deleted and forgotten. Registered run's file exists; witnesses: a run registered again under its name and file, a build finishing after a file is gone, a run built over a file of a snapshot not yet live, a delete landing after its name was forgotten, a fenced commit refused | Exhaustive: 2 data files, 3 builds, 2 deletes, 1 takeover, 1 crash |
 | `data-files-retire-prepared-lean-3-retire-ignores-reservation` | Not a control: the `lean-3` graph with the retirement sweep running while a transaction is prepared (reached); every property still holds, so in this graph the retirement sweep's reservation check is not what keeps data safe (the orphan sweep's is, and the reserved table's refusal of the forget record) | As `lean-3` |
 | `reads-linearizable` / `reads-bounded` | Read freshness against real time: a writer completes commits on a discrete clock; a reader caches the head with the time its GET was sent, answers queries from it while it is fresh for the staleness bound S and otherwise waits for a newer GET; queries share GETs, a GET observes the head when sent, and responses arrive late and out of order. With S = 0, events within a tick are ordered, so a commit that completes earlier in a query's tick counts as before it; with S > 0, times compare by tick. A query includes every commit completed more than S before it started; with S = 0 that is linearizability for one dataset's committed state, and a query also includes the client's own acknowledged write. Witnesses: a query waits for a GET, two queries share one, a late response is ignored, a commit completes while a GET is in flight, a query is served while a newer commit exists, and (S > 0) a query is answered from the cache | Exhaustive: 2 commits, 3 GETs, 2 queries, 4 clock ticks; S = 0 and S = 1 |
 | `commits-etag` | Explicit store-version CAS and delayed retry across head changes; I1–I3, I5 | Exhaustive/control 1; one writer, one original/retry pair |
@@ -395,7 +397,13 @@ is a `stronger-property` run, and the rest are `rule-required`.
 | `data-files-retire-forget-early` | The sweep commits `ForgetRetired` before its deletes return: a file the forget took out of the retired set is still stored, and nothing will delete it if the delete then fails; forgotten file leaves nothing behind |
 | `data-files-retire-ignores-restore-hold` | The sweep runs while a restore point copies: it deletes a file the restore point has yet to copy; restore point copies every file |
 | `data-files-retire-sweep-uncommitted` | The sweep plans from its process's view with its own removal in flight applied, as if the record had committed: the removal has not landed, and the deleted file is still live; committed files exist |
-| `data-files-retire-prepared-orphan-ignores-reservation` | The orphan sweep runs while a prepared transaction reserves the table: after the Prepare's response clears the writer's intent, the transaction's upload is named only by the prepared record, and the sweep deletes it; committed files exist |
+| `data-files-retire-prepared-orphan-ignores-reservation` | The orphan sweep runs while a prepared transaction reserves the table: after the Prepare's response clears the writer's intent, the transaction's upload is named only by the prepared record, and the sweep retires it; the resolve makes it live while it stays retired, and the retirement sweep deletes it; committed files exist |
+| `data-files-retire-orphan-deletes-directly` | The orphan sweep deletes what its writer's view does not name instead of retiring it by a commit: a writer fenced by a takeover it has not learned of, whose view predates the new holder's commits, deletes a file the new holder committed; committed files exist |
+| `index-runs-delete-while-live` | A run file is retired while its data files are live (a merged-away or stray run deleted at once) and a registration checks nothing: the run is built again under the same name, rewritten and registered, and the delete then lands; registered run's file exists |
+| `index-runs-skip-retired` | A run file is retired while its data files are live, and a registration is refused only while the name is retired: the delete removes the rewritten file, the name is forgotten, and the run is registered with no file; registered run's file exists |
+| `index-runs-manifest-not-readable` | A file named only by the manifest of a snapshot not yet live counts as gone: a run over it is retired, the snapshot goes live, the run file is deleted and forgotten, and the run is registered with no file; registered run's file exists |
+| `index-runs-in-flight-unseen` | A writer judges a file its own process holds as an upload gone, as a provider that does not share the record of the provider it replaced would: a run over the upload is retired, the upload is committed, the run file is deleted and forgotten, and the run is registered with no file; registered run's file exists |
+| `index-runs-persist-forgotten` | Retirement waits for a gone data file, but a registration does not check for one: a build that finished after its file was gone rewrites a name a delete in flight then removes, and is registered; registered run's file exists |
 | `reads-token-wait` | Answer a query from any cached head at or past the client's commit number: read-your-writes holds, but a commit that completed before the query started is missing |
 | `reads-response-time` | Count freshness from the GET response's arrival: a late response to an old GET looks fresh and misses a completed commit |
 | `reads-tick-only` | Compare freshness by tick alone with S = 0: a head fetched earlier in the query's tick answers it and misses a commit that completed before the query started |
@@ -571,6 +579,12 @@ forgets them. A local scan captures the head in one step (S = 0) and is
 protected only by T, like the remote reader’s T − S window. Later reads may
 fail; any bytes returned must still match the captured committed file. The orphan sweep (the `data-files-intent` rule) treats a retired
 file as named until its forget, and declines while a transaction is prepared.
+It deletes nothing itself: it retires a file it judges unnamed by a
+`RetireFiles` commit, conditional on the lease generation, and the retirement
+sweep deletes it after T. The judgment comes from the sweeping writer's view,
+which for a writer fenced by a takeover it has not learned of predates the new
+holder's commits; the commit's refusal is what keeps that judgment from
+deleting anything (`data-files-retire-orphan-deletes-directly` is the control).
 
 The properties, per file:
 
@@ -1054,10 +1068,10 @@ write their usual reinsert vector stamps and precomputed insert records.
 publication of every staged catalog call. Its `Flush` is idempotent and has no
 durability effect; the object-native run also accepts an empty `Flush`.
 
-All four mutations are based on `mem-tier-seal-delete-only`. Three are negative
+All five mutations are based on `mem-tier-seal-delete-only`. Four are negative
 controls: they keep requiring their named downstream failure even if exhaustive
 exploration finds none, and a missing failure is reported rather than relabeled
-safe or hidden. The fourth, `mem-tier-late-stamp`, is a `rule-not-required` run:
+safe or hidden. The fifth, `mem-tier-late-stamp`, is a `rule-not-required` run:
 it expects to hold, because its
 mutation is unobservable rather than unexplored: an insert stamp makes a row
 visible only on the current snapshot's scan, and only while no protected
@@ -1070,19 +1084,35 @@ that a late stamp stays safe under that rule; the
 [object-native design](../../docs/design/object-native-metastore-technical.md#commit-numbers-and-sequence-numbers)
 records why a design that read the stamp elsewhere would make it required
 again. Bounds
-are three source applies, two seals, two explicit checkpoints, one bake attempt,
+are three source applies, two seals, two explicit checkpoints, two bakes,
 one full-rewrite attempt and one crash/recovery, with budgets retained across
 restart. The second seal is what lets a later seal acknowledge an apply that
 landed while an earlier seal was in flight; with one seal, the source redelivers
-that apply after a restart and `no-capture-reservation` has nothing to break. Six threads and the shared 540-second watchdog apply.
+that apply after a restart and `no-capture-reservation` has nothing to break.
+The second bake is what reads the first bake's residue: the first prunes a delete
+from the RAM index while its vector stays in the catalog, and a key upserted
+again after that delete writes no tombstone of its own. With one bake,
+`no-pruned-floor` has nothing to break (#16706). Six threads and the shared 540-second watchdog apply.
+
+`mem-tier-seal-delete-only-deep` and `mem-tier-seal-delete-only-sqlite-deep` run
+the same protocols with two crash/recoveries and two full-rewrite attempts. A
+second of each is reachable, and each alone multiplies the graph several times
+over: together about 200 million states in 215 s and 53 million in 61 s on an
+M-series Mac, against 14 million in 19 s and 4 million in 5 s for the default
+runs. They are not in `quick`, so a pull request does not run them; `all` (the
+scheduled run) does. Each must reach `second crash` and `second full rewrite
+committed`.
 
 ```sh
 nice -n 10 cargo build --release -p cayenne-metastore-model
 EXHAUST=1 nice -n 10 target/release/cayenne-metastore-model run mem-tier-current-3-exhaust
 nice -n 10 target/release/cayenne-metastore-model run mem-tier-seal-delete-only
+EXHAUST=1 nice -n 10 target/release/cayenne-metastore-model run mem-tier-seal-delete-only-deep
+EXHAUST=1 nice -n 10 target/release/cayenne-metastore-model run mem-tier-seal-delete-only-sqlite-deep
 EXHAUST=1 nice -n 10 target/release/cayenne-metastore-model run mem-tier-no-one-call
 EXHAUST=1 nice -n 10 target/release/cayenne-metastore-model run mem-tier-no-insert-records
 EXHAUST=1 nice -n 10 target/release/cayenne-metastore-model run mem-tier-no-capture-reservation
+EXHAUST=1 nice -n 10 target/release/cayenne-metastore-model run mem-tier-no-pruned-floor
 EXHAUST=1 nice -n 10 target/release/cayenne-metastore-model run mem-tier-late-stamp
 nice -n 10 cargo clippy -p cayenne-metastore-model --release --tests --no-deps -- -D warnings
 nice -n 10 cargo test -p cayenne-metastore-model --release --test mem_tier_steps -- --nocapture
@@ -1141,7 +1171,12 @@ the lower of that fence and the highest sequence among the snapshots it folds
 below its cold-tier files, which the model does not have). A tombstone above the
 folded snapshots may still hide an inline seal shadow, which the bake does not
 fold.
-It retains durable vectors and insert records. The replay configures the
+It retains durable vectors and insert records. The tag starts from the RAM
+index's delete max raised to the pruned-delete floor, the newest delete a bake or
+full rewrite has pruned from that index, clamped to a delete the index held
+(`table.rs::protected_merge_delete_fence`, `pruned_through`); the cap below a
+pending delete applies after it. The floor is in-process state: a crash resets it,
+and recovery reloads the pruned deletes from their vectors instead. The replay configures the
 existing `compaction_trigger_protected_snapshots` threshold to 2, so the engine
 keeps zero recent snapshots. The model enables `Bake` only with at least two
 eligible inputs and a clean physical current-file prefix. The all-protected
@@ -1165,7 +1200,8 @@ so its durability survives a later crash. Parsing and enablement follow
 not exhaustive checks during `cargo test`.
 
 Mandatory positive witnesses cover checkpoint stage/flush, stage/crash before
-publish, recovered seal shadow, bake/prune/reinsert/checkpoint, full rewrite,
+publish, recovered seal shadow, bake/prune/reinsert/checkpoint, a bake whose tag
+the pruned-delete floor raises, full rewrite,
 an apply overlapping rewrite, and a later protected snapshot retained by rewrite.
 The optional `protected survivor excluded by pushdown` diagnostic is hypothesis B.
 
@@ -1174,6 +1210,7 @@ The optional `protected survivor excluded by pushdown` diagnostic is hypothesis 
 | `mem-tier-no-one-call` | Stage seal shadow before pure vectors; stage checkpoint insert records after snapshot/vectors/clear, allowing flush/crash between | `recovered reads match the source` |
 | `mem-tier-no-insert-records` | Omit checkpoint insert records and hidden-key RAM upgrade, retaining checkpoint vector stamps | `recovered reads match the source` |
 | `mem-tier-no-capture-reservation` | Reserve the pure-delete seal's shadow sequence after releasing capture | `recovered reads match the source` |
+| `mem-tier-no-pruned-floor` | Tag a bake from the RAM index's delete max alone, without the pruned-delete floor | `recovered reads match the source` |
 | `mem-tier-late-stamp` | Reserve a fresh insert-record stamp at checkpoint staging after a post-capture apply | none: holds (see above) |
 
 Control names retain their original API; their modes have the
@@ -1220,6 +1257,7 @@ plus the existing worktree changes (locations relative to `crates/cayenne/src/`)
 | Checkpoint capture, empty/data arms, precomputed insert records, atomic visibility publish | `provider/table.rs:36381`, `:36481`, `:36682`, `:36923`, `:37001`; `:18294` and `:18348` |
 | Buffered catalog-live state, table flush, position commit before ack | `metastore/object_native.rs:595`, `:642`, `:712`; `provider/table.rs:37878` |
 | Bake fence, clean-prefix gate, partial-filter scan without query pushdown, per-side RAM prune | `provider/table.rs:30780`, `:28799`, `:29210`, `:29430`, `:31338`; `provider/deletion_index.rs:843` |
+| Bake tag raised to the pruned-delete floor, clamped to the index's delete max (#16706) | `provider/table.rs` `protected_merge_delete_fence`, `pruned_through`, `raise_pruned_delete_floor` |
 | Recovery merges vector and record inserts; inline watermark; protected reload | `provider/table.rs:39454`, `:39571`, `:39709`; `provider/delete/vector_io.rs:657`; `provider/table.rs:33190` |
 | Full rewrite capture, drain and fenced publication | `provider/table.rs:25608`, `:25912`, `:25950`, `:26325`, `:26401` |
 | Rewrite scan skips tombstone pushdown | `provider/table.rs:26546`, `:26561` |
