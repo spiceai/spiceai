@@ -38,6 +38,15 @@ limitations under the License.
 //! table widens after its files stored keys. Each stored column is checked row by
 //! row against `top_level_value` of the file's own documents, and the served scan
 //! must have read stored values, so a run where no file stored any cannot pass.
+//!
+//! A rewrite carries the stored values of the files it reads instead of
+//! computing them again: every rewrite (the small-file subset and full
+//! rewrites, protected-snapshot merges, the seq-prefix bake, the fold of a
+//! load's superseded copies, the moves to the cold tier and the cold merge) must
+//! carry values, a rewrite of files that all store their keys must compute none,
+//! and its outputs pass the same row-by-row check, over inputs that store
+//! different keys, none, or keys named for other extraction rules with values no
+//! document has, after upserts, deletes and a widening.
 
 use crate::common;
 
@@ -53,7 +62,7 @@ use cayenne::json_shred::{
     CayenneJsonKeyRewrite, JsonKeyColumn, JsonKeyColumnScan, JsonKeyScanTable, hidden_column_name,
     top_level_value,
 };
-use cayenne::metadata::{CdcDurability, CreateTableOptions, VortexConfig};
+use cayenne::metadata::{CdcDurability, CreateTableOptions, DeletionMode, VortexConfig};
 use cayenne::{CayenneTableProvider, CayenneTableProviderBuilder, MetadataCatalog, SlotAdvancer};
 use common::TestFixture;
 use datafusion::catalog::Session;
@@ -73,6 +82,10 @@ test_with_backends!(json_keys_over_files_and_inline_rows);
 test_with_backends!(json_keys_over_files_and_memory_tier);
 test_with_backends!(json_keys_over_a_table_widened_after_its_files);
 test_with_backends!(json_keys_stored_by_every_write_path);
+test_with_backends!(json_key_compaction_carries_stored_values);
+test_with_backends!(json_key_full_rewrite_of_mixed_files_stores_exact_values);
+test_with_backends!(json_key_rewrites_of_a_keyed_table_store_exact_values);
+test_with_backends!(json_key_fold_of_a_load_carries_stored_values);
 
 /// Queries over table `{t}`, each compared across the three ways it is run.
 const QUERIES: &[&str] = &[
@@ -756,6 +769,9 @@ struct StoredColumns {
     storing: BTreeMap<String, BTreeSet<(String, String)>>,
     /// Non-NULL stored values compared.
     values: usize,
+    /// Files holding key columns named for other extraction rules, whose values
+    /// are not compared.
+    other_rules: BTreeSet<String>,
 }
 
 impl StoredColumns {
@@ -843,6 +859,17 @@ fn stored_column_parts(name: &str) -> Option<(String, String)> {
 /// (NULL where it finds none), to be named for the current extraction rules, and
 /// to follow every column the file holds for the table.
 async fn assert_stored_columns_exact(dir: &Path) -> TestResult<StoredColumns> {
+    let stored = stored_columns_checked(dir).await?;
+    assert!(
+        stored.other_rules.is_empty(),
+        "stored key columns named for other extraction rules: {stored:?}"
+    );
+    Ok(stored)
+}
+
+/// [`assert_stored_columns_exact`], recording rather than refusing a file whose
+/// key columns are named for other extraction rules, as a test may plant one.
+async fn stored_columns_checked(dir: &Path) -> TestResult<StoredColumns> {
     let mut stored = StoredColumns::default();
     for path in vortex_files(dir).await? {
         let Some(batch) = read_vortex_file(&path).await? else {
@@ -869,11 +896,10 @@ async fn assert_stored_columns_exact(dir: &Path) -> TestResult<StoredColumns> {
             let Some((column, key)) = stored_column_parts(field.name()) else {
                 panic!("{file}: '{}' is not a stored key column name", field.name());
             };
-            assert_eq!(
-                field.name(),
-                &hidden_column_name(&column, &key),
-                "{file}: a stored key column is named for other extraction rules"
-            );
+            if field.name() != &hidden_column_name(&column, &key) {
+                stored.other_rules.insert(file.clone());
+                continue;
+            }
             let documents = arrow::compute::cast(
                 batch
                     .column_by_name(&column)
@@ -1163,4 +1189,782 @@ async fn json_keys_stored_by_every_write_path(fixture: TestFixture) -> TestResul
         "the file written after the widening must store keys of the new column: {after_widening:?}"
     );
     assert_served_scan_reads_stored_values(&table, &after_widening).await
+}
+
+/// The key values a table's writes computed and carried since `before`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct KeyValues {
+    computed: u64,
+    carried: u64,
+}
+
+impl KeyValues {
+    fn of(table: &CayenneTableProvider) -> Self {
+        Self {
+            computed: table.json_key_values_computed(),
+            carried: table.json_key_values_carried(),
+        }
+    }
+
+    fn since(self, before: Self) -> Self {
+        Self {
+            computed: self.computed - before.computed,
+            carried: self.carried - before.carried,
+        }
+    }
+}
+
+/// The rows of the current snapshot's files, and the key columns each stores:
+/// `(rows, keys)` per file.
+async fn current_files_storing(
+    table: &CayenneTableProvider,
+    base_path: &Path,
+) -> TestResult<Vec<(usize, BTreeSet<(String, String)>)>> {
+    let current: BTreeSet<String> = table
+        .list_snapshot_files_with_sizes(&table.current_snapshot_id())
+        .await?
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
+    let mut files = Vec::new();
+    for path in vortex_files(base_path).await? {
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_default();
+        if !current.contains(&name) {
+            continue;
+        }
+        let Some(batch) = read_vortex_file(&path).await? else {
+            continue;
+        };
+        let keys = batch
+            .schema()
+            .fields()
+            .iter()
+            .filter_map(|field| stored_column_parts(field.name()))
+            .collect();
+        files.push((batch.num_rows(), keys));
+    }
+    Ok(files)
+}
+
+/// A compaction of files that store their keys carries the stored values into
+/// its output rather than computing them again from the documents: a subset
+/// rewrite of two of four such files, then a full rewrite of the whole table,
+/// each computes no key value and carries one per row it writes and key it
+/// stores; and every output stores, row by row, `top_level_value` of its own
+/// documents, which the queries then read.
+async fn json_key_compaction_carries_stored_values(fixture: TestFixture) -> TestResult {
+    let schema = base_schema();
+    let base_path = fixture.data_path.join("json_keys_carry");
+    let ctx = SessionContext::new();
+    let table = Arc::new(
+        CayenneTableProvider::create_table(
+            Arc::clone(&fixture.catalog) as Arc<dyn MetadataCatalog>,
+            CreateTableOptions {
+                table_name: "json_keys_carry".to_string(),
+                schema: Arc::clone(&schema),
+                primary_key: vec![],
+                on_conflict: None,
+                base_path: base_path.to_string_lossy().to_string(),
+                partition_column: None,
+                vortex_config: VortexConfig {
+                    // Two small files are a compaction's pick, whatever their bytes,
+                    // so a pick of two of four files is a subset rewrite.
+                    compaction_trigger_files: 2,
+                    compaction_max_files_per_pick: 2,
+                    compaction_max_levels: 1,
+                    compaction_background_interval_ms: 3_600_000,
+                    ..VortexConfig::default()
+                },
+            },
+            ctx.runtime_env(),
+        )
+        .await?,
+    );
+
+    let mut all_rows = Vec::new();
+    let written;
+    let mut before = KeyValues::of(&table);
+    {
+        // No compaction runs until the four files are written and the values
+        // their writes computed are counted.
+        let _held = table.hold_compaction().await;
+        for file in 0..4_i64 {
+            let batch = rows(
+                &schema,
+                file * 1500..(file + 1) * 1500,
+                &logs_documents(40 + u64::try_from(file)?, 1500, Profile::Http),
+                None,
+            )?;
+            common::insert_batch(&table, batch.clone()).await?;
+            all_rows.push(batch);
+        }
+        written = current_files_storing(&table, &base_path).await?;
+        assert!(
+            written.len() == 4 && written.iter().all(|(_, keys)| keys.len() >= 4),
+            "precondition: four files, each storing its frequent keys: {written:?}"
+        );
+        let wrote = KeyValues::of(&table).since(before);
+        assert!(
+            wrote.computed > 0 && wrote.carried == 0,
+            "precondition: the writes compute their key values: {wrote:?}"
+        );
+        before = KeyValues::of(&table);
+    }
+
+    for pass in ["subset", "full"] {
+        if pass == "subset" {
+            // This pass, or the one a write scheduled while compaction was held,
+            // which runs once it is released.
+            let ran = table.maybe_compact_small_files().await?;
+            table.drain_in_flight_maintenance().await?;
+            assert!(
+                ran || table.last_small_file_compact_path() != LastSmallFileCompactPath::None,
+                "the files were never compacted"
+            );
+        } else {
+            before = KeyValues::of(&table);
+            assert!(
+                table.force_full_compaction().await?,
+                "the full rewrite must commit"
+            );
+        }
+        let expected_path = if pass == "subset" {
+            LastSmallFileCompactPath::Subset
+        } else {
+            LastSmallFileCompactPath::Full
+        };
+        assert_eq!(table.last_small_file_compact_path(), expected_path);
+        let values = KeyValues::of(&table).since(before);
+
+        let after = current_files_storing(&table, &base_path).await?;
+        let new_files: Vec<_> = after
+            .iter()
+            .filter(|file| !written.contains(file))
+            .collect();
+        let output_values: u64 = new_files
+            .iter()
+            .map(|(rows, keys)| u64::try_from(rows * keys.len()).unwrap_or(u64::MAX))
+            .sum();
+        eprintln!(
+            "{pass} rewrite: {values:?}, output files {:?}",
+            new_files
+                .iter()
+                .map(|(rows, keys)| (rows, keys.len()))
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            output_values > 0,
+            "the {pass} rewrite's output must store key columns: {after:?}"
+        );
+        assert_eq!(
+            values,
+            KeyValues {
+                computed: 0,
+                carried: output_values
+            },
+            "the {pass} rewrite must carry every key value its inputs store, and compute none"
+        );
+        let stored = assert_stored_columns_exact(&base_path).await?;
+        assert_served_scan_reads_stored_values(&table, &stored).await?;
+        assert_rewrite_changes_no_answer(
+            Arc::clone(&table),
+            oracle(&schema, all_rows.clone())?,
+            QUERIES,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// Rewrites `path`, a Vortex file Cayenne wrote, with its stored key columns
+/// renamed as another semantics version names them and holding values no
+/// document has: what a file written under other extraction rules looks like
+/// to a reader of this version, which must neither read nor carry them.
+async fn restore_under_another_version(path: &Path) -> TestResult<usize> {
+    use vortex::VortexSessionDefault;
+    use vortex::array::stream::ArrayStreamAdapter;
+    use vortex::arrow::ArrowSessionExt;
+    use vortex::buffer::ByteBufferMut;
+    use vortex::file::WriteOptionsSessionExt;
+
+    let batch = read_vortex_file(path)
+        .await?
+        .ok_or("the file to restore is gone")?;
+    let mut renamed = 0;
+    let mut fields = Vec::new();
+    let mut columns = Vec::new();
+    for (field, column) in batch.schema().fields().iter().zip(batch.columns()) {
+        if let Some(rest) = field.name().strip_prefix("__cayenne_json_key:v1:") {
+            renamed += 1;
+            fields.push(Field::new(
+                format!("__cayenne_json_key:v0:{rest}"),
+                DataType::Utf8,
+                true,
+            ));
+            columns.push(Arc::new(StringArray::from(vec![
+                Some("\"written under other rules\"");
+                batch.num_rows()
+            ])) as Arc<dyn Array>);
+        } else {
+            fields.push(field.as_ref().clone());
+            columns.push(Arc::clone(column));
+        }
+    }
+    let schema = Arc::new(Schema::new(fields));
+    let batch = RecordBatch::try_new(Arc::clone(&schema), columns)?;
+    let session = vortex_session::VortexSession::default();
+    let arrow = session.arrow();
+    let dtype = arrow.from_arrow_schema(&schema)?;
+    let chunk = arrow.from_arrow_record_batch(batch, &schema);
+    drop(arrow);
+    let stream = ArrayStreamAdapter::new(dtype, futures::stream::iter([chunk]));
+    let mut file = ByteBufferMut::empty();
+    session.write_options().write(&mut file, stream).await?;
+    let file = file.freeze();
+    let bytes: &[u8] = file.as_ref();
+    tokio::fs::write(path, bytes).await?;
+    Ok(renamed)
+}
+
+/// The first id of the rows of the Vortex file at `path`.
+async fn first_id(path: &Path) -> TestResult<Option<i64>> {
+    let Some(batch) = read_vortex_file(path).await? else {
+        return Ok(None);
+    };
+    let ids = batch
+        .column_by_name("id")
+        .ok_or("no id column")?
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .ok_or("ids")?;
+    Ok((!ids.is_empty()).then(|| ids.value(0)))
+}
+
+/// A full rewrite of files that store different keys, a file that stores none
+/// (its documents are not nearly all objects), a file whose key columns are
+/// named for another semantics version and hold values no document has, inline
+/// rows, and files written before and after the table widened: its output
+/// stores, row by row, `top_level_value` of its own documents, carried from the
+/// files that store them; and the queries answer as the oracle does.
+async fn json_key_full_rewrite_of_mixed_files_stores_exact_values(
+    fixture: TestFixture,
+) -> TestResult {
+    let schema = base_schema();
+    let widened = widened_schema();
+    let name = "json_keys_mixed";
+    let base_path = fixture.data_path.join(name);
+    let ctx = SessionContext::new();
+    let table = CayenneTableProvider::create_table(
+        Arc::clone(&fixture.catalog) as Arc<dyn MetadataCatalog>,
+        CreateTableOptions {
+            table_name: name.to_string(),
+            schema: Arc::clone(&schema),
+            primary_key: vec![],
+            on_conflict: None,
+            base_path: base_path.to_string_lossy().to_string(),
+            partition_column: None,
+            vortex_config: VortexConfig {
+                // Only the explicit rewrite below compacts.
+                compaction_trigger_files: usize::MAX,
+                compaction_background_interval_ms: 0,
+                ..VortexConfig::default()
+            },
+        },
+        ctx.runtime_env(),
+    )
+    .await?;
+
+    let http = rows(
+        &schema,
+        0..1500,
+        &logs_documents(61, 1500, Profile::Http),
+        None,
+    )?;
+    let k8s = rows(
+        &schema,
+        1500..3000,
+        &logs_documents(62, 1500, Profile::K8s),
+        None,
+    )?;
+    let not_json = rows(&schema, 3000..4500, &documents(63, 1500), None)?;
+    let other_rules = rows(
+        &schema,
+        4500..6000,
+        &logs_documents(64, 1500, Profile::Http),
+        None,
+    )?;
+    for batch in [&http, &k8s, &not_json, &other_rules] {
+        common::insert_batch(&table, batch.clone()).await?;
+    }
+    let evolution = arrow_tools::schema_evolution::EvolutionContext {
+        constraint_columns: &[],
+    };
+    let arrow_tools::schema_evolution::SchemaEvolution::Widening(plan) =
+        arrow_tools::schema_evolution::classify(&schema, &widened, &evolution)
+    else {
+        return Err("adding a nullable column must classify as a widening".into());
+    };
+    table.evolve_schema_live(&plan).await?;
+    let after_widening = rows(
+        &widened,
+        6000..7500,
+        &logs_documents(65, 1500, Profile::Http),
+        Some(&logs_documents(66, 1500, Profile::K8s)),
+    )?;
+    let inline = rows(
+        &widened,
+        7500..7560,
+        &logs_documents(67, 60, Profile::Http),
+        Some(&logs_documents(68, 60, Profile::K8s)),
+    )?;
+    common::insert_batch(&table, after_widening.clone()).await?;
+    common::insert_batch(&table, inline.clone()).await?;
+    let table_id = fixture.catalog.get_table(name).await?.table_id;
+    assert_eq!(
+        fixture.catalog.get_inlined_data_count(&table_id).await?,
+        60,
+        "precondition: the last write must be inline"
+    );
+    let written = assert_stored_columns_exact(&base_path).await?;
+    assert!(
+        written.storing.len() == 4,
+        "precondition: every file but the one of non-objects stores keys: {written:?}"
+    );
+    drop(table);
+
+    // The file of ids 4500.. is rewritten as if under other rules, then the
+    // table is opened again, with nothing cached of the file as it was.
+    let mut restored = 0;
+    for path in vortex_files(&base_path).await? {
+        if first_id(&path).await? == Some(4500) {
+            restored += restore_under_another_version(&path).await?;
+        }
+    }
+    assert!(
+        restored >= 2,
+        "precondition: the file stored key columns to rename"
+    );
+    let reopened_ctx = SessionContext::new();
+    let table = Arc::new(
+        CayenneTableProviderBuilder::new(
+            Arc::clone(&fixture.catalog) as Arc<dyn MetadataCatalog>,
+            reopened_ctx.runtime_env(),
+        )
+        .open(name)
+        .await?,
+    );
+
+    let mut widened_rows = Vec::new();
+    for batch in [&http, &k8s, &not_json, &other_rules] {
+        widened_rows.push(widen(&widened, batch)?);
+    }
+    widened_rows.push(after_widening);
+    widened_rows.push(inline);
+    let queries: Vec<&str> = QUERIES.iter().chain(WIDENED_QUERIES).copied().collect();
+
+    let before = KeyValues::of(&table);
+    assert!(
+        table.force_full_compaction().await?,
+        "the full rewrite must commit"
+    );
+    let values = KeyValues::of(&table).since(before);
+    let rewritten = current_files_storing(&table, &base_path).await?;
+    eprintln!("full rewrite of mixed files: {values:?}, output files {rewritten:?}");
+    assert!(
+        values.carried > 0,
+        "the rewrite must carry the keys most of its rows store: {values:?}"
+    );
+    assert!(
+        !rewritten.is_empty() && rewritten.iter().all(|(_, keys)| !keys.is_empty()),
+        "every output file must store key columns: {rewritten:?}"
+    );
+    // The file stored under other rules is retired, never rewritten as it was.
+    let stored = stored_columns_checked(&base_path).await?;
+    let current: BTreeSet<String> = table
+        .list_snapshot_files_with_sizes(&table.current_snapshot_id())
+        .await?
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
+    assert!(
+        stored.other_rules.len() <= 1 && stored.other_rules.is_disjoint(&current),
+        "only the planted file may hold columns of other rules, and it is no current file: {stored:?}, {current:?}"
+    );
+    assert_served_scan_reads_stored_values(&table, &stored).await?;
+    assert_rewrite_changes_no_answer(
+        Arc::clone(&table),
+        oracle(&widened, widened_rows)?,
+        &queries,
+    )
+    .await
+}
+
+/// `batch` of the base schema as rows of `widened`, `extra` NULL.
+fn widen(widened: &SchemaRef, batch: &RecordBatch) -> TestResult<RecordBatch> {
+    let mut columns = batch.columns().to_vec();
+    columns.push(Arc::new(StringArray::from(vec![
+        None::<&str>;
+        batch.num_rows()
+    ])));
+    Ok(RecordBatch::try_new(Arc::clone(widened), columns)?)
+}
+
+/// The live rows of a keyed table as one batch of `schema`, by id.
+fn live_rows(schema: &SchemaRef, live: &BTreeMap<i64, Option<String>>) -> TestResult<RecordBatch> {
+    let ids: Vec<i64> = live.keys().copied().collect();
+    let docs: Vec<Option<String>> = live.values().cloned().collect();
+    let mut columns: Vec<Arc<dyn Array>> = vec![
+        Arc::new(Int64Array::from(ids.clone())),
+        Arc::new(Int64Array::from(
+            ids.iter().map(|id| id * 1000).collect::<Vec<_>>(),
+        )),
+        Arc::new(docs.iter().map(Option::as_deref).collect::<StringArray>()),
+    ];
+    columns.truncate(schema.fields().len());
+    Ok(RecordBatch::try_new(Arc::clone(schema), columns)?)
+}
+
+/// Upserts rows `ids` with `docs` into `table`, and into `live`.
+async fn upsert_docs(
+    table: &CayenneTableProvider,
+    live: &mut BTreeMap<i64, Option<String>>,
+    ids: std::ops::Range<i64>,
+    docs: &[Option<String>],
+) -> TestResult {
+    let schema = base_schema();
+    common::insert_batch(table, rows(&schema, ids.clone(), docs, None)?).await?;
+    for (id, doc) in ids.zip(docs) {
+        live.insert(id, doc.clone());
+    }
+    Ok(())
+}
+
+/// Every stored key column of every file under `dirs` matches its documents,
+/// and the queries answer as `live` says.
+async fn assert_keyed_table_exact(
+    table: &Arc<CayenneTableProvider>,
+    live: &BTreeMap<i64, Option<String>>,
+    dirs: &[&Path],
+    step: &str,
+) -> TestResult<StoredColumns> {
+    let mut stored = StoredColumns::default();
+    for dir in dirs {
+        let found = assert_stored_columns_exact(dir).await?;
+        stored.files += found.files;
+        stored.values += found.values;
+        stored.storing.extend(found.storing);
+    }
+    eprintln!(
+        "{step}: {} files, {} storing keys, {} values compared",
+        stored.files,
+        stored.storing.len(),
+        stored.values
+    );
+    let schema = base_schema();
+    assert_rewrite_changes_no_answer(
+        Arc::clone(table),
+        oracle(&schema, vec![live_rows(&schema, live)?])?,
+        QUERIES,
+    )
+    .await?;
+    Ok(stored)
+}
+
+/// A keyed table in key-deletion mode whose rows move to a local cold tier, and
+/// whose protected snapshots merge only at `protected_trigger` of them.
+fn keyed_config(cold_dir: &Path, protected_trigger: usize) -> VortexConfig {
+    VortexConfig {
+        inline_max_rows: 0,
+        deletion_mode: DeletionMode::Key,
+        compaction_trigger_files: usize::MAX,
+        compaction_trigger_protected_snapshots: protected_trigger,
+        compaction_trigger_snapshot_age_ms: 0,
+        compaction_background_interval_ms: 0,
+        cold_tier_location: Some(format!("file://{}", cold_dir.to_string_lossy())),
+        cold_tier_warm_max_files: 1,
+        cold_tier_background_interval_ms: 0,
+        cold_tier_gc_interval_ms: 300_000,
+        ..VortexConfig::default()
+    }
+}
+
+/// Upserts of `rounds`, each replacing 200 rows already written with documents
+/// of another profile, some of them too seldom objects for their file to store
+/// keys. Each lands its own protected snapshot.
+async fn upsert_rounds(
+    table: &CayenneTableProvider,
+    live: &mut BTreeMap<i64, Option<String>>,
+    rounds: std::ops::Range<i64>,
+) -> TestResult {
+    for round in rounds {
+        let start = (round % 7) * 400 + (round / 7) * 50;
+        let seed = 200 + u64::try_from(round)?;
+        let docs = match round % 4 {
+            0 => logs_documents(seed, 200, Profile::Clean),
+            1 => logs_documents(seed, 200, Profile::K8s),
+            2 => documents(seed, 200),
+            _ => logs_documents(seed, 200, Profile::Http),
+        };
+        upsert_docs(table, live, start..start + 200, &docs).await?;
+    }
+    table.flush_pending_maintenance().await?;
+    table.drain_in_flight_maintenance().await?;
+    Ok(())
+}
+
+/// Every rewrite of a keyed table: the seq-prefix bake, the merge of protected
+/// snapshots, the full rewrite, the moves to the cold tier, and the merge of
+/// cold generations, over files that store different keys, files that store
+/// none, rows upserts replaced and rows deletes removed. Each carries key
+/// values, each output file stores, row by row, `top_level_value` of its own
+/// documents, and the queries answer as the oracle does after each.
+async fn json_key_rewrites_of_a_keyed_table_store_exact_values(fixture: TestFixture) -> TestResult {
+    use datafusion::prelude::{col, lit};
+
+    let schema = base_schema();
+    let name = "json_keys_keyed";
+    let base_path = fixture.data_path.join(name);
+    let cold_dir = fixture.data_path.join("json_keys_keyed_cold");
+    std::fs::create_dir_all(&cold_dir)?;
+    let ctx = SessionContext::new();
+    let mut table = Arc::new(
+        CayenneTableProvider::create_table(
+            Arc::clone(&fixture.catalog) as Arc<dyn MetadataCatalog>,
+            CreateTableOptions {
+                table_name: name.to_string(),
+                schema: Arc::clone(&schema),
+                primary_key: vec!["id".to_string()],
+                on_conflict: Some(OnConflict::Upsert(ColumnReference::new(vec![
+                    "id".to_string(),
+                ]))),
+                base_path: base_path.to_string_lossy().to_string(),
+                partition_column: None,
+                vortex_config: keyed_config(&cold_dir, usize::MAX),
+            },
+            ctx.runtime_env(),
+        )
+        .await?,
+    );
+    let dirs = [base_path.as_path(), cold_dir.as_path()];
+    let mut live: BTreeMap<i64, Option<String>> = BTreeMap::new();
+
+    upsert_docs(
+        &table,
+        &mut live,
+        0..1500,
+        &logs_documents(71, 1500, Profile::Http),
+    )
+    .await?;
+    upsert_docs(
+        &table,
+        &mut live,
+        1500..3000,
+        &logs_documents(72, 1500, Profile::K8s),
+    )
+    .await?;
+    upsert_rounds(&table, &mut live, 0..8).await?;
+    let deleted = delete_where(&table, (col("id") % lit(7_i64)).eq(lit(0_i64))).await?;
+    let before_delete = live.len();
+    live.retain(|id, _| id % 7 != 0);
+    assert_eq!(usize::try_from(deleted)?, before_delete - live.len());
+    assert_keyed_table_exact(&table, &live, &dirs, "after the writes").await?;
+
+    let mut passes: Vec<(&str, KeyValues)> = Vec::new();
+    let before = KeyValues::of(&table);
+    let baked = table.bake_seq_prefix_protected_snapshots().await?;
+    eprintln!("bake: committed {baked}");
+    if baked {
+        passes.push(("bake", KeyValues::of(&table).since(before)));
+    }
+    assert_keyed_table_exact(&table, &live, &dirs, "bake").await?;
+
+    // More upserts, then the table opened again with its protected snapshots'
+    // merge armed.
+    upsert_rounds(&table, &mut live, 8..20).await?;
+    drop(table);
+    let reopened_ctx = SessionContext::new();
+    table = Arc::new(
+        CayenneTableProviderBuilder::new(
+            Arc::clone(&fixture.catalog) as Arc<dyn MetadataCatalog>,
+            reopened_ctx.runtime_env(),
+        )
+        .with_context(cayenne::CayenneContext::new(
+            &keyed_config(
+                &cold_dir,
+                VortexConfig::default().compaction_trigger_protected_snapshots,
+            ),
+            reopened_ctx.runtime_env(),
+            name,
+        ))
+        .open(name)
+        .await?,
+    );
+    table.drain_in_flight_maintenance().await?;
+    for pass in ["protected merge", "full rewrite"] {
+        let before = KeyValues::of(&table);
+        let committed = match pass {
+            "protected merge" => table.compact_protected_snapshots_subset(usize::MAX).await?,
+            _ => table.force_full_compaction().await?,
+        };
+        eprintln!("{pass}: committed {committed}");
+        assert!(committed, "the {pass} must commit");
+        passes.push((pass, KeyValues::of(&table).since(before)));
+        assert_keyed_table_exact(&table, &live, &dirs, pass).await?;
+    }
+
+    // Four moves to the cold tier, each after more upserts and deletes, then a
+    // merge of the four generations.
+    for round in 0..4_i64 {
+        let start = 3200 + round * 400;
+        upsert_docs(
+            &table,
+            &mut live,
+            start..start + 300,
+            &logs_documents(80 + u64::try_from(round)?, 300, Profile::K8s),
+        )
+        .await?;
+        upsert_docs(
+            &table,
+            &mut live,
+            round * 100..round * 100 + 50,
+            &logs_documents(90 + u64::try_from(round)?, 50, Profile::Http),
+        )
+        .await?;
+        let id = 1001 + round * 3;
+        if live.remove(&id).is_some() {
+            assert_eq!(delete_where(&table, col("id").eq(lit(id))).await?, 1);
+        }
+        let _ = table.checkpoint_inlined_data().await;
+        let _ = table.checkpoint_mem_tier().await;
+        let before = KeyValues::of(&table);
+        assert!(
+            table.promote_warm_to_cold().await?,
+            "move {round} to the cold tier must run"
+        );
+        passes.push(("move to cold", KeyValues::of(&table).since(before)));
+        assert_keyed_table_exact(&table, &live, &dirs, "move to cold").await?;
+    }
+    let before = KeyValues::of(&table);
+    assert!(
+        table.compact_cold_tier().await?,
+        "four cold generations must merge"
+    );
+    passes.push(("cold merge", KeyValues::of(&table).since(before)));
+    let stored = assert_keyed_table_exact(&table, &live, &dirs, "cold merge").await?;
+    assert!(
+        stored.storing.len() >= 2 && stored.values > 1000,
+        "the rewrites' outputs must store key columns: {stored:?}"
+    );
+
+    eprintln!("rewrites: {passes:?}");
+    for required in [
+        "bake",
+        "protected merge",
+        "full rewrite",
+        "move to cold",
+        "cold merge",
+    ] {
+        assert!(
+            passes.iter().any(|(pass, _)| *pass == required),
+            "the {required} must run: {passes:?}"
+        );
+    }
+    for (pass, values) in &passes {
+        assert!(
+            values.carried > 0,
+            "the {pass} must carry the key values its inputs store: {values:?}"
+        );
+    }
+    Ok(())
+}
+
+/// Run a `DELETE ... WHERE <predicate>` and return the rows it deleted.
+async fn delete_where(table: &CayenneTableProvider, predicate: Expr) -> TestResult<u64> {
+    let ctx = SessionContext::new();
+    let plan = table.delete_from(&ctx.state(), vec![predicate]).await?;
+    let batches = datafusion::physical_plan::collect(plan, ctx.task_ctx()).await?;
+    batches
+        .first()
+        .and_then(|batch| {
+            batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<arrow::array::UInt64Array>()
+        })
+        .and_then(|counts| counts.values().first())
+        .copied()
+        .ok_or_else(|| "DELETE returned no row count".into())
+}
+
+/// A load whose later rows repeat earlier keys folds the files holding the
+/// superseded copies: the fold carries their stored key values rather than
+/// computing them again, and every file stores, row by row, `top_level_value`
+/// of its own documents.
+async fn json_key_fold_of_a_load_carries_stored_values(fixture: TestFixture) -> TestResult {
+    let schema = base_schema();
+    let name = "json_keys_fold";
+    let base_path = fixture.data_path.join(name);
+    let ctx = SessionContext::new();
+    let table = Arc::new(
+        CayenneTableProvider::create_table(
+            Arc::clone(&fixture.catalog) as Arc<dyn MetadataCatalog>,
+            CreateTableOptions {
+                table_name: name.to_string(),
+                schema: Arc::clone(&schema),
+                primary_key: vec!["id".to_string()],
+                on_conflict: Some(OnConflict::Upsert(ColumnReference::new(vec![
+                    "id".to_string(),
+                ]))),
+                base_path: base_path.to_string_lossy().to_string(),
+                partition_column: None,
+                vortex_config: VortexConfig {
+                    deletion_mode: DeletionMode::Key,
+                    inline_max_rows: 0,
+                    inline_max_buffer_bytes: 0,
+                    compaction_trigger_files: usize::MAX,
+                    compaction_background_interval_ms: 0,
+                    ..VortexConfig::default()
+                },
+            },
+            ctx.runtime_env(),
+        )
+        .await?,
+    );
+    // Ids 1000..1500 arrive twice: the second copy wins.
+    let first = rows(
+        &schema,
+        0..1500,
+        &logs_documents(101, 1500, Profile::Http),
+        None,
+    )?;
+    let second = rows(
+        &schema,
+        1000..2500,
+        &logs_documents(102, 1500, Profile::Http),
+        None,
+    )?;
+    let before = KeyValues::of(&table);
+    common::write_batches(
+        &table,
+        vec![first.clone(), second.clone()],
+        InsertOp::Overwrite,
+    )
+    .await?;
+    let values = KeyValues::of(&table).since(before);
+    eprintln!("load with repeated keys: {values:?}");
+    assert!(
+        values.carried > 0,
+        "the fold must carry the key values of the files it rewrites: {values:?}"
+    );
+    let stored = assert_stored_columns_exact(&base_path).await?;
+    assert!(!stored.storing.is_empty(), "{stored:?}");
+    assert_rewrite_changes_no_answer(
+        Arc::clone(&table),
+        oracle(&schema, vec![first.slice(0, 1000), second])?,
+        QUERIES,
+    )
+    .await
 }

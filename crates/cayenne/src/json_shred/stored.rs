@@ -31,10 +31,21 @@ limitations under the License.
 //! The stored values are exact for every row, whatever the choice: each is
 //! [`super::top_level_value`] of the row's document, from one walk of the
 //! document for all of a column's keys.
+//!
+//! A rewrite (a compaction, a merge, a move to the cold tier) does not compute
+//! them again from the documents of the rows it reads. It picks its keys from
+//! the files it reads ([`keys_to_carry`]) and has its scan read them with the
+//! rows: a file's stored values where the file stores them, and the values
+//! computed from the file's JSON column where it does not, the same values a scan
+//! for a query reads. The write takes the columns its input carries
+//! ([`CarriedJsonKeys`]) as its stored key columns for their JSON column, so the
+//! values stay exact, row for row, whatever the rewrite drops, reorders or
+//! merges, and only what no input file stores is computed.
 
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use arrow::array::builder::{LargeStringBuilder, StringBuilder, StringViewBuilder};
 use arrow::array::{Array, ArrayRef, AsArray, RecordBatch, RecordBatchOptions};
@@ -43,8 +54,8 @@ use datafusion::common::{Result, exec_err};
 use futures::{Stream, StreamExt};
 
 use super::{
-    for_each_top_level_key, hidden_column_name, is_json_text_type, is_shreddable_key,
-    top_level_value_ranges,
+    JsonKeyColumn, for_each_top_level_key, hidden_column_name, is_json_text_type,
+    is_shreddable_key, top_level_value_ranges,
 };
 
 /// Rows at the head of a write that choose its stored keys.
@@ -73,6 +84,9 @@ const MAX_COUNTED_KEYS: usize = 16_384;
 pub struct StoredJsonKeys {
     columns: Vec<StoredColumn>,
     fields: Vec<FieldRef>,
+    /// The number of columns in the write's schema. A batch [`Self::append`]
+    /// takes holds them first, then the key columns the input carries.
+    write_columns: usize,
 }
 
 /// One JSON column's stored keys.
@@ -84,6 +98,228 @@ struct StoredColumn {
     /// columns take.
     data_type: DataType,
     keys: Vec<String>,
+    /// Per key, where its values come from: the column at this index of the
+    /// batch [`StoredJsonKeys::append`] takes, which the input carried, or `None`
+    /// to compute them from the documents.
+    carried: Vec<Option<usize>>,
+}
+
+/// The JSON key columns a write's input holds after the columns the write
+/// writes: those a rewrite's scan read with its rows (see [`keys_to_carry`]).
+///
+/// A column is carried when the write's schema does not have it, its name is
+/// exactly [`super::hidden_column_name`] of one of the write's JSON columns and a
+/// key a write could store, under the current [`super::JSON_KEY_SEMANTICS_VERSION`],
+/// and it is a string column. Such a column holds, per row,
+/// [`super::top_level_value`] of that row's document: a scan names a column that
+/// way only for those values ([`super::JsonKeyColumn`]). Any other column the
+/// write's schema lacks is not carried, and the write drops it as it always has.
+#[derive(Debug, Default)]
+pub struct CarriedJsonKeys {
+    columns: Vec<CarriedColumn>,
+}
+
+#[derive(Debug)]
+struct CarriedColumn {
+    /// Index of the column in the input.
+    input: usize,
+    /// Index of its JSON column in the write's schema.
+    source: usize,
+    key: String,
+    field: FieldRef,
+}
+
+impl CarriedJsonKeys {
+    /// The key columns `input_schema` carries for a write of `write_schema`
+    /// whose JSON columns may be `candidates` ([`StoredJsonKeys::candidates`]).
+    #[must_use]
+    pub fn find(write_schema: &Schema, candidates: &[usize], input_schema: &Schema) -> Self {
+        let prefixes: Vec<(usize, String)> = candidates
+            .iter()
+            .filter_map(|&source| {
+                let name = write_schema.fields().get(source)?.name();
+                Some((source, hidden_column_name(name, "")))
+            })
+            .collect();
+        let mut columns: Vec<CarriedColumn> = Vec::new();
+        for (input, field) in input_schema.fields().iter().enumerate() {
+            if write_schema.field_with_name(field.name()).is_ok()
+                || !is_json_text_type(field.data_type())
+                || columns
+                    .iter()
+                    .any(|column| column.field.name() == field.name())
+            {
+                continue;
+            }
+            // The column's byte length is in the prefix, so at most one matches.
+            let Some((source, key)) = prefixes.iter().find_map(|(source, prefix)| {
+                field
+                    .name()
+                    .strip_prefix(prefix.as_str())
+                    .map(|key| (*source, key))
+            }) else {
+                continue;
+            };
+            if !is_storable_key(key) {
+                continue;
+            }
+            columns.push(CarriedColumn {
+                input,
+                source,
+                key: key.to_string(),
+                field: Arc::clone(field),
+            });
+        }
+        Self { columns }
+    }
+
+    /// Whether the input carries no key column.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.columns.is_empty()
+    }
+
+    /// `write_schema` followed by the carried columns: the schema of the batches
+    /// [`Self::attach`] returns, and [`StoredJsonKeys::append`] takes.
+    #[must_use]
+    pub fn schema(&self, write_schema: &Schema) -> SchemaRef {
+        let mut fields: Vec<FieldRef> = write_schema.fields().iter().cloned().collect();
+        fields.extend(self.columns.iter().map(|column| Arc::clone(&column.field)));
+        Arc::new(Schema::new_with_metadata(
+            fields,
+            write_schema.metadata().clone(),
+        ))
+    }
+
+    /// `written`, the rows of `input` as the write's columns, followed by the
+    /// columns `input` carries, under `schema` ([`Self::schema`]).
+    ///
+    /// # Errors
+    ///
+    /// When `input` does not hold the carried columns, or `written` holds other
+    /// rows.
+    pub fn attach(
+        &self,
+        written: &RecordBatch,
+        input: &RecordBatch,
+        schema: &SchemaRef,
+    ) -> Result<RecordBatch> {
+        let rows = written.num_rows();
+        if input.num_rows() != rows {
+            return exec_err!(
+                "Cannot carry JSON key columns: the written batch has {rows} rows and the input batch {}",
+                input.num_rows()
+            );
+        }
+        let mut columns = written.columns().to_vec();
+        for column in &self.columns {
+            let carried = input
+                .columns()
+                .get(column.input)
+                .filter(|_| {
+                    input
+                        .schema_ref()
+                        .fields()
+                        .get(column.input)
+                        .is_some_and(|field| field.name() == column.field.name())
+                })
+                .ok_or_else(|| {
+                    datafusion::error::DataFusionError::Execution(format!(
+                        "Cannot carry JSON key column '{}': the input batch has no such column at index {}",
+                        column.field.name(),
+                        column.input
+                    ))
+                })?;
+            columns.push(Arc::clone(carried));
+        }
+        Ok(RecordBatch::try_new_with_options(
+            Arc::clone(schema),
+            columns,
+            &RecordBatchOptions::new().with_row_count(Some(rows)),
+        )?)
+    }
+
+    /// The `(JSON column, key)` pairs carried, in input order.
+    #[must_use]
+    pub fn keys(&self, write_schema: &Schema) -> Vec<(String, String)> {
+        self.columns
+            .iter()
+            .map(|column| {
+                (
+                    write_schema.field(column.source).name().clone(),
+                    column.key.clone(),
+                )
+            })
+            .collect()
+    }
+}
+
+/// The key columns a rewrite reads with its rows, so the files it writes store
+/// them without computing them again from the documents: per JSON column of
+/// `table_schema`, the keys its input files store under the current
+/// [`super::JSON_KEY_SEMANTICS_VERSION`] for at least half of the rows those files
+/// hold, the most rows first, then by key, at most [`MAX_KEYS_PER_COLUMN`].
+/// `files` holds, per input data file, its row count and its schema.
+///
+/// It is a write's own rule ([`StoredJsonKeys::choose`]: a key found in at least
+/// half of the rows) applied to its inputs as a whole, with each input file's
+/// choice standing for its rows: a file stores a key only when the key was in
+/// half of the rows its write sampled. Taken from the files, it carries every
+/// key it can, and a key it stores is computed only for rows of a file that does
+/// not store it. A JSON column none of whose keys the files store for half of
+/// their rows gets none here, and the write chooses that column's keys from its
+/// own first rows, computing them for every row.
+///
+/// A scan of the rewrite's input that reads these key columns returns each
+/// file's stored values where it has them and computes them from the file's JSON
+/// column where it does not, so the choice changes what the rewrite costs, never
+/// what it stores.
+pub(crate) fn keys_to_carry(
+    table_schema: &Schema,
+    files: &[(u64, SchemaRef)],
+) -> Vec<JsonKeyColumn> {
+    let total_rows: u64 = files.iter().map(|(rows, _)| *rows).sum();
+    if total_rows == 0 {
+        return Vec::new();
+    }
+    let min_percent = u128::try_from(MIN_KEY_PERCENT).unwrap_or(u128::MAX);
+    let mut carried = Vec::new();
+    for source in StoredJsonKeys::candidates(table_schema, table_schema) {
+        let json_column = table_schema.field(source).name();
+        let prefix = hidden_column_name(json_column, "");
+        let mut stored_rows: HashMap<&str, u64> = HashMap::new();
+        for (rows, schema) in files {
+            for field in schema.fields() {
+                let Some(key) = field.name().strip_prefix(prefix.as_str()) else {
+                    continue;
+                };
+                if is_json_text_type(field.data_type())
+                    && is_storable_key(key)
+                    && table_schema.field_with_name(field.name()).is_err()
+                {
+                    let entry = stored_rows.entry(key).or_default();
+                    *entry = entry.saturating_add(*rows);
+                }
+            }
+        }
+        let mut keys: Vec<(&str, u64)> = stored_rows
+            .into_iter()
+            .filter(|(_, rows)| u128::from(*rows) * 100 >= u128::from(total_rows) * min_percent)
+            .collect();
+        keys.sort_unstable_by(|(a, a_rows), (b, b_rows)| b_rows.cmp(a_rows).then(a.cmp(b)));
+        keys.truncate(MAX_KEYS_PER_COLUMN);
+        carried.extend(
+            keys.into_iter()
+                .filter_map(|(key, _)| JsonKeyColumn::new(source, json_column, key)),
+        );
+    }
+    carried
+}
+
+/// Whether a write may store a column for `key`: not one the `json_get_*`
+/// functions read as an array index, and not longer than [`MAX_KEY_BYTES`].
+fn is_storable_key(key: &str) -> bool {
+    key.len() <= MAX_KEY_BYTES && is_shreddable_key(key)
 }
 
 /// How often each key was found while sampling one column.
@@ -133,8 +369,7 @@ impl KeyCounts {
             .map(|(key, (found, _))| (key, found))
             .filter(|(key, found)| {
                 found * 100 >= rows * MIN_KEY_PERCENT
-                    && key.len() <= MAX_KEY_BYTES
-                    && is_shreddable_key(key)
+                    && is_storable_key(key)
                     && taken
                         .field_with_name(&hidden_column_name(json_column, key))
                         .is_err()
@@ -165,19 +400,53 @@ impl StoredJsonKeys {
             .collect()
     }
 
-    /// The keys a write of `write_schema` stores for its `candidates`, chosen from
-    /// the first [`SAMPLE_ROWS`] rows of `head`, its first batches. `None` when it
-    /// stores none.
+    /// The keys a write of `write_schema` stores for its `candidates`. `None`
+    /// when it stores none.
+    ///
+    /// For a JSON column whose key columns the input carries, they are the
+    /// carried keys, read from the input: a rewrite chose them from the files it
+    /// reads ([`keys_to_carry`]). For any other, they are chosen from the first
+    /// [`SAMPLE_ROWS`] rows of `head`, the write's first batches, which may then be
+    /// empty when the input carries keys for every candidate.
     #[must_use]
     pub fn choose(
         write_schema: &Schema,
         candidates: &[usize],
+        carried: &CarriedJsonKeys,
         head: &[RecordBatch],
     ) -> Option<Self> {
+        let write_columns = write_schema.fields().len();
         let mut columns = Vec::new();
         let mut fields = Vec::new();
         for &source in candidates {
             let field = write_schema.fields().get(source)?;
+            let carried_keys: Vec<(String, usize)> = carried
+                .columns
+                .iter()
+                .enumerate()
+                .filter(|(_, column)| column.source == source)
+                .map(|(position, column)| (column.key.clone(), write_columns + position))
+                .collect();
+            if !carried_keys.is_empty() {
+                fields.extend(carried_keys.iter().map(|(key, _)| {
+                    Arc::new(Field::new(
+                        hidden_column_name(field.name(), key),
+                        field.data_type().clone(),
+                        true,
+                    )) as FieldRef
+                }));
+                let (keys, carried): (Vec<String>, Vec<Option<usize>>) = carried_keys
+                    .into_iter()
+                    .map(|(key, index)| (key, Some(index)))
+                    .unzip();
+                columns.push(StoredColumn {
+                    source,
+                    data_type: field.data_type().clone(),
+                    keys,
+                    carried,
+                });
+                continue;
+            }
             let mut counts = KeyCounts::default();
             for batch in head {
                 if counts.rows >= SAMPLE_ROWS {
@@ -215,13 +484,43 @@ impl StoredJsonKeys {
                     true,
                 )) as FieldRef
             }));
+            let carried = vec![None; keys.len()];
             columns.push(StoredColumn {
                 source,
                 data_type: field.data_type().clone(),
                 keys,
+                carried,
             });
         }
-        (!columns.is_empty()).then_some(Self { columns, fields })
+        (!columns.is_empty()).then_some(Self {
+            columns,
+            fields,
+            write_columns,
+        })
+    }
+
+    /// The candidates of `candidates` whose keys a write chooses from its head:
+    /// those for which `carried` holds no key column.
+    #[must_use]
+    pub fn sampled(candidates: &[usize], carried: &CarriedJsonKeys) -> Vec<usize> {
+        candidates
+            .iter()
+            .copied()
+            .filter(|&source| !carried.columns.iter().any(|column| column.source == source))
+            .collect()
+    }
+
+    /// How many of the stored key columns are computed from the documents, and
+    /// how many are carried from the input.
+    #[must_use]
+    pub fn computed_and_carried(&self) -> (usize, usize) {
+        self.columns.iter().flat_map(|column| &column.carried).fold(
+            (0, 0),
+            |(computed, carried), source| match source {
+                Some(_) => (computed, carried + 1),
+                None => (computed + 1, carried),
+            },
+        )
     }
 
     /// `write_schema` followed by the stored key columns: the schema of each file.
@@ -250,24 +549,34 @@ impl StoredJsonKeys {
             .collect()
     }
 
-    /// `batch` (rows of the write's schema) followed by its stored key columns,
-    /// under `file_schema` ([`Self::file_schema`]).
+    /// The write's columns of `batch` followed by its stored key columns, under
+    /// `file_schema` ([`Self::file_schema`]). `batch` holds rows of the write's
+    /// schema, then the key columns the input carries, as
+    /// [`CarriedJsonKeys::attach`] returns them (none when it carries none).
     ///
     /// # Errors
     ///
-    /// When `batch` does not hold the write's JSON columns as strings, or the
-    /// columns do not match `file_schema`.
+    /// When `batch` does not hold the write's JSON columns as strings, holds no
+    /// carried column where one is expected, or the columns do not match
+    /// `file_schema`.
     pub fn append(&self, batch: &RecordBatch, file_schema: &SchemaRef) -> Result<RecordBatch> {
         let rows = batch.num_rows();
-        let mut columns = batch.columns().to_vec();
+        let Some(written) = batch.columns().get(..self.write_columns) else {
+            return exec_err!(
+                "Cannot store JSON key columns: the written rows have {} columns, not the write's {}",
+                batch.num_columns(),
+                self.write_columns
+            );
+        };
+        let mut columns = written.to_vec();
         for column in &self.columns {
-            let Some(json) = batch.columns().get(column.source) else {
+            let Some(json) = written.get(column.source) else {
                 return exec_err!(
                     "Cannot store JSON key columns: the written rows have no column at index {}",
                     column.source
                 );
             };
-            columns.extend(column.values(json.as_ref())?);
+            columns.extend(column.values(json.as_ref(), batch)?);
         }
         Ok(RecordBatch::try_new_with_options(
             Arc::clone(file_schema),
@@ -315,11 +624,77 @@ impl ValueBuilder {
 }
 
 impl StoredColumn {
-    /// Per key, [`super::top_level_value`] of every document in `json`.
-    fn values(&self, json: &dyn Array) -> Result<Vec<ArrayRef>> {
-        let rows = json.len();
-        let Some(mut builders) = self
+    /// Per key, [`super::top_level_value`] of every document in `json`: the
+    /// column of `batch` the input carried for the key, or computed from `json`,
+    /// one walk of each document for every computed key.
+    fn values(&self, json: &dyn Array, batch: &RecordBatch) -> Result<Vec<ArrayRef>> {
+        let mut values = Vec::with_capacity(self.keys.len());
+        let mut computed = self.computed(json)?.into_iter();
+        for (key, carried) in self.keys.iter().zip(&self.carried) {
+            let column = match carried {
+                Some(index) => {
+                    let Some(column) = batch.columns().get(*index) else {
+                        return exec_err!(
+                            "Cannot store JSON key '{key}': the written rows carry no column at index {index}"
+                        );
+                    };
+                    self.carried_values(column, json.len())?
+                }
+                None => computed.next().ok_or_else(|| {
+                    datafusion::error::DataFusionError::Internal(format!(
+                        "No computed values for JSON key '{key}'"
+                    ))
+                })?,
+            };
+            values.push(column);
+        }
+        Ok(values)
+    }
+
+    /// A carried key column as the stored column it becomes: in the JSON
+    /// column's own type, holding only its own values. The values are the
+    /// carried ones, unchanged.
+    fn carried_values(&self, column: &ArrayRef, rows: usize) -> Result<ArrayRef> {
+        if column.len() != rows {
+            return exec_err!(
+                "Cannot store a carried JSON key column of {} rows beside {rows} documents",
+                column.len()
+            );
+        }
+        if !is_json_text_type(column.data_type()) {
+            return exec_err!(
+                "Cannot store a carried JSON key column of type {}",
+                column.data_type()
+            );
+        }
+        let values = if column.data_type() == &self.data_type {
+            Arc::clone(column)
+        } else {
+            arrow::compute::cast(column, &self.data_type)?
+        };
+        // A view column may point into the buffers of the documents it was cut
+        // from; copy its values out so the file stores them alone.
+        Ok(match values.as_string_view_opt() {
+            Some(views) => Arc::new(views.gc()),
+            None => values,
+        })
+    }
+
+    /// Per key the input does not carry, [`super::top_level_value`] of every
+    /// document in `json`, in key order.
+    fn computed(&self, json: &dyn Array) -> Result<Vec<ArrayRef>> {
+        let keys: Vec<&str> = self
             .keys
+            .iter()
+            .zip(&self.carried)
+            .filter(|(_, carried)| carried.is_none())
+            .map(|(key, _)| key.as_str())
+            .collect();
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let rows = json.len();
+        let Some(mut builders) = keys
             .iter()
             .map(|_| ValueBuilder::new(json.data_type(), rows))
             .collect::<Option<Vec<_>>>()
@@ -329,7 +704,6 @@ impl StoredColumn {
                 json.data_type()
             );
         };
-        let keys: Vec<&str> = self.keys.iter().map(String::as_str).collect();
         let mut found: Vec<Option<Range<usize>>> = vec![None; keys.len()];
         let mut store = |document: Option<&str>| match document {
             Some(document) => {
@@ -365,25 +739,61 @@ impl StoredColumn {
     }
 }
 
+/// Running totals of the key values a table's writes stored.
+#[derive(Debug, Default)]
+pub struct StoredKeyCounts {
+    computed: AtomicU64,
+    carried: AtomicU64,
+}
+
+impl StoredKeyCounts {
+    /// Values (rows times key columns) computed from the written documents.
+    #[must_use]
+    pub fn computed(&self) -> u64 {
+        self.computed.load(Ordering::Relaxed)
+    }
+
+    /// Values (rows times key columns) carried from the write's input.
+    #[must_use]
+    pub fn carried(&self) -> u64 {
+        self.carried.load(Ordering::Relaxed)
+    }
+}
+
 /// `batches` with each batch's stored key columns appended, computed off the
-/// async runtime with up to `parallelism` batches in flight, in order.
+/// async runtime with up to `parallelism` batches in flight, in order. Adds the
+/// values it stores to `counts`.
 pub(crate) fn append_to_stream(
     batches: impl Stream<Item = Result<RecordBatch>> + Send + 'static,
     keys: Arc<StoredJsonKeys>,
     file_schema: SchemaRef,
     parallelism: usize,
+    counts: Arc<StoredKeyCounts>,
 ) -> impl Stream<Item = Result<RecordBatch>> + Send + 'static {
     batches
         .map(move |batch| {
             let keys = Arc::clone(&keys);
             let file_schema = Arc::clone(&file_schema);
+            let counts = Arc::clone(&counts);
             async move {
                 let batch = batch?;
-                tokio::task::spawn_blocking(move || keys.append(&batch, &file_schema))
-                    .await
-                    .map_err(|error| {
-                        datafusion::error::DataFusionError::ExecutionJoin(Box::new(error))
-                    })?
+                tokio::task::spawn_blocking(move || {
+                    let written = keys.append(&batch, &file_schema)?;
+                    let rows = u64::try_from(batch.num_rows()).unwrap_or(u64::MAX);
+                    let (computed, carried) = keys.computed_and_carried();
+                    let values = |columns: usize| {
+                        rows.saturating_mul(u64::try_from(columns).unwrap_or(u64::MAX))
+                    };
+                    counts
+                        .computed
+                        .fetch_add(values(computed), Ordering::Relaxed);
+                    counts.carried.fetch_add(values(carried), Ordering::Relaxed);
+                    Ok(written)
+                })
+                .await
+                .map_err(|error| {
+                    datafusion::error::DataFusionError::ExecutionJoin(Box::new(error))
+                })?
             }
         })
         .buffered(parallelism.max(1))
@@ -481,7 +891,7 @@ mod tests {
         assert_eq!(candidates, vec![1, 2, 3]);
         let chosen = |k_keys: bool| -> Vec<String> {
             let head = [batch(&schema, &attributes(k_keys), &body)];
-            StoredJsonKeys::choose(&schema, &candidates, &head)
+            StoredJsonKeys::choose(&schema, &candidates, &CarriedJsonKeys::default(), &head)
                 .expect("keys")
                 .keys(&schema)
                 .into_iter()
@@ -512,8 +922,13 @@ mod tests {
             })
             .collect();
         assert!(
-            StoredJsonKeys::choose(&schema, &candidates, &[batch(&schema, &mostly_text, &body)])
-                .is_none(),
+            StoredJsonKeys::choose(
+                &schema,
+                &candidates,
+                &CarriedJsonKeys::default(),
+                &[batch(&schema, &mostly_text, &body)]
+            )
+            .is_none(),
             "89% objects is not a JSON column"
         );
     }
@@ -550,7 +965,9 @@ mod tests {
                     source: 0,
                     data_type: data_type.clone(),
                     keys: keys.iter().map(ToString::to_string).collect(),
+                    carried: vec![None; keys.len()],
                 }],
+                write_columns: 1,
                 fields: keys
                     .iter()
                     .map(|key| {
@@ -578,5 +995,238 @@ mod tests {
                 assert_eq!(got, expected, "{data_type}: key {key}");
             }
         }
+    }
+
+    /// A rewrite carries the keys its input files store for at least half of
+    /// their rows, the most rows first, then by key, at most 16 per column; it
+    /// ignores a column stored under another semantics version, one that is not a
+    /// string, one named like a table column, and an integer-like key.
+    #[test]
+    fn a_rewrite_carries_the_keys_its_files_store_for_half_their_rows() {
+        let table = schema(&[]);
+        let file = |stored: &[(&str, &str, DataType)]| -> SchemaRef {
+            let mut fields: Vec<Field> = table
+                .fields()
+                .iter()
+                .map(|field| field.as_ref().clone())
+                .collect();
+            fields.extend(stored.iter().map(|(column, key, data_type)| {
+                Field::new(hidden_column_name(column, key), data_type.clone(), true)
+            }));
+            Arc::new(Schema::new(fields))
+        };
+        let utf8 = DataType::Utf8;
+        let other_version = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("attributes", DataType::Utf8, true),
+            Field::new(
+                "__cayenne_json_key:v0:10:attributes:old",
+                DataType::Utf8,
+                true,
+            ),
+        ]));
+        let files: Vec<(u64, SchemaRef)> = vec![
+            // 600 rows: `a`, `b` and `c` of `attributes`, `p` of `body`.
+            (
+                600,
+                file(&[
+                    ("attributes", "a", utf8.clone()),
+                    ("attributes", "b", utf8.clone()),
+                    ("attributes", "c", DataType::Utf8View),
+                    ("body", "p", utf8.clone()),
+                    ("attributes", "0", utf8.clone()),
+                    ("attributes", "int", DataType::Int64),
+                ]),
+            ),
+            // 400 rows: `a`, `d` and, under another version, `old`.
+            (
+                400,
+                file(&[
+                    ("attributes", "a", utf8.clone()),
+                    ("attributes", "d", utf8.clone()),
+                ]),
+            ),
+            (1000, other_version),
+        ];
+        let carried = |files: &[(u64, SchemaRef)]| -> Vec<(String, String)> {
+            keys_to_carry(&table, files)
+                .into_iter()
+                .map(|key| (key.source_name().to_string(), key.key().to_string()))
+                .collect()
+        };
+        let pairs = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
+            pairs
+                .iter()
+                .map(|(column, key)| ((*column).to_string(), (*key).to_string()))
+                .collect()
+        };
+        // Of 2,000 rows, `a` is stored for 1,000, the others for fewer.
+        assert_eq!(carried(&files), pairs(&[("attributes", "a")]));
+        // Of the first two files' 1,000 rows: `a` for all, `b`, `c` and `p` for
+        // 600, and `d` for 400.
+        assert_eq!(
+            carried(&files[..2]),
+            pairs(&[
+                ("attributes", "a"),
+                ("attributes", "b"),
+                ("attributes", "c"),
+                ("body", "p")
+            ])
+        );
+        // The 16 stored for the most rows, ties by key: of 20 rows, `k00`..`k16`
+        // are stored for all, `k17`..`k19` for half.
+        let many: Vec<String> = (0..20).map(|k| format!("k{k:02}")).collect();
+        fn stored_keys(keys: &[String]) -> Vec<(&str, &str, DataType)> {
+            keys.iter()
+                .map(|key| ("attributes", key.as_str(), DataType::Utf8))
+                .collect()
+        }
+        let wide: Vec<(u64, SchemaRef)> = vec![
+            (10, file(&stored_keys(&many))),
+            (10, file(&stored_keys(&many[..17]))),
+        ];
+        let expected: Vec<(String, String)> = many[..16]
+            .iter()
+            .map(|key| ("attributes".to_string(), key.clone()))
+            .collect();
+        assert_eq!(carried(&wide), expected);
+        // A table column named like a key column is the table's data.
+        let named_like_key = schema(&[&hidden_column_name("attributes", "a")]);
+        assert!(
+            keys_to_carry(&named_like_key, &files[..2])
+                .iter()
+                .all(|key| key.key() != "a")
+        );
+        // No rows, nothing to carry.
+        assert_eq!(
+            carried(&[(0, file(&[("attributes", "a", utf8)]))]),
+            pairs(&[])
+        );
+    }
+
+    /// A write takes the key columns its input carries as its stored columns,
+    /// value for value, and computes the keys of every other JSON column from
+    /// its documents. Each carried value differs from the one the document
+    /// holds, so the test tells the two apart.
+    #[test]
+    fn a_write_stores_the_key_columns_its_input_carries() {
+        let write_schema = schema(&[]);
+        let rows = 4;
+        let attributes: Vec<Option<String>> = vec![
+            Some(r#"{"a": 1, "b": "x"}"#.to_string()),
+            None,
+            Some(r#"{"b": "y"}"#.to_string()),
+            Some("[1]".to_string()),
+        ];
+        let body = [r#"{"p": 1}"#, r#"{"p": 2}"#, r#"{"p": 3}"#, r#"{"q": 4}"#];
+        let written = batch(&write_schema, &attributes, &body);
+        let carried_a: ArrayRef = Arc::new(StringViewArray::from(vec![
+            Some("carried-a-0"),
+            None,
+            Some("carried-a-2-longer-than-a-view"),
+            Some("carried-a-3"),
+        ]));
+        let carried_b: ArrayRef = Arc::new(StringViewArray::from(vec![
+            Some("cb0"),
+            Some("cb1"),
+            None,
+            None,
+        ]));
+        let input_schema = Arc::new(Schema::new(
+            write_schema
+                .fields()
+                .iter()
+                .map(|field| field.as_ref().clone())
+                .chain([
+                    // Not a key column: dropped, as any column the write lacks.
+                    Field::new("unrelated", DataType::Utf8, true),
+                    Field::new(
+                        hidden_column_name("attributes", "a"),
+                        DataType::Utf8View,
+                        true,
+                    ),
+                    // Another version's name: not carried.
+                    Field::new(
+                        "__cayenne_json_key:v0:10:attributes:b",
+                        DataType::Utf8,
+                        true,
+                    ),
+                    Field::new(
+                        hidden_column_name("attributes", "b"),
+                        DataType::Utf8View,
+                        true,
+                    ),
+                ])
+                .collect::<Vec<_>>(),
+        ));
+        let mut columns = written.columns().to_vec();
+        columns.push(Arc::new(StringArray::from(vec![Some("u"); rows])));
+        columns.push(Arc::clone(&carried_a));
+        columns.push(Arc::new(StringArray::from(vec![Some("v0"); rows])));
+        columns.push(Arc::clone(&carried_b));
+        let input = RecordBatch::try_new(Arc::clone(&input_schema), columns).expect("input");
+
+        let candidates = StoredJsonKeys::candidates(&write_schema, &write_schema);
+        let carried = CarriedJsonKeys::find(&write_schema, &candidates, &input_schema);
+        assert_eq!(
+            carried.keys(&write_schema),
+            vec![
+                ("attributes".to_string(), "a".to_string()),
+                ("attributes".to_string(), "b".to_string())
+            ]
+        );
+        assert_eq!(StoredJsonKeys::sampled(&candidates, &carried), vec![2]);
+        // `body` stores `p`, chosen from the head; `attributes` its carried keys.
+        let stored = StoredJsonKeys::choose(
+            &write_schema,
+            &candidates,
+            &carried,
+            std::slice::from_ref(&input),
+        )
+        .expect("keys");
+        assert_eq!(
+            stored.keys(&write_schema),
+            vec![
+                ("attributes".to_string(), "a".to_string()),
+                ("attributes".to_string(), "b".to_string()),
+                ("body".to_string(), "p".to_string())
+            ]
+        );
+        assert_eq!(stored.computed_and_carried(), (1, 2));
+
+        let carrying = carried
+            .attach(&written, &input, &carried.schema(&write_schema))
+            .expect("attach");
+        let file_schema = stored.file_schema(&write_schema);
+        let file = stored.append(&carrying, &file_schema).expect("append");
+        assert_eq!(file.schema(), file_schema);
+        for (index, column) in written.columns().iter().enumerate() {
+            assert_eq!(file.column(index), column, "written column {index}");
+        }
+        let strings = |column: &ArrayRef| -> Vec<Option<String>> {
+            let column = arrow::compute::cast(column, &DataType::Utf8).expect("cast");
+            column
+                .as_string::<i32>()
+                .iter()
+                .map(|value| value.map(ToString::to_string))
+                .collect()
+        };
+        assert_eq!(file.column(3).data_type(), &DataType::Utf8);
+        assert_eq!(strings(file.column(3)), strings(&carried_a));
+        assert_eq!(strings(file.column(4)), strings(&carried_b));
+        let expected_p: Vec<Option<String>> = body
+            .iter()
+            .map(|doc| top_level_value(doc, "p").map(ToString::to_string))
+            .collect();
+        assert_eq!(strings(file.column(5)), expected_p);
+
+        // Rows the written batch lacks are an error, never misaligned values.
+        let short = written.slice(0, 3);
+        assert!(
+            carried
+                .attach(&short, &input, &carried.schema(&write_schema))
+                .is_err(),
+            "a written batch of other rows must not take the input's carried columns"
+        );
     }
 }
