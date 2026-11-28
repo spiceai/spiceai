@@ -1948,8 +1948,15 @@ impl Runtime {
     /// Reload each dataset named on `changes`, whose shared acceleration
     /// changed writer: a takeover reopens it from what the previous writer
     /// committed and starts its refresh, a handover stops its refresh.
+    ///
+    /// Holds the runtime only while it handles a change. The senders of
+    /// `changes` belong to the runtime's own `DataFusion`, so a strong
+    /// reference held across `recv` would keep the runtime, and every
+    /// acceleration and metastore connection it opened, alive after it shuts
+    /// down: a runtime started again in the same process would then share the
+    /// stopped one's metastore connections to files since replaced.
     pub(crate) async fn reload_on_writer_changes(
-        self: Arc<Self>,
+        runtime: std::sync::Weak<Self>,
         mut changes: tokio::sync::mpsc::UnboundedReceiver<TableReference>,
     ) {
         let mut queued = std::collections::VecDeque::new();
@@ -1961,15 +1968,19 @@ impl Runtime {
                     None => return,
                 },
             };
+            // Dropped at the end of this iteration, before the next `recv`.
+            let Some(this) = runtime.upgrade() else {
+                return;
+            };
             // A shutdown hands writing over first; the datasets it stops are
             // not reloaded on the way out.
-            if self.status.is_shutdown() {
+            if this.status.is_shutdown() {
                 return;
             }
-            let Some(app) = self.read_app().await else {
+            let Some(app) = this.read_app().await else {
                 continue;
             };
-            let Some(dataset) = Arc::clone(&self)
+            let Some(dataset) = Arc::clone(&this)
                 .get_valid_datasets(&app, LogErrors(false))
                 .into_iter()
                 .find(|ds| ds.name == name)
@@ -1979,7 +1990,7 @@ impl Runtime {
             // A reload that unregistered the dataset and then failed to load it
             // again is retried as an added dataset's load is, rather than wait
             // for another change of writer that may never come.
-            if let Some(bootstrap) = Arc::clone(&self)
+            if let Some(bootstrap) = Arc::clone(&this)
                 .update_dataset_with_reload(
                     Arc::clone(&dataset),
                     BootstrapStatus::None.into(),
@@ -1987,9 +1998,9 @@ impl Runtime {
                 )
                 .await
             {
-                let runtime = Arc::clone(&self);
-                let load_semaphore = Arc::clone(&self.dataset_load_semaphore);
-                let load = self.dataset_loads.begin(&dataset.name);
+                let runtime = Arc::clone(&this);
+                let load_semaphore = Arc::clone(&this.dataset_load_semaphore);
+                let load = this.dataset_loads.begin(&dataset.name);
                 tokio::spawn(async move {
                     runtime
                         .load_dataset(dataset, bootstrap, load_semaphore, load)
