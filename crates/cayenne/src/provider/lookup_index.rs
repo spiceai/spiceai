@@ -2657,13 +2657,19 @@ pub(crate) struct PersistedRuns {
     /// In the object-native location: the data files each run this process
     /// registered, loaded or kept covers, by `(key, run name)`. Lock before
     /// `kept` when holding both.
-    covering: Mutex<HashMap<(String, String), Arc<[String]>>>,
+    covering: Mutex<HashMap<RunId, CoveredFiles>>,
     /// In the object-native location: run files kept unregistered because all
     /// the data files they cover can still be read, so the same run may be
     /// built again and register the same file. Each sync retires those whose
     /// files have gone since.
     kept: Mutex<HashSet<(String, String)>>,
 }
+
+/// A persisted run, by its key's directory and its name.
+type RunId = (String, String);
+/// The names of the data files a persisted run covers, shared between the
+/// maps that track it.
+type CoveredFiles = Arc<[String]>;
 
 /// The table a [`PersistedRuns`] persists for: its metastore, id, and the
 /// files its writes hold uncommitted.
@@ -2988,11 +2994,15 @@ impl PersistedRuns {
         let Some(native) = self.native_catalog() else {
             return Ok(());
         };
-        let kept: Vec<((String, String), Arc<[String]>)> = {
+        let kept: Vec<(RunId, CoveredFiles)> = {
             let covering = self.covering.lock();
             let kept = self.kept.lock();
             kept.iter()
-                .filter_map(|id| covering.get(id).map(|files| (id.clone(), files.clone())))
+                .filter_map(|id| {
+                    covering
+                        .get(id)
+                        .map(|files| (id.clone(), Arc::clone(files)))
+                })
                 .collect()
         };
         if kept.is_empty() {
