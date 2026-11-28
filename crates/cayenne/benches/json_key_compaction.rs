@@ -25,6 +25,10 @@ limitations under the License.
 //! commit, whichever pass (the explicit one, or the one the appends scheduled)
 //! runs it.
 //!
+//! With `JSON_KEY_COMPACTION_PLAIN` set, every document is prefixed with text,
+//! so none is an object and no file stores key columns: the cost of the same
+//! compaction without them.
+//!
 //! Each sample also measures the CPU time (user and system) the process spent
 //! over the same window: the compaction's encode and key work spread over many
 //! cores, so on an idle machine the wall time hides much of what it takes from
@@ -119,12 +123,23 @@ fn schema() -> SchemaRef {
 }
 
 /// The rows of one appended file: ids from `first`.
-fn file_rows(schema: &SchemaRef, rng: &mut Rng, first: i64, rows: usize) -> RecordBatch {
+fn file_rows(
+    schema: &SchemaRef,
+    rng: &mut Rng,
+    first: i64,
+    rows: usize,
+    plain: bool,
+) -> RecordBatch {
     let ids: Vec<i64> = (first..first + i64::try_from(rows).expect("fits")).collect();
     let mut docs = StringBuilder::with_capacity(rows, rows * 320);
     let mut bodies = StringBuilder::with_capacity(rows, rows * 48);
     for id in &ids {
-        docs.append_value(attributes(rng));
+        let doc = attributes(rng);
+        if plain {
+            docs.append_value(format!("request attributes: {doc}"));
+        } else {
+            docs.append_value(doc);
+        }
         bodies.append_value(format!("request {id} handled in {} ms", rng.below(5000)));
     }
     RecordBatch::try_new(
@@ -169,7 +184,7 @@ fn process_cpu_time() -> Duration {
 
 /// One sample: the wall and CPU time from releasing compaction to the commit of
 /// the pass that merged the files.
-async fn sample(files: usize, rows: usize, seed: u64) -> (Duration, Duration) {
+async fn sample(files: usize, rows: usize, seed: u64, plain: bool) -> (Duration, Duration) {
     let temp_dir = tempfile::tempdir().expect("temp dir");
     let data_path = temp_dir.path().join("data");
     tokio::fs::create_dir_all(&data_path)
@@ -209,7 +224,7 @@ async fn sample(files: usize, rows: usize, seed: u64) -> (Duration, Duration) {
     let held = table.hold_compaction().await;
     for file in 0..files {
         let first = i64::try_from(file * rows).expect("fits");
-        append(&table, file_rows(&schema, &mut rng, first, rows)).await;
+        append(&table, file_rows(&schema, &mut rng, first, rows, plain)).await;
     }
     let start = Instant::now();
     let cpu_start = process_cpu_time();
@@ -257,6 +272,7 @@ fn main() {
     let rows = env("JSON_KEY_COMPACTION_ROWS", 16_384);
     let seed_base = u64::try_from(env("JSON_KEY_COMPACTION_SEED", 1)).expect("fits");
     let arm = std::env::var("JSON_KEY_COMPACTION_ARM").unwrap_or_default();
+    let plain = std::env::var("JSON_KEY_COMPACTION_PLAIN").is_ok();
     let mut csv = std::env::var("JSON_KEY_COMPACTION_CSV").ok().map(|path| {
         std::fs::OpenOptions::new()
             .create(true)
@@ -272,7 +288,7 @@ fn main() {
     let mut cpus = Vec::with_capacity(samples);
     for index in 0..samples {
         let seed = seed_base + u64::try_from(index).expect("fits");
-        let (wall, cpu) = runtime.block_on(sample(files, rows, seed));
+        let (wall, cpu) = runtime.block_on(sample(files, rows, seed, plain));
         let wall_ms = wall.as_secs_f64() * 1_000.0;
         let cpu_ms = cpu.as_secs_f64() * 1_000.0;
         if let Some(csv) = csv.as_mut() {

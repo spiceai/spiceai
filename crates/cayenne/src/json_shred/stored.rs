@@ -688,7 +688,11 @@ impl StoredColumn {
         // much more than the values, so the file stores the values alone.
         Ok(match values.as_string_view_opt() {
             Some(views) => {
-                let buffers: usize = views.data_buffers().iter().map(|buffer| buffer.len()).sum();
+                let buffers: usize = views
+                    .data_buffers()
+                    .iter()
+                    .map(arrow::buffer::Buffer::len)
+                    .sum();
                 if buffers > views.total_buffer_bytes_used().saturating_mul(2) {
                     Arc::new(views.gc())
                 } else {
@@ -1016,6 +1020,13 @@ mod tests {
         }
     }
 
+    /// `keys` of `attributes`, as a file stores them.
+    fn stored_keys(keys: &[String]) -> Vec<(&str, &str, DataType)> {
+        keys.iter()
+            .map(|key| ("attributes", key.as_str(), DataType::Utf8))
+            .collect()
+    }
+
     /// A rewrite carries the keys its input files store for at least half of
     /// their rows, the most rows first, then by key, at most 16 per column; it
     /// ignores a column stored under another semantics version, one that is not a
@@ -1095,11 +1106,6 @@ mod tests {
         // The 16 stored for the most rows, ties by key: of 20 rows, `k00`..`k16`
         // are stored for all, `k17`..`k19` for half.
         let many: Vec<String> = (0..20).map(|k| format!("k{k:02}")).collect();
-        fn stored_keys(keys: &[String]) -> Vec<(&str, &str, DataType)> {
-            keys.iter()
-                .map(|key| ("attributes", key.as_str(), DataType::Utf8))
-                .collect()
-        }
         let wide: Vec<(u64, SchemaRef)> = vec![
             (10, file(&stored_keys(&many))),
             (10, file(&stored_keys(&many[..17]))),
