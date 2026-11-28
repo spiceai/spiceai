@@ -26,8 +26,8 @@ use datafusion::{
     catalog::TableProvider,
     common::TableReference,
     datasource::ViewTable,
-    logical_expr::LogicalPlan,
     error::{DataFusionError, Result},
+    logical_expr::LogicalPlan,
     prelude::SessionContext,
 };
 use runtime_acceleration::dataset_checkpoint::DatasetCheckpointer;
@@ -95,10 +95,7 @@ pub(crate) struct SchemaFollowingView {
 impl SchemaFollowingView {
     pub(crate) fn new(plan: LogicalPlan, definition: Option<String>) -> Self {
         Self {
-            current: parking_lot::RwLock::new(Arc::new(ViewTable::new(
-                plan,
-                definition.clone(),
-            ))),
+            current: parking_lot::RwLock::new(Arc::new(ViewTable::new(plan, definition.clone()))),
             definition,
         }
     }
@@ -157,7 +154,9 @@ impl TableProvider for SchemaFollowingView {
     }
 
     fn get_logical_plan(&self) -> Option<std::borrow::Cow<'_, LogicalPlan>> {
-        Some(std::borrow::Cow::Owned(self.current().logical_plan().clone()))
+        Some(std::borrow::Cow::Owned(
+            self.current().logical_plan().clone(),
+        ))
     }
 
     fn get_table_definition(&self) -> Option<&str> {
