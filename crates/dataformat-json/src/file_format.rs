@@ -17,16 +17,17 @@
 
 //! [`SpiceJsonFormat`]: Line delimited JSON [`FileFormat`] abstractions
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::fmt::{self, Debug};
-use std::io::{BufReader, Read};
+use std::io::{BufRead, BufReader, Read};
 use std::str::FromStr;
 use std::sync::Arc;
 
 use crate::source::SpiceJsonSource;
 use crate::{
     ArrayToNdjson, ArrayToNdjsonPush, JsonPointerReader, ReadResult, SodaReader,
-    body_opens_a_json_array, extract_flattened_from_nested, is_soda_response, unnest_struct_schema,
+    body_opens_a_json_array, extract_flattened_from_nested, flatten_json_obj, is_soda_response,
+    unnest_struct_schema,
 };
 
 use arrow::array::RecordBatch;
@@ -36,11 +37,12 @@ use arrow::json;
 use arrow::json::reader::{ValueIter, infer_json_schema_from_iterator};
 
 use async_trait::async_trait;
-use bytes::Buf;
 use datafusion::common::parsers::CompressionTypeVariant;
+use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::error::DataFusionError;
+use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
-use datafusion::physical_expr::{EquivalenceProperties, LexOrdering};
+use datafusion::physical_expr::{EquivalenceProperties, LexOrdering, PhysicalExpr};
 use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
 use datafusion::physical_plan::projection::ProjectionExprs;
 use datafusion::physical_plan::{DisplayFormatType, Partitioning};
@@ -60,10 +62,13 @@ use datafusion::{
 use datafusion_datasource::decoder::Decoder;
 use datafusion_datasource::file_groups::FileGroup;
 use datafusion_datasource::source::DataSource;
+use futures::TryStreamExt;
+use http_body_limit::Expansion;
 use object_store::{GetResultPayload, ObjectMeta, ObjectStore, ObjectStoreExt};
 use snafu::prelude::*;
+use tokio_util::io::{StreamReader, SyncIoBridge};
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct SpiceJsonOptions {
     pub compression: CompressionTypeVariant,
     pub schema_infer_max_rec: Option<usize>,
@@ -78,6 +83,8 @@ pub struct SpiceJsonOptions {
     /// When `true`, include Socrata `meta_data` columns (sid, id, position, etc.)
     /// in the schema for SODA format responses. Disabled by default.
     pub soda_metadata: bool,
+    /// The dataset and connector a refused file names and links, when known.
+    pub source: Option<crate::limits::SourceLabel>,
 }
 
 #[derive(Debug, Snafu)]
@@ -140,12 +147,13 @@ impl Default for SpiceJsonOptions {
             flatten_json: None,
             json_pointer: None,
             soda_metadata: false,
+            source: None,
         }
     }
 }
 
 /// New line delimited JSON `FileFormat` implementation.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct SpiceJsonFormat {
     options: SpiceJsonOptions,
 }
@@ -214,6 +222,410 @@ impl SpiceJsonFormat {
         self.options.soda_metadata = enabled;
         self
     }
+
+    /// Name the dataset these files belong to and the connector that reads them, which a
+    /// refused file names and links.
+    #[must_use]
+    pub fn with_source(mut self, dataset: impl Into<String>, connector: impl Into<String>) -> Self {
+        self.options.source = Some(crate::limits::SourceLabel {
+            dataset: dataset.into(),
+            connector: connector.into(),
+        });
+        self
+    }
+
+    /// Infer the schema of `objects` and count how many JSON records were
+    /// inspected. The count is `0` for an empty array, an empty pointer
+    /// target, or blank JSONL. An empty object (`{}` / `[{}]`) is one record
+    /// with no keys, which is not the same as zero records.
+    ///
+    /// JSONL and array bodies are streamed (see [`Self::probe_file`]), so
+    /// inference reads only as far as `schema_infer_max_rec` records.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error reading a file, decompressing it, extracting a JSON
+    /// pointer, or inferring a schema from the records.
+    pub async fn probe_schema(
+        &self,
+        state: &dyn Session,
+        store: &Arc<dyn ObjectStore>,
+        objects: &[ObjectMeta],
+    ) -> Result<JsonSchemaProbe> {
+        let max_records = self.max_probe_records();
+        let mut schemas = Vec::new();
+        let mut record_count = 0;
+        for object in objects {
+            let budget = max_records - record_count;
+            let (schema, records) = self
+                .probe_file(state, store, &object.location, move |format, body| {
+                    format.schema_from_body(body, budget)
+                })
+                .await?;
+            schemas.push(schema);
+            record_count += records;
+            if record_count >= max_records {
+                break;
+            }
+        }
+
+        Ok(JsonSchemaProbe {
+            schema: Arc::new(Schema::try_merge(schemas)?),
+            record_count,
+        })
+    }
+
+    /// Collect top-level object keys and a record count from `objects`.
+    /// Values are not type-merged: an unregistered key that is a number in one
+    /// record and an object in another is still one key.
+    ///
+    /// When `flatten_json` is set, a null-valued key that is the parent path of
+    /// a name in `registered` is skipped so `{"user": null}` does not look like
+    /// a rename of `user.name`.
+    ///
+    /// With `until_found`, the probe stops after the first record at which
+    /// every key in it has been seen, so the returned keys and count cover
+    /// only the records read up to there. Without it, the probe reads up to
+    /// `schema_infer_max_rec` records. JSONL and array bodies are streamed
+    /// either way (see [`Self::probe_file`]), so reading every record of a
+    /// large file does not hold the file in memory.
+    ///
+    /// The count is `0` for an empty array, an empty pointer target, or blank
+    /// JSONL. An empty object (`{}` / `[{}]`) is one record with no keys.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error reading a file, decompressing it, extracting a JSON
+    /// pointer, or parsing a record. Type conflicts between records are not
+    /// an error.
+    pub async fn probe_keys(
+        &self,
+        state: &dyn Session,
+        store: &Arc<dyn ObjectStore>,
+        objects: &[ObjectMeta],
+        registered: &BTreeSet<String>,
+        until_found: Option<&BTreeSet<String>>,
+    ) -> Result<JsonKeyProbe> {
+        let max_records = self.max_probe_records();
+        let registered = Arc::new(registered.clone());
+        let mut probe = JsonKeyProbe {
+            keys: BTreeSet::new(),
+            record_count: 0,
+        };
+        for object in objects {
+            let budget = max_records - probe.record_count;
+            let missing: Option<BTreeSet<String>> =
+                until_found.map(|wanted| wanted.difference(&probe.keys).cloned().collect());
+            let registered = Arc::clone(&registered);
+            let file = self
+                .probe_file(state, store, &object.location, move |format, body| {
+                    format.keys_from_body(body, budget, &registered, missing.as_ref())
+                })
+                .await?;
+            probe.record_count += file.record_count;
+            probe.keys.extend(file.keys);
+            if probe.record_count >= max_records
+                || until_found.is_some_and(|wanted| wanted.is_subset(&probe.keys))
+            {
+                break;
+            }
+        }
+
+        Ok(probe)
+    }
+
+    fn max_probe_records(&self) -> usize {
+        self.options
+            .schema_infer_max_rec
+            .unwrap_or(DEFAULT_SCHEMA_INFER_MAX_RECORD)
+    }
+
+    /// Runs `probe` over the decompressed body of `location` on a blocking
+    /// thread.
+    ///
+    /// The object is pulled through the decompressor only as far as `probe`
+    /// reads it. A JSONL or array body therefore never holds the compressed or
+    /// the decompressed file in memory, and a probe that stops early stops the
+    /// download. Only a body that must be parsed whole is buffered (see
+    /// [`ProbeBody::Document`]), and it is charged to the query memory pool of
+    /// `state` as it is decompressed, so a document the pool cannot hold, however
+    /// small it was compressed, fails the probe with an error that names the file
+    /// rather than exhausting memory.
+    async fn probe_file<T, F>(
+        &self,
+        state: &dyn Session,
+        store: &Arc<dyn ObjectStore>,
+        location: &object_store::path::Path,
+        probe: F,
+    ) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Self, ProbeBody) -> Result<T> + Send + 'static,
+    {
+        let reader: Box<dyn Read + Send> = match store.as_ref().get(location).await?.payload {
+            GetResultPayload::File(file, _) => Box::new(file),
+            GetResultPayload::Stream(stream) => Box::new(SyncIoBridge::new(StreamReader::new(
+                stream.map_err(std::io::Error::other),
+            ))),
+        };
+        let format = self.clone();
+        let reservation = MemoryConsumer::new(format!("JSON schema probe of '{location}'"))
+            .register(&state.runtime_env().memory_pool);
+        tokio::task::spawn_blocking(move || {
+            let (decoded, expansion) = crate::limits::checked_decoder(
+                FileCompressionType::from(format.options.compression),
+                reader,
+            )?;
+            // `reservation` outlives the probe, so a document stays charged while it is read.
+            format
+                .open_body(decoded, &reservation)
+                .and_then(|body| probe(&format, body))
+                .map_err(|error| {
+                    // The record parsers report a failed read as text; the check still knows
+                    // whether the file was refused.
+                    match expansion.as_ref().and_then(Expansion::refused) {
+                        Some(refusal) => DataFusionError::External(Box::new(refusal)),
+                        None => error,
+                    }
+                })
+        })
+        .await
+        .map_err(|e| DataFusionError::External(Box::new(e)))?
+        .map_err(|e| {
+            crate::limits::locate_refusal("JSON", location, self.options.source.as_ref(), e)
+        })
+    }
+
+    /// Classifies a decompressed body as streamable records or a whole
+    /// document. A leading UTF-8 BOM and whitespace are consumed either way. A
+    /// document is read under `reservation`.
+    fn open_body(
+        &self,
+        reader: Box<dyn Read + Send>,
+        reservation: &MemoryReservation,
+    ) -> Result<ProbeBody> {
+        let mut reader = BufReader::new(reader);
+        let opens_array = body_opens_a_json_array(&mut reader)?;
+        if self.options.json_pointer.is_none() {
+            let streams_array = match self.options.format {
+                Format::Jsonl => return Ok(ProbeBody::Records(Box::new(reader))),
+                Format::Array => true,
+                Format::Auto | Format::Json => opens_array,
+                Format::Object | Format::Soda => false,
+            };
+            if streams_array {
+                return Ok(ProbeBody::Records(Box::new(ArrayToNdjson::try_new(
+                    reader,
+                )?)));
+            }
+        }
+        let buf =
+            http_body_limit::read_to_end(reader, http_body_limit::Limit::Reserve(reservation))
+                .map_err(|e| match e {
+                    // A failed read is reported as it always was.
+                    http_body_limit::Error::Io { source } => DataFusionError::IoError(source),
+                    refused => DataFusionError::External(Box::new(refused)),
+                })?;
+        Ok(ProbeBody::Document(buf))
+    }
+
+    /// The schema of up to `max_records` records of `body`, and how many
+    /// records it read.
+    fn schema_from_body(&self, body: ProbeBody, max_records: usize) -> Result<(Schema, usize)> {
+        let mut records = 0;
+        let mut take_while = || {
+            let take = records < max_records;
+            records += usize::from(take);
+            take
+        };
+        let schema = match body {
+            ProbeBody::Records(mut reader) => {
+                let iter = ValueIter::new(&mut reader, None);
+                self.flattened(infer_json_schema_from_iterator(
+                    iter.take_while(|_| take_while()),
+                )?)
+            }
+            ProbeBody::Document(buf) => self.schema_from_raw_buf(&buf, &mut take_while)?,
+        };
+        Ok((schema, records))
+    }
+
+    /// The keys of up to `max_records` records of `body`, stopping early once
+    /// every key in `until_found` has been seen in a streamed body.
+    fn keys_from_body(
+        &self,
+        body: ProbeBody,
+        max_records: usize,
+        registered: &BTreeSet<String>,
+        until_found: Option<&BTreeSet<String>>,
+    ) -> Result<JsonKeyProbe> {
+        let mut keys = BTreeSet::new();
+        let mut records = 0;
+        let mut take_while = || {
+            let take = records < max_records;
+            records += usize::from(take);
+            take
+        };
+        match body {
+            ProbeBody::Records(mut reader) => {
+                let flatten_separator = self.options.flatten_json.as_deref();
+                for value in ValueIter::new(&mut reader, None).take_while(|_| take_while()) {
+                    collect_record_keys(&value?, flatten_separator, registered, &mut keys);
+                    if until_found.is_some_and(|wanted| wanted.is_subset(&keys)) {
+                        break;
+                    }
+                }
+            }
+            ProbeBody::Document(buf) => {
+                self.collect_keys_from_raw_buf(&buf, &mut take_while, registered, &mut keys)?;
+            }
+        }
+        Ok(JsonKeyProbe {
+            keys,
+            record_count: records,
+        })
+    }
+
+    fn flattened(&self, schema: Schema) -> Schema {
+        match &self.options.flatten_json {
+            Some(separator) => unnest_struct_schema(&schema, separator),
+            None => schema,
+        }
+    }
+
+    fn collect_keys_from_raw_buf(
+        &self,
+        raw_buf: &[u8],
+        take_while: &mut dyn FnMut() -> bool,
+        registered: &BTreeSet<String>,
+        keys: &mut BTreeSet<String>,
+    ) -> Result<()> {
+        let is_soda = self.options.format == Format::Soda
+            || (self.options.format == Format::Auto && is_soda_response(raw_buf));
+
+        if is_soda && self.options.json_pointer.is_some() {
+            return Err(DataFusionError::Configuration(
+                "'json_pointer' cannot be used with SODA format data. \
+                 SODA responses contain their own schema in 'meta.view.columns' \
+                 and data is extracted automatically. \
+                 Remove 'json_pointer' or set 'file_format: json' to treat the file as regular JSON."
+                    .to_string(),
+            ));
+        }
+
+        if is_soda {
+            let soda = SodaReader::from_vec(raw_buf, self.options.soda_metadata)?;
+            take_soda_rows(&soda, take_while);
+            let schema = if let Some(separator) = &self.options.flatten_json {
+                unnest_struct_schema(soda.schema(), separator)
+            } else {
+                soda.schema().clone()
+            };
+            keys.extend(schema.fields().iter().map(|f| f.name().clone()));
+            return Ok(());
+        }
+
+        let extracted = if let Some(path) = &self.options.json_pointer {
+            let reader = JsonPointerReader::from_vec(raw_buf, path)?;
+            let mut out = Vec::new();
+            std::io::BufReader::new(reader).read_to_end(&mut out)?;
+            Some(out)
+        } else {
+            None
+        };
+        let buf = extracted.as_deref().unwrap_or(raw_buf);
+        collect_json_keys_for_format(
+            buf,
+            self.options.format,
+            take_while,
+            self.options.flatten_json.as_deref(),
+            registered,
+            keys,
+        )
+    }
+
+    fn schema_from_raw_buf(
+        &self,
+        raw_buf: &[u8],
+        take_while: &mut dyn FnMut() -> bool,
+    ) -> Result<Schema> {
+        let is_soda = self.options.format == Format::Soda
+            || (self.options.format == Format::Auto && is_soda_response(raw_buf));
+
+        if is_soda && self.options.json_pointer.is_some() {
+            return Err(DataFusionError::Configuration(
+                "'json_pointer' cannot be used with SODA format data. \
+                 SODA responses contain their own schema in 'meta.view.columns' \
+                 and data is extracted automatically. \
+                 Remove 'json_pointer' or set 'file_format: json' to treat the file as regular JSON."
+                    .to_string(),
+            ));
+        }
+
+        if is_soda {
+            let soda = SodaReader::from_vec(raw_buf, self.options.soda_metadata)?;
+            take_soda_rows(&soda, take_while);
+            let schema = soda.schema().clone();
+            return Ok(if let Some(separator) = &self.options.flatten_json {
+                unnest_struct_schema(&schema, separator)
+            } else {
+                schema
+            });
+        }
+
+        let extracted = if let Some(path) = &self.options.json_pointer {
+            let reader = JsonPointerReader::from_vec(raw_buf, path)?;
+            let mut out = Vec::new();
+            std::io::BufReader::new(reader).read_to_end(&mut out)?;
+            Some(out)
+        } else {
+            None
+        };
+        let buf = extracted.as_deref().unwrap_or(raw_buf);
+        let schema = infer_json_schema_for_format(buf, self.options.format, take_while)?;
+        Ok(if let Some(separator) = &self.options.flatten_json {
+            unnest_struct_schema(&schema, separator)
+        } else {
+            schema
+        })
+    }
+}
+
+/// One file's decompressed body, as a probe reads it.
+enum ProbeBody {
+    /// One JSON value per line, read only as far as the probe consumes it:
+    /// JSONL, or a top-level array converted to JSONL as it streams.
+    Records(Box<dyn BufRead + Send>),
+    /// A document parsed whole: a single object, a SODA response, a
+    /// `json_pointer` target, or `json`/`auto` input that does not open with
+    /// `[`. These formats cannot yield a record before the document ends.
+    Document(Vec<u8>),
+}
+
+/// Schema inferred from a JSON source plus how many records were inspected.
+#[derive(Debug, Clone)]
+pub struct JsonSchemaProbe {
+    /// Union of object keys seen while probing `objects`.
+    pub schema: SchemaRef,
+    /// Records `take_while` accepted while inferring. `0` means the files
+    /// contained no JSON values (`[]`, `{"data":[]}` after a pointer, blank
+    /// JSONL). An empty object is one record with no keys.
+    pub record_count: usize,
+}
+
+/// Top-level object keys from a JSON source plus how many records were inspected.
+///
+/// Unlike [`JsonSchemaProbe`], this does not merge value types. It is the
+/// probe the file schema-drift guard uses so an unregistered key that
+/// changes type across records cannot fail a refresh.
+#[derive(Debug, Clone)]
+pub struct JsonKeyProbe {
+    /// Top-level keys (flattened when `flatten_json` is set) seen in any record.
+    pub keys: BTreeSet<String>,
+    /// Records `take_while` accepted. `0` means the files contained no JSON
+    /// values (`[]`, `{"data":[]}` after a pointer, blank JSONL). An empty
+    /// object is one record with no keys.
+    pub record_count: usize,
 }
 
 #[async_trait]
@@ -237,139 +649,11 @@ impl FileFormat for SpiceJsonFormat {
 
     async fn infer_schema(
         &self,
-        _state: &dyn Session,
+        state: &dyn Session,
         store: &Arc<dyn ObjectStore>,
         objects: &[ObjectMeta],
     ) -> Result<SchemaRef> {
-        let mut schemas = Vec::new();
-        let mut records_to_read = self
-            .options
-            .schema_infer_max_rec
-            .unwrap_or(DEFAULT_SCHEMA_INFER_MAX_RECORD);
-        let file_compression_type = FileCompressionType::from(self.options.compression);
-        for object in objects {
-            let mut take_while = || {
-                let should_take = records_to_read > 0;
-                if should_take {
-                    records_to_read -= 1;
-                }
-                should_take
-            };
-
-            let r = store.as_ref().get(&object.location).await?;
-            let schema = match r.payload {
-                GetResultPayload::File(file, _) => {
-                    let mut decoder = file_compression_type.convert_read(file)?;
-
-                    // Buffer everything so we can probe for SODA when Auto.
-                    let mut raw_buf = Vec::new();
-                    decoder.read_to_end(&mut raw_buf)?;
-
-                    // Check SODA on raw data before json_pointer extraction.
-                    let is_soda = self.options.format == Format::Soda
-                        || (self.options.format == Format::Auto && is_soda_response(&raw_buf));
-
-                    if is_soda && self.options.json_pointer.is_some() {
-                        return Err(DataFusionError::Configuration(
-                            "'json_pointer' cannot be used with SODA format data. \
-                             SODA responses contain their own schema in 'meta.view.columns' \
-                             and data is extracted automatically. \
-                             Remove 'json_pointer' or set 'file_format: json' to treat the file as regular JSON."
-                                .to_string(),
-                        ));
-                    }
-
-                    if is_soda {
-                        let soda = SodaReader::from_vec(&raw_buf, self.options.soda_metadata)?;
-                        let schema = soda.schema().clone();
-                        if let Some(separator) = &self.options.flatten_json {
-                            unnest_struct_schema(&schema, separator)
-                        } else {
-                            schema
-                        }
-                    } else {
-                        let buf = if let Some(path) = &self.options.json_pointer {
-                            let extracted = JsonPointerReader::from_vec(&raw_buf, path)?;
-                            let mut out = Vec::new();
-                            std::io::BufReader::new(extracted).read_to_end(&mut out)?;
-                            out
-                        } else {
-                            raw_buf
-                        };
-
-                        let schema = infer_json_schema_for_format(
-                            &buf,
-                            self.options.format,
-                            &mut take_while,
-                        )?;
-
-                        if let Some(separator) = &self.options.flatten_json {
-                            unnest_struct_schema(&schema, separator)
-                        } else {
-                            schema
-                        }
-                    }
-                }
-                GetResultPayload::Stream(_) => {
-                    let data = r.bytes().await?;
-                    let mut decoder = file_compression_type.convert_read(data.reader())?;
-                    let mut raw_buf = Vec::new();
-                    decoder.read_to_end(&mut raw_buf)?;
-
-                    let is_soda = self.options.format == Format::Soda
-                        || (self.options.format == Format::Auto && is_soda_response(&raw_buf));
-
-                    if is_soda && self.options.json_pointer.is_some() {
-                        return Err(DataFusionError::Configuration(
-                            "'json_pointer' cannot be used with SODA format data. \
-                             SODA responses contain their own schema in 'meta.view.columns' \
-                             and data is extracted automatically. \
-                             Remove 'json_pointer' or set 'file_format: json' to treat the file as regular JSON."
-                                .to_string(),
-                        ));
-                    }
-
-                    if is_soda {
-                        let soda = SodaReader::from_vec(&raw_buf, self.options.soda_metadata)?;
-                        let schema = soda.schema().clone();
-                        if let Some(separator) = &self.options.flatten_json {
-                            unnest_struct_schema(&schema, separator)
-                        } else {
-                            schema
-                        }
-                    } else {
-                        let buf = if let Some(path) = &self.options.json_pointer {
-                            let extracted = JsonPointerReader::from_vec(&raw_buf, path)?;
-                            let mut out = Vec::new();
-                            std::io::BufReader::new(extracted).read_to_end(&mut out)?;
-                            out
-                        } else {
-                            raw_buf
-                        };
-
-                        let schema = infer_json_schema_for_format(
-                            &buf,
-                            self.options.format,
-                            &mut take_while,
-                        )?;
-
-                        if let Some(separator) = &self.options.flatten_json {
-                            unnest_struct_schema(&schema, separator)
-                        } else {
-                            schema
-                        }
-                    }
-                }
-            };
-
-            schemas.push(schema);
-            if records_to_read == 0 {
-                break;
-            }
-        }
-
-        let schema = Schema::try_merge(schemas)?;
-        Ok(Arc::new(schema))
+        Ok(self.probe_schema(state, store, objects).await?.schema)
     }
 
     async fn infer_stats(
@@ -444,6 +728,7 @@ impl FileFormat for SpiceJsonFormat {
                 .with_json_pointer(self.options.json_pointer.clone())
                 .with_unnest_struct(self.options.flatten_json.clone())
                 .with_soda_metadata(self.options.soda_metadata)
+                .with_source(self.options.source.clone())
                 .with_table_schema(table_schema),
         )
     }
@@ -536,14 +821,24 @@ impl Decoder for SpiceJsonDecoder {
 ///
 /// Note: A single partition is applied to the entire file group. To read files in parallel,
 /// organize files into multiple `file_groups`.
+///
+/// The inner config is public so scan-time file discovery (schema-drift checks)
+/// can see the same files a plain [`FileScanConfig`] scan would list. Array,
+/// object, auto, JSON, SODA, and `json_pointer` scans all wrap here.
 #[derive(Debug)]
-struct NonRepartitionedFileScanConfig {
+pub struct NonRepartitionedFileScanConfig {
     inner: FileScanConfig,
 }
 
 impl NonRepartitionedFileScanConfig {
     fn new(inner: FileScanConfig) -> Self {
         Self { inner }
+    }
+
+    /// The file groups and object-store URL this wrapper scans.
+    #[must_use]
+    pub fn file_scan_config(&self) -> &FileScanConfig {
+        &self.inner
     }
 }
 
@@ -580,6 +875,12 @@ impl DataSource for NonRepartitionedFileScanConfig {
     fn partition_statistics(&self, partition: Option<usize>) -> Result<Arc<Statistics>> {
         self.inner.partition_statistics(partition)
     }
+    fn apply_expressions(
+        &self,
+        f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
+    ) -> Result<TreeNodeRecursion> {
+        self.inner.apply_expressions(f)
+    }
     fn with_fetch(&self, limit: Option<usize>) -> Option<Arc<dyn DataSource>> {
         self.inner.with_fetch(limit)
     }
@@ -615,6 +916,16 @@ impl DataSource for NonRepartitionedFileScanConfig {
 
 /// UTF-8 BOM prefix (`\xEF\xBB\xBF`).
 const UTF8_BOM: [u8; 3] = [0xEF, 0xBB, 0xBF];
+
+/// Offers each SODA `data` row to `take_while`, so a SODA source counts its
+/// records like other JSON input and an empty `data` array counts as none.
+fn take_soda_rows(soda: &SodaReader, take_while: &mut dyn FnMut() -> bool) {
+    for _ in 0..soda.row_count() {
+        if !take_while() {
+            break;
+        }
+    }
+}
 
 /// Infer a JSON schema from all bytes in `buf`, dispatching by [`Format`].
 ///
@@ -691,9 +1002,177 @@ fn infer_json_schema_for_format(
     }
 }
 
+fn collect_record_keys(
+    value: &serde_json::Value,
+    flatten_separator: Option<&str>,
+    registered: &BTreeSet<String>,
+    keys: &mut BTreeSet<String>,
+) {
+    let flattened = flatten_separator.map(|sep| flatten_json_obj(value, sep));
+    let object = flattened.as_ref().unwrap_or(value).as_object();
+    if let Some(object) = object {
+        for (key, val) in object {
+            if is_null_parent_of_registered(key, val, flatten_separator, registered) {
+                continue;
+            }
+            keys.insert(key.clone());
+        }
+    }
+}
+
+/// `{"user": null}` flattens to key `user`. A registered `user.name` then
+/// looks missing while `user` looks new, which the drift guard reads as a
+/// rename. Skip that null parent so the missing child is a sparse nullable.
+fn is_null_parent_of_registered(
+    key: &str,
+    value: &serde_json::Value,
+    flatten_separator: Option<&str>,
+    registered: &BTreeSet<String>,
+) -> bool {
+    let Some(separator) = flatten_separator else {
+        return false;
+    };
+    if !value.is_null() {
+        return false;
+    }
+    registered.iter().any(|name| {
+        name.starts_with(key)
+            && name
+                .get(key.len()..)
+                .is_some_and(|rest| rest.starts_with(separator))
+    })
+}
+
+/// Collect top-level object keys from `buf` using the same array / object /
+/// JSONL extraction as [`infer_json_schema_for_format`], without merging
+/// value types.
+fn collect_json_keys_for_format(
+    buf: &[u8],
+    format: Format,
+    take_while: &mut dyn FnMut() -> bool,
+    flatten_separator: Option<&str>,
+    registered: &BTreeSet<String>,
+    keys: &mut BTreeSet<String>,
+) -> Result<()> {
+    let buf = buf.strip_prefix(&UTF8_BOM).unwrap_or(buf);
+
+    if format == Format::Object {
+        let value: serde_json::Value =
+            serde_json::from_slice(buf).map_err(|e| DataFusionError::External(Box::new(e)))?;
+        take_while();
+        collect_record_keys(&value, flatten_separator, registered, keys);
+        return Ok(());
+    }
+
+    let mut reader = BufReader::new(std::io::Cursor::new(buf));
+
+    let is_array = match format {
+        Format::Array => true,
+        Format::Jsonl | Format::Object => false,
+        Format::Soda => {
+            return Err(DataFusionError::Internal(
+                "Format::Soda should be handled before calling collect_json_keys_for_format"
+                    .to_string(),
+            ));
+        }
+        Format::Auto | Format::Json => body_opens_a_json_array(&mut reader)?,
+    };
+
+    if is_array {
+        let mut adapter = ArrayToNdjson::try_new(reader)?;
+        let iter = ValueIter::new(&mut adapter, None);
+        for value in iter.take_while(|_| take_while()) {
+            collect_record_keys(&value?, flatten_separator, registered, keys);
+        }
+        return Ok(());
+    }
+
+    if matches!(format, Format::Auto | Format::Json)
+        && let Ok(value) = serde_json::from_slice::<serde_json::Value>(buf)
+        && value.is_object()
+    {
+        take_while();
+        collect_record_keys(&value, flatten_separator, registered, keys);
+        return Ok(());
+    }
+
+    let mut reader = BufReader::new(std::io::Cursor::new(buf));
+    let iter = ValueIter::new(&mut reader, None);
+    for value in iter.take_while(|_| take_while()) {
+        collect_record_keys(&value?, flatten_separator, registered, keys);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Yields `head`, then fails every later read: a body that cannot be read
+    /// to the end, as a probe that buffered the whole file would.
+    struct FailsAfter {
+        head: std::io::Cursor<Vec<u8>>,
+    }
+
+    impl Read for FailsAfter {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            match self.head.read(buf)? {
+                0 => Err(std::io::Error::other("read past the probed records")),
+                n => Ok(n),
+            }
+        }
+    }
+
+    fn fails_after(head: &str) -> Box<dyn Read + Send> {
+        Box::new(FailsAfter {
+            head: std::io::Cursor::new(head.as_bytes().to_vec()),
+        })
+    }
+
+    fn unbounded() -> MemoryReservation {
+        let pool: Arc<dyn datafusion::execution::memory_pool::MemoryPool> =
+            Arc::new(datafusion::execution::memory_pool::UnboundedMemoryPool::default());
+        MemoryConsumer::new("test probe").register(&pool)
+    }
+
+    #[test]
+    fn streamed_key_probe_never_reads_past_the_record_that_completes_the_wanted_keys() {
+        let wanted: BTreeSet<String> = ["a", "b"].map(String::from).into();
+        for (format, head) in [
+            (Format::Jsonl, "{\"a\":1}\n{\"b\":2}\n"),
+            (Format::Array, "[{\"a\":1},{\"b\":2},"),
+            (Format::Auto, "[{\"a\":1,\"b\":2},"),
+        ] {
+            let json = SpiceJsonFormat::default().with_format(format);
+            let body = json
+                .open_body(fails_after(head), &unbounded())
+                .expect("open body");
+            let probe = json
+                .keys_from_body(body, usize::MAX, &BTreeSet::new(), Some(&wanted))
+                .expect("the probe stops before the unreadable remainder");
+            assert_eq!(probe.keys, wanted, "{format:?}");
+        }
+    }
+
+    #[test]
+    fn document_formats_still_read_the_whole_body() {
+        for format in [Format::Object, Format::Soda, Format::Auto] {
+            let json = SpiceJsonFormat::default().with_format(format);
+            assert!(
+                json.open_body(fails_after("{\"a\":1}"), &unbounded())
+                    .is_err(),
+                "{format:?} parses the document whole, so it reads to the end"
+            );
+        }
+        let pointer = SpiceJsonFormat::default()
+            .with_format(Format::Array)
+            .with_json_pointer("/data".to_string());
+        assert!(
+            pointer
+                .open_body(fails_after("[{\"a\":1}"), &unbounded())
+                .is_err()
+        );
+    }
 
     #[test]
     fn test_format_parse_jsonl() {
@@ -764,12 +1243,223 @@ mod tests {
 
     #[test]
     fn test_format_parse_invalid() {
-        let _ = ""
-            .parse::<Format>()
-            .expect_err("empty format should be rejected");
-        let _ = "invalid"
-            .parse::<Format>()
-            .expect_err("invalid format should be rejected");
+        // The message echoes the value exactly as written — not lowercased — and
+        // lists every accepted spelling.
+        for input in ["", "invalid", "Parquet"] {
+            let err = input
+                .parse::<Format>()
+                .expect_err("an unknown format must be rejected");
+            assert!(
+                matches!(&err, FormatParseError::InvalidFormat { s } if s == input),
+                "the error must carry {input:?}, got {err:?}"
+            );
+            assert_eq!(
+                err.to_string(),
+                format!(
+                    "Invalid JSON format '{input}'. Valid formats are: 'auto', 'json', 'jsonl', 'ndjson', 'ldjson', 'array', 'object', 'soda', 'socrata'"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn empty_json_array_inspects_zero_records() {
+        let mut n = 0;
+        let mut take = || {
+            n += 1;
+            true
+        };
+        let schema = infer_json_schema_for_format(b"[]", Format::Array, &mut take)
+            .expect("empty array is a valid schema");
+        assert_eq!(schema.fields().len(), 0);
+        assert_eq!(n, 0, "[] is zero records, not a missing-column list");
+    }
+
+    #[test]
+    fn empty_json_object_array_inspects_one_record() {
+        let mut n = 0;
+        let mut take = || {
+            n += 1;
+            true
+        };
+        let schema = infer_json_schema_for_format(b"[{}]", Format::Array, &mut take)
+            .expect("empty object is a valid record");
+        assert_eq!(schema.fields().len(), 0);
+        assert_eq!(n, 1, "[{{}}] is one record with no keys");
+    }
+
+    #[test]
+    fn blank_jsonl_inspects_zero_records() {
+        let mut n = 0;
+        let mut take = || {
+            n += 1;
+            true
+        };
+        let schema = infer_json_schema_for_format(b"\n\n  \n", Format::Jsonl, &mut take)
+            .expect("blank JSONL is a valid schema");
+        assert_eq!(schema.fields().len(), 0);
+        assert_eq!(n, 0);
+    }
+
+    #[test]
+    fn infer_json_schema_fails_when_an_unregistered_key_changes_type() {
+        let buf = concat!(
+            r#"{"id":1,"extra":1}"#,
+            "\n",
+            r#"{"id":2,"extra":{}}"#,
+            "\n"
+        );
+        let mut take = || true;
+        let err = infer_json_schema_for_format(buf.as_bytes(), Format::Jsonl, &mut take)
+            .expect_err("arrow-json type merge fails when extra changes type");
+        let message = err.to_string();
+        assert!(
+            message.contains("Expected scalar or scalar array JSON type")
+                || message.contains("Expected object json type"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn collect_json_keys_ignores_value_types() {
+        let buf = concat!(
+            r#"{"id":1,"extra":1}"#,
+            "\n",
+            r#"{"id":2,"extra":{}}"#,
+            "\n"
+        );
+        let mut n = 0;
+        let mut take = || {
+            n += 1;
+            true
+        };
+        let mut keys = BTreeSet::new();
+        collect_json_keys_for_format(
+            buf.as_bytes(),
+            Format::Jsonl,
+            &mut take,
+            None,
+            &BTreeSet::new(),
+            &mut keys,
+        )
+        .expect("key collection does not merge types");
+        assert_eq!(n, 2);
+        assert_eq!(
+            keys,
+            BTreeSet::from(["id".to_string(), "extra".to_string()])
+        );
+    }
+
+    #[test]
+    fn collect_json_keys_empty_array_is_zero_records() {
+        let mut n = 0;
+        let mut take = || {
+            n += 1;
+            true
+        };
+        let mut keys = BTreeSet::new();
+        collect_json_keys_for_format(
+            b"[]",
+            Format::Array,
+            &mut take,
+            None,
+            &BTreeSet::new(),
+            &mut keys,
+        )
+        .expect("empty array");
+        assert_eq!(n, 0);
+        assert!(keys.is_empty());
+    }
+
+    #[test]
+    fn collect_json_keys_empty_object_array_is_one_record() {
+        let mut n = 0;
+        let mut take = || {
+            n += 1;
+            true
+        };
+        let mut keys = BTreeSet::new();
+        collect_json_keys_for_format(
+            b"[{}]",
+            Format::Array,
+            &mut take,
+            None,
+            &BTreeSet::new(),
+            &mut keys,
+        )
+        .expect("empty object is one record");
+        assert_eq!(n, 1);
+        assert!(keys.is_empty());
+    }
+
+    #[test]
+    fn collect_json_keys_skips_a_null_flatten_parent_of_a_registered_column() {
+        let registered = BTreeSet::from(["user.name".to_string()]);
+        let mut n = 0;
+        let mut take = || {
+            n += 1;
+            true
+        };
+        let mut keys = BTreeSet::new();
+        collect_json_keys_for_format(
+            br#"{"id":1,"user":null}"#,
+            Format::Jsonl,
+            &mut take,
+            Some("."),
+            &registered,
+            &mut keys,
+        )
+        .expect("null parent of a registered child");
+        assert_eq!(n, 1);
+        assert_eq!(
+            keys,
+            BTreeSet::from(["id".to_string()]),
+            "null parent of user.name must not appear as an extra key"
+        );
+    }
+
+    #[test]
+    fn collect_json_keys_keeps_a_null_flatten_key_that_is_not_a_registered_parent() {
+        let registered = BTreeSet::from(["id".to_string()]);
+        let mut n = 0;
+        let mut take = || {
+            n += 1;
+            true
+        };
+        let mut keys = BTreeSet::new();
+        collect_json_keys_for_format(
+            br#"{"id":1,"user":null}"#,
+            Format::Jsonl,
+            &mut take,
+            Some("."),
+            &registered,
+            &mut keys,
+        )
+        .expect("unrelated null key");
+        assert_eq!(n, 1);
+        assert_eq!(keys, BTreeSet::from(["id".to_string(), "user".to_string()]));
+    }
+
+    #[test]
+    fn collect_json_keys_keeps_a_non_null_flatten_parent() {
+        let registered = BTreeSet::from(["user.name".to_string()]);
+        let mut n = 0;
+        let mut take = || {
+            n += 1;
+            true
+        };
+        let mut keys = BTreeSet::new();
+        collect_json_keys_for_format(
+            br#"{"user":"alice"}"#,
+            Format::Jsonl,
+            &mut take,
+            Some("."),
+            &registered,
+            &mut keys,
+        )
+        .expect("scalar parent");
+        assert_eq!(n, 1);
+        assert_eq!(keys, BTreeSet::from(["user".to_string()]));
     }
 
     #[test]
@@ -797,28 +1487,79 @@ mod tests {
     /// This goes through `infer_json_schema_for_format`, the wiring the
     /// default `Format::Auto` actually uses; a test that constructs the
     /// adapter itself passes whether or not detection is correct.
+    ///
+    /// Each rejection is matched to the guard that raised it, because every
+    /// one of these bodies fails *somewhere*: an `is_err` check passes just as
+    /// well for a body that slipped past detection and failed later for an
+    /// unrelated reason.
     #[test]
     fn a_leading_form_feed_is_not_eaten_by_format_detection() {
-        for format in [Format::Auto, Format::Json, Format::Array] {
-            for body in [
-                &b"\x0c[{\"a\":1}]"[..],
-                &b"\x0b[{\"a\":1}]"[..],
-                // A prefix that starts like a BOM and is not one. Inference
-                // rejects these on its own — it re-parses the original buffer
-                // rather than the reader detection advanced — so these rows
-                // pin that, not the propagation fix. What the *scan* paths do
-                // with the same bodies is
-                // `array_detection_propagates_an_error_that_consumed_bytes`.
-                &b"\xEF{\"a\":1}"[..],
-                &b"\xEF\xBB{\"a\":1}"[..],
-            ] {
-                let mut take = || true;
-                assert!(
-                    infer_json_schema_for_format(body, format, &mut take).is_err(),
-                    "{format:?} accepted {:?}, which serde_json rejects",
+        /// The rejection, tagged with the reader that raised it.
+        fn rejection(body: &[u8], format: Format) -> String {
+            let mut take = || true;
+            match infer_json_schema_for_format(body, format, &mut take) {
+                Ok(schema) => panic!(
+                    "{format:?} accepted {:?}, which serde_json rejects, as {schema:?}",
+                    String::from_utf8_lossy(body)
+                ),
+                Err(DataFusionError::IoError(e)) => format!("io {:?}: {e}", e.kind()),
+                Err(DataFusionError::ArrowError(e, _)) => format!("arrow: {e}"),
+                Err(other) => format!("other: {other}"),
+            }
+        }
+        fn partial_bom(seen: usize) -> String {
+            format!(
+                "io InvalidData: Failed to read JSON: the body starts with {seen} of the 3 bytes of a UTF-8 byte-order mark and then something else, so it is neither a marked nor an unmarked JSON document. Check the file for a truncated or re-encoded header, or re-export it as UTF-8."
+            )
+        }
+
+        for format in [Format::Auto, Format::Json] {
+            // Detection stops at the form feed and answers "not an array", so
+            // the body never reaches the array reader (which would have accepted
+            // it had the byte been eaten). The line reader gets it instead,
+            // trims the byte as Unicode whitespace, and refuses the array behind
+            // it as a record.
+            for body in [&b"\x0c[{\"a\":1}]"[..], &b"\x0b[{\"a\":1}]"[..]] {
+                assert_eq!(
+                    rejection(body, format),
+                    "arrow: Json error: Expected JSON record to be an object, found Array [Object {\"a\": Number(1)}]",
+                    "{format:?} on {:?}",
                     String::from_utf8_lossy(body)
                 );
             }
+            // A prefix that starts like a BOM and is not one is refused by
+            // detection itself, which has already consumed it. What the *scan*
+            // paths do with the same bodies is
+            // `array_detection_propagates_an_error_that_consumed_bytes`.
+            assert_eq!(
+                rejection(b"\xEF{\"a\":1}", format),
+                partial_bom(1),
+                "{format:?}"
+            );
+            assert_eq!(
+                rejection(b"\xEF\xBB{\"a\":1}", format),
+                partial_bom(2),
+                "{format:?}"
+            );
+        }
+
+        // `Format::Array` skips detection, so the array reader's own prologue
+        // guard is what sees each of these bytes.
+        assert_eq!(
+            rejection(b"\x0c[{\"a\":1}]", Format::Array),
+            "io InvalidData: expected '[' but found '\u{c}'"
+        );
+        assert_eq!(
+            rejection(b"\x0b[{\"a\":1}]", Format::Array),
+            "io InvalidData: expected '[' but found '\u{b}'"
+        );
+        for body in [&b"\xEF{\"a\":1}"[..], &b"\xEF\xBB{\"a\":1}"[..]] {
+            assert_eq!(
+                rejection(body, Format::Array),
+                "io InvalidData: expected '[' but found non-ASCII byte while looking for array start",
+                "{:?}",
+                String::from_utf8_lossy(body)
+            );
         }
 
         // The four bytes JSON does admit still reach the array reader.
@@ -867,8 +1608,16 @@ mod tests {
     fn test_infer_schema_object_invalid_json() {
         let buf = b"not json";
         let mut take = || true;
-        infer_json_schema_for_format(buf, Format::Object, &mut take)
+        let err = infer_json_schema_for_format(buf, Format::Object, &mut take)
             .expect_err("should fail on invalid JSON");
+        let DataFusionError::External(source) = &err else {
+            panic!("expected serde_json's parse error, got {err:?}");
+        };
+        let parse_error = source
+            .downcast_ref::<serde_json::Error>()
+            .expect("the external error is serde_json's");
+        // `n` opens `null`; the `o` after it is where the parse fails.
+        assert_eq!(parse_error.to_string(), "expected ident at line 1 column 2");
     }
 
     #[test]
@@ -902,17 +1651,22 @@ mod tests {
 
     #[test]
     fn test_infer_schema_auto_ndjson_still_works() {
+        use arrow::datatypes::{DataType, Field};
+
         // NDJSON with multiple lines should still work via ValueIter fallback
         let buf = b"{\"a\": 1}\n{\"a\": 2, \"b\": 3}\n";
         let mut take = || true;
         let schema = infer_json_schema_for_format(buf, Format::Auto, &mut take)
             .expect("Auto should still handle NDJSON");
-        schema
-            .field_with_name("a")
-            .expect("field should exist in schema");
-        schema
-            .field_with_name("b")
-            .expect("field should exist in schema");
+        // `b` appears only on the second line, so it is there only if every
+        // line was read; both columns are integers in every row that has them.
+        assert_eq!(
+            schema,
+            Schema::new(vec![
+                Field::new("a", DataType::Int64, true),
+                Field::new("b", DataType::Int64, true),
+            ])
+        );
     }
 
     #[test]
@@ -1495,18 +2249,32 @@ mod tests {
         fn both_readers_reject_the_same_truncated_body() {
             let body = br#"[{"a":1},{"a":2}"#;
 
+            // Both readers classify the failure as the input ending early.
             let mut pulled = Vec::new();
             let pull = ArrayToNdjson::try_new(std::io::Cursor::new(body.to_vec()))
                 .expect("array start is present")
-                .read_to_end(&mut pulled);
-            assert!(pull.is_err(), "buffered reader accepted a truncated array");
+                .read_to_end(&mut pulled)
+                .expect_err("buffered reader accepted a truncated array");
+            assert_eq!(pull.kind(), std::io::ErrorKind::UnexpectedEof);
+            assert_eq!(pull.to_string(), "EOF while peeking next byte");
 
             let schema = schema();
             let mut dec = decoder(&schema);
             dec.decode(body).expect("decode should accept the prefix");
-            assert!(
-                dec.flush().is_err(),
-                "streaming adapter accepted a truncated array the buffered reader rejects"
+            let push = dec.flush().expect_err(
+                "streaming adapter accepted a truncated array the buffered reader rejects",
+            );
+            let ArrowError::IoError(message, source) = &push else {
+                panic!("expected the adapter's end-of-input verdict, got {push:?}");
+            };
+            assert_eq!(
+                source.kind(),
+                std::io::ErrorKind::UnexpectedEof,
+                "{message}"
+            );
+            assert_eq!(
+                message,
+                "Failed to read JSON array: the input ended before the closing ']' — the file is truncated. Rows read so far are only part of the file. Re-fetch the complete file, or set the dataset's 'format' to match its contents."
             );
         }
 
@@ -1516,24 +2284,34 @@ mod tests {
         /// the same file has to reach the same verdict.
         #[test]
         fn both_readers_reject_the_same_trailing_content() {
+            // Both readers raise the shared `trailing_content_error`, so the
+            // verdict is word for word the same whichever one scans the file.
+            const TRAILING_CONTENT: &str = "Failed to read JSON array: found '{' after the closing ']'. The body holds more than the single JSON array it was read as, so the rows returned are only its first array. Check the file for concatenated or trailing content, or set the dataset's 'format' to match its contents.";
             let body = br#"[{"a":1}]{"a":2}"#;
 
             let mut pulled = Vec::new();
             let pull = ArrayToNdjson::try_new(std::io::Cursor::new(body.to_vec()))
                 .expect("array start is present")
-                .read_to_end(&mut pulled);
+                .read_to_end(&mut pulled)
+                .expect_err("buffered reader read a second array as part of the first");
+            assert_eq!(pull.kind(), std::io::ErrorKind::InvalidData);
+            assert_eq!(pull.to_string(), TRAILING_CONTENT);
             assert!(
-                pull.is_err(),
-                "buffered reader read a second array as part of the first"
+                pulled.is_empty(),
+                "the first array's row was handed out before the verdict: {:?}",
+                String::from_utf8_lossy(&pulled)
             );
 
             let schema = schema();
             let mut dec = decoder(&schema);
-            let decoded = dec.decode(body);
-            assert!(
-                decoded.is_err() || dec.flush().is_err(),
-                "streaming adapter accepted trailing content the buffered reader rejects"
+            let push = dec.decode(body).expect_err(
+                "streaming adapter accepted trailing content the buffered reader rejects",
             );
+            let ArrowError::IoError(message, source) = &push else {
+                panic!("expected the adapter's trailing-content verdict, got {push:?}");
+            };
+            assert_eq!(source.kind(), std::io::ErrorKind::InvalidData, "{message}");
+            assert_eq!(message, TRAILING_CONTENT);
         }
     }
 }

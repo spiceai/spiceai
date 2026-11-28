@@ -32,8 +32,8 @@ use data_connector_api::{
     DataConnectorResult, NewDataConnectorResult, parameters::ConnectorContext,
     write_back::WriteBackDeliverer,
 };
+use datafusion::common::TableReference;
 use datafusion::datasource::TableProvider;
-use datafusion::sql::TableReference;
 use datafusion::sql::unparser::dialect::PostgreSqlDialect;
 use datafusion_table_providers::postgres::{DynPostgresConnectionPool, PostgresTableFactory};
 use datafusion_table_providers::sql::db_connection_pool::dbconnection;
@@ -45,6 +45,7 @@ use datafusion_table_providers::sql::sql_provider_datafusion::{SqlTable, expr::E
 use datafusion_table_providers::util::column_reference::ColumnReference;
 use datafusion_table_providers::util::on_conflict::OnConflict;
 use runtime_component::dataset::DatasetSpec;
+use runtime_datafusion::checked_arithmetic::with_plain_arithmetic_writes;
 use runtime_datafusion::function_support::deny_spice_functions_for_postgres_table_providers;
 use runtime_metrics::component::MetricsProvider;
 use runtime_parameters::{ParameterSpec, Parameters};
@@ -347,6 +348,10 @@ impl DataConnectorFactory for PostgresFactory {
                     let pool = pool.with_unsupported_type_action(unsupported_type_action);
 
                     let pool = Arc::new(pool);
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "serves only the write path, whose `PostgresTableWriter` neither federates nor pushes filters, and the write-back schema probe, which reads only `schema()`; reads go through `federated_postgres_table_provider`"
+                    )]
                     let factory = PostgresTableFactory::new(Arc::clone(&pool));
                     Ok(Arc::new(Postgres {
                         factory,
@@ -1011,17 +1016,19 @@ async fn federated_postgres_table_provider(
 ) -> std::result::Result<Arc<dyn TableProvider + 'static>, Box<dyn std::error::Error + Send + Sync>>
 {
     let dyn_pool: Arc<DynPostgresConnectionPool> = pool;
-    let sql_table = Arc::new(
-        SqlTable::new(
-            "postgres",
-            &dyn_pool,
-            table_reference.clone(),
-            Some(Engine::Postgres),
-        )
-        .await
-        .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?
-        .with_dialect(Arc::new(PostgreSqlDialect {})),
-    );
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "routed through `create_spice_federated_table_provider` with `deny_spice_functions_for_postgres_table_providers()` below"
+    )]
+    let sql_table = SqlTable::new(
+        "postgres",
+        &dyn_pool,
+        table_reference.clone(),
+        Some(Engine::Postgres),
+    )
+    .await
+    .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?
+    .with_dialect(Arc::new(PostgreSqlDialect {}));
 
     let schema = sql_table.schema();
     Ok(Arc::new(create_spice_federated_table_provider(
@@ -1030,6 +1037,22 @@ async fn federated_postgres_table_provider(
         table_reference,
         Some(deny_spice_functions_for_postgres_table_providers()),
     )))
+}
+
+/// Rejects a `refresh_mode: changes` dataset that has no key to apply UPDATE and
+/// DELETE events by, when it loads instead of after its changes stream starts.
+fn ensure_changes_primary_key(
+    dataset: &DatasetSpec,
+    provider: &Arc<dyn TableProvider>,
+) -> DataConnectorResult<()> {
+    if replication::changes_dataset_lacks_primary_key(dataset, provider) {
+        return Err(DataConnectorError::InvalidConfigurationNoSource {
+            dataconnector: "postgres".to_string(),
+            connector_component: ConnectorComponent::from(dataset),
+            message: replication::missing_primary_key_message(dataset),
+        });
+    }
+    Ok(())
 }
 
 /// The `on_conflict` upsert target to bind to the write-back writer, or `None`
@@ -1183,7 +1206,7 @@ async fn build_write_back_deliverer(
     // Version gate: `pg_current_xact_id()` is PG13+, `txid_current()` its
     // PG10–12 equivalent. Read the server version at setup so delivery does
     // not re-decide per pass.
-    let conn = postgres.pool.connect_direct().await.map_err(&setup_error)?;
+    let conn = postgres.pool.connect_direct().await.map_err(setup_error)?;
     let server_version_num: i32 = conn
         .conn
         .query_one("SELECT current_setting('server_version_num')::int4", &[])
@@ -1275,10 +1298,14 @@ impl DataConnector for Postgres {
             )
             .await
         {
-            Ok(provider) => Some(Ok(enrich_with_postgres_metadata(
-                &self.pool, dataset, provider,
-            )
-            .await)),
+            Ok(provider) => {
+                let provider = enrich_with_postgres_metadata(&self.pool, dataset, provider).await;
+                // PostgreSQL evaluates the `UPDATE` and `DELETE` this provider renders.
+                Some(
+                    ensure_changes_primary_key(dataset, &provider)
+                        .map(|()| with_plain_arithmetic_writes(provider)),
+                )
+            }
             Err(e) => {
                 if let Some(err_source) = e.source() {
                     match err_source.downcast_ref::<dbconnection::Error>() {
@@ -1323,7 +1350,11 @@ impl DataConnector for Postgres {
     ) -> DataConnectorResult<Arc<dyn TableProvider>> {
         match federated_postgres_table_provider(Arc::clone(&self.pool), dataset.path().into()).await
         {
-            Ok(provider) => Ok(enrich_with_postgres_metadata(&self.pool, dataset, provider).await),
+            Ok(provider) => {
+                let provider = enrich_with_postgres_metadata(&self.pool, dataset, provider).await;
+                ensure_changes_primary_key(dataset, &provider)?;
+                Ok(provider)
+            }
             Err(e) => {
                 if let Some(err_source) = e.source() {
                     match err_source.downcast_ref::<dbconnection::Error>() {
@@ -1362,6 +1393,10 @@ impl DataConnector for Postgres {
     }
 
     fn supports_changes_stream(&self) -> bool {
+        true
+    }
+
+    fn supports_partitioned_changes(&self) -> bool {
         true
     }
 
@@ -1523,7 +1558,7 @@ mod inferred_schema_tests {
             schema.primary_key,
             vec!["warehouse_id".to_string(), "sku".to_string()]
         );
-        assert!(schema.indexes.is_empty());
+        assert_eq!(schema.indexes, [] as [InferredIndex; 0]);
         // No clustered index → sort falls back to the primary key, ascending.
         assert_eq!(
             schema.sort_columns,
@@ -1833,7 +1868,7 @@ mod inferred_schema_tests {
             &no_stats(),
         );
 
-        assert!(schema.primary_key.is_empty());
+        assert_eq!(schema.primary_key, [] as [String; 0]);
         assert_eq!(schema.sort_columns, vec![asc("region")]);
     }
 
@@ -1956,7 +1991,7 @@ mod inferred_schema_tests {
             columns: vec![Some("region".to_string()), None],
         };
         let schema = inferred_schema_from_indexes(&BTreeMap::new(), Some(&expr_key), &no_stats());
-        assert!(schema.shard_key.is_empty());
+        assert_eq!(schema.shard_key, [] as [String; 0]);
     }
 
     #[test]

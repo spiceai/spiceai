@@ -28,7 +28,7 @@ use data_connector_api::parameters::ConnectorContext;
 use data_connector_api::schema_projection::{ProjectionPolicy, parse_schema_projection};
 use datafusion::{
     arrow::datatypes::SchemaRef, datasource::TableProvider,
-    physical_plan::SendableRecordBatchStream, prelude::SessionContext,
+    physical_plan::SendableRecordBatchStream,
 };
 use datafusion_table_providers::mongodb::connection_pool::MongoDBConnectionPool;
 use futures::StreamExt as FuturesStreamExt;
@@ -40,7 +40,7 @@ use mongodb::{
 };
 use runtime_checkpoint_api::mongodb::{MongoCheckpointMetadata, MongoCheckpointStore};
 use runtime_component::dataset::DatasetSpec;
-use runtime_component::dataset::acceleration::{Acceleration, Engine, OnConflictBehavior};
+use runtime_component::dataset::acceleration::{Acceleration, Engine};
 use runtime_parameters::{ExposedParamLookup, Parameters};
 use std::{sync::Arc, time::Duration};
 use tokio_stream::StreamExt as TokioStreamExt;
@@ -232,7 +232,7 @@ pub fn build_changes_stream(
                 )))?;
             let ready = build_ready_signal_envelope(&schema)
                 .map_err(|error| StreamError::Arrow(error.to_string()))?;
-            let (_, batch, is_ready, _) = ready.into_parts()
+            let (_, batch, is_ready, _, _) = ready.into_parts()
                 .map_err(|error| StreamError::Arrow(error.to_string()))?;
             let committer: Box<dyn CommitChange + Send + Sync> = match mongo_sys.as_ref() {
                 Some(sys) => Box::new(MongoResumeTokenCommitter::new(
@@ -245,7 +245,7 @@ pub fn build_changes_stream(
             };
             // Not a history-unavailable signal: this is the readiness envelope
             // re-wrapped with the resume-token committer.
-            yield ChangeEnvelope::from_parts(committer, batch, is_ready, false);
+            yield ChangeEnvelope::from_parts(committer, batch, is_ready, false, false);
 
             tracing::info!(
                 dataset = %dataset.name,
@@ -351,7 +351,7 @@ async fn clear_persisted_token(
 
 fn serialize_current_schema(
     schema: &SchemaRef,
-    dataset_name: &datafusion::sql::TableReference,
+    dataset_name: &datafusion::common::TableReference,
 ) -> Option<String> {
     match arrow_tools::schema::schema_to_json(schema) {
         Ok(json) => Some(json),
@@ -390,7 +390,7 @@ fn build_batch_committer(
     tail_token: Option<ResumeToken>,
     tail_cluster_time: Option<i64>,
     schema_json: Option<&str>,
-    dataset_name: &datafusion::sql::TableReference,
+    dataset_name: &datafusion::common::TableReference,
 ) -> Box<dyn CommitChange + Send + Sync> {
     let Some(sys) = mongo_sys else {
         return Box::new(NoOpCommitter);
@@ -486,6 +486,28 @@ impl CommitChange for MongoResumeTokenCommitter {
                 source: Box::new(error),
             })
     }
+
+    /// The same save as [`Self::commit`], for an accelerator that commits it with
+    /// the data it covers. `commit` then saves an unchanged token.
+    fn record_position(
+        &self,
+    ) -> Option<futures::future::BoxFuture<'static, Result<(), CommitError>>> {
+        let store = Arc::clone(&self.mongo_sys);
+        let metadata = MongoCheckpointMetadata {
+            resume_token_json: self.resume_token_json.clone(),
+            cluster_time_ts: self.cluster_time_ts,
+            schema_json: self.schema_json.clone(),
+            updated_at: None,
+        };
+        Some(Box::pin(async move {
+            store
+                .upsert(&metadata)
+                .await
+                .map_err(|error| CommitError::UnableToCommitChange {
+                    source: Box::new(error),
+                })
+        }))
+    }
 }
 
 async fn try_open_change_stream(
@@ -509,7 +531,7 @@ async fn try_open_change_stream(
 async fn open_change_stream(
     collection: &Collection<Document>,
     config: &ChangeStreamConfig,
-    dataset_name: &datafusion::sql::TableReference,
+    dataset_name: &datafusion::common::TableReference,
     collection_name: &str,
     resume_token: Option<ResumeToken>,
 ) -> Result<ChangeStream<ChangeStreamEvent<Document>>, StreamError> {
@@ -535,7 +557,7 @@ fn is_stale_resume_token_error(error: &mongodb::error::Error) -> bool {
 async fn snapshot_stream(
     table_provider: Arc<dyn TableProvider>,
 ) -> Result<SendableRecordBatchStream, data_components::cdc::StreamError> {
-    let ctx = SessionContext::new();
+    let ctx = util::session_state::session_context();
     let df = ctx
         .read_table(table_provider)
         .map_err(|error| data_components::cdc::StreamError::Arrow(error.to_string()))?;
@@ -560,7 +582,7 @@ fn collect_change_events(
 }
 
 fn resolve_primary_keys(
-    dataset_name: &datafusion::sql::TableReference,
+    dataset_name: &datafusion::common::TableReference,
     acceleration: Option<&Acceleration>,
     schema: &SchemaRef,
 ) -> Result<Vec<String>, data_components::cdc::StreamError> {
@@ -573,7 +595,7 @@ fn resolve_primary_keys(
     let engine = acceleration.engine.to_unpartitioned();
     if matches!(engine, Engine::Arrow) {
         return Err(data_components::cdc::StreamError::External(format!(
-            "mongodb change streams for dataset `{dataset_name}` require an accelerator engine with upsert support. Use duckdb, sqlite, postgres, turso, or cayenne instead of `{engine}`."
+            "mongodb change streams for dataset `{dataset_name}` require an accelerator engine with upsert support. Use `cayenne` instead of `{engine}`."
         )));
     }
 
@@ -590,15 +612,6 @@ fn resolve_primary_keys(
     if primary_keys.as_slice() != ["_id"] {
         return Err(data_components::cdc::StreamError::External(format!(
             "mongodb change streams for dataset `{dataset_name}` require `acceleration.primary_key: _id` because MongoDB delete events only include the document key"
-        )));
-    }
-
-    if !matches!(
-        acceleration.on_conflict.get(primary_key),
-        Some(OnConflictBehavior::Upsert(_))
-    ) {
-        return Err(data_components::cdc::StreamError::External(format!(
-            "mongodb change streams for dataset `{dataset_name}` require `acceleration.on_conflict` keyed on `primary_key` with `upsert` behavior so UPDATE events replace existing rows. Add: `on_conflict: {{ _id: upsert }}`."
         )));
     }
 
@@ -766,7 +779,7 @@ mod tests {
     use datafusion_table_providers::util::{
         column_reference::ColumnReference, constraints::UpsertOptions,
     };
-    use runtime_component::dataset::acceleration::{Acceleration, RefreshMode};
+    use runtime_component::dataset::acceleration::{Acceleration, OnConflictBehavior, RefreshMode};
     use secrecy::SecretString;
     use std::collections::HashMap;
 
@@ -802,14 +815,14 @@ mod tests {
         );
         let acceleration = Acceleration {
             enabled: true,
-            engine: Engine::DuckDB,
+            engine: Engine::Cayenne,
             refresh_mode: Some(RefreshMode::Changes),
             primary_key: Some(primary_key),
             on_conflict,
             ..Default::default()
         };
 
-        let dataset_name = datafusion::sql::TableReference::bare("users");
+        let dataset_name = datafusion::common::TableReference::bare("users");
         let keys = resolve_primary_keys(&dataset_name, Some(&acceleration), &schema())
             .expect("valid CDC config");
         assert_eq!(keys, vec!["_id".to_string()]);
@@ -817,7 +830,7 @@ mod tests {
 
     #[test]
     fn rejects_missing_acceleration() {
-        let dataset_name = datafusion::sql::TableReference::bare("users");
+        let dataset_name = datafusion::common::TableReference::bare("users");
         let error = resolve_primary_keys(&dataset_name, None, &schema())
             .expect_err("missing acceleration should fail");
 
@@ -841,23 +854,26 @@ mod tests {
             ..Default::default()
         };
 
-        let dataset_name = datafusion::sql::TableReference::bare("users");
+        let dataset_name = datafusion::common::TableReference::bare("users");
         let error = resolve_primary_keys(&dataset_name, Some(&acceleration), &schema())
             .expect_err("arrow acceleration should fail");
 
-        assert!(error.to_string().contains("upsert support"));
+        assert_eq!(
+            error.to_string(),
+            "External error: mongodb change streams for dataset `users` require an accelerator engine with upsert support. Use `cayenne` instead of `arrow`."
+        );
     }
 
     #[test]
     fn rejects_missing_primary_key() {
         let acceleration = Acceleration {
             enabled: true,
-            engine: Engine::DuckDB,
+            engine: Engine::Cayenne,
             refresh_mode: Some(RefreshMode::Changes),
             ..Default::default()
         };
 
-        let dataset_name = datafusion::sql::TableReference::bare("users");
+        let dataset_name = datafusion::common::TableReference::bare("users");
         let error = resolve_primary_keys(&dataset_name, Some(&acceleration), &schema())
             .expect_err("missing primary key should fail");
 
@@ -865,19 +881,19 @@ mod tests {
     }
 
     #[test]
-    fn rejects_missing_upsert() {
+    fn accepts_cayenne_primary_key_without_upsert() {
         let acceleration = Acceleration {
             enabled: true,
-            engine: Engine::DuckDB,
+            engine: Engine::Cayenne,
             refresh_mode: Some(RefreshMode::Changes),
             primary_key: Some(ColumnReference::new(vec!["_id".to_string()])),
             ..Default::default()
         };
 
-        let dataset_name = datafusion::sql::TableReference::bare("users");
-        let error = resolve_primary_keys(&dataset_name, Some(&acceleration), &schema())
-            .expect_err("missing upsert should fail");
-        assert!(error.to_string().contains("on_conflict"));
+        let dataset_name = datafusion::common::TableReference::bare("users");
+        let keys = resolve_primary_keys(&dataset_name, Some(&acceleration), &schema())
+            .expect("Cayenne keeps one row per primary key without on_conflict");
+        assert_eq!(keys, vec!["_id".to_string()]);
     }
 
     #[test]
@@ -890,14 +906,14 @@ mod tests {
         );
         let acceleration = Acceleration {
             enabled: true,
-            engine: Engine::DuckDB,
+            engine: Engine::Cayenne,
             refresh_mode: Some(RefreshMode::Changes),
             primary_key: Some(primary_key),
             on_conflict,
             ..Default::default()
         };
 
-        let dataset_name = datafusion::sql::TableReference::bare("users");
+        let dataset_name = datafusion::common::TableReference::bare("users");
         let error = resolve_primary_keys(&dataset_name, Some(&acceleration), &schema())
             .expect_err("non-_id primary key should fail");
         assert!(error.to_string().contains("primary_key: _id"));
@@ -907,7 +923,7 @@ mod tests {
     fn rejects_composite_primary_key_before_missing_upsert() {
         let acceleration = Acceleration {
             enabled: true,
-            engine: Engine::DuckDB,
+            engine: Engine::Cayenne,
             refresh_mode: Some(RefreshMode::Changes),
             primary_key: Some(ColumnReference::new(vec![
                 "_id".to_string(),
@@ -916,7 +932,7 @@ mod tests {
             ..Default::default()
         };
 
-        let dataset_name = datafusion::sql::TableReference::bare("users");
+        let dataset_name = datafusion::common::TableReference::bare("users");
         let error = resolve_primary_keys(&dataset_name, Some(&acceleration), &schema())
             .expect_err("composite primary key should fail before on_conflict hint");
 
@@ -933,14 +949,14 @@ mod tests {
         );
         let acceleration = Acceleration {
             enabled: true,
-            engine: Engine::DuckDB,
+            engine: Engine::Cayenne,
             refresh_mode: Some(RefreshMode::Changes),
             primary_key: Some(primary_key),
             on_conflict,
             ..Default::default()
         };
 
-        let dataset_name = datafusion::sql::TableReference::bare("users");
+        let dataset_name = datafusion::common::TableReference::bare("users");
         let error = resolve_primary_keys(&dataset_name, Some(&acceleration), &schema_without_id())
             .expect_err("missing _id column should fail");
 

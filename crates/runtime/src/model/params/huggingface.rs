@@ -19,9 +19,12 @@ use runtime_parameters::TypedParams;
 use secrecy::SecretString;
 
 /// Parameters for `from: huggingface` chat models.
+///
+/// `prefix` must equal `ModelSource::HuggingFace.short_name()` (`hf`); enforced by
+/// `model_param_prefixes_match_the_source_short_name`.
 #[derive(TypedParams)]
 #[params(
-    prefix = "huggingface",
+    prefix = "hf",
     passthrough = crate::model::params::common::PREFIXED_COMMON,
     emit_specs
 )]
@@ -35,9 +38,17 @@ pub struct HuggingFaceModelParams {
     /// Customizes the transformation of `OpenAI` chat messages into a character stream for the model.
     #[param(runtime)]
     pub chat_template: Option<String>,
-    /// The Huggingface access token.
-    pub token: Option<SecretString>,
-    /// Run the model tensor-parallel across multiple nodes (a Spice enterprise feature; standard builds are single-node only). Set to 'ring' to pool the model over the `nodes` list using the pure-TCP ring all-reduce, or 'nccl' to use NCCL's on-device collectives; omit or 'none' for single-node. The backend is fixed when the binary is built, so a build accepts only the one it carries.
+    /// The Hugging Face access token. `huggingface_token` is accepted as an alias.
+    // `runtime` keeps the alias unprefixed (a component alias would render as
+    // `hf_huggingface_token`). Unlike the embeddings and reranker `hf_token`, not
+    // `autoload_secret`: a chat model that names no token must not start reading
+    // one from the secret stores.
+    #[param(runtime, alias = "huggingface_token")]
+    pub hf_token: Option<SecretString>,
+    /// The Hugging Face Hub endpoint to download the model from, to read through a mirror or proxy of the Hub. Defaults to `HF_ENDPOINT`, then `https://huggingface.co`.
+    #[param(runtime)]
+    pub hf_endpoint: Option<String>,
+    /// Run the model tensor-parallel across multiple nodes (a Spice enterprise feature; standard builds are single-node only). Set to 'ring' to pool the model over the `nodes` list over TCP, or 'nccl' to pool it with NCCL's on-device collectives; omit or 'none' for single-node. A build carries one of 'ring' and 'nccl', fixed when it is built, and refuses the other.
     #[param(runtime, default = "none")]
     pub distributed_backend: DistributedBackendSetting,
     /// This node's 0-indexed rank in the distributed `nodes` list. Rank 0 is the head and serves the API; other ranks are compute replicas.
@@ -46,4 +57,7 @@ pub struct HuggingFaceModelParams {
     /// Comma-separated, rank-ordered node addresses for distributed inference (e.g. '10.0.0.1,10.0.0.2'). Identical on every node; only `node_rank` differs. Any node count of 2 or more is accepted; whether a given model splits that many ways is the engine's call.
     #[param(runtime)]
     pub nodes: Option<String>,
+    /// Where clients reach the head (rank 0) for a model in `nodes`, such as `http://192.168.1.100:8090`. A node other than the head names it when it refuses a request: `nodes` holds the addresses the nodes reach each other at, which a client may not reach. When unset, the refusal names the head's address in `nodes`.
+    #[param(runtime)]
+    pub head_url: Option<String>,
 }

@@ -19,8 +19,9 @@ use async_openai::{
     error::OpenAIError,
     types::chat::{
         ChatCompletionRequestMessage, ChatCompletionRequestSystemMessageArgs,
-        ChatCompletionResponseStream, ChatCompletionStreamOptions, CreateChatCompletionRequest,
-        CreateChatCompletionResponse, CreateChatCompletionStreamResponse,
+        ChatCompletionResponseStream, ChatCompletionStreamOptions, CompletionUsage,
+        CreateChatCompletionRequest, CreateChatCompletionResponse,
+        CreateChatCompletionStreamResponse,
     },
 };
 use async_trait::async_trait;
@@ -45,6 +46,7 @@ use std::task::{Context, Poll};
 use super::metrics::request_labels;
 
 mod ast;
+pub mod defaults;
 pub mod responses;
 
 pub(crate) static OPENAI_DEFAULT_PARAM_KEYS: LazyLock<HashSet<&'static str>> =
@@ -75,6 +77,10 @@ pub(crate) static OPENAI_DEFAULT_PARAM_KEYS: LazyLock<HashSet<&'static str>> =
     });
 
 /// Wraps [`Chat`] models with additional handling specifically for the spice runtime (e.g. telemetry, injecting system prompts).
+///
+/// It handles each request that Spice sends the provider, so each round of the Spice tool loop.
+/// The Spicepod's request defaults are applied once, above the loop, by
+/// [`defaults::RequestDefaults`].
 pub struct ChatWrapper {
     pub public_name: String,
     pub chat: Arc<dyn Chat>,
@@ -82,50 +88,17 @@ pub struct ChatWrapper {
 
     /// If true, the system prompt will be treated as a template and will be parameterized with the input prompt.
     pub attempt_to_template_system_prompt: bool,
-    pub defaults: Vec<(String, serde_json::Value)>,
-}
-
-/// Sets a certain field in a [`CreateChatCompletionRequest`] to a given value.
-/// Emit a warning if the value cannot be parsed, from a string to the respective field's type.
-macro_rules! set_default_w_warning {
-    ($req:expr, $field:ident, $value:expr, $model:expr) => {
-        $req.$field = $req
-            .$field
-            .or_else(|| match serde_json::from_value($value.clone()) {
-                Ok(val) => Some(val),
-                Err(_) => {
-                    tracing::warn!(
-                        "Failed to parse `{}` model parameter override for model='{}'. Ensure {:?} is of the correct format.",
-                        stringify!($field),
-                        $model,
-                        $value
-                    );
-                    None
-                }
-            })
-    };
 }
 
 impl ChatWrapper {
-    pub fn new(
-        chat: Arc<dyn Chat>,
-        public_name: &str,
-        system_prompt: Option<&str>,
-        defaults: Vec<(String, serde_json::Value)>,
-    ) -> Self {
-        let s = Self {
+    #[must_use]
+    pub fn new(chat: Arc<dyn Chat>, public_name: &str, system_prompt: Option<&str>) -> Self {
+        Self {
             public_name: public_name.to_string(),
             chat,
             system_prompt: system_prompt.map(ToString::to_string),
-            defaults,
             attempt_to_template_system_prompt: false,
-        };
-
-        // Check defaults provided are valid at startup.
-        // `with_model_defaults` will emit appropriate warnings to user.
-        s.with_model_defaults(CreateChatCompletionRequest::default());
-
-        s
+        }
     }
 
     /// If it is allowed to parameterised, check if there is a system prompt, and the system prompt is a template.
@@ -145,11 +118,8 @@ impl ChatWrapper {
         &self,
         req: CreateChatCompletionRequest,
     ) -> Result<CreateChatCompletionRequest, OpenAIError> {
-        let mut prepared_req = self.with_system_prompt(req)?;
-
-        prepared_req = self.with_model_defaults(prepared_req);
-        prepared_req = Self::with_stream_usage(prepared_req);
-        Ok(prepared_req)
+        let prepared_req = self.with_system_prompt(req)?;
+        Ok(Self::with_stream_usage(prepared_req))
     }
 
     /// Injects a system prompt as the first message in the request, if it exists.
@@ -221,67 +191,15 @@ impl ChatWrapper {
         }
         req
     }
-
-    /// For [`None`] valued fields in a [`CreateChatCompletionRequest`], if the chat model has non-`None` defaults, use those instead.
-    #[expect(deprecated)] // seed and user fields are deprecated in async-openai
-    fn with_model_defaults(
-        &self,
-        mut req: CreateChatCompletionRequest,
-    ) -> CreateChatCompletionRequest {
-        for (key, v) in &self.defaults {
-            let value = v.clone();
-            match key.as_str() {
-                "frequency_penalty" => {
-                    set_default_w_warning!(req, frequency_penalty, value, self.public_name);
-                }
-                "logit_bias" => set_default_w_warning!(req, logit_bias, value, self.public_name),
-                "logprobs" => set_default_w_warning!(req, logprobs, value, self.public_name),
-                "top_logprobs" => {
-                    set_default_w_warning!(req, top_logprobs, value, self.public_name);
-                }
-                "max_completion_tokens" => {
-                    set_default_w_warning!(req, max_completion_tokens, value, self.public_name);
-                }
-                "reasoning_effort" => {
-                    set_default_w_warning!(req, reasoning_effort, value, self.public_name);
-                }
-                "store" => set_default_w_warning!(req, store, value, self.public_name),
-                "metadata" => set_default_w_warning!(req, metadata, value, self.public_name),
-                "n" => set_default_w_warning!(req, n, value, self.public_name),
-                "presence_penalty" => {
-                    set_default_w_warning!(req, presence_penalty, value, self.public_name);
-                }
-                "response_format" => {
-                    set_default_w_warning!(req, response_format, value, self.public_name);
-                }
-                "seed" => set_default_w_warning!(req, seed, value, self.public_name),
-                "stop" => set_default_w_warning!(req, stop, value, self.public_name),
-                "stream" => set_default_w_warning!(req, stream, value, self.public_name),
-                "stream_options" => {
-                    set_default_w_warning!(req, stream_options, value, self.public_name);
-                }
-                "temperature" => set_default_w_warning!(req, temperature, value, self.public_name),
-                "top_p" => set_default_w_warning!(req, top_p, value, self.public_name),
-                "tool_choice" => set_default_w_warning!(req, tool_choice, value, self.public_name),
-                "parallel_tool_calls" => {
-                    set_default_w_warning!(req, parallel_tool_calls, value, self.public_name);
-                }
-                "prompt_cache_key" => {
-                    set_default_w_warning!(req, prompt_cache_key, value, self.public_name);
-                }
-                "user" => set_default_w_warning!(req, user, value, self.public_name),
-                _ => {
-                    tracing::debug!("Ignoring unknown default key: {}", key);
-                }
-            }
-        }
-        req
-    }
 }
 
 #[deny(clippy::missing_trait_methods)]
 #[async_trait]
 impl Chat for ChatWrapper {
+    async fn token_limits(&self) -> llms::chat::TokenLimits {
+        self.chat.token_limits().await
+    }
+
     /// Expect `captured_output` to be instrumented by the underlying chat model (to not reopen/parse streams). i.e.
     /// ```rust
     /// tracing::info!(target: "task_history", captured_output = %chat_output)
@@ -345,7 +263,7 @@ impl Chat for ChatWrapper {
         let result = match self.chat.chat_request(req).instrument(span.clone()).await {
             Ok(mut resp) => {
                 if let Some(usage) = resp.usage.clone() {
-                    tracing::info!(target: "task_history", parent: &span, completion_tokens = %usage.completion_tokens, total_tokens = %usage.total_tokens, prompt_tokens = %usage.prompt_tokens, id=resp.id, "labels");
+                    tracing::info!(target: "task_history", parent: &span, completion_tokens = %usage.completion_tokens, total_tokens = %usage.total_tokens, prompt_tokens = %usage.prompt_tokens, cached_tokens = %cached_tokens(&usage), id=resp.id, "labels");
                     handle_token_metrics(usage.prompt_tokens, usage.completion_tokens, &labels);
                 }
                 let captured_output: Vec<_> = resp.choices.iter().map(|c| &c.message).collect();
@@ -381,6 +299,16 @@ impl Chat for ChatWrapper {
     fn as_sql(&self) -> Option<&dyn SqlGeneration> {
         self.chat.as_sql()
     }
+}
+
+/// The prompt tokens of `usage` that the provider read from its prompt cache: 0 when it reports
+/// none.
+fn cached_tokens(usage: &CompletionUsage) -> u32 {
+    usage
+        .prompt_tokens_details
+        .as_ref()
+        .and_then(|details| details.cached_tokens)
+        .unwrap_or_default()
 }
 
 /// [`TracedChatCompletionStream`] wraps a [`ChatCompletionResponseStream`]-like stream and provides metrics and `task_history` tracing. Importantly, when aggregrating the output, it does not need to block until the full stream is consumed.
@@ -428,14 +356,16 @@ where
                     fold_completion_stream(&mut acc, &item);
                 }
 
-                // Log usage info if available.
+                // Record usage, if available, as labels of the completion's task.
                 if let Some(usage) = item.usage.clone() {
                     tracing::info!(
                         target: "task_history",
+                        parent: &self.span,
                         completion_tokens = %usage.completion_tokens,
                         total_tokens = %usage.total_tokens,
                         prompt_tokens = %usage.prompt_tokens,
-                        "Usage info"
+                        cached_tokens = %cached_tokens(&usage),
+                        "labels"
                     );
 
                     // Usage should be on last message, so we can add latency metrics here.
@@ -497,4 +427,68 @@ fn system_prompt_is_template_with_variables(prompt: &str) -> bool {
         return false;
     };
     ast::has_variables_in_ast(&tt.ast)
+}
+
+/// Guards the null-suppression patch the `spiceai/async-openai` fork carries:
+/// `ChatCompletionStreamOptions` skips `include_usage` and `include_obfuscation`
+/// when they are `None`.
+///
+/// [`ChatWrapper::with_stream_usage`] sets `include_usage` on every streaming
+/// request and leaves `include_obfuscation` unset, so this shape is what Spice puts
+/// on the wire for *all* streamed chat completions. Without the patch each of them
+/// carries `"include_obfuscation": null`, and the `OpenAI`-compatible servers that
+/// reject fields they do not know — NVIDIA NIM is the one the fork names — refuse
+/// the request outright rather than degrading.
+///
+/// The fork's own `ser_de.rs` test leaves with the branch at the next re-cut, which
+/// is why the guard lives here. `docs/dev/fork_patches.md` is the ledger it is named
+/// in.
+#[cfg(test)]
+mod stream_options_null_suppression {
+    use async_openai::types::chat::{ChatCompletionStreamOptions, CreateChatCompletionRequestArgs};
+    use serde_json::json;
+
+    use super::ChatWrapper;
+
+    /// The request Spice actually streams: `with_stream_usage` fills in
+    /// `include_usage` and nothing else, so the serialized options must carry that
+    /// one field and no null beside it.
+    #[test]
+    fn a_streamed_request_carries_no_null_stream_option() {
+        let request = CreateChatCompletionRequestArgs::default()
+            .model("test-model")
+            .messages(Vec::new())
+            .stream(true)
+            .build()
+            .expect("a streaming request with no stream options");
+        assert!(
+            request.stream_options.is_none(),
+            "the fixture has to start with no stream options, or it is not the shape `with_stream_usage` fills in"
+        );
+
+        let request = ChatWrapper::with_stream_usage(request);
+        let options = request
+            .stream_options
+            .expect("a streaming request gets stream options");
+
+        assert_eq!(
+            serde_json::to_value(options).expect("stream options serialize"),
+            json!({ "include_usage": true }),
+            "a field left unset must be absent, not null: a server that rejects fields it does not know refuses the whole request"
+        );
+    }
+
+    /// The same property at the type, so the guard still holds if the wrapper stops
+    /// being the only place stream options are built.
+    #[test]
+    fn unset_stream_options_serialize_to_an_empty_object() {
+        let options = ChatCompletionStreamOptions {
+            include_usage: None,
+            include_obfuscation: None,
+        };
+        assert_eq!(
+            serde_json::to_string(&options).expect("stream options serialize"),
+            "{}"
+        );
+    }
 }

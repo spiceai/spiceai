@@ -14,16 +14,22 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
+mod ballista_partition_scoped_scan;
 mod cancel_tasks;
 mod distributed_acceleration;
 mod distributed_cayenne_catalog;
-#[cfg(not(target_os = "windows"))]
+mod distributed_http;
 mod distributed_iceberg;
 mod distributed_task_history;
+mod executor_flight_authorization;
 pub mod harness;
 mod in_memory_shuffle;
+mod instance_identity;
+mod integer_sum_overflow;
+mod io_wait_lending;
 mod job_store;
-#[cfg(not(target_os = "windows"))]
+mod peer_identity;
 mod scheduler_failover;
+mod shuffle_fetch;
 mod simple;
 mod write_through_idle_timeout;

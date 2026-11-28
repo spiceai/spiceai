@@ -171,6 +171,8 @@ pub enum Capability {
     GetLogs,
     /// Report runtime readiness.
     GetStatus,
+    /// List the datasets this instance serves, with the status of each.
+    GetDatasets,
     /// Execute a bounded SQL query through the in-process runtime.
     ExecuteQuery,
 }
@@ -181,6 +183,7 @@ impl Capability {
         Self::ApplySpicepod,
         Self::AttachApp,
         Self::ExecuteQuery,
+        Self::GetDatasets,
         Self::GetLogs,
         Self::GetStatus,
         Self::Restart,
@@ -198,6 +201,7 @@ impl Capability {
             Self::UpgradeRuntime => "upgrade_runtime",
             Self::GetLogs => "get_logs",
             Self::GetStatus => "get_status",
+            Self::GetDatasets => "get_datasets",
             Self::ExecuteQuery => "execute_query",
         }
     }
@@ -259,15 +263,16 @@ pub struct SpicepodDeployment<'a> {
     pub config_dir: &'a Path,
     /// The spicepod to apply, verbatim.
     pub spicepod_yaml: &'a str,
-    /// App secrets that rode the same dispatch, already opened (see
+    /// The app's secrets that rode the same dispatch, already opened (see
     /// [`crate::sealed_secrets`]). They arrive *with* the spicepod because a
     /// component resolves its secrets as it loads: values that landed
     /// afterwards would arrive after the components referencing them had
     /// already tried.
     ///
-    /// `None` means the deployment carried none, which is distinct from an
-    /// empty map — an app whose secrets were all removed.
-    pub delivered_secrets: Option<DeliveredSecrets>,
+    /// Every deployment carries the app's full set. A dispatch with no sealed
+    /// payload deploys an app that has no secrets, so its set is empty and the
+    /// secrets an earlier deployment delivered are withdrawn.
+    pub delivered_secrets: DeliveredSecrets,
     /// The app this instance's telemetry is attributed to. It rides the
     /// deployment because the instance cannot derive it and the control plane
     /// already knows it; a handle that exports metrics records it and stamps it
@@ -404,10 +409,7 @@ pub trait RuntimeHandle: Send + Sync + 'static {
         &self,
         deployment: SpicepodDeployment<'_>,
     ) -> Result<serde_json::Value, CommandError> {
-        if deployment
-            .delivered_secrets
-            .is_some_and(|secrets| !secrets.is_empty())
-        {
+        if !deployment.delivered_secrets.is_empty() {
             // `Unsupported`, not `Failed`: this adapter will never be able to
             // apply secrets, so a retry cannot help and the control plane should
             // not schedule one.
@@ -483,6 +485,19 @@ pub trait RuntimeHandle: Send + Sync + 'static {
     async fn status(&self) -> Result<StatusReport, CommandError> {
         Err(CommandError::unsupported(
             "GetStatus is not implemented in this build",
+        ))
+    }
+
+    /// List the datasets this instance serves, for a `GetDatasets` command:
+    /// the JSON array `GET /v1/datasets?status=true` answers locally, so the
+    /// control plane and a local operator read the same document.
+    ///
+    /// The default reports the command as unsupported so mocks don't
+    /// fabricate an empty list a control plane would read as "no datasets".
+    /// Real adapters override this.
+    async fn datasets_json(&self) -> Result<serde_json::Value, CommandError> {
+        Err(CommandError::unsupported(
+            "GetDatasets is not implemented in this build",
         ))
     }
 
@@ -680,6 +695,41 @@ mod tests {
         );
     }
 
+    /// `get_datasets` follows the same rule: advertised only by a handle that
+    /// answers it, and the default answer is unsupported rather than an empty
+    /// list a control plane would read as "no datasets".
+    #[tokio::test]
+    async fn get_datasets_is_advertised_only_by_a_handle_that_lists() {
+        struct ListingHandle;
+
+        #[async_trait]
+        impl RuntimeHandle for ListingHandle {
+            fn supports(&self, capability: Capability) -> bool {
+                capability == Capability::GetDatasets
+            }
+
+            // This list-only test handle cannot hold delivered secrets.
+            async fn clear_cloud_delivered_secrets(&self) {}
+
+            async fn datasets_json(&self) -> Result<serde_json::Value, CommandError> {
+                Ok(serde_json::json!([{ "name": "taxi_trips", "status": "Ready" }]))
+            }
+        }
+
+        assert_eq!(
+            advertised_capabilities(&ListingHandle),
+            vec!["get_datasets"]
+        );
+        assert!(
+            !advertised_capabilities(&NoopRuntimeHandle).contains(&"get_datasets".to_string()),
+            "a handle that cannot list must not advertise get_datasets"
+        );
+        assert!(matches!(
+            NoopRuntimeHandle.datasets_json().await,
+            Err(CommandError::Unsupported { .. })
+        ));
+    }
+
     #[test]
     fn zero_requested_rows_means_the_default_cap() {
         assert_eq!(effective_max_rows(0), MAX_QUERY_ROWS);
@@ -708,7 +758,7 @@ mod tests {
             .apply_spicepod(SpicepodDeployment {
                 config_dir: &dir,
                 spicepod_yaml: "version: v2\nkind: Spicepod\nname: default-apply\n",
-                delivered_secrets: None,
+                delivered_secrets: crate::sealed_secrets::DeliveredSecrets::new(),
                 app_id: None,
             })
             .await
@@ -742,7 +792,7 @@ mod tests {
             .apply_spicepod(SpicepodDeployment {
                 config_dir: &dir,
                 spicepod_yaml: "version: v2\nkind: Spicepod\nname: refused\n",
-                delivered_secrets: Some(secrets),
+                delivered_secrets: secrets,
                 app_id: None,
             })
             .await
@@ -759,7 +809,10 @@ mod tests {
 
     #[test]
     fn noop_runtime_handle_advertises_nothing() {
-        assert!(advertised_capabilities(&NoopRuntimeHandle).is_empty());
+        assert_eq!(
+            advertised_capabilities(&NoopRuntimeHandle),
+            [] as [String; 0]
+        );
     }
 
     #[test]
@@ -776,6 +829,7 @@ mod tests {
                 | Capability::UpgradeRuntime
                 | Capability::GetLogs
                 | Capability::GetStatus
+                | Capability::GetDatasets
                 | Capability::ExecuteQuery => {}
             }
         }
@@ -791,6 +845,7 @@ mod tests {
                 "apply_spicepod",
                 "attach_app",
                 "execute_query",
+                "get_datasets",
                 "get_logs",
                 "get_status",
                 "restart",

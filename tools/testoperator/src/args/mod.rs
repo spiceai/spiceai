@@ -32,13 +32,17 @@ pub mod dispatch;
 use dispatch::DispatchArgs;
 
 mod search;
-pub use search::{SearchDatasetArg, SearchTestArgs};
+pub use search::SearchTestArgs;
+pub(crate) use search::SqlPipelineArg;
 
 mod text_to_sql;
 pub use text_to_sql::TextToSqlArgs;
 
 mod schema;
 pub use schema::SchemaTestArgs;
+
+mod cold_start;
+pub use cold_start::ColdStartArgs;
 
 mod htap;
 pub use htap::HtapArgs;
@@ -56,6 +60,11 @@ pub enum Commands {
     Export(TestCommands),
     /// Dispatch a number of tests in GitHub Actions
     Dispatch(DispatchArgs),
+    /// Run scenario scripts: YAML files that start their sources and spiced,
+    /// change things while it runs, and check every answer against an oracle
+    /// (see tools/spicescript/README.md). Unix only.
+    #[cfg(unix)]
+    Script(spicescript::Args),
 }
 
 #[derive(Subcommand)]
@@ -66,6 +75,8 @@ pub enum TestCommands {
     Load(LoadTestArgs),
     /// Run a single-run benchmark
     Bench(DatasetTestArgs),
+    /// Measure how long a fresh spiced takes to load its accelerations and report ready
+    ColdStart(ColdStartArgs),
     /// Run a data consistency test
     DataConsistency(DataConsistencyArgs),
     #[cfg(feature = "append")]

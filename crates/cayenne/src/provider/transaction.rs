@@ -52,7 +52,6 @@ use super::pk_index::PkDigestSet;
 use super::staged_upsert::{CayenneStagedUpsert, PreparedTxnCommit, TransactionWriteToken};
 use super::table::CayenneTableProvider;
 use super::{Error, Result};
-use crate::CayenneCatalog;
 
 /// One participant table in a transaction (read and/or written): its per-table
 /// begin token, provider, accumulated read footprint, and — once a write stages
@@ -337,7 +336,23 @@ impl CayenneTransaction {
         // The read-only participants are validated; only their held write_locks
         // matter now, so drop the `TxnTable`s and keep the guards.
         drop(participants);
-        let mut staged_iter = staged.into_iter();
+        // A statement that staged no rows has nothing to publish: no snapshot,
+        // and no deletions, which only incoming rows make.
+        let mut staged_with_rows = Vec::with_capacity(staged.len());
+        for stage in staged {
+            if stage.publishes_nothing() {
+                if let Err(e) = stage.rollback().await {
+                    tracing::warn!("transaction: staged rollback cleanup failed: {e}");
+                }
+            } else {
+                staged_with_rows.push(stage);
+            }
+        }
+        if staged_with_rows.is_empty() {
+            drop(write_guards);
+            return Ok(TransactionCommit::empty());
+        }
+        let mut staged_iter = staged_with_rows.into_iter();
         let mut prepared: Vec<PreparedTxnCommit> = Vec::new();
         while let Some(stage) = staged_iter.next() {
             match stage.prepare_commit().await {
@@ -367,14 +382,7 @@ impl CayenneTransaction {
                     .to_string(),
             });
         }
-        let Some(catalog) = shared_catalog.as_any().downcast_ref::<CayenneCatalog>() else {
-            drop(write_guards);
-            rollback_prepared(prepared).await;
-            return Err(Error::Internal {
-                table: "<transaction>".to_string(),
-                message: "transaction participant is not backed by a Cayenne catalog".to_string(),
-            });
-        };
+        let catalog = shared_catalog.as_ref();
 
         // Hold visibility + listing-fence locks (canonical order) across the fused
         // durable commit and the in-memory publish.
@@ -388,12 +396,17 @@ impl CayenneTransaction {
         }
 
         // Fuse every table's durable publish into one transaction; commit or none.
-        if let Err(e) = commit_fused(catalog, &mut prepared).await {
-            drop(fence_guards);
-            drop(visibility_guards);
-            drop(write_guards);
-            rollback_prepared(prepared).await;
-            return Err(e);
+        match commit_fused(catalog, &mut prepared).await {
+            Ok(()) => {}
+            Err(FusedFailure::Uncommitted(e)) => {
+                drop(fence_guards);
+                drop(visibility_guards);
+                drop(write_guards);
+                rollback_prepared(prepared).await;
+                return Err(e);
+            }
+            // The catalog may reference the staged files: keep them.
+            Err(FusedFailure::Unknown(e)) => return Err(e),
         }
 
         // 5. Flip in-memory visibility under the held fences. The durable write
@@ -419,26 +432,34 @@ impl CayenneTransaction {
     }
 }
 
+/// A fused commit that failed: never committed, so its staged files may go, or
+/// of unknown outcome, so they stay.
+enum FusedFailure {
+    Uncommitted(Error),
+    Unknown(Error),
+}
+
 /// Fuse every prepared table's durable publish into one `MetastoreTransaction`.
 /// Bounded retry on a busy backend; an `apply` failure is terminal (the whole
 /// multi-table commit aborts). On success every table is durable together.
-async fn commit_fused(catalog: &CayenneCatalog, prepared: &mut [PreparedTxnCommit]) -> Result<()> {
-    use turso_shared::{DEFAULT_CONCURRENT_WRITE_MAX_ATTEMPTS, retry_backoff_delay};
+async fn commit_fused(
+    catalog: &dyn crate::catalog::MetadataCatalog,
+    prepared: &mut [PreparedTxnCommit],
+) -> std::result::Result<(), FusedFailure> {
+    use write_retry::{DEFAULT_CONCURRENT_WRITE_MAX_ATTEMPTS, retry_backoff_delay};
 
     for attempt in 1..=DEFAULT_CONCURRENT_WRITE_MAX_ATTEMPTS {
-        let mut txn = catalog.begin_transaction().await?;
-        let mut apply_err = None;
-        for pc in prepared.iter_mut() {
-            if let Err(e) = pc.apply_in_txn(catalog, txn.as_mut()).await {
-                apply_err = Some(e);
-                break;
-            }
-        }
-        if let Some(e) = apply_err {
-            let _ = txn.rollback().await;
-            return Err(Error::from(e));
-        }
-        match txn.commit().await {
+        let publications: Vec<_> = prepared
+            .iter()
+            .filter_map(PreparedTxnCommit::catalog_publication)
+            .collect();
+        // A transaction's COMMIT is acknowledged to the caller, so its metastore
+        // change commits now rather than waiting in a buffering catalog.
+        let committed = match catalog.commit_publications(&publications).await {
+            Ok(()) => crate::catalog::commit_at_acknowledgement(catalog).await,
+            Err(e) => Err(e),
+        };
+        match committed {
             Ok(()) => {
                 // Durably committed — disarm each publish's abort cleanup so its
                 // `Drop` does not delete the now-live deletion-vector files.
@@ -457,12 +478,88 @@ async fn commit_fused(catalog: &CayenneCatalog, prepared: &mut [PreparedTxnCommi
                 );
                 tokio::time::sleep(retry_backoff_delay(attempt)).await;
             }
-            Err(e) => return Err(Error::from(e)),
+            Err(e) => return resolve_failed_fused_commit(catalog, prepared, Error::from(e)).await,
         }
     }
-    Err(Error::WriteConflict {
+    Err(FusedFailure::Uncommitted(Error::WriteConflict {
         table: "<transaction>".to_string(),
-    })
+    }))
+}
+
+/// A COMMIT that reports a failure may still have committed. Every table's
+/// staged snapshot sequence commits with the rest of the shared transaction,
+/// so they are read back before anything is discarded: all present, the
+/// transaction stands; none, it never happened; otherwise the staged files are
+/// kept and each table refuses writes until it is reloaded.
+async fn resolve_failed_fused_commit(
+    catalog: &dyn crate::catalog::MetadataCatalog,
+    prepared: &mut [PreparedTxnCommit],
+    error: Error,
+) -> std::result::Result<(), FusedFailure> {
+    let mut committed = 0;
+    let mut unreadable = None;
+    for pc in prepared.iter() {
+        // A table in the object-native location reads its state back in the
+        // background after a commit whose outcome is unknown: wait for that.
+        let read_back = if pc.data_in_object_native_location() {
+            super::append_commit::snapshot_sequence_once_readable(
+                catalog,
+                pc.table_id(),
+                pc.snapshot_id(),
+            )
+            .await
+        } else {
+            super::append_commit::snapshot_sequence(catalog, pc.table_id(), pc.snapshot_id()).await
+        };
+        match read_back {
+            Ok(Some(sequence)) if sequence == pc.snapshot_sequence() => committed += 1,
+            Ok(_) => {}
+            Err(read_error) => {
+                unreadable = Some(read_error);
+                break;
+            }
+        }
+    }
+    match unreadable {
+        None if committed == prepared.len() => {
+            tracing::warn!(
+                "The metastore reported that a transaction failed to commit, but it did commit, so it is published. Cause: {error}"
+            );
+            for pc in prepared.iter_mut() {
+                pc.mark_committed();
+            }
+            Ok(())
+        }
+        None if committed == 0 => Err(FusedFailure::Uncommitted(error)),
+        _ => {
+            let refuses_queries = prepared
+                .iter()
+                .any(PreparedTxnCommit::data_in_object_native_location);
+            for pc in prepared.iter_mut() {
+                pc.retain_after_unknown_outcome();
+            }
+            let read_back = unreadable.map_or_else(
+                || {
+                    format!(
+                        "{committed} of {} tables read back as committed",
+                        prepared.len()
+                    )
+                },
+                |read_error| format!("reading back whether it committed failed too ({read_error})"),
+            );
+            Err(FusedFailure::Unknown(Error::IncompleteWrite {
+                table: "<transaction>".to_string(),
+                message: format!(
+                    "a transaction's commit failed ({error}), and {read_back}. Its files are kept, and {} until they are reloaded from their catalog. Restart Spice to reload them",
+                    if refuses_queries {
+                        "writes to its tables, and queries of those whose data is in the state location, are refused"
+                    } else {
+                        "writes to its tables are refused"
+                    }
+                ),
+            }))
+        }
+    }
 }
 
 /// Roll back staged-but-unprepared writes: remove each staged snapshot directory.

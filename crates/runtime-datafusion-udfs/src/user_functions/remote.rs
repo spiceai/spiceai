@@ -64,19 +64,19 @@ use arrow_json::{ReaderBuilder, StructMode, writer::JsonArray, writer::WriterBui
 use datafusion::catalog::{
     Session, TableFunctionImpl, TableProvider, default_table_source::provider_as_source,
 };
+use datafusion::common::TableReference;
 use datafusion::common::{Column, DataFusionError, Result as DataFusionResult, Spans};
 use datafusion::datasource::TableType;
 use datafusion::execution::SessionState;
 use datafusion::logical_expr::async_udf::{AsyncScalarUDF, AsyncScalarUDFImpl};
 use datafusion::logical_expr::{
     ColumnarValue, LogicalPlan, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Subquery,
-    TableScan, Volatility as DfVolatility,
+    Volatility as DfVolatility,
     simplify::{ExprSimplifyResult, SimplifyContext},
 };
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::prelude::{Expr, SessionContext};
 use datafusion::scalar::ScalarValue;
-use datafusion::sql::TableReference;
 use datafusion_datasource::memory::MemorySourceConfig;
 use datafusion_datasource::source::DataSourceExec;
 use futures::{StreamExt, stream};
@@ -193,7 +193,7 @@ pub fn build_scalar_udf(decl: &Function) -> Result<Arc<ScalarUDF>> {
     }
 
     let endpoint_policy = endpoint_access_policy(decl)?;
-    let endpoint = parse_endpoint(&decl.from, &endpoint_policy)?;
+    let endpoint = RemoteEndpoint(parse_endpoint(&decl.from, &endpoint_policy)?);
 
     let arg_names: Vec<String> = decl.signature.args.iter().map(|a| a.name.clone()).collect();
     let arg_types: Vec<DataType> = decl
@@ -246,7 +246,7 @@ pub fn build_scalar_udf(decl: &Function) -> Result<Arc<ScalarUDF>> {
 
 fn build_scalar_table_arg_udf(decl: &Function) -> Result<Arc<ScalarUDF>> {
     let endpoint_policy = endpoint_access_policy(decl)?;
-    let endpoint = parse_endpoint(&decl.from, &endpoint_policy)?;
+    let endpoint = RemoteEndpoint(parse_endpoint(&decl.from, &endpoint_policy)?);
     let arg_schema = function_arg_schema(&decl.signature.args)?;
     let table_args = table_arg_specs(&decl.signature.tables)?;
     let (return_type, output_schema) = scalar_return_schema(decl)?;
@@ -299,7 +299,7 @@ fn build_scalar_table_arg_udf(decl: &Function) -> Result<Arc<ScalarUDF>> {
 /// client cannot be constructed.
 pub fn build_table_udtf(decl: &Function) -> Result<Arc<dyn TableFunctionImpl>> {
     let endpoint_policy = endpoint_access_policy(decl)?;
-    let endpoint = parse_endpoint(&decl.from, &endpoint_policy)?;
+    let endpoint = RemoteEndpoint(parse_endpoint(&decl.from, &endpoint_policy)?);
     let arg_schema = function_arg_schema(&decl.signature.args)?;
     let table_args = table_arg_specs(&decl.signature.tables)?;
     let output_schema = table_return_schema(decl)?;
@@ -331,13 +331,27 @@ pub fn build_table_udtf(decl: &Function) -> Result<Arc<dyn TableFunctionImpl>> {
     }))
 }
 
+/// A remote function's endpoint, as the request is sent to it.
+///
+/// `Debug` shows only the origin. The URL can carry a credential (`user:password@`, a
+/// `?token=` or `?sig=` parameter), and a function's implementation is rendered with
+/// `Debug` wherever a plan or expression that calls it is.
+#[derive(Clone)]
+struct RemoteEndpoint(Url);
+
+impl Debug for RemoteEndpoint {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0.origin().ascii_serialization())
+    }
+}
+
 #[derive(Clone)]
 struct RemoteTableFunc {
     name: String,
     arg_schema: SchemaRef,
     table_args: Vec<TableArgSpec>,
     output_schema: SchemaRef,
-    endpoint: Url,
+    endpoint: RemoteEndpoint,
     client: reqwest::Client,
     response_kind: RemoteResponseKind,
     max_response_bytes: usize,
@@ -413,7 +427,7 @@ struct RemoteTableProvider {
     name: String,
     arg_schema: SchemaRef,
     schema: SchemaRef,
-    endpoint: Url,
+    endpoint: RemoteEndpoint,
     client: reqwest::Client,
     args: Vec<ScalarValue>,
     table_args: Vec<TableArgValue>,
@@ -429,7 +443,11 @@ impl TableProvider for RemoteTableProvider {
     }
 
     fn table_type(&self) -> TableType {
-        TableType::Base
+        // Remote table functions are never `Immutable` (see
+        // `map_volatility`), and the planned `TableScan` drops the declared
+        // volatility. `Temporary` marks the scan as non-deterministic so the
+        // SQL results cache refuses to store it.
+        TableType::Temporary
     }
 
     async fn scan(
@@ -491,14 +509,15 @@ impl RemoteTableProvider {
         let body = table_request_body(args, tables, limit);
         let resp = self
             .client
-            .post(self.endpoint.clone())
+            .post(self.endpoint.0.clone())
             .json(&body)
             .send()
             .await
             .map_err(|e| {
                 DataFusionError::Execution(format!(
-                    "remote table function '{}' request failed: {e}",
-                    self.name
+                    "remote table function '{}' request failed: {}",
+                    self.name,
+                    without_endpoint(e)
                 ))
             })?;
 
@@ -521,14 +540,15 @@ impl RemoteTableProvider {
         let body = table_request_body(args, tables, limit);
         let resp = self
             .client
-            .post(self.endpoint.clone())
+            .post(self.endpoint.0.clone())
             .json(&body)
             .send()
             .await
             .map_err(|e| {
                 DataFusionError::Execution(format!(
-                    "remote function '{}' request failed: {e}",
-                    self.name
+                    "remote function '{}' request failed: {}",
+                    self.name,
+                    without_endpoint(e)
                 ))
             })?;
 
@@ -617,13 +637,11 @@ impl ScalarUDFImpl for RemoteScalarTableArgUdf {
         #[expect(deprecated)]
         let provider = self.table_func.call(&args)?;
         let table_source = provider_as_source(provider);
-        let table_scan = TableScan::try_new(
+        let table_scan = datafusion::logical_expr::TableScanBuilder::new(
             TableReference::bare(format!("{}_result", self.name)),
             table_source,
-            None,
-            vec![],
-            None,
-        )?;
+        )
+        .build()?;
         Ok(ExprSimplifyResult::Simplified(Expr::ScalarSubquery(
             Subquery {
                 subquery: Arc::new(LogicalPlan::TableScan(table_scan)),
@@ -642,7 +660,7 @@ struct RemoteScalarUdf {
     return_type: DataType,
     arg_names: Vec<String>,
     arg_types: Vec<DataType>,
-    endpoint: Url,
+    endpoint: RemoteEndpoint,
     client: reqwest::Client,
     batch_size: usize,
     batch_concurrency: usize,
@@ -819,14 +837,15 @@ impl RemoteScalarUdf {
         let body = serde_json::json!({ "rows": rows });
         let resp = self
             .client
-            .post(self.endpoint.clone())
+            .post(self.endpoint.0.clone())
             .json(&body)
             .send()
             .await
             .map_err(|e| {
                 DataFusionError::Execution(format!(
-                    "remote function '{}' request failed: {e}",
-                    self.name
+                    "remote function '{}' request failed: {}",
+                    self.name,
+                    without_endpoint(e)
                 ))
             })?;
 
@@ -861,6 +880,15 @@ struct RemoteResponse {
 #[derive(serde::Deserialize)]
 struct RemoteTableResponse {
     rows: Vec<Value>,
+}
+
+/// `error` without the endpoint URL `reqwest` attaches to it, for a message that
+/// reaches the SQL caller. A function's `from` can carry a credential in its query
+/// string (`?token=`, `?sig=`), and the caller need not be allowed to see it; the
+/// message names the function, which identifies the endpoint to whoever can read the
+/// Spicepod.
+fn without_endpoint(error: reqwest::Error) -> reqwest::Error {
+    error.without_url()
 }
 
 async fn decode_json_response<T: DeserializeOwned>(
@@ -907,7 +935,8 @@ async fn read_response_body_limited(
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(|e| {
             DataFusionError::Execution(format!(
-                "{function_kind} '{function_name}' failed to read response body: {e}"
+                "{function_kind} '{function_name}' failed to read response body: {}",
+                without_endpoint(e)
             ))
         })?;
         if body.len().saturating_add(chunk.len()) > max_response_bytes {
@@ -927,7 +956,7 @@ async fn error_response_snippet(resp: reqwest::Response) -> String {
     while let Some(chunk) = stream.next().await {
         let chunk = match chunk {
             Ok(chunk) => chunk,
-            Err(e) => return format!("failed to read response body: {e}"),
+            Err(e) => return format!("failed to read response body: {}", without_endpoint(e)),
         };
         let remaining = MAX_ERROR_BODY_BYTES.saturating_sub(body.len());
         if remaining == 0 {
@@ -1966,6 +1995,7 @@ mod tests {
             depends_on: vec![],
             metrics: None,
             as_tool: true,
+            build: None,
         }
     }
 
@@ -2004,6 +2034,7 @@ mod tests {
             depends_on: vec![],
             metrics: None,
             as_tool: false,
+            build: None,
         }
     }
 
@@ -2164,14 +2195,49 @@ mod tests {
         }
     }
 
+    /// `allowed_endpoint_ranges` holding `ranges`.
+    fn ranges_value(ranges: &[&str]) -> serde_json::Value {
+        serde_json::Value::Array(
+            ranges
+                .iter()
+                .map(|range| serde_json::Value::String((*range).to_string()))
+                .collect(),
+        )
+    }
+
+    /// [`sample_decl`] with `allowed_endpoint_ranges` set to `ranges`.
+    fn decl_with_ranges(from: &str, ranges: &[&str]) -> Function {
+        let mut decl = sample_decl(from);
+        decl.params
+            .insert(ALLOWED_ENDPOINT_RANGES_PARAM.into(), ranges_value(ranges));
+        decl
+    }
+
+    /// The endpoint policy `allowed_endpoint_ranges: ranges` parses to.
+    fn policy(ranges: &[&str]) -> EndpointAccessPolicy {
+        parse_endpoint_policy(Some(&ranges_value(ranges))).expect("endpoint ranges parse")
+    }
+
     #[test]
     fn endpoint_parse_allows_configured_non_public_range() {
-        let mut d = sample_decl("http://198.18.0.1:9000/udf");
-        d.params.insert(
-            ALLOWED_ENDPOINT_RANGES_PARAM.into(),
-            serde_json::Value::Array(vec![serde_json::Value::String("198.18.0.1/32".into())]),
+        let udf = build_scalar_udf(&decl_with_ranges(
+            "http://198.18.0.1:9000/udf",
+            &["198.18.0.1/32"],
+        ))
+        .expect("non-public endpoint allowed by explicit CIDR");
+        assert_eq!(udf.name(), "remote_fn");
+
+        // An IP-literal endpoint is never seen by the DNS filter, so this is its only gate:
+        // the /32 admits exactly that address and not the one beside it.
+        let err = build_scalar_udf(&decl_with_ranges(
+            "http://198.18.0.2:9000/udf",
+            &["198.18.0.1/32"],
+        ))
+        .expect_err("an address outside the configured /32 stays rejected");
+        assert!(
+            matches!(&err, RemoteBuildError::PrivateEndpoint { host } if host == "198.18.0.2"),
+            "{err:?}"
         );
-        build_scalar_udf(&d).expect("non-public endpoint allowed by explicit CIDR");
     }
 
     #[test]
@@ -2196,32 +2262,95 @@ mod tests {
 
     #[test]
     fn endpoint_parse_allows_private_with_allowed_range() {
-        let mut d = sample_decl("http://127.0.0.1:9000/udf");
-        d.params.insert(
-            ALLOWED_ENDPOINT_RANGES_PARAM.into(),
-            serde_json::Value::Array(vec![serde_json::Value::String("127.0.0.1/32".into())]),
-        );
-        build_scalar_udf(&d).expect("private endpoint allowed by explicit CIDR");
+        let udf = build_scalar_udf(&decl_with_ranges(
+            "http://127.0.0.1:9000/udf",
+            &["127.0.0.1/32"],
+        ))
+        .expect("private endpoint allowed by explicit CIDR");
+        assert_eq!(udf.name(), "remote_fn");
+
+        // Only that address: other loopback and private literals stay rejected.
+        for (from, rejected) in [
+            ("http://127.0.0.2:9000/udf", "127.0.0.2"),
+            ("http://10.0.0.1/udf", "10.0.0.1"),
+        ] {
+            let err = build_scalar_udf(&decl_with_ranges(from, &["127.0.0.1/32"]))
+                .expect_err("a private address outside the configured /32 stays rejected");
+            assert!(
+                matches!(&err, RemoteBuildError::PrivateEndpoint { host } if host == rejected),
+                "{from}: {err:?}"
+            );
+        }
     }
 
-    #[test]
-    fn endpoint_parse_allows_localhost_domain_with_allowed_range() {
-        let mut d = sample_decl("http://localhost:9000/udf");
-        d.params.insert(
-            ALLOWED_ENDPOINT_RANGES_PARAM.into(),
-            serde_json::Value::Array(vec![serde_json::Value::String("127.0.0.1/32".into())]),
-        );
-        build_scalar_udf(&d).expect("localhost endpoint allowed by explicit CIDR");
+    #[tokio::test]
+    async fn endpoint_parse_allows_localhost_domain_with_allowed_range() {
+        let udf = build_scalar_udf(&decl_with_ranges(
+            "http://localhost:9000/udf",
+            &["127.0.0.1/32"],
+        ))
+        .expect("localhost endpoint allowed by explicit CIDR");
+        assert_eq!(udf.name(), "remote_fn");
+
+        // Once a range is configured the build no longer checks the name — a range that does
+        // not cover loopback builds too — so the configured CIDR is enforced on what the name
+        // resolves to.
+        build_scalar_udf(&decl_with_ranges(
+            "http://localhost:9000/udf",
+            &["10.0.0.0/8"],
+        ))
+        .expect("the build defers a named host to the DNS filter");
+        let loopback = || {
+            Arc::new(StaticResolver {
+                addrs: vec!["127.0.0.1:0".parse().expect("valid socket address")],
+            })
+        };
+
+        let covering = EndpointFilteringResolver::with_inner(policy(&["127.0.0.1/32"]), loopback());
+        match covering
+            .resolve("localhost".parse().expect("valid dns name"))
+            .await
+        {
+            Ok(mut addrs) => {
+                assert_eq!(
+                    addrs.next().expect("one resolved address").ip(),
+                    "127.0.0.1".parse::<IpAddr>().expect("valid IP")
+                );
+                assert!(addrs.next().is_none(), "only the one resolved address");
+            }
+            Err(err) => panic!("127.0.0.1/32 must admit localhost's loopback address: {err}"),
+        }
+
+        let elsewhere = EndpointFilteringResolver::with_inner(policy(&["10.0.0.0/8"]), loopback());
+        match elsewhere
+            .resolve("localhost".parse().expect("valid dns name"))
+            .await
+        {
+            Ok(_) => panic!("10.0.0.0/8 must not admit localhost's loopback address"),
+            Err(err) => assert_eq!(
+                err.to_string(),
+                "remote UDF endpoint host 'localhost' resolved only to disallowed addresses, \
+                 including 127.0.0.1 (IPv4 non-public address); add a specific CIDR to \
+                 `allowed_endpoint_ranges` or set it to [\"*\"] only for trusted endpoints"
+            ),
+        }
     }
 
     #[test]
     fn endpoint_parse_allows_all_ranges_with_wildcard() {
-        let mut d = sample_decl("http://metadata.google.internal/computeMetadata/v1/");
-        d.params.insert(
-            ALLOWED_ENDPOINT_RANGES_PARAM.into(),
-            serde_json::Value::Array(vec![serde_json::Value::String("*".into())]),
-        );
-        build_scalar_udf(&d).expect("wildcard range allows all endpoints");
+        // `*` admits named hosts and IP literals alike, the cloud metadata address included.
+        for from in [
+            "http://metadata.google.internal/computeMetadata/v1/",
+            "http://169.254.169.254/latest/meta-data/",
+        ] {
+            let udf = build_scalar_udf(&decl_with_ranges(from, &["*"]))
+                .unwrap_or_else(|err| panic!("the wildcard range must allow {from}: {err}"));
+            assert_eq!(udf.name(), "remote_fn");
+        }
+        // It turns the gate off rather than listing a range, so no DNS filter is installed.
+        let wildcard = policy(&["*"]);
+        assert!(wildcard.allow_all, "{wildcard:?}");
+        assert!(wildcard.allowed_ranges.is_empty(), "{wildcard:?}");
     }
 
     #[test]
@@ -2386,7 +2515,7 @@ mod tests {
             return_type: list_type.clone(),
             arg_names: vec!["x".to_string()],
             arg_types: vec![list_type.clone()],
-            endpoint: Url::parse("http://example.com/udf").expect("valid URL"),
+            endpoint: RemoteEndpoint(Url::parse("http://example.com/udf").expect("valid URL")),
             client: reqwest::Client::new(),
             batch_size: DEFAULT_BATCH_SIZE,
             batch_concurrency: DEFAULT_BATCH_CONCURRENCY,
@@ -2567,7 +2696,9 @@ mod tests {
             return_type: DataType::Int64,
             arg_names: vec!["x".to_string()],
             arg_types: vec![DataType::Int64],
-            endpoint: Url::parse(&format!("http://{addr}/scalar")).expect("valid URL"),
+            endpoint: RemoteEndpoint(
+                Url::parse(&format!("http://{addr}/scalar")).expect("valid URL"),
+            ),
             client: reqwest::Client::new(),
             batch_size: DEFAULT_BATCH_SIZE,
             batch_concurrency: DEFAULT_BATCH_CONCURRENCY,
@@ -2581,6 +2712,54 @@ mod tests {
         let message = err.to_string();
         assert!(message.contains("[truncated]"));
         assert!(message.len() < 512);
+    }
+
+    /// A request that never reaches the endpoint fails with a message the SQL caller
+    /// sees, so it names the function and not the URL, whose query string can carry a
+    /// credential. `Debug`, which renders the function wherever a plan calling it is,
+    /// shows only the origin.
+    #[tokio::test]
+    async fn remote_scalar_request_error_omits_endpoint_url() {
+        // A port nothing listens on: bound, then released.
+        let addr = std::net::TcpListener::bind("127.0.0.1:0")
+            .expect("bind")
+            .local_addr()
+            .expect("addr");
+        let remote = RemoteScalarUdf {
+            id: 0,
+            name: "remote_fn".to_string(),
+            signature: Signature::exact(vec![DataType::Int64], DfVolatility::Volatile),
+            return_type: DataType::Int64,
+            arg_names: vec!["x".to_string()],
+            arg_types: vec![DataType::Int64],
+            endpoint: RemoteEndpoint(
+                Url::parse(&format!("http://alice:PASS-1@{addr}/scalar?token=TOKEN-2"))
+                    .expect("valid URL"),
+            ),
+            client: reqwest::Client::new(),
+            batch_size: DEFAULT_BATCH_SIZE,
+            batch_concurrency: DEFAULT_BATCH_CONCURRENCY,
+            max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
+        };
+
+        let message = remote
+            .post_batch(vec![serde_json::json!({"x": 1})])
+            .await
+            .expect_err("nothing listens on the port")
+            .to_string();
+        assert_eq!(
+            message,
+            "Execution error: remote function 'remote_fn' request failed: error sending request"
+        );
+
+        let debug = format!("{remote:?}");
+        assert!(
+            debug.contains(&format!("endpoint: http://{addr},")),
+            "names the origin: {debug}"
+        );
+        for secret in ["PASS-1", "TOKEN-2", "/scalar"] {
+            assert!(!debug.contains(secret), "Debug shows {secret}: {debug}");
+        }
     }
 
     #[tokio::test]

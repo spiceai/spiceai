@@ -18,6 +18,7 @@
 //! Execution plan for reading JSON files
 
 use std::io::{BufReader, Read, Seek, SeekFrom};
+use std::ops::Range;
 use std::sync::Arc;
 use std::task::Poll;
 
@@ -28,13 +29,16 @@ use crate::{
 };
 use crate::{extract_flattened_from_nested, project_nested_schema};
 
+use datafusion::common::exec_datafusion_err;
+use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::error::{DataFusionError, Result};
+use datafusion::physical_plan::{PhysicalExpr, apply_expression_roots};
 
 use datafusion_datasource::decoder::{DecoderDeserializer, deserialize_stream};
 use datafusion_datasource::file_compression_type::FileCompressionType;
 use datafusion_datasource::file_stream::{FileOpenFuture, FileOpener};
 use datafusion_datasource::projection::{ProjectionOpener, SplitProjection};
-use datafusion_datasource::{PartitionedFile, RangeCalculation, TableSchema, calculate_range};
+use datafusion_datasource::{FileRange, PartitionedFile, TableSchema};
 
 use arrow::datatypes::SchemaRef;
 use arrow::json::ReaderBuilder;
@@ -43,7 +47,8 @@ use datafusion_datasource::file::FileSource;
 use datafusion_datasource::file_scan_config::FileScanConfig;
 use datafusion_physical_expr::projection::ProjectionExprs;
 use futures::{StreamExt, TryStreamExt};
-use object_store::{GetOptions, GetResultPayload, ObjectStore};
+use object_store::path::Path;
+use object_store::{GetOptions, GetRange, GetResultPayload, ObjectStore};
 
 /// A [`FileOpener`] that opens a JSON file and yields a [`FileOpenFuture`]
 pub struct SpiceJsonOpener {
@@ -56,6 +61,7 @@ pub struct SpiceJsonOpener {
     json_pointer: Option<String>,
     unnest_struct: Option<String>,
     soda_metadata: bool,
+    source: Option<crate::limits::SourceLabel>,
 }
 
 /// `SpiceJsonSource` holds the extra configuration that is necessary for [`SpiceJsonOpener`]
@@ -67,6 +73,7 @@ pub struct SpiceJsonSource {
     json_pointer: Option<String>,
     unnest_struct: Option<String>,
     soda_metadata: bool,
+    source: Option<crate::limits::SourceLabel>,
     table_schema: TableSchema,
     projection: SplitProjection,
 }
@@ -83,9 +90,17 @@ impl SpiceJsonSource {
             json_pointer: None,
             unnest_struct: None,
             soda_metadata: false,
+            source: None,
             table_schema,
             projection,
         }
+    }
+
+    /// The dataset and connector a refused file names and links.
+    #[must_use]
+    pub fn with_source(mut self, source: Option<crate::limits::SourceLabel>) -> Self {
+        self.source = source;
+        self
     }
 
     #[must_use]
@@ -140,6 +155,7 @@ impl FileSource for SpiceJsonSource {
             json_pointer: self.json_pointer.clone(),
             unnest_struct: self.unnest_struct.clone(),
             soda_metadata: self.soda_metadata,
+            source: self.source.clone(),
         });
 
         ProjectionOpener::try_new(self.projection.clone(), opener, file_schema)
@@ -157,14 +173,30 @@ impl FileSource for SpiceJsonSource {
     ) -> Result<Option<Arc<dyn FileSource>>> {
         let mut source = self.clone();
         let new_projection = self.projection.source.try_merge(projection)?;
-        let split_projection =
-            SplitProjection::new(self.table_schema.file_schema(), &new_projection);
-        source.projection = split_projection;
+        source.projection =
+            SplitProjection::new_with_table_schema(&self.table_schema, &new_projection);
         Ok(Some(Arc::new(source)))
+    }
+
+    fn with_metadata_cols(
+        &self,
+        metadata_cols: Vec<datafusion_datasource::metadata::MetadataColumn>,
+    ) -> Option<Arc<dyn FileSource>> {
+        let mut source = self.clone();
+        source.table_schema = source.table_schema.with_metadata_cols(metadata_cols);
+        source.projection = SplitProjection::unprojected(&source.table_schema);
+        Some(Arc::new(source))
     }
 
     fn projection(&self) -> Option<&ProjectionExprs> {
         Some(&self.projection.source)
+    }
+
+    fn apply_expressions(
+        &self,
+        f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
+    ) -> Result<TreeNodeRecursion> {
+        apply_expression_roots(self.projection.source.iter(), f)
     }
 
     fn table_schema(&self) -> &TableSchema {
@@ -195,7 +227,6 @@ impl FileOpener for SpiceJsonOpener {
     /// are applied to determine which lines to read:
     /// 1. The first line of the partition is the line in which the index of the first character >= `start`.
     /// 2. The last line of the partition is the line in which the byte at position `end - 1` resides.
-    #[expect(clippy::too_many_lines)]
     fn open(&self, partitioned_file: PartitionedFile) -> Result<FileOpenFuture> {
         let store = Arc::clone(&self.object_store);
         let base_flattened_schema = Arc::clone(&self.base_flattened_schema);
@@ -223,6 +254,7 @@ impl FileOpener for SpiceJsonOpener {
         let json_pointer = self.json_pointer.clone();
         let unnest_struct_separator = self.unnest_struct.clone();
         let soda_metadata = self.soda_metadata;
+        let source = self.source.clone();
         let file_range = partitioned_file.range.clone();
 
         tracing::trace!(
@@ -256,20 +288,28 @@ impl FileOpener for SpiceJsonOpener {
             match result.payload {
                 #[cfg(not(target_arch = "wasm32"))]
                 GetResultPayload::File(mut file, _) => {
+                    // A compressed file is refused as a compression bomb once it expands
+                    // past what real data in its codec compresses to.
+                    let location = &partitioned_file.object_meta.location;
                     let bytes = if file_range.is_none() {
-                        file_compression_type.convert_read(file)?
+                        crate::limits::decoder(file_compression_type, file)?
                     } else {
                         file.seek(SeekFrom::Start(result.range.start as _))?;
                         let limit = result.range.end - result.range.start;
-                        file_compression_type.convert_read(file.take(limit as u64))?
+                        crate::limits::decoder(file_compression_type, file.take(limit as u64))?
                     };
 
                     // Buffer the content for SODA auto-detection when Auto
                     let mut raw_buf = Vec::new();
                     let mut bytes = bytes;
-                    bytes
-                        .read_to_end(&mut raw_buf)
-                        .map_err(DataFusionError::from)?;
+                    bytes.read_to_end(&mut raw_buf).map_err(|e| {
+                        crate::limits::locate_refusal(
+                            "JSON",
+                            location,
+                            source.as_ref(),
+                            DataFusionError::from(e),
+                        )
+                    })?;
 
                     // Check SODA on raw data before json_pointer extraction.
                     let is_soda = format == Format::Soda
@@ -382,7 +422,13 @@ impl FileOpener for SpiceJsonOpener {
                         )
                     {
                         let s = s.map_err(DataFusionError::from);
-                        let decompressed = file_compression_type.convert_stream(s.boxed())?;
+                        let decompressed = crate::limits::decoded_stream(
+                            file_compression_type,
+                            s.boxed(),
+                            "JSON",
+                            &partitioned_file.object_meta.location,
+                            source.as_ref(),
+                        )?;
                         let chunks: Vec<bytes::Bytes> = decompressed.try_collect().await?;
 
                         let total_len: usize = chunks.iter().map(bytes::Bytes::len).sum();
@@ -496,7 +542,14 @@ impl FileOpener for SpiceJsonOpener {
                         let decoder = ReaderBuilder::new(Arc::clone(&projected_schema))
                             .with_batch_size(batch_size)
                             .build_decoder()?;
-                        let input = file_compression_type.convert_stream(s.boxed())?.fuse();
+                        let input = crate::limits::decoded_stream(
+                            file_compression_type,
+                            s.boxed(),
+                            "JSON",
+                            &partitioned_file.object_meta.location,
+                            source.as_ref(),
+                        )?
+                        .fuse();
 
                         Ok(deserialize_stream(
                             input,
@@ -514,4 +567,94 @@ impl FileOpener for SpiceJsonOpener {
             }
         }))
     }
+}
+
+/// The result of [`calculate_range`]: either the byte range to read, or a signal that the
+/// partition holds no complete line and the opener should return an empty stream.
+enum RangeCalculation {
+    Range(Option<Range<u64>>),
+    TerminateEarly,
+}
+
+/// Aligns a [`PartitionedFile`]'s byte range to line boundaries, so a file split across
+/// partitions is read as whole lines rather than truncated ones.
+///
+/// Vendored from `datafusion_datasource::calculate_range` (`DataFusion` 54), which `DataFusion`
+/// 55 replaced with `AlignedBoundaryStream`. That type streams the aligned bytes instead of
+/// returning the range, and this opener needs the range up front: it reads the local-file
+/// payload with `seek` + `take` and buffers it for SODA and `json_pointer` handling.
+async fn calculate_range(
+    file: &PartitionedFile,
+    store: &Arc<dyn ObjectStore>,
+    terminator: Option<u8>,
+) -> Result<RangeCalculation> {
+    let location = &file.object_meta.location;
+    let file_size = file.object_meta.size;
+    let newline = terminator.unwrap_or(b'\n');
+
+    match file.range {
+        None => Ok(RangeCalculation::Range(None)),
+        Some(FileRange { start, end }) => {
+            let start: u64 = start.try_into().map_err(|_| {
+                exec_datafusion_err!("Expect start range to fit in u64, got {start}")
+            })?;
+            let end: u64 = end
+                .try_into()
+                .map_err(|_| exec_datafusion_err!("Expect end range to fit in u64, got {end}"))?;
+
+            let start_delta = if start == 0 {
+                0
+            } else {
+                find_first_newline(store, location, start - 1, file_size, newline).await?
+            };
+
+            if start + start_delta > end {
+                return Ok(RangeCalculation::TerminateEarly);
+            }
+
+            let end_delta = if end == file_size {
+                0
+            } else {
+                find_first_newline(store, location, end - 1, file_size, newline).await?
+            };
+
+            let range = start + start_delta..end + end_delta;
+
+            if range.start >= range.end {
+                return Ok(RangeCalculation::TerminateEarly);
+            }
+
+            Ok(RangeCalculation::Range(Some(range)))
+        }
+    }
+}
+
+/// Returns the position of the first `newline` byte in `start..end` of the object at
+/// `location`, relative to `start`, or the number of bytes scanned when there is none.
+async fn find_first_newline(
+    object_store: &Arc<dyn ObjectStore>,
+    location: &Path,
+    start: u64,
+    end: u64,
+    newline: u8,
+) -> Result<u64> {
+    let options = GetOptions {
+        range: Some(GetRange::Bounded(start..end)),
+        ..Default::default()
+    };
+
+    let result = object_store.get_opts(location, options).await?;
+    let mut result_stream = result.into_stream();
+
+    let mut index = 0;
+
+    while let Some(chunk) = result_stream.next().await.transpose()? {
+        if let Some(position) = chunk.iter().position(|&byte| byte == newline) {
+            return Ok(index + position as u64);
+        }
+
+        index += chunk.len() as u64;
+    }
+
+    Ok(index)
 }

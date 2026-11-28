@@ -1,0 +1,18 @@
+---
+source: crates/test-framework/src/spicetest/datasets/worker.rs
+description: "Query: tpcds_q64"
+---
++--------------------+------------+-----------+-----------------+-----------------+----------------+-------+-----------------+---------------+-------------+-------+-------+-----+-------+--------+------+-------+--------+---------+-------+-----+
+| product_name       | store_name | store_zip | b_street_number | b_street_name   | b_city         | b_zip | c_street_number | c_street_name | c_city      | c_zip | syear | cnt | s11   | s21    | s31  | s12   | s22    | s32     | syear | cnt |
++--------------------+------------+-----------+-----------------+-----------------+----------------+-------+-----------------+---------------+-------------+-------+-------+-----+-------+--------+------+-------+--------+---------+-------+-----+
+| antiablecallycally | able       | 65709     | 628             | Jackson View    | Bunker Hill    | 60150 | 568             | Pine Walnut   | Riverview   | 89003 | 2001  | 1   | 17.53 | 17.70  | 0.00 | 24.47 | 46.00  | 0.00    | 2002  | 1   |
+| antiablecallycally | able       | 38721     | 221             | Third           | New Hope       | 19431 | 339             | Wilson 1st    | Five Points | 46098 | 2001  | 1   | 59.20 | 78.14  | 0.00 | 34.30 | 52.82  | 0.00    | 2002  | 1   |
+| antiablecallycally | able       | 44136     | 248             | 9th 1st         | Edgewood       | 30069 | 95              | Green         | Jamestown   | 76867 | 2001  | 1   | 84.81 | 85.65  | 0.00 | 53.64 | 56.32  | 0.00    | 2002  | 1   |
+| antiablecallycally | bar        | 34136     | 986             | Maple Railroad  | Cold Springs   | 38280 | 550             | Lake 10th     | White Oak   |       | 2001  | 1   | 43.10 | 78.44  | 0.00 | 4.77  | 8.20   | 0.00    | 2002  | 1   |
+| antiablecallycally | bar        | 34136     | 986             | Maple Railroad  | Cold Springs   | 38280 | 550             | Lake 10th     | White Oak   |       | 2001  | 1   | 43.10 | 78.44  | 0.00 | 21.38 | 21.80  | 0.00    | 2002  | 1   |
+| antiablecallycally | bar        | 34136     | 986             | Maple Railroad  | Cold Springs   | 38280 | 550             | Lake 10th     | White Oak   |       | 2001  | 1   | 43.10 | 78.44  | 0.00 | 48.62 | 80.70  | 0.00    | 2002  | 1   |
+| antiablecallycally | eing       | 38721     | 523             | Highland Spring | Altamont       | 59387 | 421             | 5th Spruce    | Harvey      | 25858 | 2001  | 1   | 80.14 | 124.21 | 0.00 | 21.28 | 34.68  | 939.84  | 2002  | 1   |
+| antiablecallycally | ese        | 49431     | 698             | Center          | Pleasant Grove | 74136 | 994             | Eigth         | Ashland     | 74244 | 2001  | 1   | 77.15 | 117.26 | 0.00 | 86.18 | 117.20 | 0.00    | 2002  | 1   |
+| antiablecallycally | ese        | 49431     | 178             | Highland        | Riverdale      | 69391 | 408             | Elm           | Riverside   | 69231 | 2001  | 1   | 84.81 | 91.59  | 0.00 | 86.18 | 117.20 | 0.00    | 2002  | 1   |
+| antiablecallycally | n st       | 49231     | 318             | Williams        | Oak Grove      | 48370 | 159             | 8th View      | Friendship  | 64536 | 2001  | 1   | 65.40 | 117.72 | 0.00 | 66.99 | 115.89 | 4129.61 | 2002  | 1   |
++--------------------+------------+-----------+-----------------+-----------------+----------------+-------+-----------------+---------------+-------------+-------+-------+-----+-------+--------+------+-------+--------+---------+-------+-----+

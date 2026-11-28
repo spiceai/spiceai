@@ -29,7 +29,6 @@ use async_openai::types::embeddings::{
 use async_trait::async_trait;
 use cache::{CacheProvider, key::CacheKey, result::embeddings::CachedEmbeddingResult};
 use chunking::{Chunker, ChunkingConfig, RecursiveSplittingChunker};
-use hf_hub::api::tokio::ApiError as HfApiError;
 use snafu::{ResultExt, Snafu};
 use tokio::{runtime::Handle, task};
 
@@ -80,13 +79,19 @@ pub enum Error {
         source: Box<dyn std::error::Error + Send + Sync>,
     },
 
-    #[snafu(display(
-        "When preparing an embedding model, an issue occurred with the Huggingface API. {source}. Verify the model configuration, and try again."
-    ))]
-    FailedWithHFApi { source: HfApiError },
+    /// Downloading the model from the Hugging Face Hub failed. The source names the model, the
+    /// cause and the fix, so it is the whole message.
+    #[snafu(display("{source}"))]
+    FailedToDownloadModel {
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
 
+    /// `from` is shown without the credentials a URL in it can carry: the message is logged
+    /// and reported in the embedding's status. It is redacted as a whole source, so a secret
+    /// with a space in it goes too.
     #[snafu(display(
-        "An unsupported model source was specified in the 'from' parameter: '{from}'. Specify a valid source, like 'openai', and try again. For details, visit: https://spiceai.org/docs/components/embeddings"
+        "An unsupported model source was specified in the 'from' parameter: '{}'. Specify a valid source, like 'openai', and try again. For details, visit: https://spiceai.org/docs/components/embeddings",
+        redact::redact_source_credentials(from)
     ))]
     UnknownModelSource { from: String },
 
@@ -147,6 +152,26 @@ pub enum Error {
     UnsupportedEmbeddingInput { model: String, message: String },
 }
 
+impl Error {
+    /// Returns `true` when the error is a mistake in the model's Spicepod configuration, which no
+    /// retry can clear. A refusal or failure of the provider is not one.
+    #[must_use]
+    pub fn is_configuration_error(&self) -> bool {
+        matches!(
+            self,
+            Self::UnknownModelSource { .. }
+                | Self::ModelNotProvided { .. }
+                | Self::MissingParamError { .. }
+                | Self::InvalidParamError { .. }
+                | Self::InvalidPoolingMode { .. }
+                | Self::InvalidOpenAITier { .. }
+                | Self::LocalModelPathDoesNotExist { .. }
+                | Self::UnsupportedTaskForModel { .. }
+                | Self::RevisionPinningUnsupported { .. }
+        )
+    }
+}
+
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
 /// Convert the float-vector representation to the desired format.
@@ -163,7 +188,7 @@ pub fn encode_embedding(format: &EncodingFormat, array: Vec<f32>) -> EmbeddingVe
 
 #[async_trait]
 pub trait Embed: Debug + Sync + Send {
-    async fn embed(&self, input: EmbeddingInput) -> Result<Vec<Vec<f32>>>;
+    async fn embed(&self, input: EmbeddingInput) -> Result<Arc<Vec<Vec<f32>>>>;
 
     fn cache(&self) -> Option<Arc<dyn CacheProvider<CachedEmbeddingResult> + Send + Sync>> {
         None
@@ -185,12 +210,14 @@ pub trait Embed: Debug + Sync + Send {
         }
     }
 
-    async fn get_cached_embed(&self, key: CacheKey<'_>) -> Option<CachedEmbeddingResult> {
+    async fn get_cached_embed(&self, key: CacheKey<'_>) -> Option<Arc<CachedEmbeddingResult>> {
         if let Some(embeddings_cache) = self.cache()
             && let Some(cached) = embeddings_cache
                 .get_raw_key(&key.as_raw_key(embeddings_cache.hasher()).as_u64())
                 .await
         {
+            // Return the shared `Arc` so hit paths can `Arc::clone` the inner
+            // payload without deep-cloning while the cache still holds a ref.
             return Some(cached);
         }
 
@@ -211,7 +238,7 @@ pub trait Embed: Debug + Sync + Send {
     /// # Errors
     ///
     /// Returns whatever [`Self::embed`] returns.
-    fn embed_sync(&self, input: EmbeddingInput) -> Result<Vec<Vec<f32>>> {
+    fn embed_sync(&self, input: EmbeddingInput) -> Result<Arc<Vec<Vec<f32>>>> {
         task::block_in_place(move || Handle::current().block_on(self.embed(input)))
     }
 
@@ -255,14 +282,20 @@ pub trait Embed: Debug + Sync + Send {
     /// An OpenAI-compatible interface for the embedding trait. If not implemented, the default
     /// implementation will be constructed based on the trait's [`embed`] method.
     #[expect(clippy::cast_possible_truncation)]
-    async fn embed_request(&self, req: CreateEmbeddingRequest) -> Result<CreateEmbeddingResponse> {
+    async fn embed_request(
+        &self,
+        req: CreateEmbeddingRequest,
+    ) -> Result<Arc<CreateEmbeddingResponse>> {
         let format = req.encoding_format.unwrap_or_default();
         let result = self.embed(req.input).await?;
 
-        Ok(CreateEmbeddingResponse {
+        Ok(Arc::new(CreateEmbeddingResponse {
             object: "list".to_string(),
             model: req.model.clone(),
-            data: result
+            // `unwrap_or_clone` so an uncached result, which owns its `Arc`
+            // alone, moves its vectors here instead of copying every one of
+            // them; a result shared with the cache still clones.
+            data: Arc::unwrap_or_clone(result)
                 .into_iter()
                 .enumerate()
                 .map(|(i, emb)| Embedding {
@@ -275,6 +308,64 @@ pub trait Embed: Debug + Sync + Send {
                 prompt_tokens: 0,
                 total_tokens: 0,
             },
-        })
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Error;
+
+    /// The message is logged and reported in the embedding's status, so a credential in the
+    /// URL an embedding's `from` names stays out of it, and the rest of the source stays in.
+    #[test]
+    fn unknown_model_source_message_leaves_out_url_credentials() {
+        let error = Error::UnknownModelSource {
+            from: "https://alice:hunter2@models.example.com/v1?api_key=abc123&region=us"
+                .to_string(),
+        };
+        assert_eq!(
+            error.to_string(),
+            "An unsupported model source was specified in the 'from' parameter: 'https://models.example.com/v1?api_key=***&region=us'. Specify a valid source, like 'openai', and try again. For details, visit: https://spiceai.org/docs/components/embeddings"
+        );
+    }
+
+    /// `from` is a whole source, so the URL in it runs to its end: a password, token or
+    /// query value with a space in it stays out of the message, after a connector prefix
+    /// too.
+    #[test]
+    fn unknown_model_source_message_leaves_out_credentials_with_spaces() {
+        let cases = [
+            (
+                "openai:https://alice:MY PASSWORD@models.example.invalid/v1",
+                "openai:https://models.example.invalid/v1",
+            ),
+            (
+                "custom:https://models.example.invalid/v1?api_key=MY KEY&region=us",
+                "custom:https://models.example.invalid/v1?api_key=***&region=us",
+            ),
+            (
+                "https://MY TOKEN@models.example.invalid/v1",
+                "https://models.example.invalid/v1",
+            ),
+        ];
+        let messages: Vec<String> = cases
+            .iter()
+            .map(|(from, _)| {
+                Error::UnknownModelSource {
+                    from: (*from).to_string(),
+                }
+                .to_string()
+            })
+            .collect();
+        let expected: Vec<String> = cases
+            .iter()
+            .map(|(_, shown)| {
+                format!(
+                    "An unsupported model source was specified in the 'from' parameter: '{shown}'. Specify a valid source, like 'openai', and try again. For details, visit: https://spiceai.org/docs/components/embeddings"
+                )
+            })
+            .collect();
+        assert_eq!(messages, expected);
     }
 }

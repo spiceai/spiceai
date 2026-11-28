@@ -18,7 +18,7 @@ limitations under the License.
 
 //! Tests covering retention filter application at write time.
 
-mod common;
+use crate::common;
 
 use arrow::array::{Array, Int64Array, RecordBatch, TimestampMicrosecondArray, UInt64Array};
 
@@ -26,7 +26,7 @@ use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
 
 use cayenne::metadata::CreateTableOptions;
 
-use cayenne::{CayenneTableProvider, CayenneTableProviderBuilder, MetadataCatalog};
+use cayenne::MetadataCatalog;
 
 use common::TestFixture;
 
@@ -34,22 +34,19 @@ use datafusion::datasource::TableProvider;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 
 use datafusion::prelude::*;
-use datafusion_common::DataFusionError;
+use datafusion_common::{DFSchema, DataFusionError};
 
 use std::sync::Arc;
 
-test_with_backends!(test_retention_filters_apply_on_insert_impl);
-test_with_backends!(test_retention_filters_skip_when_no_matches_impl);
-test_with_backends!(test_time_retention_filter_scan_expiry_impl);
-test_with_backends!(test_time_retention_with_user_filter_impl);
-test_with_backends!(test_time_retention_cdc_stages_before_finalize_impl);
+test_on_data_store!(test_retention_filters_apply_on_insert_impl);
+test_on_data_store!(test_retention_filters_skip_when_no_matches_impl);
+test_on_data_store!(test_time_retention_filter_scan_expiry_impl);
+test_on_data_store!(test_time_retention_with_user_filter_impl);
+test_on_data_store!(test_time_retention_cdc_stages_before_finalize_impl);
 
 async fn test_retention_filters_apply_on_insert_impl(
     fixture: TestFixture,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let table_dir = fixture.data_path.join("retention_apply");
-    std::fs::create_dir_all(&table_dir)?;
-
     let schema = Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int64, false),
         Field::new("value", DataType::Int64, false),
@@ -60,7 +57,7 @@ async fn test_retention_filters_apply_on_insert_impl(
         schema: Arc::clone(&schema),
         primary_key: vec![],
         on_conflict: None,
-        base_path: table_dir.to_string_lossy().to_string(),
+        base_path: fixture.data_store.base_path("retention_apply"),
         partition_column: None,
         vortex_config: cayenne::metadata::VortexConfig::default(),
     };
@@ -69,13 +66,12 @@ async fn test_retention_filters_apply_on_insert_impl(
     let catalog_arc = Arc::clone(&fixture.catalog) as Arc<dyn MetadataCatalog>;
     let ctx = SessionContext::new();
     let table_provider = Arc::new(
-        CayenneTableProvider::create_table_with_retention(
-            catalog_arc,
-            table_options,
-            vec![retention_expr],
-            ctx.runtime_env(),
-        )
-        .await?,
+        fixture
+            .data_store
+            .create_with(catalog_arc, ctx.runtime_env(), table_options, |builder| {
+                builder.with_retention_filters(vec![retention_expr])
+            })
+            .await?,
     );
 
     // Insert rows with values 1..=5; retention should mark rows with value < 3 as deleted.
@@ -111,8 +107,8 @@ async fn test_retention_filters_apply_on_insert_impl(
         "Expected two rows to be marked as deleted"
     );
 
-    let file = std::fs::File::open(&delete_file.path)?;
-    let reader = arrow::ipc::reader::FileReader::try_new(file, None)?;
+    let file = fixture.data_store.read(&delete_file.path).await?;
+    let reader = arrow::ipc::reader::FileReader::try_new(std::io::Cursor::new(file), None)?;
     let mut deleted_row_ids = Vec::new();
     for batch in reader {
         let batch = batch?;
@@ -159,9 +155,6 @@ async fn test_retention_filters_apply_on_insert_impl(
 async fn test_retention_filters_skip_when_no_matches_impl(
     fixture: TestFixture,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let table_dir = fixture.data_path.join("retention_skip");
-    std::fs::create_dir_all(&table_dir)?;
-
     let schema = Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int64, false),
         Field::new("value", DataType::Int64, false),
@@ -172,7 +165,7 @@ async fn test_retention_filters_skip_when_no_matches_impl(
         schema: Arc::clone(&schema),
         primary_key: vec![],
         on_conflict: None,
-        base_path: table_dir.to_string_lossy().to_string(),
+        base_path: fixture.data_store.base_path("retention_skip"),
         partition_column: None,
         vortex_config: cayenne::metadata::VortexConfig::default(),
     };
@@ -180,13 +173,12 @@ async fn test_retention_filters_skip_when_no_matches_impl(
     let retention_expr = col("value").lt(lit(0i64));
     let catalog_arc = Arc::clone(&fixture.catalog) as Arc<dyn MetadataCatalog>;
     let ctx = SessionContext::new();
-    let table_provider = CayenneTableProvider::create_table_with_retention(
-        catalog_arc,
-        table_options,
-        vec![retention_expr],
-        ctx.runtime_env(),
-    )
-    .await?;
+    let table_provider = fixture
+        .data_store
+        .create_with(catalog_arc, ctx.runtime_env(), table_options, |builder| {
+            builder.with_retention_filters(vec![retention_expr])
+        })
+        .await?;
 
     // Insert rows that do not match the retention predicate.
     let batch = RecordBatch::try_new(
@@ -215,9 +207,6 @@ async fn test_retention_filters_skip_when_no_matches_impl(
 async fn test_time_retention_cdc_stages_before_finalize_impl(
     fixture: TestFixture,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let table_dir = fixture.data_path.join("time_retention_cdc");
-    std::fs::create_dir_all(&table_dir)?;
-
     let schema = Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int64, false),
         Field::new(
@@ -232,7 +221,7 @@ async fn test_time_retention_cdc_stages_before_finalize_impl(
         schema: Arc::clone(&schema),
         primary_key: vec![],
         on_conflict: None,
-        base_path: table_dir.to_string_lossy().to_string(),
+        base_path: fixture.data_store.base_path("time_retention_cdc"),
         partition_column: None,
         vortex_config: cayenne::metadata::VortexConfig {
             inline_max_rows: 0,
@@ -247,9 +236,11 @@ async fn test_time_retention_cdc_stages_before_finalize_impl(
     let catalog_arc = Arc::clone(&fixture.catalog) as Arc<dyn MetadataCatalog>;
     let ctx = SessionContext::new();
     let table_provider = Arc::new(
-        CayenneTableProviderBuilder::new(catalog_arc, ctx.runtime_env())
-            .with_time_retention_filter_builder(retention_builder)
-            .create(table_options)
+        fixture
+            .data_store
+            .create_with(catalog_arc, ctx.runtime_env(), table_options, |builder| {
+                builder.with_time_retention_filter_builder(retention_builder)
+            })
             .await?,
     );
 
@@ -307,9 +298,6 @@ async fn test_time_retention_cdc_stages_before_finalize_impl(
 async fn test_time_retention_filter_scan_expiry_impl(
     fixture: TestFixture,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let table_dir = fixture.data_path.join("time_retention");
-    std::fs::create_dir_all(&table_dir)?;
-
     let schema = Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int64, false),
         Field::new(
@@ -324,7 +312,7 @@ async fn test_time_retention_filter_scan_expiry_impl(
         schema: Arc::clone(&schema),
         primary_key: vec![],
         on_conflict: None,
-        base_path: table_dir.to_string_lossy().to_string(),
+        base_path: fixture.data_store.base_path("time_retention"),
         partition_column: None,
         vortex_config: cayenne::metadata::VortexConfig::default(),
     };
@@ -335,9 +323,11 @@ async fn test_time_retention_filter_scan_expiry_impl(
     let catalog_arc = Arc::clone(&fixture.catalog) as Arc<dyn MetadataCatalog>;
     let ctx = SessionContext::new();
     let table_provider = Arc::new(
-        CayenneTableProviderBuilder::new(catalog_arc, ctx.runtime_env())
-            .with_time_retention_filter_builder(retention_builder)
-            .create(table_options)
+        fixture
+            .data_store
+            .create_with(catalog_arc, ctx.runtime_env(), table_options, |builder| {
+                builder.with_time_retention_filter_builder(retention_builder)
+            })
             .await?,
     );
 
@@ -432,9 +422,6 @@ async fn test_time_retention_filter_scan_expiry_impl(
 async fn test_time_retention_with_user_filter_impl(
     fixture: TestFixture,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let table_dir = fixture.data_path.join("retention_user_filter");
-    std::fs::create_dir_all(&table_dir)?;
-
     let schema = Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int64, false),
         Field::new(
@@ -449,7 +436,7 @@ async fn test_time_retention_with_user_filter_impl(
         schema: Arc::clone(&schema),
         primary_key: vec![],
         on_conflict: None,
-        base_path: table_dir.to_string_lossy().to_string(),
+        base_path: fixture.data_store.base_path("retention_user_filter"),
         partition_column: None,
         vortex_config: cayenne::metadata::VortexConfig::default(),
     };
@@ -461,9 +448,11 @@ async fn test_time_retention_with_user_filter_impl(
     let catalog_arc = Arc::clone(&fixture.catalog) as Arc<dyn MetadataCatalog>;
     let ctx = SessionContext::new();
     let table_provider = Arc::new(
-        CayenneTableProviderBuilder::new(catalog_arc, ctx.runtime_env())
-            .with_time_retention_filter_builder(retention_builder)
-            .create(table_options)
+        fixture
+            .data_store
+            .create_with(catalog_arc, ctx.runtime_env(), table_options, |builder| {
+                builder.with_time_retention_filter_builder(retention_builder)
+            })
             .await?,
     );
 
@@ -646,9 +635,6 @@ async fn test_time_retention_with_user_filter_impl(
 async fn test_time_retention_keeps_null_timestamps_impl(
     fixture: TestFixture,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let table_dir = fixture.data_path.join("time_retention_null");
-    std::fs::create_dir_all(&table_dir)?;
-
     // `event_time` is NULLABLE (true) so a NULL timestamp can be inserted.
     let schema = Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int64, false),
@@ -664,7 +650,7 @@ async fn test_time_retention_keeps_null_timestamps_impl(
         schema: Arc::clone(&schema),
         primary_key: vec![],
         on_conflict: None,
-        base_path: table_dir.to_string_lossy().to_string(),
+        base_path: fixture.data_store.base_path("time_retention_null"),
         partition_column: None,
         vortex_config: cayenne::metadata::VortexConfig::default(),
     };
@@ -679,9 +665,11 @@ async fn test_time_retention_keeps_null_timestamps_impl(
     let catalog_arc = Arc::clone(&fixture.catalog) as Arc<dyn MetadataCatalog>;
     let ctx = SessionContext::new();
     let table_provider = Arc::new(
-        CayenneTableProviderBuilder::new(catalog_arc, ctx.runtime_env())
-            .with_time_retention_filter_builder(retention_builder)
-            .create(table_options)
+        fixture
+            .data_store
+            .create_with(catalog_arc, ctx.runtime_env(), table_options, |builder| {
+                builder.with_time_retention_filter_builder(retention_builder)
+            })
             .await?,
     );
 
@@ -737,4 +725,139 @@ async fn test_time_retention_keeps_null_timestamps_impl(
     Ok(())
 }
 
-test_with_backends!(test_time_retention_keeps_null_timestamps_impl);
+test_on_data_store!(test_time_retention_keeps_null_timestamps_impl);
+
+/// Parse a `retention_sql` predicate containing `now()`, matching the
+/// expression stored on the table at open (not folded).
+fn parse_now_retention_filter(
+    schema: &Schema,
+    sql: &str,
+) -> Result<Expr, Box<dyn std::error::Error>> {
+    let ctx = SessionContext::new();
+    let df_schema = DFSchema::try_from(schema.clone())?;
+    Ok(ctx.parse_sql_expr(sql, &df_schema)?)
+}
+
+/// Collect sorted `id` values from `table_name`.
+async fn query_ids(
+    runtime_env: Arc<datafusion::execution::runtime_env::RuntimeEnv>,
+    provider: Arc<dyn TableProvider>,
+    table_name: &str,
+) -> Result<Vec<i64>, Box<dyn std::error::Error>> {
+    let ctx = SessionContext::new_with_config_rt(SessionConfig::new(), runtime_env);
+    ctx.register_table(table_name, provider)?;
+    let df = ctx
+        .sql(&format!("SELECT id FROM {table_name} ORDER BY id"))
+        .await?;
+    let batches = df.collect().await?;
+    let mut ids = Vec::new();
+    for batch in &batches {
+        let col = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("id column");
+        for i in 0..col.len() {
+            ids.push(col.value(i));
+        }
+    }
+    Ok(ids)
+}
+
+/// Stored `now()` retention filter must evict expired rows on the post-write
+/// pass without invoking `NowFunc` (`invoke should not be called on a
+/// simplified now() function`).
+async fn now_retention_sql_deletes_expired_impl(
+    fixture: TestFixture,
+    table_name: &str,
+    primary_key: Vec<String>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new(
+            "arrival_time",
+            DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+            false,
+        ),
+    ]));
+
+    let retention_expr =
+        parse_now_retention_filter(&schema, "arrival_time < now() - INTERVAL '1 hour'")?;
+
+    let table_options = CreateTableOptions {
+        table_name: table_name.to_string(),
+        schema: Arc::clone(&schema),
+        primary_key,
+        on_conflict: None,
+        base_path: fixture.data_store.base_path(table_name),
+        partition_column: None,
+        vortex_config: cayenne::metadata::VortexConfig {
+            inline_max_rows: 0,
+            compaction_background_interval_ms: 0,
+            ..Default::default()
+        },
+    };
+
+    let catalog_arc = Arc::clone(&fixture.catalog) as Arc<dyn MetadataCatalog>;
+    let ctx = SessionContext::new();
+    let table_provider = Arc::new(
+        fixture
+            .data_store
+            .create_with(catalog_arc, ctx.runtime_env(), table_options, |builder| {
+                builder.with_retention_filters(vec![retention_expr])
+            })
+            .await?,
+    );
+
+    let now_us = chrono::Utc::now().timestamp_micros();
+    let old_us = now_us - 7_200_000_000; // 2h ago — past the 1h cutoff
+    for (id, ts) in [(1i64, old_us), (2i64, now_us)] {
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(vec![id])),
+                Arc::new(TimestampMicrosecondArray::from(vec![ts]).with_timezone("UTC")),
+            ],
+        )?;
+        let inserted = common::insert_batch(table_provider.as_ref(), batch).await?;
+        assert_eq!(inserted, 1, "Should insert 1 row for id={id}");
+    }
+
+    table_provider
+        .flush_pending_maintenance()
+        .await
+        .map_err(|err| {
+            format!("flush_pending_maintenance failed applying now() retention filter: {err}")
+        })?;
+
+    let ids = query_ids(
+        ctx.runtime_env(),
+        Arc::clone(&table_provider) as Arc<dyn TableProvider>,
+        table_name,
+    )
+    .await?;
+    assert_eq!(
+        ids,
+        vec![2],
+        "now() retention should delete the 2h-old row and keep the fresh row"
+    );
+
+    Ok(())
+}
+
+/// No-PK (position-based) path: `build_vortex_filter`.
+async fn test_now_retention_sql_deletes_expired_no_pk_impl(
+    fixture: TestFixture,
+) -> Result<(), Box<dyn std::error::Error>> {
+    now_retention_sql_deletes_expired_impl(fixture, "now_ret_no_pk", vec![]).await
+}
+
+/// Int64 PK path: `build_physical_filters` (CDC / Saffron).
+async fn test_now_retention_sql_deletes_expired_pk_impl(
+    fixture: TestFixture,
+) -> Result<(), Box<dyn std::error::Error>> {
+    now_retention_sql_deletes_expired_impl(fixture, "now_ret_pk", vec!["id".to_string()]).await
+}
+
+test_on_data_store!(test_now_retention_sql_deletes_expired_no_pk_impl);
+test_on_data_store!(test_now_retention_sql_deletes_expired_pk_impl);

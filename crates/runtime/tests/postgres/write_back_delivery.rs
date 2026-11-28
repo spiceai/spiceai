@@ -15,26 +15,26 @@ limitations under the License.
 */
 
 #![allow(clippy::expect_used)]
-//! Integration tests for what durable write-back *delivers* to a `PostgreSQL`
-//! source, driven through a full `Runtime`.
+//! Integration tests for durable write-back against a `PostgreSQL` source,
+//! driven through a full `Runtime`: what a delivery leaves in the source, and
+//! what the echo of that delivery must not put back into the accelerator.
 //!
-//! These sit beside the echo-suppression suite and deliberately do not repeat
-//! it: the question here is not whether an echo is dropped but whether the row
-//! the source ends up holding is the row the accelerator committed. An
-//! upsert-keyed CDC apply makes a leaked echo largely idempotent for a plain
-//! value overwrite, so a row-count or sum assertion cannot itself distinguish
-//! "echo dropped" from "echo re-applied" — that guarantee is the
-//! echo-suppression suite's job (`replication_write_back_echo.rs`), not this
-//! file's.
+//! A write-back dataset accepts a write only **inside** a Cayenne transaction.
+//! The write stages, and its commit marks the dirty keys that the delivery
+//! worker reconciles through the connector-owned deliverer — which stamps the
+//! delivery with its `xid8` and registers it before committing, so the pump can
+//! recognize and drop the echo. A write **outside** a transaction is refused,
+//! because nothing would record it for delivery.
 //!
-//! The trigger-rewrite test below uses a WAL-ordering barrier to make its
-//! assertion deterministic rather than time-based: once a local write has
-//! demonstrably reached the source, an *external* sentinel row is written
-//! directly to the source, and the test waits for that sentinel to appear in
-//! the accelerator. Logical replication is delivered in commit order, so a
-//! visible sentinel proves the pump has already processed every earlier
-//! transaction — including the echo of our own delivery. Only then is the
-//! table asserted.
+//! Two devices make a delivery's outcome readable, and the tests that observe
+//! one share them (the refusal test observes no delivery and uses neither): a source-side trigger that rewrites the delivered row so the
+//! source's copy differs from the committed one ([`create_bumping_table`]), and
+//! a sentinel row that orders the assertions behind the pump
+//! ([`wait_for_sentinel`]).
+//!
+//! The last test is the exception: it asserts a *read* path, because the query
+//! shape it pins only comes up on a durable-write-back dataset and so needs this
+//! file's fixture.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -43,18 +43,21 @@ use std::time::{Duration, Instant};
 
 use anyhow::anyhow;
 use app::AppBuilder;
+use datafusion::assert_batches_eq;
 use runtime::Runtime;
+use runtime::status::ComponentStatus;
 use secrecy::ExposeSecret;
 use spicepod::acceleration::{Acceleration, Mode, OnConflictBehavior, RefreshMode, WriteMode};
 use spicepod::component::dataset::replication::Replication;
 use spicepod::component::{access::AccessMode, dataset::Dataset};
 use spicepod::param::Params;
 use tokio::time::sleep;
-use tokio_postgres::{Client, NoTls};
+use tokio_postgres::Client;
 
+use crate::cayenne::transaction::{describe, run_txn};
 use crate::postgres::common;
 use crate::utils::{
-    register_test_connectors, run_query, runtime_ready_check, test_request_context,
+    register_test_connectors, run_query, runtime_ready_check, test_request_context, wait_until_true,
 };
 use crate::{configure_test_datafusion, init_tracing};
 
@@ -67,18 +70,10 @@ const POLL_INTERVAL: Duration = Duration::from_millis(250);
 
 // ── source helpers ──────────────────────────────────────────────────────────
 
+/// A client on the source, from the published port of the
+/// container.
 async fn connect(port: usize) -> Result<Client, anyhow::Error> {
-    let mut cfg = tokio_postgres::Config::new();
-    cfg.host("localhost")
-        .port(u16::try_from(port)?)
-        .user("postgres")
-        .password(common::PG_PASSWORD)
-        .dbname("postgres");
-    let (client, connection) = cfg.connect(NoTls).await?;
-    tokio::spawn(async move {
-        let _: Result<(), tokio_postgres::Error> = connection.await;
-    });
-    Ok(client)
+    common::connect(u16::try_from(port)?).await
 }
 
 async fn exec(client: &Client, sql: &str) -> Result<(), anyhow::Error> {
@@ -218,9 +213,6 @@ fn cdc_dataset(
         mode: Mode::File,
         refresh_mode: Some(RefreshMode::Changes),
         primary_key: Some("id".to_string()),
-        on_conflict: [("id".to_string(), OnConflictBehavior::Upsert)]
-            .into_iter()
-            .collect(),
         write_mode,
         params: Some(Params::from_string_map(accel_params)),
         ..Acceleration::default()
@@ -268,109 +260,189 @@ fn tracing_filter() -> &'static str {
      data_components::postgres_replication=debug,info"
 }
 
-// ── a source-side trigger inside the delivery transaction ───────────────────
+// ── the trigger fixture and the waits the tests share ───────────────────────
 
-/// A source-side trigger that rewrites the delivered row converges: the
-/// accelerator ends up holding the trigger's value, not the one it committed.
+/// The offset the source-side trigger stamps onto every `n`, so the row the
+/// source stores is never the row Spice committed. Without that difference an
+/// echo is unobservable: re-applying a row by primary key over the identical row
+/// changes nothing.
+const TRIGGER_BUMP: i64 = 1000;
+
+/// The `n` every sentinel row carries. Bound once because a sentinel's `INSERT`
+/// and the `TRIGGER_BUMP + n` the accelerator is then waited on for are written
+/// at separate call sites: a mismatch between them does not fail an assertion,
+/// it burns the whole [`PROPAGATION_TIMEOUT`] and reports as a stall.
+const SENTINEL_N: i64 = 7;
+
+/// Create `public.{table}` holding `(1, 10)`, then a `BEFORE INSERT OR UPDATE`
+/// trigger that raises `n` by [`TRIGGER_BUMP`] once.
 ///
-/// This is worth pinning because the obvious prediction is the opposite. The
-/// trigger fires *inside* the delivery transaction, so the rewritten row is
-/// written under the delivery's own transaction id — exactly what echo
-/// suppression discards — which would leave the accelerator on its own value
-/// forever. Measured, that is not what happens: the rewrite reaches the
-/// accelerator and the two sides agree on the source's value.
+/// Guarded on `n < TRIGGER_BUMP` so the rewrite is idempotent, which it has to
+/// be for the delivered value to be a stable oracle. The deliverer issues
+/// `INSERT ... ON CONFLICT DO UPDATE`, which fires the `BEFORE INSERT`
+/// trigger on the proposed row and then, when the row already exists, the
+/// `BEFORE UPDATE` trigger on the result. An unguarded `n := n + TRIGGER_BUMP`
+/// would stamp `n + 2 * TRIGGER_BUMP` on every delivery of an existing key, and
+/// the worker replays a whole pass on any error, so a retried delivery would
+/// leave the source on a value no wait here expects.
 ///
-/// The assertion is a bounded wait rather than an instantaneous read, so it
-/// states the outcome without depending on whether the rewrite arrives as a
-/// suppressed-then-refreshed value or an applied one. If suppression ever did
-/// keep the rewrite out, this wait would time out and say so.
+/// The seed row is written before the trigger exists, so the bootstrap snapshot
+/// carries the plain value and only rows written afterwards are rewritten.
+async fn create_bumping_table(source: &Client, table: &str) -> Result<(), anyhow::Error> {
+    exec(
+        source,
+        &format!("CREATE TABLE public.{table} (id int PRIMARY KEY, n int NOT NULL)"),
+    )
+    .await?;
+    exec(
+        source,
+        &format!("INSERT INTO public.{table} VALUES (1, 10)"),
+    )
+    .await?;
+    exec(
+        source,
+        &format!(
+            "CREATE FUNCTION bump_{table}() RETURNS trigger AS $$
+             BEGIN
+               IF NEW.n < {TRIGGER_BUMP} THEN NEW.n := NEW.n + {TRIGGER_BUMP}; END IF;
+               RETURN NEW;
+             END;
+             $$ LANGUAGE plpgsql"
+        ),
+    )
+    .await?;
+    exec(
+        source,
+        &format!(
+            "CREATE TRIGGER bump_{table}_trigger BEFORE INSERT OR UPDATE
+             ON public.{table} FOR EACH ROW EXECUTE FUNCTION bump_{table}()"
+        ),
+    )
+    .await?;
+    Ok(())
+}
+
+/// Wait for one dataset to report `Ready`, for a test whose runtime also holds a
+/// dataset that is refused on purpose and so never passes `runtime_ready_check`.
+async fn wait_for_ready(rt: &Arc<Runtime>, table: &str) -> Result<(), anyhow::Error> {
+    let name = datafusion::common::TableReference::from(table);
+    let ready = wait_until_true(PROPAGATION_TIMEOUT, || async {
+        matches!(
+            rt.status().get_dataset_statuses().get(&name),
+            Some(ComponentStatus::Ready)
+        )
+    })
+    .await;
+    let status = rt.status().get_dataset_statuses().get(&name).cloned();
+    anyhow::ensure!(ready, "{table} should load, got {status:?}");
+    Ok(())
+}
+
+/// Wait for the dataset's bootstrap snapshot — the one seed row.
+///
+/// Waits for `Ready` first: before that the query fails with "Acceleration not
+/// ready", and `wait_for` returns a failed probe instead of retrying it.
+async fn wait_for_bootstrap(rt: &Arc<Runtime>, table: &str) -> Result<(), anyhow::Error> {
+    wait_for_ready(rt, table).await?;
+    let sql = format!("SELECT count(*) FROM {table}");
+    wait_for("the bootstrap snapshot", Some(1), || accel_scalar(rt, &sql)).await
+}
+
+/// Wait for the source to hold the trigger's rewrite of `n` at `id`, which is
+/// what says a delivery of that row reached the source and committed there.
+async fn wait_for_delivery(
+    source: &Client,
+    table: &str,
+    id: i64,
+    n: i64,
+) -> Result<(), anyhow::Error> {
+    let sql = format!("SELECT n FROM public.{table} WHERE id = {id}");
+    wait_for(
+        "the delivered row at the source",
+        Some(TRIGGER_BUMP + n),
+        || source_value(source, &sql),
+    )
+    .await
+}
+
+/// Wait for a sentinel row to reach the accelerator, carrying the trigger's
+/// rewrite of [`SENTINEL_N`].
+///
+/// This is the barrier the echo assertions depend on, and the foreign-writer
+/// control at the same time. The sentinel is written directly to the source
+/// after a delivery has demonstrably committed there, so it commits later in the
+/// WAL; logical replication is delivered in commit order, so the sentinel
+/// becoming visible proves the pump has already processed the delivery's echo.
+/// Its own value must survive, since Spice did not issue it.
+async fn wait_for_sentinel(
+    rt: &Arc<Runtime>,
+    table: &str,
+    sentinel_id: i64,
+) -> Result<(), anyhow::Error> {
+    let sql = format!("SELECT n FROM {table} WHERE id = {sentinel_id}");
+    wait_for(
+        "the sentinel in the accelerator",
+        Some(TRIGGER_BUMP + SENTINEL_N),
+        || accel_scalar(rt, &sql),
+    )
+    .await
+}
+
+// ── a write outside a transaction ───────────────────────────────────────────
+
+/// A write-back dataset refuses a write that is not in a transaction.
+///
+/// Only a transaction records the write durably for delivery: it stages to the
+/// accelerator, publishes atomically at `COMMIT`, and writes the dirty-key
+/// markers in that same commit, which is the only record the delivery worker can
+/// reconcile to the source. Without one nothing records that the source owes the
+/// write, so it is refused before it reaches the accelerator rather than
+/// accepted under a durability guarantee that would not hold.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_source_trigger_rewrite_reaches_the_accelerator() -> Result<(), anyhow::Error> {
+async fn a_write_outside_a_transaction_is_refused() -> Result<(), anyhow::Error> {
     let _tracing = init_tracing(Some(tracing_filter()));
 
     test_request_context()
         .scope(async {
-            let port = common::get_random_port()?;
-            let _container = common::start_postgres_docker_container_with_logical_wal(port).await?;
+            let container = common::start_postgres_docker_container_with_logical_wal().await?;
+            let port = usize::from(container.host_port(5432)?);
             let source = connect(port).await?;
+            // A plain table: the statement is refused before it reaches the
+            // source, so there is nothing here for a trigger to observe. The seed
+            // row is what `wait_for_bootstrap` waits for.
             exec(
                 &source,
-                "CREATE TABLE public.wb_trigger (id int PRIMARY KEY, amount int NOT NULL)",
+                "CREATE TABLE public.wb_plain_write (id int PRIMARY KEY, n int NOT NULL)",
             )
             .await?;
-            // Seeded before the trigger exists, so the bootstrap snapshot is the
-            // plain value and only delivered rows are rewritten.
-            exec(&source, "INSERT INTO public.wb_trigger VALUES (1, 10)").await?;
-            // Doubling makes a rewrite unmistakable rather than a plausible
-            // off-by-one.
-            exec(
-                &source,
-                "CREATE FUNCTION double_amount() RETURNS trigger AS $$
-                 BEGIN NEW.amount := NEW.amount * 2; RETURN NEW; END;
-                 $$ LANGUAGE plpgsql",
-            )
-            .await?;
-            exec(
-                &source,
-                "CREATE TRIGGER double_amount_trigger BEFORE INSERT OR UPDATE
-                 ON public.wb_trigger FOR EACH ROW EXECUTE FUNCTION double_amount()",
-            )
-            .await?;
+            exec(&source, "INSERT INTO public.wb_plain_write VALUES (1, 10)").await?;
 
             let accel = tempfile::tempdir()?;
             let rt = build_runtime(
-                "write_back_source_trigger",
+                "write_back_plain_write",
                 vec![write_back_dataset(
                     port,
-                    "wb_trigger",
-                    "spice_wb_trigger_slot",
+                    "wb_plain_write",
+                    "spice_wb_plain_write_slot",
                     accel.path(),
                 )],
             )
             .await?;
-            wait_for("the bootstrap snapshot", Some(1), || {
-                accel_scalar(&rt, "SELECT count(*) FROM wb_trigger")
-            })
-            .await?;
+            wait_for_bootstrap(&rt, "wb_plain_write").await?;
 
-            // Spice commits 50. The trigger stores 100.
-            run_query(&rt, "INSERT INTO wb_trigger (id, amount) VALUES (2, 50)").await?;
-            wait_for("the trigger's rewrite at the source", Some(100), || {
-                source_value(&source, "SELECT amount FROM public.wb_trigger WHERE id = 2")
-            })
-            .await?;
+            let error = run_query(&rt, "INSERT INTO wb_plain_write (id, n) VALUES (2, 50)")
+                .await
+                .expect_err("a write-back dataset must refuse a write outside a transaction");
+            let message = error.to_string();
+            assert!(
+                message.contains("write_back") && message.contains("transaction"),
+                "the refusal must name the mode and what is required: {message}"
+            );
 
-            // Barrier: the sentinel is an external transaction, so it is not
-            // suppressed. Its own value is doubled by the trigger too, which is
-            // why the barrier waits on the row's presence and not its value.
-            exec(&source, "INSERT INTO public.wb_trigger VALUES (100, 7)").await?;
-            wait_for("the sentinel", Some(1), || {
-                accel_scalar(&rt, "SELECT count(*) FROM wb_trigger WHERE id = 100")
-            })
-            .await?;
-
-            // The trigger's rewrite reaches the accelerator: both sides end up on
-            // the source's value, not the one Spice committed.
-            wait_for(
-                "the trigger's rewrite in the accelerator",
-                Some(100),
-                || accel_scalar(&rt, "SELECT amount FROM wb_trigger WHERE id = 2"),
-            )
-            .await?;
-            // The sentinel is an external transaction, so its own rewrite is never
-            // a suppression candidate — it confirms the stream is live rather than
-            // stalled at the row above.
-            assert_accel(
-                &rt,
-                "SELECT amount FROM wb_trigger WHERE id = 100",
-                14,
-                "an external transaction's rewrite reaches the accelerator",
-            )
-            .await?;
             assert_eq!(
-                source_value(&source, "SELECT amount FROM public.wb_trigger WHERE id = 2").await?,
-                Some(100),
-                "the source holds the trigger's value"
+                source_value(&source, "SELECT n FROM public.wb_plain_write WHERE id = 2").await?,
+                None,
+                "and nothing reached the source"
             );
 
             rt.shutdown().await;
@@ -396,8 +468,8 @@ async fn a_plain_cdc_dataset_bootstraps_and_follows_the_source() -> Result<(), a
 
     test_request_context()
         .scope(async {
-            let port = common::get_random_port()?;
-            let _container = common::start_postgres_docker_container_with_logical_wal(port).await?;
+            let container = common::start_postgres_docker_container_with_logical_wal().await?;
+            let port = usize::from(container.host_port(5432)?);
             let source = connect(port).await?;
             exec(
                 &source,
@@ -419,10 +491,7 @@ async fn a_plain_cdc_dataset_bootstraps_and_follows_the_source() -> Result<(), a
             )
             .await?;
 
-            wait_for("the bootstrap snapshot", Some(1), || {
-                accel_scalar(&rt, "SELECT count(*) FROM cdc_plain")
-            })
-            .await?;
+            wait_for_bootstrap(&rt, "cdc_plain").await?;
 
             // A source-side write reaches the accelerator over CDC.
             exec(&source, "INSERT INTO public.cdc_plain VALUES (2, 20)").await?;
@@ -431,6 +500,147 @@ async fn a_plain_cdc_dataset_bootstraps_and_follows_the_source() -> Result<(), a
             })
             .await?;
 
+            rt.shutdown().await;
+            Ok(())
+        })
+        .await
+}
+
+/// Regression test for #14924: `REPLICA IDENTITY FULL` does not give a table a
+/// key. A changes dataset over a table with no primary key fails to load, with
+/// an error that names both fixes. The same table with a declared
+/// `primary_key`, and a table whose own primary key is not declared on the
+/// dataset, both load and follow UPDATE and DELETE.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_changes_dataset_loads_only_with_a_primary_key() -> Result<(), anyhow::Error> {
+    let _tracing = init_tracing(Some(tracing_filter()));
+
+    test_request_context()
+        .scope(async {
+            let container = common::start_postgres_docker_container_with_logical_wal().await?;
+            let port = usize::from(container.host_port(5432)?);
+            let source = connect(port).await?;
+            exec(
+                &source,
+                "CREATE TABLE public.cdc_keyless (k text NOT NULL, v int NOT NULL); \
+                 ALTER TABLE public.cdc_keyless REPLICA IDENTITY FULL; \
+                 INSERT INTO public.cdc_keyless VALUES ('a', 1), ('b', 2); \
+                 CREATE TABLE public.cdc_source_key (id int PRIMARY KEY, v int NOT NULL); \
+                 INSERT INTO public.cdc_source_key VALUES (1, 1), (2, 2)",
+            )
+            .await?;
+
+            let keyless_dir = tempfile::tempdir()?;
+            let mut keyless = cdc_dataset(
+                port,
+                "cdc_keyless",
+                None,
+                keyless_dir.path(),
+                WriteMode::WriteThrough,
+            );
+            let keyed_dir = tempfile::tempdir()?;
+            let mut keyed = cdc_dataset(
+                port,
+                "cdc_keyless",
+                None,
+                keyed_dir.path(),
+                WriteMode::WriteThrough,
+            );
+            keyed.name = "cdc_keyed".to_string();
+            let source_key_dir = tempfile::tempdir()?;
+            let mut source_key = cdc_dataset(
+                port,
+                "cdc_source_key",
+                None,
+                source_key_dir.path(),
+                WriteMode::WriteThrough,
+            );
+            for (dataset, key) in [
+                (&mut keyless, None),
+                (&mut keyed, Some("k")),
+                (&mut source_key, None),
+            ] {
+                let acceleration = dataset
+                    .acceleration
+                    .as_mut()
+                    .ok_or_else(|| anyhow!("cdc_dataset sets an acceleration"))?;
+                acceleration.primary_key = key.map(ToString::to_string);
+                acceleration.on_conflict = key
+                    .map(|key| (key.to_string(), OnConflictBehavior::Upsert))
+                    .into_iter()
+                    .collect();
+            }
+
+            register_test_connectors().await;
+            configure_test_datafusion();
+            let app = AppBuilder::new("cdc_keyless")
+                .with_dataset(keyless)
+                .with_dataset(keyed)
+                .with_dataset(source_key)
+                .build();
+            let rt = Arc::new(Runtime::builder().with_app(app).build().await);
+            // A refused dataset is retried, so loading never finishes.
+            let load = tokio::spawn(Arc::clone(&rt).load_components());
+
+            let name = datafusion::common::TableReference::from("cdc_keyless");
+            let refused = wait_until_true(Duration::from_mins(1), || async {
+                matches!(
+                    rt.status().get_dataset_statuses().get(&name),
+                    Some(ComponentStatus::Error(_))
+                )
+            })
+            .await;
+            let status = rt.status().get_dataset_statuses().get(&name).cloned();
+            anyhow::ensure!(refused, "the keyless dataset should fail to load, got {status:?}");
+            let Some(ComponentStatus::Error(Some(message))) = status else {
+                anyhow::bail!("expected an error message, got {status:?}");
+            };
+            assert_eq!(
+                message,
+                "Not served: waits for its source because it uses `refresh_mode: changes`. \
+                 Cause: Cannot setup the dataset cdc_keyless (postgres) with an invalid configuration. \
+                 Table `public.cdc_keyless` has no primary key, and `refresh_mode: changes` needs \
+                 one to apply UPDATE and DELETE events. Set `acceleration.primary_key` to the \
+                 columns that identify a row. Postgres sends those columns with every change \
+                 only under `REPLICA IDENTITY FULL` (run \
+                 `ALTER TABLE public.cdc_keyless REPLICA IDENTITY FULL;`) or \
+                 `REPLICA IDENTITY USING INDEX` on a unique index over them. \
+                 See: https://spiceai.org/docs/features/cdc/postgres-replication"
+            );
+
+            for table in ["cdc_keyed", "cdc_source_key"] {
+                wait_for_ready(&rt, table).await?;
+                let sum = format!("SELECT sum(v) FROM {table}");
+                wait_for(&format!("the {table} bootstrap"), Some(3), || {
+                    accel_scalar(&rt, &sum)
+                })
+                .await?;
+            }
+            exec(
+                &source,
+                "UPDATE public.cdc_keyless SET v = 10 WHERE k = 'a'; \
+                 DELETE FROM public.cdc_keyless WHERE k = 'b'; \
+                 UPDATE public.cdc_source_key SET v = 10 WHERE id = 1; \
+                 DELETE FROM public.cdc_source_key WHERE id = 2",
+            )
+            .await?;
+            // 10 only once the UPDATE replaced one row and the DELETE removed the other.
+            for table in ["cdc_keyed", "cdc_source_key"] {
+                let sum = format!("SELECT sum(v) FROM {table}");
+                wait_for(&format!("the {table} update and delete"), Some(10), || {
+                    accel_scalar(&rt, &sum)
+                })
+                .await?;
+                assert_accel(
+                    &rt,
+                    &format!("SELECT count(*) FROM {table}"),
+                    1,
+                    "one row remains",
+                )
+                .await?;
+            }
+
+            load.abort();
             rt.shutdown().await;
             Ok(())
         })
@@ -446,8 +656,8 @@ async fn write_back_bootstraps_without_an_explicit_slot() -> Result<(), anyhow::
 
     test_request_context()
         .scope(async {
-            let port = common::get_random_port()?;
-            let _container = common::start_postgres_docker_container_with_logical_wal(port).await?;
+            let container = common::start_postgres_docker_container_with_logical_wal().await?;
+            let port = usize::from(container.host_port(5432)?);
             let source = connect(port).await?;
             exec(
                 &source,
@@ -469,10 +679,476 @@ async fn write_back_bootstraps_without_an_explicit_slot() -> Result<(), anyhow::
             )
             .await?;
 
-            wait_for("the bootstrap snapshot", Some(1), || {
-                accel_scalar(&rt, "SELECT count(*) FROM wb_noslot")
+            wait_for_bootstrap(&rt, "wb_noslot").await?;
+
+            rt.shutdown().await;
+            Ok(())
+        })
+        .await
+}
+
+// ── echo suppression: a transaction's delivery is not re-applied ────────────
+
+/// Commit `(id, n)` into `table` inside a Cayenne transaction.
+///
+/// This is the write shape whose delivery runs through the connector-owned
+/// deliverer: the write stages, the commit marks its dirty key, and the delivery
+/// worker reconciles that key in a source transaction whose `xid8` it registers
+/// before committing. A write outside `BEGIN`…`COMMIT` never marks a key and is
+/// forwarded by the sink instead, registering nothing.
+async fn commit_in_transaction(
+    rt: &Arc<Runtime>,
+    table: &str,
+    id: i64,
+    n: i64,
+) -> Result<(), anyhow::Error> {
+    let sql = format!("BEGIN; INSERT INTO {table} (id, n) VALUES ({id}, {n}); COMMIT;");
+    run_txn(rt, &sql)
+        .await
+        .map_err(|e| anyhow!("`{sql}` failed: {}", describe(&e)))?;
+    Ok(())
+}
+
+/// The echo of a transaction's own write-back delivery is dropped, while a
+/// transaction Spice did not issue is applied.
+///
+/// The pump's filter and the registry's own lifecycle are unit-tested against a
+/// synthetic stream (`postgres_replication::shared` and
+/// `postgres_replication::xid_registry`), each side against ids of its own
+/// choosing. What only a real source can exercise is that the two agree: the id
+/// the deliverer reads from a live `PostgreSQL` and registers is the id that
+/// server then reports for the same transaction in pgoutput, decoded through
+/// the real connector, worker, pool, and slot.
+///
+/// Two things it deliberately does not establish, because a live source cannot
+/// be made to show them. It cannot see the *ordering* of the registration
+/// against the delivery's `COMMIT`: replication lags a commit by milliseconds,
+/// so registering just after `COMMIT` would still beat the echo and pass here —
+/// that ordering is an argued invariant of the deliverer, not a measured one.
+/// And a container's transaction ids sit far below 2^32, so the epoch is zero
+/// and the registry's low-32 projection is the identity; a projection bug shows
+/// up only against a source that has wrapped, which
+/// `xid_registry::contains_matches_low_32_bits` covers directly.
+///
+/// The trigger is what makes the outcome readable. Spice commits 50, the source
+/// stores 1050, and the accelerator's value afterwards is the answer: 50 means
+/// the echo was recognized and dropped, 1050 means it was re-applied over the
+/// row the accelerator had committed.
+///
+/// Both branches of the deliverer's upsert are covered, because they reach the
+/// source as different statements under different transaction ids: a key the
+/// source does not hold takes the insert branch, and the second commit of the
+/// same key takes `ON CONFLICT DO UPDATE`, whose echo is an UPDATE.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_transactions_echo_is_dropped_while_a_foreign_write_lands() -> Result<(), anyhow::Error> {
+    let _tracing = init_tracing(Some(tracing_filter()));
+
+    test_request_context()
+        .scope(async {
+            let container = common::start_postgres_docker_container_with_logical_wal().await?;
+            let port = usize::from(container.host_port(5432)?);
+            let source = connect(port).await?;
+            create_bumping_table(&source, "wb_echo").await?;
+
+            let accel = tempfile::tempdir()?;
+            let rt = build_runtime(
+                "write_back_echo",
+                vec![write_back_dataset(
+                    port,
+                    "wb_echo",
+                    "spice_wb_echo_slot",
+                    accel.path(),
+                )],
+            )
+            .await?;
+            wait_for_bootstrap(&rt, "wb_echo").await?;
+
+            commit_in_transaction(&rt, "wb_echo", 2, 50).await?;
+            wait_for_delivery(&source, "wb_echo", 2, 50).await?;
+
+            exec(
+                &source,
+                &format!("INSERT INTO public.wb_echo VALUES (9, {SENTINEL_N})"),
+            )
+            .await?;
+            wait_for_sentinel(&rt, "wb_echo", 9).await?;
+
+            assert_accel(
+                &rt,
+                "SELECT n FROM wb_echo WHERE id = 2",
+                50,
+                "the accelerator must still hold the row it committed",
+            )
+            .await?;
+            assert_accel(
+                &rt,
+                "SELECT count(*) FROM wb_echo",
+                3,
+                "dropping an echo must not drop a row",
+            )
+            .await?;
+            assert_accel(
+                &rt,
+                "SELECT n FROM wb_echo WHERE id = 1",
+                10,
+                "a row no delivery touched must be left alone",
+            )
+            .await?;
+            assert_eq!(
+                source_value(&source, "SELECT n FROM public.wb_echo WHERE id = 2").await?,
+                Some(TRIGGER_BUMP + 50),
+                "the source must keep its own value: an echo is dropped, not rolled back"
+            );
+
+            // The same key again, so this delivery takes the upsert's conflict
+            // branch instead of its insert branch: a different statement outcome
+            // at the source, a different `xid8`, and an echo carrying an UPDATE
+            // rather than an INSERT.
+            commit_in_transaction(&rt, "wb_echo", 2, 60).await?;
+            wait_for_delivery(&source, "wb_echo", 2, 60).await?;
+            exec(
+                &source,
+                &format!("INSERT INTO public.wb_echo VALUES (11, {SENTINEL_N})"),
+            )
+            .await?;
+            wait_for_sentinel(&rt, "wb_echo", 11).await?;
+            assert_accel(
+                &rt,
+                "SELECT n FROM wb_echo WHERE id = 2",
+                60,
+                "the accelerator must still hold the row it committed over an existing key",
+            )
+            .await?;
+
+            rt.shutdown().await;
+            Ok(())
+        })
+        .await
+}
+
+// ── a point lookup that filters and orders on the primary key ───────────────
+
+/// A point lookup that filters *and* orders on the primary key keeps planning
+/// after a transactional commit at the source (regression test for
+/// spiceai/spiceai#13554).
+///
+/// The commit gives the accelerator's scan a second union branch, and the equality
+/// filter each branch applies makes the primary key constant — which is what
+/// discharges the `ORDER BY` without a sort, leaving a merge that reads the
+/// ordering off the wrapper the accelerated table puts over every scan. `DESC` and
+/// a single-element `IN` reach the same shape, so all three are asserted.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pk_point_lookup_ordered_by_the_pk_plans_after_a_transactional_commit()
+-> Result<(), anyhow::Error> {
+    let _tracing = init_tracing(Some(tracing_filter()));
+
+    test_request_context()
+        .scope(async {
+            let container = common::start_postgres_docker_container_with_logical_wal().await?;
+            let port = usize::from(container.host_port(5432)?);
+            let source = connect(port).await?;
+            exec(
+                &source,
+                "CREATE TABLE public.wb_counter (id int PRIMARY KEY, value bigint NOT NULL)",
+            )
+            .await?;
+            exec(&source, "INSERT INTO public.wb_counter VALUES (1, 0)").await?;
+
+            let accel = tempfile::tempdir()?;
+            let rt = build_runtime(
+                "wb_counter",
+                vec![write_back_dataset(
+                    port,
+                    "wb_counter",
+                    "spice_wb_counter_slot",
+                    accel.path(),
+                )],
+            )
+            .await?;
+            wait_for_bootstrap(&rt, "wb_counter").await?;
+
+            // The shape plans before any transactional commit, so a failure below is
+            // the commit's doing and not the dataset's.
+            run_query(
+                &rt,
+                "SELECT id, value FROM wb_counter WHERE id = 1 ORDER BY id",
+            )
+            .await?;
+
+            exec(
+                &source,
+                "BEGIN; UPDATE public.wb_counter SET value = value + 1 WHERE id = 1; COMMIT;",
+            )
+            .await?;
+            wait_for("the transactional update", Some(1), || {
+                accel_scalar(&rt, "SELECT value FROM wb_counter WHERE id = 1")
             })
             .await?;
+
+            for sql in [
+                "SELECT id, value FROM wb_counter WHERE id = 1 ORDER BY id",
+                "SELECT id, value FROM wb_counter WHERE id IN (1) ORDER BY id",
+                "SELECT id, value FROM wb_counter WHERE id = 1 ORDER BY id DESC",
+            ] {
+                let batches = run_query(&rt, sql).await?;
+                assert_batches_eq!(
+                    [
+                        "+----+-------+",
+                        "| id | value |",
+                        "+----+-------+",
+                        "| 1  | 1     |",
+                        "+----+-------+",
+                    ],
+                    &batches
+                );
+            }
+
+            rt.shutdown().await;
+            Ok(())
+        })
+        .await
+}
+
+/// Durable delivery preserves both wall-clock timestamps and timestamp instants
+/// at `PostgreSQL` microsecond precision, including the upsert UPDATE path.
+#[tokio::test(flavor = "multi_thread")]
+async fn timestamp_microseconds_survive_write_back_and_echo() -> Result<(), anyhow::Error> {
+    use arrow::array::{Array, AsArray};
+    use arrow::datatypes::TimestampNanosecondType;
+
+    let _tracing = init_tracing(Some(tracing_filter()));
+    test_request_context().scope(async {
+        let (port, _container) = common::replication_test_database().await?;
+        let source = connect(port).await?;
+        let slot = "spice_wb_precision";
+        crate::postgres::replication::drop_replication_slot_when_inactive(&source, slot).await?;
+        exec(&source, "DROP TABLE IF EXISTS public.wb_precision; CREATE TABLE public.wb_precision (id int PRIMARY KEY, wall timestamp, instant timestamptz, n int); INSERT INTO public.wb_precision VALUES (0,NULL,NULL,0)").await?;
+        let accel = tempfile::tempdir()?;
+        let rt = build_runtime("write_back_precision", vec![write_back_dataset(port, "wb_precision", slot, accel.path())]).await?;
+        wait_for_bootstrap(&rt, "wb_precision").await?;
+        let cases = [
+            ("2026-01-02 03:04:05.000001", "2026-01-02T03:04:05.000001Z"),
+            ("2026-01-02 03:04:05.123456", "2026-01-02T03:04:05.123456+09:00"),
+            ("1969-12-31 23:59:59.123456", "1969-12-31T23:59:59.123456-07:00"),
+            ("2026-01-02 03:04:05", "2026-01-02T03:04:05Z"),
+        ];
+        for phase in 1..=2 {
+            for (index, (wall, instant)) in cases.iter().enumerate() {
+                let id = index + 1;
+                let wall = if phase == 2 { wall.replace("2026-01-02", "2026-02-03") } else { (*wall).to_string() };
+                let instant = if phase == 2 { instant.replace("2026-01-02", "2026-02-03") } else { (*instant).to_string() };
+                let values = format!("CAST('{wall}' AS TIMESTAMP),CAST('{instant}' AS TIMESTAMP WITH TIME ZONE)");
+                let statement = if phase == 1 {
+                    format!("INSERT INTO wb_precision VALUES ({id},{values},{phase})")
+                } else {
+                    format!("UPDATE wb_precision SET wall=CAST('{wall}' AS TIMESTAMP),instant=CAST('{instant}' AS TIMESTAMP WITH TIME ZONE),n={phase} WHERE id={id}")
+                };
+                run_txn(&rt, &format!("BEGIN; {statement}; COMMIT;")).await.map_err(|e| anyhow!("{}", describe(&e)))?;
+                let probe = format!("SELECT n FROM public.wb_precision WHERE id={id}");
+                wait_for("timestamp source delivery", Some(phase), || source_value(&source, &probe)).await?;
+                let query = format!("SELECT wall,instant FROM wb_precision WHERE id={id}");
+                let before = run_query(&rt, &query).await?;
+                let source_row = source.query_one(&format!("SELECT (extract(epoch FROM wall)*1000000)::bigint,(extract(epoch FROM instant)*1000000)::bigint FROM public.wb_precision WHERE id={id}"), &[]).await?;
+                for column in 0..2 {
+                    let local = before[0].column(column).as_primitive::<TimestampNanosecondType>();
+                    assert!(!local.is_null(0));
+                    let nanos = local.value(0);
+                    assert_eq!(nanos % 1000, 0, "microsecond fixture must not conceal rounding");
+                    let expected_micros = if column == 0 {
+                        chrono::NaiveDateTime::parse_from_str(&wall, "%Y-%m-%d %H:%M:%S%.f")?.and_utc().timestamp_micros()
+                    } else {
+                        chrono::DateTime::parse_from_rfc3339(&instant)?.timestamp_micros()
+                    };
+                    assert_eq!(nanos / 1000, expected_micros, "acknowledged timestamp changed the requested value");
+                    let source_micros: i64 = source_row.get(column);
+                    assert_eq!(nanos / 1000, source_micros, "phase={phase} id={id} column={column}");
+                }
+                // A later foreign source write is a WAL ordering barrier for the own echo.
+                exec(&source, "UPDATE public.wb_precision SET n=n+1 WHERE id=0").await?;
+                let barrier = source_value(&source, "SELECT n FROM public.wb_precision WHERE id=0").await?;
+                wait_for("timestamp CDC barrier", barrier, || accel_scalar(&rt, "SELECT n FROM wb_precision WHERE id=0")).await?;
+                assert_eq!(run_query(&rt, &query).await?, before, "own echo changed the acknowledged timestamp");
+            }
+        }
+        // The time formatter emits six fractional digits for a naive timestamp;
+        // Chrono retains all digits and PostgreSQL rounds them to microseconds.
+        // The authoritative accelerator keeps the acknowledged nanoseconds.
+        run_txn(&rt, "BEGIN; INSERT INTO wb_precision VALUES (7,CAST('2026-01-02 03:04:05.123456789' AS TIMESTAMP),CAST('2026-01-02T03:04:05.123456789Z' AS TIMESTAMP WITH TIME ZONE),1); COMMIT;").await.map_err(|e| anyhow!("{}", describe(&e)))?;
+        wait_for("nanosecond input delivery", Some(1), || source_value(&source, "SELECT n FROM public.wb_precision WHERE id=7")).await?;
+        let finer = source.query_one("SELECT to_char(wall,'US'),to_char(instant,'US') FROM public.wb_precision WHERE id=7", &[]).await?;
+        assert_eq!(finer.get::<_, String>(0), "123456");
+        assert_eq!(finer.get::<_, String>(1), "123457");
+        exec(&source, "UPDATE public.wb_precision SET n=n+1 WHERE id=0").await?;
+        let barrier = source_value(&source, "SELECT n FROM public.wb_precision WHERE id=0").await?;
+        wait_for("timestamp CDC barrier", barrier, || accel_scalar(&rt, "SELECT n FROM wb_precision WHERE id=0")).await?;
+        let local = run_query(&rt, "SELECT wall,instant FROM wb_precision WHERE id=7").await?;
+        for column in 0..2 {
+            assert_eq!(local[0].column(column).as_primitive::<TimestampNanosecondType>().value(0) % 1_000_000_000, 123_456_789);
+        }
+        run_txn(&rt, "BEGIN; UPDATE wb_precision SET wall=NULL,instant=NULL,n=3 WHERE id=1; COMMIT;").await.map_err(|e| anyhow!("{}", describe(&e)))?;
+        wait_for("timestamp NULL delivery", Some(3), || source_value(&source, "SELECT n FROM public.wb_precision WHERE id=1")).await?;
+        let nulls: bool = source.query_one("SELECT wall IS NULL AND instant IS NULL FROM public.wb_precision WHERE id=1", &[]).await?.get(0);
+        assert!(nulls);
+        exec(&source, "UPDATE public.wb_precision SET n=n+1 WHERE id=0").await?;
+        let barrier = source_value(&source, "SELECT n FROM public.wb_precision WHERE id=0").await?;
+        wait_for("timestamp CDC barrier", barrier, || accel_scalar(&rt, "SELECT n FROM wb_precision WHERE id=0")).await?;
+        let local = run_query(&rt, "SELECT wall,instant FROM wb_precision WHERE id=1").await?;
+        assert!(local[0].columns().iter().all(|column| column.is_null(0)));
+        rt.shutdown().await;
+        drop(rt);
+        crate::postgres::replication::drop_replication_slot_when_inactive(&source, slot).await?;
+        Ok(())
+    }).await
+}
+
+// ── refused configurations ──────────────────────────────────────────────────
+
+fn with_pk_conflict_detection_none(mut dataset: Dataset) -> Dataset {
+    if let Some(acceleration) = dataset.acceleration.as_mut() {
+        let mut params: HashMap<String, String> = acceleration
+            .params
+            .as_ref()
+            .map(Params::as_string_map)
+            .unwrap_or_default();
+        params.insert(
+            "cayenne_pk_conflict_detection".to_string(),
+            "none".to_string(),
+        );
+        acceleration.params = Some(Params::from_string_map(params));
+    }
+    dataset
+}
+
+/// Regression test for #14889: with `cayenne_pk_conflict_detection: none` a
+/// staged upsert neither replaces the stored row for its key nor records the key
+/// for write-back delivery, so a CDC or write-back dataset would keep duplicate
+/// rows or acknowledge writes it never delivers. Registration refuses both,
+/// permanently, with the setting to change. A dataset beside them without the
+/// setting loads and follows the source, and so does a read-only full-refresh
+/// dataset with the setting: it takes no writes, whatever its `write_mode`.
+#[tokio::test(flavor = "multi_thread")]
+async fn pk_conflict_detection_none_is_refused_for_keyed_cdc_and_write_back()
+-> Result<(), anyhow::Error> {
+    let _tracing = init_tracing(Some(tracing_filter()));
+
+    test_request_context()
+        .scope(async {
+            let container = common::start_postgres_docker_container_with_logical_wal().await?;
+            let port = usize::from(container.host_port(5432)?);
+            let source = connect(port).await?;
+            for table in ["pkd_cdc", "pkd_wb", "pkd_ctl", "pkd_ro"] {
+                exec(
+                    &source,
+                    &format!("CREATE TABLE public.{table} (id int PRIMARY KEY, n int NOT NULL)"),
+                )
+                .await?;
+                exec(&source, &format!("INSERT INTO public.{table} VALUES (1, 10)")).await?;
+            }
+
+            let accel = tempfile::tempdir()?;
+            let datasets = vec![
+                with_pk_conflict_detection_none(cdc_dataset(
+                    port,
+                    "pkd_cdc",
+                    Some("spice_pkd_slot"),
+                    accel.path(),
+                    WriteMode::WriteThrough,
+                )),
+                with_pk_conflict_detection_none(write_back_dataset(
+                    port,
+                    "pkd_wb",
+                    "spice_pkd_slot",
+                    accel.path(),
+                )),
+                cdc_dataset(
+                    port,
+                    "pkd_ctl",
+                    Some("spice_pkd_slot"),
+                    accel.path(),
+                    WriteMode::WriteThrough,
+                ),
+                {
+                    let mut read_only = with_pk_conflict_detection_none(cdc_dataset(
+                        port,
+                        "pkd_ro",
+                        None,
+                        accel.path(),
+                        WriteMode::Acceleration,
+                    ));
+                    read_only.access = AccessMode::Read;
+                    if let Some(acceleration) = read_only.acceleration.as_mut() {
+                        acceleration.refresh_mode = Some(RefreshMode::Full);
+                    }
+                    read_only
+                },
+            ];
+
+            register_test_connectors().await;
+            let mut builder = AppBuilder::new("pk_conflict_detection_none");
+            for dataset in datasets {
+                builder = builder.with_dataset(dataset);
+            }
+            configure_test_datafusion();
+            let rt = Arc::new(Runtime::builder().with_app(builder.build()).build().await);
+            tokio::select! {
+                () = sleep(Duration::from_mins(2)) => {
+                    return Err(anyhow!("timed out waiting for datasets to load"));
+                }
+                () = Arc::clone(&rt).load_components() => {}
+            }
+
+            let status = |name: &str| rt.status().get_component_status(&format!("dataset:{name}"));
+            for (table, consequence) in [
+                (
+                    "pkd_cdc",
+                    "this dataset applies its source's changes ('refresh_mode: changes'), so a change to an existing key would add a second row for that key instead of replacing it",
+                ),
+                (
+                    "pkd_wb",
+                    "this dataset uses 'acceleration.write_mode: write_back', which records each committed write for delivery from that check, so every write would be acknowledged and never reach the source",
+                ),
+            ] {
+                let expected = format!(
+                    "Failed to register dataset {table} (postgres): 'cayenne_pk_conflict_detection: none' turns off the primary-key check Cayenne uses to replace a stored row, but {consequence}. Set 'cayenne_pk_conflict_detection' to 'auto', its default. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+                );
+                let refused = crate::utils::wait_until_true(Duration::from_secs(30), || async {
+                    matches!(status(table), Some(ComponentStatus::Error(Some(message))) if message.contains(&expected))
+                })
+                .await;
+                assert!(refused, "{table} must be refused with {expected:?}, got {:?}", status(table));
+            }
+
+            // The refusal is permanent: a retry would move the status off `Error`
+            // while it rebuilds. Elapsed time is what is under test here.
+            sleep(Duration::from_secs(10)).await;
+            for table in ["pkd_cdc", "pkd_wb"] {
+                assert!(
+                    matches!(status(table), Some(ComponentStatus::Error(Some(_)))),
+                    "{table} stays refused, got {:?}",
+                    status(table)
+                );
+            }
+
+            // A read-only dataset takes no accelerator writes, so the setting is
+            // not refused there: it loads its full refresh.
+            wait_for_ready(&rt, "pkd_ro").await?;
+            assert_eq!(
+                accel_scalar(&rt, "SELECT n FROM pkd_ro WHERE id = 1").await?,
+                Some(10)
+            );
+
+            // The dataset without the setting loads and follows the source.
+            wait_for_bootstrap(&rt, "pkd_ctl").await?;
+            exec(&source, "UPDATE public.pkd_ctl SET n = 20 WHERE id = 1").await?;
+            wait_for("the source update", Some(20), || {
+                accel_scalar(&rt, "SELECT n FROM pkd_ctl WHERE id = 1")
+            })
+            .await?;
+            assert_eq!(
+                accel_scalar(&rt, "SELECT count(*) FROM pkd_ctl").await?,
+                Some(1),
+                "the control keeps one row per key"
+            );
 
             rt.shutdown().await;
             Ok(())

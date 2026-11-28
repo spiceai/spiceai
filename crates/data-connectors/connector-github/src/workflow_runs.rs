@@ -15,6 +15,7 @@ limitations under the License.
 */
 
 use crate::github::{Error as GithubError, GithubRestClient};
+use crate::identity::push_identity_fields;
 use async_trait::async_trait;
 use datafusion::{
     catalog::Session,
@@ -197,6 +198,8 @@ pub struct WorkflowRunsTableProvider {
     workflow_id: Arc<str>,
     schema: SchemaRef,
     fetch_logs: bool,
+    /// The dataset's name, which a refused log names.
+    dataset_name: Arc<str>,
 }
 
 impl WorkflowRunsTableProvider {
@@ -248,6 +251,8 @@ impl WorkflowRunsTableProvider {
             ));
         }
 
+        push_identity_fields(&mut fields, true);
+
         let schema = Arc::new(Schema::new(fields));
         let component = ConnectorComponent::from(dataset);
 
@@ -260,7 +265,7 @@ impl WorkflowRunsTableProvider {
                 workflow_id.into(),
                 None,
                 Some(1),
-                false,
+                None,
             )
             .await
         {
@@ -295,6 +300,7 @@ impl WorkflowRunsTableProvider {
             workflow_id: workflow_id.into(),
             schema,
             fetch_logs,
+            dataset_name: Arc::from(dataset.name.to_string()),
         })
     }
 }
@@ -365,6 +371,7 @@ impl TableProvider for WorkflowRunsTableProvider {
             },
             limit,
             fetch_logs: self.fetch_logs,
+            dataset_name: Arc::clone(&self.dataset_name),
             schema: Arc::clone(&self.schema),
             client: Arc::clone(&self.client),
             properties: Arc::new(PlanProperties::new(
@@ -402,6 +409,7 @@ struct WorkflowRunsExecutionPlan {
     query_params: Option<HashMap<String, String>>,
     limit: Option<usize>,
     fetch_logs: bool,
+    dataset_name: Arc<str>,
     schema: SchemaRef,
     client: Arc<GithubRestClient>,
     properties: Arc<PlanProperties>,
@@ -458,6 +466,17 @@ impl ExecutionPlan for WorkflowRunsExecutionPlan {
         vec![]
     }
 
+    /// A leaf: no children, so no distribution requirements.
+    fn input_distribution_requirements(
+        &self,
+    ) -> datafusion::physical_plan::InputDistributionRequirements {
+        datafusion::physical_plan::InputDistributionRequirements::new(vec![])
+    }
+
+    fn dynamic_expressions_produced(&self) -> Vec<Arc<dyn PhysicalExpr>> {
+        Vec::new()
+    }
+
     fn required_input_ordering(
         &self,
     ) -> Vec<Option<datafusion::physical_expr::OrderingRequirements>> {
@@ -472,11 +491,39 @@ impl ExecutionPlan for WorkflowRunsExecutionPlan {
         vec![]
     }
 
+    fn apply_expressions(
+        &self,
+        _f: &mut dyn FnMut(
+            &Arc<dyn datafusion::physical_plan::PhysicalExpr>,
+        ) -> datafusion::error::Result<
+            datafusion::common::tree_node::TreeNodeRecursion,
+        >,
+    ) -> datafusion::error::Result<datafusion::common::tree_node::TreeNodeRecursion> {
+        Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
+    }
+
     fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
         vec![]
     }
 
+    fn replace_children(
+        self: Arc<Self>,
+        _children: Vec<Arc<dyn ExecutionPlan>>,
+        _options: datafusion::physical_plan::ReplaceChildrenOptions,
+    ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
+        // this plan has no children
+        Ok(self)
+    }
+
     fn with_new_children(
+        self: Arc<Self>,
+        _children: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
+        // this plan has no children
+        Ok(self)
+    }
+
+    fn with_new_children_and_same_properties(
         self: Arc<Self>,
         _children: Vec<Arc<dyn ExecutionPlan>>,
     ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
@@ -499,20 +546,27 @@ impl ExecutionPlan for WorkflowRunsExecutionPlan {
     fn execute(
         &self,
         _partition: usize,
-        _context: Arc<TaskContext>,
+        context: Arc<TaskContext>,
     ) -> datafusion::error::Result<SendableRecordBatchStream> {
         let owner = Arc::clone(&self.owner);
         let repo = Arc::clone(&self.repo);
         let workflow_id = Arc::clone(&self.workflow_id);
         let query_params = self.query_params.clone();
         let limit = self.limit;
-        let fetch_logs = self.fetch_logs;
+        // Logs are charged to this query's memory pool while they are held.
+        let logs = self.fetch_logs.then(|| crate::github::WorkflowLogs {
+            memory_pool: Arc::clone(context.memory_pool()),
+            dataset_name: Arc::clone(&self.dataset_name),
+        });
         let client = Arc::clone(&self.client);
 
         let stream = futures::stream::once(
             client
-                .fetch_workflow_runs(owner, repo, workflow_id, query_params, limit, fetch_logs)
-                .map_err(DataFusionError::External),
+                .fetch_workflow_runs(owner, repo, workflow_id, query_params, limit, logs)
+                .map_err(|e| match e.downcast::<DataFusionError>() {
+                    Ok(error) => *error,
+                    Err(e) => DataFusionError::External(e),
+                }),
         )
         .try_flatten();
 
@@ -529,6 +583,22 @@ impl ExecutionPlan for WorkflowRunsExecutionPlan {
     fn partition_statistics(
         &self,
         _partition: Option<usize>,
+    ) -> datafusion::error::Result<Arc<Statistics>> {
+        Ok(Arc::new(Statistics::new_unknown(&self.schema())))
+    }
+
+    /// A leaf: there are no children whose statistics to request.
+    fn child_stats_requests(
+        &self,
+        _partition: Option<usize>,
+    ) -> Vec<datafusion::physical_plan::ChildStats> {
+        Vec::new()
+    }
+
+    fn statistics_from_inputs(
+        &self,
+        _input_stats: &[Arc<Statistics>],
+        _args: &datafusion::physical_plan::StatisticsArgs,
     ) -> datafusion::error::Result<Arc<Statistics>> {
         Ok(Arc::new(Statistics::new_unknown(&self.schema())))
     }
@@ -586,5 +656,13 @@ impl ExecutionPlan for WorkflowRunsExecutionPlan {
         _order: &[PhysicalSortExpr],
     ) -> Result<SortOrderPushdownResult<Arc<dyn ExecutionPlan>>, DataFusionError> {
         Ok(SortOrderPushdownResult::Unsupported)
+    }
+
+    /// Not serializable: execution calls the GitHub API with this process's client.
+    fn try_to_proto(
+        &self,
+        _ctx: &datafusion::physical_plan::proto::ExecutionPlanEncodeCtx<'_>,
+    ) -> datafusion::error::Result<Option<datafusion_proto::protobuf::PhysicalPlanNode>> {
+        Ok(None)
     }
 }

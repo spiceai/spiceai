@@ -37,8 +37,9 @@ use data_components::postgres_replication::{
 };
 use data_connector_api::federated::FederatedTableProvider;
 use data_connector_api::parameters::ConnectorContext;
-use datafusion::sql::TableReference;
+use datafusion::common::TableReference;
 use datafusion_table_providers::sql::db_connection_pool::postgrespool::PostgresConnectionPool;
+use datafusion_table_providers::util::column_reference::ColumnReference;
 use futures::StreamExt;
 use opentelemetry::KeyValue;
 use runtime_api_types::v1::ComponentType;
@@ -198,7 +199,7 @@ pub(crate) async fn load_write_back_xid_registry(
     context: &dyn ConnectorContext,
 ) -> Result<Arc<XidRegistry>, Box<dyn std::error::Error + Send + Sync>> {
     let dataset_name = dataset.name.to_string();
-    let repl_params = replication_params_from_connector_params(params, &dataset_name)?;
+    let repl_params = replication_params_for(params, dataset, context).await?;
     let (schema_name, table_name) = split_schema_table(&dataset.from);
     let identity = source_identity(&repl_params, &schema_name, &table_name);
 
@@ -414,9 +415,7 @@ async fn resolve_applied_lsn(
     dataset: &DatasetSpec,
     context: &dyn ConnectorContext,
 ) -> u64 {
-    let Ok(repl_params) =
-        replication_params_from_connector_params(params, &dataset.name.to_string())
-    else {
+    let Ok(repl_params) = replication_params_for(params, dataset, context).await else {
         return 0;
     };
     let (schema_name, table_name) = split_schema_table(&dataset.from);
@@ -448,16 +447,15 @@ pub async fn build_changes_stream(
     let dataset_name = dataset.name.to_string();
     let (schema_name, table_name) = split_schema_table(&dataset.from);
 
-    let mut params_for_stream =
-        match replication_params_from_connector_params(params, &dataset_name) {
-            Ok(p) => p,
-            Err(e) => {
-                let msg = format!("postgres replication: {e}");
-                return Box::pin(futures::stream::once(async move {
-                    Err(StreamError::External(msg))
-                }));
-            }
-        };
+    let mut params_for_stream = match replication_params_for(params, dataset, context).await {
+        Ok(p) => p,
+        Err(e) => {
+            let msg = format!("postgres replication: {e}");
+            return Box::pin(futures::stream::once(async move {
+                Err(StreamError::External(msg))
+            }));
+        }
+    };
 
     // A non-persistent accelerator starts empty on every boot, so resuming
     // from an existing slot without a snapshot would silently serve only the
@@ -474,8 +472,11 @@ pub async fn build_changes_stream(
         .as_ref()
         .is_some_and(accelerator_is_ephemeral);
     params_for_stream.ephemeral_accelerator = ephemeral;
-    // Observed by the runtime just before this stream was built, and only ever
-    // read to decide whether a *missing* watermark is evidence of a gap.
+    // Observed by the runtime just before this stream was built
+    // (`probe_acceleration_contents`). Read in both directions of the gap
+    // decision: against a *missing* watermark, only Empty licenses skipping
+    // the rebuild; against a *present*, usable one, only NonEmpty licenses
+    // the resume. Unknown (probe failed) rebuilds under its own cause.
     params_for_stream.acceleration = acceleration;
     if params_for_stream.initial_snapshot && ephemeral {
         params_for_stream.snapshot_on_resume = true;
@@ -517,12 +518,12 @@ pub async fn build_changes_stream(
         .map(|pk| pk.iter().map(ToString::to_string).collect())
         .unwrap_or_default();
 
-    // UPDATE events rely on `on_conflict: upsert` (or an upsert-dedup
-    // variant) to mutate the existing row in place, and the conflict target
-    // MUST match the dataset's primary key — otherwise the accelerator's
-    // write path falls through to append and silently inserts duplicate rows
-    // on every UPDATE. DuckDB / SQLite / Postgres / Cayenne all need this;
-    // the Arrow engine genuinely can't support upsert and is documented as
+    // UPDATE events must replace the row stored under the dataset's primary
+    // key — otherwise the accelerator's write path falls through to append and
+    // silently inserts duplicate rows on every UPDATE. Cayenne keeps one row per
+    // declared `primary_key` on its own; DuckDB / SQLite / Postgres
+    // also need an `on_conflict: upsert` (or upsert-dedup) entry keyed on it.
+    // The Arrow engine genuinely can't support upsert and is documented as
     // append-only for UPDATEs — skip the check there.
     let engine = dataset
         .acceleration
@@ -534,6 +535,8 @@ pub async fn build_changes_stream(
         runtime_component::dataset::acceleration::Engine::Arrow
             | runtime_component::dataset::acceleration::Engine::PartitionedArrow
     );
+    let keeps_one_row_per_key_alone =
+        engine == runtime_component::dataset::acceleration::Engine::Cayenne;
     // The on_conflict map is keyed on a ColumnReference (same type as
     // primary_key), so checking whether the PK has an Upsert entry is a
     // direct lookup. This is a much tighter check than "any value is
@@ -541,10 +544,11 @@ pub async fn build_changes_stream(
     // would previously pass and still let UPDATEs append duplicate rows.
     let has_upsert_on_pk = dataset.acceleration.as_ref().is_some_and(|a| {
         a.primary_key.as_ref().is_some_and(|pk| {
-            matches!(
-                a.on_conflict.get(pk),
-                Some(runtime_component::dataset::acceleration::OnConflictBehavior::Upsert(_))
-            )
+            keeps_one_row_per_key_alone
+                || matches!(
+                    a.on_conflict.get(pk),
+                    Some(runtime_component::dataset::acceleration::OnConflictBehavior::Upsert(_))
+                )
         })
     });
 
@@ -569,6 +573,8 @@ pub async fn build_changes_stream(
         }
     };
 
+    let missing_key_message = missing_primary_key_message(dataset);
+
     Box::pin(try_stream! {
         let table_provider = federated_table.table_provider().await;
         let schema = table_provider.schema();
@@ -588,30 +594,42 @@ pub async fn build_changes_stream(
             declared_pks.clone()
         };
 
-        // refresh_mode: changes is useless without a PK — DELETE and UPDATE
-        // require one to route the change to a row. Fail fast with a clear
-        // message instead of erroring cryptically later in the refresh loop.
+        // The dataset load normally rejects a table without a key first (see
+        // `changes_dataset_lacks_primary_key`); the stream still never starts
+        // without one.
         if primary_keys.is_empty() {
             Err(StreamError::External(format!(
-                "postgres replication for dataset `{dataset_name}`: no primary key available. \
-                 Set `acceleration.primary_key` on the dataset (and a matching \
-                 `acceleration.on_conflict` entry) — `refresh_mode: changes` cannot route \
-                 UPDATE/DELETE events without one."
+                "postgres replication for dataset `{dataset_name}`: {missing_key_message}"
             )))?;
         }
 
         // Now that primary_keys is resolved, report the upsert-config error
         // with a concrete PK hint. Two cases produce this error:
         //   1. `acceleration.primary_key` is set but `on_conflict` is missing
-        //      the Upsert entry keyed on the PK.
+        //      the Upsert entry keyed on the PK (never on Cayenne).
         //   2. `acceleration.primary_key` is unset (we're relying on the
         //      source table's PK), in which case the user must also set
         //      `acceleration.primary_key` — `on_conflict` can only be keyed
         //      on a ColumnReference, and acceleration's write path consults
         //      only its own `primary_key` / `on_conflict` config.
         if engine_supports_upsert && !has_upsert_on_pk {
-            let pk_hint = primary_keys.first().cloned().unwrap_or_else(|| "<pk>".to_string());
-            let msg = if declared_pks.is_empty() {
+            // Composite keys hint the full parenthesized column list — a
+            // single-column suggestion would mis-route UPDATE/DELETE events.
+            let pk_hint = match primary_keys.as_slice() {
+                [] => "<pk>".to_string(),
+                [single] => single.clone(),
+                composite => format!("({})", composite.join(", ")),
+            };
+            let msg = if declared_pks.is_empty() && keeps_one_row_per_key_alone {
+                format!(
+                    "postgres replication for dataset `{dataset_name}`: the source table's \
+                     primary key (`{pk_hint}`) is not declared on the dataset. \
+                     `refresh_mode: changes` requires `acceleration.primary_key: {pk_hint}` so \
+                     UPDATE events replace rows on the `{engine}` engine — without the \
+                     declaration, the accelerator's write path falls through to append and \
+                     produces duplicate rows."
+                )
+            } else if declared_pks.is_empty() {
                 format!(
                     "postgres replication for dataset `{dataset_name}`: the source table's \
                      primary key (`{pk_hint}`) is not declared on the dataset. \
@@ -843,24 +861,6 @@ const METRICS: &[MetricSpec] = &[
     )
     .auto_register(),
     MetricSpec::new(
-        "replication_acceleration_rebuilt",
-        MetricType::ObservableGaugeU64,
-    )
-    .description(
-        "1 while this dataset's acceleration was rebuilt from the source on its last \
-         attach instead of resuming from the position it had recorded. A rebuild re-reads \
-         the whole table without anyone asking for it, and the `cause` label says where to \
-         look: `rewound_source` means the source was restored or rewound (check whether \
-         other datasets on it resumed when they should not have), `foreign_source` means \
-         it is streaming from a different server, database, or table than it recorded, \
-         `unreadable` means its recorded position could not be read, `acknowledged_past` \
-         means the slot acknowledged past that position (NOT a WAL retention problem — the \
-         WAL may still be on disk), `retention_lost` means the source discarded the WAL \
-         after it, and `no_record` means it had never recorded one. Datasets that resumed \
-         report no series.",
-    )
-    .auto_register(),
-    MetricSpec::new(
         "replication_member_send_wait_micros_total",
         MetricType::ObservableCounterU64,
     )
@@ -1076,18 +1076,6 @@ impl MetricsProvider for PostgresMetricsProvider {
                     }
                 })))
             }
-            "replication_acceleration_rebuilt" => {
-                Some(ObserveMetricCallback::U64(Box::new(move |instrument| {
-                    // Observe only for a dataset that actually rebuilt (`Some`), so a
-                    // resumed one reports no series rather than a constant 0 that would
-                    // need a `cause` label it does not have.
-                    if let Some(cause) = m.rebuild_cause() {
-                        let mut attrs = attributes.clone();
-                        attrs.push(KeyValue::new("cause", cause));
-                        instrument.observe(1, &attrs);
-                    }
-                })))
-            }
             "replication_member_send_stalled_seconds_total" => {
                 Some(ObserveMetricCallback::U64(Box::new(move |instrument| {
                     instrument.observe(m.member_send_stalled_seconds_total(), &attributes);
@@ -1147,18 +1135,33 @@ fn accelerator_is_ephemeral(
         // `memory_mode` branch), so nothing about it survives a restart. Only its
         // file modes (local disk or S3 Express One Zone, both of which require a
         // file mode) persist independently of this process.
-        Engine::DuckDB | Engine::Sqlite | Engine::Turso | Engine::Cayenne => {
-            matches!(acceleration.mode, Mode::Memory | Mode::FileCreate)
-        }
-        // External storage (another Postgres) persists independently of this
-        // process.
-        Engine::PostgreSQL => false,
+        Engine::Cayenne => matches!(acceleration.mode, Mode::Memory | Mode::FileCreate),
     }
+}
+
+/// `dataset`'s replication parameters, its default slot named for the location
+/// its acceleration is shared through when it is (see
+/// `ConnectorContext::shared_location_id`).
+async fn replication_params_for(
+    params: &Parameters,
+    dataset: &DatasetSpec,
+    context: &dyn ConnectorContext,
+) -> std::result::Result<ReplicationParams, String> {
+    let shared_location = context
+        .shared_location_id(dataset)
+        .await
+        .map_err(|error| error.to_string())?;
+    replication_params_from_connector_params(
+        params,
+        &dataset.name.to_string(),
+        shared_location.as_deref(),
+    )
 }
 
 fn replication_params_from_connector_params(
     params: &Parameters,
     dataset_name: &str,
+    shared_location: Option<&str>,
 ) -> std::result::Result<ReplicationParams, String> {
     // Same override rule / parser as `PostgresConnectionPool` (see
     // `crate::connection`): `pg_connection_string` wins over discrete
@@ -1192,7 +1195,7 @@ fn replication_params_from_connector_params(
             (slot, publication)
         }
         None => (
-            config::default_slot_name(dataset_name),
+            config::default_slot_name_on(dataset_name, shared_location),
             optional_string(params, "publication")
                 .unwrap_or_else(|| config::default_publication_name(dataset_name)),
         ),
@@ -1408,6 +1411,49 @@ fn split_schema_table(from: &str) -> (String, String) {
     }
 }
 
+/// Whether `dataset` streams changes but has no key to route UPDATE and DELETE
+/// events by: no `acceleration.primary_key`, and no source primary key for the
+/// runtime to apply as one. `REPLICA IDENTITY FULL` does not supply a key — the
+/// full old row is not unique when the table holds identical rows.
+pub(crate) fn changes_dataset_lacks_primary_key(
+    dataset: &DatasetSpec,
+    provider: &Arc<dyn datafusion::datasource::TableProvider>,
+) -> bool {
+    let Some(acceleration) = dataset.acceleration.as_ref() else {
+        return false;
+    };
+    let schema = provider.schema();
+    acceleration.enabled
+        && acceleration.refresh_mode
+            == Some(runtime_component::dataset::acceleration::RefreshMode::Changes)
+        && acceleration
+            .primary_key
+            .as_ref()
+            .is_none_or(ColumnReference::is_empty)
+        && data_components::inferred_schema::InferredSchema::from_metadata(schema.metadata())
+            .primary_key
+            .is_empty()
+        && extract_primary_keys(provider).is_empty()
+}
+
+/// Where the replica identity and primary key requirements are documented.
+const CDC_DOCS: &str = "https://spiceai.org/docs/features/cdc/postgres-replication";
+
+/// The fix for [`changes_dataset_lacks_primary_key`]: a declared key, plus a
+/// replica identity that makes Postgres send that key's columns with every
+/// UPDATE and DELETE.
+pub(crate) fn missing_primary_key_message(dataset: &DatasetSpec) -> String {
+    let (schema_name, table_name) = split_schema_table(&dataset.from);
+    format!(
+        "Table `{schema_name}.{table_name}` has no primary key, and `refresh_mode: changes` needs \
+         one to apply UPDATE and DELETE events. Set `acceleration.primary_key` to the columns \
+         that identify a row. Postgres sends those columns with every \
+         change only under `REPLICA IDENTITY FULL` (run \
+         `ALTER TABLE {schema_name}.{table_name} REPLICA IDENTITY FULL;`) or \
+         `REPLICA IDENTITY USING INDEX` on a unique index over them. See: {CDC_DOCS}"
+    )
+}
+
 fn extract_primary_keys(provider: &Arc<dyn datafusion::datasource::TableProvider>) -> Vec<String> {
     use datafusion::common::Constraint;
     let Some(constraints) = provider.constraints() else {
@@ -1495,9 +1541,12 @@ TXTE85+Or9IUwDI9543jsyCvuQ8=
     /// must reach the replication stream as a usable trust anchor.
     #[test]
     fn inline_pem_sslrootcert_reaches_replication_params_as_content() {
-        let repl =
-            replication_params_from_connector_params(&params_with_sslrootcert(TEST_CA_PEM), "hits")
-                .expect("inline PEM sslrootcert should parse");
+        let repl = replication_params_from_connector_params(
+            &params_with_sslrootcert(TEST_CA_PEM),
+            "hits",
+            None,
+        )
+        .expect("inline PEM sslrootcert should parse");
 
         assert_eq!(repl.sslmode, config::SslMode::VerifyFull);
         assert_eq!(
@@ -1512,6 +1561,7 @@ TXTE85+Or9IUwDI9543jsyCvuQ8=
         let repl = replication_params_from_connector_params(
             &params_with_sslrootcert(&TEST_CA_PEM.replace('\n', "\\n")),
             "hits",
+            None,
         )
         .expect("single-line inline PEM sslrootcert should parse");
 
@@ -1526,6 +1576,7 @@ TXTE85+Or9IUwDI9543jsyCvuQ8=
         let repl = replication_params_from_connector_params(
             &params_with_sslrootcert("/etc/ssl/pg-ca.pem"),
             "hits",
+            None,
         )
         .expect("sslrootcert path should parse");
 
@@ -1570,18 +1621,10 @@ TXTE85+Or9IUwDI9543jsyCvuQ8=
         assert!(!ephemeral(Engine::Cayenne, Mode::File));
         assert!(!ephemeral(Engine::Cayenne, Mode::FileUpdate));
 
-        for engine in [Engine::DuckDB, Engine::Sqlite, Engine::Turso] {
-            assert!(ephemeral(engine, Mode::Memory), "{engine} memory");
-            assert!(ephemeral(engine, Mode::FileCreate), "{engine} file_create");
-            assert!(!ephemeral(engine, Mode::File), "{engine} file");
-            assert!(!ephemeral(engine, Mode::FileUpdate), "{engine} file_update");
-        }
-
         // Arrow is in-memory whatever `mode` says; Postgres is external storage.
         for mode in [Mode::Memory, Mode::File, Mode::FileCreate, Mode::FileUpdate] {
             assert!(ephemeral(Engine::Arrow, mode), "arrow {mode}");
             assert!(ephemeral(Engine::PartitionedArrow, mode), "arrow {mode}");
-            assert!(!ephemeral(Engine::PostgreSQL, mode), "postgres {mode}");
         }
     }
 
@@ -1614,7 +1657,7 @@ TXTE85+Or9IUwDI9543jsyCvuQ8=
             "pg",
             crate::PARAMETERS,
         );
-        let repl = replication_params_from_connector_params(&params, "hits")
+        let repl = replication_params_from_connector_params(&params, "hits", None)
             .expect("valid connection_string should parse");
         assert_eq!(repl.host, "db.internal");
         assert_eq!(repl.port, 5433);
@@ -1640,7 +1683,7 @@ TXTE85+Or9IUwDI9543jsyCvuQ8=
             "pg",
             crate::PARAMETERS,
         );
-        let repl = replication_params_from_connector_params(&params, "hits")
+        let repl = replication_params_from_connector_params(&params, "hits", None)
             .expect("URI connection_string should parse for CDC");
         assert_eq!(repl.host, "db.internal");
         assert_eq!(repl.port, 5433);
@@ -1695,7 +1738,7 @@ TXTE85+Or9IUwDI9543jsyCvuQ8=
                 "pg",
                 crate::PARAMETERS,
             );
-            if let Err(e) = replication_params_from_connector_params(&params, "hits") {
+            if let Err(e) = replication_params_from_connector_params(&params, "hits", None) {
                 panic!("pg_replication_temporary_slot={value} must be ignored, not rejected: {e}");
             }
         }
@@ -1855,7 +1898,7 @@ TXTE85+Or9IUwDI9543jsyCvuQ8=
     fn replication_params_rejects_invalid_slot_name() {
         let params =
             replication_connection_params(Some("scp-onboarding-realtime-analytics-prod-us-east-1"));
-        let err = replication_params_from_connector_params(&params, "hits")
+        let err = replication_params_from_connector_params(&params, "hits", None)
             .expect_err("hyphenated slot must be rejected");
         assert!(
             err.starts_with("parameter `pg_replication_slot` must contain only lowercase"),
@@ -1870,7 +1913,7 @@ TXTE85+Or9IUwDI9543jsyCvuQ8=
     #[test]
     fn replication_params_accepts_valid_explicit_slot_name() {
         let params = replication_connection_params(Some("spice_hits_cdc"));
-        let parsed = replication_params_from_connector_params(&params, "hits")
+        let parsed = replication_params_from_connector_params(&params, "hits", None)
             .expect("valid slot must parse");
         assert_eq!(parsed.slot_name, "spice_hits_cdc");
         assert!(parsed.shared);

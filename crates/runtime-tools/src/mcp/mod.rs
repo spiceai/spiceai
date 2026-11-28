@@ -14,42 +14,105 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
+//! MCP client and server wrappers.
+//!
+//! Spice is dual-era: the server prefers [`rmcp::model::ProtocolVersion::V_2026_07_28`]
+//! (`server/discover`, sessionless Streamable HTTP) and still answers legacy
+//! `initialize` so existing clients keep working until that handshake is dropped.
+
 pub mod catalog;
 pub mod factory;
+mod http_client;
 pub mod server;
 pub mod tool;
 
-use std::{collections::HashMap, str::FromStr};
+pub use catalog::attach_mcp_schema_snapshot;
+
+use std::{collections::HashMap, str::FromStr, time::Duration};
 
 use http::{HeaderName, HeaderValue, header::AUTHORIZATION};
 use rmcp::ErrorData as McpError;
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
-use snafu::Snafu;
+use snafu::{ResultExt, Snafu};
 
 #[derive(Debug, Snafu)]
 pub enum Error {
-    #[snafu(display("Invalid MCP directive 'from: mcp:{}'", id))]
+    /// A URL directive is shown without its credentials; the message is logged and kept as
+    /// the tool's status.
+    #[snafu(display(
+        "Invalid MCP directive 'from: mcp:{}'",
+        redact::redact_url_credentials(id)
+    ))]
     InvalidMCPDirective { id: String },
 
     #[snafu(display("Could not construct tool `{}`. Error: {}", name, e))]
     CouldNotConstructTool { name: String, e: String },
 
-    #[snafu(display("Invalid params 'mcp_args': '{}'.", args_str))]
-    InvalidMcpArgs { args_str: String },
+    #[snafu(display(
+        "Invalid param 'mcp_args': {source}. Quote arguments with spaces, e.g. `--flag \"a b\"`."
+    ))]
+    InvalidMcpArgs { source: shell_words::ParseError },
+
+    /// The URLs are shown without their credentials; the message is logged and kept as the
+    /// tool's status.
+    #[snafu(display(
+        "Failed to load tool '{tool}': MCP server URL '{}' uses plaintext HTTP to a host that is not loopback, which would send the tool's credentials and results unencrypted. Use https://, or set `mcp_transport_security: allow_plaintext` on the tool if the network already encrypts this connection. See: {MCP_DOCS}",
+        redact::redact_url_credentials(url)
+    ))]
+    PlaintextToRemoteHost { tool: String, url: String },
 
     #[snafu(display(
-        "Error occured in underlying communication to MCP tool. Error: {}",
+        "Failed to load tool '{tool}': MCP server URL '{}' uses plaintext HTTP to a host that is not loopback ({wildcard} is not a loopback address), which would send the tool's credentials and results unencrypted. Use {} for a local server, https:// for a remote one, or set `mcp_transport_security: allow_plaintext` on the tool if the network already encrypts this connection. See: {MCP_DOCS}",
+        redact::redact_url_credentials(url),
+        redact::redact_url_credentials(local_url)
+    ))]
+    PlaintextToWildcard {
+        tool: String,
+        url: String,
+        wildcard: String,
+        local_url: String,
+    },
+
+    #[snafu(display(
+        "Failed to load tool '{tool}': `mcp_transport_security` applies only to an MCP server reached over HTTP (`mcp:http://` or `mcp:https://`), and tool '{tool}' runs a local program. Remove `mcp_transport_security` from tool '{tool}'. See: {MCP_DOCS}"
+    ))]
+    TransportSecurityOnStdio { tool: String },
+
+    #[snafu(display(
+        "Failed to load tool '{tool}': `mcp_transport_security` is '{value}', and it takes `require_tls` or `allow_plaintext`. See: {MCP_DOCS}"
+    ))]
+    InvalidTransportSecurity { tool: String, value: String },
+
+    #[snafu(display(
+        "Error occurred in underlying communication to MCP tool. Error: {}",
         source
     ))]
     UnderlyingTransportError {
         source: Box<dyn std::error::Error + Send + Sync>,
     },
     #[snafu(display(
-        "Error occured in initialization client connection with underlying MCP server. Error: {}",
+        "Error occurred in initialization client connection with underlying MCP server. Error: {}",
         source
     ))]
     UnderlyingInitilizationError { source: McpError },
+}
+
+impl Error {
+    /// Returns `true` when the error is a mistake in the tool's Spicepod configuration, which
+    /// no retry can clear.
+    #[must_use]
+    pub fn is_configuration_error(&self) -> bool {
+        matches!(
+            self,
+            Error::InvalidMCPDirective { .. }
+                | Error::InvalidMcpArgs { .. }
+                | Error::PlaintextToRemoteHost { .. }
+                | Error::PlaintextToWildcard { .. }
+                | Error::TransportSecurityOnStdio { .. }
+                | Error::InvalidTransportSecurity { .. }
+        )
+    }
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -75,13 +138,108 @@ pub(crate) fn task_name_for_exposed_tool(exposed_name: &str) -> String {
     format!("{TOOL_USE_PREFIX}{exposed_name}")
 }
 
+/// Longest wait for an MCP server to finish its handshake. Model loading waits for tools, so a
+/// server that never answers must not hold it forever. A stdio server started through
+/// `npx`/`uvx` may download its package first, so this allows more than a request.
+pub const MCP_HANDSHAKE_TIMEOUT: Duration = Duration::from_mins(2);
+
+/// Longest wait for a `tools/list` or `ping` answer.
+pub const MCP_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Longest wait for one `tools/call`. Tools do real work, so this is longer than
+/// [`MCP_REQUEST_TIMEOUT`]; it exists so that a stalled server cannot hold a caller forever.
+pub const MCP_CALL_TOOL_TIMEOUT: Duration = Duration::from_mins(10);
+
+/// Largest MCP response, in bytes, Spice accepts from an MCP server over
+/// Streamable HTTP, and the largest serialized tool result it passes on.
+///
+/// A JSON body is capped as a whole. A POST that comes back as SSE is capped
+/// as a whole too: progress notifications and the final result count together,
+/// so that stream is rejected even when every individual event is under the
+/// limit. A GET SSE stream keeps rmcp's per-event cap, set to this same value.
+/// 16 MiB is rmcp's own default event limit, and it is far above real tool
+/// output: a whole 1M-token model context is about 4 MiB of text.
+///
+/// The bound exists because one tool result is copied several times on its
+/// way to the caller (decoded, re-serialized, captured to task history, and
+/// written to the HTTP response or model context), so its size multiplies
+/// into peak memory.
+const MAX_TOOL_RESULT_SIZE: usize = crate::utils::MAX_TOOL_RESULT_BYTES;
+
+/// Documentation for MCP tools, named in their errors.
+const MCP_DOCS: &str = "https://spiceai.org/docs/components/tools/mcp";
+
 const MCP_AUTH_TOKEN_PARAM: &str = "mcp_auth_token";
+
+/// Whether a Streamable HTTP MCP tool may use plaintext HTTP to a host that is not loopback.
+const MCP_TRANSPORT_SECURITY_PARAM: &str = "mcp_transport_security";
+
+/// The values of [`MCP_TRANSPORT_SECURITY_PARAM`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum TransportSecurity {
+    /// `http://` only to a loopback host; any other host needs `https://`.
+    #[default]
+    RequireTls,
+    /// `http://` to any host: the network below HTTP already protects the connection.
+    AllowPlaintext,
+}
+
+impl TransportSecurity {
+    fn parse(value: &str) -> Option<Self> {
+        match value.trim() {
+            "require_tls" => Some(Self::RequireTls),
+            "allow_plaintext" => Some(Self::AllowPlaintext),
+            _ => None,
+        }
+    }
+}
+
+/// Refuses an `http://` MCP server URL to a host that is not loopback, unless `security`
+/// permits plaintext. Loopback is decided from the host as written, never from DNS.
+fn check_transport_security(tool: &str, url: &url::Url, security: TransportSecurity) -> Result<()> {
+    if url.scheme() != "http" || security == TransportSecurity::AllowPlaintext {
+        return Ok(());
+    }
+    let host = url.host_str().unwrap_or_default();
+    if util::net::is_loopback_host(host) {
+        return Ok(());
+    }
+    // The URL is shown in the error, which is logged: never with credentials written into it.
+    let mut url = url.clone();
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+    let wildcard = match url.host() {
+        Some(url::Host::Ipv4(ip)) if ip.is_unspecified() => Some(("0.0.0.0", "127.0.0.1")),
+        Some(url::Host::Ipv6(ip)) if ip.is_unspecified() => Some(("::", "[::1]")),
+        _ => None,
+    };
+    if let Some((wildcard, loopback)) = wildcard {
+        let mut local_url = url.clone();
+        if local_url.set_host(Some(loopback)).is_ok() {
+            return Err(Error::PlaintextToWildcard {
+                tool: tool.to_string(),
+                url: url.to_string(),
+                wildcard: wildcard.to_string(),
+                local_url: local_url.to_string(),
+            });
+        }
+    }
+    Err(Error::PlaintextToRemoteHost {
+        tool: tool.to_string(),
+        url: url.to_string(),
+    })
+}
+
+/// Custom HTTP headers, formatted `Name: Value` and delimited like the HTTP
+/// connector's `http_headers`. If the value contains `;`, only `;` separates
+/// headers (so values may contain `,`); otherwise `,` separates them.
 const MCP_HEADERS_PARAM: &str = "mcp_headers";
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum MCPType {
-    /// Connect to an MCP server over Streamable HTTP (HTTPS in production; HTTP is permitted for localhost).
+    /// Connect to an MCP server over Streamable HTTP: HTTPS, or HTTP to a loopback host, or HTTP
+    /// to any host with `mcp_transport_security: allow_plaintext`.
     StreamableHttp(url::Url),
 
     /// Uses stdio to communicate with an MCP server. The string is the command to run.
@@ -92,10 +250,19 @@ impl FromStr for MCPType {
     type Err = Error;
 
     fn from_str(s: &str) -> Result<Self> {
-        match serde_json::from_str(format!("\"{s}\"").as_str()) {
-            Ok(mcp_type) => Ok(mcp_type),
-            Err(_) => Err(Error::InvalidMCPDirective { id: s.to_string() }),
+        let invalid = || Error::InvalidMCPDirective { id: s.to_string() };
+        let mcp_type: Self =
+            serde_json::from_str(format!("\"{s}\"").as_str()).map_err(|_| invalid())?;
+        // A Spicepod dependency's tool whose target starts no program is loaded
+        // without trust (`spicepod::host_program`). Such a target that is not a
+        // valid URL is refused here, never run as a command, so the trust check
+        // holds.
+        if matches!(mcp_type, Self::Stdio(_))
+            && spicepod::host_program::mcp_target_starts_no_program(s)
+        {
+            return Err(invalid());
         }
+        Ok(mcp_type)
     }
 }
 
@@ -114,19 +281,27 @@ pub(crate) enum MCPConfig {
 }
 impl MCPConfig {
     fn from_type(
+        tool: &str,
         mcp_type: &MCPType,
         params: &HashMap<String, SecretString>,
         env: &HashMap<String, SecretString>,
-    ) -> Self {
-        match mcp_type.clone() {
+    ) -> Result<Self> {
+        let transport_security = params.get(MCP_TRANSPORT_SECURITY_PARAM);
+        Ok(match mcp_type.clone() {
+            MCPType::Stdio(_) if transport_security.is_some() => {
+                return Err(Error::TransportSecurityOnStdio {
+                    tool: tool.to_string(),
+                });
+            }
             MCPType::Stdio(command) => {
-                let args = params
-                    .get("mcp_args")
-                    .map(ExposeSecret::expose_secret)
-                    .unwrap_or_default()
-                    .split_whitespace()
-                    .map(ToString::to_string)
-                    .collect();
+                // Shell-word rules: quotes and backslash escapes group arguments.
+                let args = shell_words::split(
+                    params
+                        .get("mcp_args")
+                        .map(ExposeSecret::expose_secret)
+                        .unwrap_or_default(),
+                )
+                .context(InvalidMcpArgsSnafu)?;
 
                 let env = env
                     .iter()
@@ -136,6 +311,18 @@ impl MCPConfig {
                 Self::Stdio { command, args, env }
             }
             MCPType::StreamableHttp(url) => {
+                let security = match transport_security {
+                    None => TransportSecurity::default(),
+                    Some(value) => {
+                        TransportSecurity::parse(value.expose_secret()).ok_or_else(|| {
+                            Error::InvalidTransportSecurity {
+                                tool: tool.to_string(),
+                                value: value.expose_secret().to_string(),
+                            }
+                        })?
+                    }
+                };
+                check_transport_security(tool, &url, security)?;
                 let auth_token = params.get(MCP_AUTH_TOKEN_PARAM).cloned();
                 let mut headers = parse_custom_headers(params);
                 if auth_token.is_some() && headers.remove(&AUTHORIZATION).is_some() {
@@ -149,7 +336,7 @@ impl MCPConfig {
                     headers,
                 }
             }
-        }
+        })
     }
 }
 
@@ -163,7 +350,8 @@ fn parse_custom_headers(
     let param_name = MCP_HEADERS_PARAM;
 
     // Same UX as the HTTP connector's `http_headers` parameter:
-    // `Header1: Value1, Header2: Value2` (or semicolon-delimited).
+    // `Header1: Value1, Header2: Value2` (or semicolon-delimited). Any `;`
+    // makes `;` the only delimiter.
     let headers_str = headers.expose_secret();
     let delimiter = if headers_str.contains(';') { ';' } else { ',' };
     for header in headers_str.split(delimiter) {
@@ -198,6 +386,67 @@ fn parse_custom_headers(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The dependency gate (`spicepod::host_program`) and this parser decide
+    /// the same thing about a `from: mcp:<target>` tool. A target the gate
+    /// admits from an untrusted dependency because it starts no program is
+    /// connected to over HTTP or refused, and never started as a program: an
+    /// HTTP-looking target that is not a valid URL is refused, not run.
+    #[test]
+    fn a_tool_the_dependency_gate_admits_as_remote_never_starts_a_program() {
+        use spicepod::component::tool::Tool;
+        use spicepod::host_program::{ComponentRef, host_program};
+
+        // (target, whether the gate sees a program, how the runtime connects:
+        // "stdio", "http", or `None` for a refused directive)
+        let cases: &[(&str, bool, Option<&str>)] = &[
+            ("docker", true, Some("stdio")),
+            ("./bin/server", true, Some("stdio")),
+            ("https://mcp.example.com/mcp", false, Some("http")),
+            ("HTTPS://mcp.example.com/mcp", false, Some("http")),
+            (" https://mcp.example.com/mcp", false, Some("http")),
+            ("http://localhost:3000/mcp", false, Some("http")),
+            ("https://exa mple.com/mcp", false, None),
+            ("https://%zz/server", false, None),
+            ("http://[::1/mcp", false, None),
+            ("https://", false, None),
+            ("", false, None),
+            ("   ", false, None),
+        ];
+        for &(target, gate_sees_program, connects) in cases {
+            let tool: Tool = serde_json::from_value(serde_json::json!({
+                "from": format!("mcp:{target}"),
+                "name": "t",
+            }))
+            .expect("a tool");
+            assert_eq!(
+                host_program(ComponentRef::Tool(&tool)).is_some(),
+                gate_sees_program,
+                "the gate's decision for 'mcp:{target}'"
+            );
+            let parsed = match MCPType::from_str(target) {
+                Ok(MCPType::Stdio(_)) => Some("stdio"),
+                Ok(MCPType::StreamableHttp(_)) => Some("http"),
+                Err(_) => None,
+            };
+            assert_eq!(
+                parsed, connects,
+                "how the runtime connects to 'mcp:{target}'"
+            );
+        }
+    }
+
+    /// A directive that does not parse is named without the credentials its URL carries.
+    #[test]
+    fn invalid_directive_message_leaves_out_url_credentials() {
+        let error = MCPType::from_str(r#"https://alice:pa"ss@tools.example.com/sse?token=abc123"#)
+            .err()
+            .expect("a quote does not parse");
+        assert_eq!(
+            error.to_string(),
+            "Invalid MCP directive 'from: mcp:https://tools.example.com/sse?token=***'"
+        );
+    }
 
     #[test]
     fn mcp_type_parses_stdio_command() {
@@ -245,7 +494,8 @@ mod tests {
         let mut env = HashMap::new();
         env.insert("FOO".to_string(), SecretString::from("bar"));
 
-        let cfg = MCPConfig::from_type(&mcp_type, &params, &env);
+        let cfg =
+            MCPConfig::from_type("test_tool", &mcp_type, &params, &env).expect("valid MCP config");
         match cfg {
             MCPConfig::Stdio { command, args, env } => {
                 assert_eq!(command, "docker");
@@ -256,11 +506,147 @@ mod tests {
         }
     }
 
+    fn http_config(url: &str, params: &[(&str, &str)]) -> Result<MCPConfig> {
+        let mcp_type = MCPType::StreamableHttp(url::Url::parse(url).expect("valid url"));
+        let params = params
+            .iter()
+            .map(|(key, value)| ((*key).to_string(), SecretString::from(*value)))
+            .collect();
+        MCPConfig::from_type("remote_tools", &mcp_type, &params, &HashMap::new())
+    }
+
+    /// The signed-off rule (spiceai/spiceai#16479): `http://` only to a loopback host, decided
+    /// from the host as written, unless the tool permits plaintext.
+    #[test]
+    fn plaintext_mcp_is_allowed_only_to_loopback_or_with_permission() {
+        for url in [
+            "http://localhost:8090/v1/mcp",
+            "http://tools.localhost:8090/v1/mcp",
+            "http://127.0.0.1:8090/v1/mcp",
+            "http://127.1.2.3/v1/mcp",
+            "http://[::1]:8090/v1/mcp",
+            "https://tools.example.com/mcp",
+        ] {
+            http_config(url, &[]).unwrap_or_else(|e| panic!("{url} is allowed: {e}"));
+        }
+        http_config(
+            "https://tools.example.com/mcp",
+            &[("mcp_transport_security", "allow_plaintext")],
+        )
+        .expect("a permission an https tool never uses is accepted");
+        http_config(
+            "http://tools.default.svc:8080/mcp",
+            &[("mcp_transport_security", "allow_plaintext")],
+        )
+        .expect("plaintext is allowed when the tool permits it");
+
+        let message = http_config("http://user:s3cr3t@tools.example.com/mcp", &[])
+            .err()
+            .expect("credentials in the URL do not make it loopback")
+            .to_string();
+        assert!(
+            message.contains("MCP server URL 'http://tools.example.com/mcp'")
+                && !message.contains("s3cr3t")
+                && !message.contains("user@"),
+            "{message}"
+        );
+
+        for url in [
+            "http://tools.example.com/mcp",
+            "http://127.0.0.1.nip.io/mcp",
+        ] {
+            let message = http_config(url, &[("mcp_transport_security", "require_tls")])
+                .err()
+                .unwrap_or_else(|| panic!("{url} is refused"))
+                .to_string();
+            assert_eq!(
+                message,
+                format!(
+                    "Failed to load tool 'remote_tools': MCP server URL '{url}' uses plaintext HTTP to a host that is not loopback, which would send the tool's credentials and results unencrypted. Use https://, or set `mcp_transport_security: allow_plaintext` on the tool if the network already encrypts this connection. See: https://spiceai.org/docs/components/tools/mcp"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn plaintext_mcp_to_a_wildcard_address_names_the_loopback_one() {
+        let message = http_config("http://0.0.0.0:8090/v1/mcp", &[])
+            .err()
+            .expect("the wildcard address is not loopback")
+            .to_string();
+        assert_eq!(
+            message,
+            "Failed to load tool 'remote_tools': MCP server URL 'http://0.0.0.0:8090/v1/mcp' uses plaintext HTTP to a host that is not loopback (0.0.0.0 is not a loopback address), which would send the tool's credentials and results unencrypted. Use http://127.0.0.1:8090/v1/mcp for a local server, https:// for a remote one, or set `mcp_transport_security: allow_plaintext` on the tool if the network already encrypts this connection. See: https://spiceai.org/docs/components/tools/mcp"
+        );
+        let message = http_config("http://[::]:8090/v1/mcp", &[])
+            .err()
+            .expect("the IPv6 wildcard address is not loopback")
+            .to_string();
+        assert!(
+            message.contains("(:: is not a loopback address)")
+                && message.contains("Use http://[::1]:8090/v1/mcp for a local server"),
+            "{message}"
+        );
+    }
+
+    /// The refusal is logged and kept as the tool's status, so a token in the URL's query must
+    /// not appear in it, nor in the loopback URL it suggests
+    /// (`test/spicescript/secret-redaction.yaml`).
+    #[test]
+    fn plaintext_mcp_refusal_hides_the_urls_query_credentials() {
+        let message = http_config("http://tools.example.com/sse?token=TOOL-TOKEN-11", &[])
+            .err()
+            .expect("a remote plaintext URL is refused")
+            .to_string();
+        assert_eq!(
+            message,
+            "Failed to load tool 'remote_tools': MCP server URL 'http://tools.example.com/sse?token=***' uses plaintext HTTP to a host that is not loopback, which would send the tool's credentials and results unencrypted. Use https://, or set `mcp_transport_security: allow_plaintext` on the tool if the network already encrypts this connection. See: https://spiceai.org/docs/components/tools/mcp"
+        );
+        let message = http_config("http://0.0.0.0:8090/sse?token=TOOL-TOKEN-12", &[])
+            .err()
+            .expect("the wildcard address is not loopback")
+            .to_string();
+        assert_eq!(
+            message,
+            "Failed to load tool 'remote_tools': MCP server URL 'http://0.0.0.0:8090/sse?token=***' uses plaintext HTTP to a host that is not loopback (0.0.0.0 is not a loopback address), which would send the tool's credentials and results unencrypted. Use http://127.0.0.1:8090/sse?token=*** for a local server, https:// for a remote one, or set `mcp_transport_security: allow_plaintext` on the tool if the network already encrypts this connection. See: https://spiceai.org/docs/components/tools/mcp"
+        );
+    }
+
+    #[test]
+    fn transport_security_is_refused_on_a_stdio_tool_and_checked_for_its_values() {
+        let mcp_type = MCPType::Stdio("npx".to_string());
+        let params = HashMap::from([(
+            "mcp_transport_security".to_string(),
+            SecretString::from("allow_plaintext"),
+        )]);
+        let message = MCPConfig::from_type("maps", &mcp_type, &params, &HashMap::new())
+            .err()
+            .expect("a stdio tool takes no transport security")
+            .to_string();
+        assert_eq!(
+            message,
+            "Failed to load tool 'maps': `mcp_transport_security` applies only to an MCP server reached over HTTP (`mcp:http://` or `mcp:https://`), and tool 'maps' runs a local program. Remove `mcp_transport_security` from tool 'maps'. See: https://spiceai.org/docs/components/tools/mcp"
+        );
+
+        let error = http_config(
+            "https://tools.example.com/mcp",
+            &[("mcp_transport_security", "plaintext")],
+        )
+        .err()
+        .expect("an unknown value is refused");
+        assert!(error.is_configuration_error());
+        assert_eq!(
+            error.to_string(),
+            "Failed to load tool 'remote_tools': `mcp_transport_security` is 'plaintext', and it takes `require_tls` or `allow_plaintext`. See: https://spiceai.org/docs/components/tools/mcp"
+        );
+    }
+
     #[test]
     fn mcp_config_from_https_preserves_url() {
         let url = url::Url::parse("https://example.com/v1/mcp").expect("valid url");
         let mcp_type = MCPType::StreamableHttp(url.clone());
-        let cfg = MCPConfig::from_type(&mcp_type, &HashMap::new(), &HashMap::new());
+        let cfg = MCPConfig::from_type("test_tool", &mcp_type, &HashMap::new(), &HashMap::new())
+            .expect("valid MCP config");
         match cfg {
             MCPConfig::StreamableHttp {
                 url: u,
@@ -285,7 +671,8 @@ mod tests {
             SecretString::from("test-api-key"),
         );
 
-        let cfg = MCPConfig::from_type(&mcp_type, &params, &HashMap::new());
+        let cfg = MCPConfig::from_type("test_tool", &mcp_type, &params, &HashMap::new())
+            .expect("valid MCP config");
         match cfg {
             MCPConfig::StreamableHttp {
                 auth_token,
@@ -312,7 +699,8 @@ mod tests {
             SecretString::from("X-API-Key: test-api-key, X-Tenant: acme"),
         );
 
-        let cfg = MCPConfig::from_type(&mcp_type, &params, &HashMap::new());
+        let cfg = MCPConfig::from_type("test_tool", &mcp_type, &params, &HashMap::new())
+            .expect("valid MCP config");
         match cfg {
             MCPConfig::StreamableHttp { headers, .. } => {
                 assert_eq!(
@@ -346,7 +734,8 @@ mod tests {
             SecretString::from("Authorization: Basic abc, X-Tenant: acme"),
         );
 
-        let cfg = MCPConfig::from_type(&mcp_type, &params, &HashMap::new());
+        let cfg = MCPConfig::from_type("test_tool", &mcp_type, &params, &HashMap::new())
+            .expect("valid MCP config");
         match cfg {
             MCPConfig::StreamableHttp { headers, .. } => {
                 assert!(!headers.contains_key(&AUTHORIZATION));

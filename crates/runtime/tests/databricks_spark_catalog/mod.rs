@@ -41,7 +41,7 @@ async fn databricks_spark_connect_integration_test_catalog() -> Result<(), anyho
     test_request_context()
         .scope(async {
             let mut db_catalog =
-                Catalog::new("databricks:spiceai_sandbox".to_string(), "db_uc".to_string());
+                Catalog::new("databricks:spiceai_ci".to_string(), "db_uc".to_string());
             db_catalog.include = vec!["tpch.*".to_string(), "tpcds.*".to_string()];
             db_catalog.params = Some(get_params());
 
@@ -80,11 +80,11 @@ async fn databricks_spark_connect_integration_test_catalog() -> Result<(), anyho
                     let results = arrow::util::pretty::pretty_format_batches(&result_batches)
                         .expect("should pretty print result batch");
                     insta::with_settings!({
-                        description => format!("Databricks Catalog (mode: spark_connect) Integration Test Results"),
+                        description => "Databricks Catalog (mode: spark_connect) Integration Test Results",
                         omit_expression => true,
                         snapshot_path => "../snapshots"
                     }, {
-                        insta::assert_snapshot!(format!("test_select_tpch"), results);
+                        insta::assert_snapshot!("test_select_tpch", results);
                     });
                 })),
             ),
@@ -101,11 +101,11 @@ async fn databricks_spark_connect_integration_test_catalog() -> Result<(), anyho
                     let results = arrow::util::pretty::pretty_format_batches(&result_batches)
                         .expect("should pretty print result batch");
                     insta::with_settings!({
-                        description => format!("Databricks Catalog (mode: spark_connect) Integration Test Results"),
+                        description => "Databricks Catalog (mode: spark_connect) Integration Test Results",
                         omit_expression => true,
                         snapshot_path => "../snapshots"
                     }, {
-                        insta::assert_snapshot!(format!("test_select_tpcds"), results);
+                        insta::assert_snapshot!("test_select_tpcds", results);
                     });
                 })),
             ),
@@ -143,10 +143,8 @@ async fn databricks_spark_catalog_schema_discovery_test() -> Result<(), anyhow::
     test_request_context()
         .scope(async {
             // Only include tpch — tpcds should NOT appear
-            let mut db_catalog = Catalog::new(
-                "databricks:spiceai_sandbox".to_string(),
-                "db_uc".to_string(),
-            );
+            let mut db_catalog =
+                Catalog::new("databricks:spiceai_ci".to_string(), "db_uc".to_string());
             db_catalog.include = vec!["tpch.*".to_string()];
             db_catalog.params = Some(get_params());
 
@@ -236,15 +234,19 @@ fn get_params() -> Params {
         vec![
             (
                 "databricks_endpoint".to_string(),
-                "${ env:TEST_DATABRICKS_HOST }".to_string(),
+                "${ env:NEW_DATABRICKS_HOST }".to_string(),
             ),
             (
-                "databricks_token".to_string(),
-                "${ env:TEST_DATABRICKS_TOKEN }".to_string(),
+                "databricks_client_id".to_string(),
+                "${ env:DATABRICKS_OIDC_CLIENT_ID }".to_string(),
+            ),
+            (
+                "databricks_token_audience".to_string(),
+                "${ env:DATABRICKS_OIDC_AUDIENCE }".to_string(),
             ),
             (
                 "databricks_cluster_id".to_string(),
-                "${ env:TEST_DATABRICKS_CLUSTER_ID }".to_string(),
+                "${ env:NEW_DATABRICKS_CLUSTER_ID }".to_string(),
             ),
             ("mode".to_string(), "spark_connect".to_string()),
         ]

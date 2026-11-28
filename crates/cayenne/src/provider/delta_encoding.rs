@@ -56,27 +56,72 @@ limitations under the License.
 //! Maintenance writes ([`WriteClass::Maintenance`]) always use the full default
 //! regardless of the configured level.
 
-use vortex::file::WriteStrategyBuilder;
-use vortex_btrblocks::schemes::{float, integer, string};
-use vortex_btrblocks::{BtrBlocksCompressorBuilder, Scheme, SchemeExt};
+use std::sync::LazyLock;
 
-/// Build a [`BtrBlocksCompressorBuilder`] restricted to exactly `schemes`.
+use vortex::VortexSessionDefault;
+use vortex::file::WriteStrategyBuilder;
+use vortex::utils::aliases::hash_set::HashSet;
+use vortex_btrblocks::schemes::{binary, float, integer, string};
+use vortex_btrblocks::{BtrBlocksCompressorBuilder, CompressionSessionExt, SchemeExt, SchemeId};
+use vortex_session::VortexSession;
+
+/// The session every Cayenne write uses, built once: the default encodings,
+/// compression schemes and editions.
 ///
-/// Starts from [`BtrBlocksCompressorBuilder::empty`] (no schemes registered)
-/// and registers each scheme in turn. Anything the registered schemes cannot
-/// shrink falls back to the canonical (uncompressed) encoding — there is no
-/// explicit "uncompressed" scheme to add in the pinned Vortex API.
+/// A Vortex writer accepts only the encodings of its session's enabled editions,
+/// and fails the write on any other (`Serialized array ID … not permitted by
+/// ctx`). Every compressor below starts from this session, which keeps only the
+/// schemes whose encodings those editions permit.
+static WRITE_SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::default);
+
+/// The session every Cayenne write format uses: the one its write strategies are built from.
+pub(crate) fn write_session() -> VortexSession {
+    WRITE_SESSION.clone()
+}
+
+/// The writer's default compressor: the session's schemes in the default preset,
+/// which leaves out Zstd and Pco.
+fn default_compressor() -> BtrBlocksCompressorBuilder {
+    BtrBlocksCompressorBuilder::from_session(&WRITE_SESSION)
+}
+
+/// The most uncompressed bytes one data block of a string or binary column may reference.
 ///
-/// Callers must pass a duplicate-free list:
-/// [`BtrBlocksCompressorBuilder::with_new_scheme`] panics on a repeated
-/// [`SchemeId`](vortex_btrblocks::SchemeId). The light-level sets below are
-/// curated by hand and contain no duplicates.
-fn builder_with_schemes(schemes: &[&'static dyn Scheme]) -> BtrBlocksCompressorBuilder {
-    schemes
+/// A data block is the smallest unit Vortex reads, and without a cap a string column's block holds
+/// 8,192 rows whatever their width: about 12.5 MiB for ~3 KB JSON documents, all of which a
+/// one-row lookup reads and copies (spiceai/spiceai#15323). Over the cap a block is split into
+/// power-of-two row counts; encodings are still chosen once per 8,192 rows. At 4 MiB a ~3 KB/row
+/// column reads ~7.5x fewer bytes per lookup for ~7% more bytes on disk; a column whose blocks
+/// are under the cap (rows under 512 bytes) is written exactly as without it.
+const DATA_BLOCK_MAX_BYTES: u64 = 4 << 20;
+
+/// A write strategy that compresses with `compressor`.
+fn write_strategy(compressor: BtrBlocksCompressorBuilder) -> WriteStrategyBuilder {
+    WriteStrategyBuilder::from_session(&WRITE_SESSION)
+        .with_btrblocks_builder(compressor)
+        .with_data_block_max_bytes(Some(DATA_BLOCK_MAX_BYTES))
+}
+
+/// Build a [`BtrBlocksCompressorBuilder`] restricted to the schemes `ids` name.
+///
+/// Starts from the session's schemes, so the ones whose encodings its editions
+/// do not permit stay out, and a scheme the session registers in one version
+/// (such as frame-of-reference) is kept whichever version that is. The compact
+/// preset leaves Zstd available, which the default preset drops; every scheme
+/// outside `ids` is then excluded. With no schemes, anything the cascade cannot
+/// shrink falls back to the canonical (uncompressed) encoding.
+fn builder_with_schemes(ids: &[SchemeId]) -> BtrBlocksCompressorBuilder {
+    let wanted: HashSet<SchemeId> = ids.iter().copied().collect();
+    let excluded: Vec<SchemeId> = WRITE_SESSION
+        .compression()
+        .schemes()
         .iter()
-        .fold(BtrBlocksCompressorBuilder::empty(), |builder, &scheme| {
-            builder.with_new_scheme(scheme)
-        })
+        .map(|scheme| scheme.id())
+        .filter(|id| !wanted.contains(id))
+        .collect();
+    default_compressor()
+        .with_compact()
+        .exclude_schemes(excluded)
 }
 
 use crate::metadata::{
@@ -87,24 +132,26 @@ use crate::metadata::{
 /// the session-level strategy the base `VortexFormat` carries, used by
 /// maintenance writes and by delta writes that resolve to a full level.
 ///
-/// `Btrblocks` returns `None`: the Vortex session default IS the `BtrBlocks`
-/// cascade, so no override is registered (byte-for-byte the pre-feature
-/// behavior). `Zstd` extends the default search with the Zstd string schemes
-/// (which the default deliberately excludes); the cascade then picks them per
-/// column when they win. This is what makes the previously-dormant
-/// `cayenne_compression_strategy=zstd` param real.
-pub(crate) fn full_strategy_builder_for(
-    strategy: &CompressionStrategy,
-) -> Option<WriteStrategyBuilder> {
+/// `Btrblocks` is the `BtrBlocks` cascade the Vortex writer defaults to, with
+/// [`DATA_BLOCK_MAX_BYTES`] applied. `Zstd` extends the default search with the
+/// Zstd string schemes (which the default deliberately excludes); the cascade then
+/// picks them per column when they win.
+pub(crate) fn full_strategy_builder_for(strategy: &CompressionStrategy) -> WriteStrategyBuilder {
+    write_strategy(full_compressor_for(strategy))
+}
+
+/// The compressor of the FULL tier for `strategy`.
+fn full_compressor_for(strategy: &CompressionStrategy) -> BtrBlocksCompressorBuilder {
     match strategy {
-        CompressionStrategy::Btrblocks => None,
-        CompressionStrategy::Zstd => {
-            // The default cascade deliberately excludes the Zstd string scheme;
-            // add it so the per-column search can pick it when it wins.
-            let builder =
-                BtrBlocksCompressorBuilder::default().with_new_scheme(&string::ZstdScheme);
-            Some(WriteStrategyBuilder::default().with_btrblocks_builder(builder))
-        }
+        CompressionStrategy::Btrblocks => default_compressor(),
+        // The default preset leaves out the Zstd string scheme. The compact preset
+        // keeps it, along with the binary Zstd and Pco schemes, which stay out so
+        // that only the string search widens.
+        CompressionStrategy::Zstd => default_compressor().with_compact().exclude_schemes([
+            binary::ZstdScheme.id(),
+            integer::PcoScheme.id(),
+            float::PcoScheme.id(),
+        ]),
     }
 }
 
@@ -120,8 +167,21 @@ pub(crate) enum WriteClass {
     Maintenance,
 }
 
+/// Whether a write's encode takes permits from the process-global encode budget
+/// (see `write_budget`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EncodeBudgetUse {
+    /// Takes its shards' permits, capped by its class.
+    Shared,
+    /// Takes none: the whole-table reclaim of an `auto` table, at any size and on
+    /// either kind of delete (see
+    /// `CayenneTableProvider::rewrite_current_snapshot_holding_bounded`).
+    Exempt,
+}
+
 /// How a snapshot write should be treated: the encoding policy it falls under,
-/// and whether it may fan its encode across shards at all.
+/// whether it may fan its encode across shards at all, and whether its encode
+/// takes permits from the global encode budget.
 ///
 /// Bundled because both answer "what kind of write is this?", travel together
 /// through every write path, and are decided by the same caller at the same
@@ -130,6 +190,23 @@ pub(crate) enum WriteClass {
 pub(crate) struct WritePolicy {
     pub(crate) class: WriteClass,
     pub(crate) fan_out: crate::provider::table::EncodeFanOut,
+    pub(crate) encode_budget: EncodeBudgetUse,
+    pub(crate) routing: ShardRouting,
+    /// Encode shards this write may run at most, whatever the table's write
+    /// concurrency asks for. `None` leaves the fan-out to the table.
+    pub(crate) max_shards: Option<usize>,
+}
+
+/// How a sharded write assigns its input to the shard encoders.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ShardRouting {
+    /// Split every batch row-wise on the shard key (configured, inferred, or
+    /// the primary key), or on range bounds when the caller supplies them.
+    Key,
+    /// Hand whole batches to the shards in turn when the table requested no
+    /// layout. A row-wise split hashes every row on the single task that feeds
+    /// the encoders, which bounds a bulk load's throughput.
+    WholeBatch,
 }
 
 impl WritePolicy {
@@ -137,6 +214,19 @@ impl WritePolicy {
     pub(crate) const DELTA: Self = Self {
         class: WriteClass::Delta,
         fan_out: crate::provider::table::EncodeFanOut::Sized,
+        encode_budget: EncodeBudgetUse::Shared,
+        routing: ShardRouting::Key,
+        max_shards: None,
+    };
+
+    /// A load into an empty table, routed in whole batches. It writes the
+    /// table's durable files, as a full refresh's replace does, so it is
+    /// maintenance: it encodes at the full level, leaves the encode permits
+    /// reserved for deltas free, and finishes its secondary index runs before
+    /// it is visible.
+    pub(crate) const BULK_LOAD: Self = Self {
+        routing: ShardRouting::WholeBatch,
+        ..Self::MAINTENANCE
     };
 
     /// A maintenance rewrite that may shard: compaction outputs and overwrites
@@ -144,6 +234,9 @@ impl WritePolicy {
     pub(crate) const MAINTENANCE: Self = Self {
         class: WriteClass::Maintenance,
         fan_out: crate::provider::table::EncodeFanOut::Sized,
+        encode_budget: EncodeBudgetUse::Shared,
+        routing: ShardRouting::Key,
+        max_shards: None,
     };
 
     /// A maintenance rewrite that must emit ONE sequence of files, whatever the
@@ -151,7 +244,18 @@ impl WritePolicy {
     pub(crate) const MAINTENANCE_SERIAL: Self = Self {
         class: WriteClass::Maintenance,
         fan_out: crate::provider::table::EncodeFanOut::Serial,
+        encode_budget: EncodeBudgetUse::Shared,
+        routing: ShardRouting::Key,
+        max_shards: None,
     };
+
+    /// This policy, with an encode that takes no permit from the global budget.
+    pub(crate) const fn without_encode_budget(self) -> Self {
+        Self {
+            encode_budget: EncodeBudgetUse::Exempt,
+            ..self
+        }
+    }
 }
 
 /// Level used for every [`WriteClass::Maintenance`] write: the full default
@@ -200,26 +304,26 @@ pub(crate) fn effective_level(encoding: DeltaEncoding, write_class: WriteClass) 
 /// byte-for-byte today's behavior. Lower levels return a
 /// [`WriteStrategyBuilder`] whose compressor is restricted to the level's
 /// scheme set (see the module table).
-pub(crate) fn strategy_builder_for_level(level: u8) -> Option<WriteStrategyBuilder> {
+#[must_use]
+pub fn strategy_builder_for_level(level: u8) -> Option<WriteStrategyBuilder> {
     if level >= FULL_LEVEL {
         return None;
     }
 
-    // Pinned-Vortex `BtrBlocks` is scheme-list driven: an `empty()` builder has
-    // no schemes, so the cascade falls back to canonical (uncompressed) arrays
-    // for anything the registered schemes can't shrink — there is no explicit
-    // "uncompressed" scheme to add. Each light level starts from `empty()` and
-    // registers a widening subset; the full tier (handled above by the early
-    // return) keeps the session-default cascade.
+    // `BtrBlocks` is scheme-list driven: with no schemes the cascade falls back
+    // to canonical (uncompressed) arrays for anything it cannot shrink — there
+    // is no explicit "uncompressed" scheme to add. Each light level keeps a
+    // widening subset of the session's schemes; the full tier (handled above by
+    // the early return) keeps the session-default cascade.
     let builder = match level {
         // 0: no schemes — pure canonical/uncompressed (zero search, zero transform).
         0 => BtrBlocksCompressorBuilder::empty(),
         // 1: + sparse detection (near-free; common CDC shapes). Constant
         // detection is built into the cascading compressor as of Vortex 0.79.
         1 => builder_with_schemes(&[
-            &integer::SparseScheme,
-            &float::NullDominatedSparseScheme,
-            &string::NullDominatedSparseScheme,
+            integer::SparseScheme.id(),
+            float::NullDominatedSparseScheme.id(),
+            string::NullDominatedSparseScheme.id(),
         ]),
         // 2 (the `auto` light level): string Zstd only. One entropy-coding
         // pass over the string residual captures most of the transient-file
@@ -230,30 +334,30 @@ pub(crate) fn strategy_builder_for_level(level: u8) -> Option<WriteStrategyBuild
         // canonical here; compaction's FULL re-encode optimizes them for the
         // long-lived artifact. Dict+numeric light sets remain at level 3 as
         // the explicit A/B rung (dict+zstd measured only ~4% smaller).
-        2 => builder_with_schemes(&[&string::ZstdScheme]),
+        2 => builder_with_schemes(&[string::ZstdScheme.id()]),
         // 3: rich light — dictionaries + cheap numeric schemes + Zstd.
         3 => builder_with_schemes(&[
-            &integer::SparseScheme,
-            &integer::IntDictScheme,
-            &integer::FoRScheme,
-            &integer::BitPackingScheme,
-            &integer::ZigZagScheme,
-            &integer::RunEndScheme,
-            &integer::SequenceScheme,
-            &float::NullDominatedSparseScheme,
-            &float::FloatDictScheme,
-            &float::FloatRLEScheme,
-            &string::NullDominatedSparseScheme,
-            &string::StringDictScheme,
-            &string::ZstdScheme,
+            integer::SparseScheme.id(),
+            integer::IntDictScheme.id(),
+            integer::FoRScheme::v1().id(),
+            integer::BitPackingScheme::v1().id(),
+            integer::ZigZagScheme.id(),
+            integer::RunEndScheme.id(),
+            integer::SequenceScheme.id(),
+            float::NullDominatedSparseScheme.id(),
+            float::FloatDictScheme.id(),
+            float::FloatRLEScheme.id(),
+            string::NullDominatedSparseScheme.id(),
+            string::StringDictScheme.id(),
+            string::ZstdScheme.id(),
         ]),
         // 4-6: everything in the default set except FSST — the symbol-table
         // training is the profiled dominant fixed cost on small string-bearing
         // deltas; numeric schemes keep their full default sets.
-        _ => BtrBlocksCompressorBuilder::default().exclude_schemes([string::FSSTScheme.id()]),
+        _ => default_compressor().exclude_schemes([string::FSSTScheme.id()]),
     };
 
-    Some(WriteStrategyBuilder::default().with_btrblocks_builder(builder))
+    Some(write_strategy(builder))
 }
 
 #[cfg(test)]
@@ -338,48 +442,46 @@ mod tests {
         );
     }
 
+    /// `zstd` adds the Zstd string scheme to the search, which the default
+    /// cascade leaves out: on strings whose repeats are longer than FSST's
+    /// symbols, only the `zstd` strategy encodes with it.
     #[test]
     fn zstd_full_strategy_includes_zstd_string_schemes() {
-        // Engagement at the mapping level: `zstd` must actually add the Zstd
-        // string scheme to the search (the default set excludes it), and
-        // `btrblocks` must register no override (session default = the
-        // pre-feature cascade).
-        assert!(
-            full_strategy_builder_for(&CompressionStrategy::Btrblocks).is_none(),
-            "btrblocks must use the session-default strategy (no override)"
-        );
-        assert!(
-            full_strategy_builder_for(&CompressionStrategy::Zstd).is_some(),
-            "zstd must register a full-tier strategy override"
-        );
+        use vortex::array::IntoArray;
+        use vortex::array::VortexSessionExecute;
+        use vortex::array::arrays::VarBinViewArray;
 
-        // The pinned Vortex builder no longer exposes its scheme list, so probe
-        // membership through `with_new_scheme`, which panics iff a scheme with
-        // the same `SchemeId` is already registered.
-        //
-        // The default cascade must NOT contain the Zstd string scheme — adding
-        // it must therefore succeed (no panic). This is the distinguishing
-        // addition that makes `cayenne_compression_strategy=zstd` real.
-        let added = std::panic::catch_unwind(|| {
-            BtrBlocksCompressorBuilder::default().with_new_scheme(&string::ZstdScheme)
-        });
-        assert!(
-            added.is_ok(),
-            "the default cascade must NOT already include the Zstd string \
-             scheme (it is the zstd param's distinguishing addition)"
-        );
+        // A 2 KiB run repeated in every row, with a short unique suffix.
+        let mut state = 0x9e37_79b9_u64;
+        let base: String = (0..2048)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                char::from(b'a' + u8::try_from(state % 26).expect("a letter"))
+            })
+            .collect();
+        let strings = VarBinViewArray::from_iter_str((0..1024).map(|row| format!("{base}{row}")))
+            .into_array();
 
-        // ...and once added, registering it a second time must panic, proving
-        // the zstd full-tier builder genuinely carries the Zstd string scheme.
-        let double_add = std::panic::catch_unwind(|| {
-            BtrBlocksCompressorBuilder::default()
-                .with_new_scheme(&string::ZstdScheme)
-                .with_new_scheme(&string::ZstdScheme)
-        });
+        let encodings = |strategy: &CompressionStrategy| {
+            let mut ctx = WRITE_SESSION.create_execution_ctx();
+            full_compressor_for(strategy)
+                .build()
+                .compress(&strings, &mut ctx)
+                .expect("compress")
+                .display_tree_encodings_only()
+                .to_string()
+        };
+        let zstd = encodings(&CompressionStrategy::Zstd);
+        let btrblocks = encodings(&CompressionStrategy::Btrblocks);
         assert!(
-            double_add.is_err(),
-            "the zstd full-tier compressor must include the Zstd string scheme \
-             in the search"
+            zstd.contains("zstd"),
+            "the zstd strategy encodes these strings with Zstd: {zstd}"
+        );
+        assert!(
+            !btrblocks.contains("zstd"),
+            "the default cascade has no Zstd scheme: {btrblocks}"
         );
     }
 
@@ -393,13 +495,192 @@ mod tests {
         }
     }
 
-    #[test]
-    fn light_levels_produce_strategy_overrides() {
+    #[tokio::test(flavor = "multi_thread")]
+    async fn light_levels_produce_strategy_overrides() {
         for level in 0..FULL_LEVEL {
             assert!(
                 strategy_builder_for_level(level).is_some(),
                 "level {level} must produce a restricted-scheme strategy override"
             );
         }
+
+        // The overrides are not interchangeable. The pinned builder no longer exposes its
+        // scheme list, so compare what each writes for the same column: level 0 registers no
+        // scheme, so strings stay canonical — larger even than the full default cascade —
+        // while the `auto` light level and the rich light level both carry string `Zstd`.
+        let batch = compressible_strings();
+        let canonical = encoded_file_size(0, &batch).await;
+        let full = encoded_file_size(FULL_LEVEL, &batch).await;
+        let auto_light = encoded_file_size(AUTO_LIGHT_LEVEL, &batch).await;
+        let rich_light = encoded_file_size(3, &batch).await;
+        assert!(
+            full < canonical,
+            "level 0 must leave strings uncompressed: {canonical} bytes vs {full} for the full cascade"
+        );
+        assert!(
+            auto_light * 2 < canonical,
+            "the auto light level must Zstd-encode strings: {auto_light} bytes vs {canonical} canonical"
+        );
+        assert!(
+            rich_light * 2 < canonical,
+            "level 3 must Zstd-encode strings: {rich_light} bytes vs {canonical} canonical"
+        );
+    }
+
+    /// Writes `batch` with `strategy`, or the writer default, and returns the file bytes and
+    /// its segment count.
+    async fn write_file(
+        strategy: Option<WriteStrategyBuilder>,
+        batch: &arrow::array::RecordBatch,
+    ) -> (vortex::buffer::ByteBuffer, usize) {
+        use vortex::array::stream::ArrayStreamAdapter;
+        use vortex::arrow::ArrowSessionExt;
+        use vortex::buffer::ByteBufferMut;
+        use vortex::file::{OpenOptionsSessionExt, WriteOptionsSessionExt};
+
+        let session = write_session();
+
+        let schema = batch.schema();
+        let arrow = session.arrow();
+        let dtype = arrow
+            .from_arrow_schema(&schema)
+            .expect("schema converts to a Vortex dtype");
+        let chunk = arrow.from_arrow_record_batch(batch.clone(), &schema);
+        drop(arrow);
+        let stream = ArrayStreamAdapter::new(dtype, futures::stream::iter([chunk]));
+        let mut file = ByteBufferMut::empty();
+        let mut options = session.write_options();
+        if let Some(strategy) = strategy {
+            options = options.with_strategy(strategy.build());
+        }
+        options
+            .write(&mut file, stream)
+            .await
+            .expect("write the probe table");
+        let file = file.freeze();
+        let segments = session
+            .open_options()
+            .open_buffer(file.clone())
+            .expect("open the probe table")
+            .footer()
+            .segment_map()
+            .len();
+        (file, segments)
+    }
+
+    /// A table of `rows` rows: an integer key and a string column of `width`-byte values.
+    fn keyed_strings(rows: usize, width: usize) -> arrow::array::RecordBatch {
+        use std::fmt::Write as _;
+
+        let ids: Vec<i64> = (0..i64::try_from(rows).expect("row count fits in i64")).collect();
+        let values: Vec<String> = (0..rows)
+            .map(|i| {
+                let mut v = format!("{{\"id\":{i},\"body\":\"");
+                while v.len() < width {
+                    let token = (i * 31 + v.len()) % 977;
+                    write!(v, "item-{token:x}-").expect("writing to a String cannot fail");
+                }
+                v
+            })
+            .collect();
+        arrow::array::RecordBatch::try_from_iter([
+            (
+                "id",
+                std::sync::Arc::new(arrow::array::Int64Array::from(ids)) as arrow::array::ArrayRef,
+            ),
+            (
+                "s",
+                std::sync::Arc::new(arrow::array::StringArray::from(values))
+                    as arrow::array::ArrayRef,
+            ),
+        ])
+        .expect("build the probe batch")
+    }
+
+    /// Below the data block cap the full tier is the Vortex writer's own default, to the byte.
+    #[tokio::test]
+    async fn btrblocks_full_tier_matches_the_writer_default_below_the_cap() {
+        // 64-byte strings: an 8,192-row block references ~640 KiB, under the 4 MiB cap.
+        let batch = keyed_strings(20_000, 64);
+        let (default_file, _) = write_file(None, &batch).await;
+        let (full_file, _) = write_file(
+            Some(full_strategy_builder_for(&CompressionStrategy::Btrblocks)),
+            &batch,
+        )
+        .await;
+        assert_eq!(full_file.len(), default_file.len());
+        assert!(
+            full_file.as_slice() == default_file.as_slice(),
+            "the full tier must write the same bytes as the writer default"
+        );
+    }
+
+    /// Over the cap a string column's blocks are split, and the file reads back as written.
+    #[tokio::test]
+    async fn btrblocks_full_tier_splits_wide_string_blocks() {
+        use vortex::array::stream::ArrayStreamExt;
+        use vortex::arrow::ArrowSessionExt;
+        use vortex::file::OpenOptionsSessionExt;
+
+        // ~3 KB strings: an 8,192-row block references ~24 MiB, so a 4 MiB cap
+        // splits it into 1,024-row blocks.
+        let batch = keyed_strings(16_384, 3000);
+        let (default_file, default_segments) = write_file(None, &batch).await;
+        let session = write_session();
+        let (full_file, full_segments) = write_file(
+            Some(full_strategy_builder_for(&CompressionStrategy::Btrblocks)),
+            &batch,
+        )
+        .await;
+        assert!(
+            full_segments >= default_segments + 12,
+            "a 4 MiB cap must split the two 8,192-row blocks of `s`: {full_segments} segments vs {default_segments}"
+        );
+        assert!(full_file.len() > default_file.len() / 2);
+
+        let read = session
+            .open_options()
+            .open_buffer(full_file)
+            .expect("open")
+            .scan()
+            .expect("scan")
+            .into_array_stream()
+            .expect("stream")
+            .read_all()
+            .await
+            .expect("read back");
+        let mut ctx = vortex::array::VortexSessionExecute::create_execution_ctx(&session);
+        let target =
+            arrow::datatypes::Field::new_struct("", batch.schema().fields().clone(), false);
+        let read = session
+            .arrow()
+            .execute_arrow(read, Some(&target), &mut ctx)
+            .expect("to arrow");
+        let read = arrow::array::RecordBatch::from(
+            arrow::array::AsArray::as_struct(read.as_ref()).clone(),
+        );
+        assert_eq!(read, batch);
+    }
+
+    /// One `Utf8` column of 8,192 distinct values that share long runs of text: no
+    /// dictionary helps, but an entropy coder shrinks the shared text.
+    fn compressible_strings() -> arrow::array::RecordBatch {
+        let values: Vec<String> = (0..8192)
+            .map(|i| format!("customer-{i:08}-segment-wholesale-region-north-america-padding"))
+            .collect();
+        arrow::array::RecordBatch::try_from_iter([(
+            "s",
+            std::sync::Arc::new(arrow::array::StringArray::from(values)) as arrow::array::ArrayRef,
+        )])
+        .expect("build the probe batch")
+    }
+
+    /// The size of the file `batch` is written to through the strategy `level` resolves
+    /// to; a full level writes with the session-default cascade.
+    async fn encoded_file_size(level: u8, batch: &arrow::array::RecordBatch) -> usize {
+        write_file(strategy_builder_for_level(level), batch)
+            .await
+            .0
+            .len()
     }
 }

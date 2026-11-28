@@ -23,10 +23,11 @@ use crate::catalog_filter::TableSelector;
 use async_trait::async_trait;
 use datafusion::catalog::{CatalogProvider, SchemaProvider, TableProvider};
 use datafusion::error::Result as DFResult;
-use futures::future::try_join_all;
+use futures::future::join_all;
 use iceberg::{Catalog, NamespaceIdent, TableIdent};
 use iceberg_datafusion::IcebergTableProvider;
 use tokio::sync::Semaphore;
+use util::single_line;
 
 use crate::RefreshableCatalogProvider;
 use crate::iceberg::catalog::Error;
@@ -97,6 +98,7 @@ impl IcebergCatalogProvider {
             root_namespace.as_ref(),
             selector,
             table_wrapper.as_ref(),
+            &HashMap::new(),
         )
         .await?;
 
@@ -122,63 +124,133 @@ impl IcebergCatalogProvider {
     }
 
     /// Load all schemas (namespaces) from the Iceberg catalog.
+    ///
+    /// A namespace whose tables cannot be listed keeps its schema in `previous`,
+    /// or is left out when it has none, so one namespace cannot fail the catalog.
+    /// When every namespace, or every table, that the load tried failed, the
+    /// catalog cannot be read at all and the load returns the first error.
     async fn load_schemas(
         client: Arc<dyn Catalog>,
         root_namespace: Option<&NamespaceIdent>,
         selector: &TableSelector,
         table_wrapper: Option<&CatalogTableWrapper>,
+        previous: &HashMap<String, Arc<dyn SchemaProvider>>,
     ) -> Result<HashMap<String, Arc<dyn SchemaProvider>>> {
         // Create the semaphore first, so we can use it in the closures below
         let load_semaphore = Arc::new(Semaphore::new(10));
 
-        let schema_names: Vec<_> = match client.list_namespaces(root_namespace).await {
-            Ok(namespaces) => namespaces
-                .iter()
-                .flat_map(|ns| ns.as_ref().clone())
-                .collect(),
-            Err(e) => match e.kind() {
-                iceberg::ErrorKind::DataInvalid => {
-                    // Unfortunately, there isn't a better way to handle this
-                    let err_msg = e.to_string();
+        // Keep each child namespace as a full `NamespaceIdent`. A REST catalog
+        // returns children of `root_namespace` as multi-level identifiers (e.g.
+        // `["spice", "public"]`); splitting them into single-level identifiers
+        // would list tables under `/v1/namespaces/public` instead of
+        // `/v1/namespaces/spice%1Fpublic`.
+        let child_namespaces: Vec<NamespaceIdent> =
+            match client.list_namespaces(root_namespace).await {
+                Ok(namespaces) => namespaces,
+                Err(e) => match e.kind() {
+                    iceberg::ErrorKind::DataInvalid => {
+                        // Unfortunately, there isn't a better way to handle this
+                        let err_msg = e.to_string();
 
-                    if let Some(namespace) = root_namespace
-                        && (err_msg.contains("NoSuchNamespaceException")
-                            || err_msg.contains("Namespace does not exist"))
-                    {
-                        return Err(Error::NamespaceDoesNotExist {
-                            namespace: namespace.join("."),
-                        });
+                        if let Some(namespace) = root_namespace
+                            && (err_msg.contains("NoSuchNamespaceException")
+                                || err_msg.contains("Namespace does not exist"))
+                        {
+                            return Err(Error::NamespaceDoesNotExist {
+                                namespace: namespace.join("."),
+                            });
+                        }
+
+                        return Err(handle_iceberg_error(e));
                     }
+                    _ => return Err(handle_iceberg_error(e)),
+                },
+            };
 
-                    return Err(handle_iceberg_error(e));
-                }
-                _ => return Err(handle_iceberg_error(e)),
-            },
-        };
-
-        let providers = try_join_all(schema_names.iter().map(|name| {
+        let loads = join_all(child_namespaces.iter().map(|namespace| {
             let semaphore_clone = Arc::clone(&load_semaphore);
             IcebergSchemaProvider::try_new(
                 Arc::clone(&client),
-                NamespaceIdent::new(name.clone()),
+                namespace.clone(),
                 semaphore_clone,
                 selector,
                 table_wrapper.cloned(),
+                previous.get(&schema_name_for_namespace(namespace)).cloned(),
             )
         }))
-        .await?;
+        .await;
 
-        let schemas: HashMap<String, Arc<dyn SchemaProvider>> = schema_names
-            .into_iter()
-            .zip(providers)
-            .map(|(name, provider)| {
-                let provider = Arc::new(provider) as Arc<dyn SchemaProvider>;
-                (name, provider)
-            })
-            .collect();
+        let mut schemas = HashMap::new();
+        let mut listed = Loads::default();
+        let mut tables = Loads::default();
+        for (namespace, load) in child_namespaces.iter().zip(loads) {
+            let name = schema_name_for_namespace(namespace);
+            match (load, previous.get(&name)) {
+                (Ok((provider, loads)), _) => {
+                    listed.loaded += 1;
+                    tables.merge(loads);
+                    schemas.insert(name, Arc::new(provider) as Arc<dyn SchemaProvider>);
+                }
+                (Err(e), Some(provider)) => {
+                    tracing::warn!(
+                        "Cannot list the tables of Iceberg namespace '{}'; it keeps the tables it had: {}",
+                        namespace.join("."),
+                        single_line(&e.to_string())
+                    );
+                    schemas.insert(name, Arc::clone(provider));
+                    listed.fail(e);
+                }
+                (Err(e), None) => {
+                    tracing::warn!(
+                        "Cannot list the tables of Iceberg namespace '{}', skipping it: {}",
+                        namespace.join("."),
+                        single_line(&e.to_string())
+                    );
+                    listed.fail(e);
+                }
+            }
+        }
+
+        if let Some(e) = listed.total_failure().or_else(|| tables.total_failure()) {
+            return Err(e);
+        }
 
         Ok(schemas)
     }
+}
+
+/// How many namespaces or tables a load read, and the first that failed.
+#[derive(Default)]
+pub(crate) struct Loads {
+    loaded: usize,
+    first_error: Option<Error>,
+}
+
+impl Loads {
+    fn fail(&mut self, e: Error) {
+        self.first_error.get_or_insert(e);
+    }
+
+    fn merge(&mut self, other: Loads) {
+        self.loaded += other.loaded;
+        if self.first_error.is_none() {
+            self.first_error = other.first_error;
+        }
+    }
+
+    /// The first failure, when there was one and nothing loaded.
+    fn total_failure(self) -> Option<Error> {
+        if self.loaded == 0 {
+            self.first_error
+        } else {
+            None
+        }
+    }
+}
+
+/// The schema name a child namespace is registered under: its last level.
+fn schema_name_for_namespace(namespace: &NamespaceIdent) -> String {
+    namespace.as_ref().last().cloned().unwrap_or_default()
 }
 
 impl CatalogProvider for IcebergCatalogProvider {
@@ -200,11 +272,17 @@ impl CatalogProvider for IcebergCatalogProvider {
 #[async_trait]
 impl RefreshableCatalogProvider for IcebergCatalogProvider {
     async fn refresh(&self) -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let previous = self
+            .schemas
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         let new_schemas = Self::load_schemas(
             Arc::clone(&self.catalog),
             self.root_namespace.as_ref(),
             &self.selector,
             self.table_wrapper.as_ref(),
+            &previous,
         )
         .await?;
 
@@ -249,27 +327,33 @@ impl IcebergSchemaProvider {
     /// * `namespace` - The namespace containing the tables
     /// * `load_semaphore` - Semaphore to limit concurrent table loads
     /// * `selector` - Which discovered tables the catalog registers
+    /// * `previous` - This namespace's schema from the previous load, if any
     pub(crate) async fn try_new(
         client: Arc<dyn Catalog>,
         namespace: NamespaceIdent,
         load_semaphore: Arc<Semaphore>,
         selector: &TableSelector,
         table_wrapper: Option<CatalogTableWrapper>,
-    ) -> Result<Self> {
-        let tables = Self::load_tables(
+        previous: Option<Arc<dyn SchemaProvider>>,
+    ) -> Result<(Self, Loads)> {
+        let (tables, loads) = Self::load_tables(
             Arc::clone(&client),
             &namespace,
             load_semaphore,
             selector,
             table_wrapper.as_ref(),
+            previous.as_deref(),
         )
         .await?;
 
-        Ok(IcebergSchemaProvider {
-            catalog: client,
-            namespace,
-            tables: RwLock::new(tables),
-        })
+        Ok((
+            IcebergSchemaProvider {
+                catalog: client,
+                namespace,
+                tables: RwLock::new(tables),
+            },
+            loads,
+        ))
     }
 
     /// Synchronously look up a cached table provider by name.
@@ -304,13 +388,17 @@ impl IcebergSchemaProvider {
     }
 
     /// Load all tables from the Iceberg catalog for this namespace.
+    ///
+    /// A table that cannot be loaded keeps its provider in `previous`, or is left
+    /// out when it has none, so one table cannot fail the namespace.
     async fn load_tables(
         client: Arc<dyn Catalog>,
         namespace: &NamespaceIdent,
         load_semaphore: Arc<Semaphore>,
         selector: &TableSelector,
         table_wrapper: Option<&CatalogTableWrapper>,
-    ) -> Result<HashMap<String, Arc<dyn TableProvider>>> {
+        previous: Option<&dyn SchemaProvider>,
+    ) -> Result<(HashMap<String, Arc<dyn TableProvider>>, Loads)> {
         let table_names: Vec<_> = client
             .list_tables(namespace)
             .await
@@ -321,40 +409,45 @@ impl IcebergSchemaProvider {
             .filter(|table| selector.selects(&table.to_string()))
             .collect();
 
-        // Transform each load_table call to return Result<(TableIdent, Option<Arc<dyn TableProvider>>)>
-        let table_futures: Vec<_> = table_names
-            .iter()
-            .map(|name| {
-                let client_clone = Arc::clone(&client);
-                let name_clone = Arc::new(name.clone());
-                let semaphore_clone = Arc::clone(&load_semaphore);
-                let wrapper_clone = table_wrapper.cloned();
-                async move {
-                    // Map the inner Result to include the table name
-                    Self::load_table(
-                        client_clone,
-                        Arc::clone(&name_clone),
-                        semaphore_clone,
-                        wrapper_clone,
-                    )
-                    .await
-                    .map(|opt_provider| (name_clone, opt_provider))
-                }
-            })
-            .collect();
+        let loads = join_all(table_names.iter().map(|name| {
+            Self::load_table(
+                Arc::clone(&client),
+                Arc::new(name.clone()),
+                Arc::clone(&load_semaphore),
+                table_wrapper.cloned(),
+            )
+        }))
+        .await;
 
-        // Execute all futures in parallel, short-circuiting on first error
-        let table_results = try_join_all(table_futures).await?;
-
-        // Filter out None values, only keeping successful loads
         let mut tables = HashMap::new();
-        for (name, opt_provider) in table_results {
-            if let Some(provider) = opt_provider {
-                tables.insert(name.name().to_string(), provider);
+        let mut outcome = Loads::default();
+        for (name, load) in table_names.iter().zip(loads) {
+            match load {
+                Ok(Some(provider)) => {
+                    tables.insert(name.name().to_string(), provider);
+                    outcome.loaded += 1;
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    let kept = match previous {
+                        Some(schema) => schema.table(name.name()).await.ok().flatten(),
+                        None => None,
+                    };
+                    let error = single_line(&e.to_string()).into_owned();
+                    if let Some(provider) = kept {
+                        tracing::warn!(
+                            "Cannot load Iceberg table '{name}'; it keeps its last loaded definition: {error}"
+                        );
+                        tables.insert(name.name().to_string(), provider);
+                    } else {
+                        tracing::warn!("Cannot load Iceberg table '{name}', skipping it: {error}");
+                    }
+                    outcome.fail(e);
+                }
             }
         }
 
-        Ok(tables)
+        Ok((tables, outcome))
     }
 
     async fn load_table(
@@ -498,19 +591,612 @@ fn handle_iceberg_error(e: iceberg::Error) -> Error {
                     return Error::CertificateError {
                         url: url.to_string(),
                         detail: err_in_detail,
-                        source: e,
+                        source: Box::new(e),
                     };
                 }
 
                 // Return a generic connection error for all other cases
                 return Error::FailedToConnect {
                     url: url.to_string(),
-                    source: e,
+                    source: Box::new(e),
                 };
             }
 
             Error::Unknown { source: e }
         }
         _ => Error::Unknown { source: e },
+    }
+}
+
+/// Guards the pinned snapshot read `spiceai/iceberg-rust` fork PR #45 adds to
+/// [`IcebergTableProvider`].
+///
+/// `with_snapshot_id` is the only way to read an Iceberg table as of anything but
+/// its current snapshot, and it is how the distributed path plans every task of one
+/// query against the snapshot the scheduler chose (the Iceberg arm of the runtime's
+/// physical extension codec).
+///
+/// The fork branch is re-cut per Iceberg and `DataFusion` version, and the loss this
+/// guards is the quietest shape a dropped patch can take: a re-cut that keeps the
+/// builder and drops the snapshot id it feeds into the table scan still compiles and
+/// still scans — it just reads the table's *current* snapshot. Time travel and a
+/// repeatable read then return live data, with no error and no difference in the plan
+/// a reader would notice. `docs/dev/fork_patches.md` is the ledger this guard is
+/// named in.
+#[cfg(test)]
+mod tests {
+    use datafusion::arrow::array::{AsArray as _, RecordBatch};
+    use datafusion::arrow::datatypes::Int64Type;
+    use datafusion::physical_plan::collect;
+    use datafusion::prelude::{SessionConfig, SessionContext};
+    use iceberg::memory::{MEMORY_CATALOG_WAREHOUSE, MemoryCatalogBuilder};
+    use iceberg::spec::{NestedField, PrimitiveType, Type};
+    use iceberg::{CatalogBuilder, TableCreation};
+
+    use super::*;
+
+    /// A spec-compliant REST catalog lists the children of `spice` as full
+    /// multi-level identifiers. Tables must be listed under the encoded full
+    /// identifier (`spice%1Fpublic`), not under the last level alone, and the
+    /// schema is registered under that last level.
+    #[tokio::test]
+    async fn load_schemas_keeps_nested_child_namespace() {
+        use iceberg::io::LocalFsStorageFactory;
+        use iceberg_catalog_rest::{REST_CATALOG_PROP_URI, RestCatalogBuilder};
+        use wiremock::matchers::{method, path, path_regex, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/config"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"defaults": {}, "overrides": {}})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1/namespaces"))
+            .and(query_param("parent", "spice"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"namespaces": [["spice", "public"]]})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path_regex(
+                r"^/v1/namespaces/spice(%1F|%1f|\x1f)public/tables$",
+            ))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"identifiers": []})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        // Anything else (e.g. `/v1/namespaces/public/tables`) falls through to
+        // wiremock's default 404, which leaves the namespace out.
+
+        let catalog = RestCatalogBuilder::default()
+            .with_storage_factory(Arc::new(LocalFsStorageFactory))
+            .load(
+                "rest",
+                HashMap::from([(REST_CATALOG_PROP_URI.to_string(), server.uri())]),
+            )
+            .await
+            .expect("load REST catalog");
+        let catalog: Arc<dyn Catalog> = Arc::new(catalog);
+
+        let root = NamespaceIdent::new("spice".to_string());
+        let schemas = IcebergCatalogProvider::load_schemas(
+            catalog,
+            Some(&root),
+            &TableSelector::new(None, None),
+            None,
+            &HashMap::new(),
+        )
+        .await
+        .expect("nested child namespace loads");
+
+        let names: Vec<_> = schemas.keys().cloned().collect();
+        assert_eq!(names, vec!["public".to_string()]);
+    }
+
+    /// A REST catalog served by wiremock. `tables` maps each namespace to the
+    /// tables it lists, or to `None` when listing them is forbidden; a table in
+    /// `forbidden` is listed but forbidden to load.
+    async fn mount_rest_catalog(
+        server: &wiremock::MockServer,
+        tables: &[(&str, Option<&[&str]>)],
+        forbidden: &[&str],
+    ) {
+        use iceberg::spec::TableMetadataBuilder;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+
+        let forbidden_body = serde_json::json!({
+            "error": {"message": "forbidden", "type": "ForbiddenException", "code": 403}
+        });
+        server.reset().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/config"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"defaults": {}, "overrides": {}})),
+            )
+            .mount(server)
+            .await;
+        let namespaces: Vec<_> = tables.iter().map(|(ns, _)| vec![*ns]).collect();
+        Mock::given(method("GET"))
+            .and(path("/v1/namespaces"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"namespaces": namespaces})),
+            )
+            .mount(server)
+            .await;
+        for (ns, names) in tables {
+            let Some(names) = names else {
+                Mock::given(method("GET"))
+                    .and(path(format!("/v1/namespaces/{ns}/tables")))
+                    .respond_with(ResponseTemplate::new(403).set_body_json(&forbidden_body))
+                    .mount(server)
+                    .await;
+                continue;
+            };
+            let identifiers: Vec<_> = names
+                .iter()
+                .map(|name| serde_json::json!({"namespace": [ns], "name": name}))
+                .collect();
+            Mock::given(method("GET"))
+                .and(path(format!("/v1/namespaces/{ns}/tables")))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({"identifiers": identifiers})),
+                )
+                .mount(server)
+                .await;
+            for name in *names {
+                let table_path = format!("/v1/namespaces/{ns}/tables/{name}");
+                if forbidden.contains(name) {
+                    Mock::given(method("GET"))
+                        .and(path(table_path))
+                        .respond_with(ResponseTemplate::new(403).set_body_json(&forbidden_body))
+                        .mount(server)
+                        .await;
+                    continue;
+                }
+                let location = format!("file:///nonexistent/{ns}/{name}");
+                let schema = iceberg::spec::Schema::builder()
+                    .with_schema_id(0)
+                    .with_fields(vec![
+                        NestedField::optional(1, "id", Type::Primitive(PrimitiveType::Long)).into(),
+                    ])
+                    .build()
+                    .expect("schema builds");
+                let metadata = TableMetadataBuilder::from_table_creation(
+                    TableCreation::builder()
+                        .name((*name).to_string())
+                        .location(location.clone())
+                        .schema(schema)
+                        .build(),
+                )
+                .expect("metadata builder")
+                .build()
+                .expect("metadata builds")
+                .metadata;
+                Mock::given(method("GET"))
+                    .and(path(table_path))
+                    .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                        "metadata-location": format!("{location}/metadata/00000.metadata.json"),
+                        "metadata": metadata,
+                    })))
+                    .mount(server)
+                    .await;
+            }
+        }
+    }
+
+    async fn rest_catalog(server: &wiremock::MockServer) -> Arc<dyn Catalog> {
+        use iceberg::io::LocalFsStorageFactory;
+        use iceberg_catalog_rest::{REST_CATALOG_PROP_URI, RestCatalogBuilder};
+
+        let catalog = RestCatalogBuilder::default()
+            .with_storage_factory(Arc::new(LocalFsStorageFactory))
+            .load(
+                "rest",
+                HashMap::from([(REST_CATALOG_PROP_URI.to_string(), server.uri())]),
+            )
+            .await
+            .expect("load REST catalog");
+        Arc::new(catalog)
+    }
+
+    fn sorted_table_names(catalog: &IcebergCatalogProvider, schema: &str) -> Vec<String> {
+        let mut names = catalog
+            .schema(schema)
+            .expect("schema is registered")
+            .table_names();
+        names.sort();
+        names
+    }
+
+    async fn table_of(
+        catalog: &IcebergCatalogProvider,
+        schema: &str,
+        table: &str,
+    ) -> Arc<dyn TableProvider> {
+        catalog
+            .schema(schema)
+            .expect("schema is registered")
+            .table(table)
+            .await
+            .expect("table lookup")
+            .expect("table is registered")
+    }
+
+    /// A table the catalog lists but forbids loading, and a namespace whose
+    /// tables it forbids listing, are left out; the rest of the catalog loads.
+    /// When it forbids loading every table, the catalog does not load.
+    #[tokio::test]
+    async fn a_table_that_cannot_be_loaded_does_not_fail_the_catalog() {
+        let server = wiremock::MockServer::start().await;
+        mount_rest_catalog(
+            &server,
+            &[("sales", Some(&["orders", "secret"])), ("hr", None)],
+            &["secret"],
+        )
+        .await;
+
+        let catalog = IcebergCatalogProvider::try_new(
+            rest_catalog(&server).await,
+            None,
+            &TableSelector::new(None, None),
+            None,
+        )
+        .await
+        .expect("the catalog loads without the tables it cannot read");
+
+        assert_eq!(catalog.schema_names(), vec!["sales".to_string()]);
+        assert_eq!(sorted_table_names(&catalog, "sales"), vec!["orders"]);
+
+        mount_rest_catalog(
+            &server,
+            &[("sales", Some(&["orders", "secret"])), ("hr", None)],
+            &["orders", "secret"],
+        )
+        .await;
+        IcebergCatalogProvider::try_new(
+            rest_catalog(&server).await,
+            None,
+            &TableSelector::new(None, None),
+            None,
+        )
+        .await
+        .expect_err("a catalog none of whose tables can be loaded fails to load");
+    }
+
+    /// On refresh, a table or namespace that fails keeps what the previous
+    /// load registered, a table no longer listed is gone, and the tables that
+    /// did load are updated.
+    #[tokio::test]
+    async fn a_refresh_keeps_what_it_cannot_reload() {
+        let server = wiremock::MockServer::start().await;
+        mount_rest_catalog(
+            &server,
+            &[
+                ("sales", Some(&["orders", "returns", "dropped"])),
+                ("hr", Some(&["staff"])),
+            ],
+            &[],
+        )
+        .await;
+        let catalog = IcebergCatalogProvider::try_new(
+            rest_catalog(&server).await,
+            None,
+            &TableSelector::new(None, None),
+            None,
+        )
+        .await
+        .expect("the catalog loads");
+        let returns = table_of(&catalog, "sales", "returns").await;
+        let hr = catalog.schema("hr").expect("hr is registered");
+
+        mount_rest_catalog(
+            &server,
+            &[
+                ("sales", Some(&["orders", "returns", "refunds"])),
+                ("hr", None),
+            ],
+            &["returns"],
+        )
+        .await;
+        catalog.refresh().await.expect("the refresh succeeds");
+
+        assert_eq!(
+            sorted_table_names(&catalog, "sales"),
+            vec!["orders", "refunds", "returns"]
+        );
+        assert!(
+            Arc::ptr_eq(&table_of(&catalog, "sales", "returns").await, &returns),
+            "a table that fails to reload keeps its provider"
+        );
+        assert!(
+            Arc::ptr_eq(&catalog.schema("hr").expect("hr is kept"), &hr),
+            "a namespace whose tables cannot be listed keeps its schema"
+        );
+    }
+
+    const NAMESPACE: &str = "guard_ns";
+    const TABLE: &str = "pinned";
+
+    /// A catalog holding one empty single-column table, entirely in memory: the
+    /// memory catalog's default storage keeps the metadata and the data files in a
+    /// `HashMap`, so this needs no warehouse on disk and no credentials.
+    async fn catalog_with_empty_table() -> (Arc<dyn Catalog>, TableIdent) {
+        let catalog = MemoryCatalogBuilder::default()
+            .load(
+                "memory",
+                HashMap::from([(
+                    MEMORY_CATALOG_WAREHOUSE.to_string(),
+                    "memory:/warehouse".to_string(),
+                )]),
+            )
+            .await
+            .expect("memory catalog loads");
+
+        let namespace = NamespaceIdent::new(NAMESPACE.to_string());
+        catalog
+            .create_namespace(&namespace, HashMap::new())
+            .await
+            .expect("namespace is created");
+
+        let schema = iceberg::spec::Schema::builder()
+            .with_schema_id(0)
+            .with_fields(vec![
+                NestedField::optional(1, "id", Type::Primitive(PrimitiveType::Long)).into(),
+            ])
+            .build()
+            .expect("schema builds");
+
+        catalog
+            .create_table(
+                &namespace,
+                TableCreation::builder()
+                    .name(TABLE.to_string())
+                    .schema(schema)
+                    .build(),
+            )
+            .await
+            .expect("table is created");
+
+        (
+            Arc::new(catalog),
+            TableIdent::new(namespace, TABLE.to_string()),
+        )
+    }
+
+    async fn provider_for(catalog: &Arc<dyn Catalog>, ident: &TableIdent) -> IcebergTableProvider {
+        IcebergTableProvider::try_new(
+            Arc::clone(catalog),
+            ident.namespace().clone(),
+            ident.name().to_string(),
+        )
+        .await
+        .expect("provider is constructed")
+    }
+
+    /// Register `table` under `name` and return the `id` column of
+    /// `SELECT id FROM <name> ORDER BY id`.
+    async fn ids_visible_to(
+        ctx: &SessionContext,
+        name: &str,
+        table: IcebergTableProvider,
+    ) -> Vec<i64> {
+        ctx.register_table(name, Arc::new(table))
+            .expect("provider registers");
+        let batches = ctx
+            .sql(&format!("SELECT id FROM {name} ORDER BY id"))
+            .await
+            .expect("scan plans")
+            .collect()
+            .await
+            .expect("scan executes");
+
+        batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_primitive::<Int64Type>()
+                    .iter()
+                    .map(|value| value.expect("id is not null"))
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    /// The `id` column of a scan taken straight off the provider, so the rows counted
+    /// are the ones the Iceberg scan itself emits rather than the ones a
+    /// `GlobalLimitExec` above it would have trimmed anyway.
+    async fn ids_from_scan(
+        ctx: &SessionContext,
+        provider: &IcebergTableProvider,
+        limit: Option<usize>,
+    ) -> Vec<i64> {
+        let plan = provider
+            .scan(&ctx.state(), None, &[], limit)
+            .await
+            .expect("scan plans");
+        let batches = collect(plan, ctx.task_ctx()).await.expect("scan executes");
+        let mut ids: Vec<i64> = batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_primitive::<Int64Type>()
+                    .iter()
+                    .map(|value| value.expect("id is not null"))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    /// Guards the limit push-down `spiceai/iceberg-rust` fork PR #19 adds to
+    /// [`IcebergTableProvider`]: the scan carries the limit into file planning and
+    /// truncates the stream it emits, instead of reading the table and leaving the
+    /// trimming to the operator above.
+    ///
+    /// Asserted at the provider rather than through SQL because SQL cannot see it: a
+    /// `GlobalLimitExec` sits above the scan and returns the right rows either way,
+    /// so the only observable difference is how many rows the scan itself produced.
+    /// A single partition is what makes that count exact — the limit the fork applies
+    /// is per-partition, so several partitions would each be entitled to it.
+    ///
+    /// The distributed path cannot lose this quietly (the cluster codec refuses to
+    /// serialise a scan whose limit it cannot carry); the single-node scan can, which
+    /// is the half this covers.
+    #[tokio::test]
+    async fn a_scan_given_a_limit_reads_no_more_rows_than_it_asked_for() {
+        let (catalog, ident) = catalog_with_empty_table().await;
+        let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(1));
+
+        ctx.register_table("writable", Arc::new(provider_for(&catalog, &ident).await))
+            .expect("provider registers");
+        ctx.sql("INSERT INTO writable VALUES (1), (2), (3), (4), (5), (6), (7), (8), (9), (10)")
+            .await
+            .expect("append plans")
+            .collect()
+            .await
+            .expect("append commits");
+
+        let provider = provider_for(&catalog, &ident).await;
+
+        // The control: with no limit the scan emits the whole table, so the count
+        // below is a limit being applied rather than a table that was already short.
+        assert_eq!(
+            ids_from_scan(&ctx, &provider, None).await.len(),
+            10,
+            "an unlimited scan reads the whole table"
+        );
+
+        assert_eq!(
+            ids_from_scan(&ctx, &provider, Some(3)).await.len(),
+            3,
+            "a scan given a limit must stop at it, not read the table and let the operator \
+             above trim the result"
+        );
+    }
+
+    /// Guards the session batch size passed to the fork's `IcebergTableScan`.
+    /// The size is neither the Parquet reader's 1024 nor `DataFusion`'s 8192
+    /// default, so a scan that hard-codes either one fails.
+    #[tokio::test]
+    async fn a_scan_uses_the_session_batch_size() {
+        let (catalog, ident) = catalog_with_empty_table().await;
+        let batch_size = 5000;
+        let ctx = SessionContext::new_with_config(
+            SessionConfig::new()
+                .with_target_partitions(1)
+                .with_batch_size(batch_size),
+        );
+        ctx.register_table("writable", Arc::new(provider_for(&catalog, &ident).await))
+            .expect("provider registers");
+        ctx.sql("INSERT INTO writable SELECT CAST(value AS BIGINT) AS id FROM generate_series(0, 19999)")
+            .await.expect("append plans").collect().await.expect("append commits");
+        let table = catalog.load_table(&ident).await.expect("table loads");
+        let files: Vec<_> = futures::TryStreamExt::try_collect(
+            table
+                .scan()
+                .build()
+                .expect("file scan builds")
+                .plan_files()
+                .await
+                .expect("files plan"),
+        )
+        .await
+        .expect("files collect");
+        assert_eq!(files.len(), 1, "fixture must contain one data file");
+        let provider = provider_for(&catalog, &ident).await;
+        let plan = provider
+            .scan(&ctx.state(), None, &[], None)
+            .await
+            .expect("scan plans");
+        let batches = collect(plan, ctx.task_ctx()).await.expect("scan executes");
+        assert_eq!(
+            batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
+            20_000
+        );
+        assert_eq!(
+            batches.iter().map(RecordBatch::num_rows).max(),
+            Some(batch_size)
+        );
+        let mut ids: Vec<i64> = batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_primitive::<Int64Type>()
+                    .iter()
+                    .map(|id| id.expect("id is not null"))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        ids.sort_unstable();
+        assert_eq!(ids, (0..20_000).collect::<Vec<i64>>());
+    }
+
+    #[tokio::test]
+    async fn a_scan_pinned_to_a_snapshot_reads_that_snapshot_not_the_current_one() {
+        let (catalog, ident) = catalog_with_empty_table().await;
+        let ctx = SessionContext::new();
+
+        ctx.register_table("writable", Arc::new(provider_for(&catalog, &ident).await))
+            .expect("provider registers");
+
+        ctx.sql("INSERT INTO writable VALUES (1)")
+            .await
+            .expect("first append plans")
+            .collect()
+            .await
+            .expect("first append commits");
+        let pinned_snapshot = catalog
+            .load_table(&ident)
+            .await
+            .expect("table loads")
+            .metadata()
+            .current_snapshot_id()
+            .expect("the first append published a snapshot");
+
+        ctx.sql("INSERT INTO writable VALUES (2)")
+            .await
+            .expect("second append plans")
+            .collect()
+            .await
+            .expect("second append commits");
+
+        // The control: an unpinned provider follows the table, so it sees the row
+        // the second append added.
+        assert_eq!(
+            ids_visible_to(&ctx, "current", provider_for(&catalog, &ident).await).await,
+            vec![1, 2],
+            "an unpinned scan reads the current snapshot"
+        );
+
+        // The guard: pinned to the first snapshot, the same scan must not see it.
+        assert_eq!(
+            ids_visible_to(
+                &ctx,
+                "at_pin",
+                provider_for(&catalog, &ident)
+                    .await
+                    .with_snapshot_id(Some(pinned_snapshot)),
+            )
+            .await,
+            vec![1],
+            "a scan pinned to a snapshot must read that snapshot, not the current one"
+        );
     }
 }

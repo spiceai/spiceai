@@ -19,7 +19,7 @@ limitations under the License.
 
 //! Tests for primary key on-conflict handling in Cayenne.
 
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 
@@ -36,9 +36,9 @@ use datafusion_table_providers::util::{
 };
 
 // Run against all supported backends.
-test_with_backends!(test_on_conflict_upsert_impl);
-test_with_backends!(test_pk_conflict_detection_none_blind_appends_impl);
-test_with_backends!(test_pk_conflict_detection_none_rejects_upsert_impl);
+test_on_data_store!(test_on_conflict_upsert_impl);
+test_on_data_store!(test_pk_conflict_detection_none_blind_appends_impl);
+test_on_data_store!(test_pk_conflict_detection_none_rejects_upsert_impl);
 
 async fn test_on_conflict_upsert_impl(
     fixture: common::TestFixture,
@@ -55,15 +55,17 @@ async fn test_on_conflict_upsert_impl(
         on_conflict: Some(OnConflict::Upsert(ColumnReference::new(vec![
             "id".to_string(),
         ]))),
-        base_path: fixture.data_path.to_string_lossy().to_string(),
+        base_path: fixture.data_store.base_path("conflict_upsert"),
         partition_column: None,
         vortex_config: cayenne::metadata::VortexConfig::default(),
     };
 
     let catalog_arc: Arc<dyn MetadataCatalog> = fixture.catalog.clone();
     let ctx = SessionContext::new();
-    let table =
-        CayenneTableProvider::create_table(catalog_arc, table_options, ctx.runtime_env()).await?;
+    let table = fixture
+        .data_store
+        .create(catalog_arc, ctx.runtime_env(), table_options)
+        .await?;
     let table = Arc::new(table);
 
     ctx.register_table(
@@ -129,15 +131,17 @@ async fn test_pk_conflict_detection_none_blind_appends_impl(
         schema: Arc::clone(&schema),
         primary_key: vec!["id".to_string()],
         on_conflict: None,
-        base_path: fixture.data_path.to_string_lossy().to_string(),
+        base_path: fixture.data_store.base_path("conflict_blind_append"),
         partition_column: None,
         vortex_config,
     };
 
     let catalog_arc: Arc<dyn MetadataCatalog> = fixture.catalog.clone();
     let ctx = SessionContext::new();
-    let table =
-        CayenneTableProvider::create_table(catalog_arc, table_options, ctx.runtime_env()).await?;
+    let table = fixture
+        .data_store
+        .create(catalog_arc, ctx.runtime_env(), table_options)
+        .await?;
     let table = Arc::new(table);
 
     ctx.register_table(
@@ -195,7 +199,7 @@ async fn test_pk_conflict_detection_none_rejects_upsert_impl(
         on_conflict: Some(OnConflict::Upsert(ColumnReference::new(vec![
             "id".to_string(),
         ]))),
-        base_path: fixture.data_path.to_string_lossy().to_string(),
+        base_path: fixture.data_store.base_path("conflict_none_upsert"),
         partition_column: None,
         vortex_config,
     };
@@ -216,16 +220,16 @@ async fn test_pk_conflict_detection_none_rejects_upsert_impl(
     Ok(())
 }
 
-// --- P1 regression: in-batch duplicate primary keys ---
+// --- In-batch duplicate primary keys ---
 // A single `INSERT ... VALUES (1,'a'),(1,'b')` is ONE RecordBatch with two rows
-// sharing a PK. Before the fix the Exact path kept both (silent double-insert);
-// dedup is now derived from the OnConflict variant (Upsert keep-last, DoNothing
-// keep-first) as an in-batch pre-pass.
+// sharing a PK. It keeps one row, the last, whatever `on_conflict` the table was
+// created with.
 
-test_with_backends!(test_upsert_in_batch_duplicate_keeps_last_impl);
-test_with_backends!(test_upsert_in_batch_duplicate_over_existing_keeps_last_impl);
-test_with_backends!(test_do_nothing_in_batch_duplicate_keeps_first_impl);
-test_with_backends!(test_upsert_in_batch_duplicate_composite_pk_impl);
+test_on_data_store!(test_upsert_in_batch_versions_keep_last_impl);
+test_on_data_store!(test_upsert_in_batch_duplicate_keeps_last_impl);
+test_on_data_store!(test_upsert_in_batch_duplicate_over_existing_keeps_last_impl);
+test_on_data_store!(test_do_nothing_table_keeps_last_impl);
+test_on_data_store!(test_upsert_in_batch_duplicate_composite_pk_impl);
 
 /// Helper: collect `(id, name)` rows sorted by id.
 async fn collect_id_name(
@@ -267,14 +271,17 @@ async fn make_id_name_table(
         schema,
         primary_key: vec!["id".to_string()],
         on_conflict: Some(on_conflict),
-        base_path: fixture.data_path.to_string_lossy().to_string(),
+        base_path: fixture.data_store.base_path(name),
         partition_column: None,
         vortex_config: cayenne::metadata::VortexConfig::default(),
     };
     let catalog_arc: Arc<dyn MetadataCatalog> = fixture.catalog.clone();
     let ctx = SessionContext::new();
     let table = Arc::new(
-        CayenneTableProvider::create_table(catalog_arc, table_options, ctx.runtime_env()).await?,
+        fixture
+            .data_store
+            .create(catalog_arc, ctx.runtime_env(), table_options)
+            .await?,
     );
     ctx.register_table(
         name,
@@ -283,7 +290,40 @@ async fn make_id_name_table(
     Ok((table, ctx))
 }
 
-/// Upsert: a single batch with a duplicate PK keeps the LAST occurrence.
+/// Different versions of a key in one statement keep the last; identical
+/// copies are one row.
+async fn test_upsert_in_batch_versions_keep_last_impl(
+    fixture: common::TestFixture,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (_table, ctx) = make_id_name_table(
+        &fixture,
+        "upsert_in_batch_versions",
+        OnConflict::Upsert(ColumnReference::new(vec!["id".to_string()])),
+    )
+    .await?;
+    ctx.sql("INSERT INTO upsert_in_batch_versions VALUES (1, 'orig')")
+        .await?
+        .collect()
+        .await?;
+    ctx.sql("INSERT INTO upsert_in_batch_versions VALUES (1, 'a'), (1, 'b')")
+        .await?
+        .collect()
+        .await?;
+    ctx.sql("INSERT INTO upsert_in_batch_versions VALUES (2, 'x'), (2, 'x')")
+        .await?
+        .collect()
+        .await?;
+
+    let rows = collect_id_name(
+        &ctx,
+        "SELECT id, name FROM upsert_in_batch_versions ORDER BY id",
+    )
+    .await?;
+    assert_eq!(rows, vec![(1, "b".to_string()), (2, "x".to_string())]);
+    Ok(())
+}
+
+/// A single batch with a duplicate PK keeps the LAST occurrence.
 async fn test_upsert_in_batch_duplicate_keeps_last_impl(
     fixture: common::TestFixture,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -309,9 +349,10 @@ async fn test_upsert_in_batch_duplicate_keeps_last_impl(
     Ok(())
 }
 
-/// Upsert: an in-batch duplicate that ALSO conflicts with a pre-existing row must
-/// still yield one row (the last in-batch value) — exercises the delete path so a
-/// double-counted supersede would corrupt the live-row bookkeeping.
+/// An in-batch duplicate that ALSO conflicts with a
+/// pre-existing row must still yield one row (the last in-batch value) — exercises
+/// the delete path so a double-counted supersede would corrupt the live-row
+/// bookkeeping.
 async fn test_upsert_in_batch_duplicate_over_existing_keeps_last_impl(
     fixture: common::TestFixture,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -344,8 +385,9 @@ async fn test_upsert_in_batch_duplicate_over_existing_keeps_last_impl(
     Ok(())
 }
 
-/// `DoNothing`: a single batch with a duplicate PK keeps the FIRST occurrence.
-async fn test_do_nothing_in_batch_duplicate_keeps_first_impl(
+/// A table created with `DoNothing` (a Spicepod's `on_conflict: drop` before it
+/// was deprecated) keeps the LAST occurrence too: the key alone decides.
+async fn test_do_nothing_table_keeps_last_impl(
     fixture: common::TestFixture,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let (_table, ctx) = make_id_name_table(
@@ -367,8 +409,8 @@ async fn test_do_nothing_in_batch_duplicate_keeps_first_impl(
     .await?;
     assert_eq!(
         rows,
-        vec![(1, "a".to_string())],
-        "DoNothing in-batch duplicate must keep exactly one row, the FIRST value"
+        vec![(1, "b".to_string())],
+        "a DoNothing table's in-batch duplicate must keep exactly one row, the LAST value"
     );
     Ok(())
 }
@@ -391,14 +433,19 @@ async fn test_upsert_in_batch_duplicate_composite_pk_impl(
             "region".to_string(),
             "id".to_string(),
         ]))),
-        base_path: fixture.data_path.to_string_lossy().to_string(),
+        base_path: fixture
+            .data_store
+            .base_path("upsert_in_batch_dup_composite"),
         partition_column: None,
         vortex_config: cayenne::metadata::VortexConfig::default(),
     };
     let catalog_arc: Arc<dyn MetadataCatalog> = fixture.catalog.clone();
     let ctx = SessionContext::new();
     let table = Arc::new(
-        CayenneTableProvider::create_table(catalog_arc, table_options, ctx.runtime_env()).await?,
+        fixture
+            .data_store
+            .create(catalog_arc, ctx.runtime_env(), table_options)
+            .await?,
     );
     ctx.register_table(
         "upsert_in_batch_dup_composite",
@@ -443,7 +490,115 @@ async fn test_upsert_in_batch_duplicate_composite_pk_impl(
     assert_eq!(
         rows,
         vec![("EU".to_string(), 1, 300), ("US".to_string(), 1, 200),],
-        "composite-PK in-batch dedup collapses only the full-key duplicate, keep-last"
+        "composite-PK in-batch duplicates collapse only on the full key, keep-last"
     );
+    Ok(())
+}
+
+// --- Null primary key values ---
+// A composite key is only actionable if the rejection says which of its columns
+// carried the null.
+
+test_on_data_store!(test_null_composite_pk_names_the_null_column_impl);
+test_on_data_store!(test_null_composite_pk_names_the_null_column_blind_append_impl);
+
+/// A table keyed on `(region, id)` whose `region` is nullable, so a null reaches the
+/// write path's validation instead of `DataFusion`'s non-nullable column check.
+async fn nullable_composite_pk_table(
+    fixture: &common::TestFixture,
+    table_name: &str,
+    vortex_config: VortexConfig,
+    on_conflict: Option<OnConflict>,
+) -> Result<SessionContext, Box<dyn std::error::Error>> {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("region", DataType::Utf8, true),
+        Field::new("id", DataType::Int64, false),
+        Field::new("value", DataType::Int64, true),
+    ]));
+    let table_options = CreateTableOptions {
+        table_name: table_name.to_string(),
+        schema,
+        primary_key: vec!["region".to_string(), "id".to_string()],
+        on_conflict,
+        base_path: fixture.data_store.base_path(table_name),
+        partition_column: None,
+        vortex_config,
+    };
+    let catalog_arc: Arc<dyn MetadataCatalog> = fixture.catalog.clone();
+    let ctx = SessionContext::new();
+    let table = Arc::new(
+        fixture
+            .data_store
+            .create(catalog_arc, ctx.runtime_env(), table_options)
+            .await?,
+    );
+    ctx.register_table(
+        table_name,
+        Arc::clone(&table) as Arc<dyn datafusion::datasource::TableProvider>,
+    )?;
+    Ok(ctx)
+}
+
+fn assert_names_the_null_pk_column(err: &dyn std::error::Error, table_name: &str) {
+    let message = err.to_string();
+    assert!(
+        message.contains("Primary key column 'region' has null values"),
+        "the rejection must name the null column of the composite key: {message}"
+    );
+    assert!(
+        message.contains(table_name),
+        "the rejection must name the table: {message}"
+    );
+    assert!(
+        message.contains("https://spiceai.org/docs/features/data-acceleration/constraints"),
+        "the rejection must link the constraints docs: {message}"
+    );
+}
+
+async fn test_null_composite_pk_names_the_null_column_impl(
+    fixture: common::TestFixture,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let ctx = nullable_composite_pk_table(
+        &fixture,
+        "null_composite_pk",
+        VortexConfig::default(),
+        Some(OnConflict::Upsert(ColumnReference::new(vec![
+            "region".to_string(),
+            "id".to_string(),
+        ]))),
+    )
+    .await?;
+
+    let err = ctx
+        .sql("INSERT INTO null_composite_pk VALUES ('US', 1, 100), (NULL, 2, 200)")
+        .await?
+        .collect()
+        .await
+        .expect_err("a null in a primary key column must be rejected");
+
+    assert_names_the_null_pk_column(&err, "null_composite_pk");
+    Ok(())
+}
+
+/// `pk_conflict_detection: none` skips the existence lookup but not the validation,
+/// and it reports the null column the same way.
+async fn test_null_composite_pk_names_the_null_column_blind_append_impl(
+    fixture: common::TestFixture,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let vortex_config = VortexConfig {
+        pk_conflict_detection: PkConflictDetection::None,
+        ..VortexConfig::default()
+    };
+    let ctx = nullable_composite_pk_table(&fixture, "null_composite_pk_blind", vortex_config, None)
+        .await?;
+
+    let err = ctx
+        .sql("INSERT INTO null_composite_pk_blind VALUES ('US', 1, 100), (NULL, 2, 200)")
+        .await?
+        .collect()
+        .await
+        .expect_err("a null in a primary key column must be rejected");
+
+    assert_names_the_null_pk_column(&err, "null_composite_pk_blind");
     Ok(())
 }

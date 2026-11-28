@@ -24,6 +24,9 @@ use ansi_colors::Color;
 use clap::{Args, Subcommand};
 use serde::{Deserialize, Serialize};
 use snafu::ResultExt;
+use spice_cloud_client::endpoints::{
+    DEFAULT_REGION as DEFAULT_CLOUD_REGION, is_spice_cloud_flight_endpoint, is_valid_region,
+};
 use std::collections::HashMap;
 use std::fs;
 use std::io::{self, BufRead, Write};
@@ -36,6 +39,37 @@ mod data_source {
     pub const S3: &str = "s3";
     pub const FTP: &str = "ftp";
     pub const SFTP: &str = "sftp";
+    pub const SPICE_AI: &str = "spice.ai";
+    pub const SPICEAI: &str = "spiceai";
+}
+
+/// Returns true if `from` reads from a Spice Cloud app, which requires `spiceai_region`.
+///
+/// Splits `from` the way the runtime does: the source ends at the first `://`, `:` or `/`,
+/// and a `from` with no delimiter defaults to the `spice.ai` source. A path that is a Flight
+/// URL needs a region only when it points at Spice Cloud (`spice.ai:https://flight.spiceai.io`),
+/// not at a self-hosted runtime (`spiceai:http://localhost:50051`).
+fn is_spice_cloud_source(from: &str) -> bool {
+    if from.is_empty() || from == "sink" {
+        return false;
+    }
+
+    let (source, path) = match from.find([':', '/']) {
+        Some(pos) => {
+            let delimiter_len = if from[pos..].starts_with("://") { 3 } else { 1 };
+            (&from[..pos], &from[pos + delimiter_len..])
+        }
+        None => (data_source::SPICE_AI, from),
+    };
+
+    if (source != data_source::SPICE_AI && source != data_source::SPICEAI) || path.is_empty() {
+        return false;
+    }
+
+    let is_flight_url = ["http://", "https://", "grpc://", "grpc+tls://"]
+        .iter()
+        .any(|scheme| path.starts_with(scheme));
+    !is_flight_url || is_spice_cloud_flight_endpoint(path)
 }
 
 /// Arguments for the dataset command.
@@ -53,9 +87,9 @@ BODY FLAGS (same as `spice <component>` editors)
   --from <SOURCE>           Provider/URI (e.g. `s3://bucket/key`, `databricks:catalog.schema.table`)
   --description <TEXT>      Human-readable description
   --param KEY=VALUE         Add a `params:` entry (string by default; prefix `yaml:` for typed)
-  --set PATH=VALUE          Set any schema field by dotted path; VALUE is parsed as YAML
+  --set PATH=VALUE          Set any schema field by dotted path; VALUE is typed by the field's
+                            schema (quote it or prefix `string:` to force a string)
   --depends-on NAME         Append to `dependsOn:`
-  --enable | --disable      Set `enabled: true` / `enabled: false`
   --file <PATH> | --stdin   Read the dataset body from a YAML/JSON file or stdin
   --manifest <PATH>         Edit a non-default Spicepod file
 
@@ -81,9 +115,12 @@ pub struct DatasetArgs {
 #[derive(Subcommand, Debug)]
 pub enum DatasetCommands {
     /// Add a dataset to spicepod.yaml
+    // Datasets have no `enabled` field, so --enable/--disable are refused; keep them out of help.
+    #[command(mut_arg("enable", |arg| arg.hide(true)), mut_arg("disable", |arg| arg.hide(true)))]
     Add(component::ComponentAddArgs),
 
     /// Create or update a dataset in spicepod.yaml, or run interactively with no arguments
+    #[command(mut_arg("enable", |arg| arg.hide(true)), mut_arg("disable", |arg| arg.hide(true)))]
     Configure(component::ComponentConfigureArgs),
 }
 
@@ -196,19 +233,35 @@ fn configure_dataset() -> Result<()> {
     {
         let from_path = std::path::Path::new(&from);
         let has_known_ext = from_path.extension().is_some_and(|ext| {
-            ext.eq_ignore_ascii_case("csv") || ext.eq_ignore_ascii_case("parquet")
+            ext.eq_ignore_ascii_case("csv")
+                || ext.eq_ignore_ascii_case("parquet")
+                || ext.eq_ignore_ascii_case("orc")
         });
         if !has_known_ext {
             let file_format =
-                prompt_with_default(&mut reader, "file_format (parquet/csv)", "parquet")?;
-            if file_format != "parquet" && file_format != "csv" {
+                prompt_with_default(&mut reader, "file_format (parquet/csv/orc)", "parquet")?;
+            if file_format != "parquet" && file_format != "csv" && file_format != "orc" {
                 return InvalidArgumentSnafu {
-                    message: "file_format must be either 'parquet' or 'csv'",
+                    message: "file_format must be 'parquet', 'csv', or 'orc'",
                 }
                 .fail();
             }
             params.insert("file_format".to_string(), file_format);
         }
+    }
+
+    // Handle region for Spice Cloud
+    if is_spice_cloud_source(&from) {
+        let region = prompt_with_default(&mut reader, "spiceai_region", DEFAULT_CLOUD_REGION)?;
+        if !is_valid_region(&region) {
+            return InvalidArgumentSnafu {
+                message: format!(
+                    "Invalid Spice Cloud region: {region}. To list available regions, run 'spice cloud regions'"
+                ),
+            }
+            .fail();
+        }
+        params.insert("spiceai_region".to_string(), region);
     }
 
     // Ask about local acceleration
@@ -350,6 +403,42 @@ mod tests {
     }
 
     #[test]
+    fn test_is_spice_cloud_source() {
+        assert!(is_spice_cloud_source(
+            "spice.ai/spiceai/quickstart/datasets/taxi_trips"
+        ));
+        assert!(is_spice_cloud_source("spice.ai:eth.recent_blocks"));
+        assert!(is_spice_cloud_source(
+            "spiceai:spiceai/quickstart/datasets/taxi_trips"
+        ));
+        assert!(is_spice_cloud_source("spiceai/eth.recent_blocks"));
+        // No source prefix defaults to spice.ai.
+        assert!(is_spice_cloud_source("eth.recent_blocks"));
+        // Spice Cloud Flight URLs still need a region.
+        assert!(is_spice_cloud_source("spice.ai:https://flight.spiceai.io"));
+        assert!(is_spice_cloud_source(
+            "spiceai:https://us-west-2-prod-aws-flight.spiceai.io"
+        ));
+        assert!(is_spice_cloud_source(
+            "spice.ai:grpc+tls://us-east-1-prod-aws-flight.spiceai.io:443"
+        ));
+
+        assert!(!is_spice_cloud_source("spiceai:http://localhost:50051"));
+        assert!(!is_spice_cloud_source(
+            "spice.ai:https://remote.example.com:50051"
+        ));
+        assert!(!is_spice_cloud_source(
+            "spice.ai:grpc+tls://remote.example.com:50051"
+        ));
+        assert!(!is_spice_cloud_source("spice.ai/"));
+        assert!(!is_spice_cloud_source("spiceaix:foo"));
+        assert!(!is_spice_cloud_source("s3://bucket/spice.ai/data.parquet"));
+        assert!(!is_spice_cloud_source("postgres:public.users"));
+        assert!(!is_spice_cloud_source("sink"));
+        assert!(!is_spice_cloud_source(""));
+    }
+
+    #[test]
     fn test_prompt_with_default() {
         let input = b"\n";
         let mut reader = &input[..];
@@ -389,5 +478,25 @@ mod tests {
             updated.contains("ref: datasets/test"),
             "dataset reference should be added"
         );
+    }
+}
+
+#[cfg(test)]
+mod help_tests {
+    use super::*;
+    use clap::{Args, Command};
+
+    #[test]
+    fn dataset_help_does_not_offer_enable() {
+        let mut command = DatasetArgs::augment_args(Command::new("dataset"));
+        for name in ["add", "configure"] {
+            let subcommand = command
+                .find_subcommand_mut(name)
+                .expect("subcommand should exist");
+            let help = subcommand.render_long_help().to_string();
+            assert!(!help.contains("--enable"), "{name}: {help}");
+            assert!(!help.contains("--disable"), "{name}: {help}");
+            assert!(help.contains("--set"), "{name}: {help}");
+        }
     }
 }

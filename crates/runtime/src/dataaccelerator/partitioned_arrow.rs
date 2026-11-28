@@ -25,7 +25,7 @@ use datafusion::{
     error::DataFusionError,
     execution::runtime_env::RuntimeEnv,
     logical_expr::{CreateExternalTable, TableProviderFilterPushDown},
-    prelude::{Expr, SessionContext},
+    prelude::Expr,
     scalar::ScalarValue,
 };
 use runtime_table_partition::{
@@ -41,7 +41,7 @@ use crate::{
     parameters::ParameterSpec,
 };
 
-use super::{AccelerationSource, AcceleratorEngineRegistry, DataAccelerator};
+use super::{AccelerationSource, DataAccelerator};
 use runtime_acceleration::sidecar::{AcceleratorSidecar, OpenOption, unsupported_sidecar};
 use runtime_checkpoint_api::CheckpointError;
 
@@ -85,7 +85,7 @@ impl PartitionCreator for ArrowPartitionCreator {
             });
         }
 
-        let ctx = SessionContext::new();
+        let ctx = util::session_state::session_context();
         let table_provider =
             TableProviderFactory::create(&self.arrow_factory, &ctx.state(), &self.cmd)
                 .await
@@ -137,6 +137,21 @@ const PARAMETERS: &[ParameterSpec] = &[
 
 #[async_trait]
 impl DataAccelerator for PartitionedArrowAccelerator {
+    async fn writer_role(
+        &self,
+        _source: &dyn data_accelerator_api::AccelerationSource,
+    ) -> Option<data_accelerator_api::WriterRole> {
+        // Only this instance writes this engine's accelerations.
+        None
+    }
+
+    async fn shared_location_id(
+        &self,
+        _source: &dyn AccelerationSource,
+    ) -> Result<Option<String>, Box<dyn std::error::Error + Send + Sync>> {
+        Ok(None)
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -177,6 +192,7 @@ impl DataAccelerator for PartitionedArrowAccelerator {
             }
         }
 
+        super::arrow::warn_if_unique_index(source);
         super::arrow::enable_hash_index_for_primary_key_or_indexes(&mut cmd);
 
         let schema = Arc::new(cmd.schema.as_arrow().clone());
@@ -190,7 +206,6 @@ impl DataAccelerator for PartitionedArrowAccelerator {
     async fn sidecar(
         &self,
         _source: &dyn AccelerationSource,
-        _registry: Arc<AcceleratorEngineRegistry>,
         _open_option: OpenOption,
     ) -> Result<Arc<dyn AcceleratorSidecar>, CheckpointError> {
         // In-memory: there is no database to keep sidecar tables in, and nothing would

@@ -64,11 +64,28 @@ impl From<&DataFusionError> for ErrorCode {
             DataFusionError::Plan(..) | DataFusionError::SchemaError(..) => {
                 ErrorCode::QueryPlanningError
             }
+            // Refused while planning which requests to send: a planning error, as it was
+            // when it was reported as one.
+            DataFusionError::External(e)
+                if data_components::refusal::is_request_bound_refusal(e.as_ref()) =>
+            {
+                ErrorCode::QueryPlanningError
+            }
             DataFusionError::ObjectStore(..)
             | DataFusionError::External(..)
             | DataFusionError::Execution(..) => ErrorCode::QueryExecutionError,
             DataFusionError::ResourcesExhausted(..) => ErrorCode::ResourcesExhausted,
-            DataFusionError::Context(_, err) => ErrorCode::from(err.as_ref()),
+            // The SQL planner attaches a diagnostic to the errors it reports
+            // against the query text — an unknown column, a bad cast — and the
+            // wrapped error says what kind of failure it is.
+            DataFusionError::Context(_, err) | DataFusionError::Diagnostic(_, err) => {
+                ErrorCode::from(err.as_ref())
+            }
+            // Several errors from one query: the first decides, as for the
+            // status a Flight client is sent.
+            DataFusionError::Collection(errors) => errors
+                .first()
+                .map_or(ErrorCode::InternalError, ErrorCode::from),
             // A join wraps its build-side failure in `Shared` before handing it
             // to each probe partition (datafusion physical-plan joins/utils.rs).
             // Without this arm a join's memory refusal is `InternalError`.
@@ -177,6 +194,41 @@ mod tests {
         assert_eq!(i8::from(&ErrorCode::InternalError), -120);
     }
 
+    /// The planner reports an unknown column as a `SchemaError` wrapped in a
+    /// `Diagnostic`. That is the client's query to fix, not a runtime bug: as
+    /// `InternalError` it would be logged as a warning under
+    /// `runtime.query.log_errors: execution`, which exists to leave those out.
+    #[tokio::test]
+    async fn a_planner_error_with_a_diagnostic_is_a_planning_error() {
+        let ctx = datafusion::prelude::SessionContext::new();
+        ctx.sql("CREATE TABLE trips (id INT, city VARCHAR)")
+            .await
+            .expect("create the table");
+        let err = ctx
+            .sql("SELECT nope FROM trips")
+            .await
+            .expect_err("an unknown column fails to plan");
+
+        assert!(
+            matches!(err, DataFusionError::Diagnostic(..)),
+            "the planner wraps the error in a diagnostic: {err:?}"
+        );
+        assert_eq!(ErrorCode::from(&err), ErrorCode::QueryPlanningError);
+    }
+
+    #[test]
+    fn a_collection_of_errors_is_classified_by_its_first() {
+        let err = DataFusionError::Collection(vec![
+            DataFusionError::Plan("bad plan".to_string()),
+            DataFusionError::Internal("bug".to_string()),
+        ]);
+        assert_eq!(ErrorCode::from(&err), ErrorCode::QueryPlanningError);
+        assert_eq!(
+            ErrorCode::from(&DataFusionError::Collection(vec![])),
+            ErrorCode::InternalError
+        );
+    }
+
     /// The variants the new arm sits between must keep their classification.
     #[test]
     fn other_errors_keep_their_codes() {
@@ -191,6 +243,28 @@ mod tests {
         assert_eq!(
             ErrorCode::from(&DataFusionError::Internal("bug".to_string())),
             ErrorCode::InternalError
+        );
+    }
+
+    /// A query over an HTTP dataset's request bound is refused while planning which
+    /// requests to send, so it keeps the planning code it had as a `Plan` error, by
+    /// its type and however it is wrapped. Other external errors keep theirs.
+    #[test]
+    fn a_request_bound_refusal_is_a_planning_error() {
+        let bound = DataFusionError::Context(
+            "scan".to_string(),
+            Box::new(DataFusionError::External(Box::new(
+                data_components::http::provider::Error::TooManyRequests {
+                    message: "a reworded request-bound refusal".to_string(),
+                },
+            ))),
+        );
+        assert_eq!(ErrorCode::from(&bound), ErrorCode::QueryPlanningError);
+        assert_eq!(
+            ErrorCode::from(&DataFusionError::External(Box::new(std::io::Error::other(
+                "set `max_request_partitions`"
+            )))),
+            ErrorCode::QueryExecutionError
         );
     }
 }

@@ -1,0 +1,18 @@
+---
+source: crates/test-framework/src/spicetest/datasets/worker.rs
+description: "Query: tpcds_q60"
+---
++------------------+-------------+
+| i_item_id        | total_sales |
++------------------+-------------+
+| AAAAAAAAAAADBAAA | 135195.38   |
+| AAAAAAAAAAAFCAAA | 96006.20    |
+| AAAAAAAAAAAKAAAA | 140874.23   |
+| AAAAAAAAAAALAAAA | 75808.89    |
+| AAAAAAAAAAALCAAA | 123206.45   |
+| AAAAAAAAAAAMBAAA | 140063.16   |
+| AAAAAAAAAAAMCAAA | 111727.79   |
+| AAAAAAAAAABABAAA | 56783.88    |
+| AAAAAAAAAABDBAAA | 117561.54   |
+| AAAAAAAAAABEAAAA | 86378.77    |
++------------------+-------------+

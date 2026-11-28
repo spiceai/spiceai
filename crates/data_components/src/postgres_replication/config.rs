@@ -99,15 +99,33 @@ pub struct ReplicationParams {
     pub ephemeral_accelerator: bool,
     /// What the dataset's accelerator held when this stream was built.
     ///
-    /// Only [`AccelerationContents::Empty`] carries weight, and only over the
-    /// single question of whether a *missing* watermark is evidence of a gap: an
-    /// acceleration holding no rows cannot be hiding a row the source deleted
-    /// while it was away, which is the divergence a rebuild exists to repair.
-    /// Anything else — including a probe that could not answer — leaves the
-    /// rebuild in place.
+    /// Emptiness is read in two opposite directions, and which one applies turns
+    /// on whether an initial snapshot is going to run — so which variants carry
+    /// weight differs between them, and a probe that could not answer
+    /// ([`AccelerationContents::Unknown`]) is inert in one and decisive in the
+    /// other. It is never proof of anything; it simply resolves toward the
+    /// rebuild in both, which is a different variant in each.
+    /// `super::rebuild_cause` owns both readings; this is the summary:
     ///
-    /// Even then it only applies when an initial snapshot is going to run, since
-    /// otherwise the rebuild is the only thing that would load the table at all.
+    /// - Against a *missing* watermark, with a snapshot running, only
+    ///   [`AccelerationContents::Empty`] carries weight, and it *suppresses* a
+    ///   rebuild: an acceleration holding no rows cannot be hiding a row the
+    ///   source deleted while it was away, which is the divergence a rebuild
+    ///   exists to repair, and the snapshot is what loads the table. Anything
+    ///   else, `Unknown` included, leaves the rebuild in place.
+    /// - Against a *present, usable* watermark, with no snapshot running, it
+    ///   *causes* one, and `Unknown` causes it too: the position says every
+    ///   change below it is applied, so resuming would leave every row that
+    ///   predates it missing for good, and nothing else is going to load them.
+    ///   Only a positive [`AccelerationContents::NonEmpty`] licenses the resume.
+    ///   The two rebuilding states report themselves apart —
+    ///   `RebuildCause::EmptyWithUsablePosition` when the table was observed
+    ///   empty, `RebuildCause::UnprovenContentsWithUsablePosition` when the probe
+    ///   failed and emptiness was never ruled out.
+    ///
+    /// Both gates are the same observation — a rebuild is needed exactly when
+    /// nothing else will populate the table — which is why the snapshot
+    /// condition is inverted between them rather than shared.
     ///
     /// Per-dataset, so it is deliberately not part of the shared-slot params
     /// compatibility check: two datasets legitimately share a slot while one is
@@ -406,16 +424,30 @@ pub fn validate_replication_slot_name(name: &str) -> Result<(), String> {
 /// long dataset names that happen to share the same truncated sanitized prefix
 /// still produce distinct default slot names.
 ///
-/// `instance_suffix` is an 8-char blake3-ish hash (actually `twox-hash` xxh3
-/// for zero-dep reuse) of `SPICE_INSTANCE_ID` falling back to the machine
-/// hostname, so each replica gets a distinct, deterministic slot across
-/// restarts.
+/// `instance_suffix` is an 8-char `twox-hash` xxh3 hash of the instance
+/// identity ([`util::instance_id::instance_id`]), so each replica gets a
+/// distinct, deterministic slot across restarts.
 ///
 /// The sanitized dataset portion is truncated to keep the final identifier
 /// within Postgres' 63-byte limit.
 #[must_use]
 pub fn default_slot_name(dataset_name: &str) -> String {
-    slot_name_for(dataset_name, &resolve_instance_id())
+    slot_name_for(dataset_name, util::instance_id::instance_id())
+}
+
+/// The default slot name for `dataset_name` whose acceleration instances share
+/// through the location identified by `shared_location_id`, when they do: one
+/// slot for every instance on that location, consumed by whichever writes the
+/// dataset, so adding a replica adds no slot and a takeover resumes the slot
+/// its predecessor consumed. The identity is recorded in the location itself,
+/// so every spelling of its URL names the same slot and another location never
+/// does. Without one, [`default_slot_name`]: a slot for this instance.
+#[must_use]
+pub fn default_slot_name_on(dataset_name: &str, shared_location_id: Option<&str>) -> String {
+    match shared_location_id {
+        Some(location_id) => slot_name_for(dataset_name, &format!("location:{location_id}")),
+        None => default_slot_name(dataset_name),
+    }
 }
 
 /// Build the slot name for `dataset_name` scoped to `instance_id` (the value
@@ -456,17 +488,6 @@ pub fn publication_name_for_slot(slot_name: &str) -> String {
     let base = sanitize(slot_name);
     let base = truncate_to_bytes(&base, PG_IDENTIFIER_MAX_BYTES - 4);
     format!("{base}_pub")
-}
-
-/// The identity distinguishing this spiced instance from another sharing the
-/// same source database: `SPICE_INSTANCE_ID` if set, else the machine hostname,
-/// else `"unknown"`. Stable across restarts of the same instance, which is what
-/// keeps [`slot_name_for`] resuming the same replication slot on restart.
-fn resolve_instance_id() -> String {
-    std::env::var("SPICE_INSTANCE_ID")
-        .ok()
-        .or_else(|| hostname::get().ok().and_then(|h| h.into_string().ok()))
-        .unwrap_or_else(|| "unknown".to_string())
 }
 
 /// Default publication is shared across replicas:
@@ -565,23 +586,6 @@ fn xxh3_short_hash(s: &str) -> String {
 
 fn xxh3_short_hash_prefix(s: &str, len: usize) -> String {
     xxh3_short_hash(s).chars().take(len).collect()
-}
-
-// Environment-based hostname discovery only. We intentionally avoid reading
-// `/etc/hostname` because that's blocking I/O, and this function is called on
-// a Tokio runtime thread during connector initialization. Any Kubernetes or
-// Docker deployment already sets `HOSTNAME`, and fallback callers see
-// `"unknown"` in the unlikely case neither env var is set.
-mod hostname {
-    pub fn get() -> std::io::Result<std::ffi::OsString> {
-        if let Ok(h) = std::env::var("HOSTNAME") {
-            return Ok(h.into());
-        }
-        if let Ok(h) = std::env::var("COMPUTERNAME") {
-            return Ok(h.into());
-        }
-        Err(std::io::Error::other("hostname unavailable"))
-    }
 }
 
 impl ReplicationParams {
@@ -1041,6 +1045,72 @@ TXTE85+Or9IUwDI9543jsyCvuQ8=
         assert!(a1.starts_with("spice_users_"));
     }
 
+    /// The default slot name of dataset `users` for each identity input. The
+    /// expected names are the ones the previous release created for the same
+    /// input, read back from `pg_replication_slots`.
+    fn default_slot_name_with(vars: &[(&str, &str)], host_name: &str) -> String {
+        let identity = util::instance_id::resolve(
+            |name| {
+                vars.iter()
+                    .find(|(var, _)| *var == name)
+                    .map(|(_, value)| (*value).to_string())
+            },
+            || host_name.to_string(),
+        );
+        slot_name_for("users", &identity)
+    }
+
+    /// An instance that names itself with `SPICE_INSTANCE_ID`, `HOSTNAME` or
+    /// `COMPUTERNAME` keeps the slot it already has.
+    #[test]
+    fn slot_names_from_identity_variables_are_unchanged() {
+        assert_eq!(
+            default_slot_name_with(
+                &[("SPICE_INSTANCE_ID", "spice-0"), ("HOSTNAME", "pod-1")],
+                "os-host"
+            ),
+            "spice_users_f7c836_5d13f841"
+        );
+        assert_eq!(
+            default_slot_name_with(
+                &[("HOSTNAME", "pod-1"), ("COMPUTERNAME", "WIN-1")],
+                "os-host"
+            ),
+            "spice_users_f7c836_e7d4207d"
+        );
+        assert_eq!(
+            default_slot_name_with(&[("COMPUTERNAME", "WIN-1")], "os-host"),
+            "spice_users_f7c836_090d9561"
+        );
+    }
+
+    /// With none of the identity variables set, the slot name comes from the host
+    /// name: the name a `HOSTNAME` with the same value gives, not the name the
+    /// previous release used for such an instance.
+    #[test]
+    fn slot_name_without_identity_variables_comes_from_the_host_name() {
+        let slot = default_slot_name_with(&[], "pod-1");
+        assert_eq!(slot, "spice_users_f7c836_e7d4207d");
+        assert_ne!(
+            slot, "spice_users_f7c836_3f484bfe",
+            "the previous release hashed \"unknown\" for this instance"
+        );
+    }
+
+    /// An empty `SPICE_INSTANCE_ID` counts as unset.
+    #[test]
+    fn slot_name_with_an_empty_spice_instance_id_uses_the_next_source() {
+        let slot = default_slot_name_with(
+            &[("SPICE_INSTANCE_ID", ""), ("HOSTNAME", "pod-1")],
+            "os-host",
+        );
+        assert_eq!(slot, "spice_users_f7c836_e7d4207d");
+        assert_ne!(
+            slot, "spice_users_f7c836_38d394c2",
+            "the previous release hashed the empty value"
+        );
+    }
+
     #[test]
     fn slot_name_is_stable_across_restarts_of_the_same_instance() {
         // A restart of the same spiced instance (same catalog name, same
@@ -1135,6 +1205,32 @@ TXTE85+Or9IUwDI9543jsyCvuQ8=
         // 63-byte cap survives long slot names.
         let long = "p".repeat(120);
         assert!(publication_name_for_slot(&long).len() <= PG_IDENTIFIER_MAX_BYTES);
+    }
+
+    #[test]
+    fn instances_sharing_a_location_share_one_default_slot() {
+        let location = "s3://bucket/spice";
+        // Every instance on the location, and every restart, names the same slot.
+        let first = default_slot_name_on("orders", Some(location));
+        assert_eq!(first, default_slot_name_on("orders", Some(location)));
+        assert_eq!(first, slot_name_for("orders", "location:s3://bucket/spice"));
+        assert_ne!(
+            first,
+            default_slot_name("orders"),
+            "a shared slot is not this instance's own"
+        );
+        // Another location, or another dataset, is another slot.
+        assert_ne!(
+            first,
+            default_slot_name_on("orders", Some("s3://other/spice"))
+        );
+        assert_ne!(first, default_slot_name_on("lineitem", Some(location)));
+        // Without a shared location: this instance's slot, as before.
+        assert_eq!(
+            default_slot_name_on("orders", None),
+            default_slot_name("orders")
+        );
+        assert!(first.len() <= PG_IDENTIFIER_MAX_BYTES, "{first}");
     }
 
     #[test]

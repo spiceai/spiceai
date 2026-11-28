@@ -23,7 +23,8 @@ use aws_sdk_credential_bridge;
 use chrono::TimeZone;
 use datafusion::catalog::Session;
 use datafusion::catalog::memory::DataSourceExec;
-use datafusion::common::tree_node::TreeNode;
+use datafusion::common::TableReference;
+use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{DFSchema, exec_err};
 use datafusion::config::TableParquetOptions;
 use datafusion::datasource::listing::PartitionedFile;
@@ -36,7 +37,8 @@ use datafusion::datasource::physical_plan::{
 use datafusion::datasource::{TableProvider, TableType};
 use datafusion::error::DataFusionError;
 use datafusion::execution::object_store::ObjectStoreUrl;
-use datafusion::logical_expr::utils::conjunction;
+use datafusion::logical_expr::expr::ScalarFunction;
+use datafusion::logical_expr::utils::{conjunction, split_conjunction_owned};
 use datafusion::logical_expr::{ColumnarValue, Expr, Operator, TableProviderFilterPushDown, lit};
 use datafusion::parquet::arrow::arrow_reader::RowSelection;
 use datafusion::parquet::file::metadata::RowGroupMetaData;
@@ -45,10 +47,6 @@ use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::{ExecutionPlan, PhysicalExpr};
 use datafusion::scalar::ScalarValue;
-use datafusion::sql::TableReference;
-use delta_kernel::engine::default::DefaultEngine;
-use delta_kernel::engine::default::executor::tokio::TokioBackgroundExecutor;
-use delta_kernel::engine::default::storage::store_from_url_opts;
 use delta_kernel::expressions::{BinaryExpressionOp, DecimalData, Expression, Scalar};
 use delta_kernel::scan::ScanBuilder;
 use delta_kernel::scan::state::ScanFile;
@@ -56,6 +54,9 @@ use delta_kernel::schema::{DecimalType, PrimitiveType};
 use delta_kernel::snapshot::Snapshot;
 use delta_kernel::table_features::ColumnMappingMode;
 use delta_kernel::{ExpressionRef, Predicate, SnapshotRef};
+use delta_kernel_default_engine::DefaultEngine;
+use delta_kernel_default_engine::executor::tokio::TokioBackgroundExecutor;
+use delta_kernel_default_engine::storage::store_from_url_opts;
 use indexmap::IndexMap;
 use object_store::ObjectMeta;
 use pruning::{can_be_evaluted_for_partition_pruning, prune_partitions};
@@ -101,10 +102,36 @@ pub enum Error {
         source: Box<dyn std::error::Error + Send + Sync>,
     },
 
+    #[snafu(display(
+        "Failed to load Delta Lake table '{table_url}': column '{column}' has Delta type {data_type}, which Spice cannot read yet. Remove the column from the table or read it through a view that casts it. See: https://spiceai.org/docs/components/data-connectors/delta-lake"
+    ))]
+    UnsupportedColumnType {
+        table_url: String,
+        column: String,
+        data_type: String,
+    },
+
+    #[snafu(display(
+        "The Delta Lake table '{table_url}' changed column '{column}' after Spice loaded it: {change}. The query is refused because Spice planned it with the column as it was loaded. Restart Spice to load the new schema. See: https://spiceai.org/docs/components/data-connectors/delta-lake"
+    ))]
+    SchemaChanged {
+        table_url: String,
+        column: String,
+        change: &'static str,
+    },
+
     #[snafu(display("Failed to create object store for Delta Lake table {table_url}: {source}"))]
     ObjectStore {
         table_url: String,
         source: object_store::Error,
+    },
+
+    #[snafu(display(
+        "Failed to load Delta Lake table '{table_url}' because loading it stopped unexpectedly. This is a bug in Spice; report it at https://github.com/spiceai/spiceai/issues"
+    ))]
+    LoadTaskFailed {
+        table_url: String,
+        source: tokio::task::JoinError,
     },
 }
 
@@ -148,7 +175,8 @@ impl Read for DeltaTableFactory {
         table_reference: TableReference,
     ) -> Result<Arc<dyn TableProvider + 'static>, Box<dyn std::error::Error + Send + Sync>> {
         let delta_path = table_reference.table().to_string();
-        let delta: DeltaTable = DeltaTable::from(delta_path, self.params.clone(), &self.io_runtime)
+        let delta: DeltaTable = DeltaTable::open(delta_path, self.params.clone(), &self.io_runtime)
+            .await
             .boxed()?
             .with_table_parquet_options(self.table_parquet_options.clone());
         Ok(Arc::new(delta))
@@ -173,7 +201,48 @@ pub struct DeltaTable {
 }
 
 impl DeltaTable {
-    pub fn from(
+    /// Opens the Delta table at `table_location`.
+    ///
+    /// Reading the Delta log blocks the calling thread until the reads finish
+    /// (delta-kernel waits on its own background runtime), so the load runs on
+    /// the blocking pool. On a Tokio worker it would stall every task queued
+    /// behind it, including the tasks that drive the worker's I/O.
+    pub async fn open(
+        table_location: String,
+        options: HashMap<String, SecretString>,
+        io_runtime: &Handle,
+    ) -> Result<Self> {
+        let table_url = table_location.clone();
+        let io_runtime = io_runtime.clone();
+        let span = tracing::Span::current();
+        tokio::task::spawn_blocking(move || {
+            span.in_scope(|| Self::from(table_location, options, &io_runtime))
+        })
+        .await
+        .context(LoadTaskFailedSnafu { table_url })?
+    }
+
+    /// Opens the Delta table at `table_location` through a pre-built object
+    /// store, bypassing the credential resolution in [`DeltaTable::open`].
+    ///
+    /// Used by Unity Catalog credential vending, where the store
+    /// authenticates with vended, refresh-aware credentials. Like
+    /// [`DeltaTable::open`], the blocking Delta log read runs on the blocking pool.
+    pub async fn open_with_object_store(
+        table_location: String,
+        object_store: Arc<dyn object_store::ObjectStore>,
+    ) -> Result<Self> {
+        let table_url = table_location.clone();
+        let span = tracing::Span::current();
+        tokio::task::spawn_blocking(move || {
+            span.in_scope(|| Self::from_object_store(table_location, object_store))
+        })
+        .await
+        .context(LoadTaskFailedSnafu { table_url })?
+    }
+
+    /// Blocks until the Delta log is read; async callers use [`DeltaTable::open`].
+    fn from(
         table_location: String,
         options: HashMap<String, SecretString>,
         io_runtime: &Handle,
@@ -185,6 +254,8 @@ impl DeltaTable {
         for (key, value) in options {
             match key.as_ref() {
                 "token" | "endpoint" | "credential_vending" => {}
+                // An unset session-token secret resolves to an empty string; static keys need no token.
+                "aws_session_token" if value.expose_secret().is_empty() => {}
                 "client_timeout" => {
                     storage_options.insert("timeout".into(), value.expose_secret().to_string());
                 }
@@ -271,12 +342,9 @@ impl DeltaTable {
         Ok((parquet_store, engine))
     }
 
-    /// Creates a `DeltaTable` backed by a pre-built object store, bypassing
-    /// the credential resolution in [`DeltaTable::from`].
-    ///
-    /// Used by Unity Catalog credential vending, where the store
-    /// authenticates with vended, refresh-aware credentials.
-    pub fn from_object_store(
+    /// Blocks until the Delta log is read; async callers use
+    /// [`DeltaTable::open_with_object_store`].
+    fn from_object_store(
         table_location: String,
         object_store: Arc<dyn object_store::ObjectStore>,
     ) -> Result<Self> {
@@ -305,6 +373,15 @@ impl DeltaTable {
             column_mapping = ?column_mapping_mode,
             "Initializing Delta Lake table at '{table_url}'",
         );
+
+        if let Some((column, data_type)) = first_unsupported_column(&delta_schema) {
+            return UnsupportedColumnTypeSnafu {
+                table_url: table_url.to_string(),
+                column,
+                data_type,
+            }
+            .fail();
+        }
 
         let arrow_schema = Self::get_logical_schema(&snapshot);
 
@@ -335,28 +412,27 @@ impl DeltaTable {
         self
     }
 
-    /// Gets the latest snapshot by paginating object storage. It uses version hints from the currently
-    /// bound snapshot to prune the log scan.
-    ///
-    /// At the start of a scan, you can get the latest snapshot then reuse it via `DeltaTable::bound_snapshot`
-    /// without polling object storage.
-    fn get_and_update_snapshot(&self) -> Result<SnapshotRef> {
-        let mut current_snapshot = self
+    fn current_snapshot(&self) -> Result<SnapshotRef> {
+        self.snapshot
+            .read()
+            .map(|snapshot| Arc::clone(&*snapshot))
+            .map_err(|e| Error::SnapshotLockError {
+                source: format!("Unable to read snapshot {e}").into(),
+            })
+    }
+
+    /// Stores `latest` unless a concurrent scan already stored a newer version.
+    fn store_snapshot(&self, latest: &SnapshotRef) -> Result<()> {
+        let mut current = self
             .snapshot
             .write()
             .map_err(|e| Error::SnapshotLockError {
                 source: format!("Unable to update snapshot {e}").into(),
             })?;
-
-        let new_snapshot = Snapshot::builder_from(Arc::clone(&*current_snapshot))
-            .build(self.engine.as_ref())
-            .context(DeltaTableSnafu)?;
-
-        if new_snapshot != *current_snapshot {
-            *current_snapshot = new_snapshot;
+        if latest.version() > current.version() {
+            *current = Arc::clone(latest);
         }
-
-        Ok(Arc::clone(&*current_snapshot))
+        Ok(())
     }
 
     /// Builds the logical (user-facing) Arrow schema from the snapshot's delta schema.
@@ -416,16 +492,22 @@ impl DeltaTable {
                 })
                 .collect::<Vec<_>>()
         });
-        let table_schema = datafusion_datasource::TableSchema::new(
-            Arc::clone(schema),
-            partition_cols.iter().map(|f| Arc::new(f.clone())).collect(),
-        );
-        tracing::trace!(
-            table_parquet_options = ?self.table_parquet_options,
-            "Creating Delta Lake ParquetSource"
-        );
+        let table_schema = datafusion_datasource::TableSchema::builder(Arc::clone(schema))
+            .with_table_partition_cols(
+                partition_cols
+                    .iter()
+                    .map(|f| Arc::new(f.clone()))
+                    .collect::<Vec<_>>(),
+            )
+            .build();
+        // Spark and Databricks write `timestamp` columns as INT96 by default. Read them at the
+        // table's microsecond UTC type: as nanoseconds, a value outside 1677-2262 wraps.
+        let mut table_parquet_options = self.table_parquet_options.clone();
+        table_parquet_options.global.coerce_int96 = Some("us".to_string());
+        table_parquet_options.global.coerce_int96_tz = Some("UTC".to_string());
+        tracing::trace!(?table_parquet_options, "Creating Delta Lake ParquetSource");
         let parquet_source = ParquetSource::new(table_schema)
-            .with_table_parquet_options(self.table_parquet_options.clone())
+            .with_table_parquet_options(table_parquet_options)
             .with_parquet_file_reader_factory(Arc::clone(parquet_file_reader_factory))
             .with_predicate(Arc::clone(physical_expr));
 
@@ -485,6 +567,7 @@ fn build_physical_schema_mapping(
 
     PhysicalSchemaMapping {
         schema: Schema::new(fields),
+        column_mapping_mode,
         physical_to_logical,
         logical_to_physical,
     }
@@ -495,33 +578,396 @@ fn build_physical_schema_mapping(
 #[derive(Debug)]
 struct PhysicalSchemaMapping {
     schema: Schema,
+    /// The mode the physical names were resolved in, for rewriting nested field names.
+    column_mapping_mode: ColumnMappingMode,
     physical_to_logical: HashMap<String, String>,
     logical_to_physical: HashMap<String, String>,
 }
 
-/// Rewrites column references in a `DataFusion` [`Expr`] from logical to physical names.
+/// Rewrites a pushed-down filter from logical to physical names so [`ParquetSource`] can match it
+/// against the physical parquet schema.
 ///
-/// This is needed so that predicates pushed down to [`ParquetExec`] reference the physical
-/// column names actually present in the parquet files.
-fn rewrite_column_names(
+/// Column mapping renames nested fields too: in `name` and `id` mode every struct child is stored
+/// under its own physical name (`col-<uuid>`), whether or not it was ever renamed. So a filter on
+/// `st['a']` reaches the scan as `get_field(st, 'a')`, and rewriting only the column to its
+/// physical name leaves a field name the physical struct does not have. This walks the access
+/// path — `get_field` over structs and maps, `array_element` over lists, nested to any depth —
+/// through the Delta schema and swaps every struct field name for its physical one.
+///
+/// An access path the walk cannot follow is left alone below its column, which is still renamed;
+/// [`physical_filter`] then drops the conjunct if it does not plan.
+fn rewrite_to_physical_names(
     expr: Expr,
-    logical_to_physical: &HashMap<String, String>,
+    delta_schema: &delta_kernel::schema::StructType,
+    column_mapping_mode: ColumnMappingMode,
 ) -> Result<Expr, DataFusionError> {
     Ok(expr
-        .transform(|e| {
-            if let Expr::Column(col) = &e
-                && let Some(physical_name) = logical_to_physical.get(col.name())
+        .transform_down(
+            |e| match physical_access_path(&e, delta_schema, column_mapping_mode)? {
+                Some((physical, _)) => {
+                    Ok(Transformed::new(physical, true, TreeNodeRecursion::Jump))
+                }
+                None => Ok(Transformed::no(e)),
+            },
+        )?
+        .data)
+}
+
+/// Resolves `expr` as an access path into the table (a column, or `get_field` / `array_element`
+/// over one) and returns it rewritten to physical names along with the Delta type it yields.
+/// Returns `None` when `expr` is not such a path or names something the schema does not have.
+fn physical_access_path<'a>(
+    expr: &Expr,
+    delta_schema: &'a delta_kernel::schema::StructType,
+    column_mapping_mode: ColumnMappingMode,
+) -> Result<Option<(Expr, &'a delta_kernel::schema::DataType)>, DataFusionError> {
+    use delta_kernel::schema::DataType as DeltaType;
+
+    match expr {
+        Expr::Column(col) => Ok(delta_schema.field(col.name()).map(|field| {
+            (
+                Expr::Column(datafusion::common::Column::new(
+                    col.relation.clone(),
+                    field.physical_name(column_mapping_mode),
+                )),
+                field.data_type(),
+            )
+        })),
+        Expr::ScalarFunction(function)
+            if function.name() == "get_field" && function.args.len() >= 2 =>
+        {
+            let Some((base, mut data_type)) =
+                physical_access_path(&function.args[0], delta_schema, column_mapping_mode)?
+            else {
+                return Ok(None);
+            };
+            let mut args = Vec::with_capacity(function.args.len());
+            args.push(base);
+            for arg in &function.args[1..] {
+                match data_type {
+                    DeltaType::Struct(struct_type) => {
+                        let Some((name, rename)) = string_literal(arg) else {
+                            return Ok(None);
+                        };
+                        let Some(field) = struct_type.field(name) else {
+                            return Ok(None);
+                        };
+                        args.push(rename(field.physical_name(column_mapping_mode)));
+                        data_type = field.data_type();
+                    }
+                    DeltaType::Map(map_type) => {
+                        // A map is indexed by key value, not by field name: keep the key as is.
+                        args.push(rewrite_to_physical_names(
+                            arg.clone(),
+                            delta_schema,
+                            column_mapping_mode,
+                        )?);
+                        data_type = map_type.value_type();
+                    }
+                    _ => return Ok(None),
+                }
+            }
+            Ok(Some((
+                Expr::ScalarFunction(ScalarFunction::new_udf(Arc::clone(&function.func), args)),
+                data_type,
+            )))
+        }
+        Expr::ScalarFunction(function)
+            if function.name() == "array_element" && function.args.len() == 2 =>
+        {
+            let Some((base, DeltaType::Array(array_type))) =
+                physical_access_path(&function.args[0], delta_schema, column_mapping_mode)?
+            else {
+                return Ok(None);
+            };
+            let index = rewrite_to_physical_names(
+                function.args[1].clone(),
+                delta_schema,
+                column_mapping_mode,
+            )?;
+            Ok(Some((
+                Expr::ScalarFunction(ScalarFunction::new_udf(
+                    Arc::clone(&function.func),
+                    vec![base, index],
+                )),
+                array_type.element_type(),
+            )))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// A field-name literal and a way to build the same kind of literal for another name, so a
+/// `Utf8View` field name stays a `Utf8View` after the rewrite.
+fn string_literal(expr: &Expr) -> Option<(&str, impl Fn(&str) -> Expr + '_)> {
+    let Expr::Literal(value, metadata) = expr else {
+        return None;
+    };
+    let name = match value {
+        ScalarValue::Utf8(Some(name))
+        | ScalarValue::Utf8View(Some(name))
+        | ScalarValue::LargeUtf8(Some(name)) => name.as_str(),
+        _ => return None,
+    };
+    let rename = move |physical: &str| {
+        let physical = Some(physical.to_string());
+        let value = match value {
+            ScalarValue::Utf8View(_) => ScalarValue::Utf8View(physical),
+            ScalarValue::LargeUtf8(_) => ScalarValue::LargeUtf8(physical),
+            _ => ScalarValue::Utf8(physical),
+        };
+        Expr::Literal(value, metadata.clone())
+    };
+    Some((name, rename))
+}
+
+/// Plans the pushed-down filters against `schema`, one conjunct at a time.
+///
+/// Every filter is pushed down [`TableProviderFilterPushDown::Inexact`], so `DataFusion` applies
+/// it again above the scan and the scan's copy only prunes. A conjunct that does not plan against
+/// the scan's schema is therefore dropped from the pushdown rather than failing the query.
+fn physical_filter(
+    state: &dyn Session,
+    filters: Vec<Expr>,
+    schema: &DFSchema,
+    to_physical: impl Fn(Expr) -> Result<Expr, DataFusionError>,
+) -> Result<Arc<dyn PhysicalExpr>, DataFusionError> {
+    let mut planned = Vec::with_capacity(filters.len());
+    for filter in filters.into_iter().flat_map(split_conjunction_owned) {
+        let rewritten = to_physical(filter.clone())?;
+        match state.create_physical_expr(rewritten.clone(), schema) {
+            Ok(_) => planned.push(rewritten),
+            Err(e) => tracing::debug!(
+                "Not pushing filter `{filter}` into the Delta Lake parquet scan; it re-applies above the scan: {e}"
+            ),
+        }
+    }
+    state.create_physical_expr(conjunction(planned).unwrap_or_else(|| lit(true)), schema)
+}
+
+/// How much of one refusal's rendered text is kept before it is truncated. Long enough to carry
+/// any real column name and the clause around it; short enough that a malformed schema naming a
+/// column with a megabyte of text cannot turn a refusal into a megabyte of message.
+const MAX_RENDERED_CHARS: usize = 512;
+
+/// Renders text the table chose so it stays on one line and still names exactly one column.
+///
+/// Column and nested field names come out of the Delta schema, so a name holding a newline would
+/// split a refusal that [`unmatched_nested_field`] documents — and `refusals_stay_on_one_line`
+/// asserts — as a single line, and each fragment would read like an independent failure.
+///
+/// Control characters are *escaped* rather than replaced, because the operator reads this message
+/// to find the column in their own schema: collapsing them to spaces would render the distinct
+/// columns `a\tb` and `a b` identically, and name the wrong one half the time. Everything else is
+/// passed through, so the quotes and punctuation the refusals put around these names survive.
+fn as_one_line(text: &str) -> String {
+    // Capped, not `text.len()`: the whole point of `MAX_RENDERED_CHARS` is that a megabyte-scale
+    // name never costs a megabyte, and preallocating for the input would spend it anyway. The
+    // escapes below can outgrow this, and `String` grows on its own when they do.
+    let mut rendered = String::with_capacity(text.len().min(MAX_RENDERED_CHARS));
+    for character in text.chars().take(MAX_RENDERED_CHARS) {
+        if character.is_control() {
+            rendered.extend(character.escape_debug());
+        } else {
+            rendered.push(character);
+        }
+    }
+    // `nth` rather than `count`: asking how long the whole text is would walk all of it, which is
+    // the work the cap exists to avoid.
+    if text.chars().nth(MAX_RENDERED_CHARS).is_some() {
+        rendered.push('\u{2026}');
+    }
+    rendered
+}
+
+/// The refusal for a scan whose loaded `column` reads differently in the latest snapshot. The
+/// name comes out of the table, so it is rendered through [`as_one_line`].
+fn schema_changed(table_url: String, column: &str, change: &'static str) -> DataFusionError {
+    DataFusionError::External(Box::new(Error::SchemaChanged {
+        table_url,
+        column: as_one_line(column),
+        change,
+    }))
+}
+
+/// The refusal [`logical_target_in_source_order`] returns, in the shape this connector's other
+/// messages take: the table and column that cannot be read, the disagreement, what it costs, and
+/// the one action that re-reads the schema. `disagreement` completes "column '<name>' ...".
+///
+/// Kept on one line in the rendered value — the `\` continuations below strip the newline and the
+/// indentation that follows it, which `refusals_stay_on_one_line` holds to. The names the table
+/// supplies are rendered through [`as_one_line`] for the same reason.
+fn unmatched_nested_field(table_url: &Url, column: &str, disagreement: &str) -> DataFusionError {
+    let column = as_one_line(column);
+    let disagreement = as_one_line(disagreement);
+    DataFusionError::Plan(format!(
+        "Failed to read Delta Lake table '{table_url}': column '{column}' {disagreement}, so its \
+         fields cannot be matched to their names and the column would be read with its values \
+         under the wrong ones. Re-register the dataset so its schema is read from the current \
+         table version. See: https://spiceai.org/docs/components/data-connectors/delta-lake"
+    ))
+}
+
+/// Rebuilds `logical` in `source`'s field order, so it describes the layout `source` already has.
+///
+/// [`relabel_array_data`] pairs children positionally while permitting renames, so a target whose
+/// same-typed sibling fields are ordered differently from the array's is accepted and every child
+/// keeps the values it already held, published under another field's name. The Delta column
+/// mapping cannot give the rename up — its physical field names are opaque column-mapping ids that
+/// never match the logical ones — so the ordering is re-established here instead, which is what
+/// lets the positional pairing downstream be sound.
+///
+/// `physical` supplies the column identity the rename destroys. It and `logical` are two
+/// renderings of one walk over the same Delta schema (see
+/// [`map_delta_data_type_to_arrow_data_type`], which varies only the name it takes from each
+/// field), so the field at a given index in each is the same column. A source field is matched to
+/// the physical field of the same name, and the logical field at that index supplies the name,
+/// nullability and metadata it is relabelled to. When the two orders already agree — which is
+/// every table whose files were written in the order its schema declares — this reproduces
+/// `logical` exactly.
+///
+/// Only `Struct`, `List` and `Map` are walked, because those are the only child-bearing types
+/// [`map_delta_data_type_to_arrow_data_type`] builds. Anything else is taken from `logical` whole,
+/// but only once `source` and `physical` agree — an unwalked node whose names already differ is
+/// refused rather than paired positionally.
+///
+/// # Errors
+///
+/// Returns a `DataFusionError` when a source field has no physical field of that name, when two
+/// source fields claim the same physical field, when a struct's source and physical field counts
+/// disagree, or when an unwalked node's source and physical types differ. Each of those would
+/// otherwise be resolved by a positional pairing that nothing checked.
+fn logical_target_in_source_order(
+    source: &DataType,
+    physical: &DataType,
+    logical: &DataType,
+    table_url: &Url,
+    column: &str,
+) -> std::result::Result<DataType, DataFusionError> {
+    match (source, physical, logical) {
+        (
+            DataType::Struct(source_fields),
+            DataType::Struct(physical_fields),
+            DataType::Struct(logical_fields),
+        ) => {
+            if source_fields.len() != physical_fields.len()
+                || physical_fields.len() != logical_fields.len()
             {
-                return Ok(datafusion::common::tree_node::Transformed::yes(
-                    Expr::Column(datafusion::common::Column::new(
-                        col.relation.clone(),
-                        physical_name,
-                    )),
+                return Err(unmatched_nested_field(
+                    table_url,
+                    column,
+                    &format!(
+                        "holds a nested value with {} field(s) where the table's column mapping names {}",
+                        source_fields.len(),
+                        physical_fields.len(),
+                    ),
                 ));
             }
-            Ok(datafusion::common::tree_node::Transformed::no(e))
-        })?
-        .data)
+
+            let mut claimed = vec![false; physical_fields.len()];
+            let mut fields = Vec::with_capacity(source_fields.len());
+            for source_field in source_fields {
+                let Some(index) = physical_fields
+                    .iter()
+                    .position(|physical_field| physical_field.name() == source_field.name())
+                else {
+                    return Err(unmatched_nested_field(
+                        table_url,
+                        column,
+                        &format!(
+                            "holds a nested field '{}' that the table's column mapping does not name",
+                            source_field.name(),
+                        ),
+                    ));
+                };
+
+                // `position` yields the first match, so two source fields sharing a name would
+                // both take the same logical name and one column's values would be published
+                // twice while the other's were dropped.
+                if std::mem::replace(&mut claimed[index], true) {
+                    return Err(unmatched_nested_field(
+                        table_url,
+                        column,
+                        &format!("holds two nested fields named '{}'", source_field.name()),
+                    ));
+                }
+
+                fields.push(logical_field_in_source_order(
+                    source_field,
+                    &physical_fields[index],
+                    &logical_fields[index],
+                    table_url,
+                    column,
+                )?);
+            }
+
+            Ok(DataType::Struct(fields.into()))
+        }
+        (
+            DataType::List(source_item),
+            DataType::List(physical_item),
+            DataType::List(logical_item),
+        ) => Ok(DataType::List(Arc::new(logical_field_in_source_order(
+            source_item,
+            physical_item,
+            logical_item,
+            table_url,
+            column,
+        )?))),
+        (
+            DataType::Map(source_entries, _),
+            DataType::Map(physical_entries, _),
+            DataType::Map(logical_entries, logical_sorted),
+        ) => Ok(DataType::Map(
+            Arc::new(logical_field_in_source_order(
+                source_entries,
+                physical_entries,
+                logical_entries,
+                table_url,
+                column,
+            )?),
+            // The `sorted` flag is not a field name, so it is carried as `logical` declares it
+            // exactly as before; a disagreement over it is `relabel_array_data`'s to refuse.
+            *logical_sorted,
+        )),
+        // A node this does not walk carries no nested field names to reorder, so `logical` can
+        // only be taken whole once `source` is known to spell its own names the way `physical`
+        // does. That equality is what makes the pairing sound, and it holds for every type the
+        // Delta mapper builds: it renders leaves identically in both modes, and the three
+        // child-bearing types it can produce are walked above.
+        _ if source == physical => Ok(logical.clone()),
+        // Refused rather than relabelled on a pairing nothing checked: a nested name that
+        // reaches here is one this walk cannot match to a logical name, and guessing it
+        // positionally is how values end up under the wrong column.
+        _ => Err(unmatched_nested_field(
+            table_url,
+            column,
+            &format!("holds a {source} the table's column mapping describes as a {physical}"),
+        )),
+    }
+}
+
+/// One field of [`logical_target_in_source_order`]'s result: everything but the child type is
+/// taken from `logical`, so a source and logical field that already agree rebuild identically.
+fn logical_field_in_source_order(
+    source: &Field,
+    physical: &Field,
+    logical: &Field,
+    table_url: &Url,
+    column: &str,
+) -> std::result::Result<Field, DataFusionError> {
+    Ok(Field::new(
+        logical.name(),
+        logical_target_in_source_order(
+            source.data_type(),
+            physical.data_type(),
+            logical.data_type(),
+            table_url,
+            column,
+        )?,
+        logical.is_nullable(),
+    )
+    .with_metadata(logical.metadata().clone()))
 }
 
 /// Builds a [`ProjectionExec`] that renames columns from physical names back to logical names.
@@ -534,8 +980,9 @@ fn rewrite_column_names(
 /// column-mapping ids), so the rename must be done as a metadata-only relabel instead.
 fn build_column_mapping_projection(
     exec: Arc<dyn ExecutionPlan>,
-    physical_to_logical: &HashMap<String, String>,
+    mapping: &PhysicalSchemaMapping,
     logical_schema: &SchemaRef,
+    table_url: &Url,
 ) -> std::result::Result<Arc<dyn ExecutionPlan>, DataFusionError> {
     let exec_schema = exec.schema();
     let projection_expr: Vec<(Arc<dyn PhysicalExpr>, String)> = exec_schema
@@ -543,7 +990,8 @@ fn build_column_mapping_projection(
         .iter()
         .enumerate()
         .map(|(i, field)| {
-            let logical_name = physical_to_logical
+            let logical_name = mapping
+                .physical_to_logical
                 .get(field.name())
                 .cloned()
                 .unwrap_or_else(|| field.name().clone());
@@ -552,17 +1000,42 @@ fn build_column_mapping_projection(
             // relabel the nested struct/list/map field names from physical to logical.
             let expr: Arc<dyn PhysicalExpr> = match logical_schema.field_with_name(&logical_name) {
                 Ok(logical_field) if field.data_type() != logical_field.data_type() => {
+                    // Only a column the mapping named can get here: a partition column is absent
+                    // from `physical_to_logical`, so it keeps its own name and compares equal to
+                    // the logical field of that name.
+                    let physical_field =
+                        mapping.schema.field_with_name(field.name()).map_err(|_| {
+                            unmatched_nested_field(
+                                table_url,
+                                &logical_name,
+                                &format!(
+                                    "is read from a file field '{}' the table's column mapping does not name",
+                                    field.name(),
+                                ),
+                            )
+                        })?;
+
+                    // The relabel pairs children positionally, so the target has to be in the
+                    // order the scan produces rather than the order the schema declares.
+                    let target = logical_target_in_source_order(
+                        field.data_type(),
+                        physical_field.data_type(),
+                        logical_field.data_type(),
+                        table_url,
+                        &logical_name,
+                    )?;
+
                     Arc::new(RelabelFieldsExpr::new(
                         Arc::new(Column::new(field.name(), i)),
-                        logical_field.data_type().clone(),
+                        target,
                     ))
                 }
                 _ => Arc::new(Column::new(field.name(), i)),
             };
 
-            (expr, logical_name)
+            Ok((expr, logical_name))
         })
-        .collect();
+        .collect::<std::result::Result<Vec<_>, DataFusionError>>()?;
 
     Ok(Arc::new(ProjectionExec::try_new(projection_expr, exec)?))
 }
@@ -639,6 +1112,158 @@ impl PhysicalExpr for RelabelFieldsExpr {
         write!(f, "{self}")
     }
 }
+
+/// The first loaded column that the `latest` schema no longer reads the same way, and how it
+/// changed. A scan reads the latest snapshot but plans with the loaded schema, so a column that
+/// was dropped, renamed, dropped and added again (a new physical name) or given another type
+/// would read the wrong values. Columns and nested fields added after loading, and metadata other
+/// than physical names, change nothing for the loaded ones. A dropped top-level NOT NULL is
+/// checked by [`first_dropped_not_null`].
+fn first_changed_column(
+    loaded: &delta_kernel::schema::StructType,
+    loaded_mode: ColumnMappingMode,
+    latest: &delta_kernel::schema::StructType,
+    latest_mode: ColumnMappingMode,
+) -> Option<(String, &'static str)> {
+    loaded.fields().find_map(|field| {
+        let change = match latest.field(field.name()) {
+            None => "it was dropped or renamed",
+            Some(now) if now.physical_name(latest_mode) != field.physical_name(loaded_mode) => {
+                if loaded_mode == latest_mode {
+                    "it was dropped and added again"
+                } else {
+                    "the table's column mapping changed"
+                }
+            }
+            Some(now)
+                if !type_reads_the_same(
+                    field.data_type(),
+                    loaded_mode,
+                    now.data_type(),
+                    latest_mode,
+                ) =>
+            {
+                "its type or a field inside it changed"
+            }
+            Some(_) => return None,
+        };
+        Some((field.name().clone(), change))
+    })
+}
+
+/// The first loaded column, or field reached through NOT NULL structs, that was NOT NULL and is
+/// nullable in the `latest` schema, as a dotted path. The planner turns a NULL test on a
+/// non-nullable value into a constant and drops the column from the scan, so this is checked on
+/// every loaded column, not only the ones a scan reads. A field under a nullable struct reads as
+/// nullable already, so it is not checked.
+fn first_dropped_not_null(
+    loaded: &delta_kernel::schema::StructType,
+    latest: &delta_kernel::schema::StructType,
+) -> Option<String> {
+    loaded.fields().find_map(|field| {
+        latest
+            .field(field.name())
+            .and_then(|now| dropped_not_null_path(field, now))
+    })
+}
+
+fn dropped_not_null_path(
+    loaded: &delta_kernel::schema::StructField,
+    latest: &delta_kernel::schema::StructField,
+) -> Option<String> {
+    use delta_kernel::schema::DataType as D;
+    if loaded.nullable {
+        return None;
+    }
+    if latest.nullable {
+        return Some(loaded.name().clone());
+    }
+    match (loaded.data_type(), latest.data_type()) {
+        (D::Struct(loaded_fields), D::Struct(latest_fields)) => {
+            first_dropped_not_null(loaded_fields, latest_fields)
+                .map(|path| format!("{}.{path}", loaded.name()))
+        }
+        _ => None,
+    }
+}
+
+/// Whether values of the `latest` type read into the `loaded` one: every loaded struct field is
+/// still there under the same physical name, with a type that reads the same and no NOT NULL
+/// dropped, and an array or map that had no NULL elements still has none.
+fn type_reads_the_same(
+    loaded: &delta_kernel::schema::DataType,
+    loaded_mode: ColumnMappingMode,
+    latest: &delta_kernel::schema::DataType,
+    latest_mode: ColumnMappingMode,
+) -> bool {
+    use delta_kernel::schema::DataType as D;
+    match (loaded, latest) {
+        (D::Struct(loaded), D::Struct(latest)) => loaded.fields().all(|field| {
+            latest.field(field.name()).is_some_and(|now| {
+                now.physical_name(latest_mode) == field.physical_name(loaded_mode)
+                    && (field.nullable || !now.nullable)
+                    && type_reads_the_same(
+                        field.data_type(),
+                        loaded_mode,
+                        now.data_type(),
+                        latest_mode,
+                    )
+            })
+        }),
+        (D::Array(loaded), D::Array(latest)) => {
+            (loaded.contains_null() || !latest.contains_null())
+                && type_reads_the_same(
+                    loaded.element_type(),
+                    loaded_mode,
+                    latest.element_type(),
+                    latest_mode,
+                )
+        }
+        (D::Map(loaded), D::Map(latest)) => {
+            (loaded.value_contains_null() || !latest.value_contains_null())
+                && type_reads_the_same(
+                    loaded.key_type(),
+                    loaded_mode,
+                    latest.key_type(),
+                    latest_mode,
+                )
+                && type_reads_the_same(
+                    loaded.value_type(),
+                    loaded_mode,
+                    latest.value_type(),
+                    latest_mode,
+                )
+        }
+        (loaded, latest) => loaded == latest,
+    }
+}
+
+/// Finds the first column (by dotted path) whose Delta type Spice does not map to an
+/// Arrow type yet: `void`, and the year-month and day-time interval types.
+///
+/// The Delta kernel reads these as `Null`, `Int32` months and `Int64` microseconds.
+/// Exposing an interval column as a plain integer would be a silent change of meaning,
+/// so a table carrying one is refused with a named error instead, as it was before the
+/// kernel understood these types.
+fn first_unsupported_column(schema: &delta_kernel::schema::StructType) -> Option<(String, String)> {
+    fn walk(path: &str, data_type: &delta_kernel::schema::DataType) -> Option<(String, String)> {
+        use delta_kernel::schema::{DataType as D, PrimitiveType as P};
+        match data_type {
+            D::Primitive(P::Void | P::IntervalYearMonth | P::IntervalDayTime) => {
+                Some((path.to_string(), data_type.to_string()))
+            }
+            D::Primitive(_) | D::Variant(_) => None,
+            D::Array(array) => walk(&format!("{path}.element"), array.element_type()),
+            D::Struct(fields) => fields
+                .fields()
+                .find_map(|f| walk(&format!("{path}.{}", f.name()), f.data_type())),
+            D::Map(map) => walk(&format!("{path}.key"), map.key_type())
+                .or_else(|| walk(&format!("{path}.value"), map.value_type())),
+        }
+    }
+    schema.fields().find_map(|f| walk(f.name(), f.data_type()))
+}
+
 #[expect(clippy::cast_possible_wrap)]
 fn map_delta_data_type_to_arrow_data_type(
     delta_data_type: &delta_kernel::schema::DataType,
@@ -647,8 +1272,13 @@ fn map_delta_data_type_to_arrow_data_type(
     match delta_data_type {
         delta_kernel::schema::DataType::Primitive(primitive_type) => match primitive_type {
             delta_kernel::schema::PrimitiveType::String => DataType::Utf8,
-            delta_kernel::schema::PrimitiveType::Long => DataType::Int64,
-            delta_kernel::schema::PrimitiveType::Integer => DataType::Int32,
+            // The interval types are refused up front by `first_unsupported_column`;
+            // they appear here, as the Arrow types the Delta kernel reads them into,
+            // only so this match stays exhaustive.
+            delta_kernel::schema::PrimitiveType::Long
+            | delta_kernel::schema::PrimitiveType::IntervalDayTime => DataType::Int64,
+            delta_kernel::schema::PrimitiveType::Integer
+            | delta_kernel::schema::PrimitiveType::IntervalYearMonth => DataType::Int32,
             delta_kernel::schema::PrimitiveType::Short => DataType::Int16,
             delta_kernel::schema::PrimitiveType::Byte => DataType::Int8,
             delta_kernel::schema::PrimitiveType::Float => DataType::Float32,
@@ -665,6 +1295,8 @@ fn map_delta_data_type_to_arrow_data_type(
             delta_kernel::schema::PrimitiveType::Decimal(d) => {
                 DataType::Decimal128(d.precision(), d.scale() as i8)
             }
+            // Refused up front by `first_unsupported_column` (see above).
+            delta_kernel::schema::PrimitiveType::Void => DataType::Null,
         },
         delta_kernel::schema::DataType::Array(array_type) => DataType::List(Arc::new(Field::new(
             "item",
@@ -731,7 +1363,7 @@ impl TableProvider for DeltaTable {
         filters: &[Expr],
         limit: Option<usize>,
     ) -> Result<Arc<dyn ExecutionPlan>, datafusion::error::DataFusionError> {
-        let Ok(snapshot) = self.get_and_update_snapshot() else {
+        let Ok(current_snapshot) = self.current_snapshot() else {
             return exec_err!("Unable to get latest Delta table snapshot");
         };
 
@@ -740,24 +1372,61 @@ impl TableProvider for DeltaTable {
         let parquet_file_reader_factory = Arc::new(DefaultParquetFileReaderFactory::new(
             Arc::clone(&self.parquet_object_store),
         )) as Arc<dyn ParquetFileReaderFactory>;
-        let projected_delta_schema = project_delta_schema(
+        let loaded_schema = project_delta_schema(
             &self.arrow_schema,
             Arc::clone(&self.delta_schema),
             projection,
         )?;
         let engine = Arc::clone(&self.engine);
+        let loaded_table_schema = Arc::clone(&self.delta_schema);
+        let loaded_mode = self
+            .physical_schema_mapping
+            .as_ref()
+            .map_or(ColumnMappingMode::None, |mapping| {
+                mapping.column_mapping_mode
+            });
+        let table_url = self.table_url.to_string();
 
         // Clone the filters since we need to move them into the spawn_blocking closure
         let filters_clone = filters.to_vec();
 
-        // The following Delta Lake scan is blocking - run it in a separate blocking task to prevent the Tokio runtime from starving
-        let (scan_context, parquet_file_reader_factory, df_schema) =
+        // Refreshing the snapshot and planning the scan read the Delta log and block, so run them
+        // on the blocking pool to keep the Tokio worker free.
+        let (snapshot, scan_context, parquet_file_reader_factory, df_schema) =
             tokio::task::spawn_blocking(move || {
+                // Uses the version of the current snapshot to read only newer log entries.
+                let Ok(snapshot) = Snapshot::builder_from(current_snapshot).build(engine.as_ref())
+                else {
+                    return exec_err!("Unable to get latest Delta table snapshot");
+                };
+                let latest_schema = snapshot.schema();
+                if let Some((column, change)) = first_changed_column(
+                    &loaded_schema,
+                    loaded_mode,
+                    &latest_schema,
+                    snapshot.table_configuration().column_mapping_mode(),
+                )
+                .or_else(|| {
+                    first_dropped_not_null(&loaded_table_schema, &latest_schema)
+                        .map(|column| (column, "its NOT NULL was dropped"))
+                }) {
+                    return Err(schema_changed(table_url, &column, change));
+                }
+
                 // We'll convert all filters for delta_kernel predicates since
                 // partition pruning is already handled separately later in the code
 
+                // The loaded columns read the same in the latest schema, whose fields carry the
+                // annotations its column mapping needs (a table upgraded to column mapping
+                // annotates every field).
+                let scan_schema = delta_kernel::schema::StructType::try_new(
+                    loaded_schema
+                        .fields()
+                        .filter_map(|field| latest_schema.field(field.name()).cloned()),
+                )
+                .map_err(map_delta_error_to_datafusion_err)?;
                 let mut scan_builder =
-                    ScanBuilder::new(snapshot).with_schema(projected_delta_schema);
+                    ScanBuilder::new(Arc::clone(&snapshot)).with_schema(Arc::new(scan_schema));
 
                 // Convert and apply predicate if possible
                 if let Some(predicate) = filters_to_delta_kernel_predicate(&filters_clone) {
@@ -786,6 +1455,7 @@ impl TableProvider for DeltaTable {
                 }
 
                 Ok::<_, datafusion::error::DataFusionError>((
+                    snapshot,
                     scan_context,
                     parquet_file_reader_factory,
                     df_schema,
@@ -795,6 +1465,10 @@ impl TableProvider for DeltaTable {
             .map_err(|e| {
                 datafusion::error::DataFusionError::Execution(format!("Delta Scan panicked: {e}"))
             })??;
+
+        if self.store_snapshot(&snapshot).is_err() {
+            return exec_err!("Unable to get latest Delta table snapshot");
+        }
 
         if let Some(err) = scan_context.errs.into_iter().next() {
             return Err(err);
@@ -902,8 +1576,6 @@ impl TableProvider for DeltaTable {
             filtered_partitioned_files.len(),
         );
 
-        let filter = conjunction(filters).unwrap_or_else(|| lit(true));
-
         let non_partition_indices = self
             .arrow_schema
             .fields
@@ -913,11 +1585,34 @@ impl TableProvider for DeltaTable {
             .collect::<Vec<_>>();
 
         if let Some(mapping) = &self.physical_schema_mapping {
-            // Rewrite filter column references from logical to physical names
-            // so ParquetExec can match them against the physical parquet schema.
-            let physical_filter = rewrite_column_names(filter, &mapping.logical_to_physical)?;
-            let physical_df_schema = DFSchema::try_from(Arc::new(mapping.schema.clone()))?;
-            let physical_expr = state.create_physical_expr(physical_filter, &physical_df_schema)?;
+            // Rewrite filter references, nested field names included, from logical to physical
+            // names so ParquetSource can match them against the physical parquet schema.
+            // Partition columns keep their logical names: the scan registers them under those.
+            let is_partition_col = |name: &str| table_partition_col_names.contains(&name);
+            let data_delta_schema = delta_kernel::schema::StructType::try_new(
+                self.delta_schema
+                    .fields()
+                    .filter(|field| !is_partition_col(field.name()))
+                    .cloned(),
+            )
+            .map_err(map_delta_error_to_datafusion_err)?;
+            let filter_fields = mapping
+                .schema
+                .fields()
+                .iter()
+                .map(
+                    |field| match mapping.physical_to_logical.get(field.name()) {
+                        Some(logical) if is_partition_col(logical) => Ok(Arc::new(
+                            self.arrow_schema.field_with_name(logical)?.clone(),
+                        )),
+                        _ => Ok(Arc::clone(field)),
+                    },
+                )
+                .collect::<Result<Vec<_>, arrow::error::ArrowError>>()?;
+            let physical_df_schema = DFSchema::try_from(Arc::new(Schema::new(filter_fields)))?;
+            let physical_expr = physical_filter(state, filters, &physical_df_schema, |filter| {
+                rewrite_to_physical_names(filter, &data_delta_schema, mapping.column_mapping_mode)
+            })?;
 
             let physical_non_partition_schema =
                 Arc::new(mapping.schema.project(&non_partition_indices)?);
@@ -935,9 +1630,9 @@ impl TableProvider for DeltaTable {
                 )
                 .map_err(|e| DataFusionError::External(Box::new(e)))?;
 
-            build_column_mapping_projection(exec, &mapping.physical_to_logical, &self.arrow_schema)
+            build_column_mapping_projection(exec, mapping, &self.arrow_schema, &self.table_url)
         } else {
-            let physical_expr = state.create_physical_expr(filter, &df_schema)?;
+            let physical_expr = physical_filter(state, filters, &df_schema, Ok)?;
             let schema = self.arrow_schema.project(&non_partition_indices)?;
 
             Ok(self
@@ -1023,20 +1718,10 @@ fn handle_scan_file(scan_context: &mut ScanContext, scan_file: ScanFile) {
 
     let root_url = &scan_context.table_root;
 
-    let path = if root_url.path().ends_with('/') {
-        format!("{}{}", root_url.path(), path)
-    } else {
-        format!("{}/{}", root_url.path(), path)
-    };
-
-    let partitioned_file_path = match object_store::path::Path::from_url_path(&path) {
+    let partitioned_file_path = match data_file_location(root_url, &path) {
         Ok(path) => path,
         Err(e) => {
-            scan_context
-                .errs
-                .push(datafusion::error::DataFusionError::Execution(format!(
-                    "Error parsing file path: {e}",
-                )));
+            scan_context.errs.push(e);
             return;
         }
     };
@@ -1073,6 +1758,55 @@ fn handle_scan_file(scan_context: &mut ScanContext, scan_file: ScanFile) {
         partition_values,
         _transform: transform,
     });
+}
+
+/// Resolves a data file's `path` from the Delta log to its location in the table's object store.
+///
+/// The path is a URL relative to the table root or, in a shallow clone, an absolute URL. It is
+/// resolved the way the Delta kernel resolves it. A relative path must stay inside the table root.
+/// The scan reads every file through the table's own object store, so a file in another store is
+/// refused. Hadoop's other scheme names for a store (`s3a`, `s3n`, `abfs`) name the same store.
+fn data_file_location(
+    table_root: &Url,
+    path: &str,
+) -> Result<object_store::path::Path, DataFusionError> {
+    fn object_store_of(url: &Url) -> (&str, &str) {
+        let scheme = match url.scheme() {
+            "s3a" | "s3n" => "s3",
+            "abfs" => "abfss",
+            scheme => scheme,
+        };
+        (
+            scheme,
+            &url[url::Position::BeforeUsername..url::Position::AfterPort],
+        )
+    }
+    fn shown(url: &Url) -> String {
+        format!(
+            "{}://{}{}",
+            url.scheme(),
+            url.host_str().unwrap_or_default(),
+            url.path()
+        )
+    }
+
+    let file_url = table_root
+        .join(path)
+        .map_err(|e| DataFusionError::Execution(format!("Error parsing file path: {e}")))?;
+
+    let is_absolute = Url::parse(path).is_ok();
+    if object_store_of(&file_url) != object_store_of(table_root)
+        || (!is_absolute && !file_url.path().starts_with(table_root.path()))
+    {
+        return Err(DataFusionError::Execution(format!(
+            "Delta Lake data file '{}' is outside the table's storage location '{}'.",
+            shown(&file_url),
+            shown(table_root),
+        )));
+    }
+
+    object_store::path::Path::from_url_path(file_url.path())
+        .map_err(|e| DataFusionError::Execution(format!("Error parsing file path: {e}")))
 }
 
 fn map_delta_error_to_datafusion_err(e: delta_kernel::Error) -> datafusion::error::DataFusionError {
@@ -1476,10 +2210,505 @@ fn handle_delta_error(delta_error: delta_kernel::Error) -> Error {
 
 #[cfg(test)]
 mod tests {
+    mod unsupported_column_types {
+        use super::super::first_unsupported_column;
+        use delta_kernel::schema::{
+            ArrayType, DataType as DeltaType, PrimitiveType, StructField, StructType,
+        };
+
+        fn schema(fields: Vec<StructField>) -> StructType {
+            StructType::try_new(fields).expect("a valid test schema")
+        }
+
+        #[test]
+        fn a_schema_of_supported_types_passes() {
+            let s = schema(vec![
+                StructField::new("id", DeltaType::INTEGER, false),
+                StructField::new("name", DeltaType::STRING, true),
+            ]);
+            assert_eq!(first_unsupported_column(&s), None);
+        }
+
+        #[test]
+        fn an_interval_column_is_named_with_its_type() {
+            let s = schema(vec![
+                StructField::new("id", DeltaType::INTEGER, false),
+                StructField::new(
+                    "span",
+                    DeltaType::Primitive(PrimitiveType::IntervalYearMonth),
+                    true,
+                ),
+            ]);
+            assert_eq!(
+                first_unsupported_column(&s),
+                Some(("span".to_string(), "interval year to month".to_string()))
+            );
+        }
+
+        #[test]
+        fn a_nested_void_column_is_named_by_its_path() {
+            let s = schema(vec![StructField::new(
+                "events",
+                ArrayType::new(DeltaType::Primitive(PrimitiveType::Void), true),
+                true,
+            )]);
+            let (column, _) = first_unsupported_column(&s).expect("the void element is found");
+            assert_eq!(column, "events.element");
+        }
+    }
+
+    use arrow::array::{ArrayRef, Int32Array, StructArray};
+    use arrow::datatypes::Fields;
     use datafusion::logical_expr::{Operator, col, lit, not};
     use datafusion::parquet::arrow::arrow_reader::RowSelector;
 
     use super::*;
+
+    /// The Delta column mapping's physical/logical pair for a struct column, as
+    /// [`map_delta_data_type_to_arrow_data_type`] would render one Delta schema in both modes:
+    /// same field order, physical ids in one and logical names in the other.
+    fn struct_column_mapping() -> (DataType, DataType) {
+        let physical = DataType::Struct(Fields::from(vec![
+            Field::new("col-1", DataType::Int32, true),
+            Field::new("col-2", DataType::Int32, true),
+        ]));
+        let logical = DataType::Struct(Fields::from(vec![
+            Field::new("a", DataType::Int32, true),
+            Field::new("b", DataType::Int32, true),
+        ]));
+        (physical, logical)
+    }
+
+    fn test_table_url() -> Url {
+        Url::parse("s3://bucket/table/").expect("test table url should parse")
+    }
+
+    /// A struct whose children are `col-2` then `col-1`, holding `b`'s values then `a`'s — the
+    /// scan output whose order disagrees with the order the Delta schema declares.
+    fn reordered_source() -> (DataType, StructArray) {
+        let fields = Fields::from(vec![
+            Field::new("col-2", DataType::Int32, true),
+            Field::new("col-1", DataType::Int32, true),
+        ]);
+        let array = StructArray::new(
+            fields.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![20, 21])) as ArrayRef,
+                Arc::new(Int32Array::from(vec![10, 11])) as ArrayRef,
+            ],
+            None,
+        );
+        (DataType::Struct(fields), array)
+    }
+
+    fn int32_column(array: &StructArray, name: &str) -> Vec<i32> {
+        array
+            .column_by_name(name)
+            .unwrap_or_else(|| panic!("relabelled struct should expose a field named '{name}'"))
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .expect("field should still be Int32")
+            .values()
+            .to_vec()
+    }
+
+    #[test]
+    fn column_mapping_target_reproduces_the_logical_type_when_the_orders_agree() {
+        let (physical, logical) = struct_column_mapping();
+
+        let target =
+            logical_target_in_source_order(&physical, &physical, &logical, &test_table_url(), "s")
+                .expect("a scan in the declared order should need no reordering");
+
+        assert_eq!(
+            target, logical,
+            "a source already in the declared order must rebuild the logical type exactly, so \
+             every table whose files match its schema is unaffected"
+        );
+    }
+
+    #[test]
+    fn column_mapping_target_follows_the_scan_order_for_a_reordered_struct() {
+        let (physical, logical) = struct_column_mapping();
+        let (source, _) = reordered_source();
+
+        let target =
+            logical_target_in_source_order(&source, &physical, &logical, &test_table_url(), "s")
+                .expect("a same-typed reorder should be resolved, not refused");
+
+        let expected = DataType::Struct(Fields::from(vec![
+            Field::new("b", DataType::Int32, true),
+            Field::new("a", DataType::Int32, true),
+        ]));
+        assert_eq!(
+            target, expected,
+            "the target must name the scan's first child 'b' — the logical name of the physical \
+             field 'col-2' it actually holds — rather than the schema's first name 'a'"
+        );
+    }
+
+    /// The regression this fix exists for, exercised through the production relabel: the target
+    /// built the old way (the logical type verbatim) publishes each child under its sibling's
+    /// name, and the target built the new way does not.
+    #[test]
+    fn column_mapping_relabel_keeps_values_with_their_own_names_across_a_reorder() {
+        let (physical, logical) = struct_column_mapping();
+        let (source, array) = reordered_source();
+
+        // The old target: the logical type as declared. `relabel_array_data` pairs children
+        // positionally, so it accepts this and transposes the two columns.
+        let transposed = make_array(
+            relabel_array_data(array.to_data(), &logical)
+                .expect("a same-typed reorder is accepted, which is the defect"),
+        );
+        let transposed = transposed
+            .as_any()
+            .downcast_ref::<StructArray>()
+            .expect("relabelled value should still be a struct");
+        assert_eq!(
+            int32_column(transposed, "a"),
+            vec![20, 21],
+            "guards the premise: relabelling to the declared type publishes b's values as 'a'"
+        );
+
+        // The new target, built in the scan's own order.
+        let target =
+            logical_target_in_source_order(&source, &physical, &logical, &test_table_url(), "s")
+                .expect("a same-typed reorder should be resolved, not refused");
+        let relabelled = make_array(
+            relabel_array_data(array.to_data(), &target).expect("the reordered target should hold"),
+        );
+        let relabelled = relabelled
+            .as_any()
+            .downcast_ref::<StructArray>()
+            .expect("relabelled value should still be a struct");
+
+        assert_eq!(
+            int32_column(relabelled, "a"),
+            vec![10, 11],
+            "column 'a' must carry the values written for 'a'"
+        );
+        assert_eq!(
+            int32_column(relabelled, "b"),
+            vec![20, 21],
+            "column 'b' must carry the values written for 'b'"
+        );
+    }
+
+    #[test]
+    fn column_mapping_target_refuses_a_nested_field_the_mapping_does_not_name() {
+        let (physical, logical) = struct_column_mapping();
+        let source = DataType::Struct(Fields::from(vec![
+            Field::new("col-1", DataType::Int32, true),
+            Field::new("col-9", DataType::Int32, true),
+        ]));
+
+        let err =
+            logical_target_in_source_order(&source, &physical, &logical, &test_table_url(), "s")
+                .expect_err("an unmapped nested field must not be paired positionally");
+
+        let message = err.to_string();
+        assert!(
+            message.contains("'col-9'") && message.contains("column 's'"),
+            "the refusal must name the unmapped field and its column: {message}"
+        );
+        assert!(
+            message.contains("s3://bucket/table/"),
+            "the refusal must name the table: {message}"
+        );
+    }
+
+    #[test]
+    fn column_mapping_target_refuses_two_nested_fields_of_the_same_name() {
+        let (physical, logical) = struct_column_mapping();
+        let source = DataType::Struct(Fields::from(vec![
+            Field::new("col-1", DataType::Int32, true),
+            Field::new("col-1", DataType::Int32, true),
+        ]));
+
+        let err =
+            logical_target_in_source_order(&source, &physical, &logical, &test_table_url(), "s")
+                .expect_err("two fields claiming one logical name must be refused");
+
+        assert!(
+            err.to_string().contains("two nested fields named 'col-1'"),
+            "the refusal must say which name is duplicated: {err}"
+        );
+    }
+
+    #[test]
+    fn column_mapping_target_refuses_a_struct_whose_field_count_disagrees() {
+        let (physical, logical) = struct_column_mapping();
+        let source = DataType::Struct(Fields::from(vec![Field::new(
+            "col-1",
+            DataType::Int32,
+            true,
+        )]));
+
+        let err =
+            logical_target_in_source_order(&source, &physical, &logical, &test_table_url(), "s")
+                .expect_err("a struct the mapping does not describe must be refused");
+
+        assert!(
+            err.to_string().contains("1 field(s)") && err.to_string().contains("names 2"),
+            "the refusal must give both counts: {err}"
+        );
+    }
+
+    #[test]
+    fn column_mapping_target_reorders_inside_a_list() {
+        let (physical_item, logical_item) = struct_column_mapping();
+        let (source_item, _) = reordered_source();
+
+        let source = DataType::List(Arc::new(Field::new("item", source_item, true)));
+        let physical = DataType::List(Arc::new(Field::new("item", physical_item, true)));
+        let logical = DataType::List(Arc::new(Field::new("item", logical_item, true)));
+
+        let target =
+            logical_target_in_source_order(&source, &physical, &logical, &test_table_url(), "s")
+                .expect("a reorder under a list should be resolved");
+
+        let expected = DataType::List(Arc::new(Field::new(
+            "item",
+            DataType::Struct(Fields::from(vec![
+                Field::new("b", DataType::Int32, true),
+                Field::new("a", DataType::Int32, true),
+            ])),
+            true,
+        )));
+        assert_eq!(
+            target, expected,
+            "a struct nested under a list must be reordered too — the relabel pairs positionally \
+             at every level, not just the top"
+        );
+    }
+
+    #[test]
+    fn column_mapping_target_reorders_inside_a_map_value() {
+        let (physical_value, logical_value) = struct_column_mapping();
+        let (source_value, _) = reordered_source();
+
+        let entries = |value: DataType| {
+            Arc::new(Field::new_struct(
+                "key_value",
+                vec![
+                    Arc::new(Field::new("key", DataType::Utf8, false)),
+                    Arc::new(Field::new("value", value, true)),
+                ],
+                false,
+            ))
+        };
+        let source = DataType::Map(entries(source_value), false);
+        let physical = DataType::Map(entries(physical_value), false);
+        let logical = DataType::Map(entries(logical_value), false);
+
+        let target =
+            logical_target_in_source_order(&source, &physical, &logical, &test_table_url(), "s")
+                .expect("a reorder under a map value should be resolved");
+
+        let expected = DataType::Map(
+            entries(DataType::Struct(Fields::from(vec![
+                Field::new("b", DataType::Int32, true),
+                Field::new("a", DataType::Int32, true),
+            ]))),
+            false,
+        );
+        assert_eq!(
+            target, expected,
+            "a struct nested under a map value must be reordered too"
+        );
+    }
+
+    /// A `LargeList` stands in for any child-bearing type the Delta mapper cannot build, so this
+    /// walk does not descend into it. Taking `logical` whole is only sound when `source` already
+    /// spells its names the way `physical` does.
+    #[test]
+    fn column_mapping_target_takes_an_unwalked_type_whole_when_its_names_already_agree() {
+        let physical = DataType::LargeList(Arc::new(Field::new("col-1", DataType::Int32, true)));
+        let logical = DataType::LargeList(Arc::new(Field::new("a", DataType::Int32, true)));
+
+        let target =
+            logical_target_in_source_order(&physical, &physical, &logical, &test_table_url(), "s")
+                .expect("an unwalked node whose names agree carries no reordering question");
+
+        assert_eq!(
+            target, logical,
+            "a node this walk does not descend into must still be relabelled as it was before"
+        );
+    }
+
+    #[test]
+    fn column_mapping_target_refuses_an_unwalked_type_whose_names_differ() {
+        let source = DataType::LargeList(Arc::new(Field::new("col-2", DataType::Int32, true)));
+        let physical = DataType::LargeList(Arc::new(Field::new("col-1", DataType::Int32, true)));
+        let logical = DataType::LargeList(Arc::new(Field::new("a", DataType::Int32, true)));
+
+        let err =
+            logical_target_in_source_order(&source, &physical, &logical, &test_table_url(), "s")
+                .expect_err("an unwalked node holding an unmatched name must not be relabelled");
+
+        assert!(
+            err.to_string().contains("column 's'"),
+            "the refusal must name the column: {err}"
+        );
+    }
+
+    /// The `sorted` flag is a different question from field order, so a disagreement over it must
+    /// not cost the reordering of the value beneath it.
+    #[test]
+    fn column_mapping_target_reorders_a_map_value_whose_sorted_flag_disagrees() {
+        let (physical_value, logical_value) = struct_column_mapping();
+        let (source_value, _) = reordered_source();
+
+        let entries = |value: DataType| {
+            Arc::new(Field::new_struct(
+                "key_value",
+                vec![
+                    Arc::new(Field::new("key", DataType::Utf8, false)),
+                    Arc::new(Field::new("value", value, true)),
+                ],
+                false,
+            ))
+        };
+        let source = DataType::Map(entries(source_value), true);
+        let physical = DataType::Map(entries(physical_value), false);
+        let logical = DataType::Map(entries(logical_value), false);
+
+        let target =
+            logical_target_in_source_order(&source, &physical, &logical, &test_table_url(), "s")
+                .expect("a sorted-flag disagreement is not this function's to refuse");
+
+        let expected = DataType::Map(
+            entries(DataType::Struct(Fields::from(vec![
+                Field::new("b", DataType::Int32, true),
+                Field::new("a", DataType::Int32, true),
+            ]))),
+            false,
+        );
+        assert_eq!(
+            target, expected,
+            "the value must still be reordered, and the flag left as the table declares it for \
+             `relabel_array_data` to rule on"
+        );
+    }
+
+    /// Every refusal is a user-facing message, so it stays on one line and the `\` continuations
+    /// that keep the source readable must join with single spaces rather than swallow one.
+    #[test]
+    fn refusals_stay_on_one_line() {
+        let message = unmatched_nested_field(&test_table_url(), "s", "holds something unmappable")
+            .to_string();
+
+        assert!(
+            !message.contains('\n'),
+            "a user-facing message must not embed a newline: {message:?}"
+        );
+        assert!(
+            message.contains(
+                "column 's' holds something unmappable, so its fields cannot be matched to their \
+                 names and the column would be read with its values under the wrong ones."
+            ),
+            "the continuations must join with single spaces: {message}"
+        );
+        assert!(
+            message.contains("https://spiceai.org/docs/components/data-connectors/delta-lake"),
+            "the refusal must carry the docs link: {message}"
+        );
+    }
+
+    #[test]
+    fn a_changed_column_name_cannot_split_the_refusal() {
+        let message = schema_changed(
+            "file:///t/".to_string(),
+            "two\nlines",
+            "it was dropped or renamed",
+        )
+        .to_string();
+        assert!(!message.contains('\n'), "{message:?}");
+        assert!(message.contains("changed column 'two"), "{message}");
+    }
+
+    /// The names in a refusal come out of the table, so the one-line guarantee above has to hold
+    /// for a schema that names a column with a newline in it rather than only for the names a
+    /// test picks.
+    #[test]
+    fn a_name_the_table_chose_cannot_split_a_refusal() {
+        let message = unmatched_nested_field(
+            &test_table_url(),
+            "two\nlines",
+            "holds a nested field 'also\rsplit' that the table's column mapping does not name",
+        )
+        .to_string();
+
+        assert!(
+            !message.contains('\n') && !message.contains('\r'),
+            "a name the table chose must not split the refusal: {message:?}"
+        );
+        assert!(
+            message.contains(r"column 'two\nlines'"),
+            "the column must still be named, with the break escaped in place: {message}"
+        );
+        assert!(
+            message.contains(r"nested field 'also\rsplit'"),
+            "the nested name must still be named, with the break escaped in place: {message}"
+        );
+    }
+
+    /// Escaping rather than replacing is what makes the rendered name identify one column: an
+    /// operator reads this message to find the column in their own schema, so two columns that
+    /// differ only in a control character must not render the same way.
+    #[test]
+    fn two_names_differing_only_in_a_control_character_render_differently() {
+        let tabbed =
+            unmatched_nested_field(&test_table_url(), "a\tb", "holds something unmappable")
+                .to_string();
+        let spaced = unmatched_nested_field(&test_table_url(), "a b", "holds something unmappable")
+            .to_string();
+
+        assert_ne!(
+            tabbed, spaced,
+            "`a\\tb` and `a b` are different columns and must not produce the same refusal"
+        );
+        assert!(
+            tabbed.contains(r"column 'a\tb'"),
+            "the tab must survive as an escape rather than becoming a space: {tabbed}"
+        );
+    }
+
+    /// A schema is free to name a column with a megabyte of text. One refusal must stay a message
+    /// someone can read, not a copy of that name.
+    #[test]
+    fn a_name_longer_than_the_cap_is_truncated() {
+        let message = unmatched_nested_field(
+            &test_table_url(),
+            &"x".repeat(MAX_RENDERED_CHARS * 4),
+            "holds something unmappable",
+        )
+        .to_string();
+
+        assert!(
+            message.chars().count() < MAX_RENDERED_CHARS * 3,
+            "an oversized name must not be copied into the refusal whole: {} chars",
+            message.chars().count()
+        );
+        assert!(
+            message.contains('\u{2026}'),
+            "a truncated name must say it was truncated: {message}"
+        );
+    }
+
+    /// The cap has to bound what the refusal *allocates*, not only what it renders — a capacity
+    /// hint taken from the oversized input would spend the megabyte the cap exists to avoid.
+    #[test]
+    fn an_oversized_name_does_not_reserve_its_own_length() {
+        let rendered = as_one_line(&"x".repeat(MAX_RENDERED_CHARS * 2000));
+
+        assert!(
+            rendered.capacity() < MAX_RENDERED_CHARS * 8,
+            "the rendering reserved {} bytes for a name it truncates to {MAX_RENDERED_CHARS} chars",
+            rendered.capacity()
+        );
+    }
 
     #[test]
     #[expect(clippy::similar_names)]
@@ -2013,6 +3242,1106 @@ mod tests {
         assert_eq!(
             ensure_folder_location("s3://my_bucket/data/table".to_string()),
             "s3://my_bucket/data/table/"
+        );
+    }
+}
+
+#[cfg(test)]
+mod column_mapping_filter_tests {
+    //! Pushed-down filters on column-mapped tables must name nested fields by their physical
+    //! names, which every struct child has in `name` and `id` mode whether or not it was renamed.
+    use super::*;
+    use datafusion::execution::context::SessionContext;
+    use datafusion::functions::core::get_field as get_field_udf;
+    use datafusion::functions_nested::extract::array_element_udf;
+    use datafusion::logical_expr::col;
+    use delta_kernel::schema::{
+        ArrayType, ColumnMetadataKey, DataType as DeltaType, MapType, MetadataValue, StructField,
+        StructType,
+    };
+
+    fn mapped(name: &str, physical: &str, id: i64, data_type: impl Into<DeltaType>) -> StructField {
+        StructField::new(name, data_type, true).with_metadata([
+            (
+                ColumnMetadataKey::ColumnMappingPhysicalName.as_ref(),
+                MetadataValue::String(physical.to_string()),
+            ),
+            (
+                ColumnMetadataKey::ColumnMappingId.as_ref(),
+                MetadataValue::Number(id),
+            ),
+        ])
+    }
+
+    fn struct_of(fields: Vec<StructField>) -> StructType {
+        StructType::try_new(fields).expect("a valid test struct")
+    }
+
+    #[test]
+    fn a_loaded_column_the_latest_snapshot_reads_differently_refuses_the_scan() {
+        let id = || mapped("id", "col-id", 1, DeltaType::INTEGER);
+        let amount = || mapped("amount", "col-amount", 2, DeltaType::INTEGER);
+        let status = || mapped("status", "col-status", 3, DeltaType::STRING);
+        let a = || mapped("a", "col-st-a", 5, DeltaType::INTEGER);
+        let st = |fields: Vec<StructField>| mapped("st", "col-st", 4, struct_of(fields));
+        let loaded = struct_of(vec![id(), amount(), status(), st(vec![a()])]);
+        let mode = ColumnMappingMode::Name;
+        let changed = |latest: Vec<StructField>| {
+            first_changed_column(&loaded, mode, &struct_of(latest), mode)
+        };
+        let changed_column =
+            |column: &str, change: &'static str| Some((column.to_string(), change));
+
+        let note = mapped("note", "col-note", 6, DeltaType::STRING);
+        let nested_note = mapped("note", "col-st-note", 7, DeltaType::STRING);
+        assert_eq!(
+            changed(vec![
+                id(),
+                amount(),
+                status(),
+                st(vec![a(), nested_note]),
+                note
+            ]),
+            None
+        );
+        let commented = a().add_metadata([("comment", MetadataValue::String("x".to_string()))]);
+        assert_eq!(
+            changed(vec![id(), amount(), status(), st(vec![commented])]),
+            None
+        );
+
+        let renamed = mapped("total", "col-amount", 2, DeltaType::INTEGER);
+        assert_eq!(
+            changed(vec![id(), renamed, status(), st(vec![a()])]),
+            changed_column("amount", "it was dropped or renamed")
+        );
+        let added_again = mapped("status", "col-status-2", 8, DeltaType::STRING);
+        assert_eq!(
+            changed(vec![id(), amount(), added_again, st(vec![a()])]),
+            changed_column("status", "it was dropped and added again")
+        );
+        let widened = mapped("amount", "col-amount", 2, DeltaType::LONG);
+        assert_eq!(
+            changed(vec![id(), widened, status(), st(vec![a()])]),
+            changed_column("amount", "its type or a field inside it changed")
+        );
+        let nested_renamed = mapped("b", "col-st-a", 5, DeltaType::INTEGER);
+        let nested_added_again = mapped("a", "col-st-a-2", 9, DeltaType::INTEGER);
+        let not_null = |field: StructField| StructField {
+            nullable: false,
+            ..field
+        };
+        let loaded_not_null = struct_of(vec![mapped(
+            "st",
+            "col-st",
+            4,
+            struct_of(vec![not_null(a())]),
+        )]);
+        for latest in [vec![nested_renamed], vec![nested_added_again]] {
+            assert_eq!(
+                changed(vec![id(), amount(), status(), st(latest)]),
+                changed_column("st", "its type or a field inside it changed")
+            );
+        }
+        assert_eq!(
+            first_changed_column(
+                &loaded_not_null,
+                mode,
+                &struct_of(vec![st(vec![a()])]),
+                mode
+            ),
+            changed_column("st", "its type or a field inside it changed")
+        );
+        let loaded_required = struct_of(vec![id(), not_null(amount())]);
+        let relaxed = struct_of(vec![id(), amount()]);
+        assert_eq!(
+            first_dropped_not_null(&loaded_required, &relaxed),
+            Some("amount".to_string())
+        );
+        assert_eq!(first_dropped_not_null(&relaxed, &loaded_required), None);
+        assert_eq!(
+            first_dropped_not_null(&loaded_required, &struct_of(vec![id()])),
+            None
+        );
+        let required_st = |a: StructField| not_null(st(vec![a]));
+        assert_eq!(
+            first_dropped_not_null(
+                &struct_of(vec![id(), required_st(not_null(a()))]),
+                &struct_of(vec![id(), required_st(a())])
+            ),
+            Some("st.a".to_string())
+        );
+        assert_eq!(
+            first_dropped_not_null(
+                &struct_of(vec![id(), st(vec![not_null(a())])]),
+                &struct_of(vec![id(), st(vec![a()])])
+            ),
+            None
+        );
+
+        let element = |fields: Vec<StructField>, contains_null: bool| {
+            mapped(
+                "l",
+                "col-l",
+                10,
+                ArrayType::new(struct_of(fields), contains_null),
+            )
+        };
+        let value = |fields: Vec<StructField>, value_contains_null: bool| {
+            let map = MapType::new(DeltaType::STRING, struct_of(fields), value_contains_null);
+            mapped("m", "col-m", 11, map)
+        };
+        let loaded_nested = struct_of(vec![element(vec![a()], false), value(vec![a()], false)]);
+        let changed_nested = |latest: Vec<StructField>| {
+            first_changed_column(&loaded_nested, mode, &struct_of(latest), mode)
+        };
+        let b = || mapped("b", "col-b", 12, DeltaType::INTEGER);
+        assert_eq!(
+            changed_nested(vec![
+                element(vec![a(), b()], false),
+                value(vec![a(), b()], false)
+            ]),
+            None
+        );
+        let in_element = changed_column("l", "its type or a field inside it changed");
+        let in_value = changed_column("m", "its type or a field inside it changed");
+        let renamed_a = || mapped("b", "col-st-a", 5, DeltaType::INTEGER);
+        assert_eq!(
+            changed_nested(vec![
+                element(vec![renamed_a()], false),
+                value(vec![a()], false)
+            ]),
+            in_element
+        );
+        assert_eq!(
+            changed_nested(vec![
+                element(vec![a()], false),
+                value(vec![renamed_a()], false)
+            ]),
+            in_value
+        );
+        assert_eq!(
+            changed_nested(vec![element(vec![a()], true), value(vec![a()], false)]),
+            in_element
+        );
+        assert_eq!(
+            changed_nested(vec![element(vec![a()], false), value(vec![a()], true)]),
+            in_value
+        );
+        // A nested field that became NOT NULL still reads into the loaded, nullable one.
+        assert_eq!(
+            changed(vec![id(), amount(), status(), st(vec![not_null(a())])]),
+            None
+        );
+
+        // Upgrading a table to column mapping keeps each name, nested ones too, as its physical name.
+        let plain = struct_of(vec![
+            StructField::new("id", DeltaType::INTEGER, true),
+            StructField::new(
+                "st",
+                struct_of(vec![StructField::new("a", DeltaType::INTEGER, true)]),
+                true,
+            ),
+        ]);
+        let upgraded = struct_of(vec![
+            mapped("id", "id", 1, DeltaType::INTEGER),
+            mapped(
+                "st",
+                "st",
+                2,
+                struct_of(vec![mapped("a", "a", 3, DeltaType::INTEGER)]),
+            ),
+        ]);
+        assert_eq!(
+            first_changed_column(&plain, ColumnMappingMode::None, &upgraded, mode),
+            None
+        );
+        assert_eq!(
+            first_changed_column(&loaded, mode, &plain, ColumnMappingMode::None),
+            changed_column("id", "the table's column mapping changed")
+        );
+        // Upgraded, then dropped and added again: a new physical name under the new mode.
+        let added_after_upgrade = struct_of(vec![mapped("id", "col-id-2", 1, DeltaType::INTEGER)]);
+        assert_eq!(
+            first_changed_column(&plain, ColumnMappingMode::None, &added_after_upgrade, mode),
+            changed_column("id", "the table's column mapping changed")
+        );
+        let nested_added_after_upgrade = struct_of(vec![
+            mapped("id", "id", 1, DeltaType::INTEGER),
+            mapped(
+                "st",
+                "st",
+                2,
+                struct_of(vec![mapped("a", "col-st-a-2", 3, DeltaType::INTEGER)]),
+            ),
+        ]);
+        assert_eq!(
+            first_changed_column(
+                &plain,
+                ColumnMappingMode::None,
+                &nested_added_after_upgrade,
+                mode
+            ),
+            changed_column("st", "its type or a field inside it changed")
+        );
+        let keyed = |key: DeltaType| {
+            struct_of(vec![mapped(
+                "k",
+                "col-k",
+                13,
+                MapType::new(key, DeltaType::STRING, true),
+            )])
+        };
+        assert_eq!(
+            first_changed_column(
+                &keyed(DeltaType::INTEGER),
+                mode,
+                &keyed(DeltaType::LONG),
+                mode
+            ),
+            changed_column("k", "its type or a field inside it changed")
+        );
+    }
+
+    /// `id INT`, `st STRUCT<a INT, label STRING>` where `label` was renamed from `b`,
+    /// `outer STRUCT<inner STRUCT<x INT>>`, `l ARRAY<STRUCT<a INT>>`, and
+    /// `m MAP<STRING, STRUCT<a INT>>`. Every field carries a physical name, as Spark writes them.
+    fn table_schema() -> StructType {
+        let st = struct_of(vec![
+            mapped("a", "col-st-a", 3, DeltaType::INTEGER),
+            mapped("label", "col-st-b", 4, DeltaType::STRING),
+        ]);
+        let inner = struct_of(vec![mapped("x", "col-x", 7, DeltaType::INTEGER)]);
+        let outer = struct_of(vec![mapped("inner", "col-inner", 6, inner)]);
+        let element = struct_of(vec![mapped("a", "col-l-a", 9, DeltaType::INTEGER)]);
+        let value = struct_of(vec![mapped("a", "col-m-a", 11, DeltaType::INTEGER)]);
+        struct_of(vec![
+            mapped("id", "col-id", 1, DeltaType::INTEGER),
+            mapped("st", "col-st", 2, st),
+            mapped("outer", "col-outer", 5, outer),
+            mapped("l", "col-l", 8, ArrayType::new(element, true)),
+            mapped(
+                "m",
+                "col-m",
+                10,
+                MapType::new(DeltaType::STRING, value, true),
+            ),
+        ])
+    }
+
+    fn get_field(args: Vec<Expr>) -> Expr {
+        Expr::ScalarFunction(ScalarFunction::new_udf(get_field_udf(), args))
+    }
+
+    fn array_element(list: Expr, index: Expr) -> Expr {
+        Expr::ScalarFunction(ScalarFunction::new_udf(
+            array_element_udf(),
+            vec![list, index],
+        ))
+    }
+
+    const MODES: [ColumnMappingMode; 2] = [ColumnMappingMode::Name, ColumnMappingMode::Id];
+
+    fn rewrite(expr: Expr, mode: ColumnMappingMode) -> Expr {
+        rewrite_to_physical_names(expr, &table_schema(), mode).expect("rewrite should succeed")
+    }
+
+    /// Plans `expr` against the physical parquet schema, as the scan does.
+    fn plans_physically(expr: Expr, mode: ColumnMappingMode) -> Result<(), DataFusionError> {
+        let mapping = build_physical_schema_mapping(&table_schema(), mode);
+        let schema = DFSchema::try_from(Arc::new(mapping.schema))?;
+        SessionContext::new()
+            .state()
+            .create_physical_expr(expr, &schema)
+            .map(|_| ())
+    }
+
+    #[test]
+    fn an_unrenamed_struct_field_is_rewritten_to_its_physical_name() {
+        for mode in MODES {
+            let filter = get_field(vec![col("st"), lit("a")]).eq(lit(1));
+            let physical = rewrite(filter, mode);
+            assert_eq!(
+                physical,
+                get_field(vec![col("col-st"), lit("col-st-a")]).eq(lit(1)),
+                "{mode:?}"
+            );
+            plans_physically(physical, mode).expect("the rewritten filter should plan");
+        }
+    }
+
+    #[test]
+    fn a_renamed_struct_field_is_rewritten_to_its_physical_name() {
+        for mode in MODES {
+            let filter = get_field(vec![col("st"), lit("label")]).eq(lit("y"));
+            let physical = rewrite(filter, mode);
+            assert_eq!(
+                physical,
+                get_field(vec![col("col-st"), lit("col-st-b")]).eq(lit("y")),
+                "{mode:?}"
+            );
+            plans_physically(physical, mode).expect("the rewritten filter should plan");
+        }
+    }
+
+    #[test]
+    fn the_logical_filter_does_not_plan_against_the_physical_schema() {
+        // The bug: renaming only the column leaves `'a'`, which the physical struct lacks.
+        for mode in MODES {
+            let half_rewritten = get_field(vec![col("col-st"), lit("a")]).eq(lit(1));
+            let err = plans_physically(half_rewritten, mode).expect_err("should not plan");
+            assert!(
+                err.to_string().contains("Field a not found in struct"),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn nested_struct_fields_are_rewritten_at_every_level() {
+        for mode in MODES {
+            // `outer['inner']['x']` as nested calls and as one multi-step path.
+            let nested = get_field(vec![get_field(vec![col("outer"), lit("inner")]), lit("x")]);
+            let path = get_field(vec![col("outer"), lit("inner"), lit("x")]);
+            assert_eq!(
+                rewrite(nested.clone().gt(lit(1)), mode),
+                get_field(vec![
+                    get_field(vec![col("col-outer"), lit("col-inner")]),
+                    lit("col-x")
+                ])
+                .gt(lit(1)),
+            );
+            assert_eq!(
+                rewrite(path.clone(), mode),
+                get_field(vec![col("col-outer"), lit("col-inner"), lit("col-x")]),
+            );
+            plans_physically(rewrite(nested.gt(lit(1)), mode), mode).expect("nested should plan");
+            plans_physically(rewrite(path.gt(lit(1)), mode), mode).expect("path should plan");
+        }
+    }
+
+    #[test]
+    fn a_struct_inside_a_list_is_rewritten_and_the_index_is_kept() {
+        for mode in MODES {
+            let filter = get_field(vec![array_element(col("l"), lit(1_i64)), lit("a")]).eq(lit(1));
+            let physical = rewrite(filter, mode);
+            assert_eq!(
+                physical,
+                get_field(vec![
+                    array_element(col("col-l"), lit(1_i64)),
+                    lit("col-l-a")
+                ])
+                .eq(lit(1)),
+            );
+            plans_physically(physical, mode).expect("the list filter should plan");
+        }
+    }
+
+    #[test]
+    fn a_struct_inside_a_map_value_is_rewritten_and_the_key_is_kept() {
+        for mode in MODES {
+            let filter = get_field(vec![col("m"), lit("a"), lit("a")]).eq(lit(1));
+            let physical = rewrite(filter, mode);
+            assert_eq!(
+                physical,
+                get_field(vec![col("col-m"), lit("a"), lit("col-m-a")]).eq(lit(1)),
+                "the map key `a` is a value, not a field name"
+            );
+            plans_physically(physical, mode).expect("the map filter should plan");
+        }
+    }
+
+    #[test]
+    fn a_utf8_view_field_name_stays_a_utf8_view() {
+        let name = Expr::Literal(ScalarValue::Utf8View(Some("a".to_string())), None);
+        let physical = rewrite(get_field(vec![col("st"), name]), ColumnMappingMode::Name);
+        assert_eq!(
+            physical,
+            get_field(vec![
+                col("col-st"),
+                Expr::Literal(ScalarValue::Utf8View(Some("col-st-a".to_string())), None)
+            ]),
+        );
+    }
+
+    #[test]
+    fn an_unknown_field_keeps_its_name_and_only_the_column_is_rewritten() {
+        let filter = get_field(vec![col("st"), lit("missing")]).eq(lit(1));
+        assert_eq!(
+            rewrite(filter, ColumnMappingMode::Name),
+            get_field(vec![col("col-st"), lit("missing")]).eq(lit(1)),
+        );
+    }
+
+    #[test]
+    fn a_conjunct_that_does_not_plan_is_dropped_and_the_rest_is_kept() {
+        let mode = ColumnMappingMode::Name;
+        let mapping = build_physical_schema_mapping(&table_schema(), mode);
+        let schema = DFSchema::try_from(Arc::new(mapping.schema)).expect("schema");
+        let state = SessionContext::new().state();
+        let filters = vec![
+            get_field(vec![col("st"), lit("missing")])
+                .eq(lit(1))
+                .and(col("id").eq(lit(2))),
+        ];
+
+        let planned = physical_filter(&state, filters, &schema, |filter| {
+            rewrite_to_physical_names(filter, &table_schema(), mode)
+        })
+        .expect("an unplannable conjunct must not fail the scan");
+
+        let rendered = planned.to_string();
+        assert!(rendered.contains("col-id"), "{rendered}");
+        assert!(!rendered.contains("missing"), "{rendered}");
+    }
+
+    #[test]
+    fn no_plannable_conjunct_leaves_a_true_predicate() {
+        let mode = ColumnMappingMode::Id;
+        let mapping = build_physical_schema_mapping(&table_schema(), mode);
+        let schema = DFSchema::try_from(Arc::new(mapping.schema)).expect("schema");
+        let state = SessionContext::new().state();
+        let filters = vec![get_field(vec![col("st"), lit("missing")]).eq(lit(1))];
+
+        let planned = physical_filter(&state, filters, &schema, |filter| {
+            rewrite_to_physical_names(filter, &table_schema(), mode)
+        })
+        .expect("an unplannable filter must not fail the scan");
+        assert_eq!(planned.to_string(), "true");
+    }
+}
+
+#[cfg(test)]
+mod table_read_tests {
+    //! Reads small Delta tables written to a temporary directory in the shapes Spark writes.
+    use super::*;
+    use chrono::NaiveDate;
+    use datafusion::assert_batches_eq;
+    use datafusion::execution::context::SessionContext;
+    use parquet::data_type::{Int32Type, Int96, Int96Type};
+    use parquet::file::properties::WriterProperties;
+    use parquet::file::writer::SerializedFileWriter;
+    use parquet::schema::parser::parse_message_type;
+    use std::path::Path;
+
+    const ID_TS_SCHEMA: &str = r#"{"type":"struct","fields":[{"name":"id","type":"integer","nullable":true,"metadata":{}},{"name":"ts","type":"timestamp","nullable":true,"metadata":{}}]}"#;
+
+    /// Writes `rows` to `file` with `ts` stored as INT96, Spark's default for `timestamp` columns.
+    fn write_int96_file(file: &Path, rows: &[(i32, &str)]) -> u64 {
+        let schema =
+            parse_message_type("message spark_schema { optional int32 id; optional int96 ts; }")
+                .expect("schema");
+        let out = std::fs::File::create(file).expect("create parquet file");
+        let mut writer = SerializedFileWriter::new(
+            out,
+            Arc::new(schema),
+            Arc::new(WriterProperties::builder().build()),
+        )
+        .expect("parquet writer");
+        let ids: Vec<i32> = rows.iter().map(|(id, _)| *id).collect();
+        let timestamps: Vec<Int96> = rows
+            .iter()
+            .map(|(_, ts)| {
+                let ts = chrono::NaiveDateTime::parse_from_str(ts, "%Y-%m-%d %H:%M:%S")
+                    .expect("timestamp");
+                let epoch = NaiveDate::from_ymd_opt(1970, 1, 1).expect("epoch");
+                let julian_day = (ts.date() - epoch).num_days() + 2_440_588;
+                let nanos_of_day = (ts.time() - chrono::NaiveTime::MIN)
+                    .num_nanoseconds()
+                    .expect("nanoseconds of the day");
+                let mut value = Int96::new();
+                value.set_data(
+                    u32::try_from(nanos_of_day & 0xFFFF_FFFF).expect("low bits"),
+                    u32::try_from(nanos_of_day >> 32).expect("high bits"),
+                    u32::try_from(julian_day).expect("julian day"),
+                );
+                value
+            })
+            .collect();
+        let definition_levels = vec![1; rows.len()];
+        let mut row_group = writer.next_row_group().expect("row group");
+        let mut column = row_group.next_column().expect("id").expect("id column");
+        column
+            .typed::<Int32Type>()
+            .write_batch(&ids, Some(&definition_levels), None)
+            .expect("write id");
+        column.close().expect("close id");
+        let mut column = row_group.next_column().expect("ts").expect("ts column");
+        column
+            .typed::<Int96Type>()
+            .write_batch(&timestamps, Some(&definition_levels), None)
+            .expect("write ts");
+        column.close().expect("close ts");
+        row_group.close().expect("close row group");
+        writer.close().expect("close parquet file");
+        std::fs::metadata(file).expect("parquet file").len()
+    }
+
+    /// Writes version 0 of a Delta log that adds `files` (`add.path`, size).
+    fn write_delta_log(table: &Path, schema: &str, files: &[(String, u64)]) {
+        let log = table.join("_delta_log");
+        std::fs::create_dir_all(&log).expect("create _delta_log");
+        let mut actions = vec![
+            serde_json::json!({"protocol": {"minReaderVersion": 1, "minWriterVersion": 2}}),
+            serde_json::json!({"metaData": {
+                "id": "00000000-0000-0000-0000-000000000000",
+                "format": {"provider": "parquet", "options": {}},
+                "schemaString": schema,
+                "partitionColumns": [],
+                "configuration": {},
+                "createdTime": 0
+            }}),
+        ];
+        for (path, size) in files {
+            actions.push(serde_json::json!({"add": {
+                "path": path,
+                "partitionValues": {},
+                "size": size,
+                "modificationTime": 0,
+                "dataChange": true
+            }}));
+        }
+        let commit = actions
+            .iter()
+            .map(serde_json::Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(log.join("00000000000000000000.json"), commit).expect("write commit");
+    }
+
+    /// An object store whose reads run on the runtime that opened the table, the way a
+    /// store served from inside the same process does.
+    #[derive(Debug)]
+    struct CallerRuntimeStore {
+        inner: Arc<dyn object_store::ObjectStore>,
+        caller: Handle,
+    }
+
+    impl std::fmt::Display for CallerRuntimeStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "CallerRuntimeStore({})", self.inner)
+        }
+    }
+
+    #[async_trait]
+    impl object_store::ObjectStore for CallerRuntimeStore {
+        async fn put_opts(
+            &self,
+            location: &object_store::path::Path,
+            payload: object_store::PutPayload,
+            opts: object_store::PutOptions,
+        ) -> object_store::Result<object_store::PutResult> {
+            self.inner.put_opts(location, payload, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &object_store::path::Path,
+            opts: object_store::PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+
+        async fn get_opts(
+            &self,
+            location: &object_store::path::Path,
+            options: object_store::GetOptions,
+        ) -> object_store::Result<object_store::GetResult> {
+            let inner = Arc::clone(&self.inner);
+            let location = location.clone();
+            self.caller
+                .spawn(async move { inner.get_opts(&location, options).await })
+                .await
+                .map_err(|e| object_store::Error::Generic {
+                    store: "CallerRuntimeStore",
+                    source: Box::new(e),
+                })?
+        }
+
+        fn delete_stream(
+            &self,
+            locations: futures::stream::BoxStream<
+                'static,
+                object_store::Result<object_store::path::Path>,
+            >,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>
+        {
+            self.inner.delete_stream(locations)
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&object_store::path::Path>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<ObjectMeta>> {
+            self.inner.list(prefix)
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&object_store::path::Path>,
+        ) -> object_store::Result<object_store::ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &object_store::path::Path,
+            to: &object_store::path::Path,
+            options: object_store::CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+    }
+
+    /// Opening a table through a pre-built object store must not read the Delta log on the
+    /// calling Tokio worker. With a single worker, a worker blocked on the log read leaves the
+    /// store's reads, which run on that same runtime, unable to make progress.
+    #[test]
+    fn open_with_object_store_does_not_block_the_calling_worker() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_delta_log(dir.path(), ID_TS_SCHEMA, &[]);
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let store: Arc<dyn object_store::ObjectStore> = Arc::new(CallerRuntimeStore {
+            inner: Arc::new(
+                object_store::local::LocalFileSystem::new_with_prefix(dir.path())
+                    .expect("local store"),
+            ),
+            caller: runtime.handle().clone(),
+        });
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        runtime.spawn(async move {
+            let opened =
+                DeltaTable::open_with_object_store("s3://bucket/".to_string(), store).await;
+            sender
+                .send(opened.map(|table| {
+                    table
+                        .schema()
+                        .fields()
+                        .iter()
+                        .map(|field| field.name().clone())
+                        .collect::<Vec<_>>()
+                }))
+                .expect("the test is waiting for the result");
+        });
+        let opened = receiver.recv_timeout(std::time::Duration::from_secs(30));
+        // A worker blocked on the log read never finishes, so don't wait for it on drop.
+        runtime.shutdown_background();
+
+        let columns = opened
+            .expect("the table must open without blocking the only Tokio worker")
+            .expect("the table opens");
+        assert_eq!(columns, vec!["id".to_string(), "ts".to_string()]);
+    }
+
+    /// Writes an `INT32` Parquet file whose columns carry the given (physical) names.
+    fn write_i32_file(file: &Path, columns: &[(&str, Vec<Option<i32>>)]) -> u64 {
+        use datafusion::arrow::array::{ArrayRef, Int32Array};
+        use parquet::arrow::ArrowWriter;
+        let schema = Arc::new(Schema::new(
+            columns
+                .iter()
+                .map(|(name, _)| Field::new(*name, DataType::Int32, true))
+                .collect::<Vec<_>>(),
+        ));
+        let arrays = columns
+            .iter()
+            .map(|(_, values)| Arc::new(Int32Array::from(values.clone())) as ArrayRef)
+            .collect();
+        let batch = RecordBatch::try_new(Arc::clone(&schema), arrays).expect("batch");
+        let out = std::fs::File::create(file).expect("create parquet file");
+        let mut writer = ArrowWriter::try_new(out, schema, None).expect("parquet writer");
+        writer.write(&batch).expect("write batch");
+        writer.close().expect("close parquet file");
+        std::fs::metadata(file).expect("parquet file").len()
+    }
+
+    /// An `integer` column, with a physical name and id when the table uses column mapping.
+    fn int_column(name: &str, mapping: Option<(&str, i64)>, nullable: bool) -> serde_json::Value {
+        let metadata = mapping.map_or_else(
+            || serde_json::json!({}),
+            |(physical, id)| {
+                serde_json::json!({
+                    "delta.columnMapping.id": id,
+                    "delta.columnMapping.physicalName": physical
+                })
+            },
+        );
+        serde_json::json!({"name": name, "type": "integer", "nullable": nullable, "metadata": metadata})
+    }
+
+    fn table_metadata(columns: &[serde_json::Value], column_mapping: bool) -> serde_json::Value {
+        let schema = serde_json::json!({"type": "struct", "fields": columns}).to_string();
+        let configuration = if column_mapping {
+            serde_json::json!({"delta.columnMapping.mode": "name", "delta.columnMapping.maxColumnId": "9"})
+        } else {
+            serde_json::json!({})
+        };
+        serde_json::json!({"metaData": {
+            "id": "00000000-0000-0000-0000-000000000000",
+            "format": {"provider": "parquet", "options": {}},
+            "schemaString": schema,
+            "partitionColumns": [],
+            "configuration": configuration,
+            "createdTime": 0
+        }})
+    }
+
+    fn protocol(reader: u32, writer: u32) -> serde_json::Value {
+        serde_json::json!({"protocol": {"minReaderVersion": reader, "minWriterVersion": writer}})
+    }
+
+    fn add_file(path: &str, size: u64) -> serde_json::Value {
+        serde_json::json!({"add": {
+            "path": path,
+            "partitionValues": {},
+            "size": size,
+            "modificationTime": 0,
+            "dataChange": true
+        }})
+    }
+
+    /// Writes commit `version` of the table's Delta log.
+    fn write_commit(table: &Path, version: u64, actions: &[serde_json::Value]) {
+        let log = table.join("_delta_log");
+        std::fs::create_dir_all(&log).expect("create _delta_log");
+        let commit = actions
+            .iter()
+            .map(serde_json::Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(log.join(format!("{version:020}.json")), commit).expect("write commit");
+    }
+
+    /// Registers the table once, the way a dataset keeps its provider while the table changes.
+    fn registered(table: &Path) -> SessionContext {
+        let provider = DeltaTable::from(
+            table.to_str().expect("utf-8 path").to_string(),
+            HashMap::new(),
+            &Handle::current(),
+        )
+        .expect("open Delta table");
+        let ctx = SessionContext::new();
+        ctx.register_table("t", Arc::new(provider))
+            .expect("register table");
+        ctx
+    }
+
+    async fn rows(ctx: &SessionContext, sql: &str) -> Vec<RecordBatch> {
+        ctx.sql(sql)
+            .await
+            .expect("plan")
+            .collect()
+            .await
+            .expect("execute")
+    }
+
+    async fn refusal(ctx: &SessionContext, sql: &str) -> String {
+        ctx.sql(sql)
+            .await
+            .expect("plan")
+            .collect()
+            .await
+            .expect_err("the scan is refused")
+            .to_string()
+    }
+
+    async fn query(table: &Path, sql: &str) -> Vec<RecordBatch> {
+        let provider = DeltaTable::from(
+            table.to_str().expect("utf-8 path").to_string(),
+            HashMap::new(),
+            &Handle::current(),
+        )
+        .expect("open Delta table");
+        let ctx = SessionContext::new();
+        ctx.register_table("t", Arc::new(provider))
+            .expect("register table");
+        ctx.sql(sql)
+            .await
+            .expect("plan")
+            .collect()
+            .await
+            .expect("execute")
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn int96_timestamps_keep_their_value_outside_the_nanosecond_range() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let size = write_int96_file(
+            &dir.path().join("part-0.parquet"),
+            &[
+                (1, "9999-12-31 00:00:00"),
+                (2, "2024-01-01 12:00:00"),
+                (3, "0001-01-01 00:00:00"),
+            ],
+        );
+        write_delta_log(
+            dir.path(),
+            ID_TS_SCHEMA,
+            &[("part-0.parquet".to_string(), size)],
+        );
+
+        let rows = query(dir.path(), "SELECT id, ts FROM t ORDER BY id").await;
+        assert_batches_eq!(
+            [
+                "+----+----------------------+",
+                "| id | ts                   |",
+                "+----+----------------------+",
+                "| 1  | 9999-12-31T00:00:00Z |",
+                "| 2  | 2024-01-01T12:00:00Z |",
+                "| 3  | 0001-01-01T00:00:00Z |",
+                "+----+----------------------+",
+            ],
+            &rows
+        );
+
+        let rows = query(
+            dir.path(),
+            "SELECT id FROM t WHERE ts > TIMESTAMP '2100-01-01T00:00:00Z' ORDER BY id",
+        )
+        .await;
+        assert_batches_eq!(["+----+", "| id |", "+----+", "| 1  |", "+----+"], &rows);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_shallow_clone_reads_files_by_their_absolute_path() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let source = dir.path().join("source");
+        let clone = dir.path().join("clone");
+        std::fs::create_dir_all(&source).expect("source dir");
+        std::fs::create_dir_all(&clone).expect("clone dir");
+        let file = source.join("part-0.parquet");
+        let size = write_int96_file(
+            &file,
+            &[(1, "2024-01-01 00:00:00"), (2, "2024-01-02 00:00:00")],
+        );
+        let absolute = Url::from_file_path(&file).expect("file URL").to_string();
+        write_delta_log(&clone, ID_TS_SCHEMA, &[(absolute, size)]);
+
+        let rows = query(&clone, "SELECT id FROM t ORDER BY id").await;
+        assert_batches_eq!(
+            ["+----+", "| id |", "+----+", "| 1  |", "| 2  |", "+----+"],
+            &rows
+        );
+    }
+
+    #[test]
+    fn data_file_paths_resolve_against_the_table_root() {
+        let root = Url::parse("s3://bucket/tables/t/").expect("root");
+        let location = |path: &str| data_file_location(&root, path).map(|p| p.to_string());
+
+        assert_eq!(
+            location("part-0.parquet").expect("relative"),
+            "tables/t/part-0.parquet"
+        );
+        assert_eq!(
+            location("day=2024-01-01%2012%3A00%3A00/part-0.parquet").expect("encoded"),
+            "tables/t/day=2024-01-01 12:00:00/part-0.parquet"
+        );
+        assert_eq!(
+            location("s3://bucket/tables/source/part-0.parquet").expect("absolute"),
+            "tables/source/part-0.parquet"
+        );
+        assert_eq!(
+            location("s3a://bucket/tables/source/part-0.parquet").expect("Hadoop scheme name"),
+            "tables/source/part-0.parquet"
+        );
+        location("../source/part-0.parquet").expect_err("relative path above the root");
+        location("/tables/source/part-0.parquet").expect_err("path from the bucket root");
+        location("s3://other-bucket/tables/source/part-0.parquet").expect_err("other bucket");
+        location("gs://bucket/tables/source/part-0.parquet").expect_err("other store");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_scan_after_a_schema_change_refuses_the_changed_columns_and_reads_the_rest() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let table = dir.path();
+        let size = write_i32_file(
+            &table.join("part-0.parquet"),
+            &[
+                ("col-id", vec![Some(1), Some(2)]),
+                ("col-status", vec![Some(10), Some(20)]),
+                ("col-c", vec![Some(5), Some(6)]),
+            ],
+        );
+        let loaded = [
+            int_column("id", Some(("col-id", 1)), true),
+            int_column("status", Some(("col-status", 2)), true),
+            int_column("c", Some(("col-c", 3)), false),
+        ];
+        write_commit(
+            table,
+            0,
+            &[
+                protocol(2, 5),
+                table_metadata(&loaded, true),
+                add_file("part-0.parquet", size),
+            ],
+        );
+        let ctx = registered(table);
+        assert_batches_eq!(
+            [
+                "+----+--------+---+",
+                "| id | status | c |",
+                "+----+--------+---+",
+                "| 1  | 10     | 5 |",
+                "| 2  | 20     | 6 |",
+                "+----+--------+---+",
+            ],
+            &rows(&ctx, "SELECT id, status, c FROM t ORDER BY id").await
+        );
+
+        // `status` is dropped and added again, and a row is written under the new schema while the
+        // table stays registered.
+        let size = write_i32_file(
+            &table.join("part-1.parquet"),
+            &[
+                ("col-id", vec![Some(3)]),
+                ("col-c", vec![Some(7)]),
+                ("col-status-2", vec![Some(30)]),
+            ],
+        );
+        let latest = [
+            int_column("id", Some(("col-id", 1)), true),
+            int_column("c", Some(("col-c", 3)), false),
+            int_column("status", Some(("col-status-2", 4)), true),
+        ];
+        write_commit(
+            table,
+            1,
+            &[
+                table_metadata(&latest, true),
+                add_file("part-1.parquet", size),
+            ],
+        );
+
+        let error = refusal(&ctx, "SELECT id, status FROM t").await;
+        assert!(
+            error.contains(
+                "changed column 'status' after Spice loaded it: it was dropped and added again"
+            ),
+            "{error}"
+        );
+        assert_batches_eq!(
+            [
+                "+----+", "| id |", "+----+", "| 1  |", "| 2  |", "| 3  |", "+----+"
+            ],
+            &rows(&ctx, "SELECT id FROM t ORDER BY id").await
+        );
+
+        // `c` loses its NOT NULL. The planner reads `c IS NOT NULL` as `true` and leaves `c` out of
+        // the scan, so even a query that does not read `c` is refused.
+        let size = write_i32_file(
+            &table.join("part-2.parquet"),
+            &[
+                ("col-id", vec![Some(4)]),
+                ("col-c", vec![None]),
+                ("col-status-2", vec![Some(40)]),
+            ],
+        );
+        let relaxed = [
+            int_column("id", Some(("col-id", 1)), true),
+            int_column("c", Some(("col-c", 3)), true),
+            int_column("status", Some(("col-status-2", 4)), true),
+        ];
+        write_commit(
+            table,
+            2,
+            &[
+                table_metadata(&relaxed, true),
+                add_file("part-2.parquet", size),
+            ],
+        );
+        for sql in [
+            "SELECT id FROM t",
+            "SELECT count(*) FROM t WHERE c IS NOT NULL",
+        ] {
+            let error = refusal(&ctx, sql).await;
+            assert!(
+                error
+                    .contains("changed column 'c' after Spice loaded it: its NOT NULL was dropped"),
+                "{sql}: {error}"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_table_upgraded_to_column_mapping_keeps_reading() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let table = dir.path();
+        let size = write_i32_file(
+            &table.join("part-0.parquet"),
+            &[("id", vec![Some(1)]), ("v", vec![Some(10)])],
+        );
+        let plain = [int_column("id", None, true), int_column("v", None, true)];
+        write_commit(
+            table,
+            0,
+            &[
+                protocol(1, 2),
+                table_metadata(&plain, false),
+                add_file("part-0.parquet", size),
+            ],
+        );
+        let ctx = registered(table);
+
+        // The upgrade keeps each name as its physical name, so the old files still read.
+        let size = write_i32_file(
+            &table.join("part-1.parquet"),
+            &[("id", vec![Some(2)]), ("v", vec![Some(20)])],
+        );
+        let upgraded = [
+            int_column("id", Some(("id", 1)), true),
+            int_column("v", Some(("v", 2)), true),
+        ];
+        write_commit(
+            table,
+            1,
+            &[
+                protocol(2, 5),
+                table_metadata(&upgraded, true),
+                add_file("part-1.parquet", size),
+            ],
+        );
+        assert_batches_eq!(
+            [
+                "+----+----+",
+                "| id | v  |",
+                "+----+----+",
+                "| 1  | 10 |",
+                "| 2  | 20 |",
+                "+----+----+",
+            ],
+            &rows(&ctx, "SELECT id, v FROM t ORDER BY id").await
+        );
+
+        // `v` is then dropped and added again under the new mode, with a new physical name.
+        let size = write_i32_file(
+            &table.join("part-2.parquet"),
+            &[("id", vec![Some(3)]), ("col-v-2", vec![Some(30)])],
+        );
+        let added_again = [
+            int_column("id", Some(("id", 1)), true),
+            int_column("v", Some(("col-v-2", 3)), true),
+        ];
+        write_commit(
+            table,
+            2,
+            &[
+                table_metadata(&added_again, true),
+                add_file("part-2.parquet", size),
+            ],
+        );
+        let error = refusal(&ctx, "SELECT id, v FROM t").await;
+        assert!(
+            error.contains(
+                "changed column 'v' after Spice loaded it: the table's column mapping changed"
+            ),
+            "{error}"
         );
     }
 }

@@ -48,6 +48,13 @@ pub enum RuntimeReadyState {
     OnRegistration,
 }
 
+/// Whether a component in `Error` holds back [`RuntimeStatus`] readiness.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UnhealthyComponents {
+    Block,
+    Allow,
+}
+
 /// Why a readiness wait returned.
 ///
 /// Every `wait_for_*` helper races the awaited status against the runtime's
@@ -77,12 +84,26 @@ struct ComponentState {
     notifier: Option<watch::Sender<ComponentStatus>>,
 }
 
+/// When a dataset was last refreshed and when its next scheduled refresh is due.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DatasetFreshness {
+    /// When the last successful refresh completed.
+    pub last_refresh: Option<std::time::SystemTime>,
+    /// When the next scheduled refresh is due; stays at that time, in the past,
+    /// until a refresh succeeds.
+    pub next_refresh: Option<std::time::SystemTime>,
+}
+
 #[derive(Clone, Debug)]
 pub struct RuntimeStatus {
     /// Stores the current status of all components with optional notifiers.
     statuses: Arc<RwLock<HashMap<String, ComponentState>>>,
     /// Tracks components that have been in the Ready state at least once.
     ever_ready_components: Arc<RwLock<HashSet<String>>>,
+    /// When each dataset was last refreshed and is next due, by dataset name.
+    dataset_freshness: Arc<RwLock<HashMap<String, DatasetFreshness>>>,
+    /// The parent refresher that schedules each synchronized dataset.
+    dataset_refresh_sources: Arc<RwLock<HashMap<TableReference, TableReference>>>,
     /// Tracks if the runtime is in the process of shutting down.
     is_shutdown: Arc<AtomicBool>,
     /// Controls how runtime readiness is computed.
@@ -90,6 +111,29 @@ pub struct RuntimeStatus {
     /// Cancellation token that is cancelled when the runtime is shutting down.
     /// Used to make background retry loops promptly exit on shutdown.
     shutdown_token: CancellationToken,
+    /// `Some` while dataset `Ready` is held (SQL results-cache warmup). The set
+    /// is the datasets that requested `Ready` and have not since moved to
+    /// another status. [`Self::release_dataset_ready`] applies those and
+    /// returns to `None`.
+    dataset_ready_hold: Arc<RwLock<Option<HashSet<TableReference>>>>,
+    /// Outbound Spice Cloud management connection. Kept out of the component
+    /// readiness map so a failed Cloud export cannot flip `/v1/ready`.
+    management: Arc<RwLock<Option<ManagementConnectionStatus>>>,
+    /// Datasets that skipped at least one CDC change event because it could not
+    /// be decoded. [`ComponentStatus::Ready`] is ignored for these until
+    /// [`Self::clear_changes_decode_degraded`] (a successful full refresh or
+    /// snapshot) or process restart, so a later valid event cannot hide the gap.
+    changes_decode_degraded: Arc<RwLock<HashSet<String>>>,
+}
+
+/// Status of the outbound Spice Cloud management connection.
+///
+/// Recorded for diagnostics and tests. Not part of [`RuntimeStatus::is_ready`]:
+/// query serving must stay up if Cloud export fails.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ManagementConnectionStatus {
+    pub status: ComponentStatus,
+    pub endpoint: String,
 }
 
 impl Default for RuntimeStatus {
@@ -97,9 +141,14 @@ impl Default for RuntimeStatus {
         Self {
             statuses: Arc::new(RwLock::new(HashMap::new())),
             ever_ready_components: Arc::new(RwLock::new(HashSet::new())),
+            dataset_freshness: Arc::new(RwLock::new(HashMap::new())),
+            dataset_refresh_sources: Arc::new(RwLock::new(HashMap::new())),
             is_shutdown: Arc::new(AtomicBool::new(false)),
             ready_state: Arc::new(RwLock::new(RuntimeReadyState::default())),
             shutdown_token: CancellationToken::new(),
+            dataset_ready_hold: Arc::new(RwLock::new(None)),
+            management: Arc::new(RwLock::new(None)),
+            changes_decode_degraded: Arc::new(RwLock::new(HashSet::new())),
         }
     }
 }
@@ -107,13 +156,7 @@ impl Default for RuntimeStatus {
 impl RuntimeStatus {
     #[must_use]
     pub fn new() -> Arc<Self> {
-        Arc::new(Self {
-            statuses: Arc::new(RwLock::new(HashMap::new())),
-            ever_ready_components: Arc::new(RwLock::new(HashSet::new())),
-            is_shutdown: Arc::new(AtomicBool::new(false)),
-            ready_state: Arc::new(RwLock::new(RuntimeReadyState::default())),
-            shutdown_token: CancellationToken::new(),
-        })
+        Arc::new(Self::default())
     }
 
     pub fn set_ready_state(&self, ready_state: RuntimeReadyState) {
@@ -165,6 +208,30 @@ impl RuntimeStatus {
         }
     }
 
+    /// Records the outbound Spice Cloud management connection.
+    ///
+    /// Does not register a readiness component. A failed export must not take
+    /// `/v1/ready` down.
+    pub fn update_management(&self, status: ComponentStatus, endpoint: impl Into<String>) {
+        *self
+            .management
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(ManagementConnectionStatus {
+                status,
+                endpoint: endpoint.into(),
+            });
+    }
+
+    /// Returns the Spice Cloud management connection when one has been recorded.
+    #[must_use]
+    pub fn management_connection(&self) -> Option<ManagementConnectionStatus> {
+        self.management
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
     pub fn update_catalog(&self, catalog_name: impl Into<String>, status: ComponentStatus) {
         let catalog_name = catalog_name.into();
         let metric_value = status.discriminant();
@@ -173,12 +240,183 @@ impl RuntimeStatus {
             .record(metric_value, &[KeyValue::new("catalog", catalog_name)]);
     }
 
+    /// Records when `dataset`'s last successful refresh completed.
+    pub fn record_dataset_last_refresh(&self, dataset: &TableReference, at: std::time::SystemTime) {
+        self.dataset_freshness
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(dataset.to_string())
+            .or_default()
+            .last_refresh = Some(at);
+    }
+
+    /// Records when `dataset`'s next scheduled refresh is due.
+    pub fn record_dataset_next_refresh(&self, dataset: &TableReference, at: std::time::SystemTime) {
+        self.dataset_freshness
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(dataset.to_string())
+            .or_default()
+            .next_refresh = Some(at);
+    }
+
+    /// Forgets when `dataset`'s next refresh is due, for a refresh that has run
+    /// without one being scheduled after it.
+    pub fn clear_dataset_next_refresh(&self, dataset: &TableReference) {
+        if let Some(freshness) = self
+            .dataset_freshness
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_mut(&dataset.to_string())
+        {
+            freshness.next_refresh = None;
+        }
+    }
+
+    /// Associates a synchronized dataset with the refresher that schedules it.
+    pub fn record_dataset_refresh_source(&self, child: &TableReference, parent: &TableReference) {
+        self.dataset_refresh_sources
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(child.clone(), parent.clone());
+    }
+
+    /// Resolves the active scheduler through synchronized parents. A cycle has
+    /// no authoritative scheduler and returns `None`.
+    #[must_use]
+    pub fn dataset_refresh_source(&self, dataset: &TableReference) -> Option<TableReference> {
+        let sources = self
+            .dataset_refresh_sources
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut source = dataset.clone();
+        for _ in 0..=sources.len() {
+            let Some(parent) = sources.get(&source) else {
+                return Some(source);
+            };
+            source = parent.clone();
+        }
+        None
+    }
+
+    /// Forgets `dataset`'s refresh times, when it is unloaded, so a dataset later
+    /// registered under the same name starts from its own.
+    pub fn remove_dataset_freshness(&self, dataset: &TableReference) {
+        self.dataset_refresh_sources
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(dataset);
+        self.dataset_freshness
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&dataset.to_string());
+    }
+
+    /// When `dataset` was last refreshed and when its next scheduled refresh is due,
+    /// as far as recorded.
+    #[must_use]
+    pub fn dataset_freshness(&self, dataset: &TableReference) -> DatasetFreshness {
+        self.dataset_freshness
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&dataset.to_string())
+            .copied()
+            .unwrap_or_default()
+    }
+
     pub fn update_dataset(&self, dataset: &TableReference, status: ComponentStatus) {
+        {
+            let mut hold = self
+                .dataset_ready_hold
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(pending) = hold.as_mut() {
+                if status == ComponentStatus::Ready {
+                    pending.insert(dataset.clone());
+                    return;
+                }
+                pending.remove(dataset);
+            }
+        }
+
+        self.apply_dataset_status_now(dataset, status);
+    }
+
+    /// Hold dataset `Ready` until [`Self::release_dataset_ready`].
+    ///
+    /// Call before any dataset can become ready. `Ready` updates are remembered
+    /// and applied on release; other statuses still apply immediately.
+    pub fn hold_dataset_ready(&self) {
+        *self
+            .dataset_ready_hold
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(HashSet::new());
+    }
+
+    /// Apply every held dataset `Ready` and stop holding. No-op if not holding.
+    ///
+    /// A dataset whose last update was not `Ready` (error, disabled, …) is not
+    /// in the pending set and is left as-is.
+    ///
+    /// Pending `Ready` values are applied while still holding
+    /// [`Self::dataset_ready_hold`]'s write lock so a concurrent non-Ready
+    /// update cannot land between `take()` and replay (and then be overwritten
+    /// by a stale Ready). Concurrent writers block until replay finishes.
+    pub fn release_dataset_ready(&self) {
+        let mut hold = self
+            .dataset_ready_hold
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(pending) = hold.take() else {
+            return;
+        };
+        for dataset in pending {
+            self.apply_dataset_status_now(&dataset, ComponentStatus::Ready);
+        }
+    }
+
+    /// Apply a dataset status without consulting [`Self::dataset_ready_hold`].
+    fn apply_dataset_status_now(&self, dataset: &TableReference, status: ComponentStatus) {
+        if status == ComponentStatus::Ready && self.is_changes_decode_degraded(dataset) {
+            return;
+        }
         let ds_name = dataset.to_string();
         let metric_value = status.discriminant();
         self.update_component_status(&format!("dataset:{ds_name}"), status);
         runtime_metrics::datasets::STATUS
             .record(metric_value, &[KeyValue::new("dataset", ds_name)]);
+    }
+
+    /// Record that `dataset` skipped a CDC change event that could not be decoded.
+    ///
+    /// Sets dataset status to [`ComponentStatus::Error`] with `message` (which must
+    /// not contain payload or field values) and ignores later `Ready` updates until
+    /// [`Self::clear_changes_decode_degraded`].
+    pub fn mark_changes_decode_degraded(&self, dataset: &TableReference, message: String) {
+        self.changes_decode_degraded
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(dataset.to_string());
+        self.update_dataset(dataset, ComponentStatus::error_with_message(message));
+    }
+
+    /// Allow `dataset` to become [`ComponentStatus::Ready`] again after a successful
+    /// full refresh, snapshot load, or equivalent resnapshot. Does not set `Ready`;
+    /// the caller does that after this returns.
+    pub fn clear_changes_decode_degraded(&self, dataset: &TableReference) {
+        self.changes_decode_degraded
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&dataset.to_string());
+    }
+
+    /// Whether `dataset` is holding a sticky CDC decode-error condition.
+    #[must_use]
+    pub fn is_changes_decode_degraded(&self, dataset: &TableReference) -> bool {
+        self.changes_decode_degraded
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&dataset.to_string())
     }
 
     pub fn update_model(&self, model_name: &str, status: ComponentStatus) {
@@ -281,7 +519,54 @@ impl RuntimeStatus {
     /// - The runtime is in the process of shutting down.
     #[must_use]
     pub fn is_ready(&self) -> bool {
+        self.is_ready_with(UnhealthyComponents::Block)
+    }
+
+    /// Like [`Self::is_ready`], but a component currently in `Error` does not
+    /// hold readiness back under `OnLoad`: the runtime counts as ready once
+    /// every other component has been ready at least once, so a single failed
+    /// dataset no longer keeps the whole runtime out of service. A component
+    /// still on its first load (`Initializing`, or `Refreshing` before it was
+    /// ever ready) still blocks. Under `OnRegistration` this is the same as
+    /// [`Self::is_ready`], which already treats `Error` as ready-enough.
+    ///
+    /// One guard: under `OnLoad`, when the Spicepod has at least one (non-disabled)
+    /// dataset and every dataset is in `Error`, the runtime stays not ready, so
+    /// a runtime with nothing to serve is never routed to. A partly broken
+    /// runtime serves.
+    ///
+    /// Backs `GET /v1/ready?allow_unhealthy=true`, which an orchestrator can use
+    /// as its readiness probe to route traffic to the healthy components of a
+    /// runtime whose load has settled with some components failed, while
+    /// `GET /v1/ready` keeps reporting full readiness.
+    #[must_use]
+    pub fn is_ready_allowing_unhealthy(&self) -> bool {
+        self.is_ready_with(UnhealthyComponents::Allow)
+    }
+
+    /// Whether scheduled work, such as a SQL worker, may run: every component has been
+    /// `Ready` at least once ([`Self::is_ready`], which stays true after a component fails),
+    /// or every component not in `Error` has, unless every dataset is in `Error`
+    /// ([`Self::is_ready_allowing_unhealthy`]), since a component that failed before it loaded
+    /// may never load.
+    #[must_use]
+    pub fn is_ready_for_scheduled_work(&self) -> bool {
+        self.is_ready() || self.is_ready_allowing_unhealthy()
+    }
+
+    fn is_ready_with(&self, unhealthy: UnhealthyComponents) -> bool {
         if self.is_shutdown() {
+            return false;
+        }
+
+        // Warmup (and similar) holds Ready until release; `/v1/ready` must stay
+        // false for both OnLoad and OnRegistration while that hold is active.
+        let hold_active = self
+            .dataset_ready_hold
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some();
+        if hold_active {
             return false;
         }
 
@@ -306,11 +591,36 @@ impl RuntimeStatus {
                     Err(poisoned) => poisoned.into_inner(),
                 };
 
+                // Tolerating failed components must not report a runtime ready when it has
+                // nothing to serve: if the Spicepod has datasets and every one of them failed,
+                // stay not ready.
+                if unhealthy == UnhealthyComponents::Allow {
+                    let mut datasets = statuses
+                        .iter()
+                        .filter(|(component, state)| {
+                            component.starts_with("dataset:")
+                                && !matches!(state.status, ComponentStatus::Disabled)
+                        })
+                        .peekable();
+                    if datasets.peek().is_some()
+                        && datasets
+                            .all(|(_, state)| matches!(state.status, ComponentStatus::Error(_)))
+                    {
+                        return false;
+                    }
+                }
+
                 // OnLoad readiness: a component counts as ready if it has been ready at least once.
-                // All registered components must appear in the ever-ready set before we report ready.
+                // All registered components must appear in the ever-ready set before we report ready,
+                // except disabled ones: a component removed from the Spicepod never loads.
                 statuses
-                    .keys()
-                    .all(|component| ever_ready.contains(component))
+                    .iter()
+                    .filter(|(_, state)| !matches!(state.status, ComponentStatus::Disabled))
+                    .filter(|(_, state)| {
+                        unhealthy == UnhealthyComponents::Block
+                            || !matches!(state.status, ComponentStatus::Error(_))
+                    })
+                    .all(|(component, _)| ever_ready.contains(component))
             }
             // OnRegistration readiness: treat Error/Disabled/Initializing as ready-enough.
             // Only components in ShuttingDown state block overall readiness.
@@ -357,6 +667,86 @@ impl RuntimeStatus {
     #[must_use]
     pub fn get_dataset_status(&self, dataset: &TableReference) -> Option<ComponentStatus> {
         self.get_component_status(&format!("dataset:{dataset}"))
+    }
+
+    /// Dataset keys that are `Ready` now, or that have a `Ready` update held
+    /// for later apply (results-cache warmup).
+    ///
+    /// While [`Self::hold_dataset_ready`] is active, [`Self::update_dataset`]
+    /// of `Ready` does not change [`Self::get_dataset_status`]. Callers that
+    /// must learn "the cluster has marked this dataset ready" — for example
+    /// warmup on a scheduler waiting for `PartitionsLoaded` — have to look
+    /// here, not at the visible status.
+    #[must_use]
+    pub fn dataset_ready_or_held_keys(&self) -> Vec<TableReference> {
+        let mut keys: HashSet<TableReference> = self
+            .get_dataset_statuses()
+            .into_iter()
+            .filter(|(_, status)| matches!(status, ComponentStatus::Ready))
+            .map(|(key, _)| key)
+            .collect();
+        let hold = self
+            .dataset_ready_hold
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(pending) = hold.as_ref() {
+            keys.extend(pending.iter().cloned());
+        }
+        keys.into_iter().collect()
+    }
+
+    /// Whether this dataset is `Ready`, or has a held `Ready` update.
+    ///
+    /// Compares the registered key as stored. Callers that may hold a
+    /// catalog-qualified name for a bare registered dataset must resolve both
+    /// sides (see `evaluate_table_readiness` in the runtime crate).
+    #[must_use]
+    pub fn dataset_ready_is_held_or_applied(&self, dataset: &TableReference) -> bool {
+        self.dataset_ready_or_held_keys()
+            .iter()
+            .any(|key| key == dataset)
+    }
+
+    /// Returns the current status of a single model, if registered.
+    #[must_use]
+    pub fn get_model_status(&self, model_name: &str) -> Option<ComponentStatus> {
+        self.get_component_status(&format!("model:{model_name}"))
+    }
+
+    /// Returns the current status of a single embedding model, if registered.
+    #[must_use]
+    pub fn get_embedding_status(&self, model_name: &str) -> Option<ComponentStatus> {
+        self.get_component_status(&format!("embedding:{model_name}"))
+    }
+
+    /// Explains why the configured model `model_name` is missing from the store that serves it,
+    /// or `None` when its status gives no better explanation than "not found". See
+    /// [`unavailable_model_message`].
+    #[must_use]
+    pub fn unavailable_model_reason(&self, model_name: &str) -> Option<String> {
+        unavailable_model_message(model_name, self.get_model_status(model_name))
+    }
+
+    /// The embedding-model counterpart of [`RuntimeStatus::unavailable_model_reason`].
+    #[must_use]
+    pub fn unavailable_embedding_reason(&self, model_name: &str) -> Option<String> {
+        unavailable_model_message(model_name, self.get_embedding_status(model_name))
+    }
+
+    /// Returns `true` if the dataset has reported `Ready` at least once since it was
+    /// registered. A refresh task reports `Refreshing` from the moment a load starts,
+    /// including the first one, so this is what tells a refresh of loaded data apart
+    /// from a first load that is still filling the dataset.
+    #[must_use]
+    pub fn has_dataset_ever_been_ready(&self, dataset: &TableReference) -> bool {
+        self.has_component_ever_been_ready(&format!("dataset:{dataset}"))
+    }
+
+    fn has_component_ever_been_ready(&self, component_name: &str) -> bool {
+        self.ever_ready_components
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(component_name)
     }
 
     /// Returns the status of all registered views.
@@ -507,6 +897,15 @@ impl RuntimeStatus {
         self.wait_for_component_ready(&component_name).await
     }
 
+    /// Waits for a dataset's load to end, whether it became `Ready` or failed.
+    pub async fn wait_for_dataset_loaded_or_failed(&self, dataset: &TableReference) -> WaitOutcome {
+        let component_name = format!("dataset:{dataset}");
+        self.wait_for_component_status(&component_name, |status| {
+            matches!(status, ComponentStatus::Ready | ComponentStatus::Error(_))
+        })
+        .await
+    }
+
     /// Waits for a dataset to be registered (any status other than
     /// `Initializing`). Useful when the caller only needs the table
     /// provider to exist, not for the dataset to be fully loaded — e.g.
@@ -593,6 +992,34 @@ impl RuntimeStatus {
     }
 }
 
+/// Explains why a configured model is absent from the store serving a request.
+///
+/// A model that failed to load, or has not finished loading, is never inserted into its serving
+/// store, so a lookup miss alone reads as "no such model" and sends the user to check a name that
+/// is correct. Returns `None` when `status` gives no better explanation, and the caller keeps its
+/// own "not found" message.
+#[must_use]
+pub fn unavailable_model_message(
+    model_id: &str,
+    status: Option<ComponentStatus>,
+) -> Option<String> {
+    match status? {
+        ComponentStatus::Error(Some(cause)) => Some(format!(
+            "Model '{model_id}' failed to load, so it cannot serve requests. Cause: {cause}"
+        )),
+        ComponentStatus::Error(None) => Some(format!(
+            "Model '{model_id}' failed to load, so it cannot serve requests. Check the Spice runtime logs for the cause."
+        )),
+        // `Refreshing` here is a reload: the model leaves its store before it is loaded again.
+        ComponentStatus::Initializing
+        | ComponentStatus::NotLoaded
+        | ComponentStatus::Refreshing => Some(format!(
+            "Model '{model_id}' is still loading. Retry once it is ready."
+        )),
+        ComponentStatus::Ready | ComponentStatus::Disabled | ComponentStatus::ShuttingDown => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -603,6 +1030,11 @@ mod tests {
     /// upper bound on a wake-up that should be immediate — before the fix these
     /// waits never returned at all, so any finite bound fails on the old code.
     const SHUTDOWN_WAIT_BOUND: Duration = Duration::from_secs(5);
+
+    /// How long a parked waiter gets to observe the status update that wakes it.
+    /// Only an upper bound on a wake-up that should be immediate: it turns a
+    /// missed notification into a failure instead of a hung test.
+    const WAKE_BOUND: Duration = Duration::from_secs(5);
 
     #[test]
     fn test_get_component_status() {
@@ -629,6 +1061,54 @@ mod tests {
             status.get_component_status("dataset:test_dataset"),
             Some(ComponentStatus::Ready)
         );
+    }
+
+    #[test]
+    fn management_error_does_not_block_readiness() {
+        let status = RuntimeStatus::new();
+        status.update_dataset(&TableReference::bare("orders"), ComponentStatus::Ready);
+        assert!(status.is_ready());
+
+        status.update_management(
+            ComponentStatus::error_with_message(
+                "Missing required secret: api_key. Specify a value.",
+            ),
+            "N/A",
+        );
+
+        assert!(
+            status.is_ready(),
+            "a failed Spice Cloud management connection must not flip /v1/ready"
+        );
+        let management = status
+            .management_connection()
+            .expect("management status is recorded");
+        assert!(management.status.is_error());
+        assert_eq!(management.endpoint, "N/A");
+        assert_eq!(
+            management.status.error_message(),
+            Some("Missing required secret: api_key. Specify a value.")
+        );
+    }
+
+    #[test]
+    fn test_is_ready_false_while_dataset_ready_hold_is_active_on_registration() {
+        let status = RuntimeStatus::new();
+        status.set_ready_state(RuntimeReadyState::OnRegistration);
+        status.update_dataset(
+            &TableReference::bare("orders"),
+            ComponentStatus::Initializing,
+        );
+        assert!(status.is_ready());
+
+        status.hold_dataset_ready();
+        assert!(
+            !status.is_ready(),
+            "an active ready-hold must keep /v1/ready false under OnRegistration"
+        );
+
+        status.release_dataset_ready();
+        assert!(status.is_ready());
     }
 
     #[test]
@@ -730,6 +1210,138 @@ mod tests {
         assert!(status.is_ready());
     }
 
+    #[test]
+    fn test_is_ready_on_load_ignores_a_removed_component_that_never_loaded() {
+        let status = RuntimeStatus::new();
+        let good = TableReference::bare("good");
+        let bad = TableReference::bare("bad");
+
+        status.set_ready_state(RuntimeReadyState::OnLoad);
+
+        status.update_dataset(&good, ComponentStatus::Ready);
+        status.update_dataset(&bad, ComponentStatus::error_with_message("file not found"));
+        assert!(!status.is_ready());
+
+        // Removing `bad` from the Spicepod disables it.
+        status.update_dataset(&bad, ComponentStatus::Disabled);
+        assert!(status.is_ready());
+    }
+
+    #[test]
+    fn test_is_ready_allowing_unhealthy_skips_a_failed_component_on_load() {
+        let status = RuntimeStatus::new();
+        let good = TableReference::bare("good");
+        let slow = TableReference::bare("slow");
+        let bad = TableReference::bare("bad");
+
+        status.set_ready_state(RuntimeReadyState::OnLoad);
+
+        status.update_dataset(&good, ComponentStatus::Ready);
+        status.update_dataset(&slow, ComponentStatus::Initializing);
+        status.update_dataset(
+            &bad,
+            ComponentStatus::error_with_message("secret not found"),
+        );
+        // A dataset still on its first load blocks both checks.
+        assert!(!status.is_ready());
+        assert!(!status.is_ready_allowing_unhealthy());
+
+        status.update_dataset(&slow, ComponentStatus::Ready);
+        // Settled with one failed dataset: full readiness stays false, the
+        // unhealthy-tolerant check passes.
+        assert!(!status.is_ready());
+        assert!(status.is_ready_allowing_unhealthy());
+
+        // A retry that puts the failed dataset back on its first load blocks again.
+        status.update_dataset(&bad, ComponentStatus::Initializing);
+        assert!(!status.is_ready_allowing_unhealthy());
+
+        // Recovery makes both checks pass.
+        status.update_dataset(&bad, ComponentStatus::Ready);
+        assert!(status.is_ready());
+        assert!(status.is_ready_allowing_unhealthy());
+    }
+
+    #[test]
+    fn scheduled_work_is_not_held_back_by_a_component_that_failed() {
+        let status = RuntimeStatus::new();
+        status.set_ready_state(RuntimeReadyState::OnLoad);
+        let loaded = TableReference::bare("loaded");
+        let never_loaded = TableReference::bare("never_loaded");
+
+        status.update_dataset(&loaded, ComponentStatus::Initializing);
+        assert!(!status.is_ready_for_scheduled_work());
+
+        status.update_dataset(&loaded, ComponentStatus::Ready);
+        status.update_dataset(
+            &never_loaded,
+            ComponentStatus::error_with_message("source unreachable"),
+        );
+        assert!(status.is_ready_for_scheduled_work());
+
+        // Every dataset in `Error`, each after it loaded: the data is still served.
+        let status = RuntimeStatus::new();
+        status.set_ready_state(RuntimeReadyState::OnLoad);
+        status.update_dataset(&loaded, ComponentStatus::Ready);
+        status.update_dataset(
+            &loaded,
+            ComponentStatus::error_with_message("source unreachable"),
+        );
+        assert!(status.is_ready_for_scheduled_work());
+    }
+
+    #[test]
+    fn test_is_ready_allowing_unhealthy_requires_a_registered_component_and_respects_shutdown() {
+        let status = RuntimeStatus::new();
+        status.set_ready_state(RuntimeReadyState::OnLoad);
+        assert!(!status.is_ready_allowing_unhealthy());
+
+        let good = TableReference::bare("good");
+        let bad = TableReference::bare("bad");
+        status.update_dataset(&good, ComponentStatus::Ready);
+        status.update_dataset(
+            &bad,
+            ComponentStatus::error_with_message("secret not found"),
+        );
+        assert!(status.is_ready_allowing_unhealthy());
+
+        status.mark_shutdown();
+        assert!(!status.is_ready_allowing_unhealthy());
+    }
+
+    #[test]
+    fn test_is_ready_allowing_unhealthy_stays_not_ready_when_every_dataset_failed() {
+        let status = RuntimeStatus::new();
+        status.set_ready_state(RuntimeReadyState::OnLoad);
+        let a = TableReference::bare("a");
+        let b = TableReference::bare("b");
+
+        status.update_dataset(&a, ComponentStatus::error_with_message("secret not found"));
+        status.update_dataset(&b, ComponentStatus::error_with_message("bucket not found"));
+        // A ready non-dataset component does not make up for every dataset failing.
+        status.update_component_status("model:m", ComponentStatus::Ready);
+        assert!(!status.is_ready());
+        assert!(!status.is_ready_allowing_unhealthy());
+
+        // One dataset recovers: the runtime has something to serve.
+        status.update_dataset(&a, ComponentStatus::Ready);
+        assert!(status.is_ready_allowing_unhealthy());
+
+        // A disabled dataset is not counted: the only remaining dataset failed.
+        status.update_dataset(&a, ComponentStatus::Disabled);
+        assert!(!status.is_ready_allowing_unhealthy());
+    }
+
+    #[test]
+    fn test_is_ready_allowing_unhealthy_without_datasets_tolerates_a_failed_component() {
+        let status = RuntimeStatus::new();
+        status.set_ready_state(RuntimeReadyState::OnLoad);
+        status.update_component_status("model:ok", ComponentStatus::Ready);
+        status.update_component_status("model:bad", ComponentStatus::error_with_message("x"));
+        assert!(!status.is_ready());
+        assert!(status.is_ready_allowing_unhealthy());
+    }
+
     #[tokio::test]
     async fn test_wait_for_dataset_ready_already_ready() {
         let status = RuntimeStatus::new();
@@ -745,6 +1357,30 @@ mod tests {
         );
     }
 
+    /// Spawns `wait_for_dataset_ready` and lets it run until it parks.
+    ///
+    /// The `#[tokio::test]` runtime is current-thread, so `yield_now` polls the
+    /// spawned waiter once before this returns: it subscribes, checks the status,
+    /// and either parks on the change notification or has already finished.
+    async fn spawn_parked_waiter(
+        status: &Arc<RuntimeStatus>,
+        dataset: &TableReference,
+    ) -> tokio::task::JoinHandle<WaitOutcome> {
+        let status = Arc::clone(status);
+        let dataset = dataset.clone();
+        let waiter = tokio::spawn(async move { status.wait_for_dataset_ready(&dataset).await });
+        tokio::task::yield_now().await;
+        waiter
+    }
+
+    /// The outcome of a waiter that the last status update should have woken.
+    async fn woken_outcome(waiter: tokio::task::JoinHandle<WaitOutcome>) -> WaitOutcome {
+        tokio::time::timeout(WAKE_BOUND, waiter)
+            .await
+            .expect("the status update should wake the waiter")
+            .expect("waiter task should not panic")
+    }
+
     #[tokio::test]
     async fn test_wait_for_dataset_ready_becomes_ready() {
         let status = RuntimeStatus::new();
@@ -753,19 +1389,14 @@ mod tests {
         // Set dataset to initializing
         status.update_dataset(&dataset, ComponentStatus::Initializing);
 
-        // Spawn a task to set the dataset ready after a short delay
-        let status_clone = Arc::clone(&status);
-        let dataset_clone = dataset.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            status_clone.update_dataset(&dataset_clone, ComponentStatus::Ready);
-        });
-
-        // Wait for ready
-        assert_eq!(
-            status.wait_for_dataset_ready(&dataset).await,
-            WaitOutcome::Reached
+        let waiter = spawn_parked_waiter(&status, &dataset).await;
+        assert!(
+            !waiter.is_finished(),
+            "the wait must block while the dataset is Initializing"
         );
+
+        status.update_dataset(&dataset, ComponentStatus::Ready);
+        assert_eq!(woken_outcome(waiter).await, WaitOutcome::Reached);
     }
 
     #[tokio::test]
@@ -773,19 +1404,16 @@ mod tests {
         let status = RuntimeStatus::new();
         let dataset = TableReference::bare("test_dataset");
 
-        // Dataset not registered - should start with Initializing and wait
-        // Spawn a task to register and set ready after a delay
-        let status_clone = Arc::clone(&status);
-        let dataset_clone = dataset.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            status_clone.update_dataset(&dataset_clone, ComponentStatus::Ready);
-        });
-
-        assert_eq!(
-            status.wait_for_dataset_ready(&dataset).await,
-            WaitOutcome::Reached
+        // Dataset not registered: the waiter subscribes to it as Initializing and
+        // parks until the dataset is registered as Ready.
+        let waiter = spawn_parked_waiter(&status, &dataset).await;
+        assert!(
+            !waiter.is_finished(),
+            "the wait must block while the dataset is not registered"
         );
+
+        status.update_dataset(&dataset, ComponentStatus::Ready);
+        assert_eq!(woken_outcome(waiter).await, WaitOutcome::Reached);
     }
 
     #[tokio::test]
@@ -795,33 +1423,25 @@ mod tests {
 
         status.update_dataset(&dataset, ComponentStatus::Initializing);
 
-        // Create multiple waiters
-        let status1 = Arc::clone(&status);
-        let status2 = Arc::clone(&status);
-        let dataset1 = dataset.clone();
-        let dataset2 = dataset.clone();
-
-        let handle1 = tokio::spawn(async move { status1.wait_for_dataset_ready(&dataset1).await });
-
-        let handle2 = tokio::spawn(async move { status2.wait_for_dataset_ready(&dataset2).await });
-
-        // Give tasks time to start waiting
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        // Both waiters are parked subscribers before the update, so it is the
+        // update that wakes them, not an already-Ready status.
+        let handle1 = spawn_parked_waiter(&status, &dataset).await;
+        let handle2 = spawn_parked_waiter(&status, &dataset).await;
+        assert!(
+            !handle1.is_finished() && !handle2.is_finished(),
+            "both waiters must be parked while the dataset is Initializing"
+        );
 
         // Set ready - both should wake up
         status.update_dataset(&dataset, ComponentStatus::Ready);
 
-        assert_eq!(
-            handle1.await.expect("task 1 should complete"),
-            WaitOutcome::Reached
-        );
-        assert_eq!(
-            handle2.await.expect("task 2 should complete"),
-            WaitOutcome::Reached
-        );
+        assert_eq!(woken_outcome(handle1).await, WaitOutcome::Reached);
+        assert_eq!(woken_outcome(handle2).await, WaitOutcome::Reached);
     }
 
-    #[tokio::test]
+    /// The wait has no deadline of its own: an hour on the (paused) clock with no
+    /// status change leaves it parked, and only the update releases it.
+    #[tokio::test(start_paused = true)]
     async fn test_wait_for_dataset_ready_waits_indefinitely() {
         let status = RuntimeStatus::new();
         let dataset = TableReference::bare("test_dataset");
@@ -829,19 +1449,15 @@ mod tests {
         // Set dataset to initializing
         status.update_dataset(&dataset, ComponentStatus::Initializing);
 
-        // Spawn a task to set the dataset ready after a short delay
-        let status_clone = Arc::clone(&status);
-        let dataset_clone = dataset.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            status_clone.update_dataset(&dataset_clone, ComponentStatus::Ready);
-        });
-
-        // Wait indefinitely
-        assert_eq!(
-            status.wait_for_dataset_ready(&dataset).await,
-            WaitOutcome::Reached
+        let waiter = spawn_parked_waiter(&status, &dataset).await;
+        tokio::time::advance(Duration::from_hours(1)).await;
+        assert!(
+            !waiter.is_finished(),
+            "the wait must not give up while the runtime is running"
         );
+
+        status.update_dataset(&dataset, ComponentStatus::Ready);
+        assert_eq!(woken_outcome(waiter).await, WaitOutcome::Reached);
     }
 
     /// A component wait must return once shutdown starts, even though the
@@ -997,5 +1613,293 @@ mod tests {
         status.update_dataset(&dataset, ComponentStatus::Ready);
         receiver.changed().await.expect("should receive change");
         assert_eq!(*receiver.borrow(), ComponentStatus::Ready);
+    }
+
+    #[test]
+    fn test_deferred_dataset_ready_is_not_applied_until_release() {
+        let status = RuntimeStatus::new();
+        let dataset = TableReference::bare("orders");
+
+        status.update_dataset(&dataset, ComponentStatus::Refreshing);
+        status.hold_dataset_ready();
+        status.update_dataset(&dataset, ComponentStatus::Ready);
+
+        assert_eq!(
+            status.get_dataset_status(&dataset),
+            Some(ComponentStatus::Refreshing),
+            "Ready must not apply while dataset ready is held"
+        );
+        assert!(
+            !status.is_ready(),
+            "runtime ready must wait for the held dataset Ready"
+        );
+        assert!(
+            status.dataset_ready_is_held_or_applied(&dataset),
+            "held Ready must be visible to waiters that cannot look at get_dataset_status"
+        );
+
+        status.release_dataset_ready();
+
+        assert_eq!(
+            status.get_dataset_status(&dataset),
+            Some(ComponentStatus::Ready)
+        );
+        assert!(status.is_ready());
+        assert!(
+            status.dataset_ready_is_held_or_applied(&dataset),
+            "applied Ready must still be visible after release"
+        );
+    }
+
+    #[test]
+    fn test_deferred_dataset_ready_skips_a_dataset_that_errored() {
+        let status = RuntimeStatus::new();
+        let dataset = TableReference::bare("orders");
+
+        status.update_dataset(&dataset, ComponentStatus::Refreshing);
+        status.hold_dataset_ready();
+        status.update_dataset(&dataset, ComponentStatus::Ready);
+        status.update_dataset(
+            &dataset,
+            ComponentStatus::error_with_message("refresh failed"),
+        );
+
+        status.release_dataset_ready();
+
+        assert!(
+            status
+                .get_dataset_status(&dataset)
+                .is_some_and(|s| s.is_error()),
+            "an error after a deferred Ready must not be overwritten with Ready"
+        );
+        assert!(!status.is_ready());
+    }
+
+    /// Forced interleaving: a concurrent Error that arrives after `take()` must
+    /// not be overwritten by replaying a stale Ready from the pending set.
+    #[test]
+    fn test_release_does_not_overwrite_concurrent_error_after_take() {
+        use std::sync::{Arc, Barrier};
+        use std::thread;
+
+        let status = RuntimeStatus::new();
+        let dataset = TableReference::bare("orders");
+
+        status.update_dataset(&dataset, ComponentStatus::Refreshing);
+        status.hold_dataset_ready();
+        status.update_dataset(&dataset, ComponentStatus::Ready);
+
+        let barrier = Arc::new(Barrier::new(2));
+        let status_err = Arc::clone(&status);
+        let dataset_err = dataset.clone();
+        let barrier_err = Arc::clone(&barrier);
+
+        let err_thread = thread::spawn(move || {
+            // Block until release has taken the hold write lock (or finished).
+            // Parking briefly lets release enter the critical section first on
+            // typical schedulers; the barrier then forces Error to contend.
+            barrier_err.wait();
+            status_err.update_dataset(
+                &dataset_err,
+                ComponentStatus::error_with_message("refresh failed"),
+            );
+        });
+
+        // Enter release; Error thread starts contending once we pass the barrier.
+        barrier.wait();
+        status.release_dataset_ready();
+        err_thread.join().expect("error thread");
+
+        assert!(
+            status
+                .get_dataset_status(&dataset)
+                .is_some_and(|s| s.is_error()),
+            "concurrent Error after take must win over stale Ready replay"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_wait_for_dataset_ready_waits_for_deferred_release() {
+        let status = RuntimeStatus::new();
+        let dataset = TableReference::bare("orders");
+        status.update_dataset(&dataset, ComponentStatus::Refreshing);
+        status.hold_dataset_ready();
+        status.update_dataset(&dataset, ComponentStatus::Ready);
+
+        // The waiter has been polled once against the held Ready before this check.
+        let waiter = spawn_parked_waiter(&status, &dataset).await;
+        assert!(
+            !waiter.is_finished(),
+            "wait_for_dataset_ready must not observe a held Ready"
+        );
+
+        status.release_dataset_ready();
+        assert_eq!(woken_outcome(waiter).await, WaitOutcome::Reached);
+    }
+
+    #[test]
+    fn test_dataset_ready_applies_immediately_after_release() {
+        let status = RuntimeStatus::new();
+        let dataset = TableReference::bare("orders");
+
+        status.hold_dataset_ready();
+        status.release_dataset_ready();
+        status.update_dataset(&dataset, ComponentStatus::Ready);
+
+        assert_eq!(
+            status.get_dataset_status(&dataset),
+            Some(ComponentStatus::Ready)
+        );
+        assert!(status.is_ready());
+    }
+
+    #[test]
+    fn a_refreshing_dataset_that_was_never_ready_has_not_been_ready() {
+        let status = RuntimeStatus::new();
+        let first_load = TableReference::bare("first_load");
+        let refreshed = TableReference::bare("refreshed");
+
+        status.update_dataset(&first_load, ComponentStatus::Initializing);
+        status.update_dataset(&first_load, ComponentStatus::Refreshing);
+        status.update_dataset(&refreshed, ComponentStatus::Ready);
+        status.update_dataset(&refreshed, ComponentStatus::Refreshing);
+
+        assert!(
+            !status.has_dataset_ever_been_ready(&first_load),
+            "a dataset whose first load is in flight has never been ready"
+        );
+        assert!(
+            status.has_dataset_ever_been_ready(&refreshed),
+            "a dataset refreshing data it already loaded has been ready"
+        );
+        assert!(
+            !status.has_dataset_ever_been_ready(&TableReference::bare("unregistered")),
+            "an unregistered dataset has never been ready"
+        );
+    }
+
+    #[test]
+    fn unavailable_model_message_explains_each_absent_state() {
+        assert_eq!(
+            unavailable_model_message(
+                "m",
+                Some(ComponentStatus::error_with_message("Insufficient Balance"))
+            )
+            .as_deref(),
+            Some(
+                "Model 'm' failed to load, so it cannot serve requests. Cause: Insufficient Balance"
+            )
+        );
+        assert_eq!(
+            unavailable_model_message("m", Some(ComponentStatus::error())).as_deref(),
+            Some(
+                "Model 'm' failed to load, so it cannot serve requests. Check the Spice runtime logs for the cause."
+            )
+        );
+        for loading in [
+            ComponentStatus::Initializing,
+            ComponentStatus::NotLoaded,
+            ComponentStatus::Refreshing,
+        ] {
+            assert_eq!(
+                unavailable_model_message("m", Some(loading.clone())).as_deref(),
+                Some("Model 'm' is still loading. Retry once it is ready."),
+                "{loading:?}"
+            );
+        }
+        // No status, or one that does not explain the absence (a removed model is `Disabled`),
+        // leaves the caller's own "not found" message in place.
+        for unexplained in [
+            None,
+            Some(ComponentStatus::Ready),
+            Some(ComponentStatus::Disabled),
+            Some(ComponentStatus::ShuttingDown),
+        ] {
+            assert_eq!(
+                unavailable_model_message("m", unexplained.clone()),
+                None,
+                "{unexplained:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn unavailable_reasons_read_the_matching_status_kind() {
+        let status = RuntimeStatus::new();
+        status.update_model("m", ComponentStatus::error_with_message("boom"));
+        status.update_embedding("e", ComponentStatus::Initializing);
+
+        assert!(status.unavailable_model_reason("m").is_some());
+        assert_eq!(status.unavailable_embedding_reason("m"), None);
+        assert!(status.unavailable_embedding_reason("e").is_some());
+        assert_eq!(status.unavailable_model_reason("e"), None);
+    }
+
+    #[test]
+    fn changes_decode_error_stays_error_until_cleared() {
+        const SECRET: &str = "s3cr3t-token-value";
+        let status = RuntimeStatus::new();
+        let dataset = TableReference::bare("orders");
+        let message = "Failed to decode a change event for dataset 'orders' from Kafka topic 't' partition 0 offset 1, so that event was skipped and the dataset is Error until a full refresh or restart. Cause: missing_required_field. See: https://spiceai.org/docs/components/data-connectors/debezium";
+        assert!(
+            !message.contains(SECRET),
+            "the sticky Error message must not include payload values"
+        );
+
+        status.update_dataset(&dataset, ComponentStatus::Ready);
+        status.mark_changes_decode_degraded(&dataset, message.to_string());
+
+        assert!(status.is_changes_decode_degraded(&dataset));
+        let error = status.get_dataset_status(&dataset).expect("status");
+        assert!(error.is_error());
+        assert_eq!(error.error_message(), Some(message));
+
+        status.update_dataset(&dataset, ComponentStatus::Ready);
+        let still_error = status.get_dataset_status(&dataset).expect("status");
+        assert!(
+            still_error.is_error(),
+            "Ready must not clear a sticky CDC decode error, got {still_error:?}"
+        );
+        assert_eq!(still_error.error_message(), Some(message));
+
+        status.update_dataset(&dataset, ComponentStatus::Refreshing);
+        assert_eq!(
+            status.get_dataset_status(&dataset),
+            Some(ComponentStatus::Refreshing)
+        );
+        status.update_dataset(&dataset, ComponentStatus::Ready);
+        assert_eq!(
+            status.get_dataset_status(&dataset),
+            Some(ComponentStatus::Refreshing),
+            "Ready is ignored while the sticky decode error is set, so a refresh in progress stays Refreshing"
+        );
+
+        status.clear_changes_decode_degraded(&dataset);
+        assert!(!status.is_changes_decode_degraded(&dataset));
+        status.update_dataset(&dataset, ComponentStatus::Ready);
+        assert_eq!(
+            status.get_dataset_status(&dataset),
+            Some(ComponentStatus::Ready)
+        );
+    }
+
+    #[test]
+    fn releasing_held_ready_does_not_clear_a_decode_error() {
+        let status = RuntimeStatus::new();
+        let dataset = TableReference::bare("orders");
+
+        status.hold_dataset_ready();
+        status.update_dataset(&dataset, ComponentStatus::Ready);
+        status.mark_changes_decode_degraded(
+            &dataset,
+            "Failed to decode a change event for dataset 'orders' from Kafka topic 't' partition 0 offset 1, so that event was skipped and the dataset is Error until a full refresh or restart. Cause: json_parse. See: https://spiceai.org/docs/components/data-connectors/debezium".to_string(),
+        );
+        status.release_dataset_ready();
+
+        let error = status.get_dataset_status(&dataset).expect("status");
+        assert!(
+            error.is_error(),
+            "a held Ready applied on release must not hide a sticky decode error"
+        );
     }
 }

@@ -29,11 +29,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::{Debug, Formatter};
 use std::hash::Hash;
 use std::io::Cursor;
-#[cfg(feature = "wasm-functions-compile")]
-use std::path::Path;
 use std::path::PathBuf;
-#[cfg(feature = "wasm-functions-compile")]
-use std::process::Command;
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
@@ -43,21 +39,22 @@ use arrow::array::{ArrayRef, RecordBatchOptions};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use arrow::record_batch::RecordBatch;
 use arrow_ipc::{reader::StreamReader, writer::StreamWriter};
+use arrow_tools::map_entries::{self, MapEntriesNormalizer};
 use datafusion::catalog::{
     Session, TableFunctionImpl, TableProvider, default_table_source::provider_as_source,
 };
+use datafusion::common::TableReference;
 use datafusion::common::{Column, DataFusionError, Result as DataFusionResult, Spans};
 use datafusion::datasource::TableType;
 use datafusion::execution::SessionState;
 use datafusion::logical_expr::{
     ColumnarValue, LogicalPlan, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Subquery,
-    TableScan, Volatility as DfVolatility,
+    TableScanBuilder, Volatility as DfVolatility,
     simplify::{ExprSimplifyResult, SimplifyContext},
 };
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::prelude::{Expr, SessionContext};
 use datafusion::scalar::ScalarValue;
-use datafusion::sql::TableReference;
 use datafusion_datasource::memory::MemorySourceConfig;
 use datafusion_datasource::source::DataSourceExec;
 use serde_json::Value;
@@ -69,13 +66,13 @@ use wasmtime::{Config, Engine, Instance, Module, ResourceLimiter, Store, TypedFu
 static NEXT_WASM_SCALAR_ID: AtomicU64 = AtomicU64::new(1);
 
 const DEFAULT_ENTRYPOINT: &str = "spice_transform";
-#[cfg(feature = "wasm-functions-compile")]
-const DEFAULT_LANGUAGE: &str = "rust";
-#[cfg(feature = "wasm-functions-compile")]
-const DEFAULT_TARGET: &str = "wasm32-unknown-unknown";
 const INPUT_TABLE_PARAM: &str = "input_table";
 const MODULE_PARAM: &str = "module";
-const SOURCE_PARAM: &str = "source";
+const SHA256_PARAM: &str = "sha256";
+/// Params that described compiling a function from source, which the runtime
+/// no longer does. Each is a load error that names it, never ignored.
+const REMOVED_COMPILE_PARAMS: [&str; 5] = ["source", "language", "target", "artifact", "cache_dir"];
+const FUNCTIONS_DOCS: &str = "https://spiceai.org/docs/components/functions/wasm";
 const DEFAULT_WASM_FUEL: u64 = 100_000_000;
 const DEFAULT_WASM_MAX_MEMORY_BYTES: usize = 64 * 1024 * 1024;
 const DEFAULT_WASM_MAX_TABLE_ELEMENTS: usize = 1_000_000;
@@ -123,13 +120,29 @@ pub enum WasmBuildError {
     ))]
     ConflictingInputSource,
 
-    #[snafu(display("WASM function requires one of `params.module` or `params.source`"))]
-    MissingModuleOrSource,
+    #[snafu(display(
+        "'params.module' is required: set it to the .wasm file the function runs. See: {FUNCTIONS_DOCS}"
+    ))]
+    MissingModule,
 
     #[snafu(display(
-        "WASM function has both `params.module` and `params.source`; provide exactly one"
+        "'params.source' is no longer compiled by the runtime. Add a `build:` block and run `spice build`, then set 'params.module' to the file it writes. See: {FUNCTIONS_DOCS}"
     ))]
-    ConflictingModuleSource,
+    SourceNotCompiled,
+
+    #[snafu(display(
+        "'params.{param}' only configured compiling 'params.source', which the runtime no longer does. Remove it, add a `build:` block and run `spice build`, then set 'params.module' to the file it writes. See: {FUNCTIONS_DOCS}"
+    ))]
+    RemovedCompileParam { param: String },
+
+    #[snafu(display(
+        "the module '{path}' has SHA-256 {actual}, but 'params.sha256' expects {expected}. Rebuild it with `spice build`, or update the pin. See: {FUNCTIONS_DOCS}"
+    ))]
+    ModuleDigestMismatch {
+        path: String,
+        actual: String,
+        expected: String,
+    },
 
     #[snafu(display("WASM param `{param}` must be a string"))]
     InvalidStringParam { param: String },
@@ -140,52 +153,6 @@ pub enum WasmBuildError {
         expected: String,
         got: String,
     },
-
-    #[snafu(display("unsupported WASM source language '{language}'. Supported languages: rust"))]
-    UnsupportedLanguage { language: String },
-
-    #[cfg(not(feature = "wasm-functions-compile"))]
-    #[snafu(display(
-        "compiling WASM source requires the `wasm-functions-compile` feature; use `params.module` with a precompiled .wasm artifact or rebuild with that feature"
-    ))]
-    SourceCompileDisabled,
-
-    #[cfg(feature = "wasm-functions-compile")]
-    #[snafu(display("failed to hash WASM source '{path}': {source}"))]
-    HashSource {
-        path: String,
-        source: std::io::Error,
-    },
-
-    #[cfg(feature = "wasm-functions-compile")]
-    #[snafu(display("failed to create WASM cache directory '{path}': {source}"))]
-    CreateCacheDir {
-        path: String,
-        source: std::io::Error,
-    },
-
-    #[cfg(feature = "wasm-functions-compile")]
-    #[snafu(display("failed to compile Rust source to WASM: {message}"))]
-    CompileRust { message: String },
-
-    #[cfg(feature = "wasm-functions-compile")]
-    #[snafu(display("failed to read compiled WASM artifact directory '{path}': {source}"))]
-    ReadArtifactDir {
-        path: String,
-        source: std::io::Error,
-    },
-
-    #[cfg(feature = "wasm-functions-compile")]
-    #[snafu(display("failed to copy compiled WASM artifact from '{from}' to '{to}': {source}"))]
-    CopyArtifact {
-        from: String,
-        to: String,
-        source: std::io::Error,
-    },
-
-    #[cfg(feature = "wasm-functions-compile")]
-    #[snafu(display("WASM source compilation task failed: {source}"))]
-    CompileTask { source: tokio::task::JoinError },
 
     #[snafu(display("failed to read WASM module '{path}': {source}"))]
     ReadModule {
@@ -234,6 +201,16 @@ pub enum WasmBuildError {
 
     #[snafu(display("failed to decode Arrow IPC stream returned by WASM function: {source}"))]
     DecodeArrow { source: arrow::error::ArrowError },
+
+    #[snafu(display(
+        "failed to read the Arrow IPC stream returned by WASM function '{function_name}' ({source}), so the function cannot return rows. \
+        Return the MAP column with an `entries` field that is non-nullable and holds no null entries, as the Arrow map layout requires. \
+        See: https://spiceai.org/docs/features/functions"
+    ))]
+    MapEntriesNotNormalizable {
+        function_name: String,
+        source: arrow_tools::map_entries::Error,
+    },
 
     #[snafu(display(
         "WASM table function output schema does not match declared return schema: {details}"
@@ -353,15 +330,25 @@ async fn build_table_func(
     if input_source.is_none() && input_schema.is_none() {
         return MissingInputSourceSnafu.fail();
     }
-    #[cfg(feature = "wasm-functions-compile")]
-    let module_path = resolve_module_path(&config).await?;
-    #[cfg(not(feature = "wasm-functions-compile"))]
-    let module_path = resolve_module_path(&config)?;
+    let module_path = config.module.clone();
     let module_bytes = tokio::fs::read(&module_path)
         .await
         .context(ReadModuleSnafu {
             path: module_path.display().to_string(),
         })?;
+    // The pin is checked against the bytes about to be compiled, before
+    // Wasmtime sees them.
+    if let Some(expected) = &config.sha256 {
+        let actual = sha256_hex(&module_bytes);
+        if !actual.eq_ignore_ascii_case(expected.trim()) {
+            return ModuleDigestMismatchSnafu {
+                path: module_path.display().to_string(),
+                actual,
+                expected: expected.clone(),
+            }
+            .fail();
+        }
+    }
     let limits = config.limits;
     let mut engine_config = Config::new();
     engine_config.consume_fuel(true);
@@ -382,6 +369,7 @@ async fn build_table_func(
             entrypoint: config.entrypoint,
             limits,
         }),
+        table_type: super::table_type_for_volatility(decl.volatility),
     }))
 }
 
@@ -437,13 +425,11 @@ impl ScalarUDFImpl for WasmScalarTableArgUdf {
         #[expect(deprecated)]
         let provider = self.table_func.call(&args)?;
         let table_source = provider_as_source(provider);
-        let table_scan = TableScan::try_new(
+        let table_scan = TableScanBuilder::new(
             TableReference::bare(format!("{}_result", self.name)),
             table_source,
-            None,
-            vec![],
-            None,
-        )?;
+        )
+        .build()?;
         Ok(ExprSimplifyResult::Simplified(Expr::ScalarSubquery(
             Subquery {
                 subquery: Arc::new(LogicalPlan::TableScan(table_scan)),
@@ -462,6 +448,8 @@ struct WasmTableFunc {
     output_schema: SchemaRef,
     configured_input_source: Option<InputSource>,
     runner: Arc<WasmRunner>,
+    /// See [`super::table_type_for_volatility`].
+    table_type: TableType,
 }
 
 impl Debug for WasmTableFunc {
@@ -488,6 +476,7 @@ impl TableFunctionImpl for WasmTableFunc {
             input_source,
             runner: Arc::clone(&self.runner),
             args,
+            table_type: self.table_type,
         }))
     }
 }
@@ -546,6 +535,7 @@ struct WasmTableProvider {
     input_source: InputSource,
     runner: Arc<WasmRunner>,
     args: Vec<ScalarValue>,
+    table_type: TableType,
 }
 
 #[async_trait::async_trait]
@@ -555,7 +545,7 @@ impl TableProvider for WasmTableProvider {
     }
 
     fn table_type(&self) -> TableType {
-        TableType::Base
+        self.table_type
     }
 
     async fn scan(
@@ -582,7 +572,7 @@ impl TableProvider for WasmTableProvider {
             .await
             .map_err(|source| DataFusionError::Execution(source.to_string()))?
             .map_err(|e| DataFusionError::Execution(e.to_string()))?;
-        let mut batches = decode_ipc(&output_ipc, Arc::clone(&self.output_schema))
+        let mut batches = decode_ipc(&self.name, &output_ipc, Arc::clone(&self.output_schema))
             .map_err(|e| DataFusionError::Execution(e.to_string()))?;
         for batch in &batches {
             validate_schema(
@@ -753,52 +743,37 @@ fn dealloc_unique(
 
 #[derive(Debug)]
 struct WasmConfig {
-    module: Option<PathBuf>,
-    #[cfg(feature = "wasm-functions-compile")]
-    source: Option<PathBuf>,
-    #[cfg(feature = "wasm-functions-compile")]
-    language: String,
+    module: PathBuf,
+    /// Optional SHA-256 of the module, in hex; the module is refused if it
+    /// does not match.
+    sha256: Option<String>,
     entrypoint: String,
     input_table: Option<String>,
     limits: WasmLimits,
-    #[cfg(feature = "wasm-functions-compile")]
-    cache_dir: Option<PathBuf>,
-    #[cfg(feature = "wasm-functions-compile")]
-    artifact: Option<String>,
-    #[cfg(feature = "wasm-functions-compile")]
-    target: String,
 }
 
 impl WasmConfig {
     fn from_decl(decl: &Function) -> Result<Self> {
-        let module = param_path(&decl.params, MODULE_PARAM)?;
-        let source = param_path(&decl.params, SOURCE_PARAM)?;
-        if module.is_some() && source.is_some() {
-            return ConflictingModuleSourceSnafu.fail();
-        }
-        if module.is_none() && source.is_none() {
-            return MissingModuleOrSourceSnafu.fail();
-        }
-
-        #[cfg(feature = "wasm-functions-compile")]
-        let language = {
-            let language = param_string(&decl.params, "language")?
-                .unwrap_or_else(|| DEFAULT_LANGUAGE.to_string())
-                .to_ascii_lowercase();
-            if source.is_some() && language != DEFAULT_LANGUAGE {
-                return UnsupportedLanguageSnafu { language }.fail();
+        // The runtime never compiles. A param that only described compiling is
+        // an error naming it, so a Spicepod written for the old behavior fails
+        // loudly instead of loading something else.
+        for param in REMOVED_COMPILE_PARAMS {
+            if decl.params.contains_key(param) {
+                return Err(if param == "source" {
+                    WasmBuildError::SourceNotCompiled
+                } else {
+                    WasmBuildError::RemovedCompileParam {
+                        param: param.to_string(),
+                    }
+                });
             }
-            language
-        };
-        #[cfg(not(feature = "wasm-functions-compile"))]
-        let _ = param_string(&decl.params, "language")?;
+        }
+        let module =
+            param_path(&decl.params, MODULE_PARAM)?.ok_or(WasmBuildError::MissingModule)?;
 
         Ok(Self {
             module,
-            #[cfg(feature = "wasm-functions-compile")]
-            source,
-            #[cfg(feature = "wasm-functions-compile")]
-            language,
+            sha256: param_string(&decl.params, SHA256_PARAM)?,
             entrypoint: param_string(&decl.params, "entrypoint")?
                 .unwrap_or_else(|| DEFAULT_ENTRYPOINT.to_string()),
             input_table: param_string(&decl.params, INPUT_TABLE_PARAM)?,
@@ -815,15 +790,13 @@ impl WasmConfig {
                     DEFAULT_WASM_MAX_TABLE_ELEMENTS,
                 )?,
             },
-            #[cfg(feature = "wasm-functions-compile")]
-            cache_dir: param_path(&decl.params, "cache_dir")?,
-            #[cfg(feature = "wasm-functions-compile")]
-            artifact: param_string(&decl.params, "artifact")?,
-            #[cfg(feature = "wasm-functions-compile")]
-            target: param_string(&decl.params, "target")?
-                .unwrap_or_else(|| DEFAULT_TARGET.to_string()),
         })
     }
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::Digest as _;
+    format!("{:x}", sha2::Sha256::digest(bytes))
 }
 
 fn param_string(params: &HashMap<String, Value>, key: &str) -> Result<Option<String>> {
@@ -926,37 +899,6 @@ fn table_ref_from_column_expr(column: &Column) -> TableReference {
             table,
         },
     }
-}
-
-#[cfg(not(feature = "wasm-functions-compile"))]
-fn resolve_module_path(config: &WasmConfig) -> Result<PathBuf> {
-    if let Some(module) = &config.module {
-        return Ok(module.clone());
-    }
-
-    SourceCompileDisabledSnafu.fail()
-}
-
-#[cfg(feature = "wasm-functions-compile")]
-async fn resolve_module_path(config: &WasmConfig) -> Result<PathBuf> {
-    if let Some(module) = &config.module {
-        return Ok(module.clone());
-    }
-
-    let source = config
-        .source
-        .clone()
-        .ok_or(WasmBuildError::MissingModuleOrSource)?;
-    let compile_config = CompileConfig {
-        source,
-        cache_dir: config.cache_dir.clone(),
-        artifact: config.artifact.clone(),
-        target: config.target.clone(),
-        language: config.language.clone(),
-    };
-    tokio::task::spawn_blocking(move || compile_rust_source(&compile_config))
-        .await
-        .context(CompileTaskSnafu)?
 }
 
 fn function_arg_schema(args: &[FunctionArg]) -> Result<SchemaRef> {
@@ -1126,14 +1068,42 @@ fn encode_ipc(schema: &SchemaRef, batches: &[RecordBatch]) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn decode_ipc(bytes: &[u8], empty_schema: SchemaRef) -> Result<Vec<RecordBatch>> {
+fn decode_ipc(
+    function_name: &str,
+    bytes: &[u8],
+    empty_schema: SchemaRef,
+) -> Result<Vec<RecordBatch>> {
     if bytes.is_empty() {
         return Ok(vec![RecordBatch::new_empty(empty_schema)]);
     }
     let reader = StreamReader::try_new(Cursor::new(bytes), None).context(DecodeArrowSnafu)?;
+    // A WASM module is free to declare a MAP's `entries` field nullable, which the Arrow map
+    // layout forbids. `ArrayData` validation refuses to build a batch under that declaration, so
+    // such a stream is read through `read_ipc_stream`, which relabels the stream's schema message,
+    // decodes every buffer with full validation, and brings each batch back to the map it
+    // describes. One stream carries one schema, so what its batches need is resolved once.
+    let declared = reader.schema();
+    let normalizer = MapEntriesNormalizer::for_schema(&declared);
+    if !Arc::ptr_eq(normalizer.decode_schema(), &declared) {
+        return map_entries::read_ipc_stream(bytes).map_err(|error| match error {
+            map_entries::Error::UndecodableStream { source } => {
+                WasmBuildError::DecodeArrow { source }
+            }
+            named => WasmBuildError::MapEntriesNotNormalizable {
+                function_name: function_name.to_string(),
+                source: named,
+            },
+        });
+    }
+    // A conforming declaration decodes as it stands. The normalizer still refuses a map whose
+    // entries hold nulls, naming the column, where a later kernel would fail without naming it.
     reader
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .context(DecodeArrowSnafu)
+        .map(|batch| {
+            normalizer
+                .normalize(batch.context(DecodeArrowSnafu)?)
+                .context(MapEntriesNotNormalizableSnafu { function_name })
+        })
+        .collect()
 }
 
 fn validate_schema(function_name: &str, actual: &Schema, expected: &Schema) -> Result<()> {
@@ -1184,193 +1154,6 @@ fn truncate_batches(batches: &mut Vec<RecordBatch>, limit: usize) {
         keep += 1;
     }
     batches.truncate(keep);
-}
-
-#[cfg(feature = "wasm-functions-compile")]
-#[derive(Debug)]
-struct CompileConfig {
-    source: PathBuf,
-    cache_dir: Option<PathBuf>,
-    artifact: Option<String>,
-    target: String,
-    language: String,
-}
-
-#[cfg(feature = "wasm-functions-compile")]
-fn compile_rust_source(config: &CompileConfig) -> Result<PathBuf> {
-    if config.language != DEFAULT_LANGUAGE {
-        return UnsupportedLanguageSnafu {
-            language: config.language.clone(),
-        }
-        .fail();
-    }
-    let cache_dir = config
-        .cache_dir
-        .clone()
-        .unwrap_or_else(|| PathBuf::from(".spice/wasm-cache"));
-    std::fs::create_dir_all(&cache_dir).context(CreateCacheDirSnafu {
-        path: cache_dir.display().to_string(),
-    })?;
-
-    let cache_key = source_hash(&config.source)?;
-    let cached = cache_dir.join(format!("{cache_key}.wasm"));
-    if cached.exists() {
-        return Ok(cached);
-    }
-
-    if config.source.extension().and_then(std::ffi::OsStr::to_str) == Some("rs") {
-        compile_rust_file(config, &cached)?;
-        return Ok(cached);
-    }
-
-    let artifact = compile_cargo_project(config)?;
-    std::fs::copy(&artifact, &cached).context(CopyArtifactSnafu {
-        from: artifact.display().to_string(),
-        to: cached.display().to_string(),
-    })?;
-    Ok(cached)
-}
-
-#[cfg(feature = "wasm-functions-compile")]
-fn source_hash(path: &Path) -> Result<String> {
-    let mut hasher = blake3::Hasher::new();
-    hash_path(path, &mut hasher)?;
-    Ok(hasher.finalize().to_hex().to_string())
-}
-
-#[cfg(feature = "wasm-functions-compile")]
-fn hash_path(path: &Path, hasher: &mut blake3::Hasher) -> Result<()> {
-    if path.is_file() {
-        hasher.update(path.to_string_lossy().as_bytes());
-        let bytes = std::fs::read(path).context(HashSourceSnafu {
-            path: path.display().to_string(),
-        })?;
-        hasher.update(&bytes);
-        return Ok(());
-    }
-
-    let mut entries = std::fs::read_dir(path)
-        .context(HashSourceSnafu {
-            path: path.display().to_string(),
-        })?
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .context(HashSourceSnafu {
-            path: path.display().to_string(),
-        })?;
-    entries.sort_by_key(std::fs::DirEntry::path);
-    for entry in entries {
-        let entry_path = entry.path();
-        if entry_path.is_dir()
-            && entry_path
-                .file_name()
-                .and_then(std::ffi::OsStr::to_str)
-                .is_some_and(|name| name == "target")
-        {
-            continue;
-        }
-        if entry_path.is_dir()
-            || entry_path
-                .extension()
-                .and_then(std::ffi::OsStr::to_str)
-                .is_some_and(|ext| matches!(ext, "rs" | "toml" | "lock"))
-        {
-            hash_path(&entry_path, hasher)?;
-        }
-    }
-    Ok(())
-}
-
-#[cfg(feature = "wasm-functions-compile")]
-fn compile_rust_file(config: &CompileConfig, output: &Path) -> Result<()> {
-    let result = Command::new("rustc")
-        .arg("--edition")
-        .arg("2024")
-        .arg("--crate-type")
-        .arg("cdylib")
-        .arg("--target")
-        .arg(&config.target)
-        .arg("-O")
-        .arg(&config.source)
-        .arg("-o")
-        .arg(output)
-        .output()
-        .map_err(|source| WasmBuildError::CompileRust {
-            message: source.to_string(),
-        })?;
-    if !result.status.success() {
-        return CompileRustSnafu {
-            message: String::from_utf8_lossy(&result.stderr).to_string(),
-        }
-        .fail();
-    }
-    Ok(())
-}
-
-#[cfg(feature = "wasm-functions-compile")]
-fn compile_cargo_project(config: &CompileConfig) -> Result<PathBuf> {
-    let manifest = manifest_path(&config.source);
-    let result = Command::new("cargo")
-        .arg("build")
-        .arg("--release")
-        .arg("--target")
-        .arg(&config.target)
-        .arg("--manifest-path")
-        .arg(&manifest)
-        .output()
-        .map_err(|source| WasmBuildError::CompileRust {
-            message: source.to_string(),
-        })?;
-    if !result.status.success() {
-        return CompileRustSnafu {
-            message: String::from_utf8_lossy(&result.stderr).to_string(),
-        }
-        .fail();
-    }
-
-    let release_dir = manifest
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .join("target")
-        .join(&config.target)
-        .join("release");
-    if let Some(artifact) = &config.artifact {
-        return Ok(release_dir.join(artifact));
-    }
-
-    let mut wasm_files = std::fs::read_dir(&release_dir)
-        .context(ReadArtifactDirSnafu {
-            path: release_dir.display().to_string(),
-        })?
-        .filter_map(std::result::Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| path.extension().and_then(std::ffi::OsStr::to_str) == Some("wasm"))
-        .collect::<Vec<_>>();
-    wasm_files.sort();
-    match wasm_files.as_slice() {
-        [artifact] => Ok(artifact.clone()),
-        [] => CompileRustSnafu {
-            message: format!("no .wasm artifact found in {}", release_dir.display()),
-        }
-        .fail(),
-        _ => CompileRustSnafu {
-            message: "multiple .wasm artifacts found; set params.artifact".to_string(),
-        }
-        .fail(),
-    }
-}
-
-#[cfg(feature = "wasm-functions-compile")]
-fn manifest_path(source: &Path) -> PathBuf {
-    if source.is_dir() {
-        source.join("Cargo.toml")
-    } else if source.file_name().and_then(std::ffi::OsStr::to_str) == Some("Cargo.toml") {
-        source.to_path_buf()
-    } else {
-        source
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .join("Cargo.toml")
-    }
 }
 
 #[cfg(test)]
@@ -1492,6 +1275,7 @@ mod tests {
             depends_on: vec![],
             metrics: None,
             as_tool: false,
+            build: None,
         }
     }
 
@@ -1524,6 +1308,115 @@ mod tests {
         let runner = looping_runner(10);
         let err = runner.invoke(&[], &[]).expect_err("fuel exhaustion");
         assert!(matches!(err, WasmBuildError::CallExport { .. }));
+    }
+
+    /// A table-function call plans as a `TableScan` of the provider it
+    /// returned, so the provider's table type is the only trace of the
+    /// declared volatility the SQL results cache can see. Anything not
+    /// declared `immutable` must plan as `Temporary`, which the cache never
+    /// stores.
+    #[tokio::test]
+    async fn wasm_table_udtf_scan_is_temporary_unless_immutable() {
+        use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let module = identity_wasm(&temp_dir);
+        for (volatility, expected) in [
+            (Volatility::Immutable, TableType::Base),
+            (Volatility::Stable, TableType::Temporary),
+            (Volatility::Volatile, TableType::Temporary),
+        ] {
+            let mut decl = wasm_identity_decl(&module);
+            decl.volatility = volatility;
+            let udtf = build_table_udtf(&decl, None).await.expect("builds");
+            let ctx = SessionContext::new();
+            ctx.register_udtf(&decl.name, udtf);
+            let plan = ctx
+                .state()
+                .create_logical_plan("SELECT value FROM wasm_identity()")
+                .await
+                .expect("plans");
+
+            let mut scan_types = Vec::new();
+            plan.apply(|node| {
+                if let LogicalPlan::TableScan(scan) = node {
+                    scan_types.push(scan.source.table_type());
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })
+            .expect("walks the plan");
+            assert_eq!(scan_types, [expected], "{volatility:?}");
+        }
+    }
+
+    async fn load_error(decl: &Function) -> String {
+        match crate::user_functions::build_function(decl).await {
+            Ok(_) => panic!("function '{}' must not load", decl.name),
+            Err(error) => error.to_string(),
+        }
+    }
+
+    /// The runtime never compiles. `params.source`, and every param that only
+    /// described compiling it, is a load error naming the param and the fix.
+    #[tokio::test]
+    async fn removed_compile_params_are_load_errors() {
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let module = identity_wasm(&temp_dir);
+
+        let mut source = wasm_identity_decl(&module);
+        source.params.remove(MODULE_PARAM);
+        source.params.insert(
+            "source".to_string(),
+            Value::String("./functions/score".to_string()),
+        );
+        assert_eq!(
+            load_error(&source).await,
+            "Failed to load function 'wasm_identity' (wasm): 'params.source' is no longer compiled by the runtime. Add a `build:` block and run `spice build`, then set 'params.module' to the file it writes. See: https://spiceai.org/docs/components/functions/wasm"
+        );
+
+        for param in ["language", "target", "artifact", "cache_dir"] {
+            let mut decl = wasm_identity_decl(&module);
+            decl.params
+                .insert(param.to_string(), Value::String("x".to_string()));
+            assert_eq!(
+                load_error(&decl).await,
+                format!(
+                    "Failed to load function 'wasm_identity' (wasm): 'params.{param}' only configured compiling 'params.source', which the runtime no longer does. Remove it, add a `build:` block and run `spice build`, then set 'params.module' to the file it writes. See: https://spiceai.org/docs/components/functions/wasm"
+                ),
+                "{param}"
+            );
+        }
+    }
+
+    /// `params.sha256` pins the module: a match loads, whatever its case, and
+    /// anything else is refused before Wasmtime compiles the bytes.
+    #[tokio::test]
+    async fn the_module_must_match_its_sha256_pin() {
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let module = identity_wasm(&temp_dir);
+        let actual = sha256_hex(&std::fs::read(&module).expect("read the module"));
+
+        let mut pinned = wasm_identity_decl(&module);
+        pinned.params.insert(
+            SHA256_PARAM.to_string(),
+            Value::String(actual.to_uppercase()),
+        );
+        build_table_udtf(&pinned, None)
+            .await
+            .expect("a matching pin loads");
+
+        let wrong = "0".repeat(64);
+        let mut mismatched = wasm_identity_decl(&module);
+        mismatched
+            .params
+            .insert(SHA256_PARAM.to_string(), Value::String(wrong.clone()));
+        assert_eq!(
+            load_error(&mismatched).await,
+            format!(
+                "Failed to load function 'wasm_identity' (wasm): the module '{}' has SHA-256 {actual}, but 'params.sha256' expects {wrong}. Rebuild it with `spice build`, or update the pin. See: https://spiceai.org/docs/components/functions/wasm",
+                module.display()
+            )
+        );
     }
 
     #[tokio::test]
@@ -1900,5 +1793,83 @@ mod tests {
             .downcast_ref::<Int64Array>()
             .expect("int64 values");
         assert_eq!(values.values(), &[1_i64, 2, 3]);
+    }
+
+    /// Builds a `MapArray` the way the Arrow IPC reader does — straight from `ArrayData`, so
+    /// neither of `MapArray::try_new`'s `entries` checks runs and a module's non-conforming
+    /// declaration survives the decode.
+    fn nullable_entries_map_batch() -> RecordBatch {
+        use arrow::array::{Array, ArrayData, MapArray, StringArray, StructArray};
+        use arrow::buffer::Buffer;
+        use arrow::datatypes::Fields;
+
+        let entry_fields: Fields = vec![
+            Field::new("key", DataType::Utf8, false),
+            Field::new("value", DataType::Utf8, true),
+        ]
+        .into();
+        let data_type = DataType::Map(
+            Arc::new(Field::new(
+                "entries",
+                DataType::Struct(entry_fields.clone()),
+                true,
+            )),
+            false,
+        );
+
+        let entries = StructArray::try_new(
+            entry_fields,
+            vec![
+                Arc::new(StringArray::from(vec!["k0"])) as ArrayRef,
+                Arc::new(StringArray::from(vec![Some("v0")])) as ArrayRef,
+            ],
+            None,
+        )
+        .expect("entries struct");
+
+        let builder = ArrayData::builder(data_type.clone())
+            .len(1)
+            .add_buffer(Buffer::from_slice_ref([0_i32, 1]))
+            .add_child_data(entries.to_data());
+        // SAFETY: the offsets, buffers and child data are well formed. Only the
+        // `entries` nullability declaration is what `ArrayData::validate` rejects,
+        // and reproducing it is the point of the fixture — the IPC reader builds
+        // such a map without either entries check.
+        let data = unsafe { builder.build_unchecked() };
+
+        RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new("m", data_type, true)])),
+            vec![Arc::new(MapArray::from(data)) as ArrayRef],
+        )
+        .expect("map batch")
+    }
+
+    fn ipc_stream(batch: &RecordBatch) -> Vec<u8> {
+        let mut buf = Vec::new();
+        {
+            let mut writer = StreamWriter::try_new(&mut buf, &batch.schema()).expect("ipc writer");
+            writer.write(batch).expect("write batch");
+            writer.finish().expect("finish stream");
+        }
+        buf
+    }
+
+    /// Regression test for #13495: a WASM module declaring a `MAP`'s `entries` nullable — which
+    /// the Arrow map layout forbids — is brought into line at the decode point. Left as declared,
+    /// `validate_schema` rejects the batch for a nullability difference it never explains, and
+    /// any kernel that rebuilds the column fails reporting nulls the column does not hold.
+    #[test]
+    fn a_nullable_entries_map_returned_by_a_module_is_decoded_and_accepted() {
+        let batch = nullable_entries_map_batch();
+        let declared = arrow_tools::map_entries::conforming_schema(batch.schema());
+
+        let decoded = decode_ipc("m_fn", &ipc_stream(&batch), Arc::clone(&declared))
+            .expect("a nullable entries declaration is relabelled, not refused");
+        let [decoded] = decoded.as_slice() else {
+            panic!("one batch in, one batch out");
+        };
+        assert_eq!(&decoded.schema(), &declared);
+        validate_schema("m_fn", decoded.schema().as_ref(), declared.as_ref())
+            .expect("the corrected batch matches the function's declared return schema");
     }
 }

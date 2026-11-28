@@ -54,6 +54,7 @@ use connector_gcs as _;
 use connector_git as _;
 use connector_github as _;
 use connector_glue as _;
+use connector_huggingface as _;
 use connector_postgres as _;
 use connector_scylladb as _;
 use connector_sftp as _;
@@ -68,12 +69,7 @@ use runtime::dataconnector::s3 as _;
 use runtime::dataconnector::spiceai as _;
 
 // Force linkage of all data accelerator modules
-#[cfg(not(windows))]
 use accelerator_cayenne as _;
-use accelerator_duckdb as _;
-use accelerator_postgres as _;
-use accelerator_sqlite as _;
-use accelerator_turso as _;
 #[expect(unused_imports)]
 use runtime::dataaccelerator::arrow as _;
 
@@ -214,53 +210,58 @@ pub fn collect_model_sources() -> Vec<ModelSourceSchema> {
     vec![
         ModelSourceSchema {
             name: "openai",
-            prefix: "openai",
+            prefix: ModelSource::OpenAi.short_name(),
             parameters: get_params_spec(&ModelSource::OpenAi),
         },
         ModelSourceSchema {
             name: "azure",
-            prefix: "azure",
+            prefix: ModelSource::Azure.short_name(),
             parameters: get_params_spec(&ModelSource::Azure),
         },
         ModelSourceSchema {
             name: "file",
-            prefix: "file",
+            prefix: ModelSource::File.short_name(),
             parameters: get_params_spec(&ModelSource::File),
         },
         ModelSourceSchema {
             name: "databricks",
-            prefix: "databricks",
+            prefix: ModelSource::Databricks.short_name(),
             parameters: get_params_spec(&ModelSource::Databricks),
         },
         ModelSourceSchema {
             name: "huggingface",
-            prefix: "huggingface",
+            prefix: ModelSource::HuggingFace.short_name(),
             parameters: get_params_spec(&ModelSource::HuggingFace),
         },
         ModelSourceSchema {
             name: "anthropic",
-            prefix: "anthropic",
+            prefix: ModelSource::Anthropic.short_name(),
             parameters: get_params_spec(&ModelSource::Anthropic),
         },
         ModelSourceSchema {
             name: "xai",
-            prefix: "xai",
+            prefix: ModelSource::Xai.short_name(),
             parameters: get_params_spec(&ModelSource::Xai),
         },
         ModelSourceSchema {
             name: "bedrock",
-            prefix: "bedrock",
+            prefix: ModelSource::Bedrock.short_name(),
             parameters: get_params_spec(&ModelSource::Bedrock),
         },
         ModelSourceSchema {
             name: "google",
-            prefix: "google",
+            prefix: ModelSource::Google.short_name(),
             parameters: get_params_spec(&ModelSource::Google),
         },
         ModelSourceSchema {
             name: "spiceai",
-            prefix: "spiceai",
+            prefix: ModelSource::SpiceAI.short_name(),
             parameters: get_params_spec(&ModelSource::SpiceAI),
+        },
+        ModelSourceSchema {
+            name: "typesafe",
+            prefix: ModelSource::TypeSafe.short_name(),
+            parameters: get_params_spec(&ModelSource::TypeSafe),
         },
     ]
 }
@@ -281,7 +282,14 @@ mod tests {
             .map(|c| c.name)
             .collect();
         assert!(!names.is_empty(), "no data connectors were collected");
-        for expected in ["dynamodb", "postgres", "clickhouse", "mysql", "graphql"] {
+        for expected in [
+            "dynamodb",
+            "postgres",
+            "clickhouse",
+            "mysql",
+            "graphql",
+            "hf",
+        ] {
             assert!(
                 names.iter().any(|n| n == expected),
                 "connector '{expected}' missing from the generated schema; collected: {names:?}"

@@ -47,7 +47,11 @@ mod tests {
         fn parameters(&self) -> Option<Value> {
             None
         }
-        async fn call(&self, _: &str) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
+        fn access(&self) -> ::tools::ToolAccess {
+            ::tools::ToolAccess::ReadOnly
+        }
+
+        async fn run(&self, _: &str) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
             Ok(Value::Null)
         }
     }
@@ -83,6 +87,23 @@ mod tests {
             Some(Arc::new(MockTool {
                 name: name.to_string(),
             }))
+        }
+
+        fn try_get(&self, name: &str) -> Option<Arc<dyn SpiceModelTool>> {
+            Some(Arc::new(MockTool {
+                name: name.to_string(),
+            }))
+        }
+
+        fn try_all(&self) -> Vec<Arc<dyn SpiceModelTool>> {
+            ["foo", "bar", "baz"]
+                .iter()
+                .map(|name| {
+                    Arc::new(MockTool {
+                        name: (*name).to_string(),
+                    }) as Arc<dyn SpiceModelTool>
+                })
+                .collect()
         }
     }
 

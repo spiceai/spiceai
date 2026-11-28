@@ -21,7 +21,9 @@ use async_trait::async_trait;
 use secrecy::{ExposeSecret, SecretString};
 use std::collections::HashMap;
 
-use crate::provider::{ListModels, ListModelsError, ListModelsResult, get_required_param};
+use crate::provider::{
+    ListModels, ListModelsResult, classify_openai_compatible_error, get_required_param,
+};
 
 const PROVIDER_NAME: &str = "xAI";
 const API_BASE: &str = "https://api.x.ai/v1";
@@ -47,20 +49,23 @@ impl XaiModelLister {
             .with_api_base(&api_base);
 
         Ok(Self {
-            client: Client::with_config(config),
+            client: crate::provider::lister_client(config, PROVIDER_NAME)?,
         })
     }
 
     /// Creates a new model lister with explicit credentials.
-    #[must_use]
-    pub fn new(api_key: &SecretString, api_base: Option<&str>) -> Self {
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the HTTP client cannot be built.
+    pub fn new(api_key: &SecretString, api_base: Option<&str>) -> ListModelsResult<Self> {
         let config = OpenAIConfig::default()
             .with_api_key(api_key.expose_secret())
             .with_api_base(api_base.unwrap_or(API_BASE));
 
-        Self {
-            client: Client::with_config(config),
-        }
+        Ok(Self {
+            client: crate::provider::lister_client(config, PROVIDER_NAME)?,
+        })
     }
 }
 
@@ -71,23 +76,12 @@ impl ListModels for XaiModelLister {
     }
 
     async fn list_models(&self) -> ListModelsResult<Vec<String>> {
-        let response = self.client.models().list().await.map_err(|e| {
-            let message = e.to_string();
-            if message.contains("401") || message.contains("Unauthorized") {
-                ListModelsError::InvalidCredentials {
-                    provider: PROVIDER_NAME.to_string(),
-                }
-            } else if message.contains("429") || message.contains("rate") {
-                ListModelsError::RateLimited {
-                    provider: PROVIDER_NAME.to_string(),
-                }
-            } else {
-                ListModelsError::NetworkError {
-                    provider: PROVIDER_NAME.to_string(),
-                    message,
-                }
-            }
-        })?;
+        let response = self
+            .client
+            .models()
+            .list()
+            .await
+            .map_err(|e| classify_openai_compatible_error(&e, PROVIDER_NAME))?;
 
         Ok(response.data.into_iter().map(|m| m.id).collect())
     }
@@ -96,6 +90,8 @@ impl ListModels for XaiModelLister {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::provider::ListModelsError;
+    use async_openai::config::Config;
 
     #[test]
     fn test_from_params_missing_key() {
@@ -111,7 +107,20 @@ mod tests {
     fn test_from_params_with_key() {
         let mut params = HashMap::new();
         params.insert("xai_api_key".to_string(), SecretString::from("test-key"));
-        let result = XaiModelLister::from_params(&params);
-        result.expect("should succeed");
+        let lister = XaiModelLister::from_params(&params).expect("should succeed");
+        let config = lister.client.config();
+        assert_eq!(config.api_base(), "https://api.x.ai/v1");
+        assert_eq!(config.api_key().expose_secret(), "test-key");
+
+        // An explicit base replaces the default host.
+        params.insert(
+            "xai_api_base".to_string(),
+            SecretString::from("https://xai.example.com/v1"),
+        );
+        let lister =
+            XaiModelLister::from_params(&params).expect("should succeed with a custom base");
+        let config = lister.client.config();
+        assert_eq!(config.api_base(), "https://xai.example.com/v1");
+        assert_eq!(config.api_key().expose_secret(), "test-key");
     }
 }

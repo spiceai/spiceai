@@ -20,6 +20,7 @@ limitations under the License.
 //! PUBLICATION` is not allowed on replication connections and the slot state
 //! queries live in normal catalog tables.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 use snafu::ResultExt;
@@ -182,6 +183,11 @@ pub struct SharedMemberSetup {
     /// `GENERATED` columns of this member's table — see
     /// [`SlotInfo::generated_columns`].
     pub generated_columns: Vec<String>,
+    /// Each column's Postgres type OID as the catalog reports it now, the type
+    /// the dataset's registered schema was inferred from. It is the baseline a
+    /// pgoutput `Relation` message is diffed against: the first `Relation` the
+    /// stream sends can already describe a type changed since registration.
+    pub column_type_oids: HashMap<String, u32>,
     /// Every table in the shared publication as `(schema, table)`, read after
     /// this member was added. On a resuming slot this is the set of tables
     /// whose changes the slot is still accumulating, whether or not a dataset
@@ -242,8 +248,10 @@ pub async fn setup_shared_member(
             let (client, conn_task) = connect_setup(params).await?;
             let outcome = async {
                 validate_replica_identity(&client, schema_name, table_name).await?;
-                let generated_columns =
-                    fetch_generated_columns(&client, schema_name, table_name).await?;
+                let SourceColumns {
+                    generated_columns,
+                    column_type_oids,
+                } = fetch_source_columns(&client, schema_name, table_name).await?;
                 let table_added =
                     ensure_publication(&client, &params.publication_name, schema_name, table_name)
                         .await?;
@@ -269,6 +277,7 @@ pub async fn setup_shared_member(
                     slot,
                     table_added,
                     generated_columns,
+                    column_type_oids,
                     publication_tables,
                     slot_restart_lsn,
                     current_wal_lsn,
@@ -348,35 +357,54 @@ async fn do_setup(
     history: &HistoryLatch,
 ) -> Result<SlotInfo> {
     validate_replica_identity(client, schema_name, table_name).await?;
-    let generated_columns = fetch_generated_columns(client, schema_name, table_name).await?;
+    let generated_columns = fetch_source_columns(client, schema_name, table_name)
+        .await?
+        .generated_columns;
     ensure_publication(client, &params.publication_name, schema_name, table_name).await?;
     let mut slot = ensure_slot(client, params, history).await?;
     slot.generated_columns = generated_columns;
     Ok(slot)
 }
 
-/// List the table's `GENERATED` columns (`pg_attribute.attgenerated`).
-/// Postgres omits these from pgoutput `Relation` messages, so the WAL path
-/// needs to know which dataset columns to expect to be absent.
-async fn fetch_generated_columns(
+/// What the source catalog (`pg_attribute`) says about the table's columns.
+struct SourceColumns {
+    /// The `GENERATED` columns. Postgres omits these from pgoutput `Relation`
+    /// messages, so the WAL path needs to know which dataset columns to expect
+    /// to be absent.
+    generated_columns: Vec<String>,
+    /// Each column's type OID.
+    column_type_oids: HashMap<String, u32>,
+}
+
+async fn fetch_source_columns(
     client: &tokio_postgres::Client,
     schema_name: &str,
     table_name: &str,
-) -> Result<Vec<String>> {
+) -> Result<SourceColumns> {
     let rows = client
         .query(
-            "SELECT a.attname \
+            "SELECT a.attname, a.atttypid, a.attgenerated::text <> '' \
              FROM pg_attribute a \
              JOIN pg_class c ON c.oid = a.attrelid \
              JOIN pg_namespace n ON n.oid = c.relnamespace \
              WHERE n.nspname = $1 AND c.relname = $2 \
-               AND a.attnum > 0 AND NOT a.attisdropped \
-               AND a.attgenerated::text <> ''",
+               AND a.attnum > 0 AND NOT a.attisdropped",
             &[&schema_name, &table_name],
         )
         .await
         .context(SetupExecSnafu)?;
-    Ok(rows.iter().map(|r| r.get::<_, String>(0)).collect())
+    let mut columns = SourceColumns {
+        generated_columns: Vec::new(),
+        column_type_oids: HashMap::with_capacity(rows.len()),
+    };
+    for row in &rows {
+        let name: String = row.get(0);
+        if row.get::<_, bool>(2) {
+            columns.generated_columns.push(name.clone());
+        }
+        columns.column_type_oids.insert(name, row.get(1));
+    }
+    Ok(columns)
 }
 
 /// Look up the named slot, creating it if absent. See [`setup_slot_and_publication`]
@@ -983,15 +1011,8 @@ async fn ensure_publication(
         ensure_publish_via_partition_root(client, publication_name).await?;
 
         // Verify the publication includes our table; if not, add it.
-        let has_table: bool = client
-            .query_one(
-                "SELECT EXISTS(SELECT 1 FROM pg_publication_tables \
-                 WHERE pubname = $1 AND schemaname = $2 AND tablename = $3)",
-                &[&publication_name, &schema_name, &table_name],
-            )
-            .await
-            .context(SetupExecSnafu)?
-            .get(0);
+        let has_table =
+            publication_has_table(client, publication_name, schema_name, table_name).await?;
         if !has_table {
             let stmt = format!(
                 "ALTER PUBLICATION {pub} ADD TABLE {schema}.{table}",
@@ -1021,11 +1042,16 @@ async fn ensure_publication(
     );
     // In multi-replica deployments two replicas can both observe `exists =
     // false` and race into `CREATE PUBLICATION`. The loser gets SQLSTATE
-    // 42710 (`duplicate_object`) — but on a *shared* publication the winner
-    // may have created it for a different table, so losing the race does NOT
-    // imply our table is a member. Enforce membership explicitly with a
-    // follow-up ADD TABLE (itself 42710-tolerant for the same-table race).
-    if ignore_duplicate_object(client.simple_query(&stmt).await)?.is_none() {
+    // 42710 (`duplicate_object`) when the winner committed before it looked,
+    // or 23505 on `pg_publication_pubname_index` when both were inserting the
+    // catalog row at once — see [`ignore_existing_publication`]. Either way, on
+    // a *shared* publication the winner may have created it for a different
+    // table, so losing the race does NOT imply our table is a member. Enforce
+    // membership explicitly with a follow-up ADD TABLE (itself 42710-tolerant
+    // for the same-table race). The winner may also have created it without
+    // `publish_via_partition_root`, so repair that as the `exists` branch does.
+    if ignore_existing_publication(client.simple_query(&stmt).await)?.is_none() {
+        ensure_publish_via_partition_root(client, publication_name).await?;
         let add = format!(
             "ALTER PUBLICATION {pub} ADD TABLE {schema}.{table}",
             pub = quote_ident(publication_name),
@@ -1048,19 +1074,16 @@ async fn ensure_publication(
 /// failing setup: leaving `publish_via_partition_root` off is only a problem
 /// for partitioned source tables, so a non-owner with regular tables keeps
 /// working exactly as before.
+///
+/// Two replicas can both find the option off and run the `ALTER` at once. The
+/// one that loses fails with `tuple concurrently updated` (SQLSTATE XX000)
+/// rather than waiting and succeeding; it re-reads the option and accepts the
+/// other replica's update only when the option is now set.
 async fn ensure_publish_via_partition_root(
     client: &tokio_postgres::Client,
     publication_name: &str,
 ) -> Result<()> {
-    let via_root: bool = client
-        .query_one(
-            "SELECT pubviaroot FROM pg_publication WHERE pubname = $1",
-            &[&publication_name],
-        )
-        .await
-        .context(SetupExecSnafu)?
-        .get(0);
-    if via_root {
+    if publishes_via_partition_root(client, publication_name).await? {
         return Ok(());
     }
 
@@ -1085,8 +1108,40 @@ async fn ensure_publish_via_partition_root(
             );
             Ok(())
         }
+        Err(e)
+            if is_concurrent_catalog_update(&e)
+                && publishes_via_partition_root(client, publication_name).await? =>
+        {
+            Ok(())
+        }
         Err(e) => Err(e).context(SetupExecSnafu),
     }
+}
+
+/// Whether `publication_name` publishes partitioned-table changes under the
+/// root relation (`pg_publication.pubviaroot`).
+async fn publishes_via_partition_root(
+    client: &tokio_postgres::Client,
+    publication_name: &str,
+) -> Result<bool> {
+    Ok(client
+        .query_one(
+            "SELECT pubviaroot FROM pg_publication WHERE pubname = $1",
+            &[&publication_name],
+        )
+        .await
+        .context(SetupExecSnafu)?
+        .get(0))
+}
+
+/// Whether `e` is the error a catalog update gets when a concurrent transaction
+/// updated the same catalog row first: SQLSTATE XX000 (`internal_error`), which
+/// `PostgreSQL` raises for many unrelated faults, so the message is matched too.
+fn is_concurrent_catalog_update(e: &tokio_postgres::Error) -> bool {
+    e.as_db_error().is_some_and(|db| {
+        db.code() == &tokio_postgres::error::SqlState::INTERNAL_ERROR
+            && db.message() == "tuple concurrently updated"
+    })
 }
 
 /// Every table in a publication, as `(schema, table)`. An absent publication
@@ -1108,41 +1163,127 @@ async fn list_publication_tables(
         .collect())
 }
 
+/// Whether `publication_name` publishes `schema_name.table_name`, however it
+/// includes it — named, `FOR ALL TABLES`, or `FOR TABLES IN SCHEMA`.
+async fn publication_has_table(
+    client: &tokio_postgres::Client,
+    publication_name: &str,
+    schema_name: &str,
+    table_name: &str,
+) -> Result<bool> {
+    Ok(client
+        .query_one(
+            "SELECT EXISTS(SELECT 1 FROM pg_publication_tables \
+             WHERE pubname = $1 AND schemaname = $2 AND tablename = $3)",
+            &[&publication_name, &schema_name, &table_name],
+        )
+        .await
+        .context(SetupExecSnafu)?
+        .get(0))
+}
+
+/// What [`remove_table_from_publication`] left the table as.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PublicationRemoval {
+    /// The table is not in the publication (or the publication is gone).
+    Removed,
+    /// The publication includes the table through `FOR ALL TABLES` or
+    /// `FOR TABLES IN SCHEMA`, which `ALTER PUBLICATION ... DROP TABLE` cannot
+    /// undo, so its changes keep streaming on the slot.
+    StillPublished,
+}
+
 /// Best-effort removal of a table from a (shared) publication. Used when a
 /// member detaches while its initial snapshot is still running: tearing the
 /// table out of the publication forces any future rejoin — in-process or after
 /// a restart — back through the ADD TABLE + fresh-snapshot path, instead of
-/// resuming over an accelerator that is missing base rows.
+/// resuming over an accelerator that is missing base rows. Also used to retire
+/// a published table no dataset ever subscribed to.
 ///
-/// "Already absent" outcomes (publication or membership gone) are success.
+/// "Already absent" outcomes (publication or membership gone) are
+/// [`PublicationRemoval::Removed`]. A table the publication includes without
+/// naming it is [`PublicationRemoval::StillPublished`]: Postgres refuses the
+/// `DROP TABLE` for a `FOR ALL TABLES` publication (55000), and answers a
+/// schema publication's with the same 42704 it gives a table that is truly
+/// absent — so membership is read back rather than inferred from the error.
 pub async fn remove_table_from_publication(
     params: &ReplicationParams,
     schema_name: &str,
     table_name: &str,
-) -> Result<()> {
+) -> Result<PublicationRemoval> {
     let (client, conn_task) = connect_setup(params).await?;
-    let stmt = format!(
-        "ALTER PUBLICATION {pub} DROP TABLE {schema}.{table}",
-        pub = quote_ident(&params.publication_name),
-        schema = quote_ident(schema_name),
-        table = quote_ident(table_name),
-    );
-    let outcome = match client.simple_query(&stmt).await {
-        Ok(_) => Ok(()),
-        // 42704 undefined_object: table is not a member; 42P01 undefined_table:
-        // the publication (or table) no longer exists. Both mean the desired
-        // state — "table not published" — already holds.
-        Err(e)
-            if e.as_db_error()
-                .is_some_and(|db| matches!(db.code().code(), "42704" | "42P01")) =>
-        {
-            Ok(())
+    let outcome = async {
+        let publishes_all_tables = client
+            .query_opt(
+                "SELECT puballtables FROM pg_publication WHERE pubname = $1",
+                &[&params.publication_name],
+            )
+            .await
+            .context(SetupExecSnafu)?
+            .is_some_and(|row| row.get::<_, bool>(0));
+        if publishes_all_tables {
+            return Ok(PublicationRemoval::StillPublished);
         }
-        Err(e) => Err(e).context(SetupExecSnafu),
-    };
+        let stmt = format!(
+            "ALTER PUBLICATION {pub} DROP TABLE {schema}.{table}",
+            pub = quote_ident(&params.publication_name),
+            schema = quote_ident(schema_name),
+            table = quote_ident(table_name),
+        );
+        match client.simple_query(&stmt).await {
+            Ok(_) => {}
+            // 42704 undefined_object: table is not a named member; 42P01
+            // undefined_table: the publication (or table) no longer exists.
+            // Whether it is still published is read back below.
+            Err(e)
+                if e.as_db_error()
+                    .is_some_and(|db| matches!(db.code().code(), "42704" | "42P01")) => {}
+            Err(e) => return Err(e).context(SetupExecSnafu),
+        }
+        let still_published =
+            publication_has_table(&client, &params.publication_name, schema_name, table_name)
+                .await?;
+        Ok(if still_published {
+            PublicationRemoval::StillPublished
+        } else {
+            PublicationRemoval::Removed
+        })
+    }
+    .await;
     drop(client);
     let _ = conn_task.await;
     outcome
+}
+
+/// The unique index on `pg_publication.pubname`. A `CREATE PUBLICATION` that
+/// loses a race to a concurrent one for the same name fails on this index.
+const PUBLICATION_NAME_INDEX: &str = "pg_publication_pubname_index";
+
+/// Like [`ignore_duplicate_object`], for `CREATE PUBLICATION`: `Ok(None)` when
+/// the publication already exists, however `PostgreSQL` reports it.
+///
+/// A name that exists by the time the statement looks for it is SQLSTATE
+/// 42710. A name a concurrent transaction is inserting at the same moment is
+/// caught by the catalog's unique index instead: the statement waits for that
+/// transaction and, once it commits, fails with SQLSTATE 23505 (`unique_violation`)
+/// on [`PUBLICATION_NAME_INDEX`]. The publication exists in both cases. Any
+/// other unique violation is still an error.
+fn ignore_existing_publication<T>(
+    res: std::result::Result<T, tokio_postgres::Error>,
+) -> Result<Option<T>> {
+    match res {
+        Err(e) if is_publication_name_race(&e) => Ok(None),
+        res => ignore_duplicate_object(res),
+    }
+}
+
+/// Whether `e` is the unique violation a `CREATE PUBLICATION` gets when it
+/// loses a race to a concurrent one for the same name.
+fn is_publication_name_race(e: &tokio_postgres::Error) -> bool {
+    e.as_db_error().is_some_and(|db| {
+        db.code() == &tokio_postgres::error::SqlState::UNIQUE_VIOLATION
+            && db.constraint() == Some(PUBLICATION_NAME_INDEX)
+    })
 }
 
 /// Treats a `duplicate_object` SQLSTATE (42710) as success — some replica beat

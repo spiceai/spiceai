@@ -17,9 +17,15 @@ limitations under the License.
 #![allow(clippy::missing_errors_doc)]
 #![recursion_limit = "256"]
 
+// Windows users run `spiced` under WSL or in Docker, and the Windows `spice` CLI
+// connects to it.
+#[cfg(windows)]
+compile_error!(
+    "spiced does not build for native Windows. Run it under WSL or in Docker. See: https://spiceai.org/docs/installation"
+);
+
 use std::collections::HashMap;
 use std::env;
-use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -27,11 +33,10 @@ use std::time::Duration;
 use tokio::sync::SetOnce;
 
 use app::spicepod::component::runtime::{
-    ClientAuthMode as SpicepodClientAuthMode, Runtime as SpicepodRuntime, TelemetryConfig,
+    OtelExporterConfig, OtelSignal, Runtime as SpicepodRuntime, TelemetryConfig,
     validate_metric_prefix,
 };
 use app::{App, AppBuilder};
-use clap::{ArgAction, Parser, ValueEnum};
 // Force-linkage for connectors that self-register via `register_data_connector!` (the linkme
 // distributed slice). A crate contributes its slice entry only when it is actually linked, and a
 // plain Cargo dependency is not enough -- the linker drops the unreferenced static -- so every
@@ -51,7 +56,7 @@ use connector_databricks as _;
 use connector_delta_lake as _;
 #[cfg(feature = "dremio")]
 use connector_dremio as _;
-#[cfg(feature = "duckdb")]
+#[cfg(feature = "adbc")]
 use connector_duckdb as _;
 use connector_ducklake as _;
 #[cfg(feature = "dynamodb")]
@@ -67,6 +72,7 @@ use connector_git as _;
 use connector_github as _;
 use connector_glue as _;
 use connector_graphql as _;
+use connector_huggingface as _;
 #[cfg(feature = "imap")]
 use connector_imap as _;
 #[cfg(feature = "kafka")]
@@ -100,27 +106,19 @@ use connector_spark as _;
 
 // Same force-linkage for accelerator engines, which self-register via
 // `register_data_accelerator!` into a linkme slice of their own.
-#[cfg(not(windows))]
 use accelerator_cayenne as _;
-#[cfg(feature = "duckdb")]
-use accelerator_duckdb as _;
-#[cfg(feature = "postgres-accel")]
-use accelerator_postgres as _;
-#[cfg(feature = "sqlite")]
-use accelerator_sqlite as _;
-#[cfg(feature = "turso")]
-use accelerator_turso as _;
 use connector_spiceai as _;
+// The llama.cpp engine registers itself for GGUF models through `llms::register_local_chat_engine!`.
+#[cfg(feature = "llamacpp")]
+use llms_llamacpp as _;
 use opentelemetry::{KeyValue, global};
 use opentelemetry_sdk::Resource;
 use opentelemetry_sdk::metrics::SdkMeterProvider;
 use opentelemetry_sdk::metrics::periodic_reader_with_async_runtime::PeriodicReader;
 use otel_arrow::OtelArrowExporter;
 use podswatcher::PodsWatcher;
-use repl::ReplConfig;
 use runtime::cluster::ResolvedClusterConfig;
-use runtime::config::ClusterRole;
-use runtime::config::Config as RuntimeConfig;
+use runtime::config::{ClusterRole, Role};
 use runtime::datafusion::DataFusion;
 use runtime::spice_metrics;
 use runtime::{Runtime, auth::EndpointAuth, extension::ExtensionFactory};
@@ -134,7 +132,7 @@ use tokio::runtime::Handle;
 use tokio_util::sync::CancellationToken;
 #[cfg(feature = "tpc-extension")]
 use tpc_extension::TpcExtensionFactory;
-use util::in_tracing_context;
+use util::{in_tracing_context, in_tracing_context_async};
 use yaml::Value;
 
 #[cfg(feature = "anonymous_telemetry")]
@@ -142,15 +140,19 @@ const TELEMETRY_DISABLED_SETTING_IGNORED_MESSAGE: &str = "Usage telemetry is ano
 
 mod cloud_connect;
 pub use cloud_connect::{
-    BootstrapEnrollmentError, bootstrap_enrollment as cloud_connect_bootstrap,
+    BootstrapEnrollmentError, StateDirectoryError, bootstrap_enrollment as cloud_connect_bootstrap,
+    prepare_state_directory as cloud_connect_prepare_state,
 };
 mod connection_report;
 pub mod crash_handler;
 mod log_capture;
+pub mod open_file_limit;
 mod runtime_lock;
 pub use runtime_lock::{InstanceClaim, claim_instance_directory};
+pub use spiced_args::{Args, ClientAuthMode, EnrollmentKeyArg, try_parse_from as try_parse_args};
 #[path = "tracing.rs"]
 mod spiced_tracing;
+pub use spiced_tracing::otel_logs;
 mod tls;
 
 /// Registers the connector *aliases* — secondary names that reuse an existing connector's
@@ -194,6 +196,9 @@ pub enum Error {
     #[snafu(display("Unable to start Spice Runtime servers: {source}"))]
     UnableToStartServers { source: Box<runtime::Error> },
 
+    #[snafu(display("{source}"))]
+    StateLocationRefused { source: Box<runtime::Error> },
+
     #[snafu(display("Failed to load dataset: {source}"))]
     UnableToLoadDataset { source: Box<runtime::Error> },
 
@@ -215,6 +220,14 @@ pub enum Error {
 
     #[snafu(display("Unable to configure TLS: {source}"))]
     UnableToInitializeTls { source: Box<dyn std::error::Error> },
+
+    #[snafu(display("{source}"))]
+    UnableToConfigureAuth { source: runtime::auth::Error },
+
+    #[snafu(display(
+        "Both `runtime.allowed_hosts` and the deprecated `runtime.mcp.allowed_hosts` are set. Remove `runtime.mcp.allowed_hosts`; `runtime.allowed_hosts` applies to `/v1/mcp` as well. See https://spiceai.org/docs/reference/spicepod/runtime#allowed_hosts"
+    ))]
+    BothAllowedHostsSet,
 
     #[snafu(display("Unable to initialize tracing: {source}"))]
     UnableToInitializeTracing {
@@ -249,246 +262,6 @@ pub enum Error {
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
-
-/// Clap mirror of [`SpicepodClientAuthMode`]. Defined here so we can
-/// derive `ValueEnum` for the `--tls-client-auth-mode` CLI flag
-/// without pulling clap into the `spicepod` crate. The two enums
-/// are trivially convertible via [`ClientAuthMode::into_spicepod`]
-/// and [`ClientAuthMode::from_spicepod`].
-#[derive(ValueEnum, Debug, Copy, Clone, PartialEq, Eq, Default)]
-#[clap(rename_all = "snake_case")]
-pub enum ClientAuthMode {
-    /// No client-cert authentication. The server runs
-    /// `with_no_client_auth()` at the rustls layer and never sends a
-    /// `CertificateRequest`. This is the out-of-the-box default.
-    #[default]
-    None,
-    /// Request but do not require a client cert. The server sends a
-    /// `CertificateRequest`; presented certs must be signed by the
-    /// configured client CA, but no-cert handshakes are admitted.
-    /// Useful for migration windows and audit-only deployments.
-    Request,
-    /// Require every connection to present a valid X.509 client cert
-    /// signed by the configured client CA.
-    Required,
-}
-
-impl ClientAuthMode {
-    #[must_use]
-    pub fn into_spicepod(self) -> SpicepodClientAuthMode {
-        match self {
-            ClientAuthMode::None => SpicepodClientAuthMode::None,
-            ClientAuthMode::Request => SpicepodClientAuthMode::Request,
-            ClientAuthMode::Required => SpicepodClientAuthMode::Required,
-        }
-    }
-
-    #[must_use]
-    pub fn from_spicepod(value: SpicepodClientAuthMode) -> Self {
-        match value {
-            SpicepodClientAuthMode::None => ClientAuthMode::None,
-            SpicepodClientAuthMode::Request => ClientAuthMode::Request,
-            SpicepodClientAuthMode::Required => ClientAuthMode::Required,
-        }
-    }
-}
-
-#[derive(Parser, Debug)]
-#[clap(about = "Spice.ai OSS Runtime")]
-#[clap(rename_all = "kebab-case")]
-#[expect(clippy::struct_excessive_bools)]
-pub struct Args {
-    /// Enable Prometheus metrics. (disabled by default)
-    #[arg(long, value_name = "BIND_ADDRESS", help_heading = "Metrics")]
-    pub metrics: Option<SocketAddr>,
-
-    /// Deprecated OpenTelemetry bind address (no effect).
-    #[arg(
-        long = "open_telemetry",
-        value_name = "OPEN_TELEMETRY_BIND_ADDRESS",
-        default_value = "127.0.0.1:50052",
-        action
-    )]
-    pub open_telemetry_bind_address: SocketAddr,
-
-    /// Print the version and exit.
-    #[arg(long)]
-    pub version: bool,
-
-    /// All runtime related arguments
-    #[clap(flatten)]
-    pub runtime: RuntimeConfig,
-
-    /// Starts a SQL REPL to interactively query against the runtime's Flight endpoint.
-    #[arg(long, help_heading = "SQL REPL")]
-    pub repl: bool,
-
-    #[clap(flatten)]
-    pub repl_config: ReplConfig,
-
-    /// Enable TLS for the runtime.
-    #[arg(long, default_value_t = false, action = ArgAction::Set)]
-    pub tls_enabled: bool,
-
-    /// The TLS PEM-encoded certificate.
-    #[arg(long, value_name = "-----BEGIN CERTIFICATE-----...")]
-    pub tls_certificate: Option<String>,
-
-    /// Path to the TLS PEM-encoded certificate file.
-    #[arg(long, value_name = "cert.pem")]
-    pub tls_certificate_file: Option<String>,
-
-    /// The TLS PEM-encoded private key.
-    #[arg(long, value_name = "-----BEGIN PRIVATE KEY-----...")]
-    pub tls_key: Option<String>,
-
-    /// Path to the TLS PEM-encoded private key file.
-    #[arg(long, value_name = "key.pem")]
-    pub tls_key_file: Option<String>,
-
-    /// Path to a PEM-encoded CA bundle used to verify client certificates
-    /// when `--tls-client-auth-mode request` or `required` (or the
-    /// equivalent spicepod `runtime.tls.client_auth_mode`) is set.
-    /// Eligible for hot-reload via the same watcher that picks up
-    /// server cert / key rotations.
-    #[arg(long, value_name = "client-ca.pem")]
-    pub tls_client_auth_ca_file: Option<String>,
-
-    /// Inline PEM-encoded CA bundle used to verify client certificates.
-    /// Mutually exclusive with `--tls-client-auth-ca-file`. Inline material
-    /// is not hot-reloaded.
-    #[arg(long, value_name = "-----BEGIN CERTIFICATE-----...")]
-    pub tls_client_auth_ca: Option<String>,
-
-    /// How the runtime treats client certificates on the public TLS
-    /// endpoints. `none` disables client-cert authentication (default).
-    /// `request` sends `CertificateRequest` but accepts no-cert
-    /// handshakes; presented certs must be signed by the client CA.
-    /// `required` enables strict mTLS — the server demands a valid
-    /// cert signed by `--tls-client-auth-ca` / `--tls-client-auth-ca-file`.
-    #[arg(long, value_enum)]
-    pub tls_client_auth_mode: Option<ClientAuthMode>,
-
-    /// Enable anonymous telemetry collection. In Open Source builds that include anonymous telemetry,
-    /// `false` is ignored; build without the `anonymous_telemetry` feature to remove anonymous usage telemetry.
-    #[arg(long)]
-    pub telemetry_enabled: Option<bool>,
-
-    /// Enable pods watcher (disabled by default).
-    #[arg(long, default_value_t = false, action = ArgAction::SetTrue)]
-    pub pods_watcher_enabled: bool,
-
-    /// One-time Spice Cloud enrollment key (`spice-enroll-…`) for Cloud
-    /// Connect. When set, spiced enrolls this instance with Spice Cloud
-    /// BEFORE the runtime is built or any listener binds — the process
-    /// stays unready until the enrolled identity is durable on disk — then
-    /// discards the key and starts normally. If a valid identity already
-    /// exists in this instance's `.spice` directory, it wins and the key is
-    /// NOT redeemed. Without this flag, an existing identity alone
-    /// reconnects the instance; a `spiced` with no identity never connects
-    /// to the cloud. The value is visible to same-host process listings for
-    /// the full lifetime of the enrollment process (the operating system retains
-    /// its original argv even after this field is dropped); it is single-use,
-    /// short-lived, and never written by spiced to any file. Container and
-    /// pod deployments should be recreated without this flag immediately
-    /// after the runtime becomes ready.
-    #[arg(
-        long,
-        value_name = "ENROLLMENT_KEY",
-        conflicts_with = "repl",
-        help_heading = "Spice Cloud Connect"
-    )]
-    pub token: Option<EnrollmentKeyArg>,
-
-    /// Optional host-location label recorded on the instance at enrollment
-    /// (for example `us-west-2` or `on-prem-syd`): 2-64 lowercase letters,
-    /// digits, or hyphens. Only meaningful with `--token`; omitting it
-    /// leaves any previously recorded region unchanged.
-    #[arg(
-        long,
-        value_name = "REGION",
-        requires = "token",
-        help_heading = "Spice Cloud Connect"
-    )]
-    pub region: Option<String>,
-
-    #[arg(short, long, action = ArgAction::Count)]
-    pub verbose: u8,
-
-    /// Enable very verbose logging. In conjunction with `verbose` can be set via -vv or --very-verbose.
-    #[arg(long)]
-    pub very_verbose: bool,
-
-    /// Path to the Spicepod directory or file. Supports local paths and remote URLs (i.e. `s3://my_bucket/spicepod.yaml`)
-    ///
-    /// When specified, the behavior to automatically reload changes to the Spicepod is disabled.
-    #[arg(value_name = "PATH")]
-    pub spicepod: Option<PathBuf>,
-
-    /// Overrides for the runtime configuration (--set-runtime key1.subkey=value1)
-    #[arg(long, action = ArgAction::Append, value_parser = parse_set_string)]
-    pub set_runtime: Vec<(String, String)>,
-
-    /// How many CPUs the runtime should behave as though it has, as a
-    /// Kubernetes CPU quantity (`4`, `3.5`, `3500m`). `auto` (the default)
-    /// detects it from the cgroup CPU limit, a bounded multiple of the pod's
-    /// `requests.cpu`, or the host. `all` uses every available core regardless
-    /// of the request, still respecting a CPU limit. Takes precedence over
-    /// `SPICE_CPU_CORES` and `runtime.cpu.cores`.
-    #[arg(long, value_name = "CORES")]
-    pub cpu_cores: Option<String>,
-
-    /// Write the console log to bounded, rotating files in this directory
-    /// instead of relying on the supervisor to store it.
-    ///
-    /// Set by `spice cloud service install` on a supervisor that owns no log
-    /// store of its own — launchd writes whatever a job prints to the files its
-    /// definition names and never bounds them, so the runtime bounds its own
-    /// output instead. The policy is fixed
-    /// (`runtime_cloud_connect::service_log`) because `spice cloud service
-    /// logs` reads these files back against the same constants.
-    ///
-    /// Hidden: this is the service installer's interface to the runtime, not an
-    /// operator's. `spice cloud logs` is how the files are read.
-    #[arg(long, value_name = "PATH", hide = true)]
-    pub service_log_dir: Option<PathBuf>,
-
-    #[arg(skip)]
-    pub open_telemetry_deprecated: bool,
-}
-
-/// The raw `--token` argument: an unvalidated enrollment-key candidate.
-///
-/// Deliberately accepts any string at parse time (`FromStr` is infallible)
-/// so clap never rejects — and therefore never **echoes** — a malformed
-/// secret in its own error output. Validation happens in the Cloud Connect
-/// bootstrap through the canonical `spice-enroll-` parser, whose errors
-/// never reproduce the value. `Debug` is redacted so the key cannot leak
-/// through argument logging, error chains, traces, or panic reports.
-#[derive(Clone)]
-pub struct EnrollmentKeyArg(zeroize::Zeroizing<String>);
-
-impl EnrollmentKeyArg {
-    /// The raw candidate value, handed only to the canonical parser.
-    #[must_use]
-    pub fn expose_secret(&self) -> &str {
-        &self.0
-    }
-}
-
-impl std::str::FromStr for EnrollmentKeyArg {
-    type Err = std::convert::Infallible;
-
-    fn from_str(raw: &str) -> Result<Self, Self::Err> {
-        Ok(Self(zeroize::Zeroizing::new(raw.to_string())))
-    }
-}
-
-impl std::fmt::Debug for EnrollmentKeyArg {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "EnrollmentKeyArg([REDACTED])")
-    }
-}
 
 /// Spawn a tokio task that listens for `SIGHUP` and asks the
 /// process-wide [`runtime_tls::TlsControl`] to reload every TLS
@@ -582,8 +355,8 @@ fn spawn_cpu_share_drift_task() {
 /// same way a local spicepod's does.
 pub struct AppBundle {
     pub app: Option<Arc<App>>,
-    /// Why the local `spicepod.yaml` did not load, in pods-watcher mode where
-    /// that is not fatal.
+    /// Why the local `spicepod.yaml` did not load, in pods-watcher mode on an
+    /// instance with a Cloud Connect identity, where that is not fatal.
     spicepod_load_error: Option<app::Error>,
     /// The spicepod the app was loaded from, when it came from the cloud-managed
     /// file. `None` means the runtime is serving something a deployment did not
@@ -620,11 +393,14 @@ pub fn install_cpu_budget(args: &Args, app: Option<&App>) -> Result<(), cpu_budg
         .and_then(|cpu| cpu.cores.as_ref())
         .map(ToString::to_string);
     let env_cores = cpu_budget::CpuConfig::env_cores();
-    let config = cpu_budget::CpuConfig::from_sources(
+    let mut config = cpu_budget::CpuConfig::from_sources(
         args.cpu_cores.as_deref(),
         env_cores.as_deref(),
         spicepod_cores.as_deref(),
     );
+    if args.runtime.cluster.effective_role() == Role::Sidecar {
+        config = config.for_sidecar();
+    }
 
     let budget = cpu_budget::CpuBudget::resolve(&config, &cpu_budget::HostReadings::detect())?;
     if let Err(err) = budget.install() {
@@ -634,7 +410,6 @@ pub fn install_cpu_budget(args: &Args, app: Option<&App>) -> Result<(), cpu_budg
     // lost to an earlier one, the summary and the Vortex declaration below must
     // still report the same numbers.
     cpu_budget::cpu_budget().log_summary();
-    #[cfg(not(windows))]
     declare_vortex_parallelism();
     Ok(())
 }
@@ -647,7 +422,6 @@ pub fn install_cpu_budget(args: &Args, app: Option<&App>) -> Result<(), cpu_budg
 /// effect. The declaration is first-write-wins on the Vortex side: a call
 /// arriving after anything read the parallelism fails, and the warning names
 /// the value that stayed in effect.
-#[cfg(not(windows))]
 fn declare_vortex_parallelism() {
     let Some(cores) = std::num::NonZeroUsize::new(cpu_budget::cpu_budget().vortex_parallelism())
     else {
@@ -659,7 +433,13 @@ fn declare_vortex_parallelism() {
     }
 }
 
-pub async fn run(args: Args, app_bundle: AppBundle) -> Result<()> {
+/// Run the runtime. `open_file_limit` is what raising the open file limit at
+/// startup did, logged once the runtime's subscriber is installed.
+pub async fn run(
+    args: Args,
+    app_bundle: AppBundle,
+    open_file_limit: Option<open_file_limit::OpenFileLimit>,
+) -> Result<()> {
     // Register external data connectors before runtime initialization.
     // This makes connectors from extracted crates available to the runtime.
     register_external_connectors().await;
@@ -699,6 +479,9 @@ pub async fn run(args: Args, app_bundle: AppBundle) -> Result<()> {
         extension_factories.push(Box::new(tpc_extension_factory));
     }
 
+    // A scheduler or executor: an explicit `--role`, or an executor implied by `--scheduler-address`.
+    let is_cluster_mode = args.runtime.cluster.cluster_role().is_some();
+
     let runtime_config = app.as_ref().map(|app| &app.runtime);
     let app_name = app.as_ref().map(|app| app.name.clone());
     let spicepod_tls_config = runtime_config.and_then(|rt| rt.tls.clone());
@@ -712,9 +495,7 @@ pub async fn run(args: Args, app_bundle: AppBundle) -> Result<()> {
     // A `SetOnce` lets `start_anonymous_telemetry` wait for the value.
     let telemetry_config: Arc<SetOnce<TelemetryConfig>> = Arc::new(SetOnce::new());
 
-    let is_executor = matches!(args.runtime.cluster.role, Some(ClusterRole::Executor))
-        || (args.runtime.cluster.role.is_none()
-            && args.runtime.cluster.scheduler_address.is_some());
+    let is_executor = args.runtime.cluster.effective_role() == Role::Executor;
 
     if !is_executor {
         // Resolve immediately from the local spicepod (or use default).
@@ -768,10 +549,6 @@ pub async fn run(args: Args, app_bundle: AppBundle) -> Result<()> {
         .with_rate_limits(rate_limits)
         .with_io_runtime(Handle::current());
 
-    // Check for explicit cluster role OR implicit executor role (scheduler_address set without explicit role)
-    let is_cluster_mode =
-        args.runtime.cluster.role.is_some() || args.runtime.cluster.scheduler_address.is_some();
-
     // Create MetricsReader for cluster mode to enable on-demand OTLP metrics collection
     let metrics_reader = if is_cluster_mode {
         Some(telemetry::metrics_reader::MetricsReader::new())
@@ -801,13 +578,12 @@ pub async fn run(args: Args, app_bundle: AppBundle) -> Result<()> {
             if resolved_cluster_config.effective_role() == Some(ClusterRole::Scheduler) {
                 let has_state_location = app
                     .as_ref()
-                    .and_then(|a| a.runtime.scheduler.as_ref())
-                    .is_some();
+                    .is_some_and(|a| a.runtime.scheduler_state().is_some());
                 if !has_state_location {
                     return Err(Error::InvalidClusterConfig {
                         source: std::io::Error::new(
                             std::io::ErrorKind::InvalidInput,
-                            "Scheduler mode requires `runtime.scheduler.state_location` to be configured in the spicepod. See: https://spiceai.org/docs/features/distributed-query",
+                            "Scheduler mode requires `runtime.scheduler.state_location` or `runtime.state.location` to be configured in the spicepod. See: https://spiceai.org/docs/features/distributed-query",
                         ),
                     });
                 }
@@ -846,7 +622,19 @@ pub async fn run(args: Args, app_bundle: AppBundle) -> Result<()> {
         }
     }
 
-    let rt = builder.build().await;
+    // The global subscriber cannot be installed before this call: its
+    // task-history layer is built from the `DataFusion` the runtime returns.
+    // Without a window subscriber the build's own warnings — the coordinated
+    // accelerator memory budget, invalid `runtime.query.*` values — are dropped.
+    let rt = in_tracing_context_async(builder.build()).await;
+
+    // `logs` in `runtime.telemetry.otel_exporter.signals` also sends the log to
+    // the exporter's endpoint. An executor learns that setting from the
+    // scheduler, after the subscriber is installed, so it installs the layer
+    // unarmed and arms it once the setting arrives (below).
+    let otel_logs_config = telemetry_config.get().and_then(otel_logs_exporter).cloned();
+    let otel_logs_sink =
+        (is_executor || otel_logs_config.is_some()).then(otel_logs::LogsSink::default);
 
     spiced_tracing::init_tracing(
         app.as_ref(),
@@ -860,9 +648,24 @@ pub async fn run(args: Args, app_bundle: AppBundle) -> Result<()> {
         ),
         cloud_connect_configured,
         args.service_log_dir.as_deref(),
+        otel_logs_sink.clone(),
     )
     .await
     .context(UnableToInitializeTracingSnafu)?;
+
+    if let (Some(sink), Some(exporter)) = (&otel_logs_sink, &otel_logs_config) {
+        start_otel_logs(
+            rt.secrets(),
+            sink,
+            exporter,
+            telemetry_config.get().map(|c| &c.properties),
+        )
+        .await;
+    }
+
+    if let Some(open_file_limit) = &open_file_limit {
+        open_file_limit.log();
+    }
 
     if args.open_telemetry_deprecated {
         tracing::warn!(
@@ -893,11 +696,32 @@ pub async fn run(args: Args, app_bundle: AppBundle) -> Result<()> {
     match App::get_runtime_param_opt::<String>(&app, "dedicated_thread_pool").as_deref() {
         Some("sql_engine") | None => {
             // This needs to be created after tracing is set up, or else task_history events aren't emitted.
-            let cpu_runtime = ManagedTokioRuntime::try_new()
+            //
+            // A pod that streams changes runs its analytical queries at nice 5, so on a
+            // saturated host the change apply, key lookups and the HTTP runtime (nice 0)
+            // keep running promptly while analytics take the CPU they leave, and
+            // compaction and refresh (nice 10) still yield to analytics.
+            let cpu_runtime = if runtime::builder::streams_cdc_changes(app.as_ref()) {
+                ManagedTokioRuntime::builder().with_nice(5).build()
+            } else {
+                ManagedTokioRuntime::try_new()
+            }
+            .boxed()
+            .context(UnableToInitializeDatafusionTokioRuntimeSnafu)?;
+
+            rt.datafusion().set_cpu_runtime(cpu_runtime);
+
+            // Queries that read a bounded set of rows by primary key run on their own
+            // small runtime, so a lookup does not queue behind the analytical queries
+            // that keep the CPU runtime's workers busy.
+            let interactive_runtime = ManagedTokioRuntime::builder()
+                .with_thread_name("query-interactive")
+                .with_worker_threads(cpu_budget::cpu_budget().interactive_query_worker_threads())
+                .build()
                 .boxed()
                 .context(UnableToInitializeDatafusionTokioRuntimeSnafu)?;
 
-            rt.datafusion().set_cpu_runtime(cpu_runtime);
+            rt.datafusion().set_interactive_runtime(interactive_runtime);
 
             // Create a dedicated refresh runtime for acceleration refresh workers and
             // stale-while-revalidate background cache refresh tasks. This isolates refresh
@@ -983,7 +807,7 @@ pub async fn run(args: Args, app_bundle: AppBundle) -> Result<()> {
     let otel_config = telemetry_config
         .get()
         .and_then(|c| c.otel_exporter.as_ref())
-        .filter(|c| c.enabled);
+        .filter(|c| c.enabled && c.exports(OtelSignal::Metrics));
 
     // Cloud Connect counts: its reader only produces data once it is attached to
     // the meter provider built below, and an enrolled instance alone sets none
@@ -996,11 +820,7 @@ pub async fn run(args: Args, app_bundle: AppBundle) -> Result<()> {
     if needs_metrics {
         // Resolve secrets in OTEL exporter headers before initializing metrics
         let resolved_otel_headers = if let Some(config) = otel_config {
-            runtime_secrets::get_params_with_secrets(rt.secrets(), &config.headers)
-                .await
-                .into_iter()
-                .map(|(key, value)| (key, value.expose_secret().to_string()))
-                .collect()
+            resolve_otel_headers(rt.secrets(), config).await
         } else {
             std::collections::HashMap::new()
         };
@@ -1013,15 +833,8 @@ pub async fn run(args: Args, app_bundle: AppBundle) -> Result<()> {
         // on-demand reader and inherit attribution from the scheduler-side
         // pipeline, so the empty-resource case here is consistent with the
         // surrounding executor config flow.
-        let resource_attributes: Vec<KeyValue> = telemetry_config
-            .get()
-            .map(|c| {
-                c.properties
-                    .iter()
-                    .map(|(k, v)| KeyValue::new(k.clone(), v.clone()))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let resource_attributes =
+            telemetry_properties(telemetry_config.get().map(|c| &c.properties));
         let metric_prefix = telemetry_config.get().and_then(|c| c.metric_prefix.clone());
 
         init_metrics(
@@ -1087,9 +900,6 @@ pub async fn run(args: Args, app_bundle: AppBundle) -> Result<()> {
         // same reason as the compaction metrics above (bind to the real Prometheus
         // meter, not the early noop one). Localizes *which* valve is stalling the CDC
         // apply path when ingest falls behind.
-        // Gated like the dependency itself: `accelerator-cayenne` is a
-        // `cfg(not(windows))` target dependency, so on Windows the crate does not exist.
-        #[cfg(not(windows))]
         accelerator_cayenne::register_cayenne_telemetry();
     }
 
@@ -1133,14 +943,40 @@ pub async fn run(args: Args, app_bundle: AppBundle) -> Result<()> {
 
     let rt = Arc::new(rt);
 
+    if is_executor && let Some(sink) = otel_logs_sink {
+        let telemetry_config = Arc::clone(&telemetry_config);
+        let secrets = rt.secrets();
+        tokio::spawn(async move {
+            // Set once the executor has joined the cluster and bound the
+            // scheduler's secrets, which header templates resolve through.
+            let config = telemetry_config.wait().await;
+            if let Some(exporter) = otel_logs_exporter(config) {
+                start_otel_logs(secrets, &sink, exporter, Some(&config.properties)).await;
+            }
+        });
+    }
+
     if needs_metrics {
         rt.init_cache_metrics();
         rt.init_component_metrics();
     }
 
+    // Restore control-plane-delivered secrets from the local cache and register
+    // their store BEFORE resolving API keys and loading components. Both
+    // resolve `${ secrets:… }`, so a store installed after this point would
+    // arrive too late for every API key and component that referenced one —
+    // and a value a deployment rotates reaches the components holding the old
+    // one only by loading them again, which is this path. Local files only, no
+    // control-plane round trip, so this neither blocks nor fails when the
+    // gateway is unreachable.
+    let delivered_secrets =
+        cloud_connect::restore_delivered_secrets(&rt, cloud_connect_identity.as_ref()).await;
+
     let cloned_rt = Arc::clone(&rt);
     let endpoint_auth = match app.as_ref() {
-        Some(app) => EndpointAuth::new(rt.secrets(), app).await,
+        Some(app) => EndpointAuth::new(rt.secrets(), app)
+            .await
+            .context(UnableToConfigureAuthSnafu)?,
         None => EndpointAuth::no_auth(),
     };
 
@@ -1185,7 +1021,43 @@ pub async fn run(args: Args, app_bundle: AppBundle) -> Result<()> {
              to reject certificate-less clients, or configure `runtime.auth`."
         );
     }
+    if let Some(app) = app.as_ref()
+        && let Some(warning) =
+            endpoint_auth.unauthenticated_writes_warning(app, client_auth_mode.into_spicepod())
+    {
+        tracing::warn!("{warning}");
+    }
     let endpoint_auth = endpoint_auth.with_identity_source(identity_source);
+
+    // `runtime.allowed_hosts`, and the MCP-only list it replaces.
+    if let Some(app) = app.as_ref() {
+        let mcp_allowed_hosts = app
+            .runtime
+            .mcp
+            .as_ref()
+            .and_then(|mcp| mcp.allowed_hosts.as_ref());
+        match (app.runtime.allowed_hosts.as_ref(), mcp_allowed_hosts) {
+            (Some(_), Some(_)) => return BothAllowedHostsSetSnafu.fail(),
+            (None, Some(_)) => tracing::warn!(
+                "`runtime.mcp.allowed_hosts` is deprecated and now applies to the whole HTTP API. Move its entries to `runtime.allowed_hosts`; `runtime.mcp.allowed_hosts` is removed in v2.6. See https://spiceai.org/docs/reference/spicepod/runtime#allowed_hosts"
+            ),
+            _ => {}
+        }
+    }
+    let answers_any_host = app
+        .as_ref()
+        .and_then(|app| app.runtime.effective_allowed_hosts())
+        .is_some_and(|hosts| hosts.iter().any(|host| host.trim() == "*"));
+    if !is_executor
+        && !runtime_auth_configured
+        && !matches!(client_auth_mode, ClientAuthMode::Required)
+        && !answers_any_host
+    {
+        tracing::info!(
+            "{}",
+            runtime::http_no_authentication_message(&args.runtime.http_bind_address.to_string())
+        );
+    }
 
     // Captured before `args` is moved into the server task below.
     let runtime_overrides = args.set_runtime.clone();
@@ -1206,17 +1078,6 @@ pub async fn run(args: Args, app_bundle: AppBundle) -> Result<()> {
             result
         }
     });
-
-    // Restore control-plane-delivered secrets from the local cache and register
-    // their store BEFORE loading components. Component initialization is what
-    // resolves `${ secrets:… }`, so a store installed after this point would
-    // arrive too late for every component that referenced one — and a value a
-    // deployment rotates reaches the components holding the old one only by
-    // loading them again, which is this path. Local files only, no
-    // control-plane round trip, so this neither blocks nor fails when the
-    // gateway is unreachable.
-    let delivered_secrets =
-        cloud_connect::restore_delivered_secrets(&rt, cloud_connect_identity.as_ref()).await;
 
     // The connection report's two latches. The connection half is filled by the
     // control client on the first message Spice Cloud sends back; the serving
@@ -1279,6 +1140,11 @@ pub async fn run(args: Args, app_bundle: AppBundle) -> Result<()> {
     let result = match server_thread.await {
         // Don't treat force terminated as an error
         Ok(Err(runtime::Error::ForceTerminated)) => Ok(()),
+        Ok(Err(e @ runtime::Error::StateLocationRefused { .. })) => {
+            Err(Error::StateLocationRefused {
+                source: Box::new(e),
+            })
+        }
         Ok(ok) => ok.map_err(|e| Error::UnableToStartServers {
             source: Box::new(e),
         }),
@@ -1373,6 +1239,68 @@ fn tolerates_missing_spicepod_when_cloud_managed(
 /// nothing will ever arrive to fill it.
 fn awaiting_deployed_spicepod(cloud_connect_configured: bool, error: &app::Error) -> bool {
     cloud_connect_configured && error.is_spicepod_missing()
+}
+
+/// Waits until the spicepod in `spicepod_path` loads, for a pods-watcher start
+/// whose spicepod did not, and returns it.
+///
+/// The runtime decides its endpoint authentication once, from the spicepod it
+/// starts with, and so does everything that depends on it: which routes need
+/// credentials and how a client certificate is used. A runtime that started
+/// without a spicepod would serve every endpoint without authentication until a
+/// restart, whatever `runtime.auth` the spicepod set once it loaded. So nothing
+/// is bound until the spicepod loads, and the runtime then starts as it does
+/// from a valid one.
+///
+/// The spicepod is loaded again on every change the pods watcher reports, and
+/// once more after the watch begins, so an edit made before then is not missed.
+async fn wait_for_valid_spicepod(spicepod_path: &Path, error: &app::Error) -> Result<App> {
+    tracing::warn!("{}", waiting_for_spicepod_warning(spicepod_path, error));
+    let mut watcher = PodsWatcher::new(spicepod_path);
+    let mut changes = watcher
+        .watch()
+        .await
+        .context(UnableToInitializePodsWatcherSnafu)?;
+    let mut last_error = error.to_string();
+    loop {
+        match AppBuilder::build_from_path(spicepod_path.to_path_buf()).await {
+            Ok(app) => {
+                tracing::info!("{}", spicepod_loaded_message(spicepod_path));
+                return Ok(app);
+            }
+            Err(e) => {
+                let message = e.to_string();
+                if message != last_error {
+                    tracing::warn!("{}", waiting_for_spicepod_warning(spicepod_path, &e));
+                    last_error = message;
+                }
+            }
+        }
+        if changes.recv().await.is_none() {
+            return Err(Error::GenericError {
+                reason: format!(
+                    "Stopped watching '{}' for spicepod changes before a valid spicepod.yaml loaded. Report this bug on GitHub: https://github.com/spiceai/spiceai/issues",
+                    spicepod_path.display()
+                ),
+            });
+        }
+    }
+}
+
+/// The warning a pods-watcher start logs while its spicepod does not load.
+fn waiting_for_spicepod_warning(spicepod_path: &Path, error: &app::Error) -> String {
+    format!(
+        "Failed to load the spicepod in '{}', so the runtime does not start serving until it loads. Fix spicepod.yaml and the runtime starts. Cause: {error}",
+        spicepod_path.display()
+    )
+}
+
+/// The message a pods-watcher start logs when the spicepod it waited for loads.
+fn spicepod_loaded_message(spicepod_path: &Path) -> String {
+    format!(
+        "Loaded the spicepod in '{}'; starting the runtime.",
+        spicepod_path.display()
+    )
 }
 
 /// What `build_app` decided about which spicepod this start serves, logged once
@@ -1484,10 +1412,8 @@ pub async fn build_app(args: &Args) -> Result<AppBundle> {
     let cloud_connect_config_dir = cloud_connect_startup.config_dir().to_path_buf();
     let cloud_managed_state = cloud_connect_startup.identity_observed();
     let cloud_connect_identity = cloud_connect_startup.into_identity();
-    // Check for explicit executor role OR implicit executor role (scheduler_address set without explicit role)
-    let is_executor = matches!(args.runtime.cluster.role, Some(ClusterRole::Executor))
-        || (args.runtime.cluster.role.is_none()
-            && args.runtime.cluster.scheduler_address.is_some());
+    // An explicit `--role executor`, or one implied by `--scheduler-address`.
+    let is_executor = args.runtime.cluster.effective_role() == Role::Executor;
 
     if is_executor {
         // If a spicepod is explicitly provided, load just the runtime config (e.g. flight rate
@@ -1497,10 +1423,10 @@ pub async fn build_app(args: &Args) -> Result<AppBundle> {
             && let Ok(built_app) = AppBuilder::build_from_path(path.clone()).await
         {
             let mut app = App::default();
-            // Copy only runtime flight, telemetry, and CPU config from the
-            // spicepod. An executor is the deployment shape most likely to be
-            // running under a CPU request, so `runtime.cpu` must come across
-            // too — everything else it needs arrives from the scheduler.
+            // Retain local Flight, telemetry, and CPU config. An executor is the
+            // deployment shape most likely to be running under a CPU request, so
+            // `runtime.cpu` must come across too — everything else it needs
+            // arrives from the scheduler.
             app.runtime.flight = built_app.runtime.flight;
             app.runtime.telemetry = built_app.runtime.telemetry;
             app.runtime.cpu = built_app.runtime.cpu;
@@ -1517,8 +1443,10 @@ pub async fn build_app(args: &Args) -> Result<AppBundle> {
         tracing::info!(
             "Starting as a cluster executor, without a Spicepod. The runtime will initialize its components upon joining the cluster."
         );
+        let mut app = App::default();
+        app.runtime = apply_overrides(app.runtime, &args.set_runtime)?;
         return Ok(AppBundle {
-            app: Some(Arc::new(App::default())),
+            app: Some(Arc::new(app)),
             spicepod_load_error: None,
             running_deployment: None,
             deployment_note: None,
@@ -1546,7 +1474,14 @@ pub async fn build_app(args: &Args) -> Result<AppBundle> {
     let local_manifest = local_spicepod_manifest(&spicepod_path);
 
     if let Some(deployed) = cloud_managed_spicepod {
-        match AppBuilder::build_from_path(deployed.path.clone()).await {
+        // Built from the bytes that were read and checked, not by reopening the
+        // path, which could name another file by now.
+        match AppBuilder::build_from_manifest_bytes(
+            deployed.spicepod_yaml.as_bytes().to_vec(),
+            &deployed.path,
+        )
+        .await
+        {
             Ok(mut app) => {
                 app.runtime = apply_overrides(app.runtime, &args.set_runtime)?;
                 deployment_note = Some(cloud_managed_deployed_note(
@@ -1596,11 +1531,18 @@ pub async fn build_app(args: &Args) -> Result<AppBundle> {
             Some(Arc::new(app))
         }
         Err(e) => {
-            // In pods watcher mode, allow runtime to start without a valid spicepod
-            // It will load the spicepod when it becomes available
             if args.pods_watcher_enabled && args.spicepod.is_none() && !cloud_managed_state {
-                spicepod_load_error = Some(e);
-                None
+                if cloud_connect_identity.is_some() {
+                    // Cloud Connect declines the pods watcher, so nothing would
+                    // load this file: the instance starts and waits for a
+                    // deployment instead.
+                    spicepod_load_error = Some(e);
+                    None
+                } else {
+                    let mut app = wait_for_valid_spicepod(&spicepod_path, &e).await?;
+                    app.runtime = apply_overrides(app.runtime, &args.set_runtime)?;
+                    Some(Arc::new(app))
+                }
             // `take()` cannot lose a note here: the `Loaded` case returned
             // above, so what is left is either nothing or the rejection this
             // arm folds the local failure into.
@@ -1643,6 +1585,77 @@ pub async fn build_app(args: &Args) -> Result<AppBundle> {
         deployment_note,
         cloud_connect_identity,
     })
+}
+
+/// The exporter configuration that sends logs, if `config` has one enabled.
+fn otel_logs_exporter(config: &TelemetryConfig) -> Option<&OtelExporterConfig> {
+    config
+        .otel_exporter
+        .as_ref()
+        .filter(|exporter| exporter.enabled && exporter.exports(OtelSignal::Logs))
+}
+
+/// `config.headers` with their secret templates resolved, ready to send.
+async fn resolve_otel_headers(
+    secrets: Arc<tokio::sync::RwLock<runtime_secrets::Secrets>>,
+    config: &OtelExporterConfig,
+) -> HashMap<String, String> {
+    runtime_secrets::get_params_with_secrets(secrets, &config.headers)
+        .await
+        .into_iter()
+        .map(|(key, value)| (key, value.expose_secret().to_string()))
+        .collect()
+}
+
+/// `runtime.telemetry.properties` as resource attributes.
+fn telemetry_properties(properties: Option<&HashMap<String, String>>) -> Vec<KeyValue> {
+    properties
+        .map(|properties| {
+            properties
+                .iter()
+                .map(|(k, v)| KeyValue::new(k.clone(), v.clone()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The resource every exported signal describes this process with.
+///
+/// `runtime.telemetry.properties` are applied over what `Resource::builder()`
+/// reads from the environment (`OTEL_SERVICE_NAME`, `OTEL_RESOURCE_ATTRIBUTES`),
+/// so an explicit property wins over an environment attribute of the same key.
+/// Metrics and logs share it, so a backend can join one to the other.
+fn exporter_resource(attributes: Vec<KeyValue>) -> Resource {
+    let mut builder = Resource::builder();
+    if !attributes.is_empty() {
+        builder = builder.with_attributes(attributes);
+    }
+    builder.build()
+}
+
+/// Starts exporting logs to `exporter.endpoint` and reports the outcome.
+///
+/// A failure is logged and leaves logging on stdout only: the runtime starts
+/// either way, as it does when the metrics exporter cannot start.
+async fn start_otel_logs(
+    secrets: Arc<tokio::sync::RwLock<runtime_secrets::Secrets>>,
+    sink: &otel_logs::LogsSink,
+    exporter: &OtelExporterConfig,
+    properties: Option<&HashMap<String, String>>,
+) {
+    let headers = resolve_otel_headers(secrets, exporter).await;
+    let resource = exporter_resource(telemetry_properties(properties));
+    match otel_logs::start(sink, exporter, headers, resource) {
+        Ok(()) => {
+            let protocol = if exporter.is_http() { "http" } else { "grpc" };
+            tracing::info!(
+                endpoint = %redact::redact_url_credentials(&exporter.endpoint),
+                protocol = protocol,
+                "OTEL logs exporter enabled"
+            );
+        }
+        Err(e) => tracing::error!("Failed to initialize OTEL logs exporter: {e}"),
+    }
 }
 
 /// Initializes the global [`SdkMeterProvider`] with whichever metric sinks the
@@ -1705,13 +1718,8 @@ fn init_metrics(
     // `OTEL_SERVICE_NAME` and `OTEL_RESOURCE_ATTRIBUTES` are still merged in
     // by `Resource::builder()`; explicit attributes here take precedence over
     // env-derived ones with the same key.
-    let mut resource_builder = Resource::builder();
-    if !resource_attributes.is_empty() {
-        resource_builder = resource_builder.with_attributes(resource_attributes);
-    }
-    let resource = resource_builder.build();
-
-    let mut provider_builder = SdkMeterProvider::builder().with_resource(resource);
+    let mut provider_builder =
+        SdkMeterProvider::builder().with_resource(exporter_resource(resource_attributes));
 
     // Optional metric name prefix (e.g. "spiceai.") configured under
     // `runtime.telemetry.metric_prefix`. Applied via an OTel View on the
@@ -1781,7 +1789,7 @@ fn init_metrics(
                 provider_builder = provider_builder.with_reader(otel_reader);
                 let protocol = if config.is_http() { "http" } else { "grpc" };
                 tracing::info!(
-                    endpoint = %config.endpoint,
+                    endpoint = %redact::redact_url_credentials(&config.endpoint),
                     protocol = protocol,
                     push_interval = %config.push_interval,
                     temporality = ?config.temporality,
@@ -1846,6 +1854,8 @@ async fn start_anonymous_telemetry(
         telemetry::anonymous::start(
             spicepod_name.map_or_else(|| "unknown", String::as_str),
             telemetry_properties,
+            cpu_budget::cpu_budget().configured_cores(),
+            env!("GIT_COMMIT_SHA"),
         )
         .await;
     }
@@ -1866,15 +1876,6 @@ fn should_warn_telemetry_disabled_setting_ignored(
         let _ = (telemetry_enabled, config);
         false
     }
-}
-
-fn parse_set_string(s: &str) -> Result<(String, String), String> {
-    let parts: Vec<&str> = s.split('=').collect();
-    if parts.len() != 2 {
-        return Err("Invalid set format. Use key=value".into());
-    }
-
-    Ok((parts[0].to_string(), parts[1].to_string()))
 }
 
 fn apply_overrides(
@@ -1978,6 +1979,7 @@ fn apply_override(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::Parser as _;
 
     #[cfg(feature = "anonymous_telemetry")]
     #[test]
@@ -2356,5 +2358,77 @@ mod tests {
 
         // A manifest file path resolves to itself when it exists.
         assert_eq!(local_spicepod_manifest(&manifest), Some(manifest));
+    }
+
+    const SPICEPOD_WITH_API_KEY: &str = "version: v1
+kind: Spicepod
+name: waits-for-spicepod
+runtime:
+  auth:
+    api-key:
+      enabled: true
+      keys: [k1:rw]
+";
+
+    /// A pods-watcher start whose spicepod does not load waits for it, and
+    /// returns it, `runtime.auth` included, once an edit makes it load.
+    #[tokio::test]
+    async fn a_pods_watcher_start_waits_until_its_spicepod_loads() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        // Canonical, as the working directory `spiced` watches is: the platform
+        // watcher reports canonical paths, and macOS temp directories are
+        // reached through a symlink.
+        let root = dir.path().canonicalize().expect("canonical temp dir");
+        let manifest = root.join("spicepod.yaml");
+        std::fs::write(&manifest, SPICEPOD_WITH_API_KEY.replace("keys:", "keyz:"))
+            .expect("write a spicepod.yaml with an unknown field");
+        let error = AppBuilder::build_from_path(&root)
+            .await
+            .expect_err("a spicepod with an unknown field does not load");
+
+        let wait = wait_for_valid_spicepod(&root, &error);
+        tokio::pin!(wait);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(500), &mut wait)
+                .await
+                .is_err(),
+            "the wait ended while the spicepod still did not load"
+        );
+
+        std::fs::write(&manifest, SPICEPOD_WITH_API_KEY).expect("write a valid spicepod.yaml");
+        let app = tokio::time::timeout(Duration::from_secs(30), wait)
+            .await
+            .expect("the wait ends once the spicepod loads")
+            .expect("the spicepod loads");
+        assert_eq!(app.name, "waits-for-spicepod");
+        let api_key = app
+            .runtime
+            .auth
+            .as_ref()
+            .and_then(|auth| auth.api_key.as_ref())
+            .expect("the loaded spicepod keeps its `runtime.auth`");
+        assert!(api_key.enabled);
+        assert_eq!(api_key.keys.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn the_waiting_messages_name_the_directory_and_what_happens_next() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let error = missing_spicepod_error(dir.path()).await;
+
+        assert_eq!(
+            waiting_for_spicepod_warning(dir.path(), &error),
+            format!(
+                "Failed to load the spicepod in '{}', so the runtime does not start serving until it loads. Fix spicepod.yaml and the runtime starts. Cause: {error}",
+                dir.path().display()
+            )
+        );
+        assert_eq!(
+            spicepod_loaded_message(dir.path()),
+            format!(
+                "Loaded the spicepod in '{}'; starting the runtime.",
+                dir.path().display()
+            )
+        );
     }
 }

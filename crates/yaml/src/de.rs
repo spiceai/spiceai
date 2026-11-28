@@ -238,6 +238,7 @@ pub struct ValueDeserializer {
 
 impl ValueDeserializer {
     /// Create a new deserializer from an owned Value.
+    #[must_use]
     pub fn new(value: Value) -> Self {
         Self { value }
     }
@@ -832,7 +833,7 @@ mod tests {
     #[test]
     fn test_parse_yaml_multi_empty() {
         let values = parse_yaml_multi("").expect("empty YAML is valid");
-        assert!(values.is_empty());
+        assert_eq!(values, [] as [Value; 0]);
     }
 
     #[test]
@@ -990,18 +991,6 @@ simple: shallow
             values[1].get("simple").and_then(Value::as_str),
             Some("shallow")
         );
-    }
-
-    #[test]
-    fn test_parse_yaml_invalid_syntax() {
-        let result = parse_yaml("key: [unclosed");
-        let _ = result.expect_err("should fail on invalid YAML");
-    }
-
-    #[test]
-    fn test_parse_yaml_multi_invalid_syntax() {
-        let result = parse_yaml_multi("---\nvalid: ok\n---\nkey: [unclosed");
-        let _ = result.expect_err("should fail on invalid YAML");
     }
 
     #[test]

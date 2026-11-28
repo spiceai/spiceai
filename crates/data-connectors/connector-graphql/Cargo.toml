@@ -20,6 +20,7 @@ edition.workspace = true
 version.workspace = true
 rust-version.workspace = true
 license-file.workspace = true
+repository.workspace = true
 description = "GraphQL data connector for Spice.ai runtime"
 
 [dependencies]
@@ -32,12 +33,15 @@ datafusion.workspace = true
 futures.workspace = true
 graphql-parser.workspace = true
 http.workspace = true
+http-body-limit = { path = "../../http-body-limit" }
+http-egress = { path = "../../http-egress" }
 linkme.workspace = true
 paste.workspace = true
 regex.workspace = true
 reqwest.workspace = true
 runtime-component = { path = "../../runtime-component" }
 runtime-metrics = { path = "../../runtime-metrics" }
+runtime-object-store = { path = "../../runtime-object-store" }
 runtime-parameters = { path = "../../runtime-parameters" }
 runtime-rate-control = { path = "../../runtime-rate-control" }
 secrecy.workspace = true
@@ -55,6 +59,7 @@ runtime = { path = "../../runtime" }
 app = { path = "../../app" }
 runtime-secrets = { path = "../../runtime-secrets", default-features = false }
 tokio.workspace = true
+wiremock = "0.6"
 
 [features]
 default = []

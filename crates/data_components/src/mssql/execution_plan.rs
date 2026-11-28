@@ -19,7 +19,7 @@ use std::{fmt, sync::Arc};
 use crate::mssql::{ConnectionPoolSnafu, QuerySnafu, convert::rows_to_arrow};
 use arrow::datatypes::SchemaRef;
 use datafusion::{
-    common::utils::quote_identifier,
+    common::TableReference,
     error::{DataFusionError, Result as DataFusionResult},
     execution::TaskContext,
     logical_expr::Expr,
@@ -30,12 +30,16 @@ use datafusion::{
         execution_plan::{Boundedness, EmissionType},
         stream::RecordBatchStreamAdapter,
     },
-    sql::{TableReference, unparser::Unparser},
+    sql::unparser::Unparser,
 };
 use futures::StreamExt;
 use snafu::ResultExt;
 
-use super::{connection_manager::SqlServerConnectionPool, dialect::MsSqlDialect};
+use super::{
+    connection_manager::SqlServerConnectionPool,
+    dialect::{MsSqlDialect, quote_identifier, quote_table_reference},
+    is_text_type,
+};
 
 pub type Result<T, E = super::Error> = std::result::Result<T, E>;
 
@@ -153,7 +157,7 @@ impl SqlServerExecPlan {
 
         let mut sql = format!(
             "SELECT {top_expr}{columns} FROM {table_reference}",
-            table_reference = self.table_reference.to_quoted_string()
+            table_reference = quote_table_reference(&self.table_reference)
         );
         if !where_expr.is_empty() {
             sql.push(' ');
@@ -193,6 +197,20 @@ impl ExecutionPlan for SqlServerExecPlan {
 
     fn properties(&self) -> &Arc<PlanProperties> {
         &self.properties
+    }
+
+    fn apply_expressions(
+        &self,
+        f: &mut dyn FnMut(
+            &Arc<dyn datafusion::physical_plan::PhysicalExpr>,
+        ) -> datafusion::error::Result<
+            datafusion::common::tree_node::TreeNodeRecursion,
+        >,
+    ) -> datafusion::error::Result<datafusion::common::tree_node::TreeNodeRecursion> {
+        datafusion::physical_plan::apply_expression_roots(
+            self.sort_exprs.iter().map(|sort_expr| &sort_expr.expr),
+            f,
+        )
     }
 
     fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
@@ -240,6 +258,15 @@ impl ExecutionPlan for SqlServerExecPlan {
             let Some(col) = sort_expr.expr.downcast_ref::<Column>() else {
                 return Ok(SortOrderPushdownResult::Unsupported);
             };
+            // SQL Server orders text by the column's collation and binary after zero padding,
+            // not by code point or byte; a column of unknown type is not pushed either.
+            if self
+                .projected_schema
+                .field_with_name(col.name())
+                .map_or(true, |field| is_text_type(field.data_type()))
+            {
+                return Ok(SortOrderPushdownResult::Unsupported);
+            }
 
             // If the field is not nullable, null ordering is irrelevant — always Exact.
             let is_nullable = self

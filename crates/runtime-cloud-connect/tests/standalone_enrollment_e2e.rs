@@ -967,7 +967,8 @@ struct E2eRuntimeState {
     /// The path, spicepod, and app id of the last apply.
     applied_spicepod: Option<(std::path::PathBuf, String, Option<String>)>,
     /// Names of the secrets delivered with the last applied spicepod, never
-    /// values. `None` when the deployment carried no payload at all.
+    /// values. `None` before any apply, or after the delivered secrets were
+    /// cleared.
     delivered_secret_names: Option<Vec<String>>,
 }
 
@@ -1010,10 +1011,8 @@ impl RuntimeHandle for E2eRuntime {
     ) -> Result<serde_json::Value, CommandError> {
         // Record the delivered names (never values) so a test can assert the
         // payload reached the runtime adapter.
-        self.state.lock().await.delivered_secret_names = deployment
-            .delivered_secrets
-            .as_ref()
-            .map(|secrets| secrets.keys().cloned().collect());
+        self.state.lock().await.delivered_secret_names =
+            Some(deployment.delivered_secrets.keys().cloned().collect());
         // Persist to the canonical path and report what could not be put into
         // effect here, mirroring the spiced adapter's observable behavior.
         let path = deployment
@@ -1722,6 +1721,13 @@ impl Harness {
     /// `not_after` the cloud reports on enroll (short values trigger the
     /// renewal loop quickly).
     async fn new(leaf_validity_secs: i64) -> Self {
+        // Each enrollment builds an HTTP client that reads the system proxy settings.
+        // On macOS the first read in a process lists the test binary's directory,
+        // which can take minutes when many test processes start at once. Pay that
+        // here, before any test step runs under a timeout.
+        reqwest::Client::builder()
+            .build()
+            .expect("read the system proxy settings");
         let ca = Arc::new(TestCa::new());
         let gateway = GatewayServer::new();
         let gateway_addr = spawn_gateway(gateway.clone(), &ca).await;
@@ -2603,6 +2609,11 @@ async fn an_existing_identity_with_an_unsafe_control_plane_endpoint_fails_closed
 /// while the owner is between its identity check and durable promotion.
 #[tokio::test]
 async fn concurrent_enrollment_is_serialized_through_identity_promotion() {
+    // Hang guards, not latency bounds: each step takes under a second even on an
+    // oversubscribed machine. 30s matches how long the contender waits for the
+    // enrollment lock before it gives up.
+    const STEP_BUDGET: Duration = Duration::from_secs(30);
+
     let harness = Harness::new(24 * 60 * 60).await;
     let dir = tempfile::tempdir().expect("create shared enrollment directory");
     let config = harness.config(
@@ -2624,12 +2635,9 @@ async fn concurrent_enrollment_is_serialized_through_identity_promotion() {
         )
         .await
     });
-    tokio::time::timeout(
-        Duration::from_secs(5),
-        harness.cloud.enroll_paused.notified(),
-    )
-    .await
-    .expect("the first request reaches the deterministic cloud gate");
+    tokio::time::timeout(STEP_BUDGET, harness.cloud.enroll_paused.notified())
+        .await
+        .expect("the first request reaches the deterministic cloud gate");
 
     let second_config = config.clone();
     let mut second = tokio::spawn(async move {
@@ -2654,12 +2662,12 @@ async fn concurrent_enrollment_is_serialized_through_identity_promotion() {
     );
 
     harness.cloud.resume_enroll.notify_one();
-    let first_outcome = tokio::time::timeout(Duration::from_secs(5), first)
+    let first_outcome = tokio::time::timeout(STEP_BUDGET, first)
         .await
         .expect("the transaction owner finishes")
         .expect("the transaction owner task joins")
         .expect("the transaction owner enrolls");
-    let second_outcome = tokio::time::timeout(Duration::from_secs(5), second)
+    let second_outcome = tokio::time::timeout(STEP_BUDGET, second)
         .await
         .expect("the contender finishes after promotion")
         .expect("the contender task joins")
@@ -3365,6 +3373,12 @@ async fn apply_spicepod_persists_and_answers_without_ending_the_client() {
     // The app id rides the deploy: it is the only way the runtime learns which
     // app to attribute its metrics to, and it exports none until it has one.
     assert_eq!(app_id.as_deref(), Some("4002"));
+    // No sealed payload deploys an app with no secrets: the runtime receives an
+    // empty set, which withdraws any secrets an earlier deployment delivered.
+    assert_eq!(
+        rt_state.lock().await.delivered_secret_names,
+        Some(Vec::new())
+    );
 
     // The stream the deployment arrived on is still up: a second command is
     // dispatched and answered on it. Asserting only on the apply result would
@@ -3670,5 +3684,135 @@ async fn remove_clears_identity_and_exits() {
     assert!(acked, "server must see a successful Remove result");
 
     // shutdown() returns promptly because the task already exited on Remove.
+    handle.shutdown().await;
+}
+
+// --------------------------------------------------------------------------
+// GetDatasets: the dataset list rides the json arm unchanged, and a handle
+// that cannot list neither advertises `get_datasets` nor is asked for one.
+// --------------------------------------------------------------------------
+
+/// A handle with a dataset list to answer, or none: the capability and the
+/// answer come from the same field, so the two cannot disagree.
+struct DatasetsRuntime {
+    document: Option<serde_json::Value>,
+}
+
+#[async_trait]
+impl RuntimeHandle for DatasetsRuntime {
+    fn supports(&self, capability: Capability) -> bool {
+        match capability {
+            Capability::GetDatasets => self.document.is_some(),
+            // GetRuntimeInfo needs no capability, so this keeps the handle to
+            // exactly the one command under test.
+            _ => false,
+        }
+    }
+
+    // This list-only test handle cannot hold delivered secrets.
+    async fn clear_cloud_delivered_secrets(&self) {}
+
+    async fn datasets_json(&self) -> Result<serde_json::Value, CommandError> {
+        match &self.document {
+            Some(document) => Ok(document.clone()),
+            None => Err(CommandError::unsupported(
+                "this test handle has no dataset list",
+            )),
+        }
+    }
+}
+
+/// The list comes back on the `json` arm exactly as the runtime produced it:
+/// the client is a courier for the `/v1/datasets?status=true` document, not a
+/// re-shaper of it.
+#[tokio::test]
+async fn get_datasets_returns_the_runtime_document_on_the_json_arm() {
+    let harness = Harness::new(24 * 60 * 60).await;
+    let document = serde_json::json!([
+        { "from": "s3://bucket/taxi/", "name": "taxi_trips", "status": "Ready" },
+        { "from": "postgres:orders", "name": "orders", "status": "Error",
+          "error_message": "connection refused" }
+    ]);
+    let runtime = Arc::new(DatasetsRuntime {
+        document: Some(document.clone()),
+    });
+    let (handle, _dir) = enroll_query_runtime(&harness, runtime).await;
+
+    let captured = Arc::clone(&harness.gateway.captured);
+    let advertised = advertised_capabilities(&captured).await;
+    assert!(
+        advertised.contains(&"get_datasets".to_string()),
+        "a runtime that lists must advertise get_datasets: {advertised:?}"
+    );
+
+    harness.gateway.outbound.lock().await.push_back(ctrl_id(
+        "cmd-datasets",
+        proto::control_message::Body::GetDatasets(proto::GetDatasets {}),
+    ));
+
+    let result = await_result(&captured, "cmd-datasets")
+        .await
+        .expect("the client must answer a GetDatasets");
+    assert_eq!(
+        result.code,
+        proto::ResultCode::Ok as i32,
+        "listing must succeed: {}",
+        result.message
+    );
+    let Some(proto::command_result::Payload::Json(json)) = result.payload else {
+        panic!(
+            "the dataset list must ride on the json arm: {:?}",
+            result.payload
+        );
+    };
+    let decoded: serde_json::Value = serde_json::from_str(&json).expect("the payload is JSON");
+    assert_eq!(decoded, document);
+
+    handle.shutdown().await;
+}
+
+/// A handle that cannot list is answered UNSUPPORTED without being asked, and
+/// the refusal leaves the session serving other commands.
+#[tokio::test]
+async fn get_datasets_is_unsupported_when_the_runtime_cannot_list() {
+    let harness = Harness::new(24 * 60 * 60).await;
+    let runtime = Arc::new(DatasetsRuntime { document: None });
+    let (handle, _dir) = enroll_query_runtime(&harness, runtime).await;
+
+    let captured = Arc::clone(&harness.gateway.captured);
+    let advertised = advertised_capabilities(&captured).await;
+    assert!(
+        !advertised.contains(&"get_datasets".to_string()),
+        "a runtime that cannot list must not advertise get_datasets: {advertised:?}"
+    );
+
+    harness.gateway.outbound.lock().await.push_back(ctrl_id(
+        "cmd-nolist",
+        proto::control_message::Body::GetDatasets(proto::GetDatasets {}),
+    ));
+
+    let result = await_result(&captured, "cmd-nolist")
+        .await
+        .expect("an unsupported GetDatasets must still be answered");
+    assert_eq!(
+        result.code,
+        proto::ResultCode::Unsupported as i32,
+        "an unsupported listing must be typed unsupported: {}",
+        result.message
+    );
+    assert!(
+        result.payload.is_none(),
+        "an unsupported listing carries no payload"
+    );
+
+    harness.gateway.outbound.lock().await.push_back(ctrl_id(
+        "cmd-after-nolist",
+        proto::control_message::Body::GetRuntimeInfo(proto::GetRuntimeInfo {}),
+    ));
+    let after = await_result(&captured, "cmd-after-nolist")
+        .await
+        .expect("the session must keep answering after an unsupported command");
+    assert_eq!(after.code, proto::ResultCode::Ok as i32);
+
     handle.shutdown().await;
 }

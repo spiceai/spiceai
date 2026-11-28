@@ -67,7 +67,9 @@ crates and runs, in order:
 1. `make lint-rust PACKAGES="…" FEATURES="…"` — lint the crates you touched
 2. `make nextest-packages PACKAGES="…" FEATURES="…"` — their unit tests
 3. `make lint-rust` — the full workspace lint
-4. `make nextest verify-cli` — all unit tests, then assert the `spice` binary exists
+4. `make nextest verify-cli` — all unit tests, then assert the `spice` binary exists.
+   The slowest tests are left to `trunk_tests.yml` (see *Trunk Health*); run them
+   with `make nextest-post-merge`.
 
 Steps 1-2 exist to fail fast: a lint or test failure in the crate you edited is
 the likeliest outcome, and step 3 is by far the longest, so covering your own
@@ -79,23 +81,27 @@ self-hosted runner — dispatch `signoff.yml` with `run_targeted_prechecks=true`
 to get them back.
 
 **The scoped steps build each crate the way the workspace builds it.** The
-features come from a `cargo metadata` resolve of the whole workspace,
+features come from a `cargo metadata` resolve of the whole workspace with the
+gate's feature set,
 package-qualified (`runtime/debezium,…`), rather than from the crate's own
-defaults. That matters because a crate's defaults are not what it is ever built
-with: `runtime` declares 54 features and **no `default`**, so a bare
-`cargo clippy -p runtime` compiles it with *zero* features, while the workspace
-resolve gives it 35 — `spiced`'s defaults unify them in. Linting and testing a
-configuration no real build produces is what makes a scoped pre-lint fail on code
-the full gate accepts, and it guarantees a cache miss against the gate that
-follows. The resolve is derived on every run, so there is no feature list to
-drift. If `cargo metadata` or `python3` is unavailable the steps fall back to
-package defaults rather than failing.
+defaults. A scoped crate's own defaults can omit capabilities enabled by its
+workspace consumers. `RUST_GATE_FEATURES` in the Makefile defines the features
+shared by full lint, nextest, CLI verification, and this metadata resolve. It
+includes the Cayenne DuckDB differential tests and HTTP/Wasm function features.
+If `cargo metadata` or `python3` is unavailable the targeted steps fall back to
+package defaults; the full workspace gate still runs.
 
-The CLI is built with the same profile as the lint and test passes
-(`build-cli-dev`), not a release build: a release build shares no artifacts with
-them and would recompile its whole dependency graph just to prove the binary
-links. The merge queue's required `Build (release profile)` job builds the CLI,
-`spiced`, and the release install for real.
+Nextest's test build also builds the CLI. `verify-cli` checks cargo's emitted
+artifacts and executes the CLI, using the same selection, features, and profile.
+The merge queue's required `E2E Test CI` separately builds the CLI and `spiced`
+in the release profile, on Linux x86_64 and macOS aarch64, and runs its tests
+against those binaries.
+
+Sign-off clears inherited Make flags and nextest filters, profile, retry, and
+empty-suite overrides before invoking the gate. A focused `make nextest` remains
+available for development, but cannot silently narrow a sign-off. The default
+nextest policy retries failures **three times**; the zero-retry correctness
+overrides remain in force. A test that succeeds on a permitted retry still passes.
 
 On success it posts a `signoff` commit status on your current `HEAD`. If the
 **Attestation** check already ran and failed before the sign-off existed, the
@@ -133,13 +139,80 @@ sign-off.
 `scripts/signoff status` reports only a commit's own status; the inheritance
 check runs in the PR's **Attestation** workflow.
 
-A sign-off that **failed** on `HEAD` disqualifies that commit. **Attestation**
+A completed sign-off that **failed**, locally or remotely, posts a failure on
+`HEAD` and refreshes **Attestation**, replacing any previous success. **Attestation**
 rejects it before anything else, so an earlier sign-off cannot be inherited past
 it and the fast-track paths below cannot route around it: a merge of the base
 can be textually clean and still be semantically broken, and a sign-off run
 against the merge is exactly what finds that out. Fix what it reported and run
 `make signoff` again — the new status replaces the failed one. A `pending`
 status is not a verdict and does not block inheritance.
+
+### Fill in the Evidence section
+
+Every PR that needs a sign-off also needs evidence in its description, in the
+`🧪 Evidence` section of [the PR template](../../.github/PULL_REQUEST_TEMPLATE.md)
+(the rule is *Evidence* in [`AGENTS.md`](../../AGENTS.md)). So does a PR the
+no-Rust fast-track covers that changes the check itself: `pr_evidence.mjs`,
+`bot_pr_evidence.sh`, their tests, the workflows that run those tests, `pr.yml`,
+the PR template, `AGENTS.md`, or `.github/evals/`. **Attestation** checks it with `.github/scripts/pr_evidence.mjs`
+from a checkout of the default branch's tip, which it resolves first and
+verifies exactly before importing, so a PR into an older release branch is
+judged by the current rule:
+
+- The description has one Evidence section (a heading that is just
+  "Evidence"; heading-shaped lines inside pasted output don't count), and it
+  says more than the template comment.
+- Each entry names one commit from this PR, on a line outside its output, and
+  carries that output: a fenced block under it with output beyond its `$ `
+  lines, or a link to a run of this repository's workflows that ran at that
+  commit and executed (it concluded success or failure, with a job that ran
+  steps; checked through the API). Other links, uploads, gists and checks pages are not output: paste an
+  excerpt in a fenced block.
+- Every check marked not run, anywhere in the description, gives a real reason
+  (`Not run — <reason>`, not the placeholder and not "TODO").
+- Every entry is current: no later commit changes a file the sign-off covers
+  (the same list as [the no-Rust fast-track](#branches-with-no-rust-changes-are-fast-tracked),
+  checked by old and new path) or anything under `test/`, unless newer entries
+  re-run every command it ran. An entry's commands are the `$ ` lines in its
+  pasted output that are followed by output of their own, compared as written. That is the before-and-after pattern: the
+  failing run at an older commit, the same command passing at the head. A newer
+  run of a different check, or of only some of the commands, refreshes nothing.
+  A merge of the base counts only for files it changes against both parents:
+  files both sides touched, or edited while merging. Any other merge counts for
+  everything it brings in. Evidence at the head is current by definition,
+  however many commits the PR has.
+
+It checks form, not truth: whether the output shows what the PR claims is for
+review. Editing the description re-runs **Attestation**. The fast-tracks skip
+the check for the same reason they skip the sign-off, except as above. There is
+no warning period: the check fails a PR from the moment it reaches the default
+branch. A PR whose **Attestation** last ran before then stays green until its
+next event, and re-running that run does not help: a re-run keeps the run's
+original workflow file, which has no evidence step. So once the check lands, a
+maintainer gives each open PR a fresh event (editing its description is
+enough), and removes and re-adds any PR already in the merge queue, whose entry
+rests on the earlier green check. A Git or API error while verifying the checker
+fails the check rather than skipping it, and a default branch without the module
+fails every PR except the one that introduced the check.
+
+Like the rest of **Attestation**, the check runs the workflow file from the PR's
+merge commit, as every `pull_request` workflow does, so a PR that edits `pr.yml`
+can change what it checks, and a PR that changes `pr_evidence.mjs` is judged by
+the copy already on the default branch, not by its own. Code-owner review of
+those changes guards both: running a PR's own checker inside **Attestation** would
+put the PR's code in the job that decides it.
+
+Workflows that open PRs with generated commits (snapshot and schema updates)
+write the section with `.github/scripts/bot_pr_evidence.sh`: an entry naming the
+generated commit and linking the run, with the workload's command in a fenced
+block. They key each branch, and so each PR, on one workload (query set, scale,
+Spicepod and query options), and run one at a time per workload, so the helper
+replaces the section on every run. The helper writes only while its commit is
+the PR's head, reads the description back, and fails its run, before the held
+runs are released, if its entry is gone or the head moved while it wrote. When a maintainer adds
+commits to such a PR, or to a Dependabot bump that has left its fast-track, they
+add an entry for their own run, as for any other PR.
 
 ### Reverts are fast-tracked
 
@@ -178,13 +251,19 @@ only, like the other fast-tracks.
 Rust-affecting means Rust sources, the Cargo/toolchain config, **and the config
 files the gate itself reads**:
 
-- `*.rs`, `Cargo.toml`, `Cargo.lock`, `rust-toolchain[.toml]`, `.cargo/`
-- `.ci/clippy.toml` (the config `make lint-rust` uses via `CLIPPY_CONF_DIR`) and
-  the root `clippy.toml`; `[.]rustfmt.toml`
+- Every file under `crates/`, `bin/`, `tools/`, and `vendor/`, including test
+  fixtures and build inputs; `*.rs`, `*.snap`, and `*.proto` elsewhere
+- Files outside those trees that a Rust source names by a relative path —
+  compiled in with `include_bytes!`/`include_str!` or opened by a test — such
+  as the `test/tls/` PEM files, one of which a `runtime-tls` unit test pins by
+  SHA-256
+- `Cargo.toml`, `Cargo.lock`, `rust-toolchain[.toml]`, `.cargo/`, and `version.txt`
+- `clippy.toml` (the config `make lint-rust` reads); `[.]rustfmt.toml`
 - `.config/nextest.toml` — retries, slow-test timeouts, test groups
 - `layers.toml`, `scripts/check_crate_layers.py`,
   `scripts/check_rust_gate_paths.py`, and
-  `scripts/check_module_reachability.py` — the no-compile guards it runs
+  `scripts/check_module_reachability.py` — the no-compile guards it runs — and
+  `scripts/rust_guard_common.py`, the helpers those guards import
 - the root `Makefile` — it holds every `-Dclippy::…` flag the gate enforces
 
 The merge queue still runs the full suite on the merged result — its
@@ -197,8 +276,10 @@ paths), and the `code_changes` filter in `.github/actions/check-code-changes`
 also gates integration and E2E, and it only has to *cover* the set). A path
 missing from all three lands on trunk having never been linted, built, or
 tested, so `make lint-rust` runs `scripts/check_rust_gate_paths.py`. It derives
-what must be gated from what the `lint-rust` recipe reads, from the tracked
-config-file names, and from every tracked `.rs` file — rather than from a list
+what must be gated from what the `lint-rust` recipe reads (including the
+`scripts/` modules its guards import), from the tracked config-file names, from
+tracked sources, fixtures, and build inputs, and from the `../` path literals in
+Rust sources that reach outside the source trees — rather than from a list
 someone has to remember — and fails when the three drift. Change them together.
 
 Deriving from the tracked sources is what catches a whole source *tree* going
@@ -213,23 +294,29 @@ runs first — a clean tree exercises only the shapes it happens to contain.
 ### The unreachable-module guard
 
 `make lint-rust` also runs `scripts/check_module_reachability.py`, which fails
-when a file under a workspace crate's `src/` is not reachable from that crate's
-roots through `mod` declarations. Such a file compiles into nothing, so
+when a file under a workspace crate's `src/`, `tests/`, `benches/` or
+`examples/` is not reachable through `mod` declarations from any of that
+crate's targets. Such a file compiles into nothing, so
 `cargo build`, `cargo clippy`, `cargo fmt --all` and `cargo test` are all silent
 about it — it looks like source and ships nothing. Four stale trees had
 accumulated this way, together holding ~2,200 lines and 26 tests that had never
 run ([#12735](https://github.com/spiceai/spiceai/issues/12735),
 [#12737](https://github.com/spiceai/spiceai/issues/12737)).
 
-Roots come from `cargo metadata`, so a `path = "…"` target override in a
-`Cargo.toml` is honoured without the script parsing manifests. Only `src/` is in
-scope: cargo auto-discovers `benches/`, `tests/` and `examples/` files as their
-own targets, so they are reachable with no `mod` declaration and including them
-reports ~200 files that are all fine.
+Roots are every target `cargo metadata` lists — library, binaries, tests,
+benches and examples — so auto-discovered targets, `autotests = false`, and a
+`path = "…"` target override are all honoured without the script parsing
+manifests. That is what catches a test that silently runs nothing: a top-level
+`tests/*.rs` that a crate with `autotests = false` never declares, or a file in
+a `tests/` subdirectory no `mod` reaches (see
+[`integration_test_layout.md`](integration_test_layout.md)).
 
 The walk handles the cases a regex over `mod` alone gets wrong — `#[path = "…"]`
-redirects, declarations behind `#[cfg(…)]` (still declarations), inline
-`mod x { … }` nesting, and `mod` tokens inside comments and string literals.
+redirects (a file loaded this way owns its directory, like `mod.rs`), every
+target root owning its directory whatever it is named, a file compiled both as
+a root and as another target's module (walked in each context), declarations
+behind `#[cfg(…)]` (still declarations), inline `mod x { … }` nesting, and
+`mod` tokens inside comments and string literals.
 `scripts/test_check_module_reachability.py` covers each one.
 
 ### Dependabot bumps are fast-tracked
@@ -267,9 +354,56 @@ Options:
 ```bash
 scripts/signoff -f            # sign off even with an uncommitted/unpushed tree
 scripts/signoff --no-verify   # attest without running the checks (honor system)
+scripts/signoff --note TEXT   # add TEXT to the description (with --no-verify: where the checks ran)
+scripts/signoff verify        # run the checks on HEAD, post no status (HEAD need not be pushed)
 scripts/signoff status        # does HEAD have its own sign-off?
 scripts/signoff --help        # full usage
 ```
+
+### Sign off several PRs with one run (`scripts/signoff-batch`)
+
+A full sign-off takes hours. `scripts/signoff-batch` runs the checks once for a
+set of PRs, and then attests each PR:
+
+```
+  trunk T ──┬── #a + T ──┐
+            ├── #b + T ──┼──▶ batch = T + #a' + #b' + #c' ──▶ scripts/signoff verify
+            └── #c + T ──┘                                         │
+                                                         pass ─────┴───── fail
+                                                           │                │
+                            push each #x' (no force push), │                │ push nothing; name the
+                            then signoff -f --no-verify    ▼                ▼ PRs that change the
+                            --note "... in batch with ..."                    failing crates
+```
+
+```bash
+scripts/signoff-batch 15040 15041 '#15047'   # merged in this order
+scripts/signoff-batch --plan 15040 15041     # build and check out the batch, then stop
+```
+
+1. The script pins `trunk` to one commit, T, and merges T into each PR head. These
+   merges are local until the checks pass.
+2. It merges the updated heads onto T, in the order given. A conflict with
+   `trunk`, or between two PRs, stops the run and names the files and PRs.
+3. It runs `scripts/signoff verify` on the batch, in a worktree that later runs
+   reuse, so the build cache stays warm. The default worktree is
+   `<checkout>-signoff-batch`; set `--worktree` or `SIGNOFF_BATCH_WORKTREE` to
+   change it. The log goes to `.git/signoff-batch/<batch>.log`.
+4. If the checks pass, the script asks for confirmation (skip it with `--yes`).
+   Then it pushes each head and attests it. The description names the other PRs
+   in the batch. A head that already had `trunk` is pushed too. Each push is
+   leased on the head the batch checked, so it is rejected if the branch moved
+   or was deleted during the run, and the script does not attest that PR.
+
+If the checks fail, the script pushes and attests nothing. It reads the log for
+crates that did not compile or had failing tests, and lists the PRs that change
+each crate or one of its workspace dependencies. The batch stays checked out, so
+you can inspect it or run the batch again without a suspect PR.
+
+A passing batch does not prove that each PR passes alone, because one PR can
+depend on another PR in the batch. The engineer who chooses the batch is
+responsible for that. The merge queue still runs the full suite on each PR
+before it reaches `trunk`.
 
 ### Remote sign-off (self-hosted runner)
 
@@ -277,10 +411,10 @@ When you can't (or don't want to) run the checks on your machine, dispatch the
 **Remote Sign-off** GitHub Actions workflow on a self-hosted runner:
 
 ```bash
-make signoff-remote                 # current branch
+make signoff-remote                 # current branch; prints the command that watches the run
 # equivalent to:
-gh workflow run signoff.yml -f branch=<your-branch>
-gh run watch --workflow signoff.yml
+gh workflow run signoff.yml -f branch=<your-branch>   # prints the created run's URL
+gh run watch <run-id>                                  # the number that URL ends in
 ```
 
 Sign-off runs only where it is accountable: your machine, or the Actions
@@ -379,11 +513,12 @@ even when the check is already green, which is the one case the success path
 deliberately skips. If the status post itself fails, the run says so and leaves
 **Attestation** showing the previous sign-off; re-dispatch or push to move it.
 
-Two cases the re-run cannot cover, both reported by the run rather than hidden:
-an **Attestation** run that is still in flight may already have read the status
-this verdict replaced, so it can finish green and needs re-running by hand; and
-a HEAD that only merges the base branch can *inherit* an earlier sign-off, which
-the failing status on HEAD does not veto ([#12357](https://github.com/spiceai/spiceai/issues/12357)).
+One case the re-run cannot cover, reported by the run rather than hidden: an
+**Attestation** run that is still in flight may already have read the status
+this verdict replaced, so it can finish green and needs re-running by hand. A
+HEAD that only merges the base branch cannot inherit past the failure, because
+**Attestation** rejects a failed sign-off on HEAD before it looks for one to
+inherit.
 
 A branch whose sign-off keeps running out of budget is contending for the pool
 rather than doing anything wrong. Remote runs already skip the branch-scoped
@@ -396,8 +531,12 @@ SSH key access to the host and `gh` auth on that machine.
 
 ### A cancelled Remote Sign-off is not a failed one
 
-`signoff.yml` sets `concurrency: signoff-<pr|branch>` with `cancel-in-progress`, so
-re-dispatching sign-off for a branch cancels the run before it. A cancelled job is
+`signoff.yml` cancels in progress at two levels: the workflow's concurrency group
+is keyed on the dispatch input (`signoff-<pr|branch>`), and the sign-off job's on
+the commit that input resolves to (`signoff-commit-<sha>`). So re-dispatching
+sign-off for a branch cancels the run before it, and so does dispatching
+`-f pr_number=<N>` for a commit a `-f branch=<branch>` run is already signing off,
+or the other way round. A cancelled job is
 killed by signal, and a run that was signalled judged nothing — so it must publish
 no verdict at all, in either direction: not the `failure` that says the branch's
 checks failed, and not the `success` that would clear a branch whose checks were
@@ -436,10 +575,10 @@ that passed and cost another 1-4 hour run:
 
 - Its own `Sign off` step completed, and the cancel signal landed in the window
   before the correction ran.
-- A second run signed the same commit off. The concurrency group keys on the
-  dispatch *input*, so `-f branch=my-branch` and `-f pr_number=123` for that same
-  branch are different groups: they do not cancel each other, and either can be
-  cancelled after the other has succeeded.
+- An earlier run had already signed the same commit off. Runs for one commit
+  share the sign-off job's commit-keyed group whichever input dispatched them, so
+  they cancel each other rather than overlap; but a re-dispatch for a commit that
+  is already signed off can itself be cancelled, and it then finds that `success`.
 
 **It reads until the commit stops changing.** The `if: cancelled()` step starts
 when the `Sign off` step is *marked* cancelled, which is before that step's
@@ -506,6 +645,14 @@ base merges on the first-parent chain. Make sure the commit under review is
 pushed, then run `make signoff` again. Any new code or manual merge resolution
 needs a fresh sign-off.
 
+### "The PR description's Evidence section is incomplete"
+
+**Attestation** lists what is missing from the description's Evidence section
+(see [Fill in the Evidence section](#fill-in-the-evidence-section)). Most often
+the evidence names an older commit and a later push changed shipped code:
+re-run the check at the new head and put that SHA in the section. Editing the
+description re-runs the check; you don't need to push.
+
 ### "Runner out of disk — checks did not complete"
 
 The sign-off runner's work volume filled up, so the run stopped before finishing
@@ -561,6 +708,57 @@ failure", which blamed the branch for the volume.
 Set `SIGNOFF_MIN_FREE_GIB` to change the floor. Locally both checks only warn and
 the output is not watched — your own disk is yours to manage.
 
+
+### "Cargo.lock does not match the manifests"
+
+Sign-off asks cargo, before it compiles anything, whether `Cargo.lock` still
+describes the workspace manifests — `cargo metadata --locked`, which is cargo's own
+resolution with permission to write the lockfile withheld. If it would have to write
+one, the branch is not evaluated and the status says so.
+
+**Run `cargo update --workspace`, commit the regenerated `Cargo.lock`, and push.**
+Not "run any cargo command": `cargo fmt` and `cargo --version` resolve nothing, and
+anything run under `--locked` is refused for this very reason.
+
+`pr.yml`'s `Build and Test` runs the same check, as
+`scripts/signoff preflight-lockfile`, immediately after the toolchain setup — one
+implementation rather than two, for the reason two copies of a guard always drift.
+It answers there in about ten seconds, against the same question that job otherwise
+asks in its *last* step, after the whole suite has run. On 2026-08-26 that cost 13
+merge-queue branches the better part of an hour each, and the report was the single
+line `Update Cargo.lock`
+([#13598](https://github.com/spiceai/spiceai/issues/13598)).
+
+The queue is also where this shape of staleness is born: one PR changes a version in
+`[workspace.package]` while another adds or renames a member, git merges both
+cleanly because they touch different regions of the lockfile, and the combination is
+stale. Neither author can see it on their own PR, where `Attestation` is the only
+job that runs — so the sign-off gate is the first place anyone can be told.
+
+A missing lockfile reports the same way. That is cargo's own reading of `--locked`,
+and it matters here because `git diff` cannot see one: a branch that deletes
+`Cargo.lock` and lets the first cargo command recreate it has an *untracked* file,
+which a diff-based check passes.
+
+Two deliberate asymmetries:
+
+- **An unrecognised cargo failure is not a verdict.** An unreachable registry or a
+  manifest cargo cannot parse warns and passes; reporting it as a stale lockfile
+  would send you to regenerate a file that was never the problem. The full gate
+  reports the real cause minutes later with better context.
+- **Because of that, the lockfile is re-checked after the gate runs.** `lint-rust`
+  and `nextest` invoke cargo *without* `--locked`, so on a failure the preflight
+  could not read, cargo brings the lockfile up to date on its way past. Without the
+  second look, the run would post `signoff=success` for a HEAD whose committed
+  lockfile does not describe it. The comparison is against a snapshot taken before
+  the checks, so `scripts/signoff -f` on a tree already carrying lockfile edits is
+  judged on what *this run* changed.
+
+The guard's own wording is checked against the pinned toolchain rather than assumed:
+`scripts/test_signoff_disk_guard.sh` builds a one-crate fixture whose lockfile
+really is stale and asserts that cargo's refusal is still recognised, so a reworded
+diagnostic after a channel bump fails a test instead of silently retiring the check.
+
 ### "Compiler cache unreachable — checks did not complete"
 
 The pool's runners compile through `sccache` (`RUSTC_WRAPPER`, configured by
@@ -588,6 +786,51 @@ reclaiming space is then the remedy that fixes both. Unlike disk there is no
 after-the-fact backstop: the endpoint may well be answering again by the time the
 run ends, so the only evidence is what the build said while it was failing.
 
+### "Compiler subprocess crashed — checks did not complete"
+
+The compiler driver can lose a subprocess to a signal — a crash in `ld` itself,
+the kernel killing it for memory, or the driver's own frontend going down the
+same way — and reports it in its own words, with a crash snapshot beside them;
+cargo then stops the build at that crate:
+
+```
+clang: error: unable to execute command: Segmentation fault: 11
+clang: error: linker command failed due to signal (use -v to see invocation)
+clang: note: diagnostic msg: /var/folders/…/T/linker-crash-122a1e
+error: could not compile `cayenne` (test "result_correctness_vs_sqlite_test") due to 1 previous error
+```
+
+The driver words a crash in its own frontend the same way, so the status names
+the class rather than the tool:
+
+```
+clang: error: unable to execute command: Segmentation fault: 11
+clang: error: clang frontend command failed due to signal (use -v to see invocation)
+error: could not compile `spiced` (lib) due to 1 previous error
+```
+
+**Re-dispatch it.** The artifact being produced never appeared, so the sign-off
+stopped there: whatever passed before it stands (the run above had already cleared
+lint), and nothing after it ran. None of that is a statement about your branch.
+The hedge is the same as for an unloadable test binary: if it recurs on this
+branch alone, or names a crate whose build this branch changes — a new build
+script, a dependency whose objects the linker cannot digest — the diff is worth
+suspecting.
+
+The same watcher reads this signature, and both halves are required: the
+compiler driver reporting a signal under its own `<driver>: error:` prefix at the
+start of the line (`clang`, `cc`, `gcc`, `g++`, `collect2` and their C++ spellings;
+`collect2` says `fatal error:`),
+*and* cargo's `could not compile` line. This repo's own suites assert on error
+strings, so a test that quotes the driver's wording and then fails stays a
+verdict about the branch; a `compile_error!` or build script whose text reads
+like a crash — prefix included — lands behind rustc's own `error:` rather than at
+the start of the line, and stays one too; and cargo's line alone is every
+ordinary compile error. Disk,
+cache, and an unloadable artifact all outrank it when they appear alongside,
+because each of those names a cause with its own remedy where this one only
+names the symptom.
+
 ### External contributors (forks)
 
 Posting a commit status requires write access to this repository, so
@@ -595,6 +838,84 @@ contributors working from a fork can't sign off on their own PR. A maintainer
 reviews the change and signs off on your behalf (or pushes a small follow-up and
 signs off). This mirrors the trusted-committer model — the full suite in the
 merge queue is still the real gate.
+
+## Trunk Health
+
+Some tests run after merge rather than in the merge queue: `trunk_tests.yml`
+runs the comprehensive set on `trunk` every 12 hours. That includes the nextest
+tests the gate leaves out (`NEXTEST_POST_MERGE_FILTER` in the `Makefile`, run by
+`make nextest-post-merge`), which neither `make signoff` nor the merge queue runs. A failure it finds is
+tracked as an open issue labeled `trunk-broken`, or as an open PR labeled
+`fixes-trunk` that fixes or reverts it. The required **Trunk Health** check
+(`trunk_health.yml`) keeps those from being ignored.
+
+**It blocks merging when either holds:**
+
+- **Overdue:** an open `trunk-broken` issue or `fixes-trunk` PR has carried its
+  label for more than 24 hours. The age counts from the most recent time the
+  label was added. The 24 hours are for triage: a flake or an infrastructure
+  fault should not stop all merging before anyone has looked at it.
+- **Untriaged:** the last four completed scheduled `trunk_tests.yml` runs on `trunk`
+  failed (cancelled runs are skipped), nothing is labeled, and nobody has
+  triaged a trunk failure since the older of those runs started. Triage is
+  adding or removing a `trunk-broken` or `fixes-trunk` label, or closing an
+  item that carries one. Filing the failure as a `trunk-broken` issue clears
+  this and starts that issue's 24 hours; dismissing an item or merging its fix
+  clears it until four more runs fail. Four is high on purpose: the labeled
+  items are the gate, and this only catches a failure nobody filed.
+
+**A PR may merge anyway when any holds:**
+
+- it is labeled `fixes-trunk`;
+- it closes, by a closing keyword such as `Fixes #N`, an issue labeled
+  `trunk-broken` (a plain mention does not count, nor does closing an
+  unlabeled issue);
+- it is a pure revert from a branch of this repository, by the same rule as
+  [Reverts are fast-tracked](#reverts-are-fast-tracked)
+  (`.github/scripts/pure_revert.mjs`). The rule reads the revert footers and
+  does not prove the changes undo the commits, so a fork's revert needs the
+  `fixes-trunk` label instead.
+
+The merge queue merges up to three entries together once the last one's checks
+pass, so the entries queued ahead of a PR merge on its run as well. In the
+merge queue the gate therefore judges every PR the group would merge: its own
+and those ahead of it not yet on `trunk`. A fix can't carry an unrelated PR
+past the block by being queued behind it.
+
+**Removing the label is the only override.** If an item should not block
+merging (a flake, an infrastructure fault, a failure in a test that is being
+retired), a maintainer removes its label. That is visible in the issue's
+history and needs no admin bypass. It also counts as triage, so the failed runs
+before it do not trip the untriaged condition; a failure that keeps happening
+trips it again after four more failed runs.
+
+**Where it runs.** It reports on the same branches as the other required checks, and guards only `trunk`: for a PR into a release or feature branch it passes at once, so a broken trunk never blocks a release fix. The merge-queue run is the one that blocks. The run on a
+pull request is advisory: it always passes, and when merging is blocked it
+posts one comment listing the blocking items and how to unblock. The run
+repeats only on the PR's own events (a push, a label, an edit), so the comment
+shows trunk's state as of the PR's last event: it can say blocked after the
+block cleared, and a PR that sees no events gets no warning when an item
+becomes overdue. The merge-queue run always reads the current state. A fork's
+token cannot comment, so on a fork PR the report is in the job summary. The
+gate reads labels, label events, workflow runs and the PR's closing issues
+with the job's token, and runs `.github/scripts/trunk_health.mjs` from the
+base commit, never the PR's. The workflow file that runs it still comes from
+the PR, as for every check here, so a change to `trunk_health.yml` or to the
+gate's script is a change to the gate and gets the same review as any other
+`.github/` change (CODEOWNERS). When it cannot read that state in the merge
+queue, it fails closed; re-run the check. Only closing links to this
+repository's issues count toward the exemption.
+
+Anyone with triage permission can add or remove the labels, so they can block
+or unblock merging: the same trust level as approving or enqueueing a PR.
+
+**Rollout.** Once `trunk_health.yml` is on `trunk`, a maintainer creates the
+two labels (`gh label create trunk-broken`, `gh label create fixes-trunk`) and
+runs `scripts/signoff install --yes`, which adds `Trunk Health` to the required
+checks (see [Configure the ruleset](#configure-the-ruleset)). Until then the
+check runs but does not block. It is safe to require before
+`trunk_tests.yml` exists: with no such workflow, the untriaged condition
+stays off.
 
 ## For maintainers
 
@@ -621,16 +942,25 @@ Required checks in the merge queue (the `trunk` ruleset):
 - `enforce-pull-with-spice`
 - `Rust Lint`
 - `Build and Test`
-- `Build (release profile)`
 - `Integration Tests (part 1/2/3)`
 - `ADBC Integration Tests`
-- `Features Check`
 - `Check Rust Licenses`
 - `E2E Test CI` (a summary "gate" job over the whole E2E matrix)
+- `Verify Verus proofs` (one context for every crate that carries Verus proofs —
+  `crates/hash-index` and `crates/cache` today; a normal `cargo build` erases the
+  specifications, so no other check would notice a postcondition that stopped
+  holding. Crate-agnostic on purpose: a crate opting in changes the verify loop
+  in `verus_verify.yml`, not the required-check name)
+
+`Features Check` (features.yml) is **not** required: that workflow is disabled,
+and a required check nothing reports blocks every pull request instead of
+passing it. Re-enable the workflow before adding it back to `REQUIRED_CHECKS`.
 
 Advisory checks that also run on `merge_group` but don't block (they can be
-promoted to required with a gate job later): `integration tests (llms)`,
-`Elasticsearch Integration Tests`, `Helm Lint`.
+promoted to required with a gate job later): `Elasticsearch Integration Tests`,
+`Helm Lint`. The model integration tests (`integration tests (llms)`) run after
+merge instead: on a push that touches the model crates, and in every
+`trunk_tests.yml` run, where a failure counts toward Trunk Health.
 
 GitHub uses one required-checks list both before queue entry and on the merge
 queue commit. Therefore every required workflow triggers on both `pull_request`

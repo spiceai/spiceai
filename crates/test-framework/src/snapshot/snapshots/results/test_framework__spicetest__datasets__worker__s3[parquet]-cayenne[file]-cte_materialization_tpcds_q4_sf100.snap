@@ -1,0 +1,18 @@
+---
+source: crates/test-framework/src/spicetest/datasets/worker.rs
+description: "Query: tpcds_q4"
+---
++------------------+---------------------+--------------------+--------------------------------------+
+| customer_id      | customer_first_name | customer_last_name | customer_email_address               |
++------------------+---------------------+--------------------+--------------------------------------+
+| AAAAAAAAAAABBAAA | Donald              | Brewer             | Donald.Brewer@G3i53520XJvBdB.com     |
+| AAAAAAAAAAACCAAA | Terry               | Simmons            | Terry.Simmons@1r68pfc.com            |
+| AAAAAAAAAAACHBAA | Francis             | Thompson           | Francis.Thompson@5UUHX2hOD2rXmfG.org |
+| AAAAAAAAAAACIAAA | Evelyn              | Ferris             | Evelyn.Ferris@qpssYInrgJATg.com      |
+| AAAAAAAAAAACJBAA | Kenneth             | Bragg              | Kenneth.Bragg@OSHvXAn4jZqOn4.org     |
+| AAAAAAAAAAAEABAA |                     |                    |                                      |
+| AAAAAAAAAAAFCAAA | Nathan              | Moore              | Nathan.Moore@HpBGiCZLnbnTe37M.edu    |
+| AAAAAAAAAAAGKBAA | Leslie              | Lee                | Leslie.Lee@LoyenT49BO3.com           |
+| AAAAAAAAAAAGLAAA | Stephanie           | Allen              | Stephanie.Allen@BzK1bpxMDPnxzCS.edu  |
+| AAAAAAAAAAAHLBAA | George              | Belt               | George.Belt@P8sQd.com                |
++------------------+---------------------+--------------------+--------------------------------------+

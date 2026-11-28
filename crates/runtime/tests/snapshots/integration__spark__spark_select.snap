@@ -2,17 +2,17 @@
 source: crates/runtime/tests/spark/mod.rs
 description: Spark Integration Test Results
 ---
-+--------------------------------------------+-----------+
-| l_comment                                  | l_partkey |
-+--------------------------------------------+-----------+
-|  slyly bold notornis wake quickly blithely | 37435     |
-| blithely even pearls was slyly regular in  | 3037      |
-| ravely busy pinto beans. regular, r        | 139247    |
-| ithely about                               | 157238    |
-| requests. b                                | 141233    |
-| ecial theodolites. slyly ironic            | 167828    |
-| ly. blithely unusual deposits against      | 117961    |
-| en hockey players. speci                   | 42134     |
-| ly pending packages wake slyly             | 168569    |
-| sly ironic requests. final                 | 4660      |
-+--------------------------------------------+-----------+
++---------------------------------------------+-----------+
+| l_comment                                   | l_partkey |
++---------------------------------------------+-----------+
+| iously special notornis. carefully even Tir | 199997    |
+| ress ideas sleep blithely bl                | 199996    |
+| nusual requests a                           | 199996    |
+| ckly even ideas wake after the b            | 199996    |
+| beans nag quickly requests. rut             | 199996    |
+| ular platelets cajole across the careful    | 199995    |
+| uffily abo                                  | 199995    |
+| the regular accounts. slyly silent pinto    | 199994    |
+| s poach among the even deposits. careful    | 199991    |
+| lithely pending theodolites bo              | 199990    |
++---------------------------------------------+-----------+

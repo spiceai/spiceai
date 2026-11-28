@@ -44,14 +44,17 @@ inputs:
         - 'install/**'
         - 'Cargo.toml'
         - 'Cargo.lock'
+        # The spice CLI embeds the Spicepod schema (`include_str!`) to type `--set` values.
+        - '.schema/spicepod.schema.json'
+        - 'version.txt'
+        - '**/*.snap'
+        - '**/*.proto'
         - 'go.mod'
         - 'go.sum'
         - 'Makefile'
         # Dot-prefixed directories are spelled out literally even though
         # dorny/paths-filter runs picomatch with `dot: true`, so `**` would
-        # reach them: `.ci/clippy.toml` is the config the lint gate actually
-        # reads, and naming it keeps that explicit rather than incidental.
-        - '.ci/**'
+        # reach them: naming them keeps that explicit rather than incidental.
         - '.config/**'
         - '.cargo/**'
         - '**/clippy.toml'
@@ -68,6 +71,21 @@ inputs:
         # The reachability guard's own regression harness runs in `lint-rust`,
         # so a change to it changes what the Rust gate enforces.
         - 'scripts/test_check_module_reachability.py'
+        - 'scripts/check_fork_patches.py'
+        - 'scripts/test_check_fork_patches.py'
+        - 'scripts/check_bench_mysql_load_nulls.py'
+        - 'scripts/test_check_bench_mysql_load_nulls.py'
+        - 'scripts/check_cayenne_data_path_fs.py'
+        - 'scripts/test_check_cayenne_data_path_fs.py'
+        - 'scripts/cayenne_data_path_fs_allowlist.json'
+        # Imported by the guards above, so it changes what each of them enforces; its
+        # harness runs in `lint-rust` too.
+        - 'scripts/rust_guard_common.py'
+        - 'scripts/test_rust_guard_common.py'
+        # Decides which test binaries `make nextest` builds; its harness runs in `lint-rust`.
+        - 'scripts/nextest_build_targets.py'
+        - 'scripts/test_nextest_build_targets.py'
+        - 'docs/dev/fork_patches.md'
         - 'rust-toolchain'
         - 'rust-toolchain.toml'
 
@@ -84,12 +102,23 @@ runs:
       uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
       with:
         filters: ${{ inputs.filters }}
+        # On `merge_group`, diff against the target branch, not the default
+        # `merge_group.base_sha`. For an entry queued behind others, `base_sha` is the
+        # previous entry's queue commit, so the default diff holds only this entry's own
+        # PR. The queue's HEADGREEN strategy merges every entry below one whose required
+        # checks pass, so a docs-only entry that skipped its jobs would land a code
+        # change ahead of it whose own run failed or never finished. Naming the branch
+        # makes the filter diff from the merge-base with it: every change the merge
+        # would land. Empty on other events, which keep the filter's default base.
+        base: ${{ github.event_name == 'merge_group' && github.event.merge_group.base_ref || '' }}
 
     - name: Check for relevant changes
       id: check_changes
       shell: bash
+      env:
+        CHANGED_CODE_FILES_CODE_CHANGES: ${{ steps.changed-code-files.outputs.code_changes }}
       run: |
-        result='${{ steps.changed-code-files.outputs.code_changes }}'
+        result="${CHANGED_CODE_FILES_CODE_CHANGES}"
         if [ "$result" != "true" ] && [ "$result" != "false" ]; then
           echo "::error::check-code-changes: the 'filters' input must define a 'code_changes' group"
           exit 1

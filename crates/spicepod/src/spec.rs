@@ -298,8 +298,12 @@ pub struct SpicepodDefinition {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub management: Option<Management>,
 
-    /// Optional acceleration snapshot configuration
+    /// Deprecated: snapshots are stored in the `snapshots/` folder of
+    /// `runtime.state.location`. A dataset sets `acceleration.snapshots_location`,
+    /// `acceleration.snapshots_params` and
+    /// `acceleration.snapshots_bootstrap_on_failure_behavior` to override it.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schemars", schemars(extend("deprecated" = true)))]
     pub snapshots: Option<Snapshots>,
 
     /// Optional extensions configuration
@@ -357,9 +361,11 @@ pub struct SpicepodDefinition {
     #[serde(default)]
     pub functions: Vec<ComponentOrReference<Function>>,
 
+    /// Spicepods this one depends on, under `spicepods/`. Each entry is the
+    /// reference itself (`acme/support`), or a mapping that also sets `trust`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     #[serde(default)]
-    pub dependencies: Vec<String>,
+    pub dependencies: Vec<crate::dependency::Dependency>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Default)]

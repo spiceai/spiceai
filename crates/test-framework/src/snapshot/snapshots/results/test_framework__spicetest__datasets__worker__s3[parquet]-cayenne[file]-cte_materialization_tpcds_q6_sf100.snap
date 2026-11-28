@@ -1,0 +1,18 @@
+---
+source: crates/test-framework/src/spicetest/datasets/worker.rs
+description: "Query: tpcds_q6"
+---
++-------+------+
+| state | cnt  |
++-------+------+
+| DC    | 81   |
+| DE    | 231  |
+| HI    | 316  |
+| RI    | 359  |
+| CT    | 693  |
+| NH    | 817  |
+| MA    | 1061 |
+| VT    | 1106 |
+| AZ    | 1206 |
+| NV    | 1359 |
++-------+------+

@@ -34,8 +34,8 @@ use super::backend::ServiceBackend;
 use super::model::{LogSource, ServiceScope, Supervisor};
 use crate::error::{Error, Result};
 
-/// File name (relative to the resolved Spice config dir) of the manifest.
-pub(crate) const SERVICE_MANIFEST_FILE: &str = "service.json";
+/// File name (relative to the Cloud Connect state directory) of the manifest.
+pub(crate) use runtime_cloud_connect::config::SERVICE_MANIFEST_FILE;
 
 /// [`SERVICE_MANIFEST_FILE`] as a C string, for the descriptor-relative
 /// syscalls. Spelled as a literal rather than built with `CString::new` so this
@@ -396,11 +396,10 @@ impl ServiceManifest {
             // pathname now points at, which is what the descriptor exists to
             // stop being trusted.
             if config.descriptor().is_none() && !nix::unistd::Uid::effective().is_root() {
-                std::fs::create_dir_all(config_dir).map_err(|e| Error::CloudConnectIo {
-                    message: format!(
-                        "create the Spice config directory {}: {e}",
-                        config_dir.display()
-                    ),
+                runtime_cloud_connect::state_dir::check(config_dir, true).map_err(|e| {
+                    Error::CloudConnectIo {
+                        message: e.to_string(),
+                    }
                 })?;
             }
             let directory = open_pinned_manifest_directory(config, &self.owner)?;
@@ -854,7 +853,7 @@ fn remove_manifest_in_directory(
     // The same bounded read the load path uses, so the type, link-count and
     // size limits an uninstall re-checks cannot drift from the ones a load
     // applies. An absent manifest is the idempotent case, not a failure.
-    let Some((bytes, metadata)) = read_manifest_in_directory(directory).map_err(&io_error)? else {
+    let Some((bytes, metadata)) = read_manifest_in_directory(directory).map_err(io_error)? else {
         return directory.sync_all().map_err(io_error);
     };
     let mode = metadata.permissions().mode() & 0o7777;
@@ -1177,9 +1176,39 @@ mod tests {
         let dir = tempfile::tempdir().expect("create tempdir");
         let fake = FakeBackend::new(dir.path());
         let instance_dir = dir.path().join("edge-1");
-        manifest_for(&fake, &instance_dir)
+        let manifest = manifest_for(&fake, &instance_dir);
+
+        // A directory that never held a manifest.
+        manifest
             .remove(&PinnedConfigDir::unlocked(dir.path()))
-            .expect("idempotent removal");
+            .expect("removing a manifest that was never written is idempotent");
+
+        // A manifest that is removed is gone, and removing it again succeeds.
+        let config_dir = instance_dir.join(".spice");
+        let path = ServiceManifest::path_in(&config_dir);
+        manifest
+            .write(&PinnedConfigDir::unlocked(&config_dir))
+            .expect("write manifest");
+        assert!(path.is_file(), "{} was not written", path.display());
+
+        manifest
+            .remove(&PinnedConfigDir::unlocked(&config_dir))
+            .expect("remove the manifest");
+        assert!(!path.exists(), "{} survived its removal", path.display());
+        assert_eq!(
+            ServiceManifest::load(
+                &PinnedConfigDir::unlocked(&config_dir),
+                &instance_dir,
+                &fake
+            )
+            .expect("load after removal"),
+            None
+        );
+
+        manifest
+            .remove(&PinnedConfigDir::unlocked(&config_dir))
+            .expect("removing an already-removed manifest is idempotent");
+        assert!(!path.exists(), "{}", path.display());
     }
 
     #[cfg(unix)]

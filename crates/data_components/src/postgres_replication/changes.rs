@@ -39,10 +39,11 @@ use async_trait::async_trait;
 use snafu::ensure;
 
 use super::pgoutput::{Relation, TupleData, Value};
+use super::xid_registry::EchoKeys;
 use super::{PgOutputDecodeSnafu, Result, XidRegistry};
 use crate::cdc::{
     ChangeBatch, ChangeBatchError, ChangeEnvelope, ChangeRows, CommitChange, CommitError,
-    changes_schema,
+    RedactedValue, changes_schema,
 };
 
 /// Microseconds between the Unix epoch (1970-01-01) and the Postgres epoch
@@ -53,6 +54,100 @@ const PG_EPOCH_MICROS: i64 = 946_684_800_000_000;
 /// Days between the Unix epoch and the Postgres epoch. Binary `date` is days
 /// since the Postgres epoch; Arrow `Date32` is days since the Unix epoch.
 const PG_EPOCH_DAYS: i32 = 10_957;
+
+const PG_BOOL_OID: u32 = 16;
+const PG_CHAR_OID: u32 = 18;
+const PG_INT8_OID: u32 = 20;
+const PG_INT2_OID: u32 = 21;
+const PG_INT4_OID: u32 = 23;
+const PG_OID_OID: u32 = 26;
+const PG_FLOAT4_OID: u32 = 700;
+const PG_FLOAT8_OID: u32 = 701;
+const PG_DATE_OID: u32 = 1082;
+const PG_TIME_OID: u32 = 1083;
+const PG_TIMESTAMP_OID: u32 = 1114;
+const PG_TIMESTAMPTZ_OID: u32 = 1184;
+const PG_NUMERIC_OID: u32 = 1700;
+
+/// An integer or float decoded by its wire type, before conversion to the
+/// builder's type ([`FieldBuilder::append_binary_of_another_type`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum WireNumber {
+    Int(i64),
+    Float(f64),
+}
+
+impl std::fmt::Display for WireNumber {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Int(v) => write!(f, "{v}"),
+            Self::Float(v) => write!(f, "{v}"),
+        }
+    }
+}
+
+impl WireNumber {
+    /// The value as `T`, or `None` when `T` cannot hold it exactly: a float with
+    /// a fractional part, a non-finite float, or a value out of `T`'s range.
+    /// `-0.0` becomes `0`, as every SQL cast to an integer does.
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "the float is integral and below 2^127 in magnitude, so `as i128` is exact"
+    )]
+    fn to_int<T: TryFrom<i128>>(self) -> Option<T> {
+        let wide = match self {
+            Self::Int(v) => i128::from(v),
+            Self::Float(v) if v.is_finite() && v.fract() == 0.0 && v.abs() < 2f64.powi(127) => {
+                v as i128
+            }
+            Self::Float(_) => return None,
+        };
+        T::try_from(wide).ok()
+    }
+
+    /// The value as `f32`, or `None` when `f32` cannot hold it exactly. Every
+    /// `f32` is an `f64`, so a value `f64` cannot hold is not an `f32` either.
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::float_cmp,
+        reason = "the conversion is checked by converting back and comparing exactly"
+    )]
+    fn to_f32(self) -> Option<f32> {
+        self.to_f64().and_then(|v| {
+            let f = v as f32;
+            (f64::from(f) == v || v.is_nan()).then_some(f)
+        })
+    }
+
+    /// The value as `f64`, or `None` when `f64` cannot hold it exactly.
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_precision_loss,
+        reason = "the conversion is checked by converting back and comparing"
+    )]
+    fn to_f64(self) -> Option<f64> {
+        match self {
+            Self::Int(v) => {
+                let f = v as f64;
+                (f as i128 == i128::from(v)).then_some(f)
+            }
+            Self::Float(v) => Some(v),
+        }
+    }
+
+    /// The unscaled `Decimal128(precision, scale)` value, or `None` when the
+    /// decimal cannot hold it exactly. Only an integer converts: a float's
+    /// binary fraction has no exact decimal form in general.
+    fn to_decimal128(self, precision: u8, scale: i8) -> Option<i128> {
+        let Self::Int(v) = self else {
+            return None;
+        };
+        let scale = u32::try_from(scale).ok()?;
+        let unscaled = i128::from(v).checked_mul(10i128.checked_pow(scale)?)?;
+        let bound = 10i128.checked_pow(u32::from(precision))?;
+        (unscaled.abs() < bound).then_some(unscaled)
+    }
+}
 
 /// One logical change derived from a pgoutput message.
 #[derive(Debug, Clone)]
@@ -229,8 +324,35 @@ pub fn build_change_batch(
                     let value = change.row.columns.get(*source_idx).and_then(Option::as_ref);
                     // The source column's Postgres type OID drives binary-format
                     // decoding; the text path ignores it.
-                    let type_oid = relation.columns[*source_idx].type_oid;
-                    data_builders[col_idx].append(value, change.op, type_oid)?;
+                    let column = &relation.columns[*source_idx];
+                    // A delete applies by primary key. Under `REPLICA IDENTITY FULL`
+                    // its old row carries every column, and one whose source type
+                    // changed may hold a value the column's type cannot; it is
+                    // carried as NULL, as `REPLICA IDENTITY DEFAULT` sends it,
+                    // rather than refusing a delete that does not depend on it.
+                    // Only a fixed-width column takes this path, and it is skipped
+                    // before any decode, so no partial value reaches the builder.
+                    if change.op == ChangeOp::Delete
+                        && !column.is_key
+                        && matches!(value, Some(Value::Binary(_)))
+                        && !data_builders[col_idx].decodes_wire_type(column.type_oid)
+                    {
+                        data_builders[col_idx].append_null();
+                        continue;
+                    }
+                    data_builders[col_idx]
+                        .append(value, change.op, column.type_oid)
+                        .map_err(|e| match e {
+                            super::Error::PgOutputDecode { message } => {
+                                super::Error::PgOutputDecode {
+                                    message: format!(
+                                        "column '{}': {message}",
+                                        dataset_schema.field(col_idx).name()
+                                    ),
+                                }
+                            }
+                            other => other,
+                        })?;
                 }
                 None => data_builders[col_idx].append_null(),
             }
@@ -508,25 +630,24 @@ impl PgChangeRows {
         None
     }
 
-    /// Drop every buffered transaction chunk whose xid the registry recognizes
-    /// as one of this dataset's own write-back deliveries — the echo of a
-    /// commit Spice itself issued. Called by the per-dataset consumer
-    /// ([`super::shared::MemberMailboxReceiver::pop`]), not the shared pump:
-    /// [`XidRegistry::contains`] is a lock-free read of a small mirror, so
-    /// filtering here costs nothing on the shared demux, and only the one
-    /// dataset that actually produced the echo pays for decoding (and
-    /// immediately discarding) it, rather than every table sharing the pump.
+    /// Drop every change in a buffered transaction chunk that is a redundant echo
+    /// of one of this dataset's own write-back deliveries — a commit Spice itself
+    /// issued, carrying rows the accelerator already holds. Called by the
+    /// per-dataset consumer ([`super::shared::MemberMailboxReceiver::pop`]), not
+    /// the shared pump: [`XidRegistry::contains`] is a lock-free read of a small
+    /// mirror, so filtering here costs nothing on the shared demux, and only the
+    /// one dataset that actually produced the echo pays for decoding it.
     ///
-    /// Returns what the pass observed ([`EchoScan`]) — this method only reads the
-    /// registry's lock-free membership mirror, never its own (async) state.
-    pub(super) fn drop_echoed(&mut self, registry: &XidRegistry) -> EchoScan {
-        // Compact both index-aligned vectors in place: keep a write cursor at the
-        // next surviving slot, shift each kept chunk down over the gaps an echo
-        // leaves, then truncate. When nothing echoes — the common case, since most
-        // transactions carry an xid this dataset never wrote — the cursor stays in
-        // lockstep with the scan, no swap runs, and the buffers (and their hints)
-        // are left untouched, so a clean pop pays nothing beyond the membership
-        // reads.
+    /// An echo's change for a key is kept, not dropped, when that key changed
+    /// through the stream after the delivery read it from the accelerator: the
+    /// accelerator no longer holds what the delivery wrote, and the echo is the
+    /// change that carries the source's final row (#16505; see
+    /// [`XidRegistry::begin_read`]). Every change that survives, foreign or kept
+    /// echo, is recorded against its key at `change_lsn`, the envelope's flush
+    /// position.
+    ///
+    /// Returns what the pass observed ([`EchoScan`]).
+    pub(super) fn drop_echoed(&mut self, registry: &XidRegistry, change_lsn: u64) -> EchoScan {
         // Unreachable in production: the pump tracks xids for exactly the members
         // that hold a registry, and only such a member calls this. Keeping every
         // chunk is the safe direction for a state that should not arise — it
@@ -535,29 +656,76 @@ impl PgChangeRows {
             return EchoScan::default();
         };
         let mut scan = EchoScan::default();
-        let mut kept = 0;
-        for read in 0..xids.len() {
-            if let Some(xid) = xids[read] {
-                if registry.contains(xid.get()) {
-                    // Leave the echoed chunk behind the write cursor; the final
-                    // `truncate` discards it. Record its xid for the caller.
-                    scan.dropped.push(xid.get());
-                    continue;
-                }
-                // Surviving with a transaction id this dataset did not issue:
-                // someone else wrote this table. A chunk with no xid is not
-                // counted either way — only a positively identified foreign
-                // transaction is.
+        // Membership first, from the mirror, before taking the per-key state:
+        // the registry never holds both locks at once.
+        let echoes: Vec<Option<u32>> = xids
+            .iter()
+            .map(|xid| {
+                xid.map(NonZeroU32::get)
+                    .filter(|&xid| registry.contains(xid))
+            })
+            .collect();
+        let mut echo_keys = registry.echo_keys();
+        let mut changed = false;
+        for (chunk, (xid, echo)) in self
+            .raw_chunks
+            .iter_mut()
+            .zip(xids.iter().zip(echoes.iter()))
+        {
+            if let Some(echo_xid) = *echo {
+                scan.dropped.push(echo_xid);
+                let before = chunk.len();
+                chunk.retain(|message| {
+                    let keys = change_keys(&self.relation, message);
+                    let needed = match &keys {
+                        ChangeKeys::Keys(keys) => keys
+                            .iter()
+                            .any(|key| echo_keys.echo_needed(echo_xid, Some(key))),
+                        ChangeKeys::All => echo_keys.echo_needed(echo_xid, None),
+                    };
+                    if needed {
+                        // A kept echo change is applied, so it is itself a
+                        // change to its keys that a later delivery's read may
+                        // not have observed.
+                        note_changed(&mut echo_keys, keys, change_lsn);
+                    }
+                    needed
+                });
+                changed |= chunk.len() != before;
+                continue;
+            }
+            // Surviving with a transaction id this dataset did not issue:
+            // someone else wrote this table. A chunk with no xid is not counted
+            // either way — only a positively identified foreign transaction is —
+            // but its changes are applied all the same, so its keys are noted.
+            if xid.is_some() {
                 scan.saw_foreign_txn = true;
+            }
+            for message in chunk.iter() {
+                note_changed(
+                    &mut echo_keys,
+                    change_keys(&self.relation, message),
+                    change_lsn,
+                );
+            }
+        }
+        echo_keys.prune();
+        drop(echo_keys);
+        if !changed {
+            return scan;
+        }
+        // Compact both index-aligned vectors in place, dropping each chunk the
+        // filter emptied.
+        let mut kept = 0;
+        for read in 0..self.raw_chunks.len() {
+            if self.raw_chunks[read].is_empty() {
+                continue;
             }
             if read != kept {
                 self.raw_chunks.swap(read, kept);
                 xids.swap(read, kept);
             }
             kept += 1;
-        }
-        if scan.dropped.is_empty() {
-            return scan;
         }
         self.raw_chunks.truncate(kept);
         xids.truncate(kept);
@@ -567,6 +735,75 @@ impl PgChangeRows {
         self.byte_len = byte_len;
         scan
     }
+}
+
+/// The keys one buffered change message touches, for echo suppression.
+enum ChangeKeys {
+    /// The encoded replica-identity key of each row the message changes: one,
+    /// or two for an `UPDATE` that changes its key.
+    Keys(Vec<Vec<u8>>),
+    /// Every key: a `TRUNCATE`, or a message whose key could not be read.
+    All,
+}
+
+fn note_changed(echo_keys: &mut EchoKeys, keys: ChangeKeys, lsn: u64) {
+    match keys {
+        ChangeKeys::Keys(keys) => {
+            for key in keys {
+                echo_keys.note_changed(key, lsn);
+            }
+        }
+        ChangeKeys::All => echo_keys.note_all_changed(lsn),
+    }
+}
+
+/// Decode the keys `message` changes. Change decoding is structural (it does not
+/// consult the decoder's relation cache), so a fresh decoder serves. A key that
+/// cannot be read, or a message that cannot be decoded, answers
+/// [`ChangeKeys::All`], which keeps an echo's change rather than dropping it.
+fn change_keys(relation: &Relation, message: &bytes::Bytes) -> ChangeKeys {
+    use super::pgoutput::{DecodedMessage, Decoder};
+    let tuples: Vec<TupleData> = match Decoder::new().decode(message.clone()) {
+        Ok(DecodedMessage::Insert { tuple, .. }) => vec![tuple],
+        Ok(DecodedMessage::Update { old, new, .. }) => old.into_iter().chain([new]).collect(),
+        Ok(DecodedMessage::Delete { old, .. }) => vec![old],
+        Ok(_) | Err(_) => return ChangeKeys::All,
+    };
+    let mut keys = Vec::with_capacity(tuples.len());
+    for tuple in &tuples {
+        let Some(key) = encode_key(relation, tuple) else {
+            return ChangeKeys::All;
+        };
+        if !keys.contains(&key) {
+            keys.push(key);
+        }
+    }
+    ChangeKeys::Keys(keys)
+}
+
+/// The replica-identity key columns of `tuple`, length-prefixed so distinct keys
+/// never encode alike. `None` when a key column is missing or unchanged-TOAST. A
+/// relation with no key columns encodes every row as the same (empty) key, so any
+/// change to the table counts as a change to every row an echo carries.
+fn encode_key(relation: &Relation, tuple: &TupleData) -> Option<Vec<u8>> {
+    let mut key = Vec::new();
+    for (idx, _) in relation
+        .columns
+        .iter()
+        .enumerate()
+        .filter(|(_, column)| column.is_key)
+    {
+        let (tag, bytes) = match tuple.columns.get(idx)? {
+            None => (b'n', &[][..]),
+            Some(Value::Text(bytes)) => (b't', bytes.as_ref()),
+            Some(Value::Binary(bytes)) => (b'b', bytes.as_ref()),
+            Some(Value::Unchanged) => return None,
+        };
+        key.push(tag);
+        key.extend_from_slice(&u32::try_from(bytes.len()).ok()?.to_be_bytes());
+        key.extend_from_slice(bytes);
+    }
+    Some(key)
 }
 
 /// Fixed per-value Arrow byte width for a data type, or 0 for variable-width
@@ -984,37 +1221,37 @@ impl FieldBuilder {
             Self::Bool(b) => b.append_value(matches!(s, "t" | "true" | "TRUE")),
             Self::Int8(b) => {
                 b.append_value(s.parse::<i8>().map_err(|e| super::Error::PgOutputDecode {
-                    message: format!("int8 parse '{s}': {e}"),
+                    message: format!("int8 parse {:?}: {e}", RedactedValue(s.len())),
                 })?);
             }
             Self::Int16(b) => {
                 b.append_value(s.parse::<i16>().map_err(|e| super::Error::PgOutputDecode {
-                    message: format!("int16 parse '{s}': {e}"),
+                    message: format!("int16 parse {:?}: {e}", RedactedValue(s.len())),
                 })?);
             }
             Self::Int32(b) => {
                 b.append_value(s.parse::<i32>().map_err(|e| super::Error::PgOutputDecode {
-                    message: format!("int32 parse '{s}': {e}"),
+                    message: format!("int32 parse {:?}: {e}", RedactedValue(s.len())),
                 })?);
             }
             Self::Int64(b) => {
                 b.append_value(s.parse::<i64>().map_err(|e| super::Error::PgOutputDecode {
-                    message: format!("int64 parse '{s}': {e}"),
+                    message: format!("int64 parse {:?}: {e}", RedactedValue(s.len())),
                 })?);
             }
             Self::UInt32(b) => {
                 b.append_value(s.parse::<u32>().map_err(|e| super::Error::PgOutputDecode {
-                    message: format!("uint32 parse '{s}': {e}"),
+                    message: format!("uint32 parse {:?}: {e}", RedactedValue(s.len())),
                 })?);
             }
             Self::Float32(b) => {
                 b.append_value(s.parse::<f32>().map_err(|e| super::Error::PgOutputDecode {
-                    message: format!("float32 parse '{s}': {e}"),
+                    message: format!("float32 parse {:?}: {e}", RedactedValue(s.len())),
                 })?);
             }
             Self::Float64(b) => {
                 b.append_value(s.parse::<f64>().map_err(|e| super::Error::PgOutputDecode {
-                    message: format!("float64 parse '{s}': {e}"),
+                    message: format!("float64 parse {:?}: {e}", RedactedValue(s.len())),
                 })?);
             }
             Self::Date32(b) => {
@@ -1026,7 +1263,7 @@ impl FieldBuilder {
                 use chrono::Timelike;
                 let t = chrono::NaiveTime::parse_from_str(s, "%H:%M:%S%.f").map_err(|e| {
                     super::Error::PgOutputDecode {
-                        message: format!("time parse '{s}': {e}"),
+                        message: format!("time parse {:?}: {e}", RedactedValue(s.len())),
                     }
                 })?;
                 let nanos_since_midnight = i64::from(t.num_seconds_from_midnight()) * 1_000_000_000
@@ -1047,17 +1284,17 @@ impl FieldBuilder {
             }
             Self::DictUtf8Int8(b) => {
                 b.append(s).map_err(|e| super::Error::PgOutputDecode {
-                    message: format!("dictionary append '{s}': {e}"),
+                    message: format!("dictionary append {:?}: {e}", RedactedValue(s.len())),
                 })?;
             }
             Self::DictUtf8Int16(b) => {
                 b.append(s).map_err(|e| super::Error::PgOutputDecode {
-                    message: format!("dictionary append '{s}': {e}"),
+                    message: format!("dictionary append {:?}: {e}", RedactedValue(s.len())),
                 })?;
             }
             Self::DictUtf8Int32(b) => {
                 b.append(s).map_err(|e| super::Error::PgOutputDecode {
-                    message: format!("dictionary append '{s}': {e}"),
+                    message: format!("dictionary append {:?}: {e}", RedactedValue(s.len())),
                 })?;
             }
             Self::List {
@@ -1100,6 +1337,143 @@ impl FieldBuilder {
         Ok(())
     }
 
+    /// Whether the builder decodes a binary value of `type_oid` itself: always
+    /// for a builder that is not fixed-width (its decode dispatches on the OID or
+    /// takes the bytes as they are), otherwise only for its own source type.
+    #[inline]
+    fn decodes_wire_type(&self, type_oid: u32) -> bool {
+        match self {
+            Self::Bool(_) => type_oid == PG_BOOL_OID,
+            Self::Int8(_) => type_oid == PG_CHAR_OID,
+            Self::Int16(_) => type_oid == PG_INT2_OID,
+            Self::Int32(_) => type_oid == PG_INT4_OID,
+            Self::Int64(_) => type_oid == PG_INT8_OID,
+            Self::UInt32(_) => type_oid == PG_OID_OID,
+            Self::Float32(_) => type_oid == PG_FLOAT4_OID,
+            Self::Float64(_) => type_oid == PG_FLOAT8_OID,
+            Self::Date32(_) => type_oid == PG_DATE_OID,
+            Self::Time64Nanos(_) => type_oid == PG_TIME_OID,
+            // The provider maps `timestamptz` to a timezone-bearing column and
+            // `timestamp` to a naive one; their payloads share a width but not
+            // a meaning, so each column decodes only its own kind.
+            Self::TimestampMicros(_, tz) | Self::TimestampNanos(_, tz) => {
+                type_oid
+                    == if tz.is_some() {
+                        PG_TIMESTAMPTZ_OID
+                    } else {
+                        PG_TIMESTAMP_OID
+                    }
+            }
+            Self::Decimal128(..) => type_oid == PG_NUMERIC_OID,
+            _ => true,
+        }
+    }
+
+    /// Handle a binary value whose source type is not the builder's own.
+    ///
+    /// The builder is typed from the dataset's working schema, which can differ
+    /// from the type a column has in the WAL: under `on_schema_change: block`
+    /// after the source column's type changed, or for WAL written before a
+    /// widening the dataset has already adopted. The `send` decoders check only
+    /// a value's length, so decoding its bytes as the builder's type would
+    /// misread any value of the same width. Instead, an integer or float is
+    /// decoded as its wire type and appended when the builder's type holds it
+    /// exactly, and any other value of a known source type is an error.
+    ///
+    /// Called only when [`Self::decodes_wire_type`] is `false`. Returns `false`,
+    /// appending nothing, when the wire type is not one this handles; the caller
+    /// then decodes the value as the builder's type.
+    #[cold]
+    #[inline(never)]
+    fn append_binary_of_another_type(&mut self, raw: &[u8], type_oid: u32) -> Result<bool> {
+        use postgres_protocol::types as pg;
+
+        let target = match self {
+            Self::Bool(_) => DataType::Boolean,
+            Self::Int8(_) => DataType::Int8,
+            Self::Int16(_) => DataType::Int16,
+            Self::Int32(_) => DataType::Int32,
+            Self::Int64(_) => DataType::Int64,
+            Self::UInt32(_) => DataType::UInt32,
+            Self::Float32(_) => DataType::Float32,
+            Self::Float64(_) => DataType::Float64,
+            Self::Date32(_) => DataType::Date32,
+            Self::Time64Nanos(_) => DataType::Time64(TimeUnit::Nanosecond),
+            Self::TimestampMicros(_, tz) => DataType::Timestamp(TimeUnit::Microsecond, tz.clone()),
+            Self::TimestampNanos(_, tz) => DataType::Timestamp(TimeUnit::Nanosecond, tz.clone()),
+            Self::Decimal128(_, precision, scale) => DataType::Decimal128(*precision, *scale),
+            _ => return Ok(false),
+        };
+        let (wire_name, decoded) = match type_oid {
+            PG_INT2_OID => (
+                "int2",
+                pg::int2_from_sql(raw).map(i64::from).map(WireNumber::Int),
+            ),
+            PG_INT4_OID => (
+                "int4",
+                pg::int4_from_sql(raw).map(i64::from).map(WireNumber::Int),
+            ),
+            PG_INT8_OID => ("int8", pg::int8_from_sql(raw).map(WireNumber::Int)),
+            PG_CHAR_OID => (
+                "\"char\"",
+                pg::char_from_sql(raw).map(i64::from).map(WireNumber::Int),
+            ),
+            PG_OID_OID => (
+                "oid",
+                pg::oid_from_sql(raw).map(i64::from).map(WireNumber::Int),
+            ),
+            PG_FLOAT4_OID => (
+                "float4",
+                pg::float4_from_sql(raw)
+                    .map(f64::from)
+                    .map(WireNumber::Float),
+            ),
+            PG_FLOAT8_OID => ("float8", pg::float8_from_sql(raw).map(WireNumber::Float)),
+            _ if type_oid == PG_NUMERIC_OID
+                || super::schema_evolution::map_pg_oid_to_arrow(type_oid, -1).is_some() =>
+            {
+                return PgOutputDecodeSnafu {
+                    message: format!(
+                        "postgres_replication: the source column's type (type oid {type_oid}) is not \
+                         the dataset column's type `{target}`, so its value cannot be decoded. The \
+                         source column's type changed since the dataset was registered; set \
+                         `on_schema_change: sync_all_columns` to adopt a widening, or restart Spice \
+                         so the dataset re-registers with the new type. See: \
+                         https://spiceai.org/docs/components/data-connectors/postgres"
+                    ),
+                }
+                .fail();
+            }
+            _ => return Ok(false),
+        };
+        let value = decoded.map_err(|e| super::Error::PgOutputDecode {
+            message: format!(
+                "postgres_replication: binary {wire_name} decode failed (type oid {type_oid}): {e}"
+            ),
+        })?;
+        let appended = match self {
+            Self::Int8(b) => value.to_int().map(|v| b.append_value(v)),
+            Self::Int16(b) => value.to_int().map(|v| b.append_value(v)),
+            Self::Int32(b) => value.to_int().map(|v| b.append_value(v)),
+            Self::Int64(b) => value.to_int().map(|v| b.append_value(v)),
+            Self::UInt32(b) => value.to_int().map(|v| b.append_value(v)),
+            Self::Float32(b) => value.to_f32().map(|v| b.append_value(v)),
+            Self::Float64(b) => value.to_f64().map(|v| b.append_value(v)),
+            Self::Decimal128(b, precision, scale) => value
+                .to_decimal128(*precision, *scale)
+                .map(|v| b.append_value(v)),
+            _ => None,
+        };
+        appended.map(|()| true).ok_or_else(|| super::Error::PgOutputDecode {
+            message: format!(
+                "postgres_replication: the {wire_name} value {value} (type oid {type_oid}) cannot be \
+                 stored in the dataset's `{target}` column without loss. The source column's type \
+                 changed since the dataset was registered; set `on_schema_change: sync_all_columns` \
+                 to adopt the wider type. See: https://spiceai.org/docs/components/data-connectors/postgres"
+            ),
+        })
+    }
+
     /// Decode a binary (`send`-format) pgoutput value directly into the typed
     /// builder. Reached when Postgres tags the column `b` under the binary
     /// output protocol. `type_oid` names the source type for diagnostics.
@@ -1123,6 +1497,10 @@ impl FieldBuilder {
                  {detail}"
             ),
         };
+
+        if !self.decodes_wire_type(type_oid) && self.append_binary_of_another_type(raw, type_oid)? {
+            return Ok(());
+        }
 
         match self {
             Self::Bool(b) => b.append_value(pg::bool_from_sql(raw).map_err(decode_err("bool"))?),
@@ -1351,7 +1729,10 @@ impl FieldBuilder {
 /// Arrow side only supports single-level lists.
 fn parse_pg_array_literal(s: &str) -> Result<Vec<Option<String>>> {
     let err = |reason: &str| super::Error::PgOutputDecode {
-        message: format!("postgres array literal parse '{s}': {reason}"),
+        message: format!(
+            "postgres array literal parse {:?}: {reason}",
+            RedactedValue(s.len())
+        ),
     };
 
     // Arrays with non-default lower bounds are prefixed: `[0:1]={a,b}`.
@@ -1423,7 +1804,7 @@ fn parse_pg_array_literal(s: &str) -> Result<Vec<Option<String>>> {
 fn parse_pg_date_days_since_epoch(s: &str) -> Result<i32> {
     let parsed = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").map_err(|e| {
         super::Error::PgOutputDecode {
-            message: format!("date parse '{s}': {e}"),
+            message: format!("date parse {:?}: {e}", RedactedValue(s.len())),
         }
     })?;
     let Some(epoch) = chrono::NaiveDate::from_ymd_opt(1970, 1, 1) else {
@@ -1452,7 +1833,7 @@ fn parse_pg_timestamp_nanos(s: &str) -> Result<i64> {
             });
     }
     PgOutputDecodeSnafu {
-        message: format!("timestamp parse '{s}' failed"),
+        message: format!("timestamp parse {:?} failed", RedactedValue(s.len())),
     }
     .fail()
 }
@@ -1712,6 +2093,31 @@ fn decode_binary_text(raw: &[u8], type_oid: u32) -> Result<Cow<'_, str>> {
         25 | 1043 | 1042 | 19 | 114 | 142 => {
             Ok(Cow::Borrowed(pg::text_from_sql(raw).map_err(decode_err)?))
         }
+        // jsonb_send prefixes its UTF-8 JSON text with the wire-format version.
+        3802 => {
+            let Some((&version, json)) = raw.split_first() else {
+                return PgOutputDecodeSnafu {
+                    message: "postgres_replication: missing JSONB binary format version"
+                        .to_string(),
+                }
+                .fail();
+            };
+            ensure!(
+                version == 1,
+                PgOutputDecodeSnafu {
+                    message: format!(
+                        "postgres_replication: unsupported JSONB binary format version {version}"
+                    )
+                }
+            );
+            ensure!(
+                !json.is_empty(),
+                PgOutputDecodeSnafu {
+                    message: "postgres_replication: missing JSONB binary text payload".to_string()
+                }
+            );
+            Ok(Cow::Borrowed(pg::text_from_sql(json).map_err(decode_err)?))
+        }
         // uuid → canonical lowercase hyphenated form.
         2950 => Ok(Cow::Owned(format_uuid(
             &pg::uuid_from_sql(raw).map_err(decode_err)?,
@@ -1833,7 +2239,7 @@ fn parse_pg_numeric_to_i128(s: &str, precision: u8, scale: i8) -> Result<i128> {
 
     let combined = format!("{int_part}{frac}");
     let magnitude: i128 = combined.parse().map_err(|e| super::Error::PgOutputDecode {
-        message: format!("numeric '{s}' parse to i128: {e}"),
+        message: format!("numeric {:?} parse to i128: {e}", RedactedValue(s.len())),
     })?;
     let value = sign * magnitude;
 
@@ -1941,7 +2347,10 @@ fn sci_err(s: &str, reason: &str) -> Result<String> {
 
 fn scientific_notation_numeric_error(s: &str, reason: &str) -> super::Error {
     super::Error::PgOutputDecode {
-        message: format!("scientific-notation numeric parse '{s}': {reason}"),
+        message: format!(
+            "scientific-notation numeric parse {:?}: {reason}",
+            RedactedValue(s.len())
+        ),
     }
 }
 
@@ -1951,7 +2360,7 @@ fn decode_hex(hex: &str) -> std::result::Result<Vec<u8>, String> {
     }
     let mut out = Vec::with_capacity(hex.len() / 2);
     let bytes = hex.as_bytes();
-    for pair in bytes.chunks_exact(2) {
+    for pair in bytes.as_chunks::<2>().0 {
         let h = hex_digit(pair[0])?;
         let l = hex_digit(pair[1])?;
         out.push((h << 4) | l);
@@ -1977,7 +2386,7 @@ fn parse_pg_timestamp_micros(s: &str) -> Result<i64> {
         return Ok(dt.and_utc().timestamp_micros());
     }
     PgOutputDecodeSnafu {
-        message: format!("timestamp parse '{s}' failed"),
+        message: format!("timestamp parse {:?} failed", RedactedValue(s.len())),
     }
     .fail()
 }
@@ -1988,6 +2397,23 @@ mod tests {
     use crate::postgres_replication::pgoutput::{Column as PgColumn, Value as PgValue};
     use arrow::array::{Array, AsArray};
     use arrow::datatypes::{DataType, Field, Schema};
+
+    /// A text value that fails to decode is never quoted in the error: row
+    /// values can hold credentials, and pgoutput decode errors are logged.
+    #[test]
+    fn decode_errors_never_show_text_values() {
+        const FAKE_SECRET: &str = "FAKE-api-key-do-not-log-0000";
+        let errors = [
+            parse_pg_date_days_since_epoch(FAKE_SECRET).expect_err("not a date"),
+            parse_pg_timestamp_nanos(FAKE_SECRET).expect_err("not a timestamp"),
+            parse_pg_array_literal(&format!("{{{FAKE_SECRET}")).expect_err("not an array"),
+        ];
+        for err in errors {
+            for rendered in [err.to_string(), format!("{err:?}")] {
+                assert!(!rendered.contains(FAKE_SECRET), "value leaked: {rendered}");
+            }
+        }
+    }
 
     #[test]
     fn lsn_committer_supports_deferral() {
@@ -2391,6 +2817,90 @@ mod tests {
         assert!(!name_is_null(&batch, 0));
     }
 
+    /// Regression test for #14718: under `REPLICA IDENTITY FULL`, a delete's
+    /// non-key value whose source type changed (here `float8` into the
+    /// registered `Int32`) is carried as NULL, not refused, and decodes nothing
+    /// into the builder, so the insert after it in the batch keeps its own value.
+    #[test]
+    fn delete_old_value_of_another_type_is_null_and_leaves_later_rows_intact() {
+        let schema: SchemaRef = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("k", DataType::Int32, true),
+        ]));
+        let relation = Relation {
+            relation_id: 3,
+            namespace: "public".into(),
+            name: "t".into(),
+            replica_identity: b'f',
+            columns: vec![
+                PgColumn {
+                    is_key: true,
+                    name: "id".into(),
+                    type_oid: 20,
+                    type_modifier: -1,
+                },
+                PgColumn {
+                    is_key: false,
+                    name: "k".into(),
+                    type_oid: 701,
+                    type_modifier: -1,
+                },
+            ],
+        };
+        let binary = |raw: Vec<u8>| Some(PgValue::Binary(Bytes::from(raw)));
+        let changes = [
+            DecodedChange {
+                op: ChangeOp::Delete,
+                row: TupleData {
+                    columns: vec![
+                        binary(1i64.to_be_bytes().to_vec()),
+                        binary(10.5f64.to_be_bytes().to_vec()),
+                    ],
+                },
+            },
+            DecodedChange {
+                op: ChangeOp::Create,
+                row: TupleData {
+                    columns: vec![
+                        binary(4i64.to_be_bytes().to_vec()),
+                        binary(2.0f64.to_be_bytes().to_vec()),
+                    ],
+                },
+            },
+        ];
+        let batch = build_change_batch(&schema, &relation, &changes).expect("build");
+        assert_op_column(&batch, &["d", "c"]);
+        let data = batch
+            .record
+            .column_by_name("data")
+            .expect("data")
+            .as_struct();
+        let k = data
+            .column_by_name("k")
+            .expect("k")
+            .as_primitive::<arrow::datatypes::Int32Type>();
+        assert!(k.is_null(0), "the delete's unfitting old value is NULL");
+        assert_eq!(k.value(1), 2, "the insert after it keeps its value");
+
+        // An insert with a value the column cannot hold is still refused.
+        let lossy = [DecodedChange {
+            op: ChangeOp::Create,
+            row: TupleData {
+                columns: vec![
+                    binary(5i64.to_be_bytes().to_vec()),
+                    binary(10.5f64.to_be_bytes().to_vec()),
+                ],
+            },
+        }];
+        let message = build_change_batch(&schema, &relation, &lossy)
+            .expect_err("lossy insert")
+            .to_string();
+        assert!(
+            message.contains("column 'k': postgres_replication: the float8 value 10.5"),
+            "{message}"
+        );
+    }
+
     #[test]
     fn truncate_produces_empty_row_entry() {
         let schema = non_nullable_users_schema();
@@ -2684,13 +3194,25 @@ mod tests {
 
     #[test]
     fn pg_array_literal_rejects_malformed() {
-        for bad in [
-            "not-an-array",
-            "{unterminated",
-            r#"{"open}"#,
-            "{{1,2},{3,4}}",
+        // Each malformed shape is paired with the rejection branch it must hit,
+        // so a change that rejects it for a different reason is caught.
+        for (bad, reason) in [
+            ("not-an-array", "expected {...}"),
+            ("{unterminated", "expected {...}"),
+            (r#"{"open}"#, "unterminated quoted element"),
+            ("{{1,2},{3,4}}", "multidimensional arrays are not supported"),
+            ("[0:1{a,b}", "unterminated bounds prefix"),
+            (r#"{"a\}"#, "dangling escape"),
         ] {
-            parse_pg_array_literal(bad).expect_err(bad);
+            let err = parse_pg_array_literal(bad).expect_err(bad);
+            assert_eq!(
+                err.to_string(),
+                format!(
+                    "pgoutput decode error: postgres array literal parse <{}-byte value not shown>: {reason}",
+                    bad.len()
+                ),
+                "wrong rejection for {bad}"
+            );
         }
     }
 
@@ -2979,6 +3501,238 @@ mod tests {
         fb.finish()
     }
 
+    /// Append one binary value of wire type `type_oid` into a builder of `dt`,
+    /// returning the built array or the decode error's text.
+    fn bin_convert(dt: &DataType, type_oid: u32, raw: &[u8]) -> Result<ArrayRef, String> {
+        let mut fb = FieldBuilder::with_capacity(dt, 1).expect("builder");
+        fb.append(
+            Some(&PgValue::Binary(Bytes::copy_from_slice(raw))),
+            ChangeOp::Create,
+            type_oid,
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(fb.finish())
+    }
+
+    /// Regression test for #14718: a numeric value whose wire type differs from
+    /// the column's type (the source column's type changed) is decoded as its
+    /// wire type, then stored only when the column's type holds it exactly.
+    #[test]
+    fn binary_number_of_another_type_converts_only_when_exact() {
+        let f8 = |v: f64| v.to_be_bytes().to_vec();
+        let f4 = |v: f32| v.to_be_bytes().to_vec();
+        let i8b = |v: i64| v.to_be_bytes().to_vec();
+        let i4 = |v: i32| v.to_be_bytes().to_vec();
+
+        let int32 = |r: Result<ArrayRef, String>| {
+            r.map(|a| a.as_primitive::<arrow::datatypes::Int32Type>().value(0))
+        };
+        assert_eq!(int32(bin_convert(&DataType::Int32, 701, &f8(2.0))), Ok(2));
+        assert_eq!(int32(bin_convert(&DataType::Int32, 701, &f8(-0.0))), Ok(0));
+        assert_eq!(int32(bin_convert(&DataType::Int32, 20, &i8b(-7))), Ok(-7));
+        assert_eq!(int32(bin_convert(&DataType::Int32, 700, &f4(3.0))), Ok(3));
+
+        let int64 = |r: Result<ArrayRef, String>| {
+            r.map(|a| a.as_primitive::<arrow::datatypes::Int64Type>().value(0))
+        };
+        assert_eq!(
+            int64(bin_convert(&DataType::Int64, 23, &i4(i32::MIN))),
+            Ok(i64::from(i32::MIN))
+        );
+        // 2^62 is exact in f64 and fits i64; 2^63 is exact in f64 and does not.
+        assert_eq!(
+            int64(bin_convert(&DataType::Int64, 701, &f8(2f64.powi(62)))),
+            Ok(1 << 62)
+        );
+
+        let float64 = |r: Result<ArrayRef, String>| {
+            r.map(|a| a.as_primitive::<arrow::datatypes::Float64Type>().value(0))
+        };
+        assert_eq!(
+            float64(bin_convert(&DataType::Float64, 23, &i4(-5))),
+            Ok(-5.0)
+        );
+        assert_eq!(
+            float64(bin_convert(&DataType::Float64, 700, &f4(0.1))),
+            Ok(f64::from(0.1f32))
+        );
+        assert_eq!(
+            float64(bin_convert(&DataType::Float64, 20, &i8b(1 << 53))),
+            Ok(9_007_199_254_740_992.0)
+        );
+        let neg_zero = float64(bin_convert(&DataType::Float64, 23, &i4(0))).expect("zero");
+        assert!(neg_zero == 0.0 && neg_zero.is_sign_positive());
+
+        let float32 = |r: Result<ArrayRef, String>| {
+            r.map(|a| a.as_primitive::<arrow::datatypes::Float32Type>().value(0))
+        };
+        assert_eq!(
+            float32(bin_convert(&DataType::Float32, 701, &f8(1.5))),
+            Ok(1.5)
+        );
+        assert_eq!(
+            float32(bin_convert(&DataType::Float32, 701, &f8(f64::INFINITY))),
+            Ok(f32::INFINITY)
+        );
+        assert!(
+            float32(bin_convert(&DataType::Float32, 701, &f8(f64::NAN)))
+                .expect("NaN")
+                .is_nan()
+        );
+        assert_eq!(
+            float32(bin_convert(&DataType::Float32, 23, &i4(16_777_216))),
+            Ok(16_777_216.0)
+        );
+
+        // `"char"` and `oid` values convert into integer columns, exactly.
+        let int32 = |r: Result<ArrayRef, String>| {
+            r.map(|a| a.as_primitive::<arrow::datatypes::Int32Type>().value(0))
+        };
+        assert_eq!(
+            int32(bin_convert(&DataType::Int32, 26, &42u32.to_be_bytes())),
+            Ok(42)
+        );
+        assert_eq!(
+            int64(bin_convert(&DataType::Int64, 26, &u32::MAX.to_be_bytes())),
+            Ok(i64::from(u32::MAX))
+        );
+        assert_eq!(int32(bin_convert(&DataType::Int32, 18, &[7u8])), Ok(7));
+        assert!(
+            bin_convert(&DataType::Int32, 26, &u32::MAX.to_be_bytes())
+                .expect_err("above i32::MAX")
+                .contains("the oid value 4294967295 (type oid 26) cannot be stored")
+        );
+        // `"char"` and `oid` columns take exact integers of another width too.
+        let int8 = |r: Result<ArrayRef, String>| {
+            r.map(|a| a.as_primitive::<arrow::datatypes::Int8Type>().value(0))
+        };
+        assert_eq!(
+            int8(bin_convert(&DataType::Int8, 21, &2i16.to_be_bytes())),
+            Ok(2)
+        );
+        let uint32 = |r: Result<ArrayRef, String>| {
+            r.map(|a| a.as_primitive::<arrow::datatypes::UInt32Type>().value(0))
+        };
+        assert_eq!(uint32(bin_convert(&DataType::UInt32, 23, &i4(7))), Ok(7));
+
+        let decimal = |r: Result<ArrayRef, String>| {
+            r.map(|a| {
+                a.as_primitive::<arrow::datatypes::Decimal128Type>()
+                    .value(0)
+            })
+        };
+        assert_eq!(
+            decimal(bin_convert(&DataType::Decimal128(10, 2), 23, &i4(-42))),
+            Ok(-4200)
+        );
+
+        // Each of these loses information in the column's type, so it is an error
+        // naming the value and the type, not a rounded or truncated value.
+        for (dt, oid, raw, value) in [
+            (DataType::Int32, 701, f8(1.5), "1.5"),
+            (DataType::Int32, 701, f8(f64::NAN), "NaN"),
+            (DataType::Int32, 701, f8(f64::INFINITY), "inf"),
+            (
+                DataType::Int32,
+                20,
+                i8b(i64::from(i32::MAX) + 1),
+                "2147483648",
+            ),
+            (
+                DataType::Int64,
+                701,
+                f8(2f64.powi(63)),
+                "9223372036854776000",
+            ),
+            (DataType::Int16, 23, i4(40_000), "40000"),
+            (DataType::Int8, 21, 300i16.to_be_bytes().to_vec(), "300"),
+            (DataType::UInt32, 23, i4(-1), "-1"),
+            (DataType::Float64, 20, i8b(i64::MAX), "9223372036854775807"),
+            (DataType::Float32, 23, i4(16_777_217), "16777217"),
+            (DataType::Float32, 701, f8(0.1), "0.1"),
+            (DataType::Decimal128(4, 2), 23, i4(100), "100"),
+            (DataType::Decimal128(10, 2), 701, f8(1.0), "1"),
+        ] {
+            let message = bin_convert(&dt, oid, &raw).expect_err("lossy conversion");
+            let wire = match oid {
+                20 => "int8",
+                21 => "int2",
+                23 => "int4",
+                _ => "float8",
+            };
+            assert!(
+                message.contains(&format!(
+                    "the {wire} value {value} (type oid {oid}) cannot be stored in the dataset's `{dt}` column without loss"
+                )),
+                "{dt} from oid {oid}: {message}"
+            );
+        }
+    }
+
+    /// A value of a known source type that is neither the column's own type
+    /// nor a number converted above is an error, not bytes reinterpreted as the
+    /// column's type: a binary `numeric` zero is exactly eight bytes, and an
+    /// `int8` decode of it would store the scale.
+    #[test]
+    fn binary_value_of_another_known_type_is_an_error_not_a_misread() {
+        let numeric_zero = enc_numeric(&[], 0, false, 2);
+        assert_eq!(numeric_zero.len(), 8);
+        let text = b"1234".to_vec();
+        // `jsonb_send` prefixes the JSON text with a version byte, so the JSON
+        // number 123 is exactly four bytes — an `int4` decode of it would store
+        // 0x01313233 = 20001331.
+        let jsonb_number = vec![0x01, b'1', b'2', b'3'];
+        assert_eq!(jsonb_number.len(), 4);
+        for (dt, oid, raw) in [
+            (DataType::Int64, 1700, numeric_zero.clone()),
+            (DataType::Float64, 1700, numeric_zero),
+            (DataType::Int32, 25, text.clone()),
+            (DataType::Float32, 1043, text),
+            (DataType::Int64, 1114, 0i64.to_be_bytes().to_vec()),
+            (DataType::Int32, 3802, jsonb_number),
+        ] {
+            let message = bin_convert(&dt, oid, &raw).expect_err("no misread");
+            assert!(
+                message.contains(&format!(
+                    "the source column's type (type oid {oid}) is not the dataset column's type `{dt}`"
+                )),
+                "{dt} from oid {oid}: {message}"
+            );
+        }
+    }
+
+    /// `timestamp` and `timestamptz` share a wire payload but not its meaning:
+    /// a naive local time against a UTC instant. A column registered as one
+    /// does not take the other's values as its own.
+    #[test]
+    fn timestamp_and_timestamptz_values_are_not_interchangeable() {
+        let raw = 0i64.to_be_bytes().to_vec();
+        let utc: Option<Arc<str>> = Some(Arc::from("UTC"));
+        for (dt, oid) in [
+            (DataType::Timestamp(TimeUnit::Microsecond, None), 1184),
+            (DataType::Timestamp(TimeUnit::Nanosecond, None), 1184),
+            (
+                DataType::Timestamp(TimeUnit::Microsecond, utc.clone()),
+                1114,
+            ),
+            (DataType::Timestamp(TimeUnit::Nanosecond, utc.clone()), 1114),
+        ] {
+            let message = bin_convert(&dt, oid, &raw).expect_err("other timestamp kind");
+            assert!(
+                message.contains(&format!(
+                    "the source column's type (type oid {oid}) is not the dataset column's type `{dt}`"
+                )),
+                "{dt} from oid {oid}: {message}"
+            );
+        }
+        for (dt, oid) in [
+            (DataType::Timestamp(TimeUnit::Microsecond, None), 1114),
+            (DataType::Timestamp(TimeUnit::Nanosecond, utc), 1184),
+        ] {
+            bin_convert(&dt, oid, &raw).expect("own timestamp kind");
+        }
+    }
+
     /// Encode a Postgres binary `numeric` from its base-10000 digit groups.
     fn enc_numeric(digits: &[u16], weight: i16, negative: bool, dscale: u16) -> Vec<u8> {
         let mut o = Vec::new();
@@ -3260,11 +4014,45 @@ mod tests {
     }
 
     #[test]
+    fn binary_jsonb_decodes_versioned_text() {
+        for json in [
+            r#"{"level_0": "survey-cell", "nested": [null, true, 42]}"#,
+            "null",
+            r#""한글""#,
+        ] {
+            let mut wire = vec![1];
+            wire.extend_from_slice(json.as_bytes());
+            assert_eq!(
+                bin_one(&DataType::Utf8, 3802, &wire)
+                    .as_string::<i32>()
+                    .value(0),
+                json
+            );
+            assert_eq!(
+                bin_one(&DataType::LargeUtf8, 3802, &wire)
+                    .as_string::<i64>()
+                    .value(0),
+                json
+            );
+            assert_eq!(
+                decode_binary_text(json.as_bytes(), 114).expect("JSON text"),
+                json
+            );
+        }
+    }
+
+    #[test]
+    fn binary_jsonb_rejects_missing_version_unknown_version_and_invalid_utf8() {
+        for wire in [&[][..], &[1][..], &[2, b'{', b'}'][..], &[1, 0xff][..]] {
+            decode_binary_text(wire, 3802).expect_err("invalid JSONB wire value");
+        }
+    }
+
+    #[test]
     fn binary_text_column_rejects_unsupported_oid() {
         // An OID with no supported text/binary mapping targeting a Utf8 column
-        // must error loudly (here: jsonb, whose binary carries a version byte),
-        // never silently mis-decode into a wrong string.
-        decode_binary_text(&[0x01, b'{', b'}'], 3802).expect_err("unsupported oid must error");
+        // must error loudly rather than silently mis-decode into a wrong string.
+        decode_binary_text(&[0x01, b'{', b'}'], 999_999).expect_err("unsupported oid must error");
     }
 
     #[test]

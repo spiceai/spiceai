@@ -22,7 +22,7 @@ limitations under the License.
 //! `runtime.query.memory_limit` controls — making `memory_limit` reflect real
 //! Cayenne RSS — and that this accounting never changes query results.
 
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 
@@ -39,10 +39,10 @@ use datafusion_table_providers::util::{
     column_reference::ColumnReference, on_conflict::OnConflict,
 };
 
-test_with_backends!(test_accounting_tracks_keyset_and_deletions_impl);
-test_with_backends!(test_accounting_against_bounded_pool_preserves_correctness_impl);
-test_with_backends!(test_accounting_rehydrates_deletions_on_open_impl);
-test_with_backends!(test_accounting_tracks_inline_file_deletions_impl);
+test_on_data_store!(test_accounting_tracks_keyset_and_deletions_impl);
+test_on_data_store!(test_accounting_against_bounded_pool_preserves_correctness_impl);
+test_on_data_store!(test_accounting_rehydrates_deletions_on_open_impl);
+test_on_data_store!(test_accounting_tracks_inline_file_deletions_impl);
 
 fn schema() -> Arc<Schema> {
     Arc::new(Schema::new(vec![
@@ -99,6 +99,20 @@ async fn insert_sql(ctx: &SessionContext, sql: &str) {
         .expect("collect");
 }
 
+/// The table's accounted bytes once they are positive. A write into an empty
+/// table records no keys; the primary-key index it leaves is built in the
+/// background after it, so the first insert's keyset arrives shortly after.
+async fn accounted_after_first_load(table: &CayenneTableProvider) -> usize {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let accounted = table.accounted_memory_bytes();
+        if accounted > 0 || std::time::Instant::now() >= deadline {
+            return accounted;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
 /// The reservation tracks keyset bytes after inserts and deletion-index bytes
 /// after upserts, and shrinks back to zero is observable on clear (exercised in
 /// the unit test); here we assert monotone growth through the write sequence.
@@ -108,16 +122,18 @@ async fn test_accounting_tracks_keyset_and_deletions_impl(
     let catalog: Arc<dyn MetadataCatalog> = fixture.catalog.clone();
     let ctx = SessionContext::new();
     let table = Arc::new(
-        CayenneTableProvider::create_table(
-            catalog,
-            table_options(
-                "mem_track",
-                fixture.data_path.to_string_lossy().to_string(),
-                key_mode_file_config(),
-            ),
-            ctx.runtime_env(),
-        )
-        .await?,
+        fixture
+            .data_store
+            .create(
+                catalog,
+                ctx.runtime_env(),
+                table_options(
+                    "mem_track",
+                    fixture.data_store.base_path("mem_track"),
+                    key_mode_file_config(),
+                ),
+            )
+            .await?,
     );
     ctx.register_table(
         "mem_track",
@@ -135,7 +151,7 @@ async fn test_accounting_tracks_keyset_and_deletions_impl(
         "INSERT INTO mem_track VALUES (1,'a'),(2,'b'),(3,'c'),(4,'d'),(5,'e')",
     )
     .await;
-    let after_insert = table.accounted_memory_bytes();
+    let after_insert = accounted_after_first_load(&table).await;
     assert!(
         after_insert > 0,
         "the PK keyset must be accounted after inserts (got {after_insert})"
@@ -206,16 +222,18 @@ async fn test_accounting_against_bounded_pool_preserves_correctness_impl(
 
     let catalog: Arc<dyn MetadataCatalog> = fixture.catalog.clone();
     let table = Arc::new(
-        CayenneTableProvider::create_table(
-            catalog,
-            table_options(
-                "mem_bounded",
-                fixture.data_path.to_string_lossy().to_string(),
-                key_mode_file_config(),
-            ),
-            Arc::clone(&runtime_env),
-        )
-        .await?,
+        fixture
+            .data_store
+            .create(
+                catalog,
+                Arc::clone(&runtime_env),
+                table_options(
+                    "mem_bounded",
+                    fixture.data_store.base_path("mem_bounded"),
+                    key_mode_file_config(),
+                ),
+            )
+            .await?,
     );
     ctx.register_table(
         "mem_bounded",
@@ -269,16 +287,18 @@ async fn test_accounting_rehydrates_deletions_on_open_impl(
     let catalog: Arc<dyn MetadataCatalog> = fixture.catalog.clone();
     let ctx = SessionContext::new();
     let table = Arc::new(
-        CayenneTableProvider::create_table(
-            Arc::clone(&catalog),
-            table_options(
-                "mem_reopen",
-                fixture.data_path.to_string_lossy().to_string(),
-                key_mode_file_config(),
-            ),
-            ctx.runtime_env(),
-        )
-        .await?,
+        fixture
+            .data_store
+            .create(
+                Arc::clone(&catalog),
+                ctx.runtime_env(),
+                table_options(
+                    "mem_reopen",
+                    fixture.data_store.base_path("mem_reopen"),
+                    key_mode_file_config(),
+                ),
+            )
+            .await?,
     );
     ctx.register_table(
         "mem_reopen",
@@ -293,7 +313,10 @@ async fn test_accounting_rehydrates_deletions_on_open_impl(
     );
 
     let reopened = Arc::new(
-        CayenneTableProvider::new("mem_reopen", Arc::clone(&catalog), ctx.runtime_env()).await?,
+        fixture
+            .data_store
+            .open(Arc::clone(&catalog), ctx.runtime_env(), "mem_reopen")
+            .await?,
     );
     let reopened_accounted = reopened.accounted_memory_bytes();
     assert!(
@@ -329,16 +352,18 @@ async fn test_accounting_tracks_inline_file_deletions_impl(
     let catalog: Arc<dyn MetadataCatalog> = fixture.catalog.clone();
     let ctx = SessionContext::new();
     let table = Arc::new(
-        CayenneTableProvider::create_table(
-            catalog,
-            table_options(
-                "mem_inline_delete",
-                fixture.data_path.to_string_lossy().to_string(),
-                key_mode_inline_upsert_config(),
-            ),
-            ctx.runtime_env(),
-        )
-        .await?,
+        fixture
+            .data_store
+            .create(
+                catalog,
+                ctx.runtime_env(),
+                table_options(
+                    "mem_inline_delete",
+                    fixture.data_store.base_path("mem_inline_delete"),
+                    key_mode_inline_upsert_config(),
+                ),
+            )
+            .await?,
     );
     ctx.register_table(
         "mem_inline_delete",
@@ -350,7 +375,7 @@ async fn test_accounting_tracks_inline_file_deletions_impl(
         "INSERT INTO mem_inline_delete VALUES (1,'a'),(2,'b'),(3,'c')",
     )
     .await;
-    let after_file_insert = table.accounted_memory_bytes();
+    let after_file_insert = accounted_after_first_load(&table).await;
     assert!(
         after_file_insert > 0,
         "file-backed insert should account the PK keyset"

@@ -10,12 +10,17 @@ repository.workspace = true
 [dependencies]
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
+http-retry = { path = "../http-retry" }
 reqwest = { workspace = true, features = ["json", "stream"] }
 tokio = { workspace = true, features = ["full"] }
 tokio-stream.workspace = true
 snafu.workspace = true
 futures.workspace = true
 bytes.workspace = true
+token_provider = { path = "../token_provider" }
+
+[dev-dependencies]
+secrecy.workspace = true
 
 [lints]
 workspace = true

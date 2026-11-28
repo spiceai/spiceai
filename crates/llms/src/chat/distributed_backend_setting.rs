@@ -49,10 +49,7 @@ impl FromStr for DistributedBackendSetting {
             "" | "none" => Ok(Self::None),
             "ring" => Ok(Self::Ring),
             "nccl" => Ok(Self::Nccl),
-            other => Err(format!(
-                "must be one of: {}. Found {other}",
-                Self::VALUES.join(", ")
-            )),
+            _ => Err(format!("must be one of: {}", Self::VALUES.join(", "))),
         }
     }
 }
@@ -85,8 +82,9 @@ mod tests {
     #[test]
     fn rejects_values_outside_the_spec() {
         for raw in ["mpi", "true", "false", "1", "0"] {
-            assert!(
-                raw.parse::<DistributedBackendSetting>().is_err(),
+            assert_eq!(
+                raw.parse::<DistributedBackendSetting>(),
+                Err("must be one of: none, ring, nccl".to_string()),
                 "{raw:?} should be rejected"
             );
         }

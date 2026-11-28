@@ -2,9 +2,13 @@
 name: integration tests (management API)
 
 on:
-  schedule:
-    - cron: '0 2 * * *' # Daily at 02:00 UTC
-
+  # Manual dispatch only: the dev OAuth client behind SPICE_MANAGEMENT_CLIENT_ID_DEV is
+  # inactive, so a scheduled run fails in 'Authenticate with Spice Cloud dev API' before
+  # the suite runs (https://github.com/spiceai/spiceai/issues/12376). Restore the schedule
+  # once a manual dispatch is green; the `event_name == 'schedule'` branches below are
+  # kept so that is a one-line change:
+  #   schedule:
+  #     - cron: '0 2 * * *' # Daily at 02:00 UTC
   workflow_dispatch:
     inputs:
       update_snapshots:
@@ -28,8 +32,16 @@ env:
   CARGO_NET_RETRY: 10
   CARGO_HTTP_TIMEOUT: 60
 
+# Every job declares its own token permissions; nothing is granted by default.
+permissions: {}
+
 jobs:
   test-management-api:
+    permissions:
+      contents: write  # push-snap-changes: git push of the snapshot-update branch, gh pr merge --auto
+      pull-requests: write  # push-snap-changes: gh pr create/close/list
+      actions: write  # approve_bot_pr_runs.sh: approve the pull_request runs held on its GITHUB_TOKEN push
+    environment: ci
     name: Test Management API Integration
     runs-on: 'spiceai-macos'
     steps:
@@ -40,10 +52,10 @@ jobs:
           fetch-depth: 1
 
       - name: Set up Rust
-        uses: ./.github/actions/setup-rust
+        uses: $/.github/actions/setup-rust
 
       - name: Authenticate with Spice Cloud dev API
-        uses: ./.github/actions/management-login
+        uses: $/.github/actions/management-login
         with:
           # The dev credentials that pair with SPICE_CLOUD_API_URL below.
           # testoperator_run_cluster_bench.yml uses the _PROD pair the same way.
@@ -65,7 +77,8 @@ jobs:
 
       - name: Push snapshots to branch
         if: ${{ !cancelled() && (github.event.inputs.update_snapshots == 'always' || github.event_name == 'schedule') }}
-        uses: ./.github/actions/push-snap-changes
+        timeout-minutes: 10
+        uses: $/.github/actions/push-snap-changes
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
           title: 'fix: Update Management API integration test snapshots'

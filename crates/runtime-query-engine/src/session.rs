@@ -25,12 +25,12 @@ use std::sync::Arc;
 use arrow::record_batch::RecordBatch;
 use arrow_schema::Schema;
 use async_trait::async_trait;
+use datafusion::common::TableReference;
 use datafusion::datasource::TableProvider;
 use datafusion::error::DataFusionError;
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::logical_expr::LogicalPlan;
 use datafusion::prelude::SessionContext;
-use datafusion::sql::TableReference;
 
 use crate::query_engine::{Error, QueryEngine, QueryRequest, Result, UpdateType};
 
@@ -59,7 +59,7 @@ impl QuerySession {
     #[must_use]
     pub fn default_session() -> Self {
         Self {
-            ctx: Arc::new(SessionContext::new()),
+            ctx: Arc::new(util::session_state::session_context()),
         }
     }
 }
@@ -143,6 +143,12 @@ impl QueryEngine for QuerySession {
             .sql(&request.sql)
             .await
             .map_err(|source| Error::QueryExecution { source })?;
+        let df = match request.fetch {
+            Some(rows) if crate::query_engine::fetch_applies_to(df.logical_plan()) => df
+                .limit(0, Some(rows))
+                .map_err(|source| Error::QueryExecution { source })?,
+            _ => df,
+        };
         df.execute_stream()
             .await
             .map_err(|source| Error::QueryExecution { source })

@@ -943,6 +943,17 @@ impl ClientDriver {
                     reply_with_json(tx, &command_id, result).await;
                 }
             }
+            proto::control_message::Body::GetDatasets(_) => {
+                if self
+                    .supported(tx, &command_id, Capability::GetDatasets, name)
+                    .await
+                {
+                    // The same document the instance serves on
+                    // `GET /v1/datasets?status=true`, unchanged.
+                    let result = self.runtime.datasets_json().await;
+                    reply_with_json(tx, &command_id, result).await;
+                }
+            }
             proto::control_message::Body::GetLogs(cmd) => {
                 if self
                     .supported(tx, &command_id, Capability::GetLogs, name)
@@ -1206,13 +1217,14 @@ impl ClientDriver {
             "Spice Cloud Connect: received a Spicepod deployment"
         );
 
+        // No payload is how the control plane deploys an app with no secrets.
         let delivered = match cmd.sealed_secret_payload.as_ref() {
-            None => None,
+            None => crate::sealed_secrets::DeliveredSecrets::new(),
             Some(payload) => match self
                 .open_delivered_secrets(payload, command_id, session_key)
                 .await
             {
-                Ok(secrets) => Some(secrets),
+                Ok(secrets) => secrets,
                 Err(err) => {
                     send_command_error(tx, command_id, &err).await;
                     return;
@@ -1751,6 +1763,7 @@ fn command_name(body: &proto::control_message::Body) -> &'static str {
         Body::ApplyManifest(_) => "ApplyManifest",
         Body::DeleteManifest(_) => "DeleteManifest",
         Body::GetStatus(_) => "GetStatus",
+        Body::GetDatasets(_) => "GetDatasets",
         Body::Drain(_) => "Drain",
         Body::Pause(_) => "Pause",
         Body::ApplySecrets(_) => "ApplySecrets",
@@ -2445,7 +2458,7 @@ mod tests {
         // No enrollment bundle and no dev CA: native roots alone.
         let trust = server_trust("", None);
         assert!(trust.native_roots);
-        assert!(trust.extra_cas.is_empty());
+        assert_eq!(trust.extra_cas, [] as [&str; 0]);
     }
 
     #[test]

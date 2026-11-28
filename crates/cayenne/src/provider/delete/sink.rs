@@ -48,41 +48,56 @@ limitations under the License.
 //! 6. Update in-memory caches for immediate query consistency
 
 use super::super::Error;
+use super::super::deletion_index::{DeletionIndex, KeyDeletionIndex};
 use super::super::deletion_strategy::{
-    Int64PkDeletionSnapshot, PkDeletionStrategyWithCache, RowConverterDeletionSnapshot,
+    Int64PkDeletionSnapshot, PkDeletionStrategyWithCache, PositionDeletionVector,
+    RowConverterDeletionSnapshot,
 };
 use super::super::memory_account::CayenneMemoryAccount;
+use super::super::on_conflict::{PkDeletionSnapshot, pk_deletion_snapshot_for_strategy};
+use super::super::pk_validation::null_primary_key_message;
 use super::super::utils::{bytes_key, convert_to_u64_box, i64_key};
+use super::filter_exec::{InsertRecordHandling, is_pk_visible_i64, is_pk_visible_row_key};
 use super::vector_io::DeletionVectorWriteResult;
 use super::vector_io::{
     DeletionIdentifier, DeletionVectorWriteSpec, DeletionVectorWriter,
     cleanup_uncommitted_delete_paths,
 };
 use crate::catalog::MetadataCatalog;
+use crate::dataset_storage::DatasetStorage;
 use crate::metadata::{DeleteFile, TableMetadata};
 use arc_swap::ArcSwap;
 use arrow::array::{Array, ArrayRef};
 use arrow_schema::SchemaRef;
+use std::collections::HashMap;
 
 use crate::row_converter::RowConverter;
 use async_trait::async_trait;
 use data_components::delete::DeletionSink;
-use datafusion::datasource::listing::ListingTable;
+use datafusion::catalog::Session;
+use datafusion::datasource::listing::{ListingTable, ListingTableUrl};
 use datafusion::execution::TaskContext;
-use datafusion::execution::config::SessionConfig;
 use datafusion::execution::context::SessionContext;
+use datafusion::execution::object_store::ObjectStoreUrl;
 use datafusion::execution::runtime_env::RuntimeEnv;
 use datafusion::optimizer::analyzer::type_coercion::TypeCoercionRewriter;
+use datafusion::physical_plan::ExecutionPlan;
+use datafusion::physical_plan::empty::EmptyExec;
 use datafusion::physical_plan::execute_stream;
 use datafusion_catalog::TableProvider;
 use datafusion_common::DFSchema;
 use datafusion_common::tree_node::TreeNode;
+use datafusion_common::utils::project_schema;
+use datafusion_datasource::file_groups::FileGroup;
+use datafusion_datasource::file_scan_config::FileScanConfigBuilder;
+use datafusion_datasource::{PartitionedFile, TableSchema};
 use datafusion_expr::Expr;
 use datafusion_expr::execution_props::ExecutionProps;
 use datafusion_physical_expr::{PhysicalExpr, create_physical_expr};
 use futures::StreamExt;
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::Mutex as TokioMutex;
 
 // Position-based deletion methods implemented in sink/position_based.rs
@@ -99,30 +114,35 @@ const PK_DELETE_FLUSH_BATCH_SIZE: usize = 50_000;
 enum StagedPkDelete {
     Int64 {
         delete_files: Vec<DeleteFile>,
-        /// Tombstone snapshot captured when the delete began. Used only to count
-        /// how many keys are newly deleted (not already tombstoned) — it is never
-        /// re-published, so a concurrent update is never observed here.
-        initial: Arc<Int64PkDeletionSnapshot>,
         /// This delete's primary keys, de-duplicated across chunks. Published by
         /// merging (compare-and-swap) onto the live snapshot at commit.
         new_pks: HashSet<i64>,
         /// The single delete sequence shared by every chunk of this delete.
         delete_sequence: Option<i64>,
+        /// The table's storage, which uncommitted vector files are removed through.
+        storage: Option<Arc<DatasetStorage>>,
     },
     RowKeys {
         delete_files: Vec<DeleteFile>,
-        initial: Arc<RowConverterDeletionSnapshot>,
         new_keys: HashSet<Box<[u8]>>,
         delete_sequence: Option<i64>,
+        storage: Option<Arc<DatasetStorage>>,
     },
 }
 
 impl Drop for StagedPkDelete {
     fn drop(&mut self) {
-        let delete_files = match self {
-            Self::Int64 { delete_files, .. } | Self::RowKeys { delete_files, .. } => {
-                std::mem::take(delete_files)
+        let (delete_files, storage) = match self {
+            Self::Int64 {
+                delete_files,
+                storage,
+                ..
             }
+            | Self::RowKeys {
+                delete_files,
+                storage,
+                ..
+            } => (std::mem::take(delete_files), storage.take()),
         };
         if delete_files.is_empty() {
             return;
@@ -133,11 +153,18 @@ impl Drop for StagedPkDelete {
             .collect::<Vec<_>>();
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             runtime.spawn(async move {
-                cleanup_uncommitted_delete_paths(&paths).await;
+                cleanup_uncommitted_delete_paths(&paths, storage.as_deref()).await;
             });
         } else {
             cleanup_uncommitted_delete_paths_blocking(paths);
         }
+    }
+}
+
+/// Bump `scan_input_version` so [`crate::ScanViewReuse::UntilInvalidated`] recaptures.
+fn bump_scan_input_version(version: Option<&AtomicU64>) {
+    if let Some(version) = version {
+        version.fetch_add(1, Ordering::Release);
     }
 }
 
@@ -148,6 +175,9 @@ pub(crate) struct PreparedDeletionPublish {
     publish: PreparedDeletionCache,
     deleted_count: u64,
     cleanup_armed: bool,
+    scan_input_version: Option<Arc<AtomicU64>>,
+    /// The table's storage, which uncommitted vector files are removed through.
+    storage: Option<Arc<DatasetStorage>>,
 }
 
 enum PreparedDeletionCache {
@@ -159,6 +189,11 @@ enum PreparedDeletionCache {
         keys: HashSet<Box<[u8]>>,
         sequence: Option<i64>,
     },
+    /// Each data file's complete deletion vector after this delete, keyed by the
+    /// file's path: the positions it already held plus the ones this delete adds.
+    Positions {
+        vectors: HashMap<String, Arc<PositionDeletionVector>>,
+    },
 }
 
 impl PreparedDeletionPublish {
@@ -166,8 +201,39 @@ impl PreparedDeletionPublish {
         &self.delete_files
     }
 
+    /// Whether this delete's files are position deletion vectors that each hold
+    /// every position deleted from their data file, and so replace the earlier
+    /// vectors for that file.
+    pub(crate) fn replaces_earlier_deletion_vectors(&self) -> bool {
+        // See `CayenneDeletionSink::position_deletion_vectors_replaced_by` for why a
+        // primary-key table's vectors never replace each other.
+        matches!(self.publish, PreparedDeletionCache::Positions { .. })
+            && self.strategy.is_position_based()
+    }
+
     pub(crate) fn deleted_count(&self) -> u64 {
         self.deleted_count
+    }
+
+    /// The keys this delete tombstones; none for a position delete.
+    pub(crate) fn tombstoned_keys(&self) -> crate::provider::table::UnpublishedKeyDeletes {
+        match &self.publish {
+            PreparedDeletionCache::Int64 { pks, .. } => {
+                crate::provider::table::UnpublishedKeyDeletes {
+                    pk_i64: pks.clone(),
+                    ..Default::default()
+                }
+            }
+            PreparedDeletionCache::RowKeys { keys, .. } => {
+                crate::provider::table::UnpublishedKeyDeletes {
+                    row_keys: keys.clone(),
+                    ..Default::default()
+                }
+            }
+            PreparedDeletionCache::Positions { .. } => {
+                crate::provider::table::UnpublishedKeyDeletes::default()
+            }
+        }
     }
 
     /// Replace the computed count with the non-authoritative sentinel `0`. Used
@@ -234,9 +300,23 @@ impl PreparedDeletionPublish {
                     });
                 }
             }
+            PreparedDeletionCache::Positions { vectors } => {
+                // Unchanged files keep sharing their vectors with the previous
+                // snapshot through the inner `Arc`s; only the outer map is copied.
+                self.strategy.position_cache().rcu(|current| {
+                    let mut next = HashMap::clone(current);
+                    next.extend(
+                        vectors
+                            .iter()
+                            .map(|(path, vector)| (path.clone(), Arc::clone(vector))),
+                    );
+                    Arc::new(next)
+                });
+            }
         }
         self.table_memory
             .set_deletion_bytes(self.strategy.approx_resident_bytes());
+        bump_scan_input_version(self.scan_input_version.as_deref());
         Ok(())
     }
 
@@ -251,9 +331,10 @@ impl Drop for PreparedDeletionPublish {
             return;
         }
         let paths = self.cleanup_paths();
+        let storage = self.storage.take();
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             runtime.spawn(async move {
-                cleanup_uncommitted_delete_paths(&paths).await;
+                cleanup_uncommitted_delete_paths(&paths, storage.as_deref()).await;
             });
         } else {
             cleanup_uncommitted_delete_paths_blocking(paths);
@@ -264,6 +345,11 @@ impl Drop for PreparedDeletionPublish {
 fn cleanup_uncommitted_delete_paths_blocking(paths: Vec<std::path::PathBuf>) {
     std::thread::spawn(move || {
         for path in paths {
+            // Object-store files are removed through the store, never as a local
+            // path; without a runtime they are left for the sweep.
+            if crate::is_object_store_path(&path.to_string_lossy()) {
+                continue;
+            }
             match std::fs::remove_file(path) {
                 Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -276,24 +362,197 @@ fn cleanup_uncommitted_delete_paths_blocking(paths: Vec<std::path::PathBuf>) {
     });
 }
 
+/// One table a filtered delete scans, with the visibility rules its rows are read under.
+///
+/// Both are carried rather than derived from each other, because the three sources do
+/// not line up two-by-two: the main listing applies re-inserts with no sequence cutoff
+/// (`apply_deletion_filter_with_insert_records`), a protected snapshot ignores them and
+/// has a cutoff (`apply_partial_deletion_filter`), and the COLD tier ignores them with
+/// its files' sequence as the cutoff (`apply_cold_deletion_filter`). Deriving the mode
+/// from "is there a cutoff" alone is not enough, and cold is the case where it costs a
+/// row: its files hold superseded data, so treating a re-inserted key as live there
+/// matches the stale value and tombstones the key — deleting the replacement that never
+/// matched the predicate.
+#[derive(Clone)]
+pub(crate) struct DeleteScanSource {
+    /// Only deletions NEWER than this apply to these rows. `None` — every deletion
+    /// applies — for the main listing; a cold-tier source carries the sequence
+    /// its files were written at.
+    pub(crate) min_delete_seq: Option<i64>,
+    /// Whether a key re-inserted after its delete reads as live again.
+    pub(crate) insert_records: InsertRecordHandling,
+    pub(crate) table: DeleteScanTable,
+    /// The deletion index as it stood when `table` was captured, taken under the same
+    /// `listing_fence` read. `None` for a source captured without one.
+    ///
+    /// A row's liveness is only meaningful against the index its source was captured
+    /// with. A seq-prefix bake or a current-snapshot compaction folds the rows a
+    /// tombstone hides out of the files and then prunes that tombstone, both under
+    /// `listing_fence.write()`, so a source captured before that publish still holds the
+    /// superseded version while the live index no longer says it is superseded. Judged
+    /// by the live index alone, a predicate matching the retired value then tombstones
+    /// the KEY and deletes the replacement that never matched (#13913). The live index
+    /// is still consulted as well, because a tombstone added after the capture — an
+    /// upsert that superseded the version in between — must hide it too.
+    pub(crate) tombstones_at_capture: Option<PkDeletionSnapshot>,
+}
+
+/// The data files of one snapshot a delete reads.
+///
+/// A table whose committed state is the only record of its files (its data is in
+/// the object-native location) reads the files that state names for the
+/// snapshot, captured with the rest of the delete's view of the table. Its
+/// snapshot directory can also hold files an append has uploaded and not
+/// committed, and files no commit will ever name, so a listing of it would let
+/// the delete act on rows that are not in the table: report them, write
+/// deletion vectors for them, and hide them once the append commits. Scans of
+/// such a table read the same committed files. Every other table lists the
+/// snapshot directory, as its scans do.
+#[derive(Clone)]
+pub(crate) struct DeleteScanTable {
+    listing: Arc<ListingTable>,
+    /// The snapshot's committed files; `None` lists the directory.
+    committed_files: Option<Arc<[PartitionedFile]>>,
+}
+
+impl DeleteScanTable {
+    /// Read `listing`'s snapshot directory by listing it.
+    pub(crate) fn listed(listing: Arc<ListingTable>) -> Self {
+        Self {
+            listing,
+            committed_files: None,
+        }
+    }
+
+    /// Read the files `catalog` names for `snapshot_id`, the snapshot of table
+    /// `table_id` that `listing` reads, whose committed state is the only
+    /// record of its files. A row's path is relative to `listing`'s directory:
+    /// the table's own directory in a flat table, the snapshot's folder
+    /// otherwise.
+    ///
+    /// A partitioned table keeps the listing, as its scans do: the committed
+    /// state does not record partition values, which the listing derives from
+    /// each path.
+    pub(crate) async fn committed(
+        listing: Arc<ListingTable>,
+        snapshot_id: &str,
+        catalog: &dyn MetadataCatalog,
+        table_id: &str,
+    ) -> datafusion_common::Result<Self> {
+        if !listing.options().table_partition_cols.is_empty() {
+            return Ok(Self::listed(listing));
+        }
+        let Some(url) = listing.table_paths().first() else {
+            return Err(datafusion_common::DataFusionError::Internal(format!(
+                "the snapshot of table {table_id} a delete reads has no path"
+            )));
+        };
+        let prefix = url.prefix();
+        if !prefix.parts().any(|part| part.as_ref() == table_id) {
+            return Err(datafusion_common::DataFusionError::Internal(format!(
+                "the directory '{prefix}' a delete of table {table_id} reads belongs to another table"
+            )));
+        }
+        let manifest = catalog
+            .get_snapshot_files(table_id, snapshot_id)
+            .await
+            .map_err(|error| datafusion_common::DataFusionError::External(Box::new(error)))?;
+        let files = super::super::table::CayenneTableProvider::manifest_files_as_partitioned_files(
+            prefix, manifest,
+        );
+        Ok(Self {
+            listing,
+            committed_files: Some(files.into()),
+        })
+    }
+
+    /// The snapshot directory, for logs.
+    pub(crate) fn path(&self) -> &str {
+        self.listing
+            .table_paths()
+            .first()
+            .map_or("unknown", ListingTableUrl::as_str)
+    }
+
+    /// The store the snapshot's files are in.
+    pub(crate) fn object_store_url(&self) -> Option<ObjectStoreUrl> {
+        self.listing
+            .table_paths()
+            .first()
+            .map(ListingTableUrl::object_store)
+    }
+
+    /// The snapshot's data files.
+    pub(crate) async fn files(
+        &self,
+        state: &dyn Session,
+    ) -> datafusion_common::Result<Vec<PartitionedFile>> {
+        if let Some(files) = &self.committed_files {
+            return Ok(files.to_vec());
+        }
+        Ok(self
+            .listing
+            .list_files_for_scan(state, &[], None)
+            .await?
+            .file_groups
+            .into_iter()
+            .flat_map(FileGroup::into_inner)
+            .collect())
+    }
+
+    /// A plan reading `projection` of every row of the snapshot's files, with
+    /// the position deletes its file format applies. `filters` may prune what
+    /// is read; the caller re-applies them exactly.
+    pub(crate) async fn scan(
+        &self,
+        state: &dyn Session,
+        projection: Option<&Vec<usize>>,
+        filters: &[Expr],
+    ) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
+        let Some(files) = &self.committed_files else {
+            return self.listing.scan(state, projection, filters, None).await;
+        };
+        let schema = self.listing.schema();
+        if files.is_empty() {
+            return Ok(Arc::new(EmptyExec::new(project_schema(
+                &schema, projection,
+            )?)));
+        }
+        let Some(object_store_url) = self.object_store_url() else {
+            return Err(datafusion_common::DataFusionError::Internal(
+                "a snapshot a delete reads has no path".to_string(),
+            ));
+        };
+        let format = &self.listing.options().format;
+        let file_source = format.file_source(TableSchema::builder(schema).build());
+        let file_groups =
+            FileGroup::new(files.to_vec()).split_files(state.config().target_partitions());
+        let config = FileScanConfigBuilder::new(object_store_url, file_source)
+            .with_file_groups(file_groups)
+            .with_projection_indices(projection.cloned())?
+            .build();
+        format.create_physical_plan(state, config).await
+    }
+}
+
 impl StagedPkDelete {
-    fn new(strategy: &PkDeletionStrategyWithCache, table_name: &str) -> super::super::Result<Self> {
+    fn new(
+        strategy: &PkDeletionStrategyWithCache,
+        table_name: &str,
+        storage: Option<&Arc<DatasetStorage>>,
+    ) -> super::super::Result<Self> {
         match strategy {
-            PkDeletionStrategyWithCache::Int64Pk {
-                deletion_snapshot, ..
-            } => Ok(Self::Int64 {
+            PkDeletionStrategyWithCache::Int64Pk { .. } => Ok(Self::Int64 {
                 delete_files: Vec::new(),
-                initial: deletion_snapshot.load_full(),
                 new_pks: HashSet::new(),
                 delete_sequence: None,
+                storage: storage.map(Arc::clone),
             }),
-            PkDeletionStrategyWithCache::RowConverterBased {
-                deletion_snapshot, ..
-            } => Ok(Self::RowKeys {
+            PkDeletionStrategyWithCache::RowConverterBased { .. } => Ok(Self::RowKeys {
                 delete_files: Vec::new(),
-                initial: deletion_snapshot.load_full(),
                 new_keys: HashSet::new(),
                 delete_sequence: None,
+                storage: storage.map(Arc::clone),
             }),
             PkDeletionStrategyWithCache::PositionBased { .. } => Err(Error::Internal {
                 table: table_name.to_string(),
@@ -367,23 +626,19 @@ impl StagedPkDelete {
         Ok(())
     }
 
-    /// Number of keys this delete newly tombstones — keys not already deleted
-    /// when the delete began. Re-deletions of already-tombstoned keys are not
-    /// counted, preserving the pre-refactor "rows affected" semantics.
+    /// Number of rows this delete removes: one per key. Every key it holds is
+    /// the key of a row its scan found live in the source it was read from,
+    /// against that source's own cutoff (see
+    /// [`CayenneDeletionSink::is_live_int64_pk`]), so a key written again after
+    /// an earlier delete counts, and a key deleted before this delete began, or a
+    /// superseded version, never reaches this set. Judging the keys again against
+    /// the whole-table index cannot be right for every source: a datalake file's
+    /// rows are live by its sequence cutoff, and a composite-key upsert's
+    /// tombstone carries no re-insert record.
     fn new_count(&self) -> usize {
         match self {
-            Self::Int64 {
-                initial, new_pks, ..
-            } => new_pks
-                .iter()
-                .filter(|pk| initial.tombstones.get(**pk).is_none())
-                .count(),
-            Self::RowKeys {
-                initial, new_keys, ..
-            } => new_keys
-                .iter()
-                .filter(|key| initial.tombstones.get(key.as_ref()).is_none())
-                .count(),
+            Self::Int64 { new_pks, .. } => new_pks.len(),
+            Self::RowKeys { new_keys, .. } => new_keys.len(),
         }
     }
 }
@@ -411,21 +666,53 @@ pub struct CayenneDeletionSink {
     pk_row_converter: Option<Arc<RowConverter>>,
     /// Indices of primary key columns in the table schema.
     pk_column_indices: Vec<usize>,
-    /// Extra listing tables to also scan for deletion keys, beyond the main
-    /// listing table — the protected snapshots and (for cold-tier tables) the
-    /// cold-tier files. The sink treats every entry uniformly.
-    additional_scan_tables: Vec<Arc<ListingTable>>,
+    /// Extra listing tables to also scan for deletion keys, beyond the main listing
+    /// table — the protected snapshots and (for cold-tier tables) the cold-tier files —
+    /// each paired with the delete sequence its rows are visible above.
+    ///
+    /// A protected snapshot carries `max_delete_seq_at_creation`: only deletes NEWER than
+    /// that apply to its rows, which is precisely what tells a superseded version from
+    /// the row that replaced it. Without it, a key-based delete can match a version an
+    /// upsert already retired and tombstone the KEY, taking the live row with it. A
+    /// cold-tier source carries the sequence its files were written at, for the same
+    /// reason. `None` is the base case — the current snapshot, where every delete
+    /// applies.
+    additional_scan_tables: Vec<DeleteScanSource>,
+    /// How the main listing table treats an upsert's re-insert marker. Carried from the
+    /// caller rather than fixed here, because it is conditional in exactly the way
+    /// `scan` makes it conditional: with no protected snapshot, main holds the only copy
+    /// of a key and a re-insert marker means the row is live (`Apply`); with a protected
+    /// snapshot present, the replacement lives THERE and main holds only the superseded
+    /// version, which the marker must not resurrect (`Ignore`). Assuming `Apply` lets a
+    /// predicate matching only the retired value tombstone the KEY and take the
+    /// replacement — which never matched the predicate — with it.
+    main_insert_records: InsertRecordHandling,
+    /// The table's live protected-snapshot map, re-read under the execution-time
+    /// `write_lock` to catch the one transition `main_insert_records` cannot be captured
+    /// across: the plan is built before that lock is taken, so an ordinary upsert can
+    /// publish a protected snapshot in between and turn a captured `Apply` into the
+    /// resurrection case. Only 0 -> non-empty is unsafe; a capture that already saw one
+    /// is `Ignore` and stays correct however many more appear.
+    protected_snapshots: Arc<ArcSwap<HashMap<String, i64>>>,
     /// Shared `RuntimeEnv` for S3 object store access.
     runtime_env: Arc<RuntimeEnv>,
     /// Shared write lock to prevent concurrent writes/refreshes from racing with deletions.
     /// `None` when the caller already holds the write lock (e.g. retention filters applied
     /// during `write_all_append`).
     write_lock: Option<Arc<TokioMutex<()>>>,
+    /// Set once a write of the owning table could not learn whether its catalog
+    /// commit happened; the sink then refuses to run.
+    publication_outcome_unknown: Option<Arc<std::sync::atomic::AtomicBool>>,
     /// Shared in-memory sequence allocator (lever B2) of the owning
     /// `CayenneTableProvider`. The DML `DELETE` sink routes its sequence
     /// allocations through the SAME allocator as every other writer of this
     /// table, so memory and the DB `current_sequence_number` never diverge.
     seq_allocator: Arc<TokioMutex<super::super::table::SeqAllocator>>,
+    /// The owning table's `scan_input_version`. Bumped when this sink publishes
+    /// a deletion so [`crate::ScanViewReuse::UntilInvalidated`] recaptures
+    /// rather than serving the pre-delete view. `None` on internal persist-only
+    /// helpers that are not a user-visible delete.
+    scan_input_version: Option<Arc<AtomicU64>>,
     /// Whether this sink must return a VERIFIED deleted-row count — i.e. it backs
     /// a user-visible `DELETE`, where the count is surfaced to the SQL client as
     /// "rows affected". When false (the CDC/internal default), the `pk IN (...)`
@@ -437,6 +724,44 @@ pub struct CayenneDeletionSink {
     /// bypassed so the scan-based path returns an exact count of the live rows
     /// actually removed.
     count_exact: bool,
+    /// The owning table's `listing_fence` and `scan_state_lock`, taken in that order —
+    /// the pairing `scan` uses — to capture the main listing together with the deletion
+    /// index it is judged by (see [`DeleteScanSource::tombstones_at_capture`]). `None` on
+    /// internal persist-only helpers, which capture without them.
+    capture_locks: Option<CaptureLocks>,
+    /// The owning table, which reclaims the files of the position deletion
+    /// vectors a delete supersedes. `None` leaves those files in place.
+    owner: Option<Arc<super::super::CayenneTableProvider>>,
+    /// The owning table's storage when its data path is an object-store URL;
+    /// deletion vectors are written, read and removed through its store.
+    dataset_storage: Option<Arc<DatasetStorage>>,
+    /// Whether the main source reads the current snapshot's committed files
+    /// instead of listing its directory (see [`DeleteScanTable`]).
+    /// The owning table's current snapshot id, when the main source is read from
+    /// its committed files; `None` lists the directory.
+    committed_snapshot: Option<Arc<parking_lot::RwLock<String>>>,
+}
+
+/// The locks a coherent (listing, deletion index) capture holds, outer first.
+#[derive(Clone)]
+pub(crate) struct CaptureLocks {
+    pub(crate) listing_fence: Arc<tokio::sync::RwLock<()>>,
+    pub(crate) scan_state_lock: Arc<tokio::sync::RwLock<()>>,
+}
+
+impl CaptureLocks {
+    /// Both read guards, taken in `scan`'s order: `listing_fence`, then
+    /// `scan_state_lock`.
+    pub(crate) async fn read(
+        &self,
+    ) -> (
+        tokio::sync::RwLockReadGuard<'_, ()>,
+        tokio::sync::RwLockReadGuard<'_, ()>,
+    ) {
+        let fence = self.listing_fence.read().await;
+        let state = self.scan_state_lock.read().await;
+        (fence, state)
+    }
 }
 
 impl CayenneDeletionSink {
@@ -452,10 +777,13 @@ impl CayenneDeletionSink {
         table_memory: Arc<CayenneMemoryAccount>,
         pk_row_converter: Option<Arc<RowConverter>>,
         pk_column_indices: Vec<usize>,
-        additional_scan_tables: Vec<Arc<ListingTable>>,
+        additional_scan_tables: Vec<DeleteScanSource>,
+        main_insert_records: InsertRecordHandling,
+        protected_snapshots: Arc<ArcSwap<HashMap<String, i64>>>,
         runtime_env: Arc<RuntimeEnv>,
         write_lock: Option<Arc<TokioMutex<()>>>,
         seq_allocator: Arc<TokioMutex<super::super::table::SeqAllocator>>,
+        dataset_storage: Option<Arc<DatasetStorage>>,
     ) -> Self {
         Self {
             table_metadata,
@@ -468,11 +796,145 @@ impl CayenneDeletionSink {
             pk_row_converter,
             pk_column_indices,
             additional_scan_tables,
+            main_insert_records,
+            protected_snapshots,
             runtime_env,
             write_lock,
+            publication_outcome_unknown: None,
             seq_allocator,
             count_exact: false,
+            scan_input_version: None,
+            capture_locks: None,
+            owner: None,
+            dataset_storage,
+            committed_snapshot: None,
         }
+    }
+
+    /// Read the main source from the committed files of the current snapshot
+    /// `current_snapshot` names, for a table whose committed state is the only
+    /// record of its files; `None` lists the main directory.
+    #[must_use]
+    pub(crate) fn with_committed_files(
+        mut self,
+        current_snapshot: Option<Arc<parking_lot::RwLock<String>>>,
+    ) -> Self {
+        self.committed_snapshot = current_snapshot;
+        self
+    }
+
+    /// Wire the owning table, so a position delete reclaims the deletion vectors
+    /// it supersedes.
+    #[must_use]
+    pub(crate) fn with_owner(mut self, table: super::super::CayenneTableProvider) -> Self {
+        self.owner = Some(Arc::new(table));
+        self
+    }
+
+    /// The table's catalog rows for the position deletion vectors that
+    /// `delete_files` replace: every earlier row naming one of their data files.
+    ///
+    /// Only for a table with no primary key. Each vector in `delete_files` holds
+    /// every position deleted from its data file, because it was built from the
+    /// position cache, which every committed vector of the table updates. The
+    /// caller holds the table's write lock, which every writer of such a table's
+    /// vectors holds, so no row can be added or removed between this read and the
+    /// commit that removes these rows. A primary-key table on position deletes
+    /// also publishes vectors from a staged upsert that holds only that upsert's
+    /// positions and does not take the write lock, so its rows are never replaced.
+    pub(crate) async fn position_deletion_vectors_replaced_by(
+        &self,
+        delete_files: &[DeleteFile],
+    ) -> super::super::Result<Vec<DeleteFile>> {
+        let data_files: HashSet<&str> = delete_files
+            .iter()
+            .filter_map(|file| file.source_data_file_path.as_deref())
+            .collect();
+        if data_files.is_empty() {
+            return Ok(Vec::new());
+        }
+        let new_paths: HashSet<&str> = delete_files.iter().map(|file| file.path.as_str()).collect();
+        Ok(self
+            .catalog
+            .get_table_delete_files(&self.table_metadata.table_id)
+            .await?
+            .into_iter()
+            .filter(|row| {
+                !new_paths.contains(row.path.as_str())
+                    && row
+                        .source_data_file_path
+                        .as_deref()
+                        .is_some_and(|data_file| data_files.contains(data_file))
+            })
+            .collect())
+    }
+
+    /// Reclaim the files of `replaced` vector rows once the commit that dropped
+    /// them has succeeded. See
+    /// [`super::super::CayenneTableProvider::remove_dropped_deletion_vector_files`].
+    pub(crate) fn remove_replaced_deletion_vector_files(&self, replaced: Vec<DeleteFile>) {
+        if let Some(table) = &self.owner {
+            table.remove_dropped_deletion_vector_files(replaced);
+        }
+    }
+
+    /// Refuse to run once `flag` is set: a write of the owning table could not
+    /// learn whether its catalog commit happened.
+    #[must_use]
+    pub(crate) fn with_publication_outcome_fence(
+        mut self,
+        flag: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
+        self.publication_outcome_unknown = Some(flag);
+        self
+    }
+
+    /// Wire the owning table's capture locks, so the main listing is captured with the
+    /// deletion index it is judged by.
+    #[must_use]
+    pub(crate) fn with_capture_locks(mut self, capture_locks: CaptureLocks) -> Self {
+        self.capture_locks = Some(capture_locks);
+        self
+    }
+
+    /// The main listing as a scan source, captured together with the deletion index
+    /// under the same read guards `scan` captures the same rows under. Its
+    /// committed files, when it reads them, are read under the same guards.
+    async fn capture_main_scan_source(&self) -> datafusion_common::Result<DeleteScanSource> {
+        let _guards = match &self.capture_locks {
+            Some(locks) => Some(locks.read().await),
+            None => None,
+        };
+        let listing = self.listing_table.load_full();
+        let tombstones_at_capture = pk_deletion_snapshot_for_strategy(&self.pk_deletion_strategy);
+        let table = if let Some(current) = &self.committed_snapshot {
+            // Read under the same guards as the listing, which the owning table
+            // publishes together with the snapshot id.
+            let snapshot_id = current.read().clone();
+            DeleteScanTable::committed(
+                listing,
+                &snapshot_id,
+                self.catalog.as_ref(),
+                &self.table_metadata.table_id,
+            )
+            .await?
+        } else {
+            DeleteScanTable::listed(listing)
+        };
+        Ok(DeleteScanSource {
+            min_delete_seq: None,
+            insert_records: self.live_main_insert_records(),
+            table,
+            tombstones_at_capture: Some(tombstones_at_capture),
+        })
+    }
+
+    /// Wire the owning table's scan-input version so a published delete
+    /// invalidates the demand scan-view cache.
+    #[must_use]
+    pub(crate) fn with_scan_input_version(mut self, version: Arc<AtomicU64>) -> Self {
+        self.scan_input_version = Some(version);
+        self
     }
 
     /// Set whether this sink must return an exact, verified deleted-row count.
@@ -487,11 +949,6 @@ impl CayenneDeletionSink {
         self
     }
 
-    fn refresh_deletion_memory_accounting(&self) {
-        self.table_memory
-            .set_deletion_bytes(self.pk_deletion_strategy.approx_resident_bytes());
-    }
-
     fn assigned_delete_sequence(
         sequence: Option<i64>,
         table_name: &str,
@@ -503,157 +960,32 @@ impl CayenneDeletionSink {
         })
     }
 
-    async fn prepare_delete_all_rows_from_tables(
-        &self,
-        ctx: &SessionContext,
-        tables: &[Arc<ListingTable>],
-    ) -> super::super::Result<Option<PreparedDeletionPublish>> {
-        let table_name = &self.table_metadata.table_name;
-        // For position-based deletions, we need per-file row tracking
-        // For PK-based deletions, we can still batch across all files
-        match &self.pk_deletion_strategy {
-            PkDeletionStrategyWithCache::Int64Pk { .. } => {
-                let mut pending_pk_values = HashSet::with_capacity(PK_DELETE_FLUSH_BATCH_SIZE);
-                let mut delete_sequence = None;
-                let mut staged = StagedPkDelete::new(&self.pk_deletion_strategy, table_name)?;
-                for table in tables {
-                    let scan_plan = table
-                        .scan(&ctx.state(), Some(&self.pk_column_indices), &[], None)
-                        .await?;
-                    let mut stream = execute_stream(scan_plan, ctx.task_ctx())?;
-                    while let Some(batch) = stream.next().await {
-                        let batch = batch?;
-                        let projected_sink = Self {
-                            pk_column_indices: vec![0],
-                            ..self.clone()
-                        };
-                        pending_pk_values.extend(projected_sink.extract_int64_pk_values(&batch)?);
-                        if pending_pk_values.len() >= PK_DELETE_FLUSH_BATCH_SIZE {
-                            let row_keys = pending_pk_values.drain().map(i64_key).collect();
-                            let results = self
-                                .write_key_based_chunk_with_shared_sequence(
-                                    row_keys,
-                                    &mut delete_sequence,
-                                )
-                                .await?;
-                            staged.absorb(
-                                results,
-                                Self::assigned_delete_sequence(delete_sequence, table_name)?,
-                                table_name,
-                            )?;
-                        }
-                    }
-                }
-                if !pending_pk_values.is_empty() {
-                    let row_keys = pending_pk_values.into_iter().map(i64_key).collect();
-                    let results = self
-                        .write_key_based_chunk_with_shared_sequence(row_keys, &mut delete_sequence)
-                        .await?;
-                    staged.absorb(
-                        results,
-                        Self::assigned_delete_sequence(delete_sequence, table_name)?,
-                        table_name,
-                    )?;
-                }
-                if delete_sequence.is_none() {
-                    return Ok(None);
-                }
-                self.prepare_staged_pk_deletions(staged).map(Some)
-            }
-            PkDeletionStrategyWithCache::RowConverterBased { .. } => {
-                let Some(ref row_converter) = self.pk_row_converter else {
-                    return Err(Error::Internal {
-                        table: table_name.clone(),
-                        message: "RowConverter not available for RowConverterBased strategy"
-                            .to_string(),
-                    });
-                };
-                let mut pending_row_keys = HashSet::with_capacity(PK_DELETE_FLUSH_BATCH_SIZE);
-                let mut delete_sequence = None;
-                let mut staged = StagedPkDelete::new(&self.pk_deletion_strategy, table_name)?;
-                for table in tables {
-                    let scan_plan = table
-                        .scan(&ctx.state(), Some(&self.pk_column_indices), &[], None)
-                        .await?;
-                    let mut stream = execute_stream(scan_plan, ctx.task_ctx())?;
-                    let projected_indices: Vec<usize> = (0..self.pk_column_indices.len()).collect();
-                    while let Some(batch) = stream.next().await {
-                        let batch = batch?;
-                        let pk_columns: Vec<ArrayRef> = projected_indices
-                            .iter()
-                            .map(|&index| Arc::clone(batch.column(index)))
-                            .collect();
-                        if pk_columns.iter().any(|column| column.null_count() > 0) {
-                            return Err(Error::DataValidation {
-                                table: table_name.clone(),
-                                message: "Primary key values must be non-null".to_string(),
-                            });
-                        }
-                        let rows = row_converter.convert_columns(&pk_columns)?;
-                        pending_row_keys.extend(rows.iter().map(|row| bytes_key(row.as_ref())));
-                        if pending_row_keys.len() >= PK_DELETE_FLUSH_BATCH_SIZE {
-                            let results = self
-                                .write_key_based_chunk_with_shared_sequence(
-                                    pending_row_keys.drain().collect(),
-                                    &mut delete_sequence,
-                                )
-                                .await?;
-                            staged.absorb(
-                                results,
-                                Self::assigned_delete_sequence(delete_sequence, table_name)?,
-                                table_name,
-                            )?;
-                        }
-                    }
-                }
-                if !pending_row_keys.is_empty() {
-                    let results = self
-                        .write_key_based_chunk_with_shared_sequence(
-                            pending_row_keys.into_iter().collect(),
-                            &mut delete_sequence,
-                        )
-                        .await?;
-                    staged.absorb(
-                        results,
-                        Self::assigned_delete_sequence(delete_sequence, table_name)?,
-                        table_name,
-                    )?;
-                }
-                if delete_sequence.is_none() {
-                    return Ok(None);
-                }
-                self.prepare_staged_pk_deletions(staged).map(Some)
-            }
-            PkDeletionStrategyWithCache::PositionBased { .. } => {
-                // Position-based deletion for "delete all" (delete w/o filters)
-                // Note: Delete all is NOT available using retention so this is unreachable
-                Err(Error::Internal {
-                    table: table_name.clone(),
-                    message: "Position-based deletion without primary key is not yet supported for delete-all operations".to_string(),
-                })
-            }
+    /// A `DELETE` without a filter of a table without a primary key, which
+    /// deletes by position: not supported (retention always has a filter).
+    fn delete_all_by_position_unsupported(&self) -> Error {
+        Error::Internal {
+            table: self.table_metadata.table_name.clone(),
+            message: "Position-based deletion without primary key is not yet supported for delete-all operations".to_string(),
         }
     }
 
     // NOTE: delete_filtered_rows_streaming_position_based is implemented in sink/position_based.rs
 
-    /// Extract Int64 primary key values from a batch.
+    /// Extract Int64 primary key values from a batch whose key is at `pk_indices`.
     fn extract_int64_pk_values(
         &self,
         batch: &arrow::array::RecordBatch,
+        pk_indices: &[usize],
     ) -> super::super::Result<Vec<i64>> {
         use arrow::array::Int64Array;
 
         let table_name = &self.table_metadata.table_name;
 
         // For Int64 PK strategy, we only have one PK column
-        let pk_column_index = self
-            .pk_column_indices
-            .first()
-            .ok_or_else(|| Error::Internal {
-                table: table_name.clone(),
-                message: "Int64 PK strategy requires exactly one PK column index".to_string(),
-            })?;
+        let pk_column_index = pk_indices.first().ok_or_else(|| Error::Internal {
+            table: table_name.clone(),
+            message: "Int64 PK strategy requires exactly one PK column index".to_string(),
+        })?;
 
         let pk_column = batch.column(*pk_column_index);
         let pk_array = pk_column
@@ -670,7 +1002,7 @@ impl CayenneDeletionSink {
         if pk_array.null_count() > 0 {
             return Err(Error::DataValidation {
                 table: table_name.clone(),
-                message: "Primary key values must be non-null".to_string(),
+                message: null_primary_key_message(batch, std::slice::from_ref(pk_column_index)),
             });
         }
 
@@ -678,14 +1010,118 @@ impl CayenneDeletionSink {
         Ok(pk_values)
     }
 
-    /// Extract row keys from a batch using the `RowConverter`.
+    /// How the main listing table must treat an upsert's re-insert marker, re-checked
+    /// against the live protected-snapshot map.
+    ///
+    /// `main_insert_records` is decided while the DELETE plan is built, which is before
+    /// the execution-time `write_lock` is held, so an ordinary upsert can publish a
+    /// protected snapshot in the gap. Scanning main with `Apply` once one exists is the
+    /// resurrection case: main then holds only the superseded version, a predicate
+    /// matching its retired value tombstones the KEY, and that tombstone hides the
+    /// replacement that never matched.
+    ///
+    /// Downgrading to `Ignore` leaves a residual, and it is the safe direction to be
+    /// wrong in. The snapshot published after the capture is not in
+    /// `additional_scan_tables` either, so a key whose superseded version matched is
+    /// left undeleted rather than destroyed. The resulting STATE is the one the serial
+    /// order "this DELETE, then that upsert" produces — the key survives at the
+    /// replacement value, which is where the upsert put it — so no row is lost or
+    /// resurrected. What diverges is the `rows affected` handed back to the client: it
+    /// under-reports those keys, and a user `DELETE` has no later pass to correct that
+    /// (retention, which re-runs, does). The next `DELETE` captures the snapshot and
+    /// sees them.
+    ///
+    /// Rebuilding the scan sources here against the live map would narrow that window
+    /// but not close it: `write_lock` is not the boundary that orders protected-snapshot
+    /// publication. A mem-tier checkpoint drops `write_lock` right after its capture and
+    /// publishes under `listing_fence.write()` alone (see `RewriteScope`), so a snapshot
+    /// can still appear while this DELETE holds `write_lock`, and mid-scan.
+    fn live_main_insert_records(&self) -> InsertRecordHandling {
+        if self.main_insert_records == InsertRecordHandling::Apply
+            && !self.protected_snapshots.load().is_empty()
+        {
+            // Counted, because the trade is only sound while it stays rare: a rate that
+            // climbs with ingest load means user DELETEs routinely under-report the rows
+            // they affected, which is the point at which rebuilding the scan sources
+            // against the live map — and paying a fence for the residual race above —
+            // buys something. Without the counter that is unanswerable.
+            telemetry::cayenne::track_delete_main_visibility_downgrade(&[
+                telemetry::KeyValue::new("table", self.table_metadata.table_name.clone()),
+            ]);
+            return InsertRecordHandling::Ignore;
+        }
+        self.main_insert_records
+    }
+
+    /// Whether an Int64-keyed row from a snapshot whose deletions are visible above
+    /// `min_delete_seq` is still live. `None` is the base case — the current snapshot,
+    /// where every delete applies.
+    ///
+    /// Delegates to the read path's own predicate rather than probing the index directly:
+    /// a bare `get_with_min_seq(..).is_none()` is only half the rule, and misses that a
+    /// tombstoned key re-inserted after its delete is visible again.
+    ///
+    /// Live only if live under BOTH the index captured with the source and the current
+    /// one — see [`DeleteScanSource::tombstones_at_capture`] for why neither alone is
+    /// enough. The second probe is skipped while the two are the same index, which is
+    /// every row unless a prune landed after the capture.
+    fn is_live_int64_pk(&self, pk: i64, source: &DeleteScanSource) -> bool {
+        let PkDeletionStrategyWithCache::Int64Pk {
+            deletion_snapshot, ..
+        } = &self.pk_deletion_strategy
+        else {
+            return true;
+        };
+        let visible = |tombstones: &DeletionIndex| {
+            is_pk_visible_i64(pk, tombstones, source.insert_records, source.min_delete_seq)
+        };
+        let current = deletion_snapshot.load();
+        visible(&current.tombstones)
+            && match &source.tombstones_at_capture {
+                Some(PkDeletionSnapshot::Int64Pk { tombstones })
+                    if !Arc::ptr_eq(tombstones, &current.tombstones) =>
+                {
+                    visible(tombstones)
+                }
+                _ => true,
+            }
+    }
+
+    /// [`Self::is_live_int64_pk`] for composite / non-integer primary keys.
+    fn is_live_row_key(&self, key: &[u8], source: &DeleteScanSource) -> bool {
+        let PkDeletionStrategyWithCache::RowConverterBased {
+            deletion_snapshot, ..
+        } = &self.pk_deletion_strategy
+        else {
+            return true;
+        };
+        let visible = |tombstones: &KeyDeletionIndex| {
+            is_pk_visible_row_key(
+                key,
+                tombstones,
+                source.insert_records,
+                source.min_delete_seq,
+            )
+        };
+        let current = deletion_snapshot.load();
+        visible(&current.tombstones)
+            && match &source.tombstones_at_capture {
+                Some(PkDeletionSnapshot::RowConverterBased { tombstones })
+                    if !Arc::ptr_eq(tombstones, &current.tombstones) =>
+                {
+                    visible(tombstones)
+                }
+                _ => true,
+            }
+    }
+
+    /// Extract row keys from a batch whose key is at `pk_indices`, using the `RowConverter`.
     fn extract_row_keys(
-        &self,
         batch: &arrow::array::RecordBatch,
+        pk_indices: &[usize],
         row_converter: &RowConverter,
     ) -> super::super::Result<Vec<Box<[u8]>>> {
-        let pk_columns: Vec<ArrayRef> = self
-            .pk_column_indices
+        let pk_columns: Vec<ArrayRef> = pk_indices
             .iter()
             .map(|&idx| Arc::clone(batch.column(idx)))
             .collect();
@@ -700,7 +1136,7 @@ impl CayenneDeletionSink {
     async fn prepare_delete_filtered_rows_from_tables(
         &self,
         ctx: &SessionContext,
-        tables: &[Arc<ListingTable>],
+        tables: &[DeleteScanSource],
     ) -> super::super::Result<Option<PreparedDeletionPublish>> {
         let table_name = &self.table_metadata.table_name;
 
@@ -741,7 +1177,11 @@ impl CayenneDeletionSink {
                         return Ok(None);
                     }
                     let mut delete_sequence = None;
-                    let mut staged = StagedPkDelete::new(&self.pk_deletion_strategy, table_name)?;
+                    let mut staged = StagedPkDelete::new(
+                        &self.pk_deletion_strategy,
+                        table_name,
+                        self.dataset_storage.as_ref(),
+                    )?;
                     let row_keys = pk_values.into_iter().map(i64_key).collect();
                     let results = self
                         .write_key_based_chunk_with_shared_sequence(row_keys, &mut delete_sequence)
@@ -765,7 +1205,11 @@ impl CayenneDeletionSink {
                         return Ok(None);
                     }
                     let mut delete_sequence = None;
-                    let mut staged = StagedPkDelete::new(&self.pk_deletion_strategy, table_name)?;
+                    let mut staged = StagedPkDelete::new(
+                        &self.pk_deletion_strategy,
+                        table_name,
+                        self.dataset_storage.as_ref(),
+                    )?;
                     let results = self
                         .write_key_based_chunk_with_shared_sequence(row_keys, &mut delete_sequence)
                         .await?;
@@ -782,17 +1226,29 @@ impl CayenneDeletionSink {
             }
         }
 
-        let physical_filters = self.build_physical_filters(&coerced_filters)?;
+        // Read only the key and filter columns. Filters are pushed to the scan for
+        // pruning only and are re-applied exactly below.
+        let (scan_projection, scan_schema) = self.filtered_delete_projection(&coerced_filters)?;
+        let physical_filters = Self::build_physical_filters(&coerced_filters, &scan_schema)?;
+        // Key columns lead the projected batch.
+        let projected_pk_indices: Vec<usize> = (0..self.pk_column_indices.len()).collect();
 
         match &self.pk_deletion_strategy {
             PkDeletionStrategyWithCache::Int64Pk { .. } => {
                 let mut pending_pk_values: Vec<i64> =
                     Vec::with_capacity(PK_DELETE_FLUSH_BATCH_SIZE);
                 let mut delete_sequence: Option<i64> = None;
-                let mut staged = StagedPkDelete::new(&self.pk_deletion_strategy, table_name)?;
+                let mut staged = StagedPkDelete::new(
+                    &self.pk_deletion_strategy,
+                    table_name,
+                    self.dataset_storage.as_ref(),
+                )?;
 
-                for table in tables {
-                    let scan_plan = table.scan(&ctx.state(), None, &[], None).await?;
+                for source in tables {
+                    let scan_plan = source
+                        .table
+                        .scan(&ctx.state(), Some(&scan_projection), &coerced_filters)
+                        .await?;
                     let mut stream = execute_stream(scan_plan, ctx.task_ctx())?;
 
                     while let Some(batch_result) = stream.next().await {
@@ -802,7 +1258,17 @@ impl CayenneDeletionSink {
                             continue;
                         }
 
-                        pending_pk_values.extend(self.extract_int64_pk_values(&batch)?);
+                        // Drop rows this snapshot's own visibility already retires. A
+                        // tombstone newer than the snapshot's threshold means an upsert
+                        // superseded this version; tombstoning its KEY would take the row
+                        // that replaced it — which never matched the predicate — with it.
+                        // One bloom-prefiltered probe per row: no second scan, and nothing
+                        // held that the raw scan did not already hold.
+                        pending_pk_values.extend(
+                            self.extract_int64_pk_values(&batch, &projected_pk_indices)?
+                                .into_iter()
+                                .filter(|pk| self.is_live_int64_pk(*pk, source)),
+                        );
 
                         if pending_pk_values.len() >= PK_DELETE_FLUSH_BATCH_SIZE {
                             let chunk_values = std::mem::take(&mut pending_pk_values);
@@ -851,10 +1317,17 @@ impl CayenneDeletionSink {
                 let mut pending_row_keys: Vec<Box<[u8]>> =
                     Vec::with_capacity(PK_DELETE_FLUSH_BATCH_SIZE);
                 let mut delete_sequence: Option<i64> = None;
-                let mut staged = StagedPkDelete::new(&self.pk_deletion_strategy, table_name)?;
+                let mut staged = StagedPkDelete::new(
+                    &self.pk_deletion_strategy,
+                    table_name,
+                    self.dataset_storage.as_ref(),
+                )?;
 
-                for table in tables {
-                    let scan_plan = table.scan(&ctx.state(), None, &[], None).await?;
+                for source in tables {
+                    let scan_plan = source
+                        .table
+                        .scan(&ctx.state(), Some(&scan_projection), &coerced_filters)
+                        .await?;
                     let mut stream = execute_stream(scan_plan, ctx.task_ctx())?;
 
                     while let Some(batch_result) = stream.next().await {
@@ -864,7 +1337,13 @@ impl CayenneDeletionSink {
                             continue;
                         }
 
-                        pending_row_keys.extend(self.extract_row_keys(&batch, row_converter)?);
+                        // See the Int64 branch: this snapshot's threshold is what tells
+                        // a superseded version from the row that replaced it.
+                        pending_row_keys.extend(
+                            Self::extract_row_keys(&batch, &projected_pk_indices, row_converter)?
+                                .into_iter()
+                                .filter(|key| self.is_live_row_key(key, source)),
+                        );
 
                         if pending_row_keys.len() >= PK_DELETE_FLUSH_BATCH_SIZE {
                             let chunk_keys = std::mem::take(&mut pending_row_keys);
@@ -913,22 +1392,22 @@ impl CayenneDeletionSink {
     pub(crate) async fn prepare_delete(
         &self,
     ) -> super::super::Result<Option<PreparedDeletionPublish>> {
-        if self.pk_deletion_strategy.is_position_based() {
-            return Err(Error::Internal {
-                table: self.table_metadata.table_name.clone(),
-                message: "Staged delete publication is unsupported for position-based deletes"
-                    .to_string(),
-            });
-        }
         let ctx = SessionContext::new_with_config_rt(
-            SessionConfig::default(),
+            util::session_state::session_config(),
             Arc::clone(&self.runtime_env),
         );
-        let listing_table = self.listing_table.load_full();
-        let mut all_tables = vec![Arc::clone(&listing_table)];
+        let mut all_tables = vec![self.capture_main_scan_source().await?];
         all_tables.extend(self.additional_scan_tables.iter().cloned());
-        if self.filters.is_empty() {
-            self.prepare_delete_all_rows_from_tables(&ctx, &all_tables)
+        if self.filters.is_empty() && self.pk_deletion_strategy.is_position_based() {
+            Err(self.delete_all_by_position_unsupported())
+        } else if self.pk_deletion_strategy.is_position_based() {
+            // As in `delete_from`: a position tombstone can only hide the version it
+            // matched, so the per-snapshot visibility rules carry nothing for it.
+            let position_tables: Vec<DeleteScanTable> = all_tables
+                .iter()
+                .map(|source| source.table.clone())
+                .collect();
+            self.prepare_delete_filtered_rows_position_based(&ctx, &position_tables)
                 .await
         } else {
             self.prepare_delete_filtered_rows_from_tables(&ctx, &all_tables)
@@ -1013,16 +1492,35 @@ impl CayenneDeletionSink {
         Ok(coerced_filters)
     }
 
-    fn build_physical_filters(
+    /// Projection for a filtered delete scan: key columns first, then any other
+    /// column the filters reference.
+    fn filtered_delete_projection(
         &self,
         filters: &[Expr],
+    ) -> super::super::Result<(Vec<usize>, SchemaRef)> {
+        let mut projection = self.pk_column_indices.clone();
+        for filter in filters {
+            for column in filter.column_refs() {
+                let index = self.schema.index_of(&column.name)?;
+                if !projection.contains(&index) {
+                    projection.push(index);
+                }
+            }
+        }
+        let schema = Arc::new(self.schema.project(&projection)?);
+        Ok((projection, schema))
+    }
+
+    fn build_physical_filters(
+        filters: &[Expr],
+        schema: &SchemaRef,
     ) -> super::super::Result<Vec<Arc<dyn PhysicalExpr>>> {
-        let df_schema = DFSchema::try_from(self.schema.as_ref().clone())?;
+        let df_schema = DFSchema::try_from(Arc::clone(schema))?;
         let execution_props = ExecutionProps::new();
 
         let physical_filters = filters
             .iter()
-            .map(|filter| create_physical_expr(filter, &df_schema, &execution_props))
+            .map(|filter| create_physical_expr(filter, &df_schema, &execution_props, &datafusion::logical_expr::physical_planning_context::PhysicalPlanningContext::default()))
             .collect::<datafusion_common::Result<Vec<_>>>()?;
 
         Ok(physical_filters)
@@ -1083,7 +1581,7 @@ impl CayenneDeletionSink {
         };
         let mut metadata = self.table_metadata.clone();
         metadata.current_sequence_number = sequence;
-        DeletionVectorWriter::new(&metadata)
+        DeletionVectorWriter::new(&metadata, self.dataset_storage.as_ref())
             .write(vec![DeletionVectorWriteSpec::new_key_based(row_keys)])
             .await
     }
@@ -1132,11 +1630,9 @@ impl CayenneDeletionSink {
             publish,
             deleted_count,
             cleanup_armed: true,
+            scan_input_version: self.scan_input_version.as_ref().map(Arc::clone),
+            storage: self.dataset_storage.clone(),
         })
-    }
-
-    async fn cleanup_uncommitted_delete_file(path: &str) {
-        cleanup_uncommitted_delete_paths(&[std::path::PathBuf::from(path)]).await;
     }
 }
 
@@ -1153,31 +1649,37 @@ impl DeletionSink for CayenneDeletionSink {
             Some(lock) => Some(lock.lock().await),
             None => None,
         };
+        if let Some(flag) = &self.publication_outcome_unknown {
+            super::super::table::ensure_outcome_known(
+                flag,
+                &self.table_metadata.table_name,
+                crate::metastore_layout::is_object_native_data_path(&self.table_metadata.path),
+            )?;
+        }
 
         let ctx = SessionContext::new_with_config_rt(
-            SessionConfig::default(),
+            util::session_state::session_config(),
             Arc::clone(&self.runtime_env),
         );
 
-        // Wait-free ArcSwap snapshot. Concurrent listing-table refreshes are
-        // serialized against this code path by `self.write_lock`, which the
-        // caller holds (or, for sub-sinks, is held by the orchestrating
-        // operation), so we never observe a torn swap here.
-        let listing_table = self.listing_table.load_full();
-
         // Collect all tables to scan: main listing table + the extra tables
         // (protected snapshots and, for cold-tier tables, the cold-tier files).
-        let mut all_tables = vec![Arc::clone(&listing_table)];
-        for extra_table in &self.additional_scan_tables {
-            all_tables.push(Arc::clone(extra_table));
-        }
+        let mut all_tables = vec![self.capture_main_scan_source().await?];
+        all_tables.extend(self.additional_scan_tables.iter().cloned());
 
-        let prepared = if self.filters.is_empty() {
-            self.prepare_delete_all_rows_from_tables(&ctx, &all_tables)
-                .await
-        } else if self.pk_deletion_strategy.is_position_based() {
+        if self.filters.is_empty() && self.pk_deletion_strategy.is_position_based() {
+            return Err(Box::new(self.delete_all_by_position_unsupported()));
+        }
+        let prepared = if self.pk_deletion_strategy.is_position_based() {
+            // A position tombstone names a file and row position, so it can only ever
+            // hide the version it matched — the per-snapshot thresholds that keep a key
+            // tombstone off a live row carry nothing for it.
+            let position_tables: Vec<DeleteScanTable> = all_tables
+                .iter()
+                .map(|source| source.table.clone())
+                .collect();
             return self
-                .delete_filtered_rows_position_based(&ctx, &all_tables)
+                .delete_filtered_rows_position_based(&ctx, &position_tables)
                 .await
                 .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>);
         } else {

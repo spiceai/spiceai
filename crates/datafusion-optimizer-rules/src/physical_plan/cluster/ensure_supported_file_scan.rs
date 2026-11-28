@@ -67,11 +67,29 @@ impl EnsureSupportedFileScan {
             );
         }
 
-        if concrete!(data_source_exec.data_source(), FileScanConfig).is_none() {
+        let Some(file_scan_config) = concrete!(data_source_exec.data_source(), FileScanConfig)
+        else {
             return plan_err!(
                 "{}: does not support {} scans",
                 Self::name(),
                 std::any::type_name_of_val(data_source_exec.data_source().as_ref())
+            );
+        };
+
+        // A file's extensions, such as the rows a Delta Lake deletion vector
+        // removes, are not serialized: an executor would read the whole file.
+        if let Some(file) = file_scan_config
+            .file_groups
+            .iter()
+            .flat_map(datafusion_datasource::file_groups::FileGroup::iter)
+            .find(|file| !file.extensions.is_empty())
+        {
+            let store: &url::Url = file_scan_config.object_store_url.as_ref();
+            return plan_err!(
+                "Distributed queries cannot read the file '{}://{}/{}': a per-file row filter, such as a Delta Lake deletion vector, removes some of its rows, and executors cannot apply it. Use the synchronous query API (/v1/sql or Flight SQL) instead.",
+                store.scheme(),
+                store.host_str().unwrap_or_default(),
+                file.object_meta.location
             );
         }
 
@@ -211,6 +229,17 @@ mod tests {
             &self.properties
         }
 
+        fn apply_expressions(
+            &self,
+            _f: &mut dyn FnMut(
+                &Arc<dyn datafusion::physical_plan::PhysicalExpr>,
+            ) -> datafusion::error::Result<
+                datafusion::common::tree_node::TreeNodeRecursion,
+            >,
+        ) -> datafusion::error::Result<datafusion::common::tree_node::TreeNodeRecursion> {
+            Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
+        }
+
         fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
             vec![&self.inner]
         }
@@ -231,7 +260,10 @@ mod tests {
         }
 
         fn partition_statistics(&self, partition: Option<usize>) -> Result<Arc<Statistics>> {
-            self.inner.partition_statistics(partition)
+            datafusion::physical_plan::StatisticsContext::new().compute(
+                self.inner.as_ref(),
+                &datafusion::physical_plan::StatisticsArgs::new().with_partition(partition),
+            )
         }
 
         fn reset_state(self: Arc<Self>) -> Result<Arc<dyn ExecutionPlan>> {
@@ -304,6 +336,51 @@ mod tests {
         Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]))
     }
 
+    fn parquet_scan(
+        file: datafusion::datasource::listing::PartitionedFile,
+    ) -> Arc<dyn ExecutionPlan> {
+        use datafusion::datasource::physical_plan::{FileScanConfigBuilder, ParquetSource};
+        use datafusion::execution::object_store::ObjectStoreUrl;
+        DataSourceExec::from_data_source(
+            FileScanConfigBuilder::new(
+                ObjectStoreUrl::local_filesystem(),
+                Arc::new(ParquetSource::new(test_schema())),
+            )
+            .with_file(file)
+            .build(),
+        )
+    }
+
+    /// A file that carries the rows to skip, as a Delta Lake deletion vector
+    /// attaches them, cannot be sent to executors, which would read every row.
+    #[test]
+    fn a_file_with_rows_to_skip_is_not_distributed() {
+        use datafusion::datasource::listing::PartitionedFile;
+        use datafusion::datasource::physical_plan::parquet::ParquetAccessPlan;
+
+        let rule = EnsureSupportedFileScan::new();
+        let config = ConfigOptions::default();
+
+        rule.optimize(
+            parquet_scan(PartitionedFile::new("t.parquet", 100)),
+            &config,
+        )
+        .expect("a plain file scan is distributed");
+
+        let error = rule
+            .optimize(
+                parquet_scan(
+                    PartitionedFile::new("t.parquet", 100)
+                        .with_extension(ParquetAccessPlan::new_all(1)),
+                ),
+                &config,
+            )
+            .expect_err("a file with rows to skip must not be distributed");
+        let message = error.to_string();
+        assert!(message.contains("deletion vector"), "{message}");
+        assert!(message.contains("'file:///t.parquet'"), "{message}");
+    }
+
     #[test]
     fn test_memory_source_fails_without_udtf_wrapper() {
         let schema = test_schema();
@@ -334,12 +411,18 @@ mod tests {
         let data_source_exec = Arc::new(DataSourceExec::new(Arc::new(memory_source)));
 
         // Wrap in MockUdtfExec
-        let udtf_exec = Arc::new(MockUdtfExec::new(data_source_exec));
+        let udtf_exec: Arc<dyn ExecutionPlan> = Arc::new(MockUdtfExec::new(data_source_exec));
 
-        let optimizer = EnsureSupportedFileScan::new();
+        let rule = EnsureSupportedFileScan::new();
         let config = ConfigOptions::default();
 
-        let result = optimizer.optimize(udtf_exec, &config);
-        assert!(result.is_ok(), "Expected success when wrapped in UdtfExec");
+        let optimized = rule
+            .optimize(Arc::clone(&udtf_exec), &config)
+            .expect("a memory scan wrapped in UdtfExec must be accepted");
+        assert!(
+            Arc::ptr_eq(&optimized, &udtf_exec),
+            "the UDTF exemption must return the plan unchanged, got {}",
+            optimized.name()
+        );
     }
 }
