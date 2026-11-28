@@ -4,6 +4,7 @@
 # a table without a primary key does not load when it opens. The object-native
 # metastore loads it and keeps the rows.
 name: cayenne-keyless-transaction-restart
+duration: 36s
 description: >
   A row a committed transaction inserted into a Cayenne acceleration without a
   primary key is still there after a graceful restart.

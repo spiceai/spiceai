@@ -1,4 +1,5 @@
 name: cluster-object-native-executor-kill
+duration: 453s
 tags: [long]
 description: >
   On a cluster of two executors and a spare, with the object-native Cayenne

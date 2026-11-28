@@ -1,5 +1,5 @@
 name: cluster-cdc-duplicates
-duration: 26s
+duration: 36s
 description: >
   On a cluster of two executors, a CDC (`refresh_mode: changes`) Cayenne
   dataset answers each row once, as the source does, before and after
