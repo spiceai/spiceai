@@ -664,3 +664,103 @@ async fn otlp_logs_dataset_without_cayenne_fails_to_load() -> Result<(), anyhow:
     rt.shutdown().await;
     Ok(())
 }
+
+/// The logs queries read the JSON key columns of the logs dataset, and answer exactly
+/// what the same functions answer over the stored JSON text.
+///
+/// The dataset's table is the accelerated table over the Cayenne accelerator's read/write
+/// split, so the rewrite reaches the Cayenne table only when every layer in between lets
+/// it through. Each query's plan must read a key column (`__cayenne_json_key`), and its
+/// rows must equal the answer of `datafusion-functions-json` itself, run in a separate
+/// session over the raw `attributes` and `resource_attributes` text read back from the
+/// table.
+#[tokio::test]
+async fn json_key_rewrite_reaches_the_logs_dataset() -> Result<(), anyhow::Error> {
+    let _tracing = init_tracing(Some("integration=debug,info"));
+    let mut rng = StdRng::seed_from_u64(0x5eed_1095);
+    let temp_dir = tempfile::tempdir()?;
+    let data_dir = temp_dir.path().join("data").to_string_lossy().to_string();
+    let metadata_dir = temp_dir
+        .path()
+        .join("metadata")
+        .to_string_lossy()
+        .to_string();
+    let rt = start_runtime(&logs_dataset(&data_dir, &metadata_dir)).await;
+    export(
+        &rt,
+        seeded_export(&mut rng, 1_700_000_000_000_000_000, 2_000),
+    )
+    .await?;
+
+    // The oracle: the raw columns in a plain session with the JSON functions registered.
+    let raw = run_query(
+        &rt,
+        "SELECT attributes, resource_attributes, severity_text FROM otel_logs",
+    )
+    .await?;
+    let schema = raw
+        .first()
+        .map(RecordBatch::schema)
+        .ok_or_else(|| anyhow::anyhow!("the raw columns came back empty"))?;
+    let mut oracle = datafusion::prelude::SessionContext::new();
+    datafusion_functions_json::register_all(&mut oracle)?;
+    oracle.register_table(
+        TABLE,
+        Arc::new(datafusion::datasource::MemTable::try_new(
+            schema,
+            vec![raw],
+        )?),
+    )?;
+
+    let queries = [
+        // Row by row: two keys of one JSON column, beside a plain column.
+        "SELECT json_get_str(attributes, 'attr.0') AS a0, json_get_str(attributes, 'attr.2') AS a2, \
+         severity_text FROM otel_logs ORDER BY a0 NULLS FIRST, a2 NULLS FIRST, severity_text NULLS FIRST",
+        // Grouped, filtered, over the other JSON column, a string and an integer key.
+        "SELECT json_get_str(resource_attributes, 'host.name') AS host, \
+         json_get_int(resource_attributes, 'process.pid') AS pid, count(*) AS n FROM otel_logs \
+         WHERE severity_text = 'ERROR' GROUP BY 1, 2 ORDER BY 1 NULLS FIRST, 2 NULLS FIRST",
+        // A key in the filter and the JSON column itself in the output.
+        "SELECT json_get_str(attributes, 'attr.1') AS a1, attributes FROM otel_logs \
+         WHERE json_get_str(attributes, 'attr.0') IS NOT NULL ORDER BY a1 NULLS FIRST, attributes",
+    ];
+    for sql in queries {
+        let plan = arrow::util::pretty::pretty_format_batches(
+            &run_query(&rt, &format!("EXPLAIN {sql}")).await?,
+        )?
+        .to_string();
+        assert!(
+            plan.contains("__cayenne_json_key"),
+            "the query does not read a JSON key column: {sql}\n{plan}"
+        );
+        let got = run_query(&rt, sql).await?;
+        let want = oracle.sql(sql).await?.collect().await?;
+        let render = |batches: &[RecordBatch]| -> Result<String, anyhow::Error> {
+            let types = batches
+                .first()
+                .map(|b| {
+                    format!(
+                        "{:?}",
+                        b.schema()
+                            .fields()
+                            .iter()
+                            .map(|f| f.data_type().clone())
+                            .collect::<Vec<_>>()
+                    )
+                })
+                .unwrap_or_default();
+            Ok(format!(
+                "{types}\n{}",
+                arrow::util::pretty::pretty_format_batches(batches)?
+            ))
+        };
+        let (got, want) = (render(&got)?, render(&want)?);
+        assert!(
+            want.lines().count() > 6,
+            "the oracle's answer is too small to compare: {sql}\n{want}"
+        );
+        assert_eq!(got, want, "{sql}");
+    }
+    rt.shutdown().await;
+    Ok(())
+}
