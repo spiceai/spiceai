@@ -26029,7 +26029,9 @@ impl CayenneTableProvider {
                     timers.entry(key).or_insert(now);
                 }
                 drop(timers);
-                self.follow_up_retired_snapshot_dirs(crate::metastore_layout::data_file_reclaim_after());
+                self.follow_up_retired_snapshot_dirs(
+                    crate::metastore_layout::data_file_reclaim_after(),
+                );
             }
         }
         retired.sort();
