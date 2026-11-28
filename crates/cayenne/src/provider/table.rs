@@ -3185,9 +3185,9 @@ pub struct CayenneTableProvider {
     /// writer returns, so inline commits do not hold the writer lock while
     /// flushing the memtable to Vortex.
     inline_checkpoint_scheduled: Arc<AtomicBool>,
-    /// The step every inline flush passes through while it encodes its data
-    /// file; see [`Self::hold_inline_flush_encode`].
-    inline_flush_encode_gate: Arc<super::inline_flush::InlineFlushEncodeGate>,
+    /// The gates of the steps of every inline flush; see
+    /// [`Self::hold_inline_flush_at`].
+    inline_flush_gates: Arc<super::inline_flush::InlineFlushGates>,
     /// Cached inlined row count. Maintained while the process is running so
     /// append-heavy inline CDC writes don't query the metastore after every
     /// burst just to decide whether to checkpoint.
@@ -3218,8 +3218,7 @@ pub struct CayenneTableProvider {
     /// Inline-memtable cache generation counter.
     ///
     /// Incremented (with `Release` ordering) by every inline mutation
-    /// publication and
-    /// `clear_inlined_metadata_after_checkpoint`. [`Self::inlined_cache`] is
+    /// publication and every inline checkpoint's publish. [`Self::inlined_cache`] is
     /// valid only when its stored generation matches this counter.
     inlined_generation: Arc<AtomicU64>,
     /// Inline-memtable cache STRUCTURAL epoch.
@@ -3682,6 +3681,12 @@ pub struct CayenneTableProvider {
     /// Empty for an inline append, which records after publishing, so the scan
     /// sees its rows.
     inflight_staging_appends: Arc<ParkingMutex<HashMap<String, Arc<PkDigestSet>>>>,
+    /// Staging ids of the inline flushes encoding or publishing their file.
+    /// Recovery and the orphan cleanup skip them as they skip an in-flight
+    /// append's ([`Self::staging_append_is_inflight`]), but a drain of staged
+    /// writes does not wait for them: a flush publishes under `write_lock`,
+    /// which the drain's caller holds.
+    inline_flush_staging: Arc<ParkingMutex<HashSet<String>>>,
     /// Staged appends whose staged files or staging WAL wait to be deleted until
     /// the record holding their changes commits (see
     /// [`crate::catalog::AfterCommit`]). Recovery leaves their WALs alone,
@@ -7305,6 +7310,10 @@ impl CayenneTableProvider {
             .lock()
             .contains_key(staging_snapshot_id)
             || self
+                .inline_flush_staging
+                .lock()
+                .contains(staging_snapshot_id)
+            || self
                 .staging_deletes_after_commit
                 .lock()
                 .contains(staging_snapshot_id)
@@ -10899,9 +10908,11 @@ impl CayenneTableProvider {
         let mut kept_any = false;
         while let Some(entry) = entries.next_entry().await? {
             let name = entry.file_name();
-            let id = name.to_string_lossy();
             let is_dir = entry.file_type().await.is_ok_and(|t| t.is_dir());
-            if is_dir && self.staging_append_is_inflight(&id) {
+            // In-flight writes are registered by their staging snapshot id,
+            // `_staging/<id>`, not by the directory's own name.
+            let staging_snapshot_id = format!("{STAGING_DIR_NAME}/{}", name.to_string_lossy());
+            if is_dir && self.staging_append_is_inflight(&staging_snapshot_id) {
                 kept_any = true;
                 continue;
             }
@@ -12555,7 +12566,7 @@ impl CayenneTableProvider {
             lookup_index_protected_listings: Arc::default(),
             mem_tier_index,
             inline_checkpoint_scheduled: Arc::new(AtomicBool::new(false)),
-            inline_flush_encode_gate: Arc::default(),
+            inline_flush_gates: Arc::default(),
             inlined_row_count: Arc::new(AtomicI64::new(inlined_row_count)),
             // At open the mem tier is empty, so the metastore count fetched
             // above is exactly the durable-corpus row count.
@@ -12634,6 +12645,7 @@ impl CayenneTableProvider {
             last_orphan_sweep: Arc::new(ParkingMutex::new(Instant::now())),
             orphan_sweep_running: Arc::new(tokio::sync::Mutex::new(())),
             inflight_staging_appends: Arc::new(ParkingMutex::new(HashMap::new())),
+            inline_flush_staging: Arc::new(ParkingMutex::new(HashSet::new())),
             staging_deletes_after_commit: Arc::new(ParkingMutex::new(HashSet::new())),
             append_admission: Arc::new(tokio::sync::RwLock::new(())),
             retired_snapshot_dirs: snapshot_dir_pins.retired,
@@ -15111,7 +15123,7 @@ impl CayenneTableProvider {
             lookup_index_protected_listings: Arc::clone(&self.lookup_index_protected_listings),
             mem_tier_index: self.mem_tier_index.as_ref().map(Arc::clone),
             inline_checkpoint_scheduled: Arc::clone(&self.inline_checkpoint_scheduled),
-            inline_flush_encode_gate: Arc::clone(&self.inline_flush_encode_gate),
+            inline_flush_gates: Arc::clone(&self.inline_flush_gates),
             inlined_row_count: Arc::clone(&self.inlined_row_count),
             durable_inlined_row_count: Arc::clone(&self.durable_inlined_row_count),
             mem_tier_pending_superseded: Arc::clone(&self.mem_tier_pending_superseded),
@@ -15166,6 +15178,7 @@ impl CayenneTableProvider {
             last_orphan_sweep: Arc::clone(&self.last_orphan_sweep),
             orphan_sweep_running: Arc::clone(&self.orphan_sweep_running),
             inflight_staging_appends: Arc::clone(&self.inflight_staging_appends),
+            inline_flush_staging: Arc::clone(&self.inline_flush_staging),
             staging_deletes_after_commit: Arc::clone(&self.staging_deletes_after_commit),
             append_admission: Arc::clone(&self.append_admission),
             retired_snapshot_dirs: Arc::clone(&self.retired_snapshot_dirs),
@@ -20445,37 +20458,6 @@ impl CayenneTableProvider {
         }
     }
 
-    /// After a checkpoint flushes rows to a Vortex file at `flush_sequence`,
-    /// upgrade any pre-existing tombstone that still hides one of the flushed
-    /// PKs (`insert_seq` absent or older than `delete_seq`) to record
-    /// `insert_seq=flush_sequence`, durably and then in memory.
-    ///
-    /// Without this upgrade, listing-time pruning via
-    /// `vortex_key_delete_pushdown_filter` and the runtime
-    /// `Int64PkDeletionFilterExec` keep treating those PKs as fully hidden and
-    /// drop the brand-new checkpoint file's rows. A caller that commits its own
-    /// metastore change carries [`Self::flushed_pk_insert_records`] in it and
-    /// calls [`Self::upgrade_flushed_pk_tombstones_in_memory`] after publishing.
-    async fn upgrade_tombstones_for_flushed_pks(
-        &self,
-        flushed_pks: &[i64],
-        flush_sequence: i64,
-    ) -> Result<()> {
-        let insert_pk_bytes = self.flushed_pk_insert_records(flushed_pks, false).await?;
-        if !insert_pk_bytes.is_empty() {
-            self.catalog
-                .add_insert_records_batch(
-                    &self.table_metadata.table_id,
-                    insert_pk_bytes,
-                    flush_sequence,
-                )
-                .await
-                .map_err(|err| Error::Catalog { source: err })?;
-        }
-        self.upgrade_flushed_pk_tombstones_in_memory(flushed_pks, flush_sequence);
-        Ok(())
-    }
-
     /// The flushed PKs to persist as insert records at the flush sequence, so
     /// restart rebuilds the upgrade [`Self::upgrade_flushed_pk_tombstones_in_memory`]
     /// makes. `adds_delete_files` says whether the commit carrying them also adds
@@ -21104,6 +21086,8 @@ impl CayenneTableProvider {
                 }),
                 inline_data,
                 clear_inlined,
+                removed_inlined_ids: Vec::new(),
+                removed_inlined_delete_ids: Vec::new(),
                 insert_records: extras.insert_records,
                 table_statistics: extras.table_statistics,
                 keep_file_statistics_of: extras.keep_file_statistics_of,
@@ -21646,9 +21630,8 @@ impl CayenneTableProvider {
         //     `load_inlined_deletion_maps`, which now consults
         //     `inlined_locally_published`, so a checkpoint flush correctly EXCLUDES
         //     this tombstone's old row even before the durable flip lands (the
-        //     checkpoint's `clear_inlined_data_and_deletes` then drops the
-        //     tombstone row and its in-memory entries, see
-        //     `clear_inlined_metadata_after_checkpoint`).
+        //     checkpoint's commit then removes the tombstone row it captured
+        //     and its in-memory entries, see `clear_flushed_inline_state`).
         if let Some(inlined_id) = prepared.inlined_delete_id.clone() {
             if prepared.tombstone_activation == TombstoneActivation::Committed {
                 // Committed active in the record that made the replacement
@@ -26486,21 +26469,32 @@ impl CayenneTableProvider {
 
             tokio::task::yield_now().await;
             let result = async {
-                let _write_guard = table.write_lock.lock().await;
-                table
-                    .checkpoint_inlined_data_if_memtable_pressure_exceeded()
-                    .await
+                loop {
+                    let write_guard = table.write_lock_arc().lock_owned().await;
+                    let outcome = table
+                        .checkpoint_inlined_data_if_memtable_pressure_exceeded(write_guard)
+                        .await?;
+                    // A flush lets appends through while it encodes, and those
+                    // found this slot taken and scheduled nothing, so check the
+                    // pressure again while still holding it. Each pass that
+                    // flushes makes progress; the first that finds the corpus
+                    // under its caps ends the loop.
+                    if !outcome.removed || table.is_maintenance_closed() {
+                        return Ok::<_, Error>(outcome);
+                    }
+                }
             }
             .await;
 
-            let failed = if let Err(e) = result {
-                tracing::warn!(
-                    table = table.table_metadata.table_name.as_str(),
-                    "Auto-checkpoint of inline memtable failed: {e}"
-                );
-                true
-            } else {
-                false
+            let failed = match result {
+                Ok(_) => false,
+                Err(e) => {
+                    tracing::warn!(
+                        table = table.table_metadata.table_name.as_str(),
+                        "Auto-checkpoint of inline memtable failed: {e}"
+                    );
+                    true
+                }
             };
 
             // Release the coalescing slot HERE, before the re-check, rather than
@@ -35125,8 +35119,28 @@ impl CayenneTableProvider {
     /// the returned hold drops. Exposed for tests of what readers and writers
     /// can do while a flush encodes.
     #[doc(hidden)]
-    pub async fn hold_inline_flush_encode(&self) -> super::inline_flush::InlineFlushEncodeHold {
-        self.inline_flush_encode_gate.hold().await
+    pub async fn hold_inline_flush_encode(&self) -> super::inline_flush::InlineFlushHold {
+        self.hold_inline_flush_at(super::inline_flush::InlineFlushStep::Encode)
+            .await
+    }
+
+    /// Hold every inline flush at `step` until the returned hold drops.
+    /// Exposed for tests of what readers, writers and a restart see at each
+    /// step of a flush.
+    #[doc(hidden)]
+    pub async fn hold_inline_flush_at(
+        &self,
+        step: super::inline_flush::InlineFlushStep,
+    ) -> super::inline_flush::InlineFlushHold {
+        self.inline_flush_gates.hold(step).await
+    }
+
+    /// How many inline flushes discarded their file because their input
+    /// changed while they encoded, and ran again. Exposed for tests.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn inline_flush_restarts(&self) -> u64 {
+        self.inline_flush_gates.restarts()
     }
 
     /// Get the current snapshot ID.
@@ -36989,7 +37003,7 @@ impl CayenneTableProvider {
     /// Returns the current inline-memtable cache generation counter.
     ///
     /// Monotonically increasing: bumped after every inline mutation publication
-    /// (write path) and `clear_inlined_metadata_after_checkpoint` (flush path).
+    /// (write path) and every inline checkpoint's publish (flush path).
     /// Exposed for testing cache-invalidation invariants.
     #[must_use]
     pub fn inlined_generation(&self) -> u64 {
@@ -40982,7 +40996,7 @@ impl CayenneTableProvider {
         // pure-delete tombstone split at durable-commit time (see
         // `CheckpointCorpusKeys`). Needed whenever the tier carries tombstones
         // on a keyed strategy — and ALWAYS for `Int64Pk`, where the flushed
-        // PKs additionally feed `upgrade_tombstones_for_flushed_pks`: a row
+        // PKs additionally feed `flushed_pk_insert_records`: a row
         // re-inserted cleanly (no in-tier tombstone) after an EARLIER
         // checkpoint's delete-only tombstone would otherwise stay hidden by
         // the sequence-blind pushdown filter once flushed to a file.
@@ -42970,6 +42984,7 @@ impl CayenneTableProvider {
         partitions
     }
 
+    #[cfg(test)]
     pub(crate) async fn insert_to_new_snapshot_with_sequence(
         &self,
         stream: SendableRecordBatchStream,
@@ -43067,20 +43082,108 @@ impl CayenneTableProvider {
         }
     }
 
-    /// Checkpoint: flush all inlined data to a Vortex file and clear from metastore.
+    /// Checkpoint: flush the inline corpus to a Vortex file and remove the
+    /// flushed entries from the metastore.
     ///
-    /// Reads all inlined data entries, concatenates them into a single stream,
-    /// writes to Vortex, and clears the inlined data in the metastore.
+    /// The caller holds `write_lock` for the whole flush. The file is encoded
+    /// off the listing fence, so scans proceed meanwhile; only its publication
+    /// holds the fence. See [`Self::flush_inline_corpus`].
     ///
     /// Exposed as `#[doc(hidden)] pub` for integration tests that need to
     /// directly trigger a checkpoint and observe the generation bump.
     #[doc(hidden)]
     pub async fn checkpoint_inlined_data(&self) -> Result<u64> {
+        Ok(self
+            .flush_inline_corpus(InlineFlushLocking::CallerHolds)
+            .await?
+            .rows)
+    }
+
+    /// Flush the inline corpus to a Vortex file.
+    ///
+    /// The flush has three steps:
+    ///
+    /// 1. **Capture**, under `write_lock`: the inline view readers see, which
+    ///    gives the rows to write and the ids of the entries (and tombstones)
+    ///    that hold them.
+    /// 2. **Encode** the rows into a file no reader sees: a private staging
+    ///    directory for a position-based table, a new protected snapshot for a
+    ///    primary-key table. Neither `write_lock` nor the listing fence is held
+    ///    for the encode on a position-based table whose flush owns its
+    ///    `write_lock` guard ([`InlineFlushLocking::Owned`]), so appends and
+    ///    scans proceed; a caller that holds `write_lock` keeps it, and scans
+    ///    still proceed.
+    /// 3. **Publish**, under `write_lock` and the listing fence: one metastore
+    ///    commit makes the file part of the table and removes exactly the
+    ///    captured entries, then the in-memory state flips with the fence held.
+    ///    A row is therefore read from the inline corpus or from the file,
+    ///    never from both or neither, and an entry appended after the capture
+    ///    stays inline.
+    ///
+    /// When the flush released `write_lock` for the encode, it re-checks the
+    /// capture before publishing: any change other than an append (a rewrite or
+    /// removal of an inline entry, another flush, an overwrite) advances the
+    /// inline structural epoch, and then the staged file is discarded and the
+    /// flush runs again under the re-acquired lock.
+    async fn flush_inline_corpus(&self, locking: InlineFlushLocking) -> Result<InlineFlushOutcome> {
+        let capture = match self.capture_inline_flush().await? {
+            InlineFlushCaptured::Rows(capture) => capture,
+            InlineFlushCaptured::NoRows(outcome) => return Ok(outcome),
+        };
+        let owned_guard = match locking {
+            InlineFlushLocking::CallerHolds => None,
+            InlineFlushLocking::Owned(guard) => Some(guard),
+        };
+        // Only a position-based table lets appends through while it encodes: on
+        // a primary-key table an append can rewrite a captured entry, stage a
+        // tombstone for one of its rows, or record its keys as inline in the
+        // keyset the publish relabels.
+        let release = owned_guard.is_some() && self.pk_deletion_strategy.is_position_based();
+        if !release {
+            let staged = self.encode_inline_flush(&capture).await?;
+            let outcome = self.publish_inline_flush(staged, &capture).await;
+            drop(owned_guard);
+            return outcome;
+        }
+
+        drop(owned_guard);
+        let staged = self.encode_inline_flush(&capture).await;
+        let guard = self.write_lock_arc().lock_owned().await;
+        let staged = staged?;
+        let still_holds = match self
+            .inline_flush_capture_still_holds(&capture, &staged)
+            .await
+        {
+            Ok(still_holds) => still_holds,
+            Err(error) => {
+                self.discard_staged_inline_flush(staged).await;
+                return Err(error);
+            }
+        };
+        if still_holds {
+            let outcome = self.publish_inline_flush(staged, &capture).await;
+            drop(guard);
+            return outcome;
+        }
+        tracing::debug!(
+            table = %self.table_metadata.table_name,
+            "An inline flush's input changed while it encoded; discarding its file and flushing again under the write lock"
+        );
+        self.discard_staged_inline_flush(staged).await;
+        self.inline_flush_gates.record_restart();
+        let outcome = Box::pin(self.flush_inline_corpus(InlineFlushLocking::CallerHolds)).await;
+        drop(guard);
+        outcome
+    }
+
+    /// Step 1 of [`Self::flush_inline_corpus`]: the rows to flush and the entries
+    /// that hold them, read under `write_lock`.
+    async fn capture_inline_flush(&self) -> Result<InlineFlushCaptured> {
         self.ensure_publication_outcome_known()?;
-        // The flush clears every inline entry, including one a write whose
-        // publish waits for its commit has buffered: that write publishes first.
-        // A flush inside the scope that holds such a write would bake the
-        // corpus readers see without it, so it is refused there.
+        // The view this captures is what readers see. A write whose publish
+        // waits for its commit has buffered entries readers do not see yet:
+        // that write publishes first. A flush inside the scope that holds such
+        // a write would capture the corpus without it, so it is refused there.
         ensure!(
             !self.scope_has_unpublished_changes(),
             InternalSnafu {
@@ -43089,174 +43192,281 @@ impl CayenneTableProvider {
             }
         );
         self.wait_for_held_publishes().await?;
-        let batches = self.read_inlined_batches().await?;
-        if batches.is_empty() {
-            let stats = self
-                .catalog
-                .get_inlined_data_stats(&self.table_metadata.table_id)
-                .await?;
-            self.inlined_row_count
-                .store(stats.record_count, Ordering::Relaxed);
-            // Authoritative catalog read: re-sync the durable-corpus counter.
-            self.durable_inlined_row_count
-                .store(stats.record_count, Ordering::Relaxed);
-
-            // Authoritative read: re-sync the advisory reclamation budget, so a
-            // rolled-back tombstone write cannot leave it permanently over the
-            // threshold.
-            self.inlined_tombstone_bytes
-                .store(stats.tombstone_metastore_bytes(), Ordering::Relaxed);
-
-            // Ask BOTH inline tables whether there is anything to clear — the
-            // clear below empties both, and they do not empty together (see
-            // `inlined_tombstone_bytes`). Gating on the corpus alone stranded
-            // every tombstone of a table whose rows never land inline (#13621).
-            if stats.entry_count > 0 || stats.tombstone_entry_count > 0 {
-                tracing::debug!(
-                    table = %self.table_metadata.table_name,
-                    rows = stats.record_count,
-                    segments = stats.entry_count,
-                    ipc_bytes = stats.ipc_bytes,
-                    tombstones = stats.tombstone_entry_count,
-                    tombstone_ipc_bytes = stats.tombstone_ipc_bytes,
-                    "Clearing inline memtable with no visible rows"
-                );
-                self.clear_inlined_metadata_after_checkpoint().await?;
+        let structural_epoch = self.inlined_structural_epoch.load(Ordering::Acquire);
+        // The view built for the current generation, never an older one another
+        // reader stored in the shared slot: the flush removes the entries of
+        // this view, so it must write exactly their rows.
+        let view = self.cached_inlined_view().await?;
+        #[cfg(test)]
+        {
+            let hook = self.test_after_inline_populate_hook.lock().take();
+            if let Some(hook) = hook {
+                hook().await;
             }
-
-            return Ok(0);
+        }
+        let mut entry_ids = Vec::with_capacity(view.len());
+        let mut stored_rows = 0_i64;
+        let mut batches = Vec::new();
+        for entry in view.iter() {
+            entry_ids.push(entry.envelope.inlined_id.clone());
+            stored_rows = stored_rows.saturating_add(entry.envelope.record_count);
+            batches.extend(entry.batches.iter().filter(|b| b.num_rows() > 0).cloned());
+        }
+        // Inline tombstones hide inline rows only, and the view applied them, so
+        // the ones present now have nothing left to hide once the entries go.
+        // A position-based table writes none.
+        let tombstones = if self.pk_deletion_strategy.is_position_based() {
+            Vec::new()
+        } else {
+            self.catalog
+                .get_inlined_deletes(&self.table_metadata.table_id)
+                .await?
+        };
+        let tombstone_bytes = tombstones.iter().fold(0_i64, |bytes, tombstone| {
+            bytes
+                .saturating_add(i64::try_from(tombstone.delete_ipc.len()).unwrap_or(i64::MAX))
+                .saturating_add(crate::metadata::INLINED_DELETE_ROW_OVERHEAD_BYTES)
+        });
+        let capture = InlineFlushCapture {
+            batches,
+            entry_ids,
+            stored_rows,
+            tombstone_ids: tombstones
+                .into_iter()
+                .map(|tombstone| tombstone.inlined_id)
+                .collect(),
+            tombstone_bytes,
+            structural_epoch,
+        };
+        if !capture.batches.is_empty() {
+            return Ok(InlineFlushCaptured::Rows(capture));
         }
 
-        let total_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
-        // The inline memtable is fully materialized here, so we can size the
-        // checkpoint write exactly: the resident memory of the batches, each Arrow
-        // allocation counted once. The corpus is decoded from the metastore's IPC
-        // blobs, so every buffer of an entry points into that entry's one body
-        // allocation and a per-reference sum bills it once per buffer. This lets
-        // the write shard count scale with the actual flush size instead of always
-        // fanning out — a small inline flush stays a single file. Computed before
-        // `batches` is moved into the MemorySource below.
-        let estimated_bytes = Some(arrow_tools::batch_bytes::RetainedBytes::of(&batches));
+        // No visible row: nothing to write. Entries whose rows are all hidden,
+        // and the tombstones that hide them, are still removed — the
+        // tombstones also grow on a table whose rows never land inline
+        // (#13621), and this is their only reclaimer.
+        let stats = self
+            .catalog
+            .get_inlined_data_stats(&self.table_metadata.table_id)
+            .await?;
+        self.inlined_row_count
+            .store(stats.record_count, Ordering::Relaxed);
+        // Authoritative catalog read: re-sync the durable-corpus counter.
+        self.durable_inlined_row_count
+            .store(stats.record_count, Ordering::Relaxed);
+        // Authoritative read: re-sync the advisory reclamation budget, so a
+        // rolled-back tombstone write cannot leave it permanently over the
+        // threshold.
+        self.inlined_tombstone_bytes
+            .store(stats.tombstone_metastore_bytes(), Ordering::Relaxed);
+        if capture.entry_ids.is_empty() && capture.tombstone_ids.is_empty() {
+            return Ok(InlineFlushCaptured::NoRows(InlineFlushOutcome::default()));
+        }
+        tracing::debug!(
+            table = %self.table_metadata.table_name,
+            segments = capture.entry_ids.len(),
+            tombstones = capture.tombstone_ids.len(),
+            "Removing inline entries with no visible rows"
+        );
+        let _fence = self.listing_fence.write().await;
+        self.catalog
+            .commit_mem_tier_durable(capture.removal(&self.table_metadata.table_id))
+            .await?;
+        self.catalog
+            .commit_pending_for(&self.table_metadata.table_id)
+            .await?;
+        self.clear_flushed_inline_state(&capture);
+        Ok(InlineFlushCaptured::NoRows(InlineFlushOutcome {
+            rows: 0,
+            removed: true,
+        }))
+    }
 
-        // Extract Int64 PKs from the batches before they're moved into the
-        // `MemorySource` below. After the flush, these PKs live in the new
-        // Vortex file at `sequence_number` (assigned later inside the fence).
-        // Any pending tombstone with `insert_seq=None` for one of these PKs
-        // would otherwise cause `vortex_key_delete_pushdown_filter` to add the
-        // PK to its `pk NOT IN (...)` filter and prune the brand-new file.
-        let flushed_int64_pks: Vec<i64> = if matches!(
-            self.pk_deletion_strategy,
-            PkDeletionStrategyWithCache::Int64Pk { .. }
-        ) && self.pk_column_indices.len() == 1
-        {
-            let pk_idx = self.pk_column_indices[0];
-            let mut pks: Vec<i64> = Vec::new();
-            for batch in &batches {
-                if let Some(arr) = batch.column(pk_idx).as_any().downcast_ref::<Int64Array>() {
-                    for i in 0..arr.len() {
-                        if !arr.is_null(i) {
-                            pks.push(arr.value(i));
-                        }
-                    }
-                }
-            }
-            pks
-        } else {
-            Vec::new()
+    /// Whether the corpus a released-lock flush captured is still exactly what
+    /// it holds, so its file may replace it. Called with `write_lock` held
+    /// again: no write can change the corpus meanwhile, and one whose publish
+    /// waits for its record's commit publishes first. Every change other than
+    /// an append advances the inline structural epoch when it publishes.
+    ///
+    /// A file written at its final key must also still target the current
+    /// snapshot: a compaction that ran while it encoded moved the table on.
+    async fn inline_flush_capture_still_holds(
+        &self,
+        capture: &InlineFlushCapture,
+        staged: &StagedInlineFlush,
+    ) -> Result<bool> {
+        self.ensure_publication_outcome_known()?;
+        self.wait_for_held_publishes().await?;
+        let target_moved = match &staged.file {
+            StagedInlineFlushFile::Staged {
+                staging_snapshot_id,
+                ..
+            } => self
+                .uncommitted_files
+                .final_key_directory(staging_snapshot_id)
+                .is_some_and(|directory| directory != self.get_current_snapshot_id()),
+            StagedInlineFlushFile::ProtectedSnapshot { .. } => false,
         };
+        Ok(
+            self.inlined_structural_epoch.load(Ordering::Acquire) == capture.structural_epoch
+                && !self.inline_changes_unpublished()
+                && !target_moved,
+        )
+    }
+
+    /// Step 2 of [`Self::flush_inline_corpus`]: encode the captured rows into a
+    /// file no reader sees yet.
+    async fn encode_inline_flush(&self, capture: &InlineFlushCapture) -> Result<StagedInlineFlush> {
+        let total_rows: usize = capture.batches.iter().map(RecordBatch::num_rows).sum();
+        // The corpus is fully materialized here, so the write is sized exactly:
+        // the resident memory of the batches, each Arrow allocation counted once.
+        // The corpus is decoded from the metastore's IPC blobs, so every buffer
+        // of an entry points into that entry's one body allocation and a
+        // per-reference sum bills it once per buffer. This lets the write shard
+        // count scale with the actual flush size instead of always fanning out —
+        // a small inline flush stays a single file.
+        let estimated_bytes = Some(arrow_tools::batch_bytes::RetainedBytes::of(
+            &capture.batches,
+        ));
         tracing::debug!(
             "Checkpointing {} inlined rows ({} batches) for table {}",
             total_rows,
-            batches.len(),
+            capture.batches.len(),
             self.table_metadata.table_name,
         );
-
-        // Write inlined data through the normal staging path
-        let schema = self.table_schema();
+        let ctx = self.create_session_context();
+        let target_partitions = ctx.state().config().target_partitions();
         let mem_exec = datafusion::datasource::memory::MemorySourceConfig::try_new_exec(
-            &[batches],
-            Arc::clone(&schema),
+            std::slice::from_ref(&capture.batches),
+            self.table_schema(),
             None,
         )?;
-
-        let ctx = self.create_session_context();
         let stream = datafusion_physical_plan::execute_stream(mem_exec, ctx.task_ctx())?;
+        let target_size_bytes = self.context.target_file_size_bytes();
 
-        // Hold the listing fence across the visibility flip: for position-based
-        // tables the checkpoint writes directly into the current snapshot
-        // directory, and for PK tables it publishes a protected snapshot. In
-        // both cases, clearing the inline metastore rows must be indivisible
-        // with making the Vortex files visible to scans, or a reader can see
-        // both copies of the same rows.
-        let stats = {
-            let _fence = self.listing_fence.write().await;
-            let _encoding = self.inline_flush_encode_gate.enter().await;
-
-            let stats = if self.pk_deletion_strategy.is_position_based() {
-                let target_size_bytes = self.context.target_file_size_bytes();
+        if !self.pk_deletion_strategy.is_position_based() {
+            // A primary-key table publishes the file as a new protected
+            // snapshot, invisible until the publish registers it.
+            let snapshot_id = uuid::Uuid::now_v7().to_string();
+            let written = async {
+                let _encoding = self
+                    .inline_flush_gates
+                    .enter(super::inline_flush::InlineFlushStep::Encode)
+                    .await;
                 let (_rows, _ops, stats) = self
                     .write_to_snapshot(
                         stream,
                         target_size_bytes,
-                        &self.get_current_snapshot_id(),
-                        ctx.state().config().target_partitions(),
+                        &snapshot_id,
+                        target_partitions,
                         estimated_bytes,
                         super::delta_encoding::WritePolicy::DELTA,
                     )
                     .await?;
-                stats
-            } else {
-                // Lever B2: the checkpoint flush's new snapshot sequence comes
-                // from the same allocator as every other handout for this table.
-                let sequence_number = self.reserve_sequences_local(1).await?;
-                let (_rows, stats) = self
-                    .insert_to_new_snapshot_with_sequence(
-                        stream,
-                        sequence_number,
-                        ctx.state().config().target_partitions(),
-                        estimated_bytes,
-                    )
-                    .await?;
-                // Pair every PK now in the new file with `sequence_number` on
-                // any pre-existing delete-only tombstone, so listing-time
-                // pruning and the runtime deletion filter stop hiding rows
-                // from the just-written checkpoint file.
-                self.upgrade_tombstones_for_flushed_pks(&flushed_int64_pks, sequence_number)
-                    .await?;
-                stats
-            };
-
-            // A table in the object-native location scans only its manifest, so
-            // the files the flush wrote into the current snapshot are recorded in
-            // the same record that clears the inline rows they hold.
-            let current_snapshot_id = self.get_current_snapshot_id();
-            let flushed_into_current = if self.data_in_object_native_location() {
-                self.uncommitted_files.files(&current_snapshot_id)
-            } else {
-                Vec::new()
-            };
-            if flushed_into_current.is_empty() {
-                self.clear_inlined_metadata_after_checkpoint().await?;
-            } else {
-                let (recorded, deletes) = crate::catalog::with_same_record_commits(async {
-                    self.record_files_in_manifest(&current_snapshot_id, &flushed_into_current)
-                        .await?;
-                    self.clear_inlined_metadata_after_checkpoint().await
-                })
-                .await;
-                recorded?;
-                self.catalog
-                    .commit_pending_for(&self.table_metadata.table_id)
-                    .await?;
-                deletes.run().await;
-                self.uncommitted_files.forget(&current_snapshot_id);
+                // The files must be durable before the commit that makes them
+                // visible.
+                if !self.data_in_store() {
+                    Self::sync_snapshot_dir(&self.snapshot_dir_path_for(&snapshot_id)).await?;
+                }
+                Ok::<_, Error>(stats)
             }
-            self.refresh_listing_table_under_held_fence().await?;
-            // The flush moved every inline row to a file, but the keyset still tags
-            // those rows `Inlined`. Without this flip a later upsert will lead to duplicate record.
-            self.flip_inlined_keyset_entries_to_file_unlocated();
-            stats
-        };
+            .await;
+            return match written {
+                Ok(stats) => Ok(StagedInlineFlush {
+                    file: StagedInlineFlushFile::ProtectedSnapshot { snapshot_id },
+                    stats,
+                    rows: total_rows,
+                }),
+                Err(error) => {
+                    self.discard_inline_flush_snapshot(&snapshot_id).await;
+                    Err(error)
+                }
+            };
+        }
+
+        // A position-based table publishes into its current snapshot. The file
+        // is staged as an append's is: under `_staging/`, or at its final key
+        // with no commit naming it, either way invisible to scans.
+        let staging_snapshot_id = Self::new_staging_snapshot_id();
+        let registration = InlineFlushStagingRegistration::register(self, &staging_snapshot_id);
+        let current_snapshot_id = self.get_current_snapshot_id();
+        let written = async {
+            if !self.begin_final_key_write(&staging_snapshot_id, &current_snapshot_id) {
+                self.clear_new_staging_snapshot_dir(&staging_snapshot_id)
+                    .await?;
+                self.mark_staging_may_have_files(&staging_snapshot_id);
+            }
+            let _encoding = self
+                .inline_flush_gates
+                .enter(super::inline_flush::InlineFlushStep::Encode)
+                .await;
+            let (_rows, _ops, stats) = self
+                .write_to_snapshot(
+                    stream,
+                    target_size_bytes,
+                    &staging_snapshot_id,
+                    target_partitions,
+                    estimated_bytes,
+                    super::delta_encoding::WritePolicy::DELTA,
+                )
+                .await?;
+            let encoded_files = if self.is_final_key_write(&staging_snapshot_id) {
+                Vec::new()
+            } else {
+                self.staged_data_files(&staging_snapshot_id).await?
+            };
+            Ok::<_, Error>((stats, encoded_files))
+        }
+        .await;
+        match written {
+            Ok((stats, encoded_files)) => Ok(StagedInlineFlush {
+                file: StagedInlineFlushFile::Staged {
+                    staging_snapshot_id,
+                    registration,
+                    encoded_files,
+                },
+                stats,
+                rows: total_rows,
+            }),
+            Err(error) => {
+                if let Err(cleanup) = self.clear_staging_snapshot_dir(&staging_snapshot_id).await {
+                    tracing::debug!(
+                        table = %self.table_metadata.table_name,
+                        %cleanup,
+                        "Failed to remove a failed inline flush's staged file; the next write's recovery removes it"
+                    );
+                }
+                drop(registration);
+                Err(error)
+            }
+        }
+    }
+
+    /// Step 3 of [`Self::flush_inline_corpus`]: commit the staged file and the
+    /// removal of the captured entries together, then flip the in-memory state
+    /// under the listing fence. The caller holds `write_lock`.
+    async fn publish_inline_flush(
+        &self,
+        staged: StagedInlineFlush,
+        capture: &InlineFlushCapture,
+    ) -> Result<InlineFlushOutcome> {
+        let StagedInlineFlush { file, stats, rows } = staged;
+        match file {
+            StagedInlineFlushFile::ProtectedSnapshot { snapshot_id } => {
+                self.publish_inline_flush_snapshot(&snapshot_id, capture)
+                    .await?;
+            }
+            StagedInlineFlushFile::Staged {
+                staging_snapshot_id,
+                registration,
+                encoded_files,
+            } => {
+                self.publish_inline_flush_staged(&staging_snapshot_id, &encoded_files, capture)
+                    .await?;
+                drop(registration);
+            }
+        }
 
         // Persist table stats from the checkpoint write (best-effort; logs on
         // error). The flushed rows were already counted on insert (inline-data
@@ -43265,16 +43475,437 @@ impl CayenneTableProvider {
         // (idempotently).
         self.persist_table_stats(&stats, RowCountUpdate::Unchanged)
             .await;
-
-        Ok(u64::try_from(total_rows).unwrap_or(u64::MAX))
+        Ok(InlineFlushOutcome {
+            rows: u64::try_from(rows).unwrap_or(u64::MAX),
+            removed: true,
+        })
     }
 
-    async fn clear_inlined_metadata_after_checkpoint(&self) -> Result<()> {
-        self.catalog
-            .clear_inlined_data_and_deletes(&self.table_metadata.table_id)
-            .await?;
-        self.clear_inlined_state_after_checkpoint();
+    /// Publish a primary-key table's flush: one commit registers the new
+    /// protected snapshot, names its files, and removes the captured entries
+    /// and tombstones; the in-memory publish follows under the same fence.
+    async fn publish_inline_flush_snapshot(
+        &self,
+        snapshot_id: &str,
+        capture: &InlineFlushCapture,
+    ) -> Result<()> {
+        // After the flush these PKs live in the new file at `sequence_number`.
+        // Any pending tombstone with `insert_seq=None` for one of them would
+        // otherwise make `vortex_key_delete_pushdown_filter` add the PK to its
+        // `pk NOT IN (...)` filter and prune the brand-new file.
+        let flushed_int64_pks = self.flushed_int64_pks(&capture.batches);
+        let table_id = self.table_metadata.table_id.clone();
+        drop(
+            self.inline_flush_gates
+                .enter(super::inline_flush::InlineFlushStep::Commit)
+                .await,
+        );
+        let _fence = self.listing_fence.write().await;
+        let sequence_number = self.reserve_sequences_local(1).await?;
+        let publication = InlineFlushPublication::begin(self);
+        let committed = async {
+            let manifest_files = self
+                .new_protected_snapshot_manifest(snapshot_id, sequence_number)
+                .await?;
+            let insert_records = self
+                .flushed_pk_insert_records(&flushed_int64_pks, false)
+                .await?;
+            let mut commit = capture.removal(&table_id);
+            commit.sequence_number = sequence_number;
+            commit.snapshot_sequence = Some(SnapshotSequenceCommit {
+                snapshot_id: snapshot_id.to_string(),
+                sequence_number,
+            });
+            commit.insert_records = insert_records;
+            commit.manifest_files = manifest_files;
+            self.catalog.commit_mem_tier_durable(commit).await?;
+            self.catalog.commit_pending_for(&table_id).await?;
+            Ok::<_, Error>(())
+        }
+        .await;
+        if let Err(error) = committed {
+            // The commit may have landed though it reported a failure; the
+            // snapshot's registered sequence says whether it did.
+            match self
+                .catalog
+                .get_snapshot_sequence(&table_id, snapshot_id)
+                .await
+            {
+                Ok(Some(registered)) if registered == sequence_number => {
+                    tracing::warn!(
+                        "Dataset '{}': the metastore reported that a write failed to commit, but it did commit, so it is published. Cause: {error}",
+                        self.table_metadata.table_name
+                    );
+                }
+                Ok(_) => {
+                    publication.not_committed();
+                    self.discard_inline_flush_snapshot(snapshot_id).await;
+                    return Err(error);
+                }
+                Err(read_error) => {
+                    return Err(self.inline_flush_outcome_unknown(&error, &read_error));
+                }
+            }
+        }
+        drop(
+            self.inline_flush_gates
+                .enter(super::inline_flush::InlineFlushStep::Publish)
+                .await,
+        );
+        // The commit named the snapshot's files.
+        self.uncommitted_files.forget(snapshot_id);
+        // Protect the snapshot with its own sequence as the deletion threshold:
+        // the value just committed, which `load_protected_snapshots` reloads on
+        // restart. A live `get_max_delete_sequence()` would differ from it once an
+        // unrelated delete committed in between, and the partial-deletion filter
+        // would then return different rows before and after a reload.
+        self.commit_protected_snapshot_with_scan_lock(snapshot_id, sequence_number)
+            .await;
+        // Pair every PK now in the new file with `sequence_number` on any
+        // pre-existing delete-only tombstone, so listing-time pruning and the
+        // runtime deletion filter stop hiding rows from the just-written file.
+        // Its durable half rode the commit as insert records.
+        self.upgrade_flushed_pk_tombstones_in_memory(&flushed_int64_pks, sequence_number);
+        self.clear_flushed_inline_state(capture);
+        self.refresh_listing_table_under_held_fence().await?;
+        // The flush moved every captured row to a file, but the keyset still tags
+        // those rows `Inlined`. Without this flip a later upsert will lead to
+        // duplicate record. `write_lock` is held, so no other row is inline.
+        self.flip_inlined_keyset_entries_to_file_unlocated();
+        publication.published();
         Ok(())
+    }
+
+    /// Publish a position-based table's flush into its current snapshot. The
+    /// commit point is the metastore commit that removes the captured entries:
+    /// a staged file is moved into the snapshot only after it, under a staging
+    /// WAL naming those entries, so recovery finishes the move only when it
+    /// committed. A file written at its final key is named in the same record
+    /// as the removal instead.
+    async fn publish_inline_flush_staged(
+        &self,
+        staging_snapshot_id: &str,
+        encoded_files: &[String],
+        capture: &InlineFlushCapture,
+    ) -> Result<()> {
+        let table_id = self.table_metadata.table_id.clone();
+        let final_key_directory = self
+            .uncommitted_files
+            .final_key_directory(staging_snapshot_id);
+        let target_snapshot_id = self.get_current_snapshot_id();
+        if final_key_directory.is_none()
+            && let Err(error) = self
+                .write_inline_flush_staging_wal(
+                    staging_snapshot_id,
+                    &target_snapshot_id,
+                    &capture.entry_ids,
+                    encoded_files,
+                )
+                .await
+        {
+            self.discard_inline_flush_staging(staging_snapshot_id).await;
+            return Err(error);
+        }
+        drop(
+            self.inline_flush_gates
+                .enter(super::inline_flush::InlineFlushStep::Commit)
+                .await,
+        );
+        // The listing fence alone, as every flush has published: a caller that
+        // rewrites the current snapshot already holds the visibility lock, and
+        // the fence orders this publish with every other one.
+        let _fence = self.listing_fence.write().await;
+        if self.get_current_snapshot_id() != target_snapshot_id
+            || final_key_directory
+                .as_ref()
+                .is_some_and(|directory| *directory != target_snapshot_id)
+        {
+            // The snapshot the file was staged for is no longer current; the
+            // corpus is unchanged, and the next flush writes it again.
+            self.discard_inline_flush_staging(staging_snapshot_id).await;
+            return Err(Error::WriteConflict {
+                table: self.table_metadata.table_name.clone(),
+            });
+        }
+
+        let publication = InlineFlushPublication::begin(self);
+        let committed = if final_key_directory.is_some() {
+            let (result, after) = crate::catalog::with_same_record_commits(async {
+                self.move_staged_files_to_snapshot(staging_snapshot_id, &target_snapshot_id)
+                    .await?;
+                self.catalog
+                    .commit_mem_tier_durable(capture.removal(&table_id))
+                    .await?;
+                Ok::<_, Error>(())
+            })
+            .await;
+            match result {
+                Ok(()) => match self.catalog.commit_pending_for(&table_id).await {
+                    Ok(()) => {
+                        after.run().await;
+                        Ok(())
+                    }
+                    Err(error) => Err(Error::Catalog { source: error }),
+                },
+                Err(error) => Err(error),
+            }
+        } else {
+            match self
+                .catalog
+                .commit_mem_tier_durable(capture.removal(&table_id))
+                .await
+            {
+                Ok(()) => self
+                    .catalog
+                    .commit_pending_for(&table_id)
+                    .await
+                    .map_err(|source| Error::Catalog { source }),
+                Err(source) => Err(Error::Catalog { source }),
+            }
+        };
+        if let Err(error) = committed {
+            // The commit may have landed though it reported a failure; whether
+            // the captured entries are still there says whether it did.
+            match self.inline_entries_remaining(&capture.entry_ids).await {
+                Ok(0) => {
+                    tracing::warn!(
+                        "Dataset '{}': the metastore reported that a write failed to commit, but it did commit, so it is published. Cause: {error}",
+                        self.table_metadata.table_name
+                    );
+                }
+                Ok(remaining) if remaining == capture.entry_ids.len() => {
+                    publication.not_committed();
+                    self.discard_inline_flush_staging(staging_snapshot_id).await;
+                    return Err(error);
+                }
+                Ok(remaining) => {
+                    return Err(self.inline_flush_outcome_unknown(
+                        &error,
+                        &format!(
+                            "{remaining} of the {} entries it flushes are still inline",
+                            capture.entry_ids.len()
+                        ),
+                    ));
+                }
+                Err(read_error) => {
+                    return Err(self.inline_flush_outcome_unknown(&error, &read_error));
+                }
+            }
+        }
+
+        drop(
+            self.inline_flush_gates
+                .enter(super::inline_flush::InlineFlushStep::Publish)
+                .await,
+        );
+        if final_key_directory.is_none() {
+            // Committed: the staged files must become visible now. A failed
+            // move leaves the WAL, and recovery finishes it.
+            if let Err(error) = self
+                .move_staged_files_to_snapshot(staging_snapshot_id, &target_snapshot_id)
+                .await
+            {
+                return Err(self
+                    .inline_flush_outcome_unknown(&error, &"its staged files were not all moved"));
+            }
+            if let Err(error) = self.remove_staging_wal_for(staging_snapshot_id).await {
+                // Every file is in the snapshot and the entries are gone, so the
+                // WAL's recovery is a no-op move and its removal.
+                tracing::debug!(
+                    table = %self.table_metadata.table_name,
+                    %error,
+                    "Failed to remove a published inline flush's staging WAL; the next write's recovery removes it"
+                );
+            }
+        }
+        self.publish_current_snapshot_files_changed_under_held_fence();
+        self.clear_flushed_inline_state(capture);
+        publication.published();
+        // Its files are the table's now: this ends the write's hold on them and
+        // removes the empty staging directory.
+        if let Err(error) = self.clear_staging_snapshot_dir(staging_snapshot_id).await {
+            tracing::debug!(
+                table = %self.table_metadata.table_name,
+                %error,
+                "Failed to remove a published inline flush's staging directory; the next write's recovery removes it"
+            );
+        }
+        Ok(())
+    }
+
+    /// Discard a staged flush file that will not be published.
+    async fn discard_staged_inline_flush(&self, staged: StagedInlineFlush) {
+        match staged.file {
+            StagedInlineFlushFile::ProtectedSnapshot { snapshot_id } => {
+                self.discard_inline_flush_snapshot(&snapshot_id).await;
+            }
+            StagedInlineFlushFile::Staged {
+                staging_snapshot_id,
+                registration,
+                ..
+            } => {
+                self.discard_inline_flush_staging(&staging_snapshot_id)
+                    .await;
+                drop(registration);
+            }
+        }
+    }
+
+    /// The data files under a local staging directory, by name.
+    async fn staged_data_files(&self, staging_snapshot_id: &str) -> Result<Vec<String>> {
+        let staging_dir = Self::snapshot_dir_path(
+            &self.table_metadata.path,
+            &self.table_metadata.table_id,
+            staging_snapshot_id,
+        );
+        let mut files = Vec::new();
+        let mut entries = tokio::fs::read_dir(&staging_dir).await?;
+        while let Some(entry) = entries.next_entry().await? {
+            if !entry.file_type().await?.is_file() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name != STAGING_WAL_FILENAME && name != STAGING_WAL_TMP_FILENAME {
+                files.push(name);
+            }
+        }
+        Ok(files)
+    }
+
+    /// How many of `entry_ids` are still in the inline corpus.
+    async fn inline_entries_remaining(&self, entry_ids: &[String]) -> Result<usize> {
+        let present: HashSet<String> = self
+            .catalog
+            .get_inlined_data(&self.table_metadata.table_id)
+            .await?
+            .into_iter()
+            .map(|entry| entry.inlined_id)
+            .collect();
+        Ok(entry_ids.iter().filter(|id| present.contains(*id)).count())
+    }
+
+    /// A flush whose commit outcome could not be learned: its staged files are
+    /// kept for recovery, and the table refuses writes until it is reloaded.
+    fn inline_flush_outcome_unknown(
+        &self,
+        error: &dyn std::fmt::Display,
+        read_error: &dyn std::fmt::Display,
+    ) -> Error {
+        self.publication_outcome_unknown
+            .store(true, Ordering::Release);
+        Error::IncompleteWrite {
+            table: self.table_metadata.table_name.clone(),
+            message: format!(
+                "a write's commit failed ({error}), and reading back whether it committed failed too ({read_error}). Its files are kept, and {} until the table is reloaded from its catalog. Restart Spice to reload it",
+                refused_until_reload(self.data_in_object_native_location())
+            ),
+        }
+    }
+
+    /// Discard a position-based flush's staged file that never committed.
+    async fn discard_inline_flush_staging(&self, staging_snapshot_id: &str) {
+        if let Err(error) = self.clear_staging_snapshot_dir(staging_snapshot_id).await {
+            tracing::debug!(
+                table = %self.table_metadata.table_name,
+                %error,
+                "Failed to remove an uncommitted inline flush's staged file; the next write's recovery removes it"
+            );
+        }
+    }
+
+    /// Discard a primary-key flush's snapshot that never committed.
+    async fn discard_inline_flush_snapshot(&self, snapshot_id: &str) {
+        let files = self.uncommitted_files.files(snapshot_id);
+        self.uncommitted_files.forget(snapshot_id);
+        let removed = if self.data_in_object_native_location() {
+            self.delete_uncommitted_uploads(snapshot_id, files).await
+        } else {
+            self.clear_snapshot_dir(snapshot_id).await
+        };
+        if let Err(error) = removed {
+            tracing::debug!(
+                table = %self.table_metadata.table_name,
+                %error,
+                "Failed to remove an uncommitted inline flush's snapshot; the orphan sweep reclaims it"
+            );
+        }
+    }
+
+    /// The `Int64` primary keys of `batches`, for a table keyed by one `Int64`
+    /// column; empty otherwise.
+    fn flushed_int64_pks(&self, batches: &[RecordBatch]) -> Vec<i64> {
+        if !matches!(
+            self.pk_deletion_strategy,
+            PkDeletionStrategyWithCache::Int64Pk { .. }
+        ) || self.pk_column_indices.len() != 1
+        {
+            return Vec::new();
+        }
+        let pk_idx = self.pk_column_indices[0];
+        let mut pks = Vec::new();
+        for batch in batches {
+            if let Some(arr) = batch.column(pk_idx).as_any().downcast_ref::<Int64Array>() {
+                pks.extend(arr.iter().flatten());
+            }
+        }
+        pks
+    }
+
+    /// Make a committed inline flush's files visible from recovery, with the
+    /// listing fence held: they are in the current snapshot now and their rows
+    /// are no longer inline, so the inline view rebuilds from the catalog and
+    /// the inline counters re-sync from it.
+    pub(crate) async fn publish_recovered_inline_flush_under_held_fence(&self) -> Result<()> {
+        self.publish_current_snapshot_files_changed_under_held_fence();
+        let stats = self
+            .catalog
+            .get_inlined_data_stats(&self.table_metadata.table_id)
+            .await?;
+        self.inlined_row_count
+            .store(stats.record_count, Ordering::Relaxed);
+        self.durable_inlined_row_count
+            .store(stats.record_count, Ordering::Relaxed);
+        self.inlined_tombstone_bytes
+            .store(stats.tombstone_metastore_bytes(), Ordering::Relaxed);
+        self.pending_tombstone_deltas.lock().drain_through(u64::MAX);
+        self.bump_inlined_structural_epoch();
+        Ok(())
+    }
+
+    /// The in-memory side of removing a flush's captured entries and tombstones,
+    /// with the listing fence held: the counters drop by what was removed, the
+    /// bookkeeping of the removed tombstones goes, and the structural bump makes
+    /// the next inline read rebuild from the catalog.
+    fn clear_flushed_inline_state(&self, capture: &InlineFlushCapture) {
+        self.adjust_cached_inlined_row_count(capture.stored_rows.saturating_neg());
+        let _ = self.durable_inlined_row_count.try_update(
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+            |current| Some(current.saturating_sub(capture.stored_rows).max(0)),
+        );
+        let _ = self.inlined_tombstone_bytes.try_update(
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+            |current| Some(current.saturating_sub(capture.tombstone_bytes).max(0)),
+        );
+        if !capture.tombstone_ids.is_empty() {
+            let removed: HashSet<&str> = capture.tombstone_ids.iter().map(String::as_str).collect();
+            // A tombstone whose durable `published = 1` flip was still deferred
+            // is gone with the rest; its rows were already excluded from the
+            // flush (the view applied it), so a future deferred flip must not
+            // target its id.
+            self.inlined_locally_published
+                .lock()
+                .retain(|id| !removed.contains(id.as_str()));
+            self.pending_durable_tombstone_flips
+                .lock()
+                .retain(|id| !removed.contains(id.as_str()));
+        }
+        // The removed entries are gone, so every pending tombstone removal
+        // against them is moot. The structural bump below forces a full
+        // rebuild, which reapplies every tombstone that remains.
+        self.pending_tombstone_deltas.lock().drain_through(u64::MAX);
+        self.bump_inlined_structural_epoch();
     }
 
     fn clear_inlined_state_after_checkpoint(&self) {
@@ -43336,7 +43967,13 @@ impl CayenneTableProvider {
 
     /// Flush the inline level-0 memtable when accumulated entries would make reads or
     /// rewrites too expensive.
-    pub(crate) async fn checkpoint_inlined_data_if_memtable_pressure_exceeded(&self) -> Result<()> {
+    ///
+    /// The flush owns `write_guard` and releases it while it encodes on a
+    /// position-based table (see [`Self::flush_inline_corpus`]).
+    pub(crate) async fn checkpoint_inlined_data_if_memtable_pressure_exceeded(
+        &self,
+        write_guard: tokio::sync::OwnedMutexGuard<()>,
+    ) -> Result<InlineFlushOutcome> {
         // Defer while any staged inline-conflict tombstone is unpublished
         // (Option D). A checkpoint flushes inline data to a file WITHOUT applying
         // an inert (`published = false`) tombstone — the read filter skips it —
@@ -43358,7 +43995,7 @@ impl CayenneTableProvider {
                 table = %self.table_metadata.table_name,
                 "Deferring inline checkpoint: staged inline-conflict tombstone(s) not yet published"
             );
-            return Ok(());
+            return Ok(InlineFlushOutcome::default());
         }
 
         // Fast path: skip the catalog round trip when the cached row count
@@ -43408,7 +44045,7 @@ impl CayenneTableProvider {
         let safe_skip_threshold: i64 =
             (self.context.inline_flush_max_bytes() / inline_max_bytes_i64).max(1);
         if cached_rows < safe_skip_threshold && !reclaim_tombstones {
-            return Ok(());
+            return Ok(InlineFlushOutcome::default());
         }
 
         let stats = self
@@ -43433,7 +44070,7 @@ impl CayenneTableProvider {
             self.context.inline_flush_max_segments(),
             self.context.inline_flush_max_bytes(),
         ) else {
-            return Ok(());
+            return Ok(InlineFlushOutcome::default());
         };
 
         tracing::debug!(
@@ -43447,9 +44084,9 @@ impl CayenneTableProvider {
         );
         // Under `Tombstones` the corpus is empty, so this takes the no-batches
         // path: it reclaims both inline tables and writes no file. Otherwise it
-        // flushes the corpus, which clears the tombstones in the same catalog call.
-        self.checkpoint_inlined_data().await?;
-        Ok(())
+        // flushes the corpus, which removes the tombstones in the same commit.
+        self.flush_inline_corpus(InlineFlushLocking::Owned(write_guard))
+            .await
     }
 
     /// Materialize the in-memory CDC tier before a scanning delete, the way
@@ -48689,6 +49326,163 @@ fn active_transaction(
     } else {
         txn.mark_unregistered_read();
         None
+    }
+}
+
+/// Whether an inline flush may release `write_lock` while it encodes.
+pub(crate) enum InlineFlushLocking {
+    /// The caller holds `write_lock` across the whole flush.
+    CallerHolds,
+    /// The flush owns this `write_lock` guard, and on a position-based table
+    /// releases it while the file encodes, re-acquiring it to publish.
+    Owned(tokio::sync::OwnedMutexGuard<()>),
+}
+
+/// What an inline flush did.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct InlineFlushOutcome {
+    /// Rows written to the flush's file.
+    rows: u64,
+    /// Whether it removed anything from the inline tables.
+    removed: bool,
+}
+
+/// The inline corpus as an inline flush read it under `write_lock`.
+struct InlineFlushCapture {
+    /// The rows readers see, in the live schema: what the flush writes.
+    batches: Vec<RecordBatch>,
+    /// Every inline entry readers see, by id: what the flush removes.
+    entry_ids: Vec<String>,
+    /// The stored row count of those entries, rows their tombstones hide
+    /// included, as the inline row counters count them.
+    stored_rows: i64,
+    /// The inline tombstones present at the capture, by id.
+    tombstone_ids: Vec<String>,
+    /// The metastore bytes those tombstones occupy, as
+    /// `inlined_tombstone_bytes` counts them.
+    tombstone_bytes: i64,
+    /// The inline structural epoch at the capture. Every change to the corpus
+    /// other than an append advances it.
+    structural_epoch: u64,
+}
+
+impl InlineFlushCapture {
+    /// The metastore change that removes the captured entries and tombstones.
+    fn removal(&self, table_id: &str) -> MemTierDurableCommit {
+        MemTierDurableCommit {
+            table_id: table_id.to_string(),
+            removed_inlined_ids: self.entry_ids.clone(),
+            removed_inlined_delete_ids: self.tombstone_ids.clone(),
+            ..MemTierDurableCommit::default()
+        }
+    }
+}
+
+enum InlineFlushCaptured {
+    /// Visible rows to write.
+    Rows(InlineFlushCapture),
+    /// None: the flush is done, having removed what held no visible row.
+    NoRows(InlineFlushOutcome),
+}
+
+/// A flush's encoded file, not yet visible to any reader.
+struct StagedInlineFlush {
+    file: StagedInlineFlushFile,
+    stats: Arc<ColumnStatsAccumulator>,
+    rows: usize,
+}
+
+enum StagedInlineFlushFile {
+    /// A primary-key table's file, in a new protected snapshot.
+    ProtectedSnapshot { snapshot_id: String },
+    /// A position-based table's file, staged for its current snapshot.
+    Staged {
+        staging_snapshot_id: String,
+        registration: InlineFlushStagingRegistration,
+        /// The data files the encode left under `_staging/`; empty for a file
+        /// written at its final key.
+        encoded_files: Vec<String>,
+    },
+}
+
+/// Keeps a position-based flush's staging id among the in-flight ones that
+/// recovery and the orphan cleanup skip, until dropped.
+///
+/// A flush that is dropped unfinished (its task cancelled) also stops holding
+/// any file it wrote at its final key: the table's state decides from then on,
+/// and the orphan sweep reclaims a file no commit names. A staged directory it
+/// leaves is resolved by the next write's recovery.
+struct InlineFlushStagingRegistration {
+    staging_snapshot_id: String,
+    inline_flush_staging: Arc<ParkingMutex<HashSet<String>>>,
+    uncommitted_files: Arc<super::uncommitted_files::UncommittedFiles>,
+}
+
+impl InlineFlushStagingRegistration {
+    fn register(table: &CayenneTableProvider, staging_snapshot_id: &str) -> Self {
+        table
+            .inline_flush_staging
+            .lock()
+            .insert(staging_snapshot_id.to_string());
+        Self {
+            staging_snapshot_id: staging_snapshot_id.to_string(),
+            inline_flush_staging: Arc::clone(&table.inline_flush_staging),
+            uncommitted_files: Arc::clone(&table.uncommitted_files),
+        }
+    }
+}
+
+impl Drop for InlineFlushStagingRegistration {
+    fn drop(&mut self) {
+        self.uncommitted_files
+            .end_final_key_write(&self.staging_snapshot_id);
+        self.inline_flush_staging
+            .lock()
+            .remove(&self.staging_snapshot_id);
+    }
+}
+
+/// Spans an inline flush's publication, from its metastore commit until the
+/// in-memory state matches it. Dropped in between — the flush's future
+/// cancelled, or a step after the commit failed — it leaves the in-memory view
+/// out of step with a commit that may have landed: a later flush would write
+/// the removed entries' rows again from the stale view. So the table refuses
+/// writes until it is reloaded from its catalog, as after any publication whose
+/// outcome is unknown.
+struct InlineFlushPublication<'a> {
+    table: &'a CayenneTableProvider,
+    settled: bool,
+}
+
+impl<'a> InlineFlushPublication<'a> {
+    fn begin(table: &'a CayenneTableProvider) -> Self {
+        Self {
+            table,
+            settled: false,
+        }
+    }
+
+    /// The in-memory state now matches the commit.
+    fn published(mut self) {
+        self.settled = true;
+    }
+
+    /// The commit did not land, so the in-memory state still matches the
+    /// catalog.
+    fn not_committed(mut self) {
+        self.settled = true;
+    }
+}
+
+impl Drop for InlineFlushPublication<'_> {
+    fn drop(&mut self) {
+        if self.settled {
+            return;
+        }
+        self.table
+            .publication_outcome_unknown
+            .store(true, Ordering::Release);
+        self.table.clear_cached_pk_keyset();
     }
 }
 
@@ -75600,13 +76394,16 @@ mod tests {
     /// Clearing a seal shadow must re-queue the retention that shadow deferred.
     ///
     /// `RetentionPass::DeferredUntilCheckpoint` consumes its request and re-arms nowhere,
-    /// on the promise that whatever clears the shadow arms it again. The mem-tier
-    /// checkpoint is not the only route: the inline auto-checkpoint and the DELETE-path
-    /// corpus flush reach the same clear, and neither armed anything — so a table that
-    /// went idle after one of them kept serving rows `retention_sql` should have deleted.
+    /// on the promise that whatever clears the shadow arms it again, so the arm sits in
+    /// the clear itself (`clear_inlined_state_after_checkpoint`) rather than in each of
+    /// its callers.
     ///
-    /// Drives the inline-checkpoint route specifically, and asserts the effect rather
-    /// than the request flag, which the debounced pass consumes.
+    /// The inline flush is not such a caller: it removes only the inline entries whose
+    /// rows it wrote to its file, and a seal shadow is held above the published
+    /// watermark, out of the view the flush writes, so the shadow — and the deferral
+    /// waiting on it — outlives the flush. Asserts that, then the effect of the clear
+    /// that does remove a shadow, rather than the request flag, which the debounced
+    /// pass consumes.
     #[tokio::test]
     async fn clearing_a_seal_shadow_re_arms_the_retention_it_stranded() {
         let ctx = SessionContext::new();
@@ -75654,15 +76451,30 @@ mod tests {
             "precondition: the deferral means the expired row is still there"
         );
 
-        // The inline auto-checkpoint route — NOT `checkpoint_mem_tier`. This is one of
-        // the clears that armed nothing.
+        // The inline flush writes the published rows and removes their entries only.
         let _flushed = provider
             .checkpoint_inlined_data()
             .await
             .expect("inline checkpoint");
         assert!(
+            provider.mem_tier_shadow_present.load(Ordering::Acquire),
+            "the inline flush must leave a seal shadow it did not write"
+        );
+        provider
+            .flush_pending_maintenance()
+            .await
+            .expect("no retention is owed while the shadow stands");
+        assert_eq!(
+            scan_id_values(&provider).await,
+            vec![(1, 10), (2, 60)],
+            "the deferral still stands after the inline flush, so the expired row is still there"
+        );
+
+        // The mem-tier checkpoint's clear, which removes the shadow it re-flushed.
+        provider.clear_inlined_state_after_checkpoint();
+        assert!(
             !provider.mem_tier_shadow_present.load(Ordering::Acquire),
-            "precondition: this route must actually clear the shadow, or it is not the \
+            "precondition: this clear must actually clear the shadow, or it is not the \
              path under test"
         );
 

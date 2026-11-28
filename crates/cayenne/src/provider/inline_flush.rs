@@ -15,26 +15,52 @@ limitations under the License.
 */
 
 //! The inline flush: moving the rows held inline in the metastore into a
-//! Vortex data file.
+//! Vortex data file. The flush itself is
+//! [`super::table::CayenneTableProvider::checkpoint_inlined_data`]; this module
+//! holds the gates a test uses to stop a flush at one of its steps.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock, watch};
 
-/// A gate every inline flush passes through while it encodes its data file,
-/// so a test can hold a flush in that step and observe what readers and
-/// writers can do meanwhile ([`super::table::CayenneTableProvider::hold_inline_flush_encode`]).
-///
-/// Uncontended outside such a test: a flush takes the read side, and nothing
-/// but a test takes the write side.
+/// A step of an inline flush a test can hold it in
+/// ([`super::table::CayenneTableProvider::hold_inline_flush_at`]).
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InlineFlushStep {
+    /// While it encodes its file.
+    Encode,
+    /// With its file staged, and a staged file's WAL written, before the
+    /// metastore commit that publishes it.
+    Commit,
+    /// After that commit, before its files are visible and the inline state
+    /// flips.
+    Publish,
+}
+
+impl InlineFlushStep {
+    const ALL: [Self; 3] = [Self::Encode, Self::Commit, Self::Publish];
+
+    fn index(self) -> usize {
+        match self {
+            Self::Encode => 0,
+            Self::Commit => 1,
+            Self::Publish => 2,
+        }
+    }
+}
+
+/// One step's gate: a flush takes the read side as it passes, and only a test
+/// takes the write side, so it is uncontended outside such a test.
 #[derive(Debug)]
-pub(crate) struct InlineFlushEncodeGate {
+struct StepGate {
     gate: Arc<RwLock<()>>,
-    /// How many flushes have entered their encode step.
+    /// How many flushes have reached the step.
     entered: watch::Sender<u64>,
 }
 
-impl Default for InlineFlushEncodeGate {
+impl Default for StepGate {
     fn default() -> Self {
         Self {
             gate: Arc::new(RwLock::new(())),
@@ -43,45 +69,75 @@ impl Default for InlineFlushEncodeGate {
     }
 }
 
-impl InlineFlushEncodeGate {
-    /// Record that a flush has entered its encode step, then wait while a
-    /// test holds the gate. The returned guard spans the encode.
-    pub(crate) async fn enter(&self) -> OwnedRwLockReadGuard<()> {
-        self.entered.send_modify(|entered| *entered += 1);
-        Arc::clone(&self.gate).read_owned().await
+/// The gates of every [`InlineFlushStep`], and how many flushes discarded
+/// their file because their input changed while they encoded.
+#[derive(Debug, Default)]
+pub(crate) struct InlineFlushGates {
+    steps: [StepGate; InlineFlushStep::ALL.len()],
+    restarts: AtomicU64,
+}
+
+impl InlineFlushGates {
+    /// Record that a flush has reached `step`, then wait while a test holds
+    /// it there. The returned guard spans the step.
+    pub(crate) async fn enter(&self, step: InlineFlushStep) -> OwnedRwLockReadGuard<()> {
+        let gate = &self.steps[step.index()];
+        gate.entered.send_modify(|entered| *entered += 1);
+        Arc::clone(&gate.gate).read_owned().await
     }
 
-    /// Hold every flush that reaches its encode step there until the returned
-    /// hold drops.
-    pub(crate) async fn hold(&self) -> InlineFlushEncodeHold {
-        let mut entered = self.entered.subscribe();
+    /// Hold every flush that reaches `step` there until the returned hold
+    /// drops.
+    pub(crate) async fn hold(&self, step: InlineFlushStep) -> InlineFlushHold {
+        let gate = &self.steps[step.index()];
+        let mut entered = gate.entered.subscribe();
         let start = *entered.borrow_and_update();
-        InlineFlushEncodeHold {
-            _guard: Arc::clone(&self.gate).write_owned().await,
+        InlineFlushHold {
+            _guard: Arc::clone(&gate.gate).write_owned().await,
             entered,
             start,
         }
     }
+
+    /// Count a flush that discarded its file and ran again.
+    pub(crate) fn record_restart(&self) {
+        self.restarts.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// How many flushes discarded their file and ran again.
+    pub(crate) fn restarts(&self) -> u64 {
+        self.restarts.load(Ordering::Relaxed)
+    }
 }
 
-/// Holds inline flushes in their encode step until dropped; see
-/// [`super::table::CayenneTableProvider::hold_inline_flush_encode`].
+/// Holds inline flushes at one step until dropped; see
+/// [`super::table::CayenneTableProvider::hold_inline_flush_at`].
+#[doc(hidden)]
 #[derive(Debug)]
-pub struct InlineFlushEncodeHold {
+pub struct InlineFlushHold {
     _guard: OwnedRwLockWriteGuard<()>,
     entered: watch::Receiver<u64>,
     start: u64,
 }
 
-impl InlineFlushEncodeHold {
-    /// Wait until a flush has entered its encode step since the hold was taken.
+impl InlineFlushHold {
+    /// Wait until a flush has reached the held step since the hold was taken.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the table was dropped first.
+    pub async fn wait_until_reached(&mut self) -> Result<(), watch::error::RecvError> {
+        let start = self.start;
+        self.entered.wait_for(|entered| *entered > start).await?;
+        Ok(())
+    }
+
+    /// Wait until a flush has reached its encode step since the hold was taken.
     ///
     /// # Errors
     ///
     /// Returns an error when the table was dropped first.
     pub async fn wait_until_encoding(&mut self) -> Result<(), watch::error::RecvError> {
-        let start = self.start;
-        self.entered.wait_for(|entered| *entered > start).await?;
-        Ok(())
+        self.wait_until_reached().await
     }
 }

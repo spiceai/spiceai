@@ -452,7 +452,9 @@ fn gate_clock_ns(at: std::time::Instant) -> u64 {
         .unwrap_or(u64::MAX - 1)
 }
 
-/// The durable effects of one mem-tier seal or checkpoint.
+/// The durable effects of one mem-tier seal or checkpoint, or of one inline
+/// flush: everything one of them changes in the metastore, committed as one
+/// transaction (one record on the object-native metastore).
 #[derive(Debug, Default)]
 pub struct MemTierDurableCommit {
     /// Table receiving the mutation.
@@ -471,6 +473,12 @@ pub struct MemTierDurableCommit {
     pub inline_data: Vec<InlinedData>,
     /// Clear the superseded inline corpus AND its deletion markers.
     pub clear_inlined: bool,
+    /// Inline entries to remove, by id: an inline flush removes exactly the
+    /// entries whose rows its data file holds, never one written after it
+    /// read the corpus.
+    pub removed_inlined_ids: Vec<String>,
+    /// Inline deletion markers to remove, by id.
+    pub removed_inlined_delete_ids: Vec<String>,
     /// Keys re-inserted at `sequence_number` that a delete-only vector from an
     /// earlier commit may still hide, recorded as per-key insert records.
     pub insert_records: Vec<Vec<u8>>,

@@ -320,12 +320,11 @@ async fn pk_less_table_compacts_its_whole_file_set_by_subset() {
     );
 }
 
-/// An inline flush writes the inlined rows to a file in the current snapshot without
+/// An inline flush publishes its file into the current snapshot as an append does,
 /// moving `current_dir_generation`. One that lands while the pass encodes is carried
 /// into the pass's snapshot like an append: its rows stay visible, now and after a
-/// reopen. A commit that looked for appends only when the generation moved published a
-/// snapshot without the file, and the rows the flush had already removed from the
-/// inline corpus were gone.
+/// reopen. A snapshot published without the file would lose the rows, because the
+/// flush has already removed them from the inline corpus.
 #[tokio::test]
 async fn pk_less_subset_rewrite_carries_an_inline_flush_that_raced_it() {
     const NAME: &str = "pk_less_subset_inline_flush";
@@ -367,10 +366,10 @@ async fn pk_less_subset_rewrite_carries_an_inline_flush_that_raced_it() {
                 .checkpoint_inlined_data()
                 .await
                 .expect("flush the inline rows to a file");
-            assert_eq!(
+            assert_ne!(
                 racer.current_dir_generation.load(Ordering::Relaxed),
                 listed_generation,
-                "precondition: the flush published a file without moving the generation"
+                "precondition: the flush published its file as an append does"
             );
         })
     }));

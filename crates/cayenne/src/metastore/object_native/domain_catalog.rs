@@ -1147,6 +1147,8 @@ impl MetadataCatalog for Domain {
             snapshot_sequence,
             inline_data,
             clear_inlined,
+            removed_inlined_ids,
+            removed_inlined_delete_ids,
             insert_records,
             table_statistics,
             keep_file_statistics_of,
@@ -1225,6 +1227,20 @@ impl MetadataCatalog for Domain {
                 &table_id,
                 proto::Select::All,
                 &[],
+            ));
+        }
+        if !removed_inlined_ids.is_empty() {
+            batch.push(actions::remove_inlined(
+                &table_id,
+                proto::Select::Listed,
+                &removed_inlined_ids,
+            ));
+        }
+        if !removed_inlined_delete_ids.is_empty() {
+            batch.push(actions::remove_inlined_deletes(
+                &table_id,
+                proto::Select::Listed,
+                &removed_inlined_delete_ids,
             ));
         }
         if !insert_records.is_empty() {

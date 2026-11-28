@@ -82,6 +82,7 @@ mod in_list_null_semantics_test;
 mod incremental_stats_test;
 mod ingest_fsync_regression_test;
 mod inline_flush_concurrency_test;
+mod inline_flush_latency_bench;
 mod inline_tombstone_reclaim_test;
 mod inline_with_pending_deletions_test;
 mod int64_pk_deletion_test;

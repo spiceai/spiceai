@@ -3322,11 +3322,21 @@ impl MetadataCatalog for CayenneCatalog {
                         tx.as_ref(),
                         table_id,
                         &[],
-                        &[],
+                        &commit.removed_inlined_ids,
                         &commit.inline_data,
                         commit.sequence_number,
                     )
                     .await?;
+                    for inlined_id in &commit.removed_inlined_delete_ids {
+                        tx.execute(ExecuteParams {
+                            sql: "DELETE FROM cayenne_inlined_delete WHERE table_id = ?1 AND inlined_id = ?2",
+                            params: vec![
+                                MetastoreValue::Text(table_id.clone()),
+                                MetastoreValue::Text(inlined_id.clone()),
+                            ],
+                        })
+                        .await?;
+                    }
                     for chunk in commit.pure_delete_files.chunks(32_000 / 10) {
                         let (sql, params) = Self::build_insert_delete_files_chunk_sql(chunk);
                         tx.execute(ExecuteParams { sql: &sql, params }).await?;
