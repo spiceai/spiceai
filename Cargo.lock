@@ -18360,6 +18360,7 @@ dependencies = [
  "object_store_spawn",
  "percent-encoding",
  "rand 0.10.4",
+ "redact",
  "reqwest 0.13.4",
  "secrecy",
  "serde",
