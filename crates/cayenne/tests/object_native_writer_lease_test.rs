@@ -612,7 +612,7 @@ async fn a_writer_whose_clock_stood_still_deletes_nothing_its_successor_commits(
 
     // A resumes: on its own clock its lease's deadline is still ahead.
     let gate = a.catalog.data_write_gate(&table_id);
-    gate.hold_until(Instant::now() + Duration::from_hours(3));
+    gate.hold_until_boot_ns(u64::MAX);
     assert!(gate.allows(), "A's write gate is open, as its clock says");
 
     let swept = a_table
@@ -800,7 +800,7 @@ async fn a_writer_taken_over_mid_sweep_with_deletes_in_flight_deletes_nothing_it
     // refused: A learns it was fenced, even with its lease's deadline ahead on
     // its own clock, and a later orphan sweep of A's retires nothing.
     let gate = a.catalog.data_write_gate(&table_id);
-    gate.hold_until(Instant::now() + Duration::from_hours(3));
+    gate.hold_until_boot_ns(u64::MAX);
     assert!(!gate.allows(), "A learned it no longer writes the dataset");
     let late = a_table.sweep_orphan_files_now().await;
     assert!(
@@ -997,7 +997,7 @@ async fn a_paused_index_load_deletes_no_run_its_successor_registers() {
     // A's clock stood still; its load resumes.
     a.catalog
         .data_write_gate(&table_id)
-        .hold_until(Instant::now() + Duration::from_hours(3));
+        .hold_until_boot_ns(u64::MAX);
     a.requests.open_reads();
     let reopened = tokio::time::timeout(Duration::from_secs(30), reopening)
         .await
