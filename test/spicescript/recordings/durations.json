@@ -28,7 +28,7 @@
   "clickhouse-sql-semantics": 19,
   "clickhouse-types-acceleration": 14,
   "cluster-aggregate-over-limit": 50,
-  "cluster-cdc-duplicates": 26,
+  "cluster-cdc-duplicates": 36,
   "cluster-chaos": 417,
   "cluster-executors": 92,
   "cluster-literals": 49,

@@ -73,20 +73,28 @@ steps:
   # the cluster is down are in the reload, and no row is loaded twice.
   - source-exec: { src: "UPDATE acct SET bal = bal + 1 WHERE id > 90; DELETE FROM acct WHERE id = 50; UPDATE ledger SET amount = -amount WHERE id <= 5; INSERT INTO ledger VALUES (51, 510)" }
     only: object-native
+  # A restart restarts the scheduler alone; the executors are stopped first
+  # and started again once it serves the new spicepod.
+  - kill-executor: 0
+    only: object-native
+  - kill-executor: 1
+    only: object-native
   - restart:
       ready: false
       patch: { datasets: { acct: { acceleration: { mode: file_create } }, ledger: { acceleration: { mode: file_create } } } }
     only: object-native
+  - start-executors: {}
+    only: object-native
   - query: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM acct
     expect: { rows: [['100', '100']] }
-    eventually: 90s
+    eventually: 180s
     only: object-native
   - query: SELECT id, bal FROM acct
     eventually: 60s
     only: object-native
   - query: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM ledger
     expect: { rows: [['51', '51']] }
-    eventually: 90s
+    eventually: 180s
     only: object-native
   - query: SELECT id, amount FROM ledger
     eventually: 60s
