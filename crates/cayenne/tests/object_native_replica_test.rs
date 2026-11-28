@@ -1014,7 +1014,11 @@ async fn timestamp_unit_widening_keeps_matching_rows() {
         .await
         .expect("drain writer statistics");
     let predicate = "ts >= TIMESTAMP '2026-01-01 00:00:00'";
-    assert_eq!(count_where(&a.ctx, predicate).await, 2, "before the widening");
+    assert_eq!(
+        count_where(&a.ctx, predicate).await,
+        2,
+        "before the widening"
+    );
     writer.wait_for_scan_file_statistics_persistence().await;
 
     let (b, _) = Instance::open(&objects, Access::Replica).await;
@@ -1031,7 +1035,11 @@ async fn timestamp_unit_widening_keeps_matching_rows() {
 
     let millis = Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int64, false),
-        Field::new("ts", DataType::Timestamp(TimeUnit::Millisecond, None), false),
+        Field::new(
+            "ts",
+            DataType::Timestamp(TimeUnit::Millisecond, None),
+            false,
+        ),
     ]));
     let SchemaEvolution::Widening(plan) = classify(
         &seconds,

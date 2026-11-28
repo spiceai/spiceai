@@ -884,18 +884,22 @@ mod tests {
                     true,
                 ),
                 (DataType::Date32, DataType::Date64, true),
-                (DataType::Decimal128(10, 2), DataType::Decimal128(14, 4), true),
-                (DataType::Decimal128(10, 2), DataType::Decimal128(12, 2), false),
+                (
+                    DataType::Decimal128(10, 2),
+                    DataType::Decimal128(14, 4),
+                    true,
+                ),
+                (
+                    DataType::Decimal128(10, 2),
+                    DataType::Decimal128(12, 2),
+                    false,
+                ),
                 (DataType::Int32, DataType::Int64, false),
             ] {
                 let current = Schema::new(vec![Field::new("c", from.clone(), true)]);
                 let incoming = Schema::new(vec![Field::new("c", to.clone(), true)]);
                 let plan = expect_widening(classify(&current, &incoming, &NO_CONSTRAINTS));
-                assert_eq!(
-                    plan.reinterprets_stored_bounds(),
-                    changes,
-                    "{from} -> {to}"
-                );
+                assert_eq!(plan.reinterprets_stored_bounds(), changes, "{from} -> {to}");
             }
         }
 
