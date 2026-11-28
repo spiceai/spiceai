@@ -100,6 +100,9 @@ struct LogView {
     resolved: Option<bool>,
 }
 
+/// A takeover in flight: its task, and its decision create held.
+type Takeover = (JoinHandle<cayenne::CatalogResult<()>>, Option<u64>);
+
 struct Replay {
     location: Location,
     heads: [Path; 2],
@@ -112,7 +115,7 @@ struct Replay {
     holders: [Arc<Instance>; 2],
     /// Each takeover in flight, by partition: its task, and its decision
     /// create held.
-    takeovers: [Option<(JoinHandle<cayenne::CatalogResult<()>>, Option<u64>)>; 2],
+    takeovers: [Option<Takeover>; 2],
     /// Requests already handled, by instance identity.
     used: BTreeMap<&'static str, BTreeSet<u64>>,
     collapsed: BTreeMap<&'static str, usize>,
@@ -679,7 +682,9 @@ fn partition_logs_schedule(actions: &[String]) -> Vec<String> {
     out
 }
 
+/// What the replay reports for a trace (read through `Debug`).
 #[derive(Debug, Default)]
+#[expect(dead_code, reason = "the fields are reported through `Debug`")]
 struct Ended {
     collapsed: BTreeMap<&'static str, usize>,
     /// Whether the shipped fix's model enables the schedule, so the code was

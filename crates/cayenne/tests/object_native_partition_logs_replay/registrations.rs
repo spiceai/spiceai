@@ -104,6 +104,10 @@ struct Registrant {
     told: Option<bool>,
 }
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent facts the replay tracks about its instances"
+)]
 struct Replay {
     location: Location,
     log: Path,
@@ -621,14 +625,14 @@ impl Replay {
             }
             "Follow" => {
                 let i: usize = argument.parse().map_err(|_| "registrant")?;
-                let head = self.head.clone();
+                let dataset_head = self.head.clone();
                 let registrant = self.registrants[i].as_mut().ok_or("no registrant")?;
                 if registrant.change.is_some() {
                     self.collapse("re-follow");
                     return Ok(());
                 }
                 let instance = Arc::clone(&registrant.instance);
-                arm_head(&instance, &head);
+                arm_head(&instance, &dataset_head);
                 let value = PARTITIONS_VALUE[registrant.partition];
                 let before = instance.requests.held_ids().into_iter().max();
                 if i == A && self.b_took[P] {
@@ -846,29 +850,30 @@ async fn replay(trace: &Trace, local: bool, control: bool) -> Result<Ended, Stri
             return Err(at(error));
         }
         replay.guarantees(action).await.map_err(at)?;
-        if !control && ended.diverged.is_none() {
-            if let Err(error) = replay.compare(step).await {
-                // The model's P writer holds its lease from the start; the
-                // code takes it at the first registration, and only while
-                // assigned, so a writer unassigned before then is refused
-                // where the model lets it append (`stale-owner-registers`).
-                let stale = replay.a_unassigned_first
-                    && replay.registrants[A]
-                        .as_ref()
-                        .is_some_and(|r| r.told.is_some())
-                    && !replay.a.writes(PARTITIONS_VALUE[P]);
-                // An accepted record followed by another writer's records
-                // (the dataset taken over): the model reads its log back, the
-                // code applies them and returns, and its next head write is
-                // refused as fenced. Both acknowledged the record.
-                let taken = replay.other.is_some()
-                    && step.holder == "unresolved"
-                    && replay.h_outcome.as_ref().is_some_and(Result::is_ok);
-                if stale || taken {
-                    ended.diverged = Some(format!("step {index} {action}: {error}"));
-                } else {
-                    return Err(at(error));
-                }
+        if !control
+            && ended.diverged.is_none()
+            && let Err(error) = replay.compare(step).await
+        {
+            // The model's P writer holds its lease from the start; the
+            // code takes it at the first registration, and only while
+            // assigned, so a writer unassigned before then is refused
+            // where the model lets it append (`stale-owner-registers`).
+            let stale = replay.a_unassigned_first
+                && replay.registrants[A]
+                    .as_ref()
+                    .is_some_and(|r| r.told.is_some())
+                && !replay.a.writes(PARTITIONS_VALUE[P]);
+            // An accepted record followed by another writer's records
+            // (the dataset taken over): the model reads its log back, the
+            // code applies them and returns, and its next head write is
+            // refused as fenced. Both acknowledged the record.
+            let taken = replay.other.is_some()
+                && step.holder == "unresolved"
+                && replay.h_outcome.as_ref().is_some_and(Result::is_ok);
+            if stale || taken {
+                ended.diverged = Some(format!("step {index} {action}: {error}"));
+            } else {
+                return Err(at(error));
             }
         }
     }

@@ -987,6 +987,10 @@ pub struct LogView {
 /// What one action of a trace leaves, as a replay through real partition logs
 /// compares it. Partitions are 0 (P) and 1 (Q).
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Independent facts a replay compares, one per field"
+)]
 pub struct Step {
     pub action: String,
     pub logs: [LogView; 2],
