@@ -14,7 +14,7 @@ action.
 | transactions-no-matching.jsonl | transactions-txn-no-matching-0-exhaust | control |
 | transactions-no-create-once.jsonl | transactions-txn-no-create-once-0-exhaust | control |
 | transactions-no-fence-check.jsonl | transactions-txn-no-fence-check-0-exhaust | control |
-| transactions-no-prepared-check.jsonl | transactions-txn-no-prepared-check-1-exhaust | control |
+| transactions-no-prepared-check.jsonl | transactions-txn-no-prepared-check-1-exhaust | witnesses (now `rule-not-required`) |
 | transactions-no-coordinator-wait.jsonl | transactions-txn-no-coordinator-wait-0-exhaust | control |
 | transactions-no-intent-check.jsonl | transactions-txn-no-intent-check-1-exhaust | control |
 
@@ -51,6 +51,13 @@ because it removes the records only after every `Prepare` it sent has returned
 
 ## Controls
 
+A takeover (`Fence`) settles what the log holds prepared, as every writer open
+of the code does: it creates an abort if no decision is recorded and applies
+the outcome. So once every participant's lease has moved none holds the
+transaction prepared, and `no-prepared-check` finds no failure: it is
+`rule-not-required`, and `control_prepared_check` replays its witnesses as
+positives. The traces here were regenerated after that change.
+
 `control_*` replays each control's FAIL witnesses for the named property and
 requires every guarantee to hold; where the breaking step is a record, a
 decision or a removal, the prototype refuses it. With the matching safeguard
@@ -62,7 +69,6 @@ removed from the prototype, each reports the broken guarantee instead:
 | `Resolve` matching guard | control_matching | `step 4 Deliver(1, 1): matching: a Resolve landed without its Prepare` |
 | decision create-if-absent (overwrite instead) | control_create_once | `step 10 Decide(1): create-once: the recorded decision changed` |
 | lease check in `remove_if_finished` | control_fence_check | `step 4 Deliver(1, 0): records: participant 1 holds the transaction prepared and its records are gone` |
-| prepared check in `remove_if_finished` | control_prepared_check | `step 5 Forget(1): records: participant 0 holds the transaction prepared and its records are gone` |
 | intent check in `confirmed_outcome` | control_intent_check | `step 15 Report: report: the coordinator reports true where the decision is false` |
 
 ## Mem-tier provider replay

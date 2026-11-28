@@ -90,7 +90,8 @@ impl Kind {
 }
 
 /// Runs that remove a safeguard or an assumption and still hold.
-const RULE_NOT_REQUIRED: [&str; 16] = [
+const RULE_NOT_REQUIRED: [&str; 17] = [
+    "transactions-txn-no-prepared-check-1-exhaust",
     "partition-logs-registrations-any-lost-race-registration-only",
     "partition-writers-retry-without-reading-winner",
     "transactions-txn-no-owner-resolve-1-exhaust",
@@ -1365,7 +1366,9 @@ pub fn runs() -> Vec<Run> {
             mode: "resolution-txn-no-prepared-check",
             bound: 1,
             seed: None,
-            failure: "a prepared participant keeps its transaction's records",
+            // A takeover settles the transaction its log holds prepared, so
+            // once every participant's lease has moved none holds it prepared.
+            failure: "",
         },
         Run {
             name: "transactions-txn-no-intent-check-1-exhaust",

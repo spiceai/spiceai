@@ -1204,7 +1204,7 @@ impl Inner {
             }
             replayed = replay_state(opened)?;
         }
-        Ok(Self::assemble(
+        let (mut inner, summary) = Self::assemble(
             store,
             prefix,
             config,
@@ -1212,7 +1212,16 @@ impl Inner {
             anchor,
             dataset,
             (Head::Writer(Box::new(writer)), generation, replayed),
-        ))
+        );
+        // Every open as the writer takes the log over at a new generation,
+        // which refuses its previous writer's `Resolve`; only a reopen of this
+        // process's own log (`held`) continues at the generation it wrote.
+        // Settling here, once, covers a takeover by any path: a catalog open,
+        // a partition log's first open under its writer lease, or a renewal.
+        if held.is_none() {
+            inner.resolve_decided_transactions(true).await?;
+        }
+        Ok((inner, summary))
     }
     /// Whether a background task has to bring this log back.
     pub(super) fn needs_recovery(&self) -> bool {
@@ -1281,7 +1290,8 @@ impl Inner {
     ///
     /// A transaction with no recorded outcome is left to its coordinator when
     /// the log was reopened at the generation it was written under. With
-    /// `taken_over`, this process just took the log over at a new generation,
+    /// `taken_over` ([`Self::open`] as the writer, however the log is taken
+    /// over), this process just took the log over at a new generation,
     /// which refuses the coordinator's `Resolve` here, so nobody else can
     /// resolve it: it records an abort unless a decision is recorded by then
     /// (create-if-absent, so the coordinator's commit and this abort cannot both
@@ -1380,7 +1390,7 @@ impl Inner {
         writer.retake = self.retake;
         writer.revision = self.revision + 1;
         *self = writer;
-        self.resolve_decided_transactions(true).await
+        Ok(())
     }
     /// The error a caller gets from a log stopped for `stop`.
     fn stopped(&self, stop: Stop) -> CatalogError {

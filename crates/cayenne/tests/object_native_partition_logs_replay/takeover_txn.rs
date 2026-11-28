@@ -815,14 +815,13 @@ async fn takeover_txn_fix_and_holder_resolves_witnesses() {
     }
 }
 
-/// The current-defect traces with the new holders opening their catalogs
-/// before the partitions are registered: each takeover is then the first open
-/// of the partition's log (`hold_partitions` opens it as its writer through
-/// `open_with_unit`), which does not run the takeover resolution
-/// `take_over_at` runs, so a partition taken over this way mid-transaction
-/// stays prepared. Fails on the code at 012821a427 (F1 by a first open).
+/// regression test: the current-defect traces with the new holders opening
+/// their catalogs before the partitions are registered, so each takeover is
+/// the first open of the partition's log (`hold_partitions` opens it as its
+/// writer through `open_with_unit`, not `take_over_at`). Every writer open
+/// settles the transactions the log holds prepared, so the partition accepts
+/// writes again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "reproduces F1 by a first open of a taken-over partition log; fails until a takeover through open settles undecided transactions"]
 async fn takeover_txn_current_defect_traces_take_over_by_opening() {
     replay_file_with(
         include_str!("../traces/partition-logs-takeover-txn-current.jsonl"),
