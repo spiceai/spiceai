@@ -1191,11 +1191,13 @@ async fn json_keys_stored_by_every_write_path(fixture: TestFixture) -> TestResul
     assert_served_scan_reads_stored_values(&table, &after_widening).await
 }
 
-/// The key values a table's writes computed and carried since `before`.
+/// The key values a table's writes computed and carried, and the key columns
+/// its file scans read from a file's stored values, since `before`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct KeyValues {
     computed: u64,
     carried: u64,
+    stored_reads: u64,
 }
 
 impl KeyValues {
@@ -1203,6 +1205,7 @@ impl KeyValues {
         Self {
             computed: table.json_key_values_computed(),
             carried: table.json_key_values_carried(),
+            stored_reads: table.json_key_stored_reads(),
         }
     }
 
@@ -1210,6 +1213,7 @@ impl KeyValues {
         Self {
             computed: self.computed - before.computed,
             carried: self.carried - before.carried,
+            stored_reads: self.stored_reads - before.stored_reads,
         }
     }
 }
@@ -1315,6 +1319,7 @@ async fn json_key_compaction_carries_stored_values(fixture: TestFixture) -> Test
     }
 
     for pass in ["subset", "full"] {
+        let inputs = current_files_storing(&table, &base_path).await?;
         if pass == "subset" {
             // This pass, or the one a write scheduled while compaction was held,
             // which runs once it is released.
@@ -1360,12 +1365,16 @@ async fn json_key_compaction_carries_stored_values(fixture: TestFixture) -> Test
             "the {pass} rewrite's output must store key columns: {after:?}"
         );
         assert_eq!(
-            values,
-            KeyValues {
-                computed: 0,
-                carried: output_values
-            },
+            (values.computed, values.carried),
+            (0, output_values),
             "the {pass} rewrite must carry every key value its inputs store, and compute none"
+        );
+        // Read from the inputs' stored columns, not computed by its scan: every
+        // stored key column of every input file at least once.
+        let input_columns: usize = inputs.iter().map(|(_, keys)| keys.len()).sum();
+        assert!(
+            values.stored_reads >= u64::try_from(input_columns)?,
+            "the {pass} rewrite must read its inputs' {input_columns} stored key columns: {values:?}"
         );
         let stored = assert_stored_columns_exact(&base_path).await?;
         assert_served_scan_reads_stored_values(&table, &stored).await?;

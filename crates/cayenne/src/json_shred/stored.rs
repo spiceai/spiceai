@@ -99,9 +99,10 @@ struct StoredColumn {
     data_type: DataType,
     keys: Vec<String>,
     /// Per key, where its values come from: the column at this index of the
-    /// batch [`StoredJsonKeys::append`] takes, which the input carried, or `None`
-    /// to compute them from the documents.
-    carried: Vec<Option<usize>>,
+    /// batch [`StoredJsonKeys::append`] takes, which the input carried, stored in
+    /// the string type it was carried as; or `None` to compute them from the
+    /// documents.
+    carried: Vec<Option<(usize, DataType)>>,
 }
 
 /// The JSON key columns a write's input holds after the columns the write
@@ -420,24 +421,33 @@ impl StoredJsonKeys {
         let mut fields = Vec::new();
         for &source in candidates {
             let field = write_schema.fields().get(source)?;
-            let carried_keys: Vec<(String, usize)> = carried
+            // A carried column keeps the string type it was carried as: every
+            // string type is the same column in a file, and converting it would
+            // only copy its values.
+            let carried_keys: Vec<(String, usize, DataType)> = carried
                 .columns
                 .iter()
                 .enumerate()
                 .filter(|(_, column)| column.source == source)
-                .map(|(position, column)| (column.key.clone(), write_columns + position))
+                .map(|(position, column)| {
+                    (
+                        column.key.clone(),
+                        write_columns + position,
+                        column.field.data_type().clone(),
+                    )
+                })
                 .collect();
             if !carried_keys.is_empty() {
-                fields.extend(carried_keys.iter().map(|(key, _)| {
+                fields.extend(carried_keys.iter().map(|(key, _, data_type)| {
                     Arc::new(Field::new(
                         hidden_column_name(field.name(), key),
-                        field.data_type().clone(),
+                        data_type.clone(),
                         true,
                     )) as FieldRef
                 }));
-                let (keys, carried): (Vec<String>, Vec<Option<usize>>) = carried_keys
+                let (keys, carried): (Vec<String>, Vec<Option<(usize, DataType)>>) = carried_keys
                     .into_iter()
-                    .map(|(key, index)| (key, Some(index)))
+                    .map(|(key, index, data_type)| (key, Some((index, data_type))))
                     .unzip();
                 columns.push(StoredColumn {
                     source,
@@ -632,13 +642,13 @@ impl StoredColumn {
         let mut computed = self.computed(json)?.into_iter();
         for (key, carried) in self.keys.iter().zip(&self.carried) {
             let column = match carried {
-                Some(index) => {
+                Some((index, data_type)) => {
                     let Some(column) = batch.columns().get(*index) else {
                         return exec_err!(
                             "Cannot store JSON key '{key}': the written rows carry no column at index {index}"
                         );
                     };
-                    self.carried_values(column, json.len())?
+                    Self::carried_values(column, json.len(), data_type)?
                 }
                 None => computed.next().ok_or_else(|| {
                     datafusion::error::DataFusionError::Internal(format!(
@@ -651,10 +661,11 @@ impl StoredColumn {
         Ok(values)
     }
 
-    /// A carried key column as the stored column it becomes: in the JSON
-    /// column's own type, holding only its own values. The values are the
-    /// carried ones, unchanged.
-    fn carried_values(&self, column: &ArrayRef, rows: usize) -> Result<ArrayRef> {
+    /// A carried key column as the stored column it becomes, of `data_type`
+    /// (the type it was carried as), holding its own values and not the buffers
+    /// of the documents they were cut from. The values are the carried ones,
+    /// unchanged.
+    fn carried_values(column: &ArrayRef, rows: usize, data_type: &DataType) -> Result<ArrayRef> {
         if column.len() != rows {
             return exec_err!(
                 "Cannot store a carried JSON key column of {} rows beside {rows} documents",
@@ -667,15 +678,23 @@ impl StoredColumn {
                 column.data_type()
             );
         }
-        let values = if column.data_type() == &self.data_type {
+        let values = if column.data_type() == data_type {
             Arc::clone(column)
         } else {
-            arrow::compute::cast(column, &self.data_type)?
+            arrow::compute::cast(column, data_type)?
         };
-        // A view column may point into the buffers of the documents it was cut
-        // from; copy its values out so the file stores them alone.
+        // A view column computed in place points into the buffers of the
+        // documents it was cut from; copy its values out when those buffers hold
+        // much more than the values, so the file stores the values alone.
         Ok(match values.as_string_view_opt() {
-            Some(views) => Arc::new(views.gc()),
+            Some(views) => {
+                let buffers: usize = views.data_buffers().iter().map(|buffer| buffer.len()).sum();
+                if buffers > views.total_buffer_bytes_used().saturating_mul(2) {
+                    Arc::new(views.gc())
+                } else {
+                    values
+                }
+            }
             None => values,
         })
     }
@@ -1211,7 +1230,9 @@ mod tests {
                 .map(|value| value.map(ToString::to_string))
                 .collect()
         };
-        assert_eq!(file.column(3).data_type(), &DataType::Utf8);
+        // Stored in the type it was carried as.
+        assert_eq!(file.column(3).data_type(), &DataType::Utf8View);
+        assert_eq!(file.column(5).data_type(), &DataType::Utf8);
         assert_eq!(strings(file.column(3)), strings(&carried_a));
         assert_eq!(strings(file.column(4)), strings(&carried_b));
         let expected_p: Vec<Option<String>> = body

@@ -25,10 +25,15 @@ limitations under the License.
 //! commit, whichever pass (the explicit one, or the one the appends scheduled)
 //! runs it.
 //!
-//! Prints the sample count, P90, P99 (from 1,000 samples), P99.9 (from 10,000)
-//! and the maximum, in milliseconds. `JSON_KEY_COMPACTION_CSV` names a file each
-//! sample's duration is appended to, so interleaved runs of two builds can be
-//! combined.
+//! Each sample also measures the CPU time (user and system) the process spent
+//! over the same window: the compaction's encode and key work spread over many
+//! cores, so on an idle machine the wall time hides much of what it takes from
+//! a busy one.
+//!
+//! Prints, for both, the sample count, P90, P99 (from 1,000 samples), P99.9
+//! (from 10,000) and the maximum, in milliseconds. `JSON_KEY_COMPACTION_CSV`
+//! names a file each sample's wall and CPU time are appended to, so interleaved
+//! runs of two builds can be combined.
 //!
 //! Run with `cargo bench -p cayenne --bench json_key_compaction`.
 
@@ -147,9 +152,24 @@ async fn append(table: &CayenneTableProvider, batch: RecordBatch) {
     collect(plan, ctx.task_ctx()).await.expect("append");
 }
 
-/// One sample: the time from releasing compaction to the commit of the pass
-/// that merged the files.
-async fn sample(files: usize, rows: usize, seed: u64) -> Duration {
+/// The CPU time, user and system, this process has used.
+fn process_cpu_time() -> Duration {
+    // SAFETY: `getrusage` fills the `rusage` it is given and reads nothing else.
+    let usage = unsafe {
+        let mut usage: libc::rusage = std::mem::zeroed();
+        assert_eq!(libc::getrusage(libc::RUSAGE_SELF, &raw mut usage), 0);
+        usage
+    };
+    let time = |value: libc::timeval| {
+        Duration::from_secs(u64::try_from(value.tv_sec).expect("non-negative"))
+            + Duration::from_micros(u64::try_from(value.tv_usec).expect("non-negative"))
+    };
+    time(usage.ru_utime) + time(usage.ru_stime)
+}
+
+/// One sample: the wall and CPU time from releasing compaction to the commit of
+/// the pass that merged the files.
+async fn sample(files: usize, rows: usize, seed: u64) -> (Duration, Duration) {
     let temp_dir = tempfile::tempdir().expect("temp dir");
     let data_path = temp_dir.path().join("data");
     tokio::fs::create_dir_all(&data_path)
@@ -192,6 +212,7 @@ async fn sample(files: usize, rows: usize, seed: u64) -> Duration {
         append(&table, file_rows(&schema, &mut rng, first, rows)).await;
     }
     let start = Instant::now();
+    let cpu_start = process_cpu_time();
     drop(held);
     let ran = table.maybe_compact_small_files().await.expect("compaction");
     table
@@ -199,6 +220,7 @@ async fn sample(files: usize, rows: usize, seed: u64) -> Duration {
         .await
         .expect("drain maintenance");
     let elapsed = start.elapsed();
+    let cpu = process_cpu_time().saturating_sub(cpu_start);
     assert!(
         ran || table.last_small_file_compact_path() != LastSmallFileCompactPath::None,
         "the files were never compacted"
@@ -208,7 +230,7 @@ async fn sample(files: usize, rows: usize, seed: u64) -> Duration {
         LastSmallFileCompactPath::Subset,
         "the small-file compaction must be the subset rewrite"
     );
-    elapsed
+    (elapsed, cpu)
 }
 
 fn env(name: &str, default: usize) -> usize {
@@ -246,25 +268,30 @@ fn main() {
         .enable_all()
         .build()
         .expect("runtime");
-    let mut durations = Vec::with_capacity(samples);
+    let mut walls = Vec::with_capacity(samples);
+    let mut cpus = Vec::with_capacity(samples);
     for index in 0..samples {
         let seed = seed_base + u64::try_from(index).expect("fits");
-        let elapsed = runtime.block_on(sample(files, rows, seed));
-        let ms = elapsed.as_secs_f64() * 1_000.0;
+        let (wall, cpu) = runtime.block_on(sample(files, rows, seed));
+        let wall_ms = wall.as_secs_f64() * 1_000.0;
+        let cpu_ms = cpu.as_secs_f64() * 1_000.0;
         if let Some(csv) = csv.as_mut() {
-            writeln!(csv, "{arm},{seed},{ms:.3}").expect("write the CSV file");
+            writeln!(csv, "{arm},{seed},{wall_ms:.3},{cpu_ms:.3}").expect("write the CSV file");
         }
-        durations.push(ms);
+        walls.push(wall_ms);
+        cpus.push(cpu_ms);
     }
-    durations.sort_by(f64::total_cmp);
     let show =
         |value: Option<f64>| value.map_or_else(|| "n/a".to_string(), |ms| format!("{ms:.1}"));
-    println!(
-        "json_key_compaction arm={arm} files={files} rows_per_file={rows} samples={} p90_ms={} p99_ms={} p99.9_ms={} max_ms={}",
-        durations.len(),
-        show(quantile(&durations, 900)),
-        show(quantile(&durations, 990)),
-        show(quantile(&durations, 999)),
-        show(durations.last().copied()),
-    );
+    for (name, values) in [("wall", &mut walls), ("cpu", &mut cpus)] {
+        values.sort_by(f64::total_cmp);
+        println!(
+            "json_key_compaction arm={arm} files={files} rows_per_file={rows} {name} samples={} p90_ms={} p99_ms={} p99.9_ms={} max_ms={}",
+            values.len(),
+            show(quantile(values, 900)),
+            show(quantile(values, 990)),
+            show(quantile(values, 999)),
+            show(values.last().copied()),
+        );
+    }
 }
