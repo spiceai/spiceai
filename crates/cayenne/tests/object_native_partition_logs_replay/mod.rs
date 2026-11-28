@@ -41,6 +41,7 @@ use object_store::{ObjectStore, path::Path};
 use object_store_sim::fault::FaultStore;
 use std::sync::Arc;
 
+mod creation;
 mod registrations;
 mod takeover_txn;
 

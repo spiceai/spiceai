@@ -129,7 +129,7 @@ const CURRENT_DEFECTS: [&str; 5] = [
 /// (including the data-file replay),
 /// and the runs `crates/cayenne`'s mem-tier replay names directly. A test keeps
 /// this list equal to the runs those files name.
-const REPLAYED_AGAINST_CODE: [&str; 56] = [
+const REPLAYED_AGAINST_CODE: [&str; 59] = [
     "commits-restart-no-persist-before-send",
     "commits-restart-turnover",
     "data-files",
@@ -153,6 +153,9 @@ const REPLAYED_AGAINST_CODE: [&str; 56] = [
     "mem-tier-no-pruned-floor",
     "mem-tier-seal-delete-only",
     "mem-tier-seal-delete-only-sqlite",
+    "partition-logs-creation",
+    "partition-logs-creation-head-before-registration",
+    "partition-logs-creation-no-headless-completion",
     "partition-logs-registrations",
     "partition-logs-registrations-2",
     "partition-logs-registrations-accepted-without-suffix",
@@ -4035,6 +4038,23 @@ pub fn partition_registration_steps(
         .into_iter()
         .find(|r| r.name == run && r.mode.contains("-registrations"))?;
     partition_registrations::steps(run.mode, run.bound, actions)
+}
+
+pub use partition_creation::Step as PartitionCreationStep;
+
+/// What each action of a `partition-logs-creation*` trace does in `run`'s
+/// model: whether P is registered, its head, its acknowledged data, its
+/// lease and each writer's next step. `None` for an unknown run, a run of
+/// another family, or an action the run does not enable where it occurs.
+#[must_use]
+pub fn partition_creation_steps(
+    run: &str,
+    actions: &[String],
+) -> Option<Vec<PartitionCreationStep>> {
+    let run = runs()
+        .into_iter()
+        .find(|r| r.name == run && r.mode.contains("-creation"))?;
+    partition_creation::steps(run.mode, actions)
 }
 
 pub use partition_txn::Step as PartitionTakeoverTxnStep;

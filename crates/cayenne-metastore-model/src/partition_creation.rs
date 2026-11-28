@@ -308,3 +308,55 @@ impl Model for Protocol {
         ))
     }
 }
+
+/// What one action of a trace leaves, as a replay through real logs compares
+/// it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Step {
+    pub action: String,
+    /// P is registered in the dataset log.
+    pub registered: bool,
+    /// P's log head exists, and the generation it was created or taken over at.
+    pub head: Option<usize>,
+    /// Acknowledged data commits on P's log, by their writer's generation.
+    pub data: Vec<usize>,
+    /// The generation of P's lease.
+    pub lease: usize,
+    /// Each writer's next step: `register`, `create-head`, `write`, `done`,
+    /// `idle` or `stopped`; `None` before it starts.
+    pub phases: [Option<&'static str>; 2],
+    pub crashed: [bool; 2],
+}
+
+/// Step `actions` through the model in `mode`, or `None` when one is not
+/// enabled where it occurs.
+#[must_use]
+pub fn steps(mode: &str, actions: &[String]) -> Option<Vec<Step>> {
+    let protocol = Protocol::new(mode);
+    let stepped = crate::debug_steps(&protocol, actions)?;
+    let phase = |p: Option<Phase>| {
+        p.map(|p| match p {
+            Phase::Register => "register",
+            Phase::CreateHead => "create-head",
+            Phase::Write => "write",
+            Phase::Done => "done",
+            Phase::Idle => "idle",
+            Phase::Stopped => "stopped",
+        })
+    };
+    Some(
+        stepped
+            .into_iter()
+            .zip(actions)
+            .map(|((_, s), action)| Step {
+                action: action.clone(),
+                registered: s.registered,
+                head: s.head,
+                data: s.data.clone(),
+                lease: s.lease,
+                phases: [phase(s.writers[0].phase), phase(s.writers[1].phase)],
+                crashed: [s.writers[0].crashed, s.writers[1].crashed],
+            })
+            .collect(),
+    )
+}
