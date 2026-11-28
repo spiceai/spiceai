@@ -314,7 +314,8 @@ impl Replay {
             }
             "CoordinatorCrash" => {
                 if let Some(c) = self.c.take() {
-                    c.requests.clear_rules();
+                    // Held requests stay held: clearing the rules first
+                    // would let a request sent meanwhile land.
                     for op in [Op::Create, Op::Cas, Op::Put, Op::Delete] {
                         c.requests.fail_while(op, |_| true);
                     }

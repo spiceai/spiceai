@@ -232,7 +232,6 @@ impl Replay {
             "Step" => self.step(i).await?,
             "Crash" => {
                 if let Some(instance) = self.writers[i].instance.take() {
-                    instance.requests.clear_rules();
                     for op in [Op::Create, Op::Cas, Op::Put, Op::Delete] {
                         instance.requests.fail_while(op, |_| true);
                     }
