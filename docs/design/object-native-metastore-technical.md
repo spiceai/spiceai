@@ -415,6 +415,15 @@ Model: `commit-no-lease`, `commits-commit*`; standbys: `standby`, `standby-three
   such as a stale batch create, cannot change what they read.
 - **A record whose guards fail on apply** is a corruption error that refuses the
   dataset, never a skipped record.
+- **A replica serves the schema its writer committed** and commits none of its
+  own: on following the log it takes up a stored schema that widens the one it
+  serves (an added column, a widened type, relaxed nullability), and refuses
+  queries on any other until it loads the dataset again. A query planned before
+  the change answers in its planned schema, by column name with checked casts,
+  and a cached plan is reused only while its tables keep the columns it was
+  planned against. A writer never drops a shared copy to apply a schema change
+  or a settings rebuild; it fails the dataset instead (model: `schema` and its
+  controls; `docs/cayenne/cayenne.md` has the details).
 
 Model: `retention-readers-response-time`, `commits-storage-no-missing-2-exhaust`, `concurrent-floor-aligned*`.
 

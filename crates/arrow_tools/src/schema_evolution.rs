@@ -109,6 +109,24 @@ impl WideningPlan {
         })
     }
 
+    /// `true` when a widened column's stored statistics bounds would be read
+    /// with a different meaning at the evolved type: a decimal whose scale
+    /// changed (see [`Self::changes_decimal_scale`]), or a temporal column whose
+    /// unit changed (`Timestamp(Second)` to `Timestamp(Millisecond)`,
+    /// `Time32` to `Time64`, `Date32` to `Date64`). Persisted bounds hold the
+    /// raw integer, which the evolved schema's unit reinterprets (a seconds
+    /// bound read as milliseconds is 1000 times smaller), so callers that
+    /// persist statistics must drop or rebuild them, or pruning skips matching
+    /// rows.
+    #[must_use]
+    pub fn reinterprets_stored_bounds(&self) -> bool {
+        self.changes_decimal_scale()
+            || self
+                .widened_columns
+                .iter()
+                .any(|widening| temporal_unit_changes(&widening.from, &widening.to))
+    }
+
     /// Short human summary for logs, e.g.
     /// `2 added columns (c, d), 1 widened (a: Int32 -> Int64)`.
     #[must_use]
@@ -558,6 +576,24 @@ fn decimal_parts(dt: &DataType) -> Option<(u8, u8, i8)> {
     }
 }
 
+/// Whether `from` and `to` are temporal types whose stored integers count
+/// different units.
+fn temporal_unit_changes(from: &DataType, to: &DataType) -> bool {
+    // Days for `Date32`, otherwise the time unit's rank.
+    let unit = |data_type: &DataType| match data_type {
+        DataType::Timestamp(unit, _) | DataType::Time32(unit) | DataType::Time64(unit) => {
+            Some(time_unit_rank(*unit) + 1)
+        }
+        DataType::Date32 => Some(0),
+        DataType::Date64 => Some(time_unit_rank(TimeUnit::Millisecond) + 1),
+        _ => None,
+    };
+    match (unit(from), unit(to)) {
+        (Some(from), Some(to)) => from != to,
+        _ => false,
+    }
+}
+
 fn time_unit_rank(unit: TimeUnit) -> u8 {
     match unit {
         TimeUnit::Second => 0,
@@ -827,6 +863,40 @@ mod tests {
                 !plan.changes_decimal_scale(),
                 "precision-only widening keeps the unscaled integer's meaning"
             );
+        }
+
+        #[test]
+        fn temporal_unit_change_reinterprets_stored_bounds() {
+            for (from, to, changes) in [
+                (
+                    DataType::Timestamp(TimeUnit::Second, None),
+                    DataType::Timestamp(TimeUnit::Millisecond, None),
+                    true,
+                ),
+                (
+                    DataType::Time32(TimeUnit::Second),
+                    DataType::Time32(TimeUnit::Millisecond),
+                    true,
+                ),
+                (
+                    DataType::Time32(TimeUnit::Millisecond),
+                    DataType::Time64(TimeUnit::Microsecond),
+                    true,
+                ),
+                (DataType::Date32, DataType::Date64, true),
+                (DataType::Decimal128(10, 2), DataType::Decimal128(14, 4), true),
+                (DataType::Decimal128(10, 2), DataType::Decimal128(12, 2), false),
+                (DataType::Int32, DataType::Int64, false),
+            ] {
+                let current = Schema::new(vec![Field::new("c", from.clone(), true)]);
+                let incoming = Schema::new(vec![Field::new("c", to.clone(), true)]);
+                let plan = expect_widening(classify(&current, &incoming, &NO_CONSTRAINTS));
+                assert_eq!(
+                    plan.reinterprets_stored_bounds(),
+                    changes,
+                    "{from} -> {to}"
+                );
+            }
         }
 
         #[test]

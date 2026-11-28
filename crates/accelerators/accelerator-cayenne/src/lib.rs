@@ -5166,7 +5166,7 @@ impl DataAccelerator for CayenneAccelerator {
             }
         }
 
-        if plan.changes_decimal_scale() {
+        if plan.reinterprets_stored_bounds() {
             catalog
                 .update_table_schema_dropping_statistics(&table.table_id, &evolved)
                 .await

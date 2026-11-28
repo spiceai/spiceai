@@ -1186,7 +1186,7 @@ impl Inner {
                     table_id: stored.table_id.clone(),
                     schema: Some(schema),
                 })));
-                if plan.changes_decimal_scale() {
+                if plan.reinterprets_stored_bounds() {
                     batch.extend([
                         actions::clear_table_stats(&stored.table_id),
                         actions::remove_file_stats(&stored.table_id, proto::Select::All, &[]),

@@ -7267,7 +7267,7 @@ impl CayenneTableProvider {
             // A queued delta can belong to an accumulator that will be rejected
             // after this schema swap. Its reservation is process-local, so the
             // stale exact count must not survive in the durable aggregate.
-            let drop_table_stats = plan.changes_decimal_scale()
+            let drop_table_stats = plan.reinterprets_stored_bounds()
                 || self.post_write_maintenance.has_unapplied_live_rows_delta();
             if drop_table_stats {
                 self.catalog
