@@ -662,25 +662,29 @@ test('bot_pr_evidence.sh update fails the run when the entry cannot be kept', ()
 // evidence on the same workload string.
 test('snapshot workflows key each branch, and its evidence, on one workload', () => {
   const read = (name) => readFileSync(fileURLToPath(new URL(`../workflows/${name}`, import.meta.url)), 'utf8');
-  const bench = read('testoperator_run_bench.yml');
+  const bench = read('testoperator_run_bench_aws.yml');
   assert.match(bench, /^\s*BASE_BRANCH="testoperator-snapshot-update\/\$\{BRANCH_ID\}-\$\{WORKLOAD_KEY\}"$/m);
   assert.match(bench, /WORKLOAD_KEY="\$\(printf '%s' "\$\{WORKLOAD\}" \| git hash-object --stdin/);
   assert.equal((bench.match(/bot_pr_evidence\.sh (?:update "\$\{PR_URL\}"|section) "testoperator run bench \$\{WORKLOAD\}"/g) ?? []).length, 2);
-  const cluster = read('testoperator_run_cluster_bench.yml');
+  const cluster = read('testoperator_run_cluster_bench_aws.yml');
   assert.match(cluster, /^\s*BRANCH_NAME="testoperator-cluster-snapshot-update\/\$\{BRANCH_ID\}-\$\{slug\}-\$\{WORKLOAD_KEY\}"$/m);
   assert.match(cluster, /WORKLOAD="\$\{WORKLOAD\} queries=\$\{CB_SCENARIO_QUERY_FILE\}"/, 'scenario queries are part of the workload');
   assert.equal((cluster.match(/bot_pr_evidence\.sh (?:update "\$\{PR_URL\}"|section) "testoperator cluster bench \$\{WORKLOAD\}"/g) ?? []).length, 2);
   // Runs that share a branch run one at a time, keyed on the same inputs as the branch.
-  assert.match(bench, /^ {4}concurrency:\n {6}group: testoperator-bench-\$\{\{ github\.event\.inputs\.spiced_commit \|\| github\.run_id \}\}-\$\{\{ github\.event\.inputs\.query_set \}\}-sf\$\{\{ github\.event\.inputs\.scale_factor \}\}-\$\{\{ github\.event\.inputs\.spicepod_path \}\}-\$\{\{ github\.event\.inputs\.layout \}\}-\$\{\{ github\.event\.inputs\.scenario_query_file \}\}-\$\{\{ github\.event\.inputs\.query_overrides \}\}\n {6}cancel-in-progress: false$/m);
-  assert.match(cluster, /^ {4}concurrency:\n {6}group: testoperator-cluster-bench-\$\{\{ github\.event\.inputs\.custom_image_tag \|\| github\.run_id \}\}-.*scenario_query_file \}\}\n {6}cancel-in-progress: false$/m);
-  const schema = read('testoperator_run_schema.yml');
+  assert.match(bench, /^ {4}concurrency:\n {6}group: testoperator-bench-\$\{\{ inputs\.spiced_commit \|\| github\.run_id \}\}-\$\{\{ inputs\.query_set \}\}-sf\$\{\{ inputs\.scale_factor \}\}-\$\{\{ inputs\.spicepod_path \}\}-\$\{\{ inputs\.layout \}\}-\$\{\{ inputs\.scenario_query_file \}\}-\$\{\{ inputs\.query_overrides \}\}\n {6}cancel-in-progress: false$/m);
+  assert.match(cluster, /^ {4}concurrency:\n {6}group: testoperator-cluster-bench-\$\{\{ inputs\.custom_image_tag \|\| github\.run_id \}\}-.*scenario_query_file \}\}\n {6}cancel-in-progress: false$/m);
+  const schema = read('testoperator_run_schema_aws.yml');
   assert.match(schema, /^\s*BRANCH_NAME="testoperator-snapshot-update\/\$\{SLUG\}-\$\{SNAPSHOT_KEY\}"$/m);
   assert.match(schema, /SNAPSHOT_KEY="\$\(printf '%s' "\$\{SNAPSHOT_INPUTS\}" \| git hash-object --stdin/);
   const schemaInputs = /^ {10}SNAPSHOT_INPUTS: (.+)$/m.exec(schema);
   assert.ok(schemaInputs, 'the schema upload step names its branch-key inputs');
   assert.ok(schema.includes(`    concurrency:\n      group: testoperator-schema-${schemaInputs[1]}\n      cancel-in-progress: false\n`),
     'the schema concurrency group is the same string the branch key hashes');
-  assert.equal((schema.match(/bot_pr_evidence\.sh (?:update "\$\{PR_URL\}"|section) "testoperator run schema \$\{\{ github\.event\.inputs\.spicepod_path \}\}"/g) ?? []).length, 2);
+  assert.equal((schema.match(/bot_pr_evidence\.sh (?:update "\$\{PR_URL\}"|section) "testoperator run schema \$\{INPUT_SPICEPOD_PATH\}"/g) ?? []).length, 2);
+  // The evidence step names the workload by the dispatch input, passed through env.
+  const schemaEvidence = schema.split(/^ {6}- name: /m).find((step) => step.includes('bot_pr_evidence.sh update'));
+  assert.ok(schemaEvidence, 'the schema workflow has a step that records evidence');
+  assert.match(schemaEvidence, /^ {10}INPUT_SPICEPOD_PATH: \$\{\{ inputs\.spicepod_path \}\}$/m);
 });
 
 await runAll();
