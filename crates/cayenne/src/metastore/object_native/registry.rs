@@ -19,6 +19,7 @@ limitations under the License.
 use super::{Domain, NativeCatalogConfig, OpenSummary, ValueChange, invalid, position, subject};
 use crate::{
     catalog::{CatalogError, CatalogResult, MetadataCatalog},
+    dataset_storage::{object_key_of_url, url_of_object_key},
     definition::{DatasetDefinition, DefinitionRecord},
     metadata::CreateTableOptions,
 };
@@ -45,11 +46,9 @@ const LOCATION_ID_KEY: &str = "spice_sys_location_id";
 /// The key in a dataset's log of the [`DefinitionRecord`] its copy was built from.
 const DEFINITION_KEY: &str = "cayenne:definition";
 
-/// The first byte of a registry entry that lists a dataset's copies. An entry was
-/// a folder name before copies recorded their definitions; a folder name is text
-/// and never starts with this byte. Nor is an entry that does valid text, so a
-/// build that reads entries as folder names refuses the location rather than
-/// misread one, and never takes a copy's folder for one nothing names.
+/// The first byte of every registry entry. It is not valid text, so a build that
+/// reads an entry as a bare folder name refuses the location rather than misread
+/// the entry, and never takes a copy's folder for one nothing names.
 const COPIES_MARKER: u8 = 0xFF;
 
 /// A registry entry: the copies of one dataset. A copy per definition (#16252)
@@ -67,7 +66,7 @@ struct RegisteredCopy {
     #[prost(string, tag = "1")]
     folder: String,
     /// [`DatasetDefinition::id`] of the definition the copy was built from; empty
-    /// for a copy no Spicepod defines, or one built before definitions were kept.
+    /// for a copy no Spicepod defines.
     #[prost(bytes = "vec", tag = "2")]
     definition: Vec<u8>,
 }
@@ -88,7 +87,10 @@ fn registry_entry(folder: &str, definition: Option<&DatasetDefinition>) -> Vec<u
 /// Every copy's folder that the registry entry `value` of `dataset` names.
 pub(super) fn registered_folders(dataset: &str, value: &[u8]) -> CatalogResult<Vec<String>> {
     let Some((&COPIES_MARKER, encoded)) = value.split_first() else {
-        return Ok(vec![String::from_utf8(value.to_vec()).map_err(invalid)?]);
+        return Err(invalid(format!(
+            "{} has a registry entry this version of Spice cannot read",
+            subject(dataset)
+        )));
     };
     let entry = RegisteredDataset::decode(encoded).map_err(|error| {
         invalid(format!(
@@ -597,74 +599,47 @@ impl ObjectNativeCatalog {
         let Some(requested) = requested else {
             return Ok(());
         };
-        let Some(stored) = self.recorded_definition(name, domain, requested).await? else {
-            // A copy built before copies recorded their definitions, which this
-            // instance writes: it takes this instance's definition.
-            domain.accept_lease();
-            self.record_definition(name, domain, requested).await;
-            return Ok(());
-        };
-        let stored = DefinitionRecord::decode_stored(&stored)
-            .map_err(|reason| invalid(format!("{} cannot be opened: {reason}", subject(name))))?;
-        let changes = stored.changes(requested);
-        if !changes.is_empty() {
-            domain.decline_lease().await;
-            return Err(CatalogError::DefinitionChanged {
-                table_name: name.to_string(),
-                location: self.location(),
-                changes: changes.join(", "),
-            });
-        }
-        domain.accept_lease();
-        if !stored.app.is_empty() && stored.app != requested.app() {
-            tracing::info!(
-                "{}",
-                super::app_changed_message(name, &stored.app, &self.location(), requested.app())
-            );
-        }
-        // The same definition, under another app name or with a setting written
-        // another way that reads the same value: recorded as it is now, so a later
-        // change is named against the current Spicepod.
-        if stored != requested.record() {
-            self.record_definition(name, domain, requested).await;
-        }
-        Ok(())
-    }
-
-    /// The definition record of `name`'s copy, following its log. A copy built
-    /// before copies recorded their definitions has none until the instance that
-    /// writes it records its own: a replica waits for that record (up to four
-    /// lease durations) rather than serve a copy it cannot compare with. `None`
-    /// when this instance writes the copy and none is recorded.
-    async fn recorded_definition(
-        &self,
-        name: &str,
-        domain: &Domain,
-        requested: &DatasetDefinition,
-    ) -> CatalogResult<Option<Vec<u8>>> {
-        let lease = match self.config.access {
-            super::Access::Leased(settings) => settings.duration,
-            super::Access::Writer | super::Access::Replica => {
-                super::LeaseSettings::default().duration
+        // Every copy built for a Spicepod records its definition before the
+        // registry names it, so one with none was built with no definition (by
+        // DDL): its source cannot be known, and a Spicepod's dataset is refused it.
+        let changes = match domain.sidecar_value(DEFINITION_KEY).await? {
+            None => vec!["the copy records no definition".to_string()],
+            Some(stored) => {
+                let stored = DefinitionRecord::decode_stored(&stored).map_err(|reason| {
+                    invalid(format!("{} cannot be opened: {reason}", subject(name)))
+                })?;
+                let changes = stored.changes(requested);
+                if changes.is_empty() {
+                    domain.accept_lease();
+                    if !stored.app.is_empty() && stored.app != requested.app() {
+                        tracing::info!(
+                            "{}",
+                            super::app_changed_message(
+                                name,
+                                &stored.app,
+                                &self.location(),
+                                requested.app()
+                            )
+                        );
+                    }
+                    // The same definition, under another app name or with a
+                    // setting written another way that reads the same value:
+                    // recorded as it is now, so a later change is named against
+                    // the current Spicepod.
+                    if stored != requested.record() {
+                        self.record_definition(name, domain, requested).await;
+                    }
+                    return Ok(());
+                }
+                changes
             }
         };
-        let deadline = tokio::time::Instant::now() + lease * 4;
-        loop {
-            if let Some(stored) = domain.sidecar_value(DEFINITION_KEY).await? {
-                return Ok(Some(stored));
-            }
-            if domain.data_writes.allows() {
-                return Ok(None);
-            }
-            if tokio::time::Instant::now() >= deadline {
-                return Err(invalid(format!(
-                    "{} has no recorded definition in the shared state location yet, and another Spice instance writes it, so this instance (app '{}') waits for that instance to record one rather than serve a copy it cannot compare with. Retry once the instance that writes the dataset has loaded it.",
-                    subject(name),
-                    requested.app()
-                )));
-            }
-            tokio::time::sleep((lease / 6).max(std::time::Duration::from_millis(50))).await;
-        }
+        domain.decline_lease().await;
+        Err(CatalogError::DefinitionChanged {
+            table_name: name.to_string(),
+            location: self.location(),
+            changes: changes.join(", "),
+        })
     }
 
     /// Record `definition`, with its app, as the one `name`'s copy was built from,
@@ -694,8 +669,11 @@ impl ObjectNativeCatalog {
     }
 
     /// Dropping a dataset removes its name from the registry, which ends its
-    /// log; its bookkeeping values move to the registry, where they were kept
-    /// before datasets had logs, so they outlive the table as they did then.
+    /// log, and forgets its bookkeeping (load record, append cursor and every
+    /// source position) in the same commit: the next dataset created under the
+    /// name starts empty, so its source must not resume from where this one
+    /// stopped. Values the registry holds for the name while no log has it are
+    /// forgotten with them.
     pub(super) async fn drop_dataset(&self, name: &str) -> CatalogResult<bool> {
         let (domain, own) = {
             let routes = self.routes.read();
@@ -731,11 +709,11 @@ impl ObjectNativeCatalog {
                 .map_err(invalid)?;
             let mut unregister = vec![position(REGISTRY, name, None)];
             unregister.extend(
-                domain
+                self.registry
                     .positions_of(name)
                     .await
                     .into_iter()
-                    .map(|((source, partition), value)| position(&source, &partition, Some(value))),
+                    .map(|((source, partition), _)| position(&source, &partition, None)),
             );
             self.registry.commit_actions(unregister).await?;
             {
@@ -851,8 +829,13 @@ fn location_anchor(location: &str, prefix: &Path) -> Option<Arc<str>> {
     }
     let folder: Vec<_> = prefix.parts().collect();
     let folder = Path::from_iter(folder[..folder.len().checked_sub(1)?].iter().cloned());
-    (url.path().trim_matches('/') == folder.as_ref())
-        .then(|| Arc::from(location.trim_end_matches('/')))
+    if object_key_of_url(&url).ok()? != folder {
+        return None;
+    }
+    // Rebuilt from its keys, so a location that spells an escape differently
+    // (`state%2Ddir`) is encoded as the data paths it is compared with are.
+    let anchor = url_of_object_key(&url, &folder)?;
+    Some(Arc::from(anchor.as_str().trim_end_matches('/')))
 }
 
 /// A new folder for dataset `name`: its slug and a fresh `UUIDv7`. A caller that
@@ -1072,9 +1055,9 @@ impl ObjectNativeCatalog {
     /// `…/<datasets>/<folder>/data` in this catalog's location whose folder is one
     /// [`new_dataset_folder`] makes for `name`.
     pub(super) fn folder_named_by(&self, name: &str, base_path: &str) -> Option<String> {
-        let url = url::Url::parse(base_path).ok()?;
-        let path = url.path().trim_matches('/');
-        let rest = path
+        let key = object_key_of_url(&url::Url::parse(base_path).ok()?).ok()?;
+        let rest = key
+            .as_ref()
             .strip_prefix(self.datasets.as_ref())?
             .strip_prefix('/')?;
         let folder = rest.strip_suffix("/data")?;
@@ -1127,33 +1110,34 @@ impl ObjectNativeCatalog {
     /// `datasets/<folder>/data`.
     #[must_use]
     pub fn holds_data_at(&self, path: &str) -> bool {
-        let in_datasets = match url::Url::parse(path) {
-            Ok(url) => {
-                // Opened at a location URL: the data must be under that URL, not
-                // under the same key prefix of another bucket.
-                if let Some(anchor) = self.anchor.as_deref()
-                    && !path
-                        .strip_prefix(anchor)
-                        .is_some_and(|rest| rest.starts_with('/'))
-                {
-                    return false;
-                }
-                url.path()
-                    .trim_matches('/')
-                    .strip_prefix(self.datasets.as_ref())
-                    .and_then(|rest| rest.strip_prefix('/'))
-                    .map(str::to_string)
-            }
-            Err(_) => path
+        let Ok(url) = url::Url::parse(path) else {
+            return path
                 .trim_matches('/')
                 .strip_prefix("datasets/")
-                .map(str::to_string),
+                .and_then(|rest| rest.split_once('/'))
+                .is_some_and(|(folder, rest)| {
+                    !folder.is_empty() && (rest == "data" || rest.starts_with("data/"))
+                });
         };
-        in_datasets
-            .as_deref()
-            .and_then(|rest| rest.split_once('/'))
-            .is_some_and(|(folder, rest)| {
-                !folder.is_empty() && (rest == "data" || rest.starts_with("data/"))
+        let Ok(key) = object_key_of_url(&url) else {
+            return false;
+        };
+        // Opened at a location URL: the data must be under that URL, not under
+        // the same key prefix of another bucket. Both are compared as encoded
+        // from their keys.
+        if let Some(anchor) = self.anchor.as_deref()
+            && !url_of_object_key(&url, &key).is_some_and(|canonical| {
+                canonical
+                    .as_str()
+                    .strip_prefix(anchor)
+                    .is_some_and(|rest| rest.starts_with('/'))
             })
+        {
+            return false;
+        }
+        // `<folder>/data[/…]` under the datasets prefix.
+        key.prefix_match(&self.datasets).is_some_and(|mut rest| {
+            rest.next().is_some() && rest.next().is_some_and(|part| part.as_ref() == "data")
+        })
     }
 }

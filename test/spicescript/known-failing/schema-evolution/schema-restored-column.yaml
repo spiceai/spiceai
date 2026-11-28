@@ -1,4 +1,5 @@
 name: schema-restored-column
+duration: 120s
 description: >
   Under CDC, a column the source drops and later adds again holds only the
   values the source gives it after it is added: a row the source did not
