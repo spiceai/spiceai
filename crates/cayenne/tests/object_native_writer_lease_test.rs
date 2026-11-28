@@ -1605,10 +1605,14 @@ async fn run_files_of_another_format_version_are_reclaimed_once_their_data_files
         )
     };
     let version = key_index::persist::VERSION;
-    let (older, older_bytes) =
-        run_file_of_version(&["01b0000000000000000000000000001a_00000.vortex"], version - 1);
-    let (newer, newer_bytes) =
-        run_file_of_version(&["01b0000000000000000000000000001b_00000.vortex"], version + 1);
+    let (older, older_bytes) = run_file_of_version(
+        &["01b0000000000000000000000000001a_00000.vortex"],
+        version - 1,
+    );
+    let (newer, newer_bytes) = run_file_of_version(
+        &["01b0000000000000000000000000001b_00000.vortex"],
+        version + 1,
+    );
     let (damaged, _) = run_file(&["01b0000000000000000000000000001c_00000.vortex"]);
     let (older_path, newer_path, damaged_path) = (
         plant_in(older_key, &older),
@@ -1718,9 +1722,7 @@ async fn a_registered_run_of_another_format_version_is_retired_when_the_table_op
     );
     reopened.reclaim_retired_snapshots_now().await;
     assert!(
-        !stored_run_files(&objects)
-            .await
-            .contains(&path.to_string()),
+        !stored_run_files(&objects).await.contains(&path.to_string()),
         "the retirement sweep deletes it"
     );
 }
@@ -1794,14 +1796,7 @@ async fn kept_run_files_are_retired_together_in_one_commit() {
     let before_single = commits();
     assert!(
         native
-            .retire_index_run(
-                &table_id,
-                key,
-                runs[3].0,
-                &runs[3].1,
-                &run_keys[3],
-                &none
-            )
+            .retire_index_run(&table_id, key, runs[3].0, &runs[3].1, &run_keys[3], &none)
             .await
             .expect("retire one")
     );

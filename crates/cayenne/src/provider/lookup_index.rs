@@ -3299,14 +3299,14 @@ impl PersistedRuns {
             }
             let runs: Vec<crate::metastore::object_native::IndexRunFile<'_>> = unregistered
                 .iter()
-                .map(
-                    |((key, name), files, run_key)| crate::metastore::object_native::IndexRunFile {
+                .map(|((key, name), files, run_key)| {
+                    crate::metastore::object_native::IndexRunFile {
                         index_key: key,
                         run_name: name,
                         files,
                         run_key,
-                    },
-                )
+                    }
+                })
                 .collect();
             match native
                 .retire_index_runs(&self.table_id, &runs, &self.in_flight.held_keys())

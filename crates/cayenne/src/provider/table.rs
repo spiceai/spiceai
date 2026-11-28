@@ -25955,14 +25955,14 @@ impl CayenneTableProvider {
         if !unregistered.is_empty() {
             let runs: Vec<crate::metastore::object_native::IndexRunFile<'_>> = unregistered
                 .iter()
-                .map(|(key, name, files, relative)| {
-                    crate::metastore::object_native::IndexRunFile {
+                .map(
+                    |(key, name, files, relative)| crate::metastore::object_native::IndexRunFile {
                         index_key: key,
                         run_name: name,
                         files,
                         run_key: relative,
-                    }
-                })
+                    },
+                )
                 .collect();
             let held = self.uncommitted_files.held_keys();
             let outcome = native

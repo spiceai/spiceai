@@ -97,7 +97,10 @@ pub(crate) fn open_prefix(prefix: &[u8], kind: u32) -> Result<Reader<'_>> {
     let mut reader = Reader(prefix);
     let magic = reader.u32()?;
     let _version = reader.u32()?;
-    ensure!(magic == MAGIC && reader.u32()? == kind, FormatSnafu { kind });
+    ensure!(
+        magic == MAGIC && reader.u32()? == kind,
+        FormatSnafu { kind }
+    );
     Ok(reader)
 }
 
