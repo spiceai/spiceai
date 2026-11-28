@@ -129,7 +129,7 @@ const CURRENT_DEFECTS: [&str; 5] = [
 /// (including the data-file replay),
 /// and the runs `crates/cayenne`'s mem-tier replay names directly. A test keeps
 /// this list equal to the runs those files name.
-const REPLAYED_AGAINST_CODE: [&str; 59] = [
+const REPLAYED_AGAINST_CODE: [&str; 62] = [
     "commits-restart-no-persist-before-send",
     "commits-restart-turnover",
     "data-files",
@@ -153,9 +153,12 @@ const REPLAYED_AGAINST_CODE: [&str; 59] = [
     "mem-tier-no-pruned-floor",
     "mem-tier-seal-delete-only",
     "mem-tier-seal-delete-only-sqlite",
+    "partition-logs",
     "partition-logs-creation",
     "partition-logs-creation-head-before-registration",
     "partition-logs-creation-no-headless-completion",
+    "partition-logs-reader-ignores-intents",
+    "partition-logs-reader-without-closure",
     "partition-logs-registrations",
     "partition-logs-registrations-2",
     "partition-logs-registrations-accepted-without-suffix",

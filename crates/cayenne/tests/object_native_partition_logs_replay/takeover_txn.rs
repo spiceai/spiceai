@@ -623,6 +623,62 @@ fn code_schedule(trace: &Trace) -> Vec<String> {
         .collect()
 }
 
+/// The schedule of a `partition-logs` (or `-exhaust`) trace as this replay's
+/// actions: its cross-partition transaction, the takeover of P and its
+/// readers. In that model the coordinator is a process of its own beside each
+/// partition's writer; in the code the instance that writes both partitions
+/// coordinates a write across them, so `c` plays the coordinator and both
+/// partitions' writers, and the instance that takes P over is `x`.
+///
+/// - `Intent`, `Prepare(p)`, `Decide`, `RemoveIntent`, `RemoveDecision`,
+///   `CoordinatorCrash` and the reader's actions map as in this module's
+///   table; `Takeover` is `Takeover(0)`.
+/// - `ResolveTxn(p)` is `c`'s `Resolve` of p while `c` runs; on P once `x`
+///   took it over, it is `x`'s takeover resolving it (`ResolveAtTakeover(0)`);
+///   once `c` crashed, it is `c`'s restart, whose takeover resolves the
+///   partitions it still holds (collapsed).
+/// - `AbortAfterDeadline` once `c` crashed is that restart too: the code
+///   aborts an undecided transaction when a log holding it prepared is taken
+///   over, at once rather than after a deadline. While `c` runs it is not
+///   replayed: no other process aborts a live coordinator's transaction.
+/// - Not replayed: the ingest writers' actions (`Buffer`, `Publish`,
+///   `UnknownNotApplied`, `Resolve`, `Retry`, `Position`, `Crash`,
+///   `Restart`), whose protocol on each log the `commits` and
+///   `source-positions` replays in `object_store_occ` and
+///   `object_native_source_replay_test` cover; `Deadline`, a clock; and
+///   `Direct`, a write across partitions without an intent, which the code
+///   never makes (the `txn-without-intent` control).
+fn partition_logs_schedule(actions: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let (mut crashed, mut restarted, mut taken) = (false, false, false);
+    for action in actions {
+        let (name, argument) = match action.split_once('(') {
+            Some((name, rest)) => (name, rest.trim_end_matches(')')),
+            None => (action.as_str(), ""),
+        };
+        match name {
+            "Intent" | "Prepare" | "Decide" | "RemoveIntent" | "RemoveDecision" | "ReadHead"
+            | "Close" | "ReadDecision" | "ReadIntent" | "Serve" => out.push(action.clone()),
+            "CoordinatorCrash" => {
+                crashed = true;
+                out.push(action.clone());
+            }
+            "Takeover" => {
+                taken = true;
+                out.push("Takeover(0)".into());
+            }
+            "ResolveTxn" if argument == "0" && taken => out.push("ResolveAtTakeover(0)".into()),
+            "ResolveTxn" if !crashed => out.push(format!("CoordinatorResolve({argument})")),
+            "ResolveTxn" | "AbortAfterDeadline" if crashed && !restarted => {
+                restarted = true;
+                out.push("CoordinatorRestart".into());
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 #[derive(Debug, Default)]
 struct Ended {
     collapsed: BTreeMap<&'static str, usize>,
@@ -634,14 +690,18 @@ struct Ended {
 }
 
 async fn replay(trace: &Trace, local: bool, late: bool) -> Result<Ended, String> {
-    let schedule = code_schedule(trace);
-    let crash = trace.run.contains("coordinator-crash");
-    let fix = if crash {
-        "partition-logs-takeover-txn-holder-aborts-at-takeover-coordinator-crash"
+    let (schedule, steps) = if trace.run.contains("-takeover-txn") {
+        let schedule = code_schedule(trace);
+        let fix = if trace.run.contains("coordinator-crash") {
+            "partition-logs-takeover-txn-holder-aborts-at-takeover-coordinator-crash"
+        } else {
+            "partition-logs-takeover-txn-holder-aborts-at-takeover"
+        };
+        let steps = cayenne_metastore_model::partition_takeover_txn_steps(fix, &schedule);
+        (schedule, steps)
     } else {
-        "partition-logs-takeover-txn-holder-aborts-at-takeover"
+        (partition_logs_schedule(&trace.actions), None)
     };
-    let steps = cayenne_metastore_model::partition_takeover_txn_steps(fix, &schedule);
     let mut replay = Replay::new(local, late).await;
     let mut restart_at = None;
     for (index, action) in schedule.iter().enumerate() {
@@ -763,4 +823,32 @@ async fn takeover_txn_current_defect_traces_take_over_by_opening() {
         true,
     )
     .await;
+}
+
+/// The `partition-logs` witnesses' cross-partition transactions, takeovers
+/// and readers (see [`partition_logs_schedule`]): every one keeps one outcome
+/// and all-or-none reads, and finishes with every partition writable.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn partition_logs_transaction_witnesses() {
+    replay_file(include_str!("../traces/partition-logs.jsonl")).await;
+}
+
+/// The reader controls of `partition-logs`: a replica of the code, which
+/// resolves `Prepare`s from the decision and closes over the transaction,
+/// serves all of the write or none of it where the controls' readers do not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn partition_logs_reader_controls() {
+    for text in [
+        include_str!("../traces/partition-logs-reader-ignores-intents.jsonl"),
+        include_str!("../traces/partition-logs-reader-without-closure.jsonl"),
+    ] {
+        replay_file(text).await;
+    }
+}
+
+/// Seeded random walks over `partition-logs` (seed 42, 20 walks of up to 40
+/// steps), for breadth beyond the witnesses.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn partition_logs_walks() {
+    replay_file(include_str!("../traces/partition-logs-walk.jsonl")).await;
 }

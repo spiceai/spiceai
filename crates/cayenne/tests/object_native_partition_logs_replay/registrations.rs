@@ -742,14 +742,16 @@ impl Replay {
             };
             let generation = if i == B { 2 } else { 1 };
             // Told registered by a head that registers the partition at a
-            // newer generation: harmless only for an instance that does not
-            // write the partition (the code answers a writer no longer
-            // assigned it that the partition is registered, by another).
+            // newer generation: a violation for a writer that took the
+            // partition's lease (P's first writer, unless it first followed
+            // after P moved) or writes it. One that never took the lease is
+            // told the partition is registered, by another, harmlessly.
             if registrant.told == Some(true)
                 && registered[registrant.partition].is_some_and(|g| g > generation)
-                && registrant
+                && (registrant
                     .instance
                     .writes(PARTITIONS_VALUE[registrant.partition])
+                    || i == A && !self.a_unassigned_first)
             {
                 return Err(format!(
                     "no stale owner told its registration holds: registrant {i} was told registered at g{generation}, the log has g{registered:?}"

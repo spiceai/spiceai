@@ -1470,8 +1470,23 @@ The accepted-but-overtaken trace (`Plan`, `Publish(true)`, a registration,
 `ResolveUnknown`, `Checkpoint`, `Crash`, `Reopen`) maps onto the fault store the
 regression test `an_accepted_overtaken_write_preserves_registrations_through_checkpoint`
 uses (hold, deliver and drop a head write's response, `register`, checkpoint by
-further writes, reopen), so it could be replayed against the code; no replay is
-wired, so the run is not `replayed`.
+further writes, reopen), and is `replayed`: on the code the holder keeps the
+overtaking registration in its state, its checkpoint and its reopen.
+
+The registration, creation, F1 and `partition-logs` runs are `replayed`
+(`crates/cayenne/tests/object_native_partition_logs_replay/`, traces and
+regeneration commands in `crates/cayenne/tests/traces/README.md`). The replay
+found where the code and these models differ: a partition writer the code never
+gave a lease (it takes a partition's lease at its first registration, only
+while assigned) is told the partition is registered by another writer where the
+model's stale owner is refused or appends; after an accepted record overtaken by
+a dataset takeover the code applies the suffix and is fenced at its next commit
+where the model reads its log back; on a coordinator's restart the code's open
+recovery runs before the restart retakes its logs, so the takeovers decide, and
+the transaction's records stay until a later open; and a takeover that is a
+partition log's first open (`open_with_unit`) does not run the F1 resolution, so
+the transaction stays prepared there (reproduced; the replay lane is ignored).
+The refresh-marker runs are not replayed.
 
 **Partition creation** (`partition-logs-creation*`). Registration commits
 before the partition's head is created, and an instance that opens a registered
