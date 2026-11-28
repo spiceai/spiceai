@@ -188,8 +188,9 @@ version and the rest re-read and retry, so a dataset completes about one head
 replacement per round trip.
 
 **Local directories: each durable write does its own full flush.** A local
-directory is the local and on-prem path. Its state survives a process crash or
-kill; whether it survives a power loss is an [open decision](#open-decisions).
+directory is the local and on-prem path, for development, testing and getting
+started. Its state survives a process crash or kill, with no promise for an OS
+crash or a power loss.
 A local create or CAS syncs its
 staged file, links or renames it into place, then syncs the directory, both with
 `sync_all`, which Rust's standard library implements with `F_FULLFSYNC` on
@@ -1453,11 +1454,22 @@ the writer's process.
   fenced or discarded its write, or a deletion vector whose write failed. It
   never becomes visible.
 - The orphan sweep lists the dataset's data path, the only listing of a
-  dataset's data in normal operation. It deletes an object only when no
-  committed manifest row or deletion names it, no write of this process holds
-  it in the writer's record, it is not a retired file waiting out T (the
-  retired set is read before the listing and again before the deletes), and it
-  is older than one hour on the store's clock.
+  dataset's data in normal operation. It judges an object an orphan only when
+  no committed manifest row or deletion names it, no write of this process
+  holds it in the writer's record, it is not a retired file waiting out T (the
+  retired set is read before the listing and again before it acts), and it is
+  older than one hour on the store's clock.
+- **It retires; it does not delete.** The sweep commits one `RetireFiles`
+  record naming its orphans, through the dataset's log, and the retirement
+  sweep deletes them after T like any retired file. The judgment comes from
+  the process's view of the dataset. A writer that another instance has taken
+  over from, and that has not learned it yet, has a view that predates the new
+  writer's commits, so the judgment alone can name a file the new writer
+  committed. The record is what licenses acting on the judgment: its
+  publication is conditional on the lease generation, so that writer is
+  refused, retires nothing, and learns it was fenced. A record that would
+  name a file live at the head leaves it out. No delete of an orphan therefore
+  depends on lease timing or on any machine's clock.
 - **Every key is classified by file.** A data file or deletion vector anywhere
   under the data path is a candidate, flat or under a folder from an earlier
   build. `_lookup_index/` is not, because the lookup index reclaims its own
@@ -1470,11 +1482,14 @@ the writer's process.
   newer than the last head and wait for the next commit's sweep, which delays
   them and leaks nothing. So no clock object and no empty commit are needed.
 - **No writer age check.** Decision 1.10's writer refuses an upload older than
-  T_O so that GC cannot delete it under a later commit. Here only the lease
-  holder sweeps, its record holds every key it has not committed, and the
+  T_O so that GC cannot delete it under a later commit. Here only a sweep
+  whose `RetireFiles` record commits under the current lease retires anything,
+  the lease holder's record holds every key it has not committed, and the
   lease fences every other writer's commit, so no commit can name a file the
-  sweep deletes. The model checks this with the record and the lease alone
-  (`data-files-intent`), and the floor is a backstop.
+  sweep retires. The model checks this with the record and the lease alone
+  (`data-files-intent`; with a fenced writer that keeps sweeping from its stale
+  view, `data-files-retire`, and the control
+  `data-files-retire-orphan-deletes-directly`), and the floor is a backstop.
 - **Unfinished multipart uploads are not aborted.** A listing does not show
   them, they cost storage, and S3 Express directory buckets have no lifecycle
   rule that would remove them; aborting them is tracked in
@@ -1910,8 +1925,7 @@ way, is Milestone 1 ([Garbage collection](#garbage-collection)).
   proposed.
 - **Tests use an in-memory store** for most suites, so their speed does not
   depend on fsync and no durability setting ships. Local directories are
-  tested for process kill and restart; a power-loss test belongs to the
-  flush-tier [open decision](#open-decisions).
+  tested for process kill and restart; power loss is not promised.
 - **Status** lines come from the prototype's own notes, not from runs in this
   document.
 
@@ -2016,8 +2030,8 @@ import, and the remaining sources' positions are step 5.
   commit); `accelerators/accelerator-cayenne/src/change_sink.rs`
   (caching writes).
 - **Exit:** commits per second and CDC freshness at P99 and P99.9 against the
-  per-call baseline, interleaved, on Linux and macOS; a power-loss test on a local
-  directory; a keyless source never duplicating rows across a crash. A local
+  per-call baseline, interleaved, on Linux and macOS; a keyless source never
+  duplicating rows across a crash. A local
   speed comparison with the SQLite metastore runs SQLite at `synchronous = FULL`,
   or states that today's `synchronous = NORMAL` does not survive power loss.
 
@@ -2126,6 +2140,20 @@ committed file sets, CDC, and the data-file lifecycle.
   - *replay after takeover:* PostgreSQL resumes from the committed position;
     SQS redelivers undeleted messages, so the new holder skips files the log
     already records.
+- **PostgreSQL consumer identity and rollback:** an object-native dataset's
+  generated slot is named for the dataset and the identity recorded in its state
+  location. Instances sharing that location share the slot; another location
+  has its own consumer. The SQLite copy retained for rollback keeps its
+  instance-scoped default slot.
+  Acknowledging the object-native copy therefore does not advance the SQLite
+  copy's default slot. An explicitly configured slot keeps its configured name
+  across upgrades: if its acknowledged position exceeds the durable position in
+  the copy being opened, that copy rebuilds from the source before resuming.
+  Separate slots can retain WAL independently while either copy is stopped;
+  the upgrade does not drop the rollback copy's slot.
+  The engine check is `test/spicescript/cayenne-vnext-rollback.yaml`: both slot
+  policies against both release lines, with source row oracles, slot identities
+  and positions, and a rebuild required only for the explicitly shared slot.
 - **Prerequisites:** data placement (step 6). Until then data files are on the
   writer's local disk, so a standby could neither read them nor take over
   (model: `standby-local-files`).
@@ -2215,7 +2243,6 @@ The direction document links here; this is the one list.
 | Log-object reclamation: deleting batches, checkpoints and objects below the checkpoint, and whether sealed rows move from inline records to data files (about 11 MB of log per minute at 2,000 rows/s inline, against 2.2 MB with a 7× slower reopen as files) | Log bytes per minute under CDC ([#16132](https://github.com/spiceai/spiceai/issues/16132)); the deletion is [#15995](https://github.com/spiceai/spiceai/issues/15995) | Step 8 |
 | The retention T for data files and deletion vectors (about an hour, as for log objects, or shorter) | Retained bytes per hour at T on a full-refresh and a CDC workload, against query duration at P99 and P99.9 | Step 7 |
 | The orphan floor with a second process sweeping: whether one hour against the head's store time stays safe when a sweep can run outside the writer's process, or the writer's age check of decision 1.10 returns; and aging a dropped folder on a store time instead of an instance's clock | The data-files model with a second sweeping process; [#16133](https://github.com/spiceai/spiceai/issues/16133) and [#16136](https://github.com/spiceai/spiceai/issues/16136) | Step 7 |
-| Local directories: one durable local store for data and metastore, and its flush tier (today a full flush per write, `F_FULLFSYNC` on macOS; an ordered barrier on macOS is the candidate) | Write P99 and P99.9 at each tier, interleaved, and a power-loss test ([#16134](https://github.com/spiceai/spiceai/issues/16134)) | Step 8 |
 | An S3 Express directory bucket as the destination | Request cost, latency and prefix count on real S3 Express ([#16135](https://github.com/spiceai/spiceai/issues/16135)) | Step 8 |
 | Decision 3.4: shift the buffer or stamp at commit | Shift time at P99 and P99.9 against a retry, on Milestone 1's code | Gate before M3 |
 | Checkpoint delta pages | Step 5's checkpoint bytes per committed metadata byte | Step 5 |
