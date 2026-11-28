@@ -117,6 +117,7 @@ pub mod extension;
 pub use runtime_table::federated;
 pub mod flight;
 mod http;
+pub use http::host_policy::no_authentication_message as http_no_authentication_message;
 pub use http::v1::datasets::dataset_infos_with_status;
 
 pub mod http_types {
@@ -2226,6 +2227,13 @@ impl Runtime {
     /// This includes waiting for the first refresh of any accelerated tables to complete.
     pub async fn load_components(self: Arc<Self>) {
         self.secrets_preflight().await;
+
+        // Object-store URL tables borrow credentials only from the Spicepod's datasets.
+        self.df.set_url_table_datasets(Arc::new(
+            crate::datafusion::url_table_datasets::RuntimeUrlTableDatasets::new(Arc::downgrade(
+                &self,
+            )),
+        ));
 
         if let Some(app) = self.read_app().await {
             log_refused_components(&app, None);

@@ -102,6 +102,12 @@ async fn routes_on(auth: bool, bind_address: &str) -> Router {
             ApiKey::parse_str(&format!("{READ_WRITE_KEY}:rw")),
         ])) as Arc<dyn HttpAuth + Send + Sync>)
     });
+    let request_origin = Arc::new(super::host_policy::RequestOriginPolicy::new(
+        auth_layer.is_some(),
+        None,
+        &CorsConfig::default(),
+        false,
+    ));
     super::routes::routes(
         &rt,
         Arc::new(
@@ -111,8 +117,7 @@ async fn routes_on(auth: bool, bind_address: &str) -> Router {
         auth_layer,
         &CorsConfig::default(),
         false,
-        #[cfg(feature = "mcp")]
-        None,
+        request_origin,
     )
 }
 

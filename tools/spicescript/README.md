@@ -217,7 +217,7 @@ as changing the script.
 | `duckdb` | A DuckDB file per instance, written before `start` or while Spice is stopped. `${sources.<name>.params}` holds `duckdb_open`; `.path` is the file path and `.adbc_params` holds the DuckDB ADBC parameters. CLI and library are one DuckDB release (see **DuckDB releases**). |
 | `ducklake` | A DuckLake lake with its catalog in PostgreSQL, written with the CLI of one DuckDB release (see **DuckDB releases**). `version` is that release; the catalog runs the default PostgreSQL image. |
 | `docker` | Any image: `image`, `ports`, `env` (`${port.N}` is the host port of container port N), `command`, and `ready` (a shell command that succeeds once the container is ready). `source-exec` runs a shell command inside it and `source-query` returns the lines it prints. `host-network: true` lets the container reach `spiced` and the other sources on the host: on Linux it shares the host's network, elsewhere Docker routes to the host, and `${sources.<name>.host_from_container}` is the host's address from inside the container either way. Useful for services such as Debezium Server. |
-| `mock-http` | An HTTP server whose routes the script sets with `source-exec`: `path`, and optionally `method`, `query`, `headers-match`, `status`, `headers`, `body`, `delay-ms`, `times`, `repeat` (the body is `body` that many times over, with any `{i}` in it replaced by each copy's index, so the copies differ as real records do) and `encoding: gzip` or `encoding: zstd` (the body is sent compressed, gzip at its best level or zstd at level 3, with `Content-Encoding`, for a response small on the wire that decodes to many times its size); `reset` removes them all. `source-query` reads what it received: `count <path>`, `log <path>`, `header <path> <name>`, and `json <path> <pointer>`: per request, the values a JSON Pointer (`*` fans out) reaches in its body, as one JSON array (`[]` when none; no value when the body is not JSON); `json <path> <pointer> last` for the last request only. |
+| `mock-http` | An HTTP server whose routes the script sets with `source-exec`: `path`, and optionally `method`, `query`, `headers-match`, `status`, `headers`, `body`, `delay-ms`, `times`, `repeat` (the body is `body` that many times over, with any `{i}` in it replaced by each copy's index, so the copies differ as real records do) and `encoding: gzip` or `encoding: zstd` (the body is sent compressed, gzip at its best level or zstd at level 3, with `Content-Encoding`, for a response small on the wire that decodes to many times its size); `reset` removes them all. `source-query` reads what it received: `count <path>`, `log <path>`, `header <path> <name>`, and `json <path> <pointer>`: per request, the values a JSON Pointer (`*` fans out) reaches in its body, as one JSON array (`[]` when none; no value when the body is not JSON); `json <path> <pointer> last` for the last request only. `${sources.<name>.url}` is the instance's base URL; `.port` and `.prefix` build one that names the server another way (`http://localhost:${sources.api.port}${sources.api.prefix}`). |
 
 **A source shared by every instance.** `shared: true` on a source gives every
 instance of a run the same namespace (database) instead of one each, for
@@ -325,7 +325,7 @@ the connection fail, as it would posting to `spiced` directly.
 
 | Step | Does |
 | --- | --- |
-| `start: {}` | Start `spiced` and wait for `/v1/ready` and the Flight port (`ready-timeout:` to change the wait). Fails early if a dataset stays in `Error` while not ready. `{ ready: false }` waits only for HTTP, for datasets expected to fail. `{ wait: false }` waits for nothing, for a `spiced` expected not to serve yet; a later `wait-ready` waits for it. `patch:` (shaped like a variant) changes the spicepod for this and every later start. |
+| `start: {}` | Start `spiced` and wait for `/v1/ready` and the Flight port (`ready-timeout:` to change the wait). Fails early if a dataset stays in `Error` while not ready. `{ ready: false }` waits only for HTTP, for datasets expected to fail. `{ wait: false }` waits for nothing, for a `spiced` expected not to serve yet; a later `wait-ready` waits for it. `patch:` (shaped like a variant) changes the spicepod for this and every later start. `exits: <pattern>` expects `spiced` to refuse to start instead: it must exit with a failure, without answering `/health`, and its log must match the pattern; the steps after it run with `spiced` stopped. |
 | `stop: {}` | SIGTERM, then SIGKILL after 45 s; fails if the shutdown wasn't clean. |
 | `kill-spiced: {}` | SIGKILL; `{ signal: STOP-then-KILL }` freezes it first. |
 | `restart: {}` | Stop (or `{ kill: KILL }`) and start again; takes `start`'s options. |
@@ -548,10 +548,7 @@ dataset a key both or neither. The sidecar does not inherit
 `SPICEAI_API_KEY` from the runner's environment, which a dataset without a
 key would otherwise pick up, unless `sidecar.env` sets it. Nor does it read a
 `.env` or `.env.local` above its directory, such as the checkout's: its
-directory gets empty files of both names. An upstream with
-API keys refuses Flight queries after its 10,000th handshake
-([known-failing](../../test/spicescript/known-failing/flight-auth/flight-auth-handshake-limit.yaml)),
-so a script that loads a sidecar runs its upstream without them.
+directory gets empty files of both names.
 
 ### Load
 

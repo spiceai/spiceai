@@ -2028,9 +2028,9 @@ dependencies = [
 
 [[package]]
 name = "aws-smithy-http-client"
-version = "1.5.1"
+version = "1.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aeca69f65362f7375891008ea525fd440ad6db1836458ac188c87b126804114e"
+checksum = "203e36a754ced29dab0d710dab8c4fecf181d78f229e90fa6e75c6406ecb55a3"
 dependencies = [
  "aws-smithy-async",
  "aws-smithy-runtime-api",
@@ -2072,11 +2072,13 @@ dependencies = [
 
 [[package]]
 name = "aws-smithy-observability"
-version = "0.3.0"
+version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8e86338c869539a581bf161247762a6e87f92c5c075060057b5ed6d06632ed0c"
+checksum = "a416257d7b1b0f32a517a470a8c1dd354d8c4aa697ccab81a11a1e6cfb7418e3"
 dependencies = [
  "aws-smithy-runtime-api",
+ "aws-smithy-types",
+ "tracing",
 ]
 
 [[package]]
@@ -2091,16 +2093,16 @@ dependencies = [
 
 [[package]]
 name = "aws-smithy-runtime"
-version = "1.16.1"
+version = "1.16.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "79cef0c41e8ca40f74f68ed8ee4d1ddbde12bb847b95ef9b3c025681ddfae58a"
+checksum = "7ed38b842f93dd8220cc8816750c72ce914b22c6eb3df02beb9632333ccb366d"
 dependencies = [
  "aws-smithy-async",
  "aws-smithy-http 0.64.3",
  "aws-smithy-http-client",
- "aws-smithy-observability 0.3.0",
+ "aws-smithy-observability 0.3.1",
  "aws-smithy-runtime-api",
- "aws-smithy-schema 1.1.0",
+ "aws-smithy-schema 1.2.0",
  "aws-smithy-types",
  "bytes",
  "fastrand",
@@ -2114,9 +2116,9 @@ dependencies = [
 
 [[package]]
 name = "aws-smithy-runtime-api"
-version = "1.20.0"
+version = "1.22.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d06a8615310f03c73ea8eea607ee1a9cb17b7ebe055b9152feda1d86831c215c"
+checksum = "c0b79dbb5331ccd297686df811d50ab3f39db171f5c765372a69272a0990b014"
 dependencies = [
  "aws-smithy-async",
  "aws-smithy-runtime-api-macros",
@@ -2154,9 +2156,9 @@ dependencies = [
 
 [[package]]
 name = "aws-smithy-schema"
-version = "1.1.0"
+version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bec8dae1015a6d959a5faf86fbdf77486cfe19e4ccb6ee009d8a46efc45028a4"
+checksum = "f7ef30d39e131651359b60a1c560de9a9502a4c3754172ab2d6e8734fe21bcba"
 dependencies = [
  "aws-smithy-runtime-api",
  "aws-smithy-types",
@@ -4722,6 +4724,7 @@ dependencies = [
  "graphql-parser",
  "http 1.4.1",
  "http-body-limit",
+ "http-egress",
  "linkme",
  "paste",
  "regex",
@@ -4729,6 +4732,7 @@ dependencies = [
  "runtime",
  "runtime-component",
  "runtime-metrics",
+ "runtime-object-store",
  "runtime-parameters",
  "runtime-rate-control",
  "runtime-secrets",
@@ -6239,6 +6243,7 @@ dependencies = [
  "document_parse",
  "futures",
  "globset",
+ "http-egress",
  "itertools 0.14.0",
  "linkme",
  "object_store 0.13.2",
@@ -6357,6 +6362,7 @@ dependencies = [
  "hash-index",
  "http 1.4.1",
  "http-body-limit",
+ "http-egress",
  "httpdate",
  "iceberg",
  "iceberg-catalog-rest",
@@ -10168,6 +10174,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "http-egress"
+version = "2.5.0-unstable"
+dependencies = [
+ "axum",
+ "bytes",
+ "http 1.4.1",
+ "reqwest 0.13.4",
+ "snafu",
+ "tokio",
+ "url",
+]
+
+[[package]]
 name = "http-retry"
 version = "2.5.0-unstable"
 dependencies = [
@@ -11892,6 +11911,7 @@ dependencies = [
  "governor",
  "http 1.4.1",
  "http-body-limit",
+ "http-egress",
  "http-retry",
  "huggingface-hub",
  "indexmap 2.14.0",
@@ -14071,12 +14091,12 @@ dependencies = [
  "bytes",
  "futures",
  "http-body 1.0.1",
+ "http-egress",
  "humantime",
  "object_store 0.13.2",
  "reqwest 0.12.24",
  "snafu",
  "tokio",
- "url",
 ]
 
 [[package]]
@@ -17714,6 +17734,7 @@ dependencies = [
  "http-body 1.0.1",
  "http-body-limit",
  "http-body-util",
+ "http-egress",
  "hyper 1.10.1",
  "hyper-util",
  "iceberg",
@@ -18332,11 +18353,13 @@ dependencies = [
  "fundu",
  "futures",
  "http 1.4.1",
+ "http-egress",
  "insta",
  "libnfs",
  "nix 0.30.1",
  "object_store 0.13.2",
  "object_store_spawn",
+ "percent-encoding",
  "rand 0.10.4",
  "reqwest 0.13.4",
  "secrecy",
@@ -22311,6 +22334,7 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "http-body-limit",
+ "http-egress",
  "http-retry",
  "jsonwebtoken",
  "reqwest 0.13.4",

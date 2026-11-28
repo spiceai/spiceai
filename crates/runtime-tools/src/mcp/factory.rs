@@ -45,7 +45,12 @@ impl ToolCatalogFactory for McpCatalogFactory {
         };
 
         let mcp_type = MCPType::from_str(id)?;
-        let cfg = MCPConfig::from_type(&mcp_type, &params_with_secrets, &env)?;
+        let cfg = MCPConfig::from_type(
+            component.name.as_str(),
+            &mcp_type,
+            &params_with_secrets,
+            &env,
+        )?;
 
         let access =
             McpToolAccess::from_spicepod(component.access.as_ref(), &component.read_only_tools);
