@@ -50,6 +50,11 @@ runs:
     - name: Verify CUDA prerequisites
       run: |
         nvcc --version
+        # Fail here, not two hours into the llama.cpp CUDA compile.
+        if [[ ! -f "${CUDA_PATH}/include/nvml.h" ]]; then
+          echo "::error::spiced-cuda-build: ${CUDA_PATH}/include/nvml.h is missing; llama.cpp's CUDA backend needs the NVML header (the cuda-nvml-dev package)"
+          exit 1
+        fi
       shell: ${{ env.SHELL }}
 
     - name: Build spiced (models, cuda)
