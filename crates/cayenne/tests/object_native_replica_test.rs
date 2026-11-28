@@ -948,3 +948,217 @@ async fn replica_adopts_committed_schema() {
         }
     }
 }
+
+/// The count of `orders` rows `ctx` answers for `predicate`.
+async fn count_where(ctx: &SessionContext, predicate: &str) -> i64 {
+    let batches = ctx
+        .sql(&format!("SELECT count(*) FROM {TABLE} WHERE {predicate}"))
+        .await
+        .expect("plan count")
+        .collect()
+        .await
+        .expect("execute count");
+    batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .expect("count")
+        .value(0)
+}
+
+/// A widening that changes a timestamp's unit (`Second` to `Millisecond`)
+/// keeps every row: a filter on the column prunes no file whose rows match,
+/// on the writer that evolves and on a replica that takes the schema up.
+#[tokio::test]
+async fn timestamp_unit_widening_keeps_matching_rows() {
+    use arrow_tools::schema_evolution::{EvolutionContext, SchemaEvolution, classify};
+    use datafusion::arrow::datatypes::TimeUnit;
+
+    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let (a, data_url) = Instance::open(&objects, Access::Writer).await;
+    let seconds = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("ts", DataType::Timestamp(TimeUnit::Second, None), false),
+    ]));
+    let writer = Arc::new(
+        a.builder(&objects, &data_url)
+            .create(CreateTableOptions {
+                table_name: TABLE.to_string(),
+                schema: Arc::clone(&seconds),
+                primary_key: Vec::new(),
+                on_conflict: None,
+                base_path: data_url.clone(),
+                partition_column: None,
+                vortex_config: VortexConfig {
+                    inline_max_rows: 0,
+                    inline_max_bytes: 0,
+                    ..VortexConfig::default()
+                },
+            })
+            .await
+            .expect("create writer"),
+    );
+    a.ctx
+        .register_table(TABLE, Arc::clone(&writer) as Arc<dyn TableProvider>)
+        .expect("register writer");
+    // 2026-01-01T00:00:00Z and a day later, one file each.
+    for (id, ts) in [(1, 1_767_225_600_i64), (2, 1_767_312_000_i64)] {
+        a.run(&format!(
+            "INSERT INTO {TABLE} VALUES ({id}, to_timestamp_seconds({ts}))"
+        ))
+        .await
+        .expect("write row");
+    }
+    writer
+        .flush_pending_maintenance()
+        .await
+        .expect("drain writer statistics");
+    let predicate = "ts >= TIMESTAMP '2026-01-01 00:00:00'";
+    assert_eq!(count_where(&a.ctx, predicate).await, 2, "before the widening");
+    writer.wait_for_scan_file_statistics_persistence().await;
+
+    let (b, _) = Instance::open(&objects, Access::Replica).await;
+    let replica = Arc::new(
+        b.builder(&objects, &data_url)
+            .open(TABLE)
+            .await
+            .expect("open replica"),
+    );
+    b.ctx
+        .register_table(TABLE, Arc::clone(&replica) as Arc<dyn TableProvider>)
+        .expect("register replica");
+    assert_eq!(count_where(&b.ctx, predicate).await, 2, "replica before");
+
+    let millis = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("ts", DataType::Timestamp(TimeUnit::Millisecond, None), false),
+    ]));
+    let SchemaEvolution::Widening(plan) = classify(
+        &seconds,
+        &millis,
+        &EvolutionContext {
+            constraint_columns: &[],
+        },
+    ) else {
+        panic!("Second -> Millisecond must widen");
+    };
+    writer
+        .evolve_schema_live(&plan)
+        .await
+        .expect("live evolution");
+    writer
+        .flush_pending_maintenance()
+        .await
+        .expect("drain writer statistics");
+
+    for (who, ctx) in [("writer", &a.ctx), ("replica", &b.ctx)] {
+        // A fresh session plan, so no plan of the old schema is reused.
+        assert_eq!(
+            count_where(ctx, "id > 0").await,
+            2,
+            "{who}: every row after the widening"
+        );
+        assert_eq!(
+            count_where(ctx, predicate).await,
+            2,
+            "{who}: rows on or after 2026-01-01 after the widening"
+        );
+        assert_eq!(
+            count_where(ctx, "ts >= TIMESTAMP '2026-01-02 00:00:00'").await,
+            1,
+            "{who}: rows on or after 2026-01-02 after the widening"
+        );
+    }
+}
+
+/// A stored schema the replica cannot widen to fails every query of the
+/// replica, a `count(*)` answered from statistics included, rather than serve
+/// the rows it held before the change.
+#[tokio::test]
+async fn replica_refuses_a_stored_schema_it_cannot_widen_to() {
+    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let (a, data_url) = Instance::open(&objects, Access::Writer).await;
+    let writer = Arc::new(
+        a.builder(&objects, &data_url)
+            .create(CreateTableOptions {
+                table_name: TABLE.to_string(),
+                schema: schema(),
+                primary_key: Vec::new(),
+                on_conflict: None,
+                base_path: data_url.clone(),
+                partition_column: None,
+                vortex_config: VortexConfig {
+                    inline_max_rows: 0,
+                    inline_max_bytes: 0,
+                    ..VortexConfig::default()
+                },
+            })
+            .await
+            .expect("create writer"),
+    );
+    a.ctx
+        .register_table(TABLE, Arc::clone(&writer) as Arc<dyn TableProvider>)
+        .expect("register writer");
+    a.insert(1, 3).await.expect("write rows");
+    writer
+        .flush_pending_maintenance()
+        .await
+        .expect("drain writer statistics");
+
+    let (b, _) = Instance::open(&objects, Access::Replica).await;
+    b.register(
+        b.builder(&objects, &data_url)
+            .open(TABLE)
+            .await
+            .expect("open replica"),
+    );
+    assert_eq!(b.count_and_sum().await, (3, 60));
+
+    // The writer stores a schema that narrows `v`, then writes under it.
+    let narrowed = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("v", DataType::Int32, false),
+    ]));
+    let metadata = a.catalog.get_table(TABLE).await.expect("stored writer");
+    a.catalog
+        .update_table_schema(&metadata.table_id, &narrowed)
+        .await
+        .expect("store the narrowed schema");
+    a.ctx.deregister_table(TABLE).expect("unregister writer");
+    drop(writer);
+    let writer = Arc::new(
+        a.builder(&objects, &data_url)
+            .open(TABLE)
+            .await
+            .expect("reopen writer at the narrowed schema"),
+    );
+    a.ctx
+        .register_table(TABLE, Arc::clone(&writer) as Arc<dyn TableProvider>)
+        .expect("register writer");
+    a.run(&format!("INSERT INTO {TABLE} VALUES (4, 40)"))
+        .await
+        .expect("write under the narrowed schema");
+    writer
+        .flush_pending_maintenance()
+        .await
+        .expect("drain writer statistics");
+
+    for sql in [
+        format!("SELECT id, v FROM {TABLE}"),
+        format!("SELECT count(*) FROM {TABLE}"),
+        format!("SELECT id, v FROM {TABLE}"),
+        format!("SELECT count(*) FROM {TABLE}"),
+    ] {
+        let answer = async { b.ctx.sql(&sql).await?.collect().await }.await;
+        match answer {
+            Err(error) => assert!(
+                error.to_string().contains("cannot widen to"),
+                "{sql}: {error}"
+            ),
+            Ok(batches) => panic!(
+                "{sql}: the replica answered {} under a stored schema it cannot widen to",
+                arrow::util::pretty::pretty_format_batches(&batches).expect("format")
+            ),
+        }
+    }
+}

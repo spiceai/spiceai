@@ -62,11 +62,9 @@ use serde::Deserialize;
 const LOCATION: &str = "s3://bucket/state/cayenne/v1";
 const TABLE: &str = "orders";
 
-/// A copy of the design and controls of `cayenne-metastore-model`'s `schema`
-/// family (its `State`, `actions` and `next_state`, line for line), which the
-/// model crate does not export. The control replays check that it breaks each
-/// control's property where the model's driver said it does.
 /// The `schema` family itself, as the model crate exports it for this replay.
+/// The control replays check that each control breaks its property where the
+/// model's driver said it does.
 mod model {
     pub use cayenne_metastore_model::{
         SCHEMA_INSTANCES as INSTANCES, SchemaAction as Action, SchemaProtocol as Protocol,

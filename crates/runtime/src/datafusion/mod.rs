@@ -838,12 +838,14 @@ async fn read_one_row(
 }
 
 /// Whether every table `plan` scans still has the columns the plan was built
-/// against: the same names and types, in the same positions. A table's schema
-/// can change after a plan of it is cached, without the table being registered
-/// again: a live schema evolution from a change stream, or a replica taking up
-/// the schema its writer committed. A cached plan from before would expand
-/// `SELECT *` to the old columns, or read a widened column at its old type.
-fn plan_matches_scanned_tables(plan: &LogicalPlan) -> bool {
+/// against: the same names, types and nullability, in the same positions. A
+/// table's schema can change after a plan of it is cached, without the table
+/// being registered again: a live schema evolution from a change stream, or a
+/// replica taking up the schema its writer committed. A cached plan from before
+/// would expand `SELECT *` to the old columns, read a widened column at its old
+/// type, or let the optimizer fold `IS NULL` on a column that became nullable
+/// to `false`. Every lookup in the plans cache checks a hit with this.
+pub(crate) fn plan_matches_scanned_tables(plan: &LogicalPlan) -> bool {
     use datafusion::common::tree_node::TreeNodeRecursion;
     let mut matches = true;
     let _ = plan.apply_with_subqueries(|node| {
@@ -858,6 +860,7 @@ fn plan_matches_scanned_tables(plan: &LogicalPlan) -> bool {
                                 current.fields().get(index).is_some_and(|field| {
                                     field.name() == planned.name()
                                         && field.data_type() == planned.data_type()
+                                        && field.is_nullable() == planned.is_nullable()
                                 })
                             })
                     }
@@ -867,6 +870,7 @@ fn plan_matches_scanned_tables(plan: &LogicalPlan) -> bool {
                                 |(field, planned)| {
                                     field.name() == planned.name()
                                         && field.data_type() == planned.data_type()
+                                        && field.is_nullable() == planned.is_nullable()
                                 },
                             )
                     }
@@ -7734,13 +7738,12 @@ impl DataFusion {
             let plans_cache = self.plans_cache_provider();
 
             if let Some(cache) = plans_cache.as_ref()
-                && let Some(plan) = cache.get_raw_key(&cache_key.as_u64()).await
+                && let Some(plan) = cache
+                    .get_raw_key_validated(&cache_key.as_u64(), &plan_matches_scanned_tables)
+                    .await
             {
-                if plan_matches_scanned_tables(&plan) {
-                    tracing::trace!("using cached plan for {sql}");
-                    return Ok(std::sync::Arc::unwrap_or_clone(plan));
-                }
-                tracing::trace!("replanning {sql}: a table it scans changed its schema");
+                tracing::trace!("using cached plan for {sql}");
+                return Ok(std::sync::Arc::unwrap_or_clone(plan));
             }
             plans_cache
         } else {
@@ -9028,6 +9031,10 @@ mod tests {
             Field::new("id", DataType::Int32, false),
             Field::new("v", DataType::Int64, true),
         ]));
+        let relaxed = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, true),
+            Field::new("v", DataType::Int32, true),
+        ]));
         for projection in [None, Some(vec![0, 1])] {
             let source = Arc::new(ChangingSource(parking_lot::Mutex::new(Arc::clone(&narrow))));
             let plan = LogicalPlanBuilder::scan(
@@ -9047,6 +9054,14 @@ mod tests {
             assert!(
                 !plan_matches_scanned_tables(&plan),
                 "{projection:?}: widened"
+            );
+
+            // A column that became nullable: a cached `IS NULL` on it would be
+            // optimized against the old schema and folded to `false`.
+            *source.0.lock() = Arc::clone(&relaxed);
+            assert!(
+                !plan_matches_scanned_tables(&plan),
+                "{projection:?}: relaxed nullability"
             );
 
             *source.0.lock() = Arc::clone(&added);
