@@ -555,6 +555,11 @@ pub struct CayenneAccelerator {
     /// table opened is opened again ([`Self::hold_cluster_partitions`]).
     cluster_partition_tables:
         Arc<parking_lot::Mutex<HashMap<String, std::sync::Weak<PartitionTableProvider>>>>,
+    /// Each cluster dataset kept in one shared dataset log that this process has
+    /// opened under `mode: file_create`, by name: set once its first open has
+    /// recreated it (as its writer) or left it alone (as a replica), so it is
+    /// recreated at most once per start ([`Self::recreate_shared_log_once`]).
+    recreated_shared_logs: parking_lot::Mutex<HashMap<String, Arc<tokio::sync::OnceCell<()>>>>,
 }
 
 /// Removes a dataset's hand-off entry when dropped, so a reload the refresh
@@ -1668,6 +1673,7 @@ impl CayenneAccelerator {
             inherited_snapshot_dir_pins: parking_lot::Mutex::new(HashMap::new()),
             serving_snapshot_providers: Arc::default(),
             cluster_partition_tables: Arc::default(),
+            recreated_shared_logs: parking_lot::Mutex::new(HashMap::new()),
         }
     }
 
@@ -4508,6 +4514,8 @@ impl DataAccelerator for CayenneAccelerator {
 
         // If partitioning is requested, wrap with PartitionTableProvider
         if partition_by.is_empty() {
+            self.recreate_shared_log_once(source, &[cayenne_table.as_ref()])
+                .await?;
             // Non-partitioned table - wrap in PolyTableProvider for proper deletion/retention support.
             // Cayenne resolves the keys every write repeats per `on_conflict` itself.
             let write_provider: Arc<dyn TableProvider> = cayenne_table;
@@ -4725,6 +4733,13 @@ impl DataAccelerator for CayenneAccelerator {
                 if let Some(partition) = partition.downcast_ref::<cayenne::CayenneTableProvider>() {
                     partition.catch_up_lookup_index().await;
                 }
+            }
+            if !self.partitions_on_executor(source) {
+                let mut tables = vec![cayenne_table.as_ref()];
+                tables.extend(partition_table_providers.iter().filter_map(|partition| {
+                    partition.downcast_ref::<cayenne::CayenneTableProvider>()
+                }));
+                self.recreate_shared_log_once(source, &tables).await?;
             }
             let partition_provider =
                 Arc::new(partition_provider.with_insert_strategy(insert_strategy));

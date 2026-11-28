@@ -28,7 +28,7 @@ use datafusion::{
     logical_expr::{ExprSchemable, Operator},
     prelude::Expr,
 };
-use runtime_acceleration::acceleration::RefreshMode;
+use runtime_acceleration::acceleration::{Mode, RefreshMode};
 use runtime_component::ClusterRole;
 use runtime_table_partition::{
     creator::filename::encode_key, expression::partition_by_expressions,
@@ -53,6 +53,68 @@ impl CayenneAccelerator {
                         RefreshMode::Full | RefreshMode::Append
                     )
             })
+    }
+
+    /// `mode: file_create` for a cluster dataset kept in one shared dataset
+    /// log, which other executors serve and which this executor cannot drop:
+    /// at its first open in this process, the executor that writes the log
+    /// recreates it empty, and the removal of its load state (checkpoint,
+    /// append cursor, source positions) commits in the same record, so the
+    /// refresh then loads it from its source as on a first start and no
+    /// executor reads rows without the state that describes them. An executor
+    /// that does not write the log at its first open leaves it alone, also
+    /// when it takes the writing over later: that is a takeover, not a start.
+    /// `tables` are the dataset's tables on the log (its partitions' tables
+    /// with it, for a partitioned dataset).
+    pub(super) async fn recreate_shared_log_once(
+        &self,
+        source: &dyn AccelerationSource,
+        tables: &[&cayenne::CayenneTableProvider],
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        if !matches!(self.cluster_role, Some(ClusterRole::Executor))
+            || self.cluster_partition_logs(source)
+            || source
+                .acceleration()
+                .is_none_or(|acceleration| acceleration.mode != Mode::FileCreate)
+        {
+            return Ok(());
+        }
+        let Some(native) = tables.first().and_then(|table| {
+            table
+                .catalog()
+                .as_any()
+                .downcast_ref::<cayenne::metastore::object_native::ObjectNativeCatalog>()
+        }) else {
+            return Ok(());
+        };
+        let name = source.name().to_string();
+        let once = Arc::clone(
+            self.recreated_shared_logs
+                .lock()
+                .entry(name.clone())
+                .or_default(),
+        );
+        once.get_or_try_init(|| async {
+            if !native
+                .writer_watch(&name)
+                .is_some_and(|writes| *writes.borrow())
+            {
+                return Ok(());
+            }
+            cayenne::PreparedOverwrite::recreate_empty(tables, native, &name)
+                .await
+                .map_err(|source| Box::new(source) as Box<dyn std::error::Error + Send + Sync>)?;
+            // The accelerator crate's own target is below the default log
+            // level; this line is for the operator.
+            tracing::info!(
+                target: "spiced::acceleration::cayenne",
+                "{}",
+                shared_log_recreated_message(&name)
+            );
+            Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
+        })
+        .await?;
+        Ok(())
     }
 
     pub(super) fn requested_log_shape(&self, source: &dyn AccelerationSource) -> LogShape {
@@ -204,6 +266,14 @@ fn assignment_value(expression: &Expr, partition: &Expr) -> Option<ScalarValue> 
     }
 }
 
+/// What the executor that writes a shared dataset log reports after its
+/// `mode: file_create` start recreated it.
+fn shared_log_recreated_message(dataset: &str) -> String {
+    format!(
+        "Dataset '{dataset}' (cayenne) was recreated empty for `mode: file_create` by this executor, which writes it, and reloads from its source; the other executors serve it empty until that reload commits. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+    )
+}
+
 fn assignment_refusal(dataset: &str, assignment: &Expr, partition: &Expr) -> String {
     format!(
         "Dataset '{dataset}' (cayenne) cannot load partition assignment '{assignment}' because it does not specify '{partition}'. Give the dataset the same `partition_by` on the scheduler and on every executor. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
@@ -214,6 +284,14 @@ fn assignment_refusal(dataset: &str, assignment: &Expr, partition: &Expr) -> Str
 mod tests {
     use super::*;
     use datafusion::prelude::{col, lit};
+
+    #[test]
+    fn shared_log_recreated_message_names_the_dataset_and_what_the_others_serve() {
+        assert_eq!(
+            shared_log_recreated_message("orders"),
+            "Dataset 'orders' (cayenne) was recreated empty for `mode: file_create` by this executor, which writes it, and reloads from its source; the other executors serve it empty until that reload commits. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+        );
+    }
 
     #[test]
     fn partition_assignment_refusal_names_the_dataset_and_fix() {

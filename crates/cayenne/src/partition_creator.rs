@@ -218,26 +218,16 @@ impl CayennePartitionCreator {
             return Ok(());
         }
         let once = { Arc::clone(self.recreated.lock().entry(values.to_vec()).or_default()) };
+        // The empty overwrite and the removal of the partition's load state are
+        // one record of its log, so a failure between them cannot leave its
+        // rows gone with a checkpoint that still marks them loaded.
         once.get_or_try_init(|| async {
-            let ctx = util::session_state::session_context();
-            let input = datafusion::datasource::memory::MemorySourceConfig::try_new_exec(
-                &[vec![]],
-                Arc::clone(&self.schema),
-                None,
-            )?;
-            let plan = datafusion::catalog::TableProvider::insert_into(
-                provider,
-                &ctx.state(),
-                input,
-                datafusion::logical_expr::dml::InsertOp::Overwrite,
+            crate::provider::PreparedOverwrite::recreate_empty(
+                &[provider],
+                native,
+                &provider.metadata().table_name,
             )
-            .await?;
-            datafusion::physical_plan::collect(plan, ctx.task_ctx()).await?;
-            native
-                .clear_table_sidecars(&provider.metadata().table_name)
-                .await
-                .map_err(|source| datafusion::error::DataFusionError::External(Box::new(source)))?;
-            Ok::<(), datafusion::error::DataFusionError>(())
+            .await
         })
         .await
         .boxed()

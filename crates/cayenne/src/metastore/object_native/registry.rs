@@ -1356,10 +1356,22 @@ impl ObjectNativeCatalog {
             .collect()
     }
 
-    /// Clear a recreated partition's source positions after its empty overwrite commits.
+    /// Commit `overwrites`, of tables on the log that holds `name` (a dataset,
+    /// or a partition's child table on a partition log), together with the
+    /// removal of every bookkeeping value kept for `name` (its load checkpoint,
+    /// append cursor and source positions), as one record of that log. For a
+    /// recreate: the replaced rows and the state that described them go
+    /// together, so no reader of the log, and no restart after a failure,
+    /// finds rows without their state or state without its rows.
     /// # Errors
-    /// Returns an error if this partition's writer cannot commit the reset.
-    pub async fn clear_table_sidecars(&self, name: &str) -> CatalogResult<()> {
+    /// Returns an error when `name` has no log here, an overwrite's table is on
+    /// another log, or the record is not accepted (on a log this instance does
+    /// not write, among others).
+    pub async fn commit_overwrites_clearing_sidecars(
+        &self,
+        name: &str,
+        overwrites: &[super::OverwriteCommit<'_>],
+    ) -> CatalogResult<()> {
         let domain = self
             .routes
             .read()
@@ -1369,13 +1381,18 @@ impl ObjectNativeCatalog {
             .ok_or_else(|| CatalogError::TableNotFound {
                 table_name: name.to_string(),
             })?;
-        let actions = domain
-            .positions_of(name)
+        if let Some(elsewhere) = overwrites
+            .iter()
+            .find(|overwrite| !Arc::ptr_eq(&self.for_table(overwrite.table_id), &domain))
+        {
+            return Err(invalid(format!(
+                "table '{}' is not on the log of '{name}', so its overwrite cannot commit with that log's bookkeeping",
+                elsewhere.table_id
+            )));
+        }
+        domain
+            .commit_overwrites_clearing_positions(name, overwrites)
             .await
-            .into_iter()
-            .map(|((source, partition), _)| position(&source, &partition, None))
-            .collect();
-        domain.commit_actions(actions).await
     }
 
     /// Whether the partition was assigned at this instance's first hold of the dataset.

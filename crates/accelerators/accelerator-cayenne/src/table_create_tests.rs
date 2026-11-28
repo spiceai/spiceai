@@ -1232,3 +1232,304 @@ async fn cluster_file_create_after_an_empty_startup_hold_recreates_the_first_ass
     );
     second.release_writer_leases().await;
 }
+
+/// A cluster dataset with no `partition_by`, whose acceleration is one shared
+/// dataset log, in `mode`, refreshed by `append`.
+fn shared_log_source(base: &Path, mode: Mode) -> TestAccelerationSource {
+    let mut source = placed_dataset(base, "cluster_orders", mode);
+    let mut acceleration = source.acceleration().expect("acceleration").clone();
+    acceleration.refresh_mode = Some(RefreshMode::Append);
+    source.set_acceleration(acceleration);
+    source
+}
+
+/// The load state the runtime keeps for `source` beside its rows: whether the
+/// dataset checkpoint marks it loaded, its append cursor, and the source
+/// positions of a change stream (Kafka offsets here).
+async fn load_state(
+    accelerator: &CayenneAccelerator,
+    source: &TestAccelerationSource,
+) -> (bool, Option<String>, Vec<(String, i32, i64)>) {
+    let sidecar = accelerator
+        .sidecar(source, OpenOption::OpenExisting)
+        .await
+        .expect("sidecar");
+    let cursor = sidecar
+        .blob_checkpoint_store(runtime_checkpoint_api::APPEND_CURSOR_TABLE)
+        .expect("append cursor store")
+        .get()
+        .await
+        .expect("append cursor")
+        .map(|cursor| cursor.data);
+    let offsets = sidecar
+        .kafka_checkpoint_store()
+        .expect("offsets store")
+        .get()
+        .await
+        .expect("offsets")
+        .map(|checkpoint| {
+            checkpoint
+                .offsets
+                .into_iter()
+                .map(|offset| (offset.topic, offset.partition, offset.offset))
+                .collect()
+        })
+        .unwrap_or_default();
+    (marked_loaded(accelerator, source).await, cursor, offsets)
+}
+
+/// Load ids `ids` into a shared dataset log and record the load state a runtime
+/// leaves beside it: the checkpoint, an append cursor and source positions.
+async fn load_with_state(
+    accelerator: &CayenneAccelerator,
+    source: &TestAccelerationSource,
+    table: &Arc<dyn TableProvider>,
+    ids: std::ops::Range<i64>,
+) {
+    load(accelerator, source, table, ids).await;
+    let sidecar = accelerator
+        .sidecar(source, OpenOption::CreateIfNotExists)
+        .await
+        .expect("sidecar");
+    sidecar
+        .blob_checkpoint_store(runtime_checkpoint_api::APPEND_CURSOR_TABLE)
+        .expect("append cursor store")
+        .upsert("appended-through-2")
+        .await
+        .expect("record the append cursor");
+    sidecar
+        .kafka_checkpoint_store()
+        .expect("offsets store")
+        .upsert(&runtime_checkpoint_api::kafka::KafkaCheckpoint {
+            consumer_group_id: "orders".to_string(),
+            topic: "orders".to_string(),
+            schema_json: String::new(),
+            offsets: vec![runtime_checkpoint_api::kafka::KafkaOffset {
+                topic: "orders".to_string(),
+                partition: 0,
+                offset: 7,
+            }],
+        })
+        .await
+        .expect("record the source positions");
+}
+
+fn writes(accelerator: &CayenneAccelerator, name: &str) -> Option<bool> {
+    accelerator
+        .native_catalog
+        .get()
+        .and_then(|catalog| catalog.writer_watch(name))
+        .map(|watch| *watch.borrow())
+}
+
+/// regression test: `mode: file_create` on the executor that writes a cluster
+/// dataset's one shared dataset log empties it and forgets its load state (the
+/// checkpoint, the append cursor and the source positions), so the reload
+/// starts from nothing: no row it had loaded survives to be appended again,
+/// and no state claims a load the rows do not hold.
+#[tokio::test]
+async fn cluster_file_create_on_the_writer_empties_a_shared_dataset_log_and_its_load_state() {
+    use runtime_component::ClusterRole;
+    let base = tempfile::tempdir().expect("directory");
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let source = shared_log_source(base.path(), Mode::File);
+    let first = cluster_accelerator(&store, ClusterRole::Executor, "shared-a").await;
+    let (_, table) = start_with(Arc::clone(&first), &source).await;
+    load_with_state(&first, &source, &table, 1..3).await;
+    assert_eq!(
+        load_state(&first, &source).await,
+        (
+            true,
+            Some("appended-through-2".to_string()),
+            vec![("orders".to_string(), 0, 7)]
+        )
+    );
+    first.release_writer_leases().await;
+    drop((table, first));
+
+    let recreate = shared_log_source(base.path(), Mode::FileCreate);
+    let second = cluster_accelerator(&store, ClusterRole::Executor, "shared-b").await;
+    let (_, table) = start_with(Arc::clone(&second), &recreate).await;
+    assert_eq!(writes(&second, "cluster_orders"), Some(true), "B writes it");
+    let rows = cluster_rows(&table).await;
+    let state = load_state(&second, &recreate).await;
+    eprintln!("after file_create on the writer: rows {rows:?}, load state {state:?}");
+    assert_eq!((rows, state), (vec![], (false, None, vec![])));
+
+    // The reload appends the source once.
+    load(&second, &recreate, &table, 1..3).await;
+    assert_eq!(cluster_rows(&table).await, vec![(1, 10), (2, 20)]);
+    second.release_writer_leases().await;
+}
+
+/// `mode: file_create` on an executor that does not write the shared dataset
+/// log changes nothing: the writer keeps serving and loading what it wrote.
+#[tokio::test]
+async fn cluster_file_create_on_a_replica_leaves_the_shared_dataset_log_alone() {
+    use runtime_component::ClusterRole;
+    let base = tempfile::tempdir().expect("directory");
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let source = shared_log_source(base.path(), Mode::File);
+    let writer = cluster_accelerator(&store, ClusterRole::Executor, "writer").await;
+    let (_, writer_table) = start_with(Arc::clone(&writer), &source).await;
+    load_with_state(&writer, &source, &writer_table, 1..3).await;
+
+    let recreate = shared_log_source(base.path(), Mode::FileCreate);
+    let replica = cluster_accelerator(&store, ClusterRole::Executor, "replica").await;
+    let (_, replica_table) = start_with(Arc::clone(&replica), &recreate).await;
+    assert_eq!(writes(&replica, "cluster_orders"), Some(false));
+    assert_eq!(cluster_rows(&replica_table).await, vec![(1, 10), (2, 20)]);
+    assert_eq!(cluster_rows(&writer_table).await, vec![(1, 10), (2, 20)]);
+    assert_eq!(
+        load_state(&writer, &source).await,
+        (
+            true,
+            Some("appended-through-2".to_string()),
+            vec![("orders".to_string(), 0, 7)]
+        )
+    );
+    writer.release_writer_leases().await;
+    replica.release_writer_leases().await;
+}
+
+/// What a replica serves across a writer's `mode: file_create` start: the
+/// emptied dataset with no load recorded from the recreate's commit, then the
+/// whole reload once it commits.
+#[tokio::test]
+async fn cluster_file_create_is_seen_by_a_replica_as_empty_until_the_reload_commits() {
+    use runtime_component::ClusterRole;
+    let base = tempfile::tempdir().expect("directory");
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let source = shared_log_source(base.path(), Mode::File);
+    let first = cluster_accelerator(&store, ClusterRole::Executor, "first").await;
+    let (_, table) = start_with(Arc::clone(&first), &source).await;
+    load_with_state(&first, &source, &table, 1..3).await;
+    first.release_writer_leases().await;
+    drop((table, first));
+
+    let recreate = shared_log_source(base.path(), Mode::FileCreate);
+    let writer = cluster_accelerator(&store, ClusterRole::Executor, "writer").await;
+    let (_, writer_table) = start_with(Arc::clone(&writer), &recreate).await;
+    let replica = cluster_accelerator(&store, ClusterRole::Executor, "replica").await;
+    let (_, replica_table) = start_with(Arc::clone(&replica), &recreate).await;
+    assert_eq!(writes(&replica, "cluster_orders"), Some(false));
+    assert_eq!(
+        (
+            cluster_rows(&replica_table).await,
+            load_state(&replica, &recreate).await
+        ),
+        (vec![], (false, None, vec![])),
+        "the replica serves the emptied dataset, with no load recorded"
+    );
+    load(&writer, &recreate, &writer_table, 1..4).await;
+    let reloaded = vec![(1, 10), (2, 20), (3, 30)];
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while cluster_rows(&replica_table).await != reloaded {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the replica serves the whole reload once it commits");
+    writer.release_writer_leases().await;
+    replica.release_writer_leases().await;
+}
+
+/// The empty overwrite and the cleared load state are one record: when that
+/// record fails to publish, the dataset keeps both its rows and the state
+/// that describes them, and never one without the other.
+#[tokio::test]
+async fn cluster_file_create_whose_recreate_fails_keeps_rows_and_state_together() {
+    use object_store_sim::{Op, fault::Fault, fault::FaultStore};
+    use runtime_component::ClusterRole;
+    let base = tempfile::tempdir().expect("directory");
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let source = shared_log_source(base.path(), Mode::File);
+    let first = cluster_accelerator(&store, ClusterRole::Executor, "first").await;
+    let (_, table) = start_with(Arc::clone(&first), &source).await;
+    load_with_state(&first, &source, &table, 1..3).await;
+    first.release_writer_leases().await;
+    drop((table, first));
+
+    let faults = Arc::new(FaultStore::new(Arc::clone(&store)));
+    let recreate = shared_log_source(base.path(), Mode::FileCreate);
+    let failing = cluster_accelerator(
+        &(Arc::clone(&faults) as Arc<dyn ObjectStore>),
+        ClusterRole::Executor,
+        "failing",
+    )
+    .await;
+    assert_eq!(
+        writes(&failing, "cluster_orders"),
+        Some(true),
+        "the executor writes the dataset before its recreate"
+    );
+    // From here, every write of the dataset's head that names the append
+    // cursor fails (the head carries the record that removes it), however
+    // often the log retries.
+    let key = format!(
+        "{}/cluster_orders",
+        runtime_checkpoint_api::APPEND_CURSOR_TABLE
+    );
+    for _ in 0..64 {
+        let key = key.clone();
+        faults.arm_put(
+            Op::Cas,
+            move |_, payload| {
+                let bytes: Vec<u8> = payload.iter().flat_map(|chunk| chunk.to_vec()).collect();
+                bytes
+                    .windows(key.len())
+                    .any(|window| window == key.as_bytes())
+            },
+            Fault::Fail,
+        );
+    }
+    let started = async {
+        let registry = Arc::new(AcceleratorEngineRegistry::new());
+        registry
+            .register_accelerator_engine(
+                Engine::Cayenne,
+                Arc::clone(&failing) as Arc<dyn DataAccelerator>,
+            )
+            .await;
+        failing.init(&recreate).await.expect("init");
+        let acceleration = recreate.acceleration().expect("acceleration").clone();
+        registry
+            .create_accelerator_table(
+                TableReference::bare("cluster_orders"),
+                schema(),
+                None,
+                &acceleration,
+                recreate.secrets(),
+                Some(&recreate),
+                Arc::new(SessionContext::new()),
+            )
+            .await
+    }
+    .await;
+    let error = started
+        .as_ref()
+        .map(|_| ())
+        .expect_err("the recreate fails with its record")
+        .to_string();
+    eprintln!("recreate with its record failing: {error}");
+    failing.release_writer_leases().await;
+    drop((started, failing));
+
+    let after = cluster_accelerator(&store, ClusterRole::Executor, "after").await;
+    let (_, table) = start_with(Arc::clone(&after), &source).await;
+    let rows = cluster_rows(&table).await;
+    let state = load_state(&after, &source).await;
+    eprintln!("after the failed recreate: rows {rows:?}, load state {state:?}");
+    assert!(
+        (rows.is_empty() && state == (false, None, vec![]))
+            || (rows == vec![(1, 10), (2, 20)]
+                && state
+                    == (
+                        true,
+                        Some("appended-through-2".to_string()),
+                        vec![("orders".to_string(), 0, 7)]
+                    )),
+        "rows and load state agree: {rows:?} {state:?}"
+    );
+    after.release_writer_leases().await;
+}

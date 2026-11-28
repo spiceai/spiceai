@@ -4089,10 +4089,9 @@ impl DataFusion {
             Arc::downgrade(&owner),
         );
         let registry = self.accelerator_engine_registry();
-        let scheduler = matches!(
-            self.cluster_config.effective_role(),
-            Some(crate::config::ClusterRole::Scheduler)
-        );
+        let role = self.cluster_config.effective_role();
+        let scheduler = matches!(role, Some(crate::config::ClusterRole::Scheduler));
+        let executor = matches!(role, Some(crate::config::ClusterRole::Executor));
         let initialized = permit
             .construct(&self.io_runtime, async move {
                 let status = accelerator.init(dataset.as_ref()).await.map_err(|source| {
@@ -4102,12 +4101,22 @@ impl DataFusion {
                 // checkpoint and append cursor describe the table it replaced: left in
                 // place, a full refresh finds the checkpoint and skips the initial load,
                 // and the dataset serves no rows. A snapshot it bootstrapped from carries
-                // its own state, so that is kept.
+                // its own state, so that is kept. A cluster executor's acceleration that
+                // other executors share is recreated by the engine instead, which empties
+                // it and clears that state in one commit when this executor writes it:
+                // cleared here, apart from the rows, the state would say the rows it
+                // keeps were never loaded, and a reload would load them again.
                 if dataset.acceleration.as_ref().is_some_and(|acceleration| {
                     acceleration.mode == crate::component::dataset::acceleration::Mode::FileCreate
                 }) && matches!(status, BootstrapStatus::None)
                     && !scheduler
                     && !accelerator.partitions_on_executor(dataset.as_ref())
+                    && !(executor
+                        && accelerator
+                            .shared_location_id(dataset.as_ref())
+                            .await
+                            .map_err(DataFusionError::External)?
+                            .is_some())
                     && accelerator
                         .writer_role(dataset.as_ref())
                         .await

@@ -99,6 +99,47 @@ impl Domain {
         }
         self.inner.take().await.commit(batch).await
     }
+
+    /// [`Self::commit_overwrites`], with the removal of every bookkeeping value
+    /// kept for `dataset` (`<store>/<dataset>`: its load checkpoint, append
+    /// cursor and source positions) in the same record, committed now even
+    /// inside a deferred scope. A reader of the log sees the old rows with the
+    /// state that describes them, or the new rows with none of it, and never
+    /// one without the other.
+    pub(super) async fn commit_overwrites_clearing_positions(
+        &self,
+        dataset: &str,
+        overwrites: &[OverwriteCommit<'_>],
+    ) -> CatalogResult<()> {
+        let mut batch = Vec::new();
+        for overwrite in overwrites {
+            batch.extend(overwrite_actions(overwrite)?);
+        }
+        let mut inner = self.inner.take().await;
+        // Read under the same hold as the commit, so no value recorded between
+        // the read and the commit survives it.
+        batch.extend(
+            inner
+                .reader
+                .state
+                .positions
+                .keys()
+                .filter(|(source, _)| {
+                    source
+                        .split_once('/')
+                        .is_some_and(|(_, named)| named == dataset)
+                })
+                .map(|(source, partition)| super::position(source, partition, None)),
+        );
+        if batch.is_empty() {
+            return Ok(());
+        }
+        inner.commit(batch).await?;
+        match overwrites.first() {
+            Some(overwrite) => inner.flush_table(overwrite.table_id).await,
+            None => inner.flush().await,
+        }
+    }
 }
 
 #[async_trait]

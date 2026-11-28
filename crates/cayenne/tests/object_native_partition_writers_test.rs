@@ -1814,3 +1814,73 @@ async fn two_instances_creating_a_fresh_location_at_once_both_open_it() {
             .expect("B serves the dataset A created");
     }
 }
+
+/// A recreate (`mode: file_create`) empties a partition and removes its load
+/// state (here its source position) in one record of its log: one accepted
+/// write of the head, after which its writer and every reader of the location
+/// serve neither the old rows nor the old position, while the other partition
+/// keeps both. An overwrite of a table on another log is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_recreate_empties_a_partition_and_its_load_state_in_one_record() {
+    for local in [false, true] {
+        let location = Location::new(local);
+        let a = Instance::start(&location, "a", LONG_LEASE).await;
+        a.create(&[EAST, WEST]).await;
+        a.commit(EAST, &[1, 2], Some("lsn-east"))
+            .await
+            .expect("A writes east");
+        a.commit(WEST, &[3], Some("lsn-west"))
+            .await
+            .expect("A writes west");
+        let east_id = a.child(EAST).await;
+        let west_id = a.child(WEST).await;
+        let snapshot = uuid::Uuid::now_v7().to_string();
+        let refused = a
+            .catalog
+            .commit_overwrites_clearing_sidecars(
+                &child_name(EAST),
+                &[OverwriteCommit {
+                    table_id: &west_id,
+                    new_snapshot_id: &snapshot,
+                    inlined: None,
+                    delete_files: &[],
+                    files: Some(&[]),
+                }],
+            )
+            .await
+            .expect_err("west's table is on another log")
+            .to_string();
+        assert!(refused.contains("is not on the log of"), "{refused}");
+
+        let head = location.partition_log(EAST).await.join("head");
+        let before = a.head_writes(&head);
+        a.catalog
+            .commit_overwrites_clearing_sidecars(
+                &child_name(EAST),
+                &[OverwriteCommit {
+                    table_id: &east_id,
+                    new_snapshot_id: &snapshot,
+                    inlined: None,
+                    delete_files: &[],
+                    files: Some(&[]),
+                }],
+            )
+            .await
+            .expect("recreate east");
+        let after = a.head_writes(&head);
+        assert_eq!(
+            (after.0 - before.0, after.1 - before.1),
+            (1, 0),
+            "local={local}: one accepted write of east's head"
+        );
+        let committed = location.committed().await;
+        for catalog in [&a.catalog, &committed] {
+            assert_eq!(served(catalog, EAST).await, (vec![], None), "local={local}");
+            assert_eq!(
+                served(catalog, WEST).await,
+                (vec![3], Some("lsn-west".to_string())),
+                "local={local}"
+            );
+        }
+    }
+}
