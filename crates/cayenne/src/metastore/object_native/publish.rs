@@ -303,14 +303,18 @@ impl Inner {
             }
         }
         self.revision += 1;
+        // Applied to a copy, so the state published for reads holds either
+        // none of the registrations or all of them.
+        let mut reader = state_reader::DatasetStateReader::clone(&self.reader);
+        let mut followed = Vec::with_capacity(taken.len());
         for (commit, records) in taken {
             for record in &records {
-                self.reader
-                    .apply(record)
-                    .map_err(|error| error.to_string())?;
+                reader.apply(record).map_err(|error| error.to_string())?;
             }
-            self.since_floor.push((commit, records));
+            followed.push((commit, records));
         }
+        self.reader = std::sync::Arc::new(reader);
+        self.since_floor.extend(followed);
         Ok(Some(head))
     }
 
@@ -416,7 +420,7 @@ impl Inner {
             actions: vec![action],
         };
         self.revision += 1;
-        self.reader.apply(&record).map_err(invalid)?;
+        self.apply_record(&record, true).map_err(invalid)?;
         self.publish_buffers(vec![Pending {
             tables: std::collections::BTreeSet::new(),
             actions: record.actions,

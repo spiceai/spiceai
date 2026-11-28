@@ -6,7 +6,7 @@
 use cayenne_metastore_actions::{DatasetState, Kind, Record};
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct GroupingIndex {
     names: BTreeMap<String, BTreeSet<String>>,
     table_names: BTreeMap<String, String>,
