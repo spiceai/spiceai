@@ -8,6 +8,7 @@ import importlib.util
 import os
 import re
 import subprocess
+import sys
 import unittest
 from pathlib import Path
 
@@ -19,6 +20,9 @@ UPLOAD = ROOT / ".github" / "workflows" / "codeql-upload.yml"
 def _load(name):
     spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name(f"{name}.py"))
     module = importlib.util.module_from_spec(spec)
+    # Register before executing: on Python 3.11, @dataclass looks the class's
+    # module up in sys.modules and fails while it is not there yet.
+    sys.modules[name] = module
     spec.loader.exec_module(module)
     return module
 
