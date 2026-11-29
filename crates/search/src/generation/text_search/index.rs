@@ -295,9 +295,9 @@ pub struct FullTextDatabaseIndex {
     /// A single [`tantivy::IndexWriter`] stages every pending operation together,
     /// so a commit cannot be scoped to one caller's documents: committing inside a
     /// deferred window would publish a partially-written refresh, and rolling the
-    /// window back would discard the stream's documents staged alongside it. Deferral is
-    /// therefore disabled outright for a stream-attached index — correctness over the
-    /// one-commit-per-refresh optimization.
+    /// window back would discard the stream's documents staged alongside it. A
+    /// stream-attached index therefore defers only the windows its stream cannot write
+    /// during (see `on_write_start`).
     stream_attached: Arc<AtomicBool>,
 }
 
@@ -377,21 +377,20 @@ impl Index for FullTextDatabaseIndex {
     }
 
     async fn on_write_start(&self, window: WriteWindow) -> Result<(), DataFusionError> {
-        // A stream-attached index never defers: its change/append stream calls
-        // `compute_index` outside this lifecycle, and the shared writer cannot commit one
-        // caller's documents without also publishing (or, on rollback, discarding) the other's.
+        // A stream-attached index never defers an `Append` window: its change/append stream
+        // calls `compute_index` outside this lifecycle, and the shared writer cannot commit
+        // one caller's documents without also publishing (or, on rollback, discarding) the
+        // other's.
         //
-        // That also rules out the `ReplaceAll` clear below, whose atomicity depends on the
-        // deferred window: an immediately-committed clear would publish an empty index for the
-        // length of the refresh, and would discard stream documents staged alongside it.
-        // A stream-attached index is told about deletions explicitly by its stream, so it does
-        // not depend on the replace-window clear to drop rows the source removed.
-        //
-        // A `Rebuild` window is the exception: it runs before any stream attaches, so nothing
-        // else stages into the writer while it is open. Deferring it is what keeps a replay
-        // that fails part-way from committing a partial index that `requires_rebuild` would
-        // then report as complete.
-        if self.stream_attached.load(Ordering::Acquire) && window != WriteWindow::Rebuild {
+        // `ReplaceAll` and `Rebuild` windows defer even for a stream-attached index, because
+        // its stream writes nothing while they are open: a `Rebuild` window runs before the
+        // stream attaches, and a `ReplaceAll` window (a rebuild after the source lost the
+        // history that explains the acceleration, or a partition reload) runs from the change
+        // ingress while it does not read the source. A `ReplaceAll` window must clear the
+        // index: the source dropped some of its rows without sending their deletes. A caller
+        // that opened a `ReplaceAll` window while the stream writes would publish or discard
+        // the stream's documents with the window.
+        if self.stream_attached.load(Ordering::Acquire) && window == WriteWindow::Append {
             return Ok(());
         }
 
@@ -1344,8 +1343,8 @@ mod tests {
         );
     }
 
-    /// A stream-attached index commits every write as it arrives, except inside a rebuild
-    /// window: a startup replay that fails part-way must leave a file-backed index empty, so
+    /// A stream-attached index commits every write as it arrives, except inside a `Rebuild`
+    /// or `ReplaceAll` window: a startup replay that fails part-way must leave a file-backed index empty, so
     /// the next startup still sees it needs a rebuild instead of trusting a partial one.
     #[tokio::test]
     async fn a_failed_rebuild_of_a_stream_attached_index_commits_nothing() {
@@ -2618,10 +2617,10 @@ mod tests {
     }
 
     /// A stream-attached index shares one tantivy writer with the sink write path, so it
-    /// must never defer: a window commit would publish a partial refresh, and a window
-    /// rollback would discard the stream's documents.
+    /// must not defer an `Append` window: a window commit would publish a partial refresh,
+    /// and a window rollback would discard the stream's documents.
     #[tokio::test]
-    async fn test_stream_attached_index_never_defers_commits() {
+    async fn test_stream_attached_index_does_not_defer_an_append_window() {
         let index = FullTextDatabaseIndex::try_new(
             create_test_table(),
             vec!["content".to_string()],
@@ -2674,14 +2673,82 @@ mod tests {
         );
     }
 
+    /// A rebuild after the source lost history replaces the table in a `ReplaceAll` window.
+    /// The source never sent the deletes for the rows it dropped, so a stream-attached index
+    /// must clear itself for that window too, and publish the clear with the repopulation.
+    #[tokio::test]
+    async fn a_stream_attached_index_drops_the_rows_a_replace_all_window_leaves_out() {
+        let index = FullTextDatabaseIndex::try_new(
+            create_test_table(),
+            vec!["content".to_string()],
+            Some(vec!["id".to_string()]),
+            None,
+            &["content".to_string()],
+            true,
+        )
+        .expect("Failed to create FullTextDatabaseIndex");
+        index
+            .compute_index(vec![
+                record_batch!(
+                    ("id", Int32, [1, 2, 3]),
+                    ("content", Utf8, ["apple", "condor", "cherry"])
+                )
+                .expect("Failed to create test batch"),
+            ])
+            .await
+            .expect("compute_index failed");
+
+        index
+            .on_write_start(WriteWindow::ReplaceAll)
+            .await
+            .expect("on_write_start failed");
+        index
+            .compute_index(vec![
+                record_batch!(
+                    ("id", Int32, [1, 3]),
+                    ("content", Utf8, ["apple", "cherry"])
+                )
+                .expect("Failed to create test batch"),
+            ])
+            .await
+            .expect("compute_index failed");
+        let search_index = index
+            .full_text_search_field_index("content")
+            .expect("Failed to create FullTextSearchFieldIndex");
+        let mid_window = search_and_format(&search_index, "condor").await;
+        assert!(
+            mid_window.contains("condor"),
+            "the clear is published with the repopulation, not before it, got:\n{mid_window}"
+        );
+
+        index
+            .on_write_complete()
+            .await
+            .expect("on_write_complete failed");
+
+        let search_index = index
+            .full_text_search_field_index("content")
+            .expect("Failed to create FullTextSearchFieldIndex");
+        let dropped = search_and_format(&search_index, "condor").await;
+        assert!(
+            !dropped.contains("condor"),
+            "a row the replace left out must leave the index, got:\n{dropped}"
+        );
+        let kept = search_and_format(&search_index, "cherry").await;
+        assert!(
+            kept.contains("cherry"),
+            "the replaced rows stay, got:\n{kept}"
+        );
+    }
+
     /// A warm full-text tier can be registered inside a
     /// [`CompoundSearchIndex`](crate::index::compound::CompoundSearchIndex) rather than
     /// directly, with writes routed to it via [`SearchIndex::write`]. Once that tier is built
-    /// stream-attached, it must stop deferring commits regardless of whether writes reach it
+    /// stream-attached, it must not defer an `Append` window, whether writes reach it
     /// directly or through the compound, or a failed write window discards the change
     /// stream's documents for good.
     #[tokio::test]
-    async fn test_stream_attached_compound_primary_never_defers_commits() {
+    async fn test_stream_attached_compound_primary_does_not_defer_an_append_window() {
         use crate::index::compound::{CompoundReadMode, CompoundSearchIndex};
 
         let new_tier = |stream_attached: bool| {
