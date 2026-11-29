@@ -3859,13 +3859,13 @@ mod tests {
         fn parameters(&self) -> Option<Value> {
             Some(json!({ "type": "object", "properties": {} }))
         }
+        fn access(&self) -> ::tools::ToolAccess {
+            ::tools::ToolAccess::ReadOnly
+        }
         async fn as_mcp_proxy(&self) -> Option<&dyn McpProxy> {
             Some(self)
         }
-        async fn call(
-            &self,
-            _arg: &str,
-        ) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
+        async fn run(&self, _arg: &str) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
             Ok(json!({ "ok": true }))
         }
     }
