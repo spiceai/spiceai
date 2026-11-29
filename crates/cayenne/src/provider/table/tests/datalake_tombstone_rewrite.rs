@@ -29,8 +29,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 const REMOVAL_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[tokio::test]
-async fn deletion_vector_load_across_a_tombstone_rewriting_promotion_reads_the_rewritten_vectors()
-{
+async fn deletion_vector_load_across_a_tombstone_rewriting_promotion_reads_the_rewritten_vectors() {
     let ctx = SessionContext::new();
     let temp_dir = tempfile::tempdir().expect("temp dir created");
     let metadata_dir = temp_dir.path().join("metadata");
@@ -95,7 +94,11 @@ async fn deletion_vector_load_across_a_tombstone_rewriting_promotion_reads_the_r
     // warm row, which the next promotion applies.
     let ids: Vec<i64> = (0..10).collect();
     let values: Vec<i64> = ids.iter().map(|id| id * 2).collect();
-    insert_batch(&provider, id_value_batch(Arc::clone(&schema), &ids, &values)).await;
+    insert_batch(
+        &provider,
+        id_value_batch(Arc::clone(&schema), &ids, &values),
+    )
+    .await;
     assert!(
         provider
             .promote_warm_to_cold()
@@ -106,7 +109,11 @@ async fn deletion_vector_load_across_a_tombstone_rewriting_promotion_reads_the_r
     delete(5).await;
     let ids: Vec<i64> = (10..20).collect();
     let values: Vec<i64> = ids.iter().map(|id| id * 2).collect();
-    insert_batch(&provider, id_value_batch(Arc::clone(&schema), &ids, &values)).await;
+    insert_batch(
+        &provider,
+        id_value_batch(Arc::clone(&schema), &ids, &values),
+    )
+    .await;
     delete(15).await;
 
     let replaced: Vec<String> = catalog
@@ -177,9 +184,7 @@ async fn deletion_vector_load_across_a_tombstone_rewriting_promotion_reads_the_r
         .map(|file| (file.path, file.delete_count))
         .collect();
     assert!(
-        rewritten.len() == 1
-            && rewritten[0].1 == 1
-            && !replaced.contains(&rewritten[0].0),
+        rewritten.len() == 1 && rewritten[0].1 == 1 && !replaced.contains(&rewritten[0].0),
         "precondition: the promotion rewrote the one tombstone it keeps (id 5) into a new \
          vector, got {rewritten:?}"
     );

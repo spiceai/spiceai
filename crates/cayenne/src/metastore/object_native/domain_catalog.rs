@@ -915,8 +915,12 @@ impl MetadataCatalog for Domain {
                         file.table_id
                     )));
                 }
-                let removed: Vec<String> =
-                    inner.table(table_id)?.delete_files.keys().cloned().collect();
+                let removed: Vec<String> = inner
+                    .table(table_id)?
+                    .delete_files
+                    .keys()
+                    .cloned()
+                    .collect();
                 let mut batch = actions::overwrite_clear_retaining(
                     table_id,
                     new_snapshot_id,
