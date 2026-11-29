@@ -24,7 +24,8 @@ use super::{
 };
 use crate::{
     catalog::{
-        CatalogError, CatalogResult, MemTierDurableCommit, MetadataCatalog, SnapshotSequenceCommit,
+        CatalogError, CatalogResult, ColdTombstoneKeep, MemTierDurableCommit, MetadataCatalog,
+        SnapshotSequenceCommit,
     },
     metadata::{
         ColdTierFile, CreateTableOptions, DeleteFile, IndexRunRecord, InlinedData,
@@ -874,7 +875,7 @@ impl MetadataCatalog for Domain {
         table_id: &str,
         new_snapshot_id: &str,
         cold_files: &[ColdTierFile],
-        retain_tombstones_above: Option<i64>,
+        keep: ColdTombstoneKeep<'_>,
     ) -> CatalogResult<()> {
         validate_uuid("table_id", table_id)?;
         validate_uuid("new_snapshot_id", new_snapshot_id)?;
@@ -885,14 +886,14 @@ impl MetadataCatalog for Domain {
                 inner.blob(bloom).await?;
             }
         }
-        let mut batch = match retain_tombstones_above {
-            None => actions::overwrite_clear(table_id, new_snapshot_id),
+        // The vectors are listed from the state this writer holds, which the
+        // commit is conditioned on, so none committed since can be missed.
+        let mut batch = match keep {
+            ColdTombstoneKeep::Nothing => actions::overwrite_clear(table_id, new_snapshot_id),
             // Keep the key-based deletion vectors above the cutoff, which may still
             // hide superseded rows of the carried-forward datalake files; every
-            // position-based one names a warm file this clear retires. The vectors
-            // are listed from the state this writer holds, which the commit is
-            // conditioned on, so none committed since can be missed.
-            Some(cutoff) => {
+            // position-based one names a warm file this clear retires.
+            ColdTombstoneKeep::Above(cutoff) => {
                 let removed: Vec<String> = inner
                     .table(table_id)?
                     .delete_files
@@ -901,6 +902,34 @@ impl MetadataCatalog for Domain {
                     .map(|dv| dv.id.clone())
                     .collect();
                 actions::overwrite_clear_retaining(table_id, new_snapshot_id, &removed, cutoff)
+            }
+            // The kept tombstones arrive rewritten in `delete_files`, so every
+            // existing vector goes and the rewritten ones are registered after it.
+            ColdTombstoneKeep::Rewritten {
+                delete_files,
+                insert_records_above,
+            } => {
+                if let Some(file) = delete_files.iter().find(|file| file.table_id != table_id) {
+                    return Err(invalid(format!(
+                        "Delete-file table_id '{}' does not match datalake promotion table_id '{table_id}'",
+                        file.table_id
+                    )));
+                }
+                let removed: Vec<String> = inner
+                    .table(table_id)?
+                    .delete_files
+                    .keys()
+                    .cloned()
+                    .collect();
+                let mut batch = actions::overwrite_clear_retaining(
+                    table_id,
+                    new_snapshot_id,
+                    &removed,
+                    insert_records_above,
+                );
+                let (_, added) = inner.delete_batch_after_removal(delete_files, &removed)?;
+                batch.extend(added);
+                batch
             }
         };
         batch.push(actions::add_cold(ObjRef::of, table_id, cold_files));
