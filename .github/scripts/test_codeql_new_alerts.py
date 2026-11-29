@@ -512,6 +512,20 @@ class GateTest(unittest.TestCase):
             with self.subTest(**overrides), self.assertRaisesRegex(gate.GateError, message):
                 self.run_gate(FakeGitHub(), **overrides)
 
+    def test_main_records_a_verdict_only_on_a_pass(self):
+        from unittest import mock
+
+        args = ["gate", "--repository", REPO, "--run-id", "1", "--queue-sha", QUEUE, "--base-sha", BASE,
+                "--base-ref", "refs/heads/trunk"]
+        for code, expected in ((gate.EXIT_PASS, "pass"), (gate.EXIT_BLOCKED, None), (gate.EXIT_UNDECIDED, None)):
+            with self.subTest(code=code), tempfile.TemporaryDirectory() as tmp:
+                verdict = Path(tmp) / "verdict"
+                with mock.patch.dict("os.environ", {"GITHUB_TOKEN": "t"}), mock.patch.object(
+                    gate, "run_gate", return_value=code
+                ):
+                    self.assertEqual(gate.main([*args, "--verdict-file", str(verdict)]), code)
+                self.assertEqual(verdict.read_text() if verdict.exists() else None, expected)
+
     def test_main_without_a_token_fails_closed(self):
         completed = subprocess.run(
             [sys.executable, "-I", str(SCRIPT), "gate", "--repository", REPO, "--run-id", "1",

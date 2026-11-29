@@ -61,7 +61,9 @@
 # `gate` reads GITHUB_TOKEN (`actions: read`, `contents: read`), and optionally
 # GITHUB_API_URL and GITHUB_STEP_SUMMARY. Exit status: 0 no new blocking
 # results, 1 new blocking results or a changed gate workflow, 2 the comparison
-# could not be made. Standard library only.
+# could not be made. On a pass, `--verdict-file` receives `pass`; the workflow
+# requires it, so a file that merely runs and exits 0 does not pass the gate.
+# Standard library only.
 """Fail a merge-queue batch whose CodeQL SARIF has new results at the merge-protection thresholds."""
 
 from __future__ import annotations
@@ -682,6 +684,7 @@ def main(argv: list[str] | None = None) -> int:
     gate.add_argument("--base-ref", required=True)
     gate.add_argument("--artifact", default=DEFAULT_ARTIFACT)
     gate.add_argument("--max-ancestors", type=int, default=DEFAULT_MAX_ANCESTORS)
+    gate.add_argument("--verdict-file", help="written with 'pass' when the gate passes, and only then")
 
     compare = commands.add_parser("compare", help="Compare two local SARIF files.")
     compare.add_argument("head")
@@ -692,7 +695,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "compare":
             return compare_files(args.head, args.base)
         github = GitHub(os.environ.get("GITHUB_TOKEN", ""), os.environ.get("GITHUB_API_URL") or DEFAULT_API_URL)
-        return run_gate(
+        code = run_gate(
             github,
             args.repository,
             args.run_id,
@@ -703,6 +706,10 @@ def main(argv: list[str] | None = None) -> int:
             max_ancestors=args.max_ancestors,
             summary_path=os.environ.get("GITHUB_STEP_SUMMARY"),
         )
+        if code == EXIT_PASS and args.verdict_file:
+            with open(args.verdict_file, "w", encoding="utf-8") as handle:
+                handle.write("pass")
+        return code
     except GateError as error:
         print(f"::error::{one_line(error, limit=2000)}")
         return EXIT_UNDECIDED

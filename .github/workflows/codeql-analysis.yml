@@ -257,21 +257,30 @@ jobs:
           set -euo pipefail
           mkdir -p "${RUNNER_TEMP}/codeql-gate"
           script="${RUNNER_TEMP}/codeql-gate/codeql_new_alerts.py"
-          # Anything but a 200 with a body fails: `--fail` lets a 3xx through,
-          # and an empty script would run and exit 0. The full ref keeps a tag
-          # named like the branch from being read instead.
-          status="$(printf 'header = "Authorization: Bearer %s"\n' "${GH_TOKEN}" |
+          fail() {
+            echo "::error::Could not download .github/scripts/codeql_new_alerts.py from '${DEFAULT_BRANCH}' ($1), so the gate cannot run and fails closed. Re-run this job."
+            exit 1
+          }
+          # curl's exit status decides first: a body cut short still prints
+          # 200, and a cut-off script can be valid Python that exits 0. Then
+          # anything but a 200 with a body fails, since `--fail` lets a 3xx
+          # through. The full ref keeps a tag named like the branch from
+          # being read instead.
+          if ! status="$(printf 'header = "Authorization: Bearer %s"\n' "${GH_TOKEN}" |
             curl --config - --fail --silent --show-error --retry 3 --write-out '%{http_code}' \
               -H "Accept: application/vnd.github.raw+json" \
               -H "X-GitHub-Api-Version: 2022-11-28" \
               -o "${script}" \
-              "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/contents/.github/scripts/codeql_new_alerts.py?ref=refs/heads/${DEFAULT_BRANCH}")" \
-            || status="${status:-000}"
+              "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/contents/.github/scripts/codeql_new_alerts.py?ref=refs/heads/${DEFAULT_BRANCH}")"; then
+            fail "curl failed${status:+ after HTTP ${status}}"
+          fi
           if [[ "${status}" != 200 || ! -s "${script}" ]]; then
-            echo "::error::Could not download .github/scripts/codeql_new_alerts.py from '${DEFAULT_BRANCH}' (HTTP ${status}), so the gate cannot run and fails closed. Re-run this job."
-            exit 1
+            fail "HTTP ${status}"
           fi
 
+      # A pass is the script writing `pass` to the verdict file, not an exit
+      # status of 0: anything else that runs as Python and exits 0, such as a
+      # file the download did not fully deliver, records no verdict.
       - name: Fail on new CodeQL results at the merge-protection thresholds
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -279,9 +288,17 @@ jobs:
           BASE_SHA: ${{ github.event.merge_group.base_sha }}
           BASE_REF: ${{ github.event.merge_group.base_ref }}
         run: |
+          set -euo pipefail
+          verdict="${RUNNER_TEMP}/codeql-gate/verdict"
+          rm -f "${verdict}"
           python3 -I "${RUNNER_TEMP}/codeql-gate/codeql_new_alerts.py" gate \
             --repository "${GITHUB_REPOSITORY}" \
             --run-id "${GITHUB_RUN_ID}" \
             --queue-sha "${QUEUE_SHA}" \
             --base-sha "${BASE_SHA}" \
-            --base-ref "${BASE_REF}"
+            --base-ref "${BASE_REF}" \
+            --verdict-file "${verdict}"
+          if [[ ! -f "${verdict}" || "$(<"${verdict}")" != pass ]]; then
+            echo "::error::The gate script exited 0 without recording a pass, so the gate fails closed. Re-run this job."
+            exit 1
+          fi
