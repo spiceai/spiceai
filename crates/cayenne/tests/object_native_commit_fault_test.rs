@@ -1222,6 +1222,8 @@ mod data_path {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
         let swept = swept.expect("the orphan sweep runs once the outcome is resolved");
+        // What it retired, the retirement sweep deletes.
+        placed.table.reclaim_retired_snapshots_now().await;
         let table_id = placed.table.table_id().to_string();
         let data_prefix = placed
             .data_url
@@ -1251,8 +1253,8 @@ mod data_path {
             .collect();
         assert_eq!(
             stored, named,
-            "nth={nth} landed={landed}: after the orphan sweep the stored data files are the named ones (it deleted {:?})",
-            swept.deleted
+            "nth={nth} landed={landed}: after the orphan sweep the stored data files are the named ones (it retired {:?})",
+            swept.retired
         );
         assert_eq!(
             keyed_totals(&placed.ctx, "events").await,
@@ -1431,26 +1433,20 @@ mod data_path {
     #[tokio::test]
     async fn a_keyed_upsert_whose_commit_landed_unconfirmed_serves_what_the_store_holds_after_a_background_reopen()
      {
-        let mut fired = 0;
-        for nth in 1..=4 {
-            fired += usize::from(keyed_upsert_after_a_background_reopen(nth, true).await);
-        }
+        // The upsert commits once: its scans of the table commit nothing.
         assert!(
-            fired >= 2,
-            "the upsert's commits lost their responses ({fired} fired)"
+            keyed_upsert_after_a_background_reopen(1, true).await,
+            "the upsert's commit lost its response"
         );
     }
 
     #[tokio::test]
     async fn a_keyed_upsert_whose_commit_did_not_land_serves_what_the_store_holds_after_a_background_reopen()
      {
-        let mut fired = 0;
-        for nth in 1..=4 {
-            fired += usize::from(keyed_upsert_after_a_background_reopen(nth, false).await);
-        }
+        // The upsert commits once: its scans of the table commit nothing.
         assert!(
-            fired >= 2,
-            "the upsert's commits failed unconfirmed ({fired} fired)"
+            keyed_upsert_after_a_background_reopen(1, false).await,
+            "the upsert's commit failed unconfirmed"
         );
     }
 
