@@ -45170,13 +45170,18 @@ impl CayenneTableProvider {
 
     /// Read the files of `delete_files`, delete-file rows just read from the catalog.
     ///
-    /// On a table with no primary key, the file of a position deletion vector is
-    /// removed once the commit that replaced or cleared its row lands, which another
-    /// provider of the same table can do between this load's catalog read and its
-    /// file reads. When a read fails and the table's rows are no longer the ones it
-    /// read, it reads again against the rows the catalog holds now: a replacing
-    /// vector holds every position of the one it replaced. A read that fails
-    /// against rows that are still current returns its error.
+    /// The file of a deletion vector is removed once the commit that replaced or
+    /// cleared its row lands, which a commit of this or another provider of the
+    /// same table can do between this load's catalog read and its file reads: on
+    /// a table with no primary key, a replacing position vector; on a datalake
+    /// table, a promotion that rewrites the key tombstones it keeps into new
+    /// vectors. When a read fails and the table's rows are no longer the ones it
+    /// read, or a key vector's file is missing and its row is no longer current,
+    /// it reads again against the rows the catalog holds now: the replacing
+    /// vectors hold every delete of the ones they replaced that can still hide a
+    /// row. A read that fails against rows that are still current returns its
+    /// error, and a key vector missing while its row is still current is returned
+    /// for the caller to reconcile.
     async fn read_deletion_vectors_of_current_rows(
         catalog: &dyn MetadataCatalog,
         table_id: &str,
@@ -45192,10 +45197,14 @@ impl CayenneTableProvider {
                 .collect();
             let result =
                 super::delete::read_deletion_vectors(delete_files, storage.map(Arc::clone)).await;
-            let error = match result {
-                Ok(read) => return Ok(read),
-                Err(error) => error,
-            };
+            if let Ok(read) = &result
+                && read.3.is_empty()
+            {
+                return result.map_err(|error| CatalogError::InvalidOperation {
+                    message: "Failed to read deletion vectors.".to_string(),
+                    source: Box::new(error),
+                });
+            }
             let current = catalog
                 .get_table_delete_files(table_id)
                 .await
@@ -45203,13 +45212,19 @@ impl CayenneTableProvider {
                     message: "Failed to load deletion vectors from catalog.".to_string(),
                     source: Box::new(e),
                 })?;
-            let rows_moved = current
+            let current_rows: HashSet<&str> = current
                 .iter()
                 .map(|file| file.delete_file_id.as_str())
-                .collect::<HashSet<_>>()
-                != read_rows.iter().map(String::as_str).collect();
+                .collect();
+            let rows_moved = match &result {
+                Ok(read) => read
+                    .3
+                    .iter()
+                    .any(|missing| !current_rows.contains(missing.delete_file_id.as_str())),
+                Err(_) => current_rows != read_rows.iter().map(String::as_str).collect(),
+            };
             if !rows_moved || reads >= MAX_READS {
-                return Err(CatalogError::InvalidOperation {
+                return result.map_err(|error| CatalogError::InvalidOperation {
                     message: "Failed to read deletion vectors.".to_string(),
                     source: Box::new(error),
                 });
