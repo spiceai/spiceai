@@ -549,6 +549,11 @@ def _structure_line(line: str, number: int) -> int | None:
                 continue
             if char == "?" and following in " \t":
                 raise UnsplittableWorkflow("a complex mapping key ('? ')", number)
+            # Inside a flow collection a parser reads `:` and `?` as indicators
+            # whatever follows them, so a quote after one opens a string that
+            # may continue onto later lines.
+            if depth and (char in ":?" or (char == "-" and following in " \t")):
+                raise UnsplittableWorkflow(f"a '{char}' that starts a value inside a flow collection", number)
             if char in "&*":
                 raise UnsplittableWorkflow("a YAML anchor or alias", number)
             if char == "!":

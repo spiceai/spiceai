@@ -463,6 +463,19 @@ WORKFLOW_EDITS = [
         "the character U+2028",
     ),
     ("complex mapping key", UNSPLITTABLE, [("permissions:\n  contents: read\n", "? permissions\n: {contents: read}\n")], "a complex mapping key"),
+    (
+        "flow value that opens a string after '?'",
+        UNSPLITTABLE,
+        [("    runs-on: spiceai-macos-large\n", "    a: [?']\n    runs-on: spiceai-macos-large\n    b: [?']\n")],
+        "a '?' that starts a value inside a flow collection",
+    ),
+    (
+        "flow value that opens a string after ':'",
+        UNSPLITTABLE,
+        [("    runs-on: spiceai-macos-large\n", "    a: [:\"]\n    runs-on: spiceai-macos-large\n    b: [:\"]\n")],
+        "a ':' that starts a value inside a flow collection",
+    ),
+    ("block entry inside a flow collection", UNSPLITTABLE, [("    runs-on: spiceai-macos-large\n", "    runs-on: [- spiceai-macos-large]\n")], "a '-' that starts a value inside a flow collection"),
     ("explicit block indentation", UNSPLITTABLE, [("        run: |\n          sccache", "        run: |2\n          sccache")], "a block scalar header"),
 ]
 
