@@ -44,8 +44,10 @@ use crate::dataaccelerator::AcceleratorEngineRegistry;
 ///
 /// # Errors
 ///
-/// Returns [`CheckpointError::Store`] when acceleration is disabled, the engine is not
-/// registered (not compiled in), or the engine cannot open its sidecar.
+/// Returns [`CheckpointError::NotFound`] when the sidecar does not exist and
+/// `open_option` is `OpenExisting`, [`CheckpointError::Unsupported`] when the engine keeps
+/// no sidecar, and [`CheckpointError::Store`] when acceleration is disabled, the engine is
+/// not registered (not compiled in), or the sidecar does not open.
 pub async fn sidecar_for(
     source: &dyn AccelerationSource,
     registry: Arc<AcceleratorEngineRegistry>,

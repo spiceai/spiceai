@@ -162,9 +162,7 @@ pub enum CayenneSnapshotError {
         source: runtime_checkpoint_api::CheckpointError,
     },
 
-    #[snafu(display(
-        "Snapshots of dataset '{dataset}' are not created or restored, because its source positions cannot be read or written: {message}"
-    ))]
+    #[snafu(display("{message}"))]
     SidecarUnavailable { dataset: String, message: String },
 
     #[snafu(display(
@@ -2236,7 +2234,9 @@ mod tests {
             .await
             .expect("prepare_directory_snapshot");
         let err = engine
-            .with_sidecar_error("database is locked")
+            .with_sidecar_error(
+                "Snapshots of dataset 'trips' are not created or restored: database is locked",
+            )
             .prepare_directory_snapshot(&dirs, "trips")
             .await
             .expect_err("no snapshot without the source positions of its rows");
@@ -2261,7 +2261,12 @@ mod tests {
             "trips",
             reader_data.clone(),
         )
-        .with_sidecar_error("database is locked");
+        .with_sidecar_error(
+            "Snapshots of dataset 'trips' are not created or restored: database is locked",
+        );
+        let leftover = reader_meta.join("trips.slice.json");
+        std::fs::write(&leftover, &plan.extra_entries[0].bytes)
+            .expect("a slice in the metadata dir");
         let err = reader
             .prepare_directory_restore(&reader_dirs, "trips")
             .await
@@ -2270,11 +2275,10 @@ mod tests {
             err.to_string().contains("are not created or restored"),
             "{err}"
         );
-        std::fs::write(
-            reader_meta.join("trips.slice.json"),
-            &plan.extra_entries[0].bytes,
-        )
-        .expect("extract the slice");
+        assert!(
+            leftover.exists(),
+            "the restore is refused before it removes or replaces any file"
+        );
         let err = reader
             .finalize_directory_snapshot(&reader_dirs, "trips")
             .await

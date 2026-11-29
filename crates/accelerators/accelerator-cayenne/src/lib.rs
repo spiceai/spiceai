@@ -5564,11 +5564,13 @@ impl CayenneAccelerator {
         {
             Ok(sidecar) => engine.with_sidecar(sidecar),
             Err(err) => {
-                tracing::warn!(
-                    "Snapshots of dataset '{}' are not created or restored, because its sidecar did not open: {err}",
-                    source.name()
+                let message = format!(
+                    "Snapshots of dataset '{}' are not created or restored: Spice cannot open the dataset's source positions in '{}/{METASTORE_DB_FILE}' ({err}). Check that this file is readable and writable. See: https://spiceai.org/docs/components/data-accelerators/cayenne",
+                    source.name(),
+                    self.metadata_dir_for(source.acceleration()),
                 );
-                engine.with_sidecar_error(err.to_string())
+                tracing::warn!("{message}");
+                engine.with_sidecar_error(message)
             }
         }
     }
