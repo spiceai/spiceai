@@ -137,12 +137,18 @@ use crate::metadata::{
 /// picks them per column when they win.
 pub(crate) fn full_strategy_builder_for(strategy: &CompressionStrategy) -> WriteStrategyBuilder {
     match strategy {
-        CompressionStrategy::Btrblocks => write_strategy(BtrBlocksCompressorBuilder::default()),
+        // Experiment: OnPair out of the maintenance cascade (compaction CPU against
+        // compacted file size).
+        CompressionStrategy::Btrblocks => write_strategy(
+            BtrBlocksCompressorBuilder::default().exclude_schemes([string::OnPairScheme.id()]),
+        ),
         CompressionStrategy::Zstd => {
             // The default cascade deliberately excludes the Zstd string scheme;
             // add it so the per-column search can pick it when it wins.
             write_strategy(
-                BtrBlocksCompressorBuilder::default().with_new_scheme(&string::ZstdScheme),
+                BtrBlocksCompressorBuilder::default()
+                    .exclude_schemes([string::OnPairScheme.id()])
+                    .with_new_scheme(&string::ZstdScheme),
             )
         }
     }
