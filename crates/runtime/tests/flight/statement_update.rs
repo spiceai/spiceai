@@ -29,7 +29,6 @@ use arrow::array::RecordBatch;
 use arrow_flight::sql::client::FlightSqlServiceClient;
 use datafusion::assert_batches_eq;
 use futures::TryStreamExt;
-use rand::RngExt as _;
 use runtime::Runtime;
 use runtime::auth::EndpointAuth;
 use runtime::config::Config;
@@ -44,7 +43,10 @@ use tonic::transport::Channel;
 
 use crate::{
     configure_test_datafusion, init_tracing,
-    utils::{register_test_connectors, runtime_ready_check, test_request_context, wait_until_true},
+    utils::{
+        free_ports, register_test_connectors, runtime_ready_check, test_request_context,
+        wait_until_true,
+    },
 };
 
 const LOCALHOST: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
@@ -86,10 +88,9 @@ async fn run_sql(rt: &Runtime, sql: &str) -> Result<Vec<RecordBatch>, String> {
 async fn start_cayenne_flight_app(
     catalog: Catalog,
 ) -> Result<(Channel, Arc<Runtime>), anyhow::Error> {
-    let mut rng = rand::rng();
-    let http_port: u16 = rng.random_range(50000..60000);
-    let flight_port: u16 = http_port + 1;
-    let metrics_port: u16 = http_port + 2;
+    // The operating system picks the ports, so a concurrently running test
+    // process cannot draw the same ones and receive this test's requests.
+    let [http_port, flight_port, metrics_port] = free_ports();
 
     register_test_connectors().await;
 
@@ -134,29 +135,30 @@ async fn start_cayenne_flight_app(
     // Start servers
     let rt_for_server = Arc::clone(&rt);
     tokio::spawn(async move {
-        let _ = Box::pin(rt_for_server.start_servers(api_config, None, auth)).await;
+        if let Err(e) = Box::pin(rt_for_server.start_servers(api_config, None, auth)).await {
+            eprintln!("The test app's servers stopped: {e}");
+        }
     });
 
     // Wait for HTTP readiness
     wait_until_true(Duration::from_secs(10), || async {
-        reqwest::get(format!("http://localhost:{http_port}/health"))
+        reqwest::get(format!("http://{LOCALHOST}:{http_port}/health"))
             .await
             .is_ok()
     })
     .await;
 
     // Connect Flight channel
+    let endpoint = Channel::from_shared(format!("http://{LOCALHOST}:{flight_port}"))?;
     let start_time = std::time::Instant::now();
     let channel = loop {
-        if start_time.elapsed() > Duration::from_secs(30) {
-            return Err(anyhow::anyhow!("Flight server not ready within 30 seconds"));
-        }
-        match Channel::from_shared(format!("http://localhost:{flight_port}"))
-            .map_err(anyhow::Error::from)?
-            .connect()
-            .await
-        {
+        match endpoint.clone().connect().await {
             Ok(channel) => break channel,
+            Err(e) if start_time.elapsed() > Duration::from_secs(30) => {
+                return Err(anyhow::anyhow!(
+                    "Flight server on port {flight_port} not ready within 30 seconds: {e:?}"
+                ));
+            }
             Err(_) => sleep(Duration::from_millis(100)).await,
         }
     };

@@ -299,7 +299,7 @@ async fn test_metrics_endpoint_rate_limit_e2e() -> Result<(), anyhow::Error> {
                 .expect("to create quota")
                 .allow_burst(NonZeroU32::new(1).expect("should convert 1 to NonZeroU32"));
 
-            let (_channel, _df, metrics_port) = start_spice_test_app_with_metrics_port(
+            let (_channel, _df, ports) = start_spice_test_app_with_metrics_port(
                 None,
                 Some(RateLimits::new().with_metrics_endpoint_limit(metrics_quota)),
                 None,
@@ -307,8 +307,8 @@ async fn test_metrics_endpoint_rate_limit_e2e() -> Result<(), anyhow::Error> {
             )
             .await?;
 
-            let metrics_url = format!("http://127.0.0.1:{metrics_port}/metrics");
-            let health_url = format!("http://127.0.0.1:{metrics_port}/health");
+            let metrics_url = format!("http://127.0.0.1:{}/metrics", ports.metrics);
+            let health_url = format!("http://127.0.0.1:{}/health", ports.metrics);
             let http_client = reqwest::Client::new();
 
             // First /metrics request consumes the only token in the bucket.
