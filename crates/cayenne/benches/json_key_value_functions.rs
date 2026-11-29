@@ -29,7 +29,10 @@ limitations under the License.
 //!    rule after the rewrite that puts the original function back over each key
 //!    column, the plan the rewrite built before value functions; both arms run
 //!    alternately (`JSON_KEY_E2E_SAMPLES` each, default 1,000) and must return the
-//!    same rows. Reports P99 and the sample count per arm.
+//!    same rows. Reports P99 and P99.9 and the sample count per arm.
+//!
+//! With `JSON_KEY_AA=1`, both arms of each measurement run the original
+//! functions, to show the noise between two identical arms.
 //!
 //! Run with `cargo bench -p cayenne --bench json_key_value_functions`.
 
@@ -261,7 +264,11 @@ fn projection(
     value_functions: &[Arc<ScalarUDF>],
     batches: &[ArrayRef],
 ) {
-    let value = value_function(value_functions, original);
+    let value = if same_arms() {
+        Arc::clone(original)
+    } else {
+        value_function(value_functions, original)
+    };
     let arg_fields: Vec<FieldRef> = vec![Arc::new(Field::new("v", DataType::Utf8View, true))];
     let args = ReturnFieldArgs {
         arg_fields: &arg_fields,
@@ -300,7 +307,12 @@ fn projection(
     let rows = BATCHES * BATCH_ROWS * PASSES;
     println!("{name} ({} rows x {PASSES} passes):", BATCHES * BATCH_ROWS);
     before.report("original", rows);
-    after.report("value fn", rows);
+    after.report(if same_arms() { "original'" } else { "value fn" }, rows);
+}
+
+/// Whether both arms of each measurement run the same functions (`JSON_KEY_AA=1`).
+fn same_arms() -> bool {
+    std::env::var("JSON_KEY_AA").is_ok_and(|v| v == "1")
 }
 
 /// One attributes document of an HTTP service's request log; about 3% lack
@@ -529,7 +541,7 @@ fn end_to_end() {
         println!("end to end: wrote {rows} rows in {:?}", started.elapsed());
 
         let mut arms = Vec::new();
-        for original_functions in [true, false] {
+        for original_functions in [true, !same_arms()] {
             let ctx = session(original_functions);
             ctx.register_table("t", Arc::clone(&table) as Arc<dyn TableProvider>)
                 .expect("register");
@@ -549,10 +561,10 @@ fn end_to_end() {
                 .unwrap_or("")
                 .trim()
                 .to_string();
-            let label = if original_functions {
-                "original"
-            } else {
-                "value fn"
+            let label = match (original_functions, arms.len()) {
+                (true, 0) => "original",
+                (true, _) => "original'",
+                (false, _) => "value fn",
             };
             let value_function = projection.contains("__cayenne_json_get_str(__cayenne_json_");
             let original = projection
@@ -566,7 +578,15 @@ fn end_to_end() {
                 },
                 "{label}: unexpected projection {projection}\n{rendered}"
             );
-            println!("  {label}: {projection}");
+            let shown = projection
+                .find("projection=[")
+                .and_then(|start| {
+                    projection[start..]
+                        .find("], ")
+                        .map(|end| &projection[start..=start + end])
+                })
+                .unwrap_or(&projection);
+            println!("  {label}: {shown}");
             arms.push((label, ctx, Vec::with_capacity(samples)));
         }
         let reference = sorted_rows(&arms[0].1).await;
@@ -595,8 +615,9 @@ fn end_to_end() {
         for (label, _, times) in &mut arms {
             times.sort_unstable();
             println!(
-                "  {label:<9} query P99 {:>9.1?} max {:>9.1?} min {:>9.1?} ({} samples)",
+                "  {label:<9} query P99 {:>9.1?} P99.9 {:>9.1?} max {:>9.1?} min {:>9.1?} ({} samples)",
                 percentile(times, 99.0),
+                percentile(times, 99.9),
                 times[times.len() - 1],
                 times[0],
                 times.len()
