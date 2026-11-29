@@ -99,8 +99,10 @@ async fn start_spice_test_app_with_metrics_port(
     test_dataset: Option<Dataset>,
     sql_cache: Option<SQLResultsCacheConfig>,
 ) -> Result<(Channel, Arc<DataFusion>, ServerPorts), anyhow::Error> {
-    // The operating system picks the ports, so a concurrently running test
-    // process cannot draw the same ones and receive this test's requests.
+    // The operating system picks ports no socket holds, where a random draw from
+    // a fixed range could take a port another test process is serving on. They
+    // are released before the runtime binds them, so a short window remains, and
+    // a bind failure in it is printed rather than dropped.
     let [http_port, flight_port, metrics_port] = free_ports();
 
     tracing::debug!("Ports: http: {http_port}, flight: {flight_port}, metrics: {metrics_port}");
