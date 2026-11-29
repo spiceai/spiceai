@@ -386,7 +386,7 @@ pub struct CurrentSnapshot {
     /// The id `current-snapshot-id` names.
     pub snapshot_id: u64,
     /// The acceleration engine that created the snapshot, lowercase as recorded
-    /// (`cayenne`, `sqlite`, or a removed engine such as `duckdb`).
+    /// (`cayenne`, or a removed engine such as `sqlite` or `duckdb`).
     pub engine: String,
     /// The dataset schema recorded for the snapshot.
     pub schema: SchemaRef,
@@ -1023,8 +1023,6 @@ impl<'a> SnapshotPathLayout<'a> {
 #[derive(Clone, PartialEq, Debug)]
 pub enum AccelerationEngine {
     Cayenne,
-    #[cfg(feature = "sqlite")]
-    Sqlite,
 }
 
 impl AccelerationEngine {
@@ -1033,8 +1031,6 @@ impl AccelerationEngine {
     pub fn snapshot_extension(&self) -> &'static str {
         match self {
             Self::Cayenne => ".cayenne",
-            #[cfg(feature = "sqlite")]
-            Self::Sqlite => ".sqlite",
         }
     }
 }
@@ -1042,8 +1038,6 @@ impl std::fmt::Display for AccelerationEngine {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Cayenne => write!(f, "cayenne"),
-            #[cfg(feature = "sqlite")]
-            Self::Sqlite => write!(f, "sqlite"),
         }
     }
 }
@@ -1066,7 +1060,7 @@ pub struct SnapshotManager {
     snapshot_location_uri: String,
     /// The acceleration layout defining the storage paths for this accelerator.
     layout: AccelerationLayout,
-    /// The acceleration engine type (`cayenne` or `sqlite`).
+    /// The acceleration engine type.
     engine: AccelerationEngine,
     snapshot_engine: Arc<dyn SnapshotEngine>,
     object_store: Arc<dyn ObjectStore>,
@@ -1327,14 +1321,6 @@ impl VerifiedDownload {
             path: path.to_path_buf(),
         })
     }
-
-    /// For tests of the replacement itself, which hand it a file directly.
-    #[cfg(all(test, feature = "sqlite"))]
-    pub(crate) fn assume_verified(path: &Path) -> Self {
-        Self {
-            path: path.to_path_buf(),
-        }
-    }
 }
 
 /// Renames a downloaded snapshot file over the accelerator's file.
@@ -1349,21 +1335,6 @@ pub(crate) async fn replace_downloaded_file(
     dataset_name: &str,
 ) -> Result<(), SnapshotDownloadError> {
     let temp_path = download.path.as_path();
-    // Finish a previous process's interrupted restore before this attempt
-    // takes the journal. The guard then keeps a pool open in this process
-    // from putting the parked WAL back while the rename is still in progress.
-    #[cfg(feature = "sqlite")]
-    {
-        engine::recover_interrupted_sqlite_restore(local_path, dataset_name)
-            .await
-            .map_err(|source| SnapshotDownloadError::FinalizeFile {
-                path: local_path.to_path_buf(),
-                source: Box::new(source),
-            })?;
-    }
-    #[cfg(feature = "sqlite")]
-    let _active_sqlite_restore = engine::begin_sqlite_restore(local_path);
-
     if let Err(source) = engine.prepare_file_restore(local_path, dataset_name).await {
         let _ = fs::remove_file(temp_path).await;
         return Err(SnapshotDownloadError::FinalizeFile {
@@ -1375,19 +1346,6 @@ pub(crate) async fn replace_downloaded_file(
     if let Err(source) = fs::rename(temp_path, local_path).await {
         if source.kind() == std::io::ErrorKind::AlreadyExists {
             let aside = local_path.with_extension(format!("old.{}", std::process::id()));
-            // Name the aside file in the journal before moving the live
-            // database, so a crash in between can rename it back.
-            #[cfg(feature = "sqlite")]
-            if let Err(source) =
-                engine::record_sqlite_restore_aside(local_path, &aside, dataset_name).await
-            {
-                let _ = fs::remove_file(temp_path).await;
-                let _ = engine.abort_file_restore(local_path, dataset_name).await;
-                return Err(SnapshotDownloadError::FinalizeFile {
-                    path: local_path.to_path_buf(),
-                    source: Box::new(source),
-                });
-            }
             if let Err(swap_err) = fs::rename(local_path, &aside).await {
                 let _ = fs::remove_file(temp_path).await;
                 return Err(
@@ -2184,7 +2142,7 @@ impl SnapshotManager {
 
     /// Creates a new snapshot by streaming the local acceleration file to object storage.
     ///
-    /// For file-based accelerators (`SQLite`), this copies and uploads the database file.
+    /// For a single-file accelerator, this copies and uploads the file.
     /// For directory-based accelerators (Cayenne), this archives the directories into a tar file
     /// before uploading.
     ///
@@ -2641,8 +2599,8 @@ impl SnapshotManager {
         );
 
         // Step 0: Engine-specific live checkpoint while the lock is held.
-        // For SQLite this drains the write-ahead log into the main
-        // file so that the subsequent `fs::copy` produces a self-contained
+        // An engine with a write-ahead log drains it into the main
+        // file here so that the subsequent `fs::copy` produces a self-contained
         // snapshot. Engines with nothing to flush return `Ok(())`.
         self.snapshot_engine
             .checkpoint_live(source_local_path, &self.dataset_name)
@@ -4884,25 +4842,10 @@ mod tests {
         )]))
     }
 
-    /// Writes a sample local accelerator file appropriate for the engine.
-    /// For `SQLite`, creates a real (empty) database so that the
-    /// engine's `checkpoint_live` hook can open it. For other engines, writes opaque
-    /// test bytes since no engine-side validation runs against the file pre-snapshot.
-    fn write_sample_local_db(path: &std::path::Path, engine: &AccelerationEngine) {
-        match engine {
-            #[cfg(feature = "sqlite")]
-            AccelerationEngine::Sqlite => {
-                let conn = rusqlite::Connection::open(path).expect("open sample sqlite db");
-                conn.query_row("PRAGMA journal_mode=WAL", [], |_| Ok(()))
-                    .expect("set wal");
-                conn.execute("CREATE TABLE sample(id INTEGER PRIMARY KEY)", [])
-                    .expect("create sample table");
-                drop(conn);
-            }
-            _ => {
-                std::fs::write(path, b"test snapshot content").expect("write test file");
-            }
-        }
+    /// Writes opaque test bytes as a sample local accelerator file; no engine-side
+    /// validation runs against the file before a snapshot.
+    fn write_sample_local_db(path: &std::path::Path, _engine: &AccelerationEngine) {
+        std::fs::write(path, b"test snapshot content").expect("write test file");
     }
 
     /// Builds a `SnapshotManager` for the specified engine type.
@@ -5211,96 +5154,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    /// Regression test for the first reload of a `refresh_mode: snapshot`
-    /// `SQLite` reader: the restore replaces a live WAL-mode database whose
-    /// connection is still open, and the replaced database's `-wal` must not be
-    /// applied to the restored rows.
-    #[tokio::test]
-    #[cfg(feature = "sqlite")]
-    async fn a_sqlite_restore_over_a_live_wal_database_serves_the_snapshot_rows() {
-        let temp_dir = TempDir::new().expect("create temp dir");
-        let local_path = temp_dir.path().join("orders.sqlite");
-        let live = rusqlite::Connection::open(&local_path).expect("open live");
-        live.query_row("PRAGMA journal_mode=WAL", [], |_| Ok(()))
-            .expect("wal");
-        live.execute_batch("PRAGMA wal_autocheckpoint=0; CREATE TABLE t(id INTEGER PRIMARY KEY);")
-            .expect("create live table");
-
-        let snapshot_file = temp_dir.path().join("published.sqlite");
-        let published = rusqlite::Connection::open(&snapshot_file).expect("open published");
-        published
-            .execute_batch(
-                "CREATE TABLE t(id INTEGER PRIMARY KEY); INSERT INTO t VALUES (1), (2), (3);",
-            )
-            .expect("write published snapshot");
-        drop(published);
-        let contents = Bytes::from(std::fs::read(&snapshot_file).expect("read published"));
-
-        let store = Arc::new(InMemory::new());
-        let base = Path::from(SNAPSHOT_BASE_PATH);
-        let layout = SnapshotPathLayout::new(DATASET_NAME, &AccelerationEngine::Sqlite);
-        let instant = Utc
-            .with_ymd_and_hms(2026, 9, 24, 5, 37, 3)
-            .single()
-            .expect("valid time");
-        let location = layout.build_location(&base, instant);
-        store
-            .put(&location, contents.clone().into())
-            .await
-            .expect("write snapshot");
-        let schema = sample_schema();
-        let metadata = SnapshotMetadata {
-            format_version: SNAPSHOT_METADATA_FORMAT_VERSION,
-            location: SNAPSHOT_URI_PREFIX.to_string(),
-            last_updated_ms: Utc::now().timestamp_millis(),
-            datasets: HashMap::from([(
-                DATASET_NAME.to_string(),
-                dataset_metadata(
-                    &schema,
-                    vec![SnapshotEntry {
-                        snapshot_id: 0,
-                        timestamp_ms: instant.timestamp_millis(),
-                        snapshot: snapshot_uri(&location),
-                        snapshot_checksum: compute_sha256_hex(contents.as_ref()),
-                        snapshot_checksum_algorithm: SNAPSHOT_CHECKSUM_ALGORITHM.to_string(),
-                        snapshot_size: contents.len() as u64,
-                        snapshot_engine: None,
-                        snapshot_row_count: None,
-                        snapshot_last_updated_at_ms: None,
-                    }],
-                    Some(0),
-                ),
-            )]),
-        };
-        write_metadata(&store, &base.join(METADATA_FILE_NAME), &metadata).await;
-
-        let manager = build_manager_for_engine(
-            Arc::clone(&store),
-            local_path.clone(),
-            BootstrapOnFailureBehavior::Warn,
-            &schema,
-            &AccelerationEngine::Sqlite,
-        );
-        manager
-            .download_latest_snapshot()
-            .await
-            .expect("download should succeed")
-            .expect("expected snapshot");
-
-        let fresh = rusqlite::Connection::open(&local_path).expect("open restored");
-        fresh
-            .query_row("PRAGMA journal_mode=WAL", [], |_| Ok(()))
-            .expect("wal");
-        let rows: i64 = fresh
-            .query_row("SELECT COUNT(*) FROM t", [], |row| row.get(0))
-            .expect("count");
-        assert_eq!(
-            rows, 3,
-            "the restored snapshot's rows must survive the replaced WAL"
-        );
-        drop(live);
     }
 
     /// A snapshot spanning several ranged GETs is reassembled byte-for-byte.
@@ -8653,32 +8506,6 @@ mod tests {
         generic_engine_compaction_support(&AccelerationEngine::Cayenne, false);
     }
 
-    // ==================== SQLite Engine Tests ====================
-
-    #[cfg(feature = "sqlite")]
-    #[tokio::test]
-    async fn sqlite_download_returns_none_without_metadata() {
-        generic_download_returns_none_without_metadata(&AccelerationEngine::Sqlite).await;
-    }
-
-    #[cfg(feature = "sqlite")]
-    #[tokio::test]
-    async fn sqlite_create_snapshot_updates_metadata() {
-        generic_create_snapshot_updates_metadata(&AccelerationEngine::Sqlite).await;
-    }
-
-    #[cfg(feature = "sqlite")]
-    #[tokio::test]
-    async fn sqlite_download_snapshot_with_valid_metadata() {
-        generic_download_snapshot_with_valid_metadata(&AccelerationEngine::Sqlite).await;
-    }
-
-    #[cfg(feature = "sqlite")]
-    #[test]
-    fn sqlite_engine_does_not_support_compaction() {
-        generic_engine_compaction_support(&AccelerationEngine::Sqlite, false);
-    }
-
     /// An absent accelerator file must fail the snapshot, not become one. Every engine
     /// hook opens that file as a database, and each driver's open creates one at a path
     /// that has none — so without the guard in `create_file_snapshot` the hook would
@@ -8740,10 +8567,9 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "sqlite")]
     #[tokio::test]
-    async fn sqlite_an_absent_accelerator_file_fails_the_snapshot() {
-        generic_an_absent_accelerator_file_fails_the_snapshot(&AccelerationEngine::Sqlite).await;
+    async fn cayenne_an_absent_accelerator_file_fails_the_snapshot() {
+        generic_an_absent_accelerator_file_fails_the_snapshot(&AccelerationEngine::Cayenne).await;
     }
 
     // ==================== OnChange Policy Tests ====================
@@ -11527,129 +11353,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    // ========== A download the engine cannot open ==========
-
-    /// Writes `contents` at a key of its own and returns its entry as `snapshot_id`.
-    #[cfg(feature = "sqlite")]
-    async fn put_sqlite_snapshot(
-        store: &InMemory,
-        snapshot_id: u64,
-        contents: &Bytes,
-    ) -> SnapshotEntry {
-        let base = Path::from(SNAPSHOT_BASE_PATH);
-        let instant = Utc
-            .with_ymd_and_hms(
-                2026,
-                10,
-                27,
-                4,
-                0,
-                u32::try_from(snapshot_id).expect("small id"),
-            )
-            .single()
-            .expect("valid time");
-        let location = SnapshotPathLayout::new(DATASET_NAME, &AccelerationEngine::Sqlite)
-            .build_location(&base, instant);
-        store
-            .put(&location, contents.clone().into())
-            .await
-            .expect("write snapshot");
-        SnapshotEntry {
-            snapshot_id,
-            timestamp_ms: instant.timestamp_millis(),
-            snapshot: snapshot_uri(&location),
-            snapshot_checksum: compute_sha256_hex(contents.as_ref()),
-            snapshot_checksum_algorithm: SNAPSHOT_CHECKSUM_ALGORITHM.to_string(),
-            snapshot_size: contents.len() as u64,
-            snapshot_engine: Some("sqlite".to_string()),
-            snapshot_row_count: None,
-            snapshot_last_updated_at_ms: None,
-        }
-    }
-
-    /// A newer snapshot whose file matches its checksum but that `SQLite` cannot open
-    /// must not replace the file of the snapshot a reader serves. It used to be renamed
-    /// over that file before the reload found it unreadable, so the dataset failed to
-    /// load after the next restart. The poll reports the snapshot as not loaded instead,
-    /// and a bootstrap continues without it.
-    #[cfg(feature = "sqlite")]
-    #[tokio::test]
-    async fn a_snapshot_the_engine_cannot_open_does_not_replace_the_local_file() {
-        let store = Arc::new(InMemory::new());
-        let schema = sample_schema();
-        let temp_dir = TempDir::new().expect("create temp dir");
-        let local_path = temp_dir.path().join("accelerated.db");
-        write_sample_local_db(&local_path, &AccelerationEngine::Sqlite);
-        let loaded = Bytes::from(std::fs::read(&local_path).expect("read the loaded file"));
-
-        let good = put_sqlite_snapshot(&store, 0, &loaded).await;
-        let junk = put_sqlite_snapshot(&store, 1, &Bytes::from(vec![0x5a_u8; 8192])).await;
-        let metadata = SnapshotMetadata {
-            format_version: SNAPSHOT_METADATA_FORMAT_VERSION,
-            location: SNAPSHOT_URI_PREFIX.to_string(),
-            last_updated_ms: Utc::now().timestamp_millis(),
-            datasets: HashMap::from([(
-                DATASET_NAME.to_string(),
-                dataset_metadata(&schema, vec![good, junk], Some(1)),
-            )]),
-        };
-        write_metadata(
-            &store,
-            &Path::from(SNAPSHOT_BASE_PATH).join(METADATA_FILE_NAME),
-            &metadata,
-        )
-        .await;
-
-        let manager = build_manager_for_engine(
-            Arc::clone(&store),
-            local_path.clone(),
-            BootstrapOnFailureBehavior::Warn,
-            &schema,
-            &AccelerationEngine::Sqlite,
-        );
-        let poll = manager
-            .download_if_newer(Some(0), None, None)
-            .await
-            .expect("the poll succeeds");
-        match &poll.outcome {
-            SnapshotPollOutcome::DownloadFailed {
-                published_id: 1,
-                loaded_id: 0,
-                cause,
-            } => assert!(cause.contains("cannot be opened"), "{cause}"),
-            other => panic!("expected DownloadFailed, got {other:?}"),
-        }
-        assert_eq!(
-            std::fs::read(&local_path).expect("read the local file"),
-            loaded.as_ref(),
-            "the served file stays in place"
-        );
-        let leftover = std::fs::read_dir(temp_dir.path())
-            .expect("list")
-            .map(|entry| entry.expect("entry").file_name())
-            .any(|name| name.to_string_lossy().contains("download"));
-        assert!(!leftover, "the download is removed");
-
-        let bootstrap_dir = TempDir::new().expect("create temp dir");
-        let bootstrap_path = bootstrap_dir.path().join("accelerated.db");
-        let bootstrapping = build_manager_for_engine(
-            Arc::clone(&store),
-            bootstrap_path.clone(),
-            BootstrapOnFailureBehavior::Warn,
-            &schema,
-            &AccelerationEngine::Sqlite,
-        );
-        let restored = bootstrapping
-            .download_latest_snapshot()
-            .await
-            .expect("a bootstrap that fails continues");
-        assert!(restored.is_none());
-        assert!(
-            !bootstrap_path.exists(),
-            "a bootstrap leaves no file the engine cannot open"
-        );
     }
 
     // ========== Publishing only data at least as new as the current snapshot ==========
