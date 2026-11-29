@@ -22,6 +22,9 @@ limitations under the License.
 //! parent module), so the rewrite changes no answer. What it changes is what the
 //! scan reads: a file that stores a key's values is read for them instead of its
 //! JSON column, and the JSON column leaves the scan when nothing else reads it.
+//! With no path left after the key, the call becomes the function's value
+//! function instead ([`super::value`]), which answers as the function does on a
+//! value's text without parsing it as JSON where its spelling is plain.
 //!
 //! The rewritten scan is a [`JsonKeyScanTable`] over the table: its schema is the
 //! table's followed by the key columns. Planning it asks the table for the key
@@ -32,7 +35,7 @@ limitations under the License.
 
 use std::collections::HashSet;
 use std::fmt;
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 
 use arrow::datatypes::{Schema, SchemaRef};
 use async_trait::async_trait;
@@ -46,19 +49,15 @@ use datafusion::datasource::{DefaultTableSource, TableProvider, TableType};
 use datafusion::logical_expr::expr::ScalarFunction;
 use datafusion::logical_expr::expr_rewriter::NamePreserver;
 use datafusion::logical_expr::{
-    Expr, Filter, LogicalPlan, Projection, ScalarUDF, TableProviderFilterPushDown, TableScan,
-    TableScanBuilder,
+    Expr, Filter, LogicalPlan, Projection, TableProviderFilterPushDown, TableScan, TableScanBuilder,
 };
 use datafusion::optimizer::{ApplyOrder, OptimizerConfig, OptimizerRule};
 use datafusion::physical_expr::ScalarFunctionExpr;
 use datafusion::physical_expr::expressions::{Column, Literal};
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::{ExecutionPlan, PhysicalExpr};
-use datafusion_functions_json::udfs::{
-    json_as_text_udf, json_get_array_udf, json_get_bool_udf, json_get_float_udf, json_get_int_udf,
-    json_get_json_udf, json_get_str_udf, json_get_udf, json_length_udf,
-};
 
+use super::value::{is_rewritten_function, value_function_for};
 use super::{
     JSON_TOP_LEVEL_VALUE_UDF, JsonKeyColumn, JsonKeyColumnScan, is_json_text_type,
     schema_with_json_keys,
@@ -72,28 +71,14 @@ use crate::provider::CayenneTableProvider;
 pub type JsonKeyScanResolver =
     Arc<dyn for<'a> Fn(&'a dyn TableProvider) -> Option<&'a dyn JsonKeyColumnScan> + Send + Sync>;
 
-/// The functions the rewrite applies to, by identity: a user's function of the same
-/// name is a different function and is never rewritten.
-static REWRITTEN_FUNCTIONS: LazyLock<[Arc<ScalarUDF>; 9]> = LazyLock::new(|| {
-    [
-        json_get_udf(),
-        json_get_str_udf(),
-        json_get_int_udf(),
-        json_get_float_udf(),
-        json_get_bool_udf(),
-        json_get_json_udf(),
-        json_get_array_udf(),
-        json_as_text_udf(),
-        json_length_udf(),
-    ]
-});
-
 /// Logical rule rewriting `f(<json column>, '<key>', rest...)` in a projection over
 /// a Cayenne scan (through any filters between them) to `f(<key column>, rest...)`,
 /// for `f` one of `json_get`, `json_get_str`, `json_get_int`, `json_get_float`,
 /// `json_get_bool`, `json_get_json`, `json_get_array`, `json_as_text` and
 /// `json_length`, where `<key>` is a non-NULL string literal that does not parse as
 /// an integer and every argument after it is a non-NULL string or integer literal.
+/// With no argument after the key, `f(<key column>)` is `f`'s value function, which
+/// gives `f`'s answers and output field.
 ///
 /// `DataFusion`'s leaf-expression extraction has already moved such calls into a
 /// projection directly over their scan by the time this rule runs, which is why the
@@ -352,10 +337,7 @@ fn key_column_call(
     let Expr::ScalarFunction(call) = expr else {
         return None;
     };
-    if !REWRITTEN_FUNCTIONS
-        .iter()
-        .any(|function| function.as_ref() == call.func.as_ref())
-    {
+    if !is_rewritten_function(call.func.as_ref()) {
         return None;
     }
     let [Expr::Column(column), Expr::Literal(key, _), rest @ ..] = call.args.as_slice() else {
@@ -379,6 +361,12 @@ fn key_column_call(
     if !is_json_text_type(table_schema.field(source).data_type()) {
         return None;
     }
+    // The function over the key column: its value function when no path is left.
+    let function = if rest.is_empty() {
+        value_function_for(call.func.as_ref())?
+    } else {
+        Arc::clone(&call.func)
+    };
     let key_column = JsonKeyColumn::new(source, &column.name, key)?;
     let position = position_or_push(keys, key_column);
     let mut args = Vec::with_capacity(rest.len() + 1);
@@ -388,8 +376,7 @@ fn key_column_call(
     )));
     args.extend(rest.iter().cloned());
     Some(Expr::ScalarFunction(ScalarFunction::new_udf(
-        Arc::clone(&call.func),
-        args,
+        function, args,
     )))
 }
 

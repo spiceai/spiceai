@@ -43,6 +43,7 @@ limitations under the License.
 mod adapter;
 mod rewrite;
 mod stored;
+mod value;
 
 use std::ops::Range;
 use std::sync::{Arc, LazyLock};
@@ -574,6 +575,7 @@ mod tests {
     use arrow::datatypes::{Field, Schema};
     use arrow::record_batch::RecordBatch;
     use datafusion::datasource::MemTable;
+    use datafusion::execution::FunctionRegistry;
     use datafusion::prelude::SessionContext;
 
     /// A small seeded generator, so a failure names the seed that reproduces it.
@@ -710,8 +712,13 @@ mod tests {
             datafusion_functions_json::register_all(&mut ctx_state)
                 .expect("register json functions");
             let ctx = SessionContext::new_with_state(ctx_state);
-            // Test-only: the function is never registered outside Cayenne's plans.
+            // Test-only: these functions are never registered outside Cayenne's plans.
             ctx.register_udf(ScalarUDF::clone(&JSON_TOP_LEVEL_VALUE_UDF));
+            for f in FUNCTIONS {
+                let function = ctx.udf(f).expect("a JSON function");
+                let value = value::value_function_for(&function).expect("a value function");
+                ctx.register_udf(ScalarUDF::clone(&value));
+            }
             for key in EXTRACTED_KEYS {
                 let values: StringArray = docs
                     .iter()
@@ -735,10 +742,21 @@ mod tests {
                 ctx.register_table("t", Arc::new(table)).expect("register");
                 for f in FUNCTIONS {
                     for rest in REST_PATHS {
+                        // With no path left, the rewrite applies the function's value
+                        // function to the key column instead.
+                        let value_function = if rest.is_empty() {
+                            format!(
+                                "__cayenne_{f}(val) AS via_value_function, \
+                                 __cayenne_{f}({JSON_TOP_LEVEL_VALUE_NAME}(arrow_cast(doc, 'Utf8View'), '{key}')) AS via_value_views"
+                            )
+                        } else {
+                            "NULL AS via_value_function, NULL AS via_value_views".to_string()
+                        };
                         let sql = format!(
                             "SELECT doc, {f}(doc, '{key}'{rest}) AS whole, {f}(val{rest}) AS extracted, \
                              {f}({JSON_TOP_LEVEL_VALUE_NAME}(doc, '{key}'){rest}) AS via_udf, \
-                             {f}({JSON_TOP_LEVEL_VALUE_NAME}(arrow_cast(doc, 'Utf8View'), '{key}'){rest}) AS via_views \
+                             {f}({JSON_TOP_LEVEL_VALUE_NAME}(arrow_cast(doc, 'Utf8View'), '{key}'){rest}) AS via_views, \
+                             {value_function} \
                              FROM t"
                         );
                         let batches = ctx
@@ -779,6 +797,30 @@ mod tests {
                                         (!a.is_null(row)).then(|| a.value(row).to_string())
                                     })
                                 );
+                                if rest.is_empty() {
+                                    for (column, via) in [(5, "key values"), (6, "key value views")]
+                                    {
+                                        assert_eq!(
+                                            b.schema().field(column).data_type(),
+                                            b.schema().field(1).data_type(),
+                                            "seed {seed}: __cayenne_{f} over {via} returns another type"
+                                        );
+                                        let value =
+                                            ScalarValue::try_from_array(b.column(column), row)
+                                                .expect("value function");
+                                        assert_eq!(
+                                            whole,
+                                            value,
+                                            "seed {seed}: {f}(doc, '{key}') differs from __cayenne_{f} over {via} for doc {:?}",
+                                            b.column(0).as_any().downcast_ref::<StringArray>().map(
+                                                |a| {
+                                                    (!a.is_null(row))
+                                                        .then(|| a.value(row).to_string())
+                                                }
+                                            )
+                                        );
+                                    }
+                                }
                             }
                         }
                     }
@@ -840,8 +882,9 @@ mod tests {
         assert!(is_shreddable_key("url.path") && is_shreddable_key("0x1"));
     }
 
-    /// The crates the current [`JSON_KEY_SEMANTICS_VERSION`] was proven against
-    /// by the differential test above, at the versions it ran with.
+    /// The crates the current [`JSON_KEY_SEMANTICS_VERSION`] and the value
+    /// functions' fast path were proven against by the differential tests, at the
+    /// versions they ran with.
     const PROVEN_AGAINST: [(&str, &str); 2] =
         [("datafusion-functions-json", "0.55.6"), ("jiter", "0.17.0")];
 
@@ -873,14 +916,15 @@ mod tests {
                 locked,
                 vec![proven],
                 "Cargo.lock pins {name} {locked:?}, but JSON_KEY_SEMANTICS_VERSION \
-                 {JSON_KEY_SEMANTICS_VERSION} was proven against {name} {proven}. Run \
-                 `cargo test -p cayenne --lib json_shred` (the differential test \
-                 extracting_a_key_leaves_every_json_function_s_answer_unchanged): if \
-                 any answer changed, fix top_level_value and bump \
-                 JSON_KEY_SEMANTICS_VERSION in crates/cayenne/src/json_shred.rs, so \
-                 files whose key columns were stored under the old rules are computed \
-                 again rather than read. Then record {name} at its new version in \
-                 PROVEN_AGAINST."
+                 {JSON_KEY_SEMANTICS_VERSION} and the value functions were proven against \
+                 {name} {proven}. Run `cargo test -p cayenne --lib json_shred` (the \
+                 differential tests extracting_a_key_leaves_every_json_function_s_answer_unchanged \
+                 and value_functions_answer_as_the_json_functions_do): if an extraction \
+                 answer changed, fix top_level_value and bump JSON_KEY_SEMANTICS_VERSION in \
+                 crates/cayenne/src/json_shred.rs, so files whose key columns were stored \
+                 under the old rules are computed again rather than read; if a value \
+                 function's answer changed, fix its fast path in json_shred/value.rs. Then \
+                 record {name} at its new version in PROVEN_AGAINST."
             );
         }
     }

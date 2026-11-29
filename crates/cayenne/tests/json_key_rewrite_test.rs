@@ -155,14 +155,50 @@ impl Rng {
     }
 }
 
-const PATHS: [&str; 5] = [
+/// `url.path` values: plain, escaped (decoded by the value functions), and a JSON
+/// `null`, last, which [`Profile::Clean`] leaves out.
+const PATHS: [&str; 7] = [
     "\"/a\"",
     "\"/api/v1/items\"",
     "\"/api/v1/items/with/a/value/longer/than/a/view\"",
     "\"/esc\\\"aped\\\\path\"",
+    "\"\\/api\\/v1\\/slashes\"",
+    "\"\\u00e9t\\u00e9 \\ud83d\\ude00\"",
     "null",
 ];
-const STATUSES: [&str; 5] = ["200", "404", "500", "-1", "9223372036854775807"];
+/// Status codes, with the spellings `json_get_int` reads and the ones it does not:
+/// integers at and beyond the `i64` bounds and the value functions' digit limit,
+/// `-0`, integral and fractional floats, an exponent, a numeric string.
+const STATUSES: [&str; 13] = [
+    "200",
+    "404",
+    "500",
+    "-1",
+    "9223372036854775807",
+    "-9223372036854775808",
+    "9223372036854775808",
+    "999999999999999999",
+    "-0",
+    "1.0",
+    "2.5",
+    "1e2",
+    "\"404\"",
+];
+/// Durations: integers, decimals inside and beyond the value functions' digit
+/// limit, negative zero, an exponent.
+const DURATIONS: [&str; 9] = [
+    "1.5",
+    "-0.0",
+    "1e5",
+    "3",
+    "0.25",
+    "-3.75",
+    "123456789012.345",
+    "12345678901234567.5",
+    "2.0",
+];
+/// Flags: booleans, `null`, and strings `json_get_bool` parses or does not.
+const FLAGS: [&str; 5] = ["true", "false", "null", "\"true\"", "\"no\""];
 
 /// One document: usually an OTLP-like attributes object, sometimes one of the
 /// shapes the functions read differently.
@@ -186,6 +222,9 @@ fn document(rng: &mut Rng) -> Option<String> {
         9 => r#"{"dup": "first", "url.path": "/dup", "dup": "second", "http.response.status_code": 200}"#
             .to_string(),
         10 => r#"{"ké": "accent", "url.path": "/k", "0": "zero"}"#.to_string(),
+        // A lone surrogate jiter rejects: the key column holds the rest of the
+        // document.
+        11 => r#"{"url.path": "bad\ud800", "http.response.status_code": 200}"#.to_string(),
         _ => {
             let mut members = vec![
                 format!("\"url.path\":{ws}{}", rng.pick(&PATHS)),
@@ -193,8 +232,8 @@ fn document(rng: &mut Rng) -> Option<String> {
                     "\"http.response.status_code\":{ws}{}",
                     rng.pick(&STATUSES)
                 ),
-                format!("\"duration\":{ws}{}", rng.pick(&["1.5", "-0.0", "1e5", "3"])),
-                format!("\"flag\":{ws}{}", rng.pick(&["true", "false", "null"])),
+                format!("\"duration\":{ws}{}", rng.pick(&DURATIONS)),
+                format!("\"flag\":{ws}{}", rng.pick(&FLAGS)),
                 format!(
                     "\"nested\":{ws}{{\"a\":{ws}{},\"b\":{ws}\"bee\"}}",
                     rng.below(5)
@@ -242,7 +281,7 @@ fn logs_document(rng: &mut Rng, profile: Profile) -> Option<String> {
         Profile::Clean => {
             return Some(format!(
                 "{{\"url.path\":{ws}{},{ws}\"http.response.status_code\":{ws}{}}}",
-                rng.pick(&PATHS[..4]),
+                rng.pick(&PATHS[..PATHS.len() - 1]),
                 rng.pick(&STATUSES)
             ));
         }
@@ -250,11 +289,8 @@ fn logs_document(rng: &mut Rng, profile: Profile) -> Option<String> {
         Profile::Http => [
             format!("\"url.path\":{ws}{}", rng.pick(&PATHS)),
             format!("\"http.response.status_code\":{ws}{}", rng.pick(&STATUSES)),
-            format!(
-                "\"duration\":{ws}{}",
-                rng.pick(&["1.5", "-0.0", "1e5", "3"])
-            ),
-            format!("\"flag\":{ws}{}", rng.pick(&["true", "false", "null"])),
+            format!("\"duration\":{ws}{}", rng.pick(&DURATIONS)),
+            format!("\"flag\":{ws}{}", rng.pick(&FLAGS)),
             format!(
                 "\"nested\":{ws}{{\"a\":{ws}{},\"b\":{ws}\"bee\"}}",
                 rng.below(5)
@@ -528,6 +564,20 @@ async fn assert_status_by_path_reads_keys(table: Arc<CayenneTableProvider>) -> T
             !rendered.contains("json_get_str(attributes"),
             "{rewrite:?}: no function may read the documents:\n{rendered}"
         );
+        // With no path left, the key columns are read by the value functions, not
+        // by the JSON functions parsing each value. (A scan that takes the
+        // projection spells a key column as the expression that derives it.)
+        for function in ["json_get_str", "json_get_int"] {
+            assert!(
+                rendered.contains(&format!("__cayenne_{function}(__cayenne_json_")),
+                "{rewrite:?}: the plan must apply {function}'s value function to its key column:\n{rendered}"
+            );
+            assert_eq!(
+                general_calls(&rendered, function),
+                0,
+                "{rewrite:?}: {function} itself must not read a key column:\n{rendered}"
+            );
+        }
         let rows = sorted_rows(&ctx, &sql).await?;
         let answered = rows.iter().filter(|row| !row.starts_with("NULL|")).count();
         assert!(
@@ -556,6 +606,16 @@ async fn assert_status_by_path_reads_keys(table: Arc<CayenneTableProvider>) -> T
         "an integer-like key must not be rewritten"
     );
     Ok(())
+}
+
+/// Calls of `function` itself in a rendered plan, not counting its value function
+/// (`__cayenne_<function>`).
+fn general_calls(rendered: &str, function: &str) -> usize {
+    let call = format!("{function}(");
+    rendered
+        .match_indices(&call)
+        .filter(|(at, _)| !rendered[..*at].ends_with("__cayenne_"))
+        .count()
 }
 
 struct NoopSlotAdvancer;
