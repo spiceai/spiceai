@@ -735,6 +735,16 @@ const DEFAULT_GRPC_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
 /// Bytes of a gRPC frame before its message: the compression flag and the message length.
 const GRPC_FRAME_HEADER_BYTES: usize = 5;
 
+/// Whether `body` is exactly one gRPC frame: a header whose message length covers the rest of the
+/// body. A unary call sends one message, and tonic decompresses every further one it is sent.
+fn is_one_grpc_frame(body: &[u8]) -> bool {
+    let Some(&[_, a, b, c, d]) = body.get(..GRPC_FRAME_HEADER_BYTES) else {
+        return false;
+    };
+    usize::try_from(u32::from_be_bytes([a, b, c, d]))
+        .is_ok_and(|len| body.len().checked_sub(GRPC_FRAME_HEADER_BYTES) == Some(len))
+}
+
 /// The OTLP gRPC receiver of signal `S` on the Flight port. It reads the whole request body and
 /// then waits for a decode permit, under which tonic decompresses the message and
 /// [`GrpcExport`] decodes it, as the HTTP receiver does. A client that is slow to send holds no
@@ -810,6 +820,13 @@ where
                 }
                 Err(e) => return Ok(tonic::Status::from_error(e).into_http()),
             };
+            if !is_one_grpc_frame(&body) {
+                return Ok(tonic::Status::invalid_argument(format!(
+                    "An OTLP {} export must hold exactly one message",
+                    S::NAME
+                ))
+                .into_http());
+            }
             let permit = match permits.acquire().await {
                 Ok(permit) => permit,
                 Err(e) => return Ok(tonic::Status::internal(e.to_string()).into_http()),
@@ -1324,19 +1341,123 @@ mod tests {
             .expect("request")
     }
 
-    /// Sends one uncompressed gRPC `Export` message and returns the `grpc-status` header of an
-    /// error response.
-    async fn grpc_export(service: &mut GrpcService<CountedLogs>, message: Vec<u8>) -> Option<i32> {
-        use tonic::codegen::Service as _;
+    /// One uncompressed gRPC frame that holds `message`.
+    fn grpc_frame(message: &[u8]) -> Vec<u8> {
         let mut frame = vec![0];
         frame.extend(u32::try_from(message.len()).expect("fits").to_be_bytes());
         frame.extend(message);
-        let request = grpc_request(http_body_util::Full::new(Bytes::from(frame)));
+        frame
+    }
+
+    /// Sends `body` as a gRPC `Export` request and returns the `grpc-status` header of an error
+    /// response.
+    async fn grpc_send<S: Signal>(service: &mut GrpcService<S>, body: Vec<u8>) -> Option<i32> {
+        use tonic::codegen::Service as _;
+        let request = grpc_request(http_body_util::Full::new(Bytes::from(body)));
         let response = service.call(request).await.expect("infallible");
         response
             .headers()
             .get("grpc-status")
             .map(|status| status.to_str().expect("ascii").parse().expect("a code"))
+    }
+
+    /// Sends one uncompressed gRPC `Export` message and returns the `grpc-status` header of an
+    /// error response.
+    async fn grpc_export<S: Signal>(service: &mut GrpcService<S>, message: Vec<u8>) -> Option<i32> {
+        grpc_send(service, grpc_frame(&message)).await
+    }
+
+    /// The permits of the [`ProbedLogs`] test's service.
+    static PROBED_PERMITS: Semaphore = Semaphore::const_new(1);
+    /// The free [`PROBED_PERMITS`] while a [`PermitProbe`] decoded, and when it was exported.
+    static FREE_AT_DECODE: AtomicUsize = AtomicUsize::new(usize::MAX);
+    static FREE_AT_EXPORT: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+    /// A request whose decode records the free [`PROBED_PERMITS`].
+    #[derive(Default)]
+    struct PermitProbe;
+
+    impl Message for PermitProbe {
+        fn encode_raw(&self, _buf: &mut impl prost::bytes::BufMut) {}
+
+        fn merge_field(
+            &mut self,
+            tag: u32,
+            wire_type: prost::encoding::WireType,
+            buf: &mut impl Buf,
+            ctx: prost::encoding::DecodeContext,
+        ) -> Result<(), prost::DecodeError> {
+            FREE_AT_DECODE.store(PROBED_PERMITS.available_permits(), Ordering::SeqCst);
+            prost::encoding::skip_field(wire_type, tag, buf, ctx)
+        }
+
+        fn encoded_len(&self) -> usize {
+            0
+        }
+
+        fn clear(&mut self) {}
+    }
+
+    /// A logs signal whose export records the free [`PROBED_PERMITS`].
+    struct ProbedLogs;
+
+    impl Signal for ProbedLogs {
+        type Request = PermitProbe;
+        type Response = ExportLogsServiceResponse;
+        const NAME: &'static str = "logs";
+        const GRPC_SERVICE: &'static str = LogsIngestService::GRPC_SERVICE;
+        const GRPC_EXPORT_PATH: &'static str = LogsIngestService::GRPC_EXPORT_PATH;
+
+        fn decode_json(_body: &[u8]) -> Result<Self::Request, String> {
+            unreachable!("gRPC only")
+        }
+
+        fn response_json(_response: &Self::Response) -> serde_json::Value {
+            unreachable!("gRPC only")
+        }
+
+        fn export(
+            &self,
+            _request: Self::Request,
+        ) -> impl Future<Output = Result<Self::Response, tonic::Status>> + Send {
+            FREE_AT_EXPORT.store(PROBED_PERMITS.available_permits(), Ordering::SeqCst);
+            std::future::ready(Ok(ExportLogsServiceResponse::default()))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_grpc_export_decodes_under_its_permit_and_releases_it_before_ingest() {
+        let mut service = GrpcService::new(ProbedLogs, None);
+        service.permits = &PROBED_PERMITS;
+        assert_eq!(grpc_export(&mut service, empty_entries(1)).await, None);
+        assert_eq!(
+            FREE_AT_DECODE.load(Ordering::SeqCst),
+            0,
+            "decoded under the permit"
+        );
+        assert_eq!(
+            FREE_AT_EXPORT.load(Ordering::SeqCst),
+            1,
+            "released before the export"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_grpc_export_of_more_than_one_message_is_refused() {
+        let mut service = GrpcService::new(CountedLogs::default(), None);
+        let mut body = grpc_frame(&empty_entries(1));
+        body.extend(grpc_frame(&empty_entries(1)));
+        assert_eq!(
+            grpc_send(&mut service, body).await,
+            Some(i32::from(tonic::Code::InvalidArgument))
+        );
+        assert_eq!(service.inner.0.load(Ordering::SeqCst), 0);
+        assert_eq!(grpc_export(&mut service, empty_entries(1)).await, None);
+        assert_eq!(
+            service.inner.0.load(Ordering::SeqCst),
+            1,
+            "one message is ingested"
+        );
     }
 
     #[tokio::test]
