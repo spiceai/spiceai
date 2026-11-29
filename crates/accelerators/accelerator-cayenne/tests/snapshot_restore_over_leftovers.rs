@@ -473,7 +473,7 @@ async fn a_slice_left_by_an_earlier_restore_does_not_block_the_next() {
     overwrite(&writer, 0..OLD_ROWS).await;
     let writer_manager = manager(&writer_accelerator, &writer_source, &location, &secrets).await;
     publish(&writer_manager, OLD_ROWS).await;
-    let (reader_accelerator, _reader_registry) = process().await;
+    let (reader_accelerator, reader_registry) = process().await;
     let old = manager(&reader_accelerator, &reader_source, &location, &secrets)
         .await
         .download_latest_snapshot()
@@ -490,7 +490,23 @@ async fn a_slice_left_by_an_earlier_restore_does_not_block_the_next() {
         .join("t.slice.json");
     std::fs::write(&leftover, br#"{"left":"by an earlier restore"}"#).expect("leftover slice");
 
+    // A process restart has no live instance claiming the reader's directories,
+    // so this one is dropped; while it lived, the next accelerator would be
+    // isolated to `{dir}-instance-{id}`.
+    let reader_data_dir = reader_accelerator
+        .cayenne_data_dir(&reader_source)
+        .expect("the reader's data dir");
+    drop(reader_accelerator);
+    drop(reader_registry);
+
     let (accelerator, registry) = process().await;
+    assert_eq!(
+        accelerator
+            .cayenne_data_dir(&reader_source)
+            .expect("the restarted reader's data dir"),
+        reader_data_dir,
+        "a restart must reopen the directories the previous instance restored into"
+    );
     let initial = open(&registry, &reader_source)
         .await
         .expect("open the reader");
