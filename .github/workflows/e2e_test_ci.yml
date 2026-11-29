@@ -199,8 +199,8 @@ jobs:
     needs: check_changes
     if: ${{ needs.check_changes.outputs.relevant_changes == 'true' }}
     # A backstop above the compile step's own bound below, leaving room for the artifact
-    # upload and the post steps.
-    timeout-minutes: 200
+    # upload and the post steps, including rust-cache's save on a trunk push.
+    timeout-minutes: ${{ github.ref == 'refs/heads/trunk' && 260 || 200 }}
     env:
       # `http-functions` for test/spicescript/secret-redaction.yaml, which registers
       # remote functions.
@@ -262,7 +262,16 @@ jobs:
         # so that a wedge here is cut by *this step* — which attributes the failure to the
         # compile — rather than by the job bound, which GitHub renders as the whole job
         # being cancelled.
-        timeout-minutes: 150
+        #
+        # A trunk push gets 210. It is the only run that saves the rust-cache entry
+        # (`save-if` above), and it saves only when the build succeeds. When a
+        # dependency change gives the entry a new key, every build restores the previous
+        # entry by prefix and recompiles most dependencies, which takes 130-160 minutes. A
+        # trunk build cut at 150 then saves nothing, so every later build is nearly cold
+        # too, and merge groups keep timing out until one trunk build happens to finish
+        # under the bound. Letting the trunk build finish ends that after one push. Merge
+        # groups keep 150, for the dequeue cost described above.
+        timeout-minutes: ${{ github.ref == 'refs/heads/trunk' && 210 || 150 }}
         id: build
         uses: $/.github/actions/build-spiced
         with:
@@ -445,27 +454,27 @@ jobs:
               sys.exit(f"::error::the installed spice CLI did not find and run the installed spiced at {want}: {got}")
           PY
 
-      # spicescript for `test_macos`'s macos-smoke scripts. Built here rather than there:
+      # testoperator, whose `script` subcommand runs `test_macos`'s macos-smoke scripts. Built here rather than there:
       # this job holds no OIDC token, while `test_macos` holds OpenAI's, and a build runs
       # every dependency's build script. The same profile and target directory as spiced,
       # so it reuses the dependencies that build just compiled.
-      - name: Build spicescript (macOS)
-        id: build-spicescript
+      - name: Build testoperator (macOS)
+        id: build-testoperator
         timeout-minutes: 30
         env:
           CARGO_TARGET_DIR: ${{ steps.build.outputs.target_dir }}
           CARGO_INCREMENTAL: 0
           CARGO_NET_GIT_FETCH_WITH_CLI: true
         run: |
-          cargo build --release -p spicescript
+          cargo build --release -p testoperator
           mkdir -p "$RUNNER_TEMP/spicescript-bin"
-          cp "$CARGO_TARGET_DIR/release/spicescript" "$RUNNER_TEMP/spicescript-bin/spicescript"
+          cp "$CARGO_TARGET_DIR/release/testoperator" "$RUNNER_TEMP/spicescript-bin/testoperator"
 
-      - name: Upload spicescript
+      - name: Upload testoperator
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: spicescript_darwin_aarch64
-          path: ${{ runner.temp }}/spicescript-bin/spicescript
+          name: testoperator_darwin_aarch64
+          path: ${{ runner.temp }}/spicescript-bin/testoperator
           retention-days: 1
 
       - name: Show sccache stats
@@ -987,7 +996,7 @@ jobs:
         if: ${{ !cancelled() && steps.install-spice.outcome == 'success' }}
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: spicescript_darwin_aarch64
+          name: testoperator_darwin_aarch64
           path: ${{ runner.temp }}/spicescript-bin
 
       # Several runner instances share each host; spicescript binds free ports and keeps
@@ -996,8 +1005,8 @@ jobs:
         if: ${{ !cancelled() && steps.spicescript.outcome == 'success' }}
         timeout-minutes: 10
         run: |
-          chmod +x "$RUNNER_TEMP/spicescript-bin/spicescript"
-          "$RUNNER_TEMP/spicescript-bin/spicescript" --jobs 2 \
+          chmod +x "$RUNNER_TEMP/spicescript-bin/testoperator"
+          "$RUNNER_TEMP/spicescript-bin/testoperator" script --jobs 2 \
             --only-tag macos-smoke \
             --spiced "$(command -v spiced)" \
             --spice-cli "$(command -v spice)" \
@@ -1403,7 +1412,7 @@ jobs:
         with:
           working-directory: test_app
 
-  # The runner for the scenario scripts in test/spicescript. Built beside spiced
+  # testoperator, which runs the scenario scripts in test/spicescript. Built beside spiced
   # rather than after it, so it adds nothing to the run's critical path.
   build_spicescript:
     environment: ci
@@ -1443,10 +1452,10 @@ jobs:
       - name: Test update_durations.py
         run: python3 -m unittest discover -s test/spicescript -p test_update_durations.py
 
-      - name: Build spicescript
+      - name: Build testoperator
         uses: $/.github/actions/build-tool
         with:
-          package: spicescript
+          package: testoperator
 
   # Runs the scenario scripts not tagged `long` against this run's spiced and
   # spice CLI, plus every script this run adds or changes. Every script, the
@@ -1491,9 +1500,23 @@ jobs:
         id: changed
         if: ${{ matrix.changed }}
         env:
-          BASE_SHA: ${{ github.event.merge_group.base_sha || github.event.before }}
+          BASE_REF: ${{ github.event.merge_group.base_ref }}
+          BEFORE_SHA: ${{ github.event.before }}
         run: |
           set -euo pipefail
+          # In a merge group, compare with the target branch's tip rather than
+          # `merge_group.base_sha`, which is the previous queue entry's commit: the
+          # queue merges the entries below one that passes, so a script changed by
+          # an entry below must run here too (see .github/actions/check-code-changes).
+          # The tip is HEAD's ancestor when only the queue advances the branch; a
+          # commit pushed around the queue only adds files that HEAD lacks, which
+          # the `--diff-filter` below drops.
+          if [ -n "$BASE_REF" ]; then
+            git fetch --no-tags --depth=1 origin "$BASE_REF"
+            BASE_SHA=$(git rev-parse FETCH_HEAD)
+          else
+            BASE_SHA="$BEFORE_SHA"
+          fi
           if [ -z "$BASE_SHA" ] || [ "$BASE_SHA" = 0000000000000000000000000000000000000000 ]; then
             echo "No base commit to compare with; no changed scripts to run."
             exit 0
@@ -1558,7 +1581,7 @@ jobs:
         if: ${{ matrix.partition == '1/2' }}
         run: |
           python3 test/spicescript/check_harness.py \
-            --runner "${{ steps.spicescript.outputs.path }}" \
+            --runner "${{ steps.spicescript.outputs.path }}" script \
             --spiced "$(command -v spiced)" \
             --work-dir "$RUNNER_TEMP/spicescript/harness-checks"
 
@@ -1571,7 +1594,7 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          "${{ steps.spicescript.outputs.path }}" --jobs 4 \
+          "${{ steps.spicescript.outputs.path }}" script --jobs 4 \
             --exclude-tag long \
             --partition ${{ matrix.partition }} \
             --spiced "$(command -v spiced)" \
@@ -1588,7 +1611,7 @@ jobs:
           SCRIPTS: ${{ steps.changed.outputs.passing }}
         run: |
           # shellcheck disable=SC2086 # SCRIPTS holds several paths
-          "${{ steps.spicescript.outputs.path }}" --jobs 4 \
+          "${{ steps.spicescript.outputs.path }}" script --jobs 4 \
             --spiced "$(command -v spiced)" \
             --spice-cli "$(command -v spice)" \
             --work-dir "$RUNNER_TEMP/spicescript" \
@@ -1607,7 +1630,7 @@ jobs:
           SCRIPTS: ${{ steps.changed.outputs.known }}
         run: |
           # shellcheck disable=SC2086 # SCRIPTS holds several paths
-          "${{ steps.spicescript.outputs.path }}" --jobs 4 --max-wait 30s \
+          "${{ steps.spicescript.outputs.path }}" script --jobs 4 --max-wait 30s \
             --spiced "$(command -v spiced)" \
             --spice-cli "$(command -v spice)" \
             --work-dir "$RUNNER_TEMP/spicescript" \
