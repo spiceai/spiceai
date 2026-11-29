@@ -151,9 +151,19 @@ async fn a_file_create_start_clears_the_positions_of_the_table_it_drops() {
         })
         .await
         .expect("binlog position");
+    let first_data_dir = first
+        .cayenne_data_dir(&source)
+        .expect("the first instance's data dir");
     drop((sidecar, first));
 
     let restarted = start(&source).await;
+    assert_eq!(
+        restarted
+            .cayenne_data_dir(&source)
+            .expect("the restarted instance's data dir"),
+        first_data_dir,
+        "a restart must reopen the directories the first instance used"
+    );
     let sidecar = restarted
         .sidecar(&source, OpenOption::OpenExisting)
         .await
