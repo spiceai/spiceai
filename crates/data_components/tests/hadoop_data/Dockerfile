@@ -1,4 +1,4 @@
-FROM spark:4.1.4@sha256:1d89b302e585e0de2b1034e50fad2ae6e21d09d6a1682037111654365a56bca3
+FROM spark:4.1.4@sha256:7b4366980e41e887276406f66ec21c2f57c445905f35a147927c3da87e3e5991
 USER root
 WORKDIR /data
 RUN apt-get update && apt-get install wget -y && wget https://public-data.spiceai.org/mc.linux-amd64.RELEASE.2025-08-13T08-35-41Z -O /usr/local/bin/mc && \

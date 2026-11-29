@@ -1305,6 +1305,7 @@ impl DataFusionBuilder {
 
         // Enable URL-based table resolution (e.g., SELECT * FROM 's3://bucket/data.parquet')
         // This is opt-in via `runtime.params.url_tables=enabled`
+        let mut url_tables = None;
         if self.url_tables_enabled {
             let url_table_factory = Arc::new(SpiceUrlTableFactory::new());
             url_table_factory.with_registry(Arc::clone(&spice_object_store_registry));
@@ -1317,6 +1318,7 @@ impl DataFusionBuilder {
 
             // Register the session state with the factory so it can infer schemas
             url_table_factory.with_state(ctx.state_weak_ref());
+            url_tables = Some(url_table_factory);
         }
 
         let caching = self.caching.unwrap_or(Arc::new(Caching::default()));
@@ -1402,9 +1404,11 @@ impl DataFusionBuilder {
             .config_mut()
             .set_extension(Arc::new(super::PlansGeneration(0)));
 
+        let (writer_role_changes, writer_role_changes_rx) = tokio::sync::mpsc::unbounded_channel();
         DataFusion {
             runtime_status: self.status,
             ctx: Arc::new(ctx),
+            url_table_factory: url_tables,
             data_writers: RwLock::new(HashSet::new()),
             data_update_broadcaster: crate::dataupdate::DataUpdateBroadcaster::new(),
             writable_catalogs: RwLock::new(HashSet::new()),
@@ -1443,6 +1447,8 @@ impl DataFusionBuilder {
             ),
             dataset_placements: dashmap::DashMap::new(),
             accelerator_engine_registry: self.accelerator_engine_registry,
+            writer_role_changes,
+            writer_role_changes_rx: parking_lot::Mutex::new(Some(writer_role_changes_rx)),
             acceleration_refresh_semaphore: self.accelerated_refresh_semaphore,
             query_admission_semaphore: self.query_admission_semaphore,
             query_admission_limit: self.query_admission_limit,

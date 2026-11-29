@@ -187,6 +187,7 @@ pub(crate) mod sql_validator;
 pub mod tool_udf;
 pub mod udf;
 pub mod udtf;
+pub(crate) mod url_table_datasets;
 
 pub(crate) use runtime_datafusion::resolve_table_reference;
 pub use runtime_datafusion::{
@@ -582,9 +583,6 @@ pub enum Error {
     #[snafu(display("Caching refresh mode only supports 'time_interval' for snapshots_trigger"))]
     UnsupportedSnapshotTriggerForCaching,
 
-    #[snafu(display("Invalid snapshot configuration: Only DuckDB and SQlite support snapshots"))]
-    UnsupportedAccelerationEngineForSnapshots,
-
     #[snafu(display(
         "refresh_mode: snapshot requires snapshot bootstrap to be enabled \
          (set `acceleration.snapshots: enabled` or `bootstrap_only`); \
@@ -662,7 +660,6 @@ impl Error {
                 | Self::UnsupportedStreamBatchesForBatchRefresh
                 | Self::UnsupportedRefreshCompleteForStream
                 | Self::UnsupportedSnapshotTriggerForCaching
-                | Self::UnsupportedAccelerationEngineForSnapshots
                 | Self::SnapshotRefreshModeRequiresSnapshots
                 | Self::SnapshotRefreshModeUnsupportedEngine { .. }
                 | Self::SnapshotRefreshModeReloadUnsupported { .. }
@@ -838,12 +835,9 @@ fn acceleration_rebuilt_message(cause: &str) -> String {
 }
 
 /// Converts a runtime `Engine` to a snapshot `AccelerationEngine`.
-///
-/// Returns `None` for engines that don't support file-based snapshots (e.g. Arrow).
-pub(crate) fn engine_to_acceleration_engine(engine: Engine) -> Option<AccelerationEngine> {
+pub(crate) fn engine_to_acceleration_engine(engine: Engine) -> AccelerationEngine {
     match engine {
-        Engine::Cayenne => Some(AccelerationEngine::Cayenne),
-        _ => None,
+        Engine::Cayenne => AccelerationEngine::Cayenne,
     }
 }
 
@@ -1451,6 +1445,9 @@ struct PlansGeneration(u64);
 
 pub struct DataFusion {
     pub ctx: Arc<SessionContext>,
+    /// Resolves `SELECT … FROM 's3://…'` and the other URL tables, when
+    /// `runtime.params.url_tables` enables them.
+    url_table_factory: Option<Arc<runtime_datafusion::url_table::SpiceUrlTableFactory>>,
     pub(crate) runtime_status: Arc<status::RuntimeStatus>,
     data_writers: RwLock<HashSet<TableReference>>,
     data_update_broadcaster: DataUpdateBroadcaster,
@@ -1546,6 +1543,11 @@ pub struct DataFusion {
     write_stats_notify: tokio::sync::Notify,
 
     pub(crate) accelerator_engine_registry: Arc<AcceleratorEngineRegistry>,
+    /// Names of datasets whose writer changed (`DataAccelerator::writer_role`),
+    /// for the runtime to reload; see [`Self::take_writer_role_changes`].
+    writer_role_changes: tokio::sync::mpsc::UnboundedSender<TableReference>,
+    writer_role_changes_rx:
+        parking_lot::Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<TableReference>>>,
     // Controls the parallelism of accelerated table refreshes
     acceleration_refresh_semaphore: Option<Arc<Semaphore>>,
     // Bounds concurrently-executing query plans — ordinary queries + DDL/DML +
@@ -1644,6 +1646,16 @@ impl std::fmt::Debug for DataFusion {
 }
 
 impl DataFusion {
+    /// Lets object-store URL tables borrow credentials from the datasets `datasets` lists.
+    pub(crate) fn set_url_table_datasets(
+        &self,
+        datasets: Arc<dyn runtime_datafusion::url_table::UrlTableDatasets>,
+    ) {
+        if let Some(factory) = &self.url_table_factory {
+            factory.with_datasets(datasets);
+        }
+    }
+
     #[must_use]
     pub fn builder(
         status: Arc<status::RuntimeStatus>,
@@ -1760,6 +1772,14 @@ impl DataFusion {
         }
 
         None
+    }
+
+    /// The names of datasets whose writer changed, to reload: taken once, by
+    /// the runtime.
+    pub fn take_writer_role_changes(
+        &self,
+    ) -> Option<tokio::sync::mpsc::UnboundedReceiver<TableReference>> {
+        self.writer_role_changes_rx.lock().take()
     }
 
     pub fn accelerator_engine_registry(&self) -> Arc<AcceleratorEngineRegistry> {
@@ -2098,7 +2118,8 @@ impl DataFusion {
             } => {
                 if let Some(accelerated_table) = accelerated_table {
                     tracing::debug!(
-                        "Registering dataset {dataset:?} with preloaded accelerated table"
+                        "Registering dataset {} with preloaded accelerated table",
+                        dataset.name
                     );
                     let (notifier, _permit) = self
                         .install_prepared_acceleration(&dataset, source, *accelerated_table, false)
@@ -4330,7 +4351,7 @@ impl DataFusion {
         source: &Arc<dyn DataConnector>,
         federated_read_table: FederatedTable,
     ) -> Result<AccelerationSetup> {
-        tracing::trace!("Creating accelerated table {dataset:?}");
+        tracing::trace!("Creating accelerated table {}", dataset.name);
 
         // A writable dataset writes through its source (or, for write-back, back to
         // it), so the source must accept writes, unless its writes stay in the
@@ -4817,17 +4838,6 @@ impl DataFusion {
             None => None,
         };
 
-        // Arrow accelerators do not have engine-level write completion retention hooks,
-        // so apply retention_sql from the refresh write path.
-        if let Some(retention_delete_expr) = retention_delete_expr.clone()
-            && matches!(
-                acceleration_settings.engine,
-                Engine::Arrow | Engine::PartitionedArrow
-            )
-        {
-            refresh.write_retention_sql_delete_expr = Some(retention_delete_expr);
-        }
-
         // Create the accelerator write mutex early so it can be shared between the DataConnector, Refresher and the AcceleratedTable.
         let accelerator_write_mutex: Arc<Mutex<()>> = Arc::new(Mutex::new(()));
 
@@ -5161,7 +5171,43 @@ impl DataFusion {
             accelerated_table_builder.metrics(metrics.clone());
         }
 
-        if refresh_mode == RefreshMode::Changes {
+        // With accelerations shared through one location, another instance may
+        // write this one: then this instance serves its queries, runs no refresh
+        // and consumes no change stream, and the dataset reloads when that
+        // changes (see `watch_writer_role`).
+        let writer_role = match self
+            .accelerator_engine_registry
+            .get_accelerator_engine(acceleration_settings.engine)
+            .await
+        {
+            Some(engine) => engine.writer_role(dataset).await,
+            None => None,
+        };
+        let replica = writer_role.as_ref().is_some_and(|role| !*role.borrow());
+        if writer_role.is_some() {
+            // The writer records its completed initial load in the location;
+            // a replica is ready from then on.
+            let initial_load = shared_initial_load_record(dataset).await?;
+            accelerated_table_builder.shared(if replica {
+                runtime_table::accelerated::SharedAcceleration::Replica { initial_load }
+            } else {
+                runtime_table::accelerated::SharedAcceleration::Writer { initial_load }
+            });
+        }
+        if replica {
+            // Never polled: the refresh that would consume it does not start.
+            match refresh_mode {
+                RefreshMode::Changes => {
+                    accelerated_table_builder.changes_stream(futures::stream::empty().boxed());
+                }
+                RefreshMode::Append if dataset.time_column.is_none() => {
+                    accelerated_table_builder.append_stream(futures::stream::empty().boxed());
+                }
+                _ => {}
+            }
+        }
+
+        if refresh_mode == RefreshMode::Changes && !replica {
             // Make the dataset's `on_schema_change` policy + constraint columns
             // available to the CDC apply loop before the changes stream starts.
             // Connectors (e.g. Debezium) may have pre-installed a default; this
@@ -5215,7 +5261,7 @@ impl DataFusion {
         // accelerator engine, including Cayenne. When the source does not
         // provide an append_stream, Cayenne falls back to its own validation
         // (supports primary_key); other engines require time_column.
-        if refresh_mode == RefreshMode::Append && dataset.time_column.is_none() {
+        if refresh_mode == RefreshMode::Append && dataset.time_column.is_none() && !replica {
             if let Some(append_stream) = source.append_stream(source_table_provider) {
                 accelerated_table_builder.append_stream(append_stream);
             } else if acceleration_settings.engine != Engine::Cayenne {
@@ -5312,6 +5358,14 @@ impl DataFusion {
                 dataset_name: dataset.name.to_string(),
             },
         )?;
+        if let Some(role) = writer_role {
+            accelerated_table.attach_task(self.io_runtime.spawn(watch_writer_role(
+                role,
+                !replica,
+                dataset.name.clone(),
+                self.writer_role_changes.clone(),
+            )));
+        }
 
         if let Some((subscription, state)) = snapshot_subscription
             && let Some(requester) = accelerated_table.refresh_requester()
@@ -5663,9 +5717,8 @@ impl DataFusion {
             // Snapshot before recreating (best-effort)
             if let Ok(layout) =
                 get_acceleration_layout(dataset, &self.accelerator_engine_registry).await
-                && let Some(accel_engine) =
-                    engine_to_acceleration_engine(acceleration_settings.engine)
             {
+                let accel_engine = engine_to_acceleration_engine(acceleration_settings.engine);
                 // The same engine-specific override the normal creation path resolves,
                 // so the archive is in the format that engine's bootstrap consumes —
                 // a Cayenne snapshot without its per-dataset metastore slice becomes
@@ -6804,7 +6857,9 @@ impl DataFusion {
             Arc::clone(&refresh_schema),
         )
         .context(RefreshSqlSnafu)?;
-        if selected_schema != refresh_schema {
+        // Compare the columns only: the acceleration's schema metadata (such as the
+        // accelerator name) is not something the refresh SQL selects.
+        if selected_schema.fields() != refresh_schema.fields() {
             return RefreshSqlSchemaChangeDisallowedSnafu {
                 dataset_name: Arc::from(dataset_name.to_string()),
                 selected_columns: Arc::from(
@@ -6913,7 +6968,7 @@ impl DataFusion {
         source: Arc<dyn DataConnector>,
         federated_read_table: FederatedTable,
     ) -> Result<()> {
-        tracing::debug!("Registering federated table {dataset:?}");
+        tracing::debug!("Registering federated table {}", dataset.name);
         let table_exists = self.ctx.table_exist(dataset.name.clone()).unwrap_or(false);
         if table_exists {
             return TableAlreadyExistsSnafu.fail();
@@ -6988,6 +7043,10 @@ impl DataFusion {
         }
         ensure_schema_exists(&self.ctx, SPICE_DEFAULT_CATALOG, &view.name)?;
 
+        sql_depth_guard::ensure_data_types_within_depth_limit(&view.sql, &PostgreSqlDialect {})
+            .map_err(|e| Error::UnableToCreateView {
+                reason: format_datafusion_error(&e),
+            })?;
         let statements = DFParser::parse_sql_with_dialect(&view.sql, &PostgreSqlDialect {})
             .context(UnableToParseSqlSnafu)?;
         if statements.len() != 1 {
@@ -6999,11 +7058,16 @@ impl DataFusion {
             }
             .fail();
         }
+        sql_depth_guard::ensure_statement_within_depth_limits(&statements[0]).map_err(|e| {
+            Error::UnableToCreateView {
+                reason: format_datafusion_error(&e),
+            }
+        })?;
 
         let ctx = Arc::clone(&self.ctx);
         let df_ref = Arc::clone(self);
-        let dependent_table_names = view::get_dependent_table_names(&statements[0]);
         let status = self.runtime_status();
+        let dependent_table_names = view::get_view_dependencies(&statements[0], &status);
 
         let table = view.name.clone();
         tracing::debug!("Creating view {table} with dependent tables {dependent_table_names:?}");
@@ -8277,6 +8341,64 @@ pub fn is_schema_mismatch(error: &runtime_query_engine::query_engine::Error) -> 
         .is_some_and(|e| matches!(e, Error::SchemaMismatch { .. }))
 }
 
+/// Where the instance writing `dataset`'s shared acceleration records its
+/// completed initial load, and the other instances read it.
+async fn shared_initial_load_record(
+    dataset: &Dataset,
+) -> Result<Arc<dyn runtime_checkpoint_api::BlobCheckpointStore>> {
+    crate::dataaccelerator::spice_sys::checkpoint_store(
+        dataset,
+        runtime_checkpoint_api::INITIAL_LOAD_TABLE,
+    )
+    .await
+    .ok_or_else(|| Error::AccelerationRegistration {
+        source: format!(
+            "Dataset '{}' could not open the record of its initial load in the shared state location",
+            dataset.name
+        )
+        .into(),
+    })
+}
+
+/// How often a table that serves the wrong writer role asks again for its
+/// dataset to be reloaded, after a reload that did not replace it.
+const WRITER_ROLE_RELOAD_RETRY: Duration = Duration::from_secs(15);
+
+/// Ask for `dataset` to be reloaded once this instance starts or stops
+/// writing its acceleration: a takeover reopens it from the committed state
+/// and starts its refresh, a handover stops it. `built_as_writer` is the role
+/// the table was built for, so a change between reading the role and starting
+/// this watch reloads it too. The task belongs to the table: while the table
+/// still serves the wrong role, because a reload failed (its source could not
+/// be reached, say), it asks again, and a reload that replaces the table ends
+/// it.
+async fn watch_writer_role(
+    mut role: data_accelerator_api::WriterRole,
+    built_as_writer: bool,
+    dataset: TableReference,
+    reloads: tokio::sync::mpsc::UnboundedSender<TableReference>,
+) {
+    loop {
+        if *role.borrow_and_update() == built_as_writer {
+            if role.changed().await.is_err() {
+                return;
+            }
+            continue;
+        }
+        if reloads.send(dataset.clone()).is_err() {
+            return;
+        }
+        tokio::select! {
+            changed = role.changed() => {
+                if changed.is_err() {
+                    tokio::time::sleep(WRITER_ROLE_RELOAD_RETRY).await;
+                }
+            }
+            () = tokio::time::sleep(WRITER_ROLE_RELOAD_RETRY) => {}
+        }
+    }
+}
+
 impl Drop for DataFusion {
     fn drop(&mut self) {
         tracing::debug!("DataFusion resources cleanup");
@@ -8355,12 +8477,10 @@ async fn build_snapshot_creation_config(
     // that states it — rationale on `archive_would_be_unrestorable`. A copy per
     // publish path is how the periodic path came to publish an archive the
     // pre-recreation path already refused.
-    if engine_to_acceleration_engine(acceleration_settings.engine).is_some_and(|engine| {
-        data_accelerator_api::snapshots::archive_would_be_unrestorable(
-            &engine,
-            snapshot_engine_override.as_ref(),
-        )
-    }) {
+    if data_accelerator_api::snapshots::archive_would_be_unrestorable(
+        &engine_to_acceleration_engine(acceleration_settings.engine),
+        snapshot_engine_override.as_ref(),
+    ) {
         tracing::warn!(
             dataset = %dataset.name,
             "Dataset '{}' will not publish snapshots: its Cayenne metastore catalog is unavailable, so an archive of it would carry no metastore slice and could not be restored. Check that this dataset's `cayenne_metadata_dir` and data directory are readable.",
@@ -8463,11 +8583,6 @@ async fn build_snapshot_creation_config(
 
     let acceleration_engine = match acceleration_settings.engine {
         Engine::Cayenne => AccelerationEngine::Cayenne,
-        _ => {
-            // This code is unreachable since build_snapshot_creation_config is
-            // only called iff acceleration_file_path returned Some(<file_path>)
-            return Err(Error::UnsupportedAccelerationEngineForSnapshots);
-        }
     };
 
     Ok(SnapshotManager::try_new(
@@ -8523,10 +8638,7 @@ async fn build_snapshot_refresh_state(
     }
 
     // 2. engine must be snapshot-capable (file-based with a known layout).
-    let acceleration_engine = engine_to_acceleration_engine(acceleration_settings.engine)
-        .ok_or_else(|| Error::SnapshotRefreshModeUnsupportedEngine {
-            engine: acceleration_settings.engine.to_string(),
-        })?;
+    let acceleration_engine = engine_to_acceleration_engine(acceleration_settings.engine);
 
     // 3. accelerator must support reload_from_snapshot.
     let accelerator = df
@@ -9117,6 +9229,51 @@ mod tests {
             resolved.is::<MemTable>(),
             "get_accelerated_table_provider must peel the metadata layer to reach the inner provider"
         );
+    }
+
+    /// A Cayenne acceleration's schema carries `spice.accelerator` metadata, which a refresh
+    /// SQL's column list does not. Selecting the acceleration's columns must still be
+    /// accepted, and any other column list refused.
+    #[tokio::test]
+    async fn update_refresh_sql_compares_columns_not_schema_metadata() {
+        let runtime = RuntimeBuilder::new().build().await;
+        let df = DataFusion::builder(
+            status::RuntimeStatus::new(),
+            runtime.accelerator_engine_registry(),
+            Handle::current(),
+        )
+        .build();
+        let schema = Arc::new(Schema::new_with_metadata(
+            vec![
+                Field::new("id", DataType::Int64, true),
+                Field::new("kind", DataType::Utf8, true),
+            ],
+            HashMap::from([("spice.accelerator".to_string(), "cayenne".to_string())]),
+        ));
+        df.ctx
+            .register_table(
+                TableReference::bare("events"),
+                Arc::new(MemTable::try_new(schema, vec![vec![]]).expect("mem table")),
+            )
+            .expect("table should register");
+
+        for sql in [
+            "SELECT id, kind FROM events WHERE id > 1",
+            "SELECT * FROM events",
+        ] {
+            df.update_refresh_sql(TableReference::bare("events"), sql.to_string())
+                .await
+                .unwrap_or_else(|e| panic!("{sql} selects the acceleration's columns: {e}"));
+        }
+        for sql in ["SELECT id FROM events", "SELECT kind, id FROM events"] {
+            let result = df
+                .update_refresh_sql(TableReference::bare("events"), sql.to_string())
+                .await;
+            assert!(
+                matches!(result, Err(Error::RefreshSqlSchemaChangeDisallowed { .. })),
+                "{sql} must be refused: {result:?}"
+            );
+        }
     }
 
     #[tokio::test]
