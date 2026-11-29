@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import importlib.util
 import io
 import json
@@ -273,10 +275,266 @@ class ClassificationTest(unittest.TestCase):
         self.assertEqual(gate.one_line("value ##[add-mask]hidden ##[error]spoofed"), "value ## [add-mask]hidden ## [error]spoofed")
 
 
+# The shape of codeql-analysis.yml: workflow-level settings, the analyze job
+# (a block scalar with characters that would be YAML syntax outside one), then
+# the gate.
+GATE_WORKFLOW = """\
+name: 'CodeQL'
+
+# Header comment.
+on:
+  pull_request:
+    branches:
+      - trunk
+  merge_group:
+    branches:
+      - trunk
+  push:
+    branches:
+      - trunk
+    paths-ignore:
+      - '.github/**'
+
+permissions:
+  contents: read
+
+jobs:
+  analyze:
+    name: Analyze
+    # Never on a pull request.
+    if: ${{ github.event_name != 'pull_request' }}
+    runs-on: spiceai-macos-large
+    permissions:
+      actions: read
+      contents: read
+    strategy:
+      matrix:
+        language: ['rust']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@33d7b85da1a04171e211befe2c739303b9a4c066 # v4.39.3
+        with:
+          languages: ${{ matrix.language }}
+      - name: Show stats
+        if: always() && env.SCCACHE_SETUP == 'true'
+        run: |
+          sccache --show-stats || echo "::warning::it's down {" &
+          ls *.sarif   # not a YAML comment
+      - name: Perform CodeQL analysis
+        uses: github/codeql-action/analyze@33d7b85da1a04171e211befe2c739303b9a4c066 # v4.39.3
+        with:
+          upload: never
+          output: ${{ runner.temp }}/codeql-sarif
+
+  # The merge-queue gate.
+  gate:
+    name: CodeQL merge-queue gate
+    needs: analyze
+    if: ${{ !cancelled() && github.event_name == 'merge_group' }}
+    runs-on: spiceai-dev-runners
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - name: Require a successful analysis
+        if: needs.analyze.result != 'success'
+        run: exit 1
+      - name: Fail on new CodeQL results
+        env:
+          QUEUE_SHA: ${{ github.event.merge_group.head_sha }}
+        run: |
+          set -euo pipefail
+          python3 -I "${RUNNER_TEMP}/codeql-gate/codeql_new_alerts.py" gate
+"""
+
+SAME, CHANGED, UNSPLITTABLE = "analyze job only", "outside the analyze job", "fails closed"
+ALL = "every occurrence"
+PIN = "33d7b85da1a04171e211befe2c739303b9a4c066 # v4.39.3"
+GATE_PERMISSIONS = (
+    "    permissions:\n      actions: read\n      contents: read\n    steps:\n      - name: Require a successful analysis\n"
+)
+GATE_SECTION = GATE_WORKFLOW[GATE_WORKFLOW.index("\n  # The merge-queue gate.\n") :]
+JOBS_SECTION = GATE_WORKFLOW[GATE_WORKFLOW.index("jobs:\n") :]
+
+# (name, expected, edits, detail). An edit is (old, new), (old, new, ALL), or
+# (None, appended). `detail` is the reason for a layout that fails closed, and
+# otherwise whether a YAML parser sees the change at all (False for a comment):
+# test_codeql_workflow.py checks each expectation against PyYAML.
+WORKFLOW_EDITS = [
+    ("codeql-action pin bump", SAME, [(PIN, "0123456789abcdef0123456789abcdef01234567 # v4.40.0", ALL)], True),
+    ("analyze runner", SAME, [("    runs-on: spiceai-macos-large\n", "    runs-on: spiceai-macos\n")], True),
+    (
+        "analyze query config",
+        SAME,
+        [(
+            "          languages: ${{ matrix.language }}\n",
+            "          languages: ${{ matrix.language }}\n          queries: security-extended\n"
+            "          config-file: ./.github/codeql/codeql-config.yml\n",
+        )],
+        True,
+    ),
+    (
+        "analyze step with a run block",
+        SAME,
+        [(
+            "      - name: Perform CodeQL analysis\n",
+            "      - name: Debug\n        env: {A: '1', B: \"2\"}\n        run: |\n"
+            "          echo \"it's {\" && ls *.sarif & wait\n          # a shell comment\n"
+            "          \techo tab after the indentation\n\n      - name: Perform CodeQL analysis\n",
+        )],
+        True,
+    ),
+    ("analyze comment", SAME, [("    # Never on a pull request.\n", "    # Never on a pull request; see the header.\n")], False),
+    (
+        "gate condition",
+        CHANGED,
+        [("    if: ${{ !cancelled() && github.event_name == 'merge_group' }}\n", "    if: ${{ github.event_name == 'merge_group' }}\n")],
+        True,
+    ),
+    ("gate step", CHANGED, [("        run: exit 1\n", "        run: exit 0\n")], True),
+    (
+        "gate permissions",
+        CHANGED,
+        [(GATE_PERMISSIONS, GATE_PERMISSIONS.replace("      contents: read\n", "      contents: read\n      security-events: write\n"))],
+        True,
+    ),
+    ("gate removed", CHANGED, [(GATE_SECTION, "\n")], True),
+    ("gate indented into the analyze job", CHANGED, [("\n  gate:\n", "\n    gate:\n")], True),
+    ("workflow defaults", CHANGED, [("jobs:\n", "defaults:\n  run:\n    shell: sh\n\njobs:\n")], True),
+    ("workflow env", CHANGED, [("jobs:\n", "env:\n  BASH_ENV: ./setup.sh\n\njobs:\n")], True),
+    ("workflow permissions", CHANGED, [("permissions:\n  contents: read\n", "permissions:\n  contents: write\n")], True),
+    (
+        "workflow trigger",
+        CHANGED,
+        [("  merge_group:\n    branches:\n      - trunk\n", "  merge_group:\n    branches:\n      - trunk\n    paths-ignore:\n      - 'docs/**'\n")],
+        True,
+    ),
+    ("workflow concurrency", CHANGED, [("jobs:\n", "concurrency:\n  group: codeql\n  cancel-in-progress: true\n\njobs:\n")], True),
+    ("job added after the gate", CHANGED, [(None, "\n  extra:\n    runs-on: x\n    steps:\n      - run: echo\n")], True),
+    ("job added before analyze", CHANGED, [("jobs:\n  analyze:\n", "jobs:\n  first:\n    runs-on: x\n    steps:\n      - run: echo\n  analyze:\n")], True),
+    ("header comment", CHANGED, [("# Header comment.\n", "# An edited header comment.\n")], False),
+    ("leading document marker", CHANGED, [("name: 'CodeQL'\n", "---\nname: 'CodeQL'\n")], False),
+    ("analyze job missing", UNSPLITTABLE, [("  analyze:\n", "  scan:\n")], "no 'analyze' job"),
+    ("analyze job twice", UNSPLITTABLE, [(None, "  analyze:\n    runs-on: x\n")], "a second 'analyze' job"),
+    ("analyze job twice, in another case", UNSPLITTABLE, [(None, "  Analyze:\n    runs-on: x\n")], "a second 'Analyze' job"),
+    ("analyze key off the jobs' indentation", UNSPLITTABLE, [("  analyze:\n", "   analyze:\n")], "indented less than the jobs"),
+    ("tab in the indentation", UNSPLITTABLE, [("    runs-on: spiceai-macos-large\n", "  \truns-on: spiceai-macos-large\n")], "a tab in the indentation"),
+    ("flow-style jobs", UNSPLITTABLE, [(JOBS_SECTION, "jobs: {analyze: {runs-on: x}, gate: {runs-on: y}}\n")], "a 'jobs:' key with a value"),
+    ("flow-style analyze job", UNSPLITTABLE, [("  analyze:\n", "  analyze: {name: Analyze}\n  scan:\n")], "a job key that is not a plain 'id:'"),
+    ("quoted job key", UNSPLITTABLE, [("\n  gate:\n", "\n  'gate':\n")], "a job key that is not a plain 'id:'"),
+    ("job with an inline value", UNSPLITTABLE, [(None, "  extra: {runs-on: x}\n")], "a job key that is not a plain 'id:'"),
+    (
+        "flow collection swallowing the analyze key",
+        UNSPLITTABLE,
+        [("jobs:\n  analyze:\n", "jobs:\n  first:\n    steps: [\n  analyze:\n")],
+        "a flow collection ('[' or '{') that continues onto the next line",
+    ),
+    (
+        "quoted string swallowing the analyze key",
+        UNSPLITTABLE,
+        [("jobs:\n  analyze:\n", "jobs:\n  first:\n    env:\n      X: \"abc\n  analyze:\n")],
+        "a quoted string that continues onto the next line",
+    ),
+    (
+        "anchor in the analyze job aliased by the gate",
+        UNSPLITTABLE,
+        [
+            ("    runs-on: spiceai-macos-large\n", "    runs-on: &runner spiceai-macos-large\n"),
+            ("    runs-on: spiceai-dev-runners\n", "    runs-on: *runner\n"),
+        ],
+        "a YAML anchor or alias",
+    ),
+    (
+        "merge key in the gate",
+        UNSPLITTABLE,
+        [(GATE_PERMISSIONS, GATE_PERMISSIONS.replace("      actions: read\n", "      <<: {actions: read}\n"))],
+        "a YAML merge key",
+    ),
+    ("YAML tag", UNSPLITTABLE, [("    runs-on: spiceai-dev-runners\n", "    runs-on: !!str spiceai-dev-runners\n")], "a YAML tag"),
+    ("second top-level jobs key", UNSPLITTABLE, [(None, "jobs:\n  gate:\n    runs-on: x\n")], "a second top-level 'jobs' key"),
+    ("second document", UNSPLITTABLE, [(None, "---\nname: other\n")], "a top-level line that is not a plain 'key:'"),
+    ("CRLF line endings", UNSPLITTABLE, [("\n", "\r\n", ALL)], "the character U+000D"),
+    ("bare CR inside the analyze job", UNSPLITTABLE, [("    name: Analyze\n", "    name: Analyze\r  extra:\r    runs-on: x\n")], "the character U+000D"),
+    (
+        "Unicode line separator inside the analyze job",
+        UNSPLITTABLE,
+        [("    name: Analyze\n", "    name: Analyze\u2028  extra:\u2028    runs-on: x\n")],
+        "the character U+2028",
+    ),
+    ("complex mapping key", UNSPLITTABLE, [("permissions:\n  contents: read\n", "? permissions\n: {contents: read}\n")], "a complex mapping key"),
+    ("explicit block indentation", UNSPLITTABLE, [("        run: |\n          sccache", "        run: |2\n          sccache")], "a block scalar header"),
+]
+
+
+def edited_workflow(name):
+    _, _, edits, _ = next(case for case in WORKFLOW_EDITS if case[0] == name)
+    text = GATE_WORKFLOW
+    for edit in edits:
+        old, new = edit[0], edit[1]
+        if old is None:
+            text += new
+            continue
+        expected = text.count(old) if len(edit) == 3 else 1
+        if text.count(old) != expected or not expected:
+            raise AssertionError(f"edit {name!r}: {old!r} occurs {text.count(old)} times")
+        text = text.replace(old, new)
+    return text
+
+
+class GateRegionTest(unittest.TestCase):
+    """The workflow check compares everything but the analyze job's body, and fails closed on any other layout."""
+
+    base = gate.gate_region(GATE_WORKFLOW)
+
+    def test_only_the_analyze_job_body_is_left_out(self):
+        head, tail = self.base
+        lines = GATE_WORKFLOW.split("\n")
+        left_out = lines[len(head) : len(lines) - len(tail)]
+        self.assertEqual(head[-1], "  analyze:")
+        self.assertEqual(left_out[0], "    name: Analyze")
+        self.assertEqual(left_out[-1], "          output: ${{ runner.temp }}/codeql-sarif")
+        self.assertEqual(tail[:3], ("", "  # The merge-queue gate.", "  gate:"))
+
+    def cases(self, expected):
+        names = [case[0] for case in WORKFLOW_EDITS if case[1] == expected]
+        self.assertGreater(len(names), 4)
+        return names
+
+    def test_edits_inside_the_analyze_job_keep_the_region(self):
+        for name in self.cases(SAME):
+            with self.subTest(name):
+                self.assertEqual(gate.gate_region(edited_workflow(name)), self.base)
+
+    def test_edits_outside_the_analyze_job_change_the_region(self):
+        for name in self.cases(CHANGED):
+            with self.subTest(name):
+                self.assertNotEqual(gate.gate_region(edited_workflow(name)), self.base)
+
+    def test_layouts_that_could_hide_the_gate_in_the_analyze_job_fail_closed(self):
+        for name in self.cases(UNSPLITTABLE):
+            reason = next(case[3] for case in WORKFLOW_EDITS if case[0] == name)
+            with self.subTest(name):
+                with self.assertRaises(gate.UnsplittableWorkflow) as caught:
+                    gate.gate_region(edited_workflow(name))
+                self.assertIn(reason, str(caught.exception))
+
+
 REPO = "spiceai/spiceai"
 RUN_ID = 100
 QUEUE, BASE, PARENT, GRANDPARENT = ("1" * 40, "2" * 40, "3" * 40, "4" * 40)
-WORKFLOW_BLOB, CHANGED_BLOB = "a" * 40, "b" * 40
+
+
+def contents_entry(text):
+    """A contents API response for a file, with git's blob id for its bytes."""
+    data = text.encode("utf-8")
+    return {
+        "type": "file",
+        "encoding": "base64",
+        "size": len(data),
+        "sha": hashlib.sha1(b"blob %d\x00" % len(data) + data).hexdigest(),
+        "content": base64.encodebytes(data).decode("ascii"),
+    }
 
 
 def push_run(run_id, sha, **overrides):
@@ -298,12 +556,14 @@ class FakeGitHub:
     """Serves the gate's REST calls from dictionaries and records them."""
 
     def __init__(self):
-        self.blobs = {
-            QUEUE: WORKFLOW_BLOB,
-            BASE: WORKFLOW_BLOB,
-            "refs/heads/trunk": WORKFLOW_BLOB,
-            "refs/heads/release/2.4": WORKFLOW_BLOB,
+        self.workflows = {
+            QUEUE: GATE_WORKFLOW,
+            BASE: GATE_WORKFLOW,
+            "refs/heads/trunk": GATE_WORKFLOW,
+            "refs/heads/release/2.4": GATE_WORKFLOW,
         }
+        # Raw contents API responses that override `workflows` for a ref.
+        self.entries = {}
         self.parents = {BASE: [PARENT], PARENT: [GRANDPARENT], GRANDPARENT: []}
         self.runs = {}
         self.artifacts = {RUN_ID: [{"id": 9000, "name": "codeql-sarif-rust", "expired": False}]}
@@ -313,7 +573,8 @@ class FakeGitHub:
     def get_json(self, path, params=None):
         self.calls.append((path, dict(params or {})))
         if path == f"/repos/{REPO}/contents/.github/workflows/codeql-analysis.yml":
-            return {"sha": self.blobs[params["ref"]]}
+            ref = params["ref"]
+            return self.entries[ref] if ref in self.entries else contents_entry(self.workflows[ref])
         if path.startswith(f"/repos/{REPO}/git/commits/"):
             return {"parents": [{"sha": sha} for sha in self.parents[path.rsplit("/", 1)[1]]]}
         if path == f"/repos/{REPO}/actions/workflows/codeql-analysis.yml/runs":
@@ -453,26 +714,100 @@ class GateTest(unittest.TestCase):
         with self.assertRaisesRegex(gate.GateError, f"Run {RUN_ID} has no unexpired"):
             self.run_gate(github)
 
-    def test_batch_that_changes_the_analysis_workflow_fails(self):
+    def test_batch_that_changes_the_gate_job_fails(self):
         github = FakeGitHub()
-        github.blobs[QUEUE] = CHANGED_BLOB
+        edited = edited_workflow("gate condition")
+        github.workflows[QUEUE] = edited
         github.add_baseline(BASE, 200, sarif())
         code, out = self.run_gate(github)
         self.assertEqual(code, gate.EXIT_BLOCKED, out)
-        self.assertIn("::error::This batch's '.github/workflows/codeql-analysis.yml' differs from 'trunk'", out)
+        line = edited.split("\n").index("    if: ${{ github.event_name == 'merge_group' }}") + 1
+        self.assertIn(
+            "::error::This batch changes '.github/workflows/codeql-analysis.yml' outside its 'analyze' job, "
+            f"compared with 'trunk' (blob {contents_entry(edited)['sha'][:12]} at the batch commit, "
+            f"{contents_entry(GATE_WORKFLOW)['sha'][:12]} on 'trunk'; the first difference is at line {line} "
+            "of the batch's copy).",
+            out,
+        )
         self.assertIn("No new results", out)
+
+    def test_batch_that_changes_a_workflow_setting_fails(self):
+        github = FakeGitHub()
+        edited = edited_workflow("workflow env")
+        github.workflows[QUEUE] = edited
+        github.add_baseline(BASE, 200, sarif())
+        code, out = self.run_gate(github)
+        self.assertEqual(code, gate.EXIT_BLOCKED, out)
+        self.assertIn(f"the first difference is at line {edited.split(chr(10)).index('env:') + 1} of the batch's copy", out)
+
+    def test_batch_that_changes_only_the_analyze_job_passes(self):
+        github = FakeGitHub()
+        github.workflows[QUEUE] = edited_workflow("codeql-action pin bump")
+        github.add_baseline(BASE, 200, sarif())
+        code, out = self.run_gate(github)
+        self.assertEqual(code, gate.EXIT_PASS, out)
+        self.assertIn(
+            "This batch changes '.github/workflows/codeql-analysis.yml' only inside its 'analyze' job", out
+        )
+        self.assertNotIn("::error::", out)
 
     def test_batch_queued_behind_a_workflow_change_fails(self):
         # A queued group's base is the previous group's queue commit. When that
         # group edited the workflow, the base already carries the edit, so only
         # the branch shows the difference.
         github = FakeGitHub()
-        github.blobs[QUEUE] = CHANGED_BLOB
-        github.blobs[BASE] = CHANGED_BLOB
+        github.workflows[QUEUE] = github.workflows[BASE] = edited_workflow("gate step")
         github.add_baseline(BASE, 200, sarif())
         code, out = self.run_gate(github)
         self.assertEqual(code, gate.EXIT_BLOCKED, out)
-        self.assertIn("differs from 'trunk'", out)
+        self.assertIn("outside its 'analyze' job, compared with 'trunk'", out)
+
+    def test_batch_copy_that_cannot_be_split_fails_closed(self):
+        github = FakeGitHub()
+        edited = edited_workflow("anchor in the analyze job aliased by the gate")
+        github.workflows[QUEUE] = edited
+        github.add_baseline(BASE, 200, sarif())
+        line = edited.split("\n").index("    runs-on: &runner spiceai-macos-large") + 1
+        with self.assertRaisesRegex(
+            gate.GateError,
+            rf"The copy of '\.github/workflows/codeql-analysis\.yml' at the batch commit {QUEUE[:12]} cannot be split "
+            rf"into its 'analyze' job and the rest \(a YAML anchor or alias, line {line}\)",
+        ):
+            self.run_gate(github)
+
+    def test_branch_copy_that_cannot_be_split_fails_only_a_batch_that_edits_the_file(self):
+        unsplittable = edited_workflow("YAML tag")
+        github = FakeGitHub()
+        github.workflows["refs/heads/trunk"] = github.workflows[QUEUE] = unsplittable
+        github.add_baseline(BASE, 200, sarif())
+        code, out = self.run_gate(github)
+        self.assertEqual(code, gate.EXIT_PASS, out)
+
+        github = FakeGitHub()
+        github.workflows["refs/heads/trunk"] = unsplittable
+        github.add_baseline(BASE, 200, sarif())
+        line = unsplittable.split("\n").index("    runs-on: !!str spiceai-dev-runners") + 1
+        with self.assertRaisesRegex(gate.GateError, rf"The copy of .* on 'trunk' cannot be split .*\(a YAML tag, line {line}\)"):
+            self.run_gate(github)
+
+    def test_workflow_content_must_match_its_blob(self):
+        github = FakeGitHub()
+        entry = contents_entry(edited_workflow("gate step"))
+        # A body cut short: the blob id is the whole file's.
+        entry["content"] = base64.encodebytes(edited_workflow("gate step").encode()[:-200]).decode()
+        github.entries[QUEUE] = entry
+        github.add_baseline(BASE, 200, sarif())
+        with self.assertRaisesRegex(gate.GateError, rf"at {QUEUE} does not match its blob {entry['sha'][:12]}"):
+            self.run_gate(github)
+
+    def test_workflow_without_content_fails_closed(self):
+        github = FakeGitHub()
+        entry = contents_entry(edited_workflow("gate step"))
+        entry.update(content="", encoding="none")
+        github.entries[QUEUE] = entry
+        github.add_baseline(BASE, 200, sarif())
+        with self.assertRaisesRegex(gate.GateError, f"GitHub did not return the content of .* at {QUEUE}"):
+            self.run_gate(github)
 
     def test_workflow_is_compared_with_the_base_branch(self):
         github = FakeGitHub()

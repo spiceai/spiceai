@@ -4,7 +4,9 @@
 
 from __future__ import annotations
 
+import importlib.util
 import os
+import re
 import subprocess
 import unittest
 from pathlib import Path
@@ -12,6 +14,17 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = ROOT / ".github" / "workflows" / "codeql-analysis.yml"
 UPLOAD = ROOT / ".github" / "workflows" / "codeql-upload.yml"
+
+
+def _load(name):
+    spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name(f"{name}.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _outside_analyze(doc):
+    return {**doc, "jobs": {job: body for job, body in doc["jobs"].items() if job != "analyze"}}
 
 
 def _on(doc):
@@ -197,6 +210,58 @@ class CodeQlWorkflowTest(unittest.TestCase):
         self.assertEqual(analyze["strategy"]["matrix"]["language"], ["rust"])
         script = (ROOT / ".github" / "scripts" / "codeql_new_alerts.py").read_text()
         self.assertIn('DEFAULT_ARTIFACT = "codeql-sarif-rust"', script)
+
+    def test_gate_compares_everything_but_the_analyze_job(self):
+        import yaml
+
+        # PyYAML is the oracle: the gate's region of this file, with the
+        # analyze job's body replaced, must parse to this file with only
+        # `jobs.analyze` replaced. A layout the gate cannot split fails here,
+        # on the pull request, rather than in the merge queue.
+        gate = _load("codeql_new_alerts")
+        text = WORKFLOW.read_text()
+        head, tail = gate.gate_region(text)
+        expected = yaml.safe_load(text)
+        expected["jobs"]["analyze"] = {"placeholder": True}
+        self.assertEqual(yaml.safe_load("\n".join([*head, "    placeholder: true", *tail])), expected)
+
+        # A github/codeql-action bump stays inside the region's gap; an edit
+        # to the gate does not.
+        bumped, count = re.subn(
+            r"(github/codeql-action/\w+@)[0-9a-f]{40}( # v)[0-9.]+", r"\g<1>" + "0" * 40 + r"\g<2>9.9.9", text
+        )
+        self.assertEqual(count, 3)
+        self.assertEqual(gate.gate_region(bumped), (head, tail))
+        condition = "    if: ${{ !cancelled() && github.event_name == 'merge_group' }}\n"
+        self.assertEqual(text.count(condition), 1)
+        self.assertNotEqual(
+            gate.gate_region(text.replace(condition, "    if: ${{ github.event_name == 'merge_group' }}\n")), (head, tail)
+        )
+
+    def test_gate_region_expectations_agree_with_a_yaml_parser(self):
+        import yaml
+
+        # Each edit's expectation in test_codeql_new_alerts.py, checked against
+        # an independent parser: an edit expected to stay inside the analyze job
+        # changes nothing else, and one expected to change the region changes
+        # something outside it (or, for a comment, nothing a parser sees).
+        cases = _load("test_codeql_new_alerts")
+        base = yaml.safe_load(cases.GATE_WORKFLOW)
+        checked = 0
+        for name, expected, _, seen_by_parser in cases.WORKFLOW_EDITS:
+            if expected == cases.UNSPLITTABLE:
+                continue
+            checked += 1
+            with self.subTest(name):
+                edited = yaml.safe_load(cases.edited_workflow(name))
+                if not seen_by_parser:
+                    self.assertEqual(edited, base)
+                elif expected == cases.SAME:
+                    self.assertEqual(_outside_analyze(edited), _outside_analyze(base))
+                    self.assertNotEqual(edited["jobs"]["analyze"], base["jobs"]["analyze"])
+                else:
+                    self.assertNotEqual(_outside_analyze(edited), _outside_analyze(base))
+        self.assertGreater(checked, 10)
 
     def test_upload_excuses_only_a_deleted_merge_queue_ref(self):
         import yaml

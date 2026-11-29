@@ -33,7 +33,10 @@ name: 'CodeQL'
 # merge protection uses: level `error`, or security severity 7.0 and up. See
 # `.github/scripts/codeql_new_alerts.py`. The job runs the default branch's
 # copy of that script, not the queue commit's, and fails a batch whose copy of
-# this file differs from the base branch's. It stops results added by accident
+# this file differs from the base branch's anywhere outside the `analyze` job:
+# the gate job, the triggers and the workflow-level settings decide whether and
+# how the gate runs. Edits inside `analyze`, such as `github/codeql-action`
+# bumps, pass that check. It stops results added by accident
 # or oversight, not a pull request set on defeating it: `merge_group` runs the
 # workflow from the queue commit, so a pull request can delete the gate from
 # its copy of this file, and the analyze job runs the batch's own code, which
@@ -74,6 +77,10 @@ permissions:
   contents: read
 
 jobs:
+  # The gate's workflow check skips this job's body, so keep the key a plain
+  # `analyze:` with the job below it, and use no YAML anchors, aliases or
+  # multi-line flow collections or quoted strings anywhere in this file: the
+  # check cannot find the job's lines in any other layout, and fails closed.
   analyze:
     name: Analyze
     # Never on a pull request; see the header.
@@ -216,7 +223,8 @@ jobs:
 
   # The merge-queue gate. Its name is the required-check context, so renaming
   # it leaves the ruleset waiting for a context nothing reports: change the
-  # ruleset in the same change.
+  # ruleset in the same change. An edit to this job fails the gate's workflow
+  # check, so it merges with a repository admin bypassing the check.
   gate:
     name: CodeQL merge-queue gate
     needs: analyze

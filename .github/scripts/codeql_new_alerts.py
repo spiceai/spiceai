@@ -38,13 +38,29 @@
 # the one truncated analysis seen resolved none. Below MIN_MACRO_RESOLUTION
 # the batch fails closed, and a baseline is passed over for the next ancestor.
 #
-# The gate also fails a batch whose `codeql-analysis.yml` differs from the
-# base branch's current copy, because that file defines this gate and a batch
-# must not judge itself with its own copy. It compares with the branch, not
-# with the merge group's base commit: a queued group's base is the previous
-# group's queue commit, so an edit made earlier in the queue would already be
-# in it. The workflow downloads this script from the default branch for the
-# same reason.
+# The gate also fails a batch that changes `codeql-analysis.yml` anywhere but
+# inside its `analyze` job, compared with the base branch's current copy.
+# Everything else in that file decides whether and how this gate runs: the
+# gate job itself, the triggers, and the workflow-level settings every job
+# inherits (`permissions`, `env`, `defaults`, `concurrency`), and a batch must
+# not judge itself with its own copy of those. The `analyze` job only produces
+# the SARIF. It already runs the batch's own code, so an edit there gives a
+# batch no power over the result that it did not have, and an edit that stops
+# it from producing a SARIF fails the gate anyway. Edits confined to it, such
+# as `github/codeql-action` bumps, therefore pass this check.
+#
+# The `analyze` job is found in the text, not by parsing the YAML, and only
+# in a layout where its lines cannot hold anything else: block-style `jobs:`
+# and job keys, no YAML anchors, aliases, tags or merge keys anywhere, no
+# multi-line flow collection or quoted string, no tab indentation, and no
+# character a parser could read as a line break. Any other layout fails
+# closed, because a quoted string, a flow collection or an alias could carry
+# the gate's settings inside lines that look like the `analyze` job.
+#
+# The check compares with the branch, not with the merge group's base commit:
+# a queued group's base is the previous group's queue commit, so an edit made
+# earlier in the queue would already be in it. The workflow downloads this
+# script from the default branch for the same reason.
 #
 # What this protects against is a batch that adds results by accident or
 # oversight. It is not a defense against a batch that sets out to defeat it:
@@ -60,8 +76,8 @@
 #
 # `gate` reads GITHUB_TOKEN (`actions: read`, `contents: read`), and optionally
 # GITHUB_API_URL and GITHUB_STEP_SUMMARY. Exit status: 0 no new blocking
-# results, 1 new blocking results or a changed gate workflow, 2 the comparison
-# could not be made. On a pass, `--verdict-file` receives `pass`; the workflow
+# results, 1 new blocking results or a change to the workflow outside its
+# analyze job, 2 the comparison could not be made. On a pass, `--verdict-file` receives `pass`; the workflow
 # requires it, so a file that merely runs and exits 0 does not pass the gate.
 # Standard library only.
 """Fail a merge-queue batch whose CodeQL SARIF has new results at the merge-protection thresholds."""
@@ -69,6 +85,9 @@
 from __future__ import annotations
 
 import argparse
+import base64
+import binascii
+import hashlib
 import http.client
 import io
 import json
@@ -85,6 +104,8 @@ from dataclasses import dataclass
 
 ANALYSIS_WORKFLOW = ".github/workflows/codeql-analysis.yml"
 ANALYSIS_WORKFLOW_FILE = "codeql-analysis.yml"
+# The job whose edits the workflow check ignores: it only produces the SARIF.
+ANALYZE_JOB = "analyze"
 DEFAULT_ARTIFACT = "codeql-sarif-rust"
 DEFAULT_MAX_ANCESTORS = 50
 HIGH_SECURITY_SEVERITY = 7.0
@@ -112,6 +133,17 @@ REPOSITORY = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 BRANCH_REF = "refs/heads/"
 LEVELS = ("none", "note", "warning", "error")
 CONTROL_CHARACTERS = re.compile(r"[\x00-\x1f\x7f]+")
+
+# Characters YAML forbids, or that a YAML parser may read as a line break
+# (CR, NEL, LS, PS). The workflow is split into lines at LF only, so a line
+# break it did not split at could move text into or out of the analyze job.
+WORKFLOW_UNSPLITTABLE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u2028\u2029\ufeff]")
+TOP_LEVEL_KEY = re.compile(r"([A-Za-z_][A-Za-z0-9_-]*):(?:[ \t]|$)")
+DOCUMENT_START = re.compile(r"---(?:[ \t]+#.*)?[ \t]*")
+JOBS_KEY = re.compile(r"jobs:(?:[ \t]+(?:#.*)?)?")
+JOB_KEY = re.compile(r"([A-Za-z_][A-Za-z0-9_-]*):(?:[ \t]+(?:#.*)?)?")
+BLOCK_SCALAR_HEADER = re.compile(r"[|>][+-]?(?:[ \t]+(?:#.*)?)?")
+BLANK, COMMENT, CONTENT, STRUCTURE = "blank", "comment", "content", "structure"
 
 
 class GateError(Exception):
@@ -436,12 +468,267 @@ class GitHubHttpError(GateError):
         self.status = status
 
 
-def file_blob(github: GitHub, repository: str, path: str, ref: str) -> str:
+@dataclass(frozen=True)
+class FileCopy:
+    """A file as the contents API returned it at one ref."""
+
+    ref: str
+    blob: str
+    entry: dict
+
+    def text(self) -> str:
+        """The file's text, checked against its git blob id so a short or altered body fails closed."""
+        content, encoding = self.entry.get("content"), self.entry.get("encoding")
+        if encoding != "base64" or not isinstance(content, str):
+            raise GateError(f"GitHub did not return the content of '{ANALYSIS_WORKFLOW}' at {self.ref}.")
+        try:
+            data = base64.b64decode("".join(content.split()), validate=True)
+        except (binascii.Error, ValueError) as error:
+            raise GateError(f"The content of '{ANALYSIS_WORKFLOW}' at {self.ref} is not valid base64.") from error
+        if hashlib.sha1(b"blob %d\x00" % len(data) + data).hexdigest() != self.blob:
+            raise GateError(f"The content of '{ANALYSIS_WORKFLOW}' at {self.ref} does not match its blob {self.blob[:12]}.")
+        try:
+            return data.decode("utf-8")
+        except UnicodeDecodeError as error:
+            raise GateError(f"'{ANALYSIS_WORKFLOW}' at {self.ref} is not UTF-8.") from error
+
+
+def file_copy(github: GitHub, repository: str, path: str, ref: str) -> FileCopy:
     entry = github.get_json(f"/repos/{repository}/contents/{path}", {"ref": ref})
     blob = entry.get("sha") if isinstance(entry, dict) else None
     if not isinstance(blob, str) or not SHA.match(blob):
         raise GateError(f"Could not read the blob of '{path}' at {ref}.")
-    return blob
+    return FileCopy(ref=ref, blob=blob, entry=entry)
+
+
+class UnsplittableWorkflow(ValueError):
+    """The workflow is not laid out so that the analyze job's lines can be told apart from the rest."""
+
+    def __init__(self, reason: str, line: int):
+        super().__init__(f"{reason}, line {line}")
+        self.line = line
+
+
+def _end_of_quoted(line: str, start: int, number: int) -> int:
+    quote, index = line[start], start + 1
+    while index < len(line):
+        if quote == '"' and line[index] == "\\":
+            index += 2
+            continue
+        if line[index] == quote:
+            if quote == "'" and line[index + 1 : index + 2] == "'":
+                index += 2
+                continue
+            return index + 1
+        index += 1
+    raise UnsplittableWorkflow("a quoted string that continues onto the next line", number)
+
+
+def _structure_line(line: str, number: int) -> int | None:
+    """Check one line of YAML structure, and return the column a block scalar it opens must be indented past.
+
+    This reads only what the analyze job's boundary depends on: where each
+    node starts, quoted strings, flow collections and comments. Anything that
+    could carry content across lines, or from one node into another, raises.
+    """
+    index = len(line) - len(line.lstrip(" "))
+    depth = 0
+    expect_node, after_closed = True, False
+    node_start, owner = index, None
+    while index < len(line):
+        char = line[index]
+        following = line[index + 1 : index + 2] or " "
+        if char in " \t":
+            index += 1
+            continue
+        if char == "#" and (index == 0 or line[index - 1] in " \t"):
+            break
+        if expect_node:
+            if char == "-" and following in " \t" and not depth:
+                owner, index = index, index + 1
+                continue
+            if char == "?" and following in " \t":
+                raise UnsplittableWorkflow("a complex mapping key ('? ')", number)
+            if char in "&*":
+                raise UnsplittableWorkflow("a YAML anchor or alias", number)
+            if char == "!":
+                raise UnsplittableWorkflow("a YAML tag", number)
+            if line.startswith("<<", index):
+                raise UnsplittableWorkflow("a YAML merge key", number)
+            if char in "#%@`,":
+                raise UnsplittableWorkflow(f"a node that starts with '{char}'", number)
+            if char == ":" and following in " \t":
+                raise UnsplittableWorkflow("a mapping key that is empty", number)
+            node_start = index
+            if char in "|>":
+                if depth or not BLOCK_SCALAR_HEADER.fullmatch(line, index):
+                    raise UnsplittableWorkflow("a block scalar header other than '|' or '>' with an optional '-' or '+'", number)
+                return index if owner is None else owner
+            if char in "'\"":
+                index = _end_of_quoted(line, index, number)
+                expect_node, after_closed = False, True
+                continue
+            if char in "[{":
+                depth, index = depth + 1, index + 1
+                continue
+            if char in "]}":
+                if not depth:
+                    raise UnsplittableWorkflow(f"a '{char}' that closes nothing", number)
+                depth, index = depth - 1, index + 1
+                expect_node, after_closed = False, True
+                continue
+            expect_node, after_closed = False, False
+            index += 1
+            continue
+        # After a node, or inside a plain scalar.
+        if char == ":" and (following in " \t" or after_closed or (depth and following in ",[]{}")):
+            if not depth:
+                owner = node_start
+            expect_node, after_closed = True, False
+        elif depth and char == ",":
+            expect_node, after_closed = True, False
+        elif depth and char in "]}":
+            depth, after_closed = depth - 1, True
+        elif depth and char in "[{":
+            raise UnsplittableWorkflow(f"a '{char}' inside an unquoted value in a flow collection", number)
+        elif after_closed:
+            raise UnsplittableWorkflow("text after a quoted string or a flow collection", number)
+        index += 1
+    if depth:
+        raise UnsplittableWorkflow("a flow collection ('[' or '{') that continues onto the next line", number)
+    return None
+
+
+def _line_kinds(lines: list[str]) -> list[str]:
+    """Classify each line as blank, a comment, block scalar content, or YAML structure."""
+    kinds: list[str] = []
+    owner: int | None = None
+    content: int | None = None
+    for number, line in enumerate(lines, 1):
+        body = line.lstrip(" ")
+        indent = len(line) - len(body)
+        if not body.strip(" \t"):
+            kinds.append(BLANK)
+            continue
+        if owner is not None:
+            # A block scalar's content is indented as far as its first line,
+            # which must be past the key or `-` that opened it.
+            if content is None and indent > owner:
+                content = indent
+            if content is not None and indent >= content:
+                kinds.append(CONTENT)
+                continue
+            owner = content = None
+        if body[0] == "\t":
+            raise UnsplittableWorkflow("a tab in the indentation", number)
+        if body[0] == "#":
+            kinds.append(COMMENT)
+            continue
+        kinds.append(STRUCTURE)
+        owner = _structure_line(line, number)
+    return kinds
+
+
+def _indent(line: str) -> int:
+    return len(line) - len(line.lstrip(" "))
+
+
+def gate_region(text: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Split the analysis workflow around its analyze job.
+
+    Returns the lines up to and including the `analyze:` key, and the lines
+    after the job's body: everything the gate depends on. Raises
+    UnsplittableWorkflow unless the layout leaves no way for the body's lines
+    to hold anything but the analyze job.
+    """
+    unsplittable = WORKFLOW_UNSPLITTABLE.search(text)
+    if unsplittable:
+        raise UnsplittableWorkflow(
+            f"the character U+{ord(unsplittable.group()):04X}", text.count("\n", 0, unsplittable.start()) + 1
+        )
+    lines = text.split("\n")
+    kinds = _line_kinds(lines)
+
+    top = [i for i, kind in enumerate(kinds) if kind == STRUCTURE and not lines[i].startswith(" ")]
+    # One bare `---` may open the file; any other document marker is a second document.
+    leading = top[:1] if top and DOCUMENT_START.fullmatch(lines[top[0]]) else []
+    top = top[len(leading) :]
+    jobs_at = None
+    keys: set[str] = set()
+    for i in top:
+        match = TOP_LEVEL_KEY.match(lines[i])
+        if not match:
+            raise UnsplittableWorkflow("a top-level line that is not a plain 'key:'", i + 1)
+        if match.group(1).lower() in keys:
+            raise UnsplittableWorkflow(f"a second top-level '{match.group(1)}' key", i + 1)
+        keys.add(match.group(1).lower())
+        if match.group(1) == "jobs":
+            if not JOBS_KEY.fullmatch(lines[i]):
+                raise UnsplittableWorkflow("a 'jobs:' key with a value on its own line", i + 1)
+            jobs_at = i
+    if jobs_at is None:
+        raise UnsplittableWorkflow("no top-level 'jobs:' key", len(lines))
+    jobs_end = next((i for i in top if i > jobs_at), len(lines))
+
+    members = [i for i in range(jobs_at + 1, jobs_end) if kinds[i] == STRUCTURE]
+    if not members:
+        raise UnsplittableWorkflow("a 'jobs:' key with no jobs", jobs_at + 1)
+    job_indent = _indent(lines[members[0]])
+    analyze_at = None
+    jobs: set[str] = set()
+    for i in members:
+        indent = _indent(lines[i])
+        if indent > job_indent:
+            continue
+        if indent < job_indent:
+            raise UnsplittableWorkflow("a line indented less than the jobs but more than 'jobs:'", i + 1)
+        match = JOB_KEY.fullmatch(lines[i], job_indent)
+        if not match:
+            raise UnsplittableWorkflow("a job key that is not a plain 'id:' with the job on the lines below", i + 1)
+        job = match.group(1).lower()
+        if job in jobs:
+            raise UnsplittableWorkflow(f"a second '{match.group(1)}' job", i + 1)
+        jobs.add(job)
+        if job == ANALYZE_JOB:
+            analyze_at = i
+    if analyze_at is None:
+        raise UnsplittableWorkflow(f"no '{ANALYZE_JOB}' job", jobs_end)
+
+    body_end = next((i for i in members if i > analyze_at and _indent(lines[i]) <= job_indent), jobs_end)
+    # Blank lines and comments at the jobs' indentation just before the next
+    # key read as belonging to it, so they stay with the rest of the file.
+    while body_end > analyze_at + 1 and (
+        kinds[body_end - 1] == BLANK or (kinds[body_end - 1] == COMMENT and _indent(lines[body_end - 1]) <= job_indent)
+    ):
+        body_end -= 1
+    return tuple(lines[: analyze_at + 1]), tuple(lines[body_end:])
+
+
+def _region_or_fail(copy: FileCopy, where: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    try:
+        return gate_region(copy.text())
+    except UnsplittableWorkflow as error:
+        raise GateError(
+            f"The copy of '{ANALYSIS_WORKFLOW}' {where} cannot be split into its '{ANALYZE_JOB}' job and the rest "
+            f"({error}), so whether this batch changes the gate cannot be told and the gate fails closed. Keep "
+            "'jobs:' and each job key in block style, without YAML anchors, aliases, tags, multi-line flow "
+            "collections or multi-line quoted strings, or merge the change with a repository admin bypassing this check."
+        ) from error
+
+
+def _first_difference(queue, branch, queue_lines: int) -> int:
+    """The 1-based line of the batch's copy (of `queue_lines` lines) where its gate region first differs."""
+    (queue_head, queue_tail), (branch_head, branch_tail) = queue, branch
+    for index, (ours, theirs) in enumerate(zip(queue_head, branch_head)):
+        if ours != theirs:
+            return index + 1
+    if len(queue_head) != len(branch_head):
+        return min(len(queue_head), len(branch_head)) + 1
+    # The tail ends the file, so it is numbered from the end.
+    for offset, (ours, theirs) in enumerate(zip(reversed(queue_tail), reversed(branch_tail))):
+        if ours != theirs:
+            return queue_lines - offset
+    return queue_lines - min(len(queue_tail), len(branch_tail))
 
 
 def first_parent(github: GitHub, repository: str, sha: str) -> str | None:
@@ -594,19 +881,33 @@ def run_gate(
 
     notes: list[str] = []
     workflow_changed = False
-    queue_blob = file_blob(github, repository, ANALYSIS_WORKFLOW, queue_sha)
+    queue_copy = file_copy(github, repository, ANALYSIS_WORKFLOW, queue_sha)
     # The full ref, so a tag that shares the branch's name is never read instead.
-    branch_blob = file_blob(github, repository, ANALYSIS_WORKFLOW, base_ref)
-    if queue_blob != branch_blob:
-        workflow_changed = True
-        print(
-            f"::error::This batch's '{ANALYSIS_WORKFLOW}' differs from '{branch}' (blob {queue_blob[:12]} at the "
-            f"batch commit, {branch_blob[:12]} on '{branch}'). That file defines this gate, so a batch that changes "
-            "it, or is queued behind a pull request that does, cannot pass it. Merge the workflow change on its "
-            "own, with a repository admin bypassing this check.",
-            file=out,
-        )
-        notes.append(f"`{ANALYSIS_WORKFLOW}` differs from `{branch}`.")
+    branch_copy = file_copy(github, repository, ANALYSIS_WORKFLOW, base_ref)
+    if queue_copy.blob != branch_copy.blob:
+        queue_region = _region_or_fail(queue_copy, f"at the batch commit {queue_sha[:12]}")
+        branch_region = _region_or_fail(branch_copy, f"on '{branch}'")
+        blobs = f"blob {queue_copy.blob[:12]} at the batch commit, {branch_copy.blob[:12]} on '{branch}'"
+        if queue_region != branch_region:
+            workflow_changed = True
+            line = _first_difference(queue_region, branch_region, queue_copy.text().count("\n") + 1)
+            print(
+                f"::error::This batch changes '{ANALYSIS_WORKFLOW}' outside its '{ANALYZE_JOB}' job, compared with "
+                f"'{branch}' ({blobs}; the first difference is at line {line} of the batch's copy). Everything in "
+                "that file but the analyze job decides whether and how this gate runs, so a batch that changes it, "
+                "or is queued behind a pull request that does, cannot pass it. Merge the change on its own, with a "
+                "repository admin bypassing this check. Edits inside the analyze job, such as github/codeql-action "
+                "bumps, do not need one.",
+                file=out,
+            )
+            notes.append(f"`{ANALYSIS_WORKFLOW}` differs from `{branch}` outside the `{ANALYZE_JOB}` job.")
+        else:
+            print(
+                f"This batch changes '{ANALYSIS_WORKFLOW}' only inside its '{ANALYZE_JOB}' job ({blobs}); the gate "
+                f"job and the workflow-level settings match '{branch}'.",
+                file=out,
+            )
+            notes.append(f"`{ANALYSIS_WORKFLOW}` differs from `{branch}` only inside the `{ANALYZE_JOB}` job.")
 
     rerun = "Re-run the Analyze job of this workflow run, or requeue the pull request."
     head = run_sarif(github, repository, run_id, artifact, "batch", rerun)
