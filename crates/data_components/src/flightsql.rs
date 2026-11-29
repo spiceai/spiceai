@@ -31,7 +31,7 @@ use flight_client::{
     within_decompression_bound,
 };
 use futures::{Stream, StreamExt, TryStreamExt};
-use object_store_spawn::DestinationGuard;
+use http_egress::DestinationRefused;
 use runtime_object_store::ssrf;
 use snafu::prelude::*;
 use std::net::{IpAddr, SocketAddr};
@@ -1277,7 +1277,7 @@ const TCP_LOCATION_SCHEMES: [&str; 5] = ["grpc", "grpc+tcp", "grpc+tls", "http",
 /// that were checked, so a second lookup cannot move it to an internal address.
 #[derive(Clone, Debug, Default)]
 pub struct EndpointLocationGuard {
-    /// The configured endpoint's host, as [`ssrf::redirect_host_key`] keys it.
+    /// The configured endpoint's host, as [`host_key`] keys it.
     endpoint_host: Option<String>,
     allow_private_hosts: bool,
 }
@@ -1304,7 +1304,7 @@ impl EndpointLocationGuard {
                 .ok()
                 .as_ref()
                 .and_then(location_host)
-                .map(|host| ssrf::redirect_host_key(&host)),
+                .map(|host| host_key(&host)),
             allow_private_hosts: ssrf::allow_private_hosts(),
         }
     }
@@ -1327,27 +1327,31 @@ impl EndpointLocationGuard {
         else {
             return LocationDestination::OriginalConnection;
         };
-        if self.endpoint_host.as_deref() == Some(ssrf::redirect_host_key(&host).as_str()) {
+        if self.endpoint_host.as_deref() == Some(host_key(&host).as_str()) {
             return LocationDestination::AsNamed;
         }
         if ssrf::is_blocked_internal_hostname(&host) {
             return LocationDestination::Refused { host };
         }
-        let guard = DestinationGuard::new(
-            ssrf::is_internal_ip,
-            ssrf::redirect_target_is_internal,
-            "a Flight SQL endpoint location is not followed to a private, loopback, or link-local address",
-        );
-        match guard.resolve(&host).await {
+        match ssrf::connector_redirect_guard("Flight SQL")
+            .resolve(&host)
+            .await
+        {
             Ok(addresses) => {
                 LocationDestination::Checked(addresses.iter().map(SocketAddr::ip).collect())
             }
-            Err(error) if error.downcast_ref::<ssrf::DestinationRefused>().is_some() => {
+            Err(error) if error.downcast_ref::<DestinationRefused>().is_some() => {
                 LocationDestination::Refused { host }
             }
             Err(_) => LocationDestination::OriginalConnection,
         }
     }
+}
+
+/// `host` as [`EndpointLocationGuard`] compares it: `example.com.` and `example.com` name the same
+/// host.
+fn host_key(host: &str) -> String {
+    host.trim_end_matches('.').to_ascii_lowercase()
 }
 
 /// The host a location names, without the brackets of an IPv6 literal.
