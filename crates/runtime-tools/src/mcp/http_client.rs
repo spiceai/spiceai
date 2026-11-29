@@ -1113,8 +1113,9 @@ mod tests {
     /// Calls `hang` through the gateway path (`McpProxy::call_tool_once`, one round).
     async fn call_hang_once(tool: &dyn SpiceModelTool) -> Result<CallToolResponse, String> {
         let proxy = tool
-            .as_mcp_proxy()
+            .authorized_mcp_proxy()
             .await
+            .map_err(|e| e.to_string())?
             .expect("an MCP tool is an MCP proxy");
         proxy
             .call_tool_once(CallToolRequestParams::new("hang"))
