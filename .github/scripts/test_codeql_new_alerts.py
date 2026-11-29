@@ -65,11 +65,8 @@ def result(
     return entry
 
 
-def sarif(*results, rules=RULES, version="2.27.4"):
-    return {
-        "version": "2.1.0",
-        "runs": [
-            {
+def sarif(*results, rules=RULES, version="2.27.4", macro_resolution=92.3):
+    run = {
                 "tool": {
                     "driver": {"name": "CodeQL", "semanticVersion": version, "rules": []},
                     "extensions": [
@@ -78,9 +75,26 @@ def sarif(*results, rules=RULES, version="2.27.4"):
                     ],
                 },
                 "results": list(results),
-            }
-        ],
     }
+    if macro_resolution is not None:
+        # CodeQL's extraction telemetry, as it appears in a real Rust SARIF.
+        run["properties"] = {
+            "metricResults": [
+                {
+                    "rule": {"id": "rust/telemetry/extraction-information", "index": 17, "toolComponent": {"index": 0}},
+                    "ruleId": "rust/telemetry/extraction-information",
+                    "value": 66836.0,
+                    "message": {"text": "Number of files with extension rs"},
+                },
+                {
+                    "rule": {"id": "rust/telemetry/extraction-information", "index": 17, "toolComponent": {"index": 0}},
+                    "ruleId": "rust/telemetry/extraction-information",
+                    "value": macro_resolution,
+                    "message": {"text": "Percentage of macro calls with call target"},
+                },
+            ]
+        }
+    return {"version": "2.1.0", "runs": [run]}
 
 
 def archive(document):
@@ -159,6 +173,18 @@ class CompareCommandTest(unittest.TestCase):
         code, out = self.compare(sarif(), {"version": "2.1.0", "runs": []})
         self.assertEqual(code, gate.EXIT_UNDECIDED)
         self.assertIn("contains no analysis runs", out)
+
+    def test_truncated_batch_analysis_fails_closed(self):
+        # A batch whose extraction lost its macro expansion reports few results
+        # and none new; it must not pass.
+        code, out = self.compare(sarif(macro_resolution=0.0), sarif(result(ERROR, "kept:1")))
+        self.assertEqual(code, gate.EXIT_UNDECIDED)
+        self.assertIn("The batch analysis cannot be used: it resolved 0.0% of macro calls", out)
+
+    def test_analysis_without_extraction_telemetry_fails_closed(self):
+        code, out = self.compare(sarif(), sarif(macro_resolution=None))
+        self.assertEqual(code, gate.EXIT_UNDECIDED)
+        self.assertIn("does not report 'Percentage of macro calls with call target'", out)
 
     def test_result_whose_rule_is_not_defined_fails_closed(self):
         head = sarif(result(ERROR, "new0:1"), rules=RULES[:1])
@@ -373,6 +399,29 @@ class GateTest(unittest.TestCase):
         code, out = self.run_gate(github)
         self.assertEqual(code, gate.EXIT_BLOCKED, out)
         self.assertIn("(run 210,", out)
+
+    def test_truncated_batch_analysis_fails_closed(self):
+        github = FakeGitHub()
+        github.archives[9000] = archive(sarif(macro_resolution=12.5))
+        github.add_baseline(BASE, 200, sarif(result(ERROR, "kept:1")))
+        with self.assertRaisesRegex(gate.GateError, "This batch's CodeQL analysis cannot be checked: it resolved 12.5%"):
+            self.run_gate(github)
+
+    def test_incomplete_baseline_is_passed_over_for_the_next_ancestor(self):
+        github = FakeGitHub()
+        github.archives[9000] = archive(sarif(result(ERROR, "kept:1")))
+        github.add_baseline(BASE, 200, sarif(macro_resolution=0.0))
+        github.add_baseline(PARENT, 300, sarif(result(ERROR, "kept:1")))
+        code, out = self.run_gate(github)
+        self.assertEqual(code, gate.EXIT_PASS, out)
+        self.assertIn(f"Not using the 'trunk' push analysis of {BASE[:12]} (run 200,", out)
+        self.assertIn(f"push analysis of {PARENT[:12]} (run 300, 1 first-parent step(s)", out)
+
+    def test_only_incomplete_baselines_fail_closed(self):
+        github = FakeGitHub()
+        github.add_baseline(BASE, 200, sarif(macro_resolution=0.0))
+        with self.assertRaisesRegex(gate.GateError, r"\(1 with an incomplete extraction were passed over\)"):
+            self.run_gate(github)
 
     def test_expired_baseline_artifact_fails_closed(self):
         github = FakeGitHub()

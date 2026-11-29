@@ -27,8 +27,16 @@
 #
 # Every way the comparison can fail to happen fails the gate: no baseline run
 # within the walk, an expired or unreadable artifact, a SARIF that does not
-# parse, a result whose rule the SARIF does not define. A batch that was not
-# compared is not a batch that passed.
+# parse, a result whose rule the SARIF does not define, a batch analysis whose
+# extraction was incomplete. A batch that was not compared is not a batch that
+# passed.
+#
+# An incomplete extraction still reports success: when rust-analyzer cannot
+# load the workspace, macro expansion is skipped and most results silently
+# disappear, which would pass any comparison. CodeQL's own telemetry says so:
+# complete analyses of this repository resolve about 92% of macro calls, and
+# the one truncated analysis seen resolved none. Below MIN_MACRO_RESOLUTION
+# the batch fails closed, and a baseline is passed over for the next ancestor.
 #
 # The gate also fails a batch that changes `codeql-analysis.yml` against its
 # base commit, because that file defines this gate and a batch must not judge
@@ -70,6 +78,11 @@ ANALYSIS_WORKFLOW_FILE = "codeql-analysis.yml"
 DEFAULT_ARTIFACT = "codeql-sarif-rust"
 DEFAULT_MAX_ANCESTORS = 50
 HIGH_SECURITY_SEVERITY = 7.0
+
+# CodeQL's Rust extraction telemetry, reported in each run's metricResults.
+EXTRACTION_METRIC_RULE = "rust/telemetry/extraction-information"
+MACRO_RESOLUTION_METRIC = "Percentage of macro calls with call target"
+MIN_MACRO_RESOLUTION = 50.0
 
 EXIT_PASS = 0
 EXIT_BLOCKED = 1
@@ -120,6 +133,8 @@ class SarifResult:
 class Sarif:
     results: list[SarifResult]
     tools: tuple[str, ...]
+    # The lowest macro-call resolution any run reports, or None when no run does.
+    macro_resolution: float | None = None
 
 
 def one_line(text: object, limit: int = 300) -> str:
@@ -215,6 +230,24 @@ def _location(result: dict) -> tuple[str, int | None]:
     return str(artifact.get("uri", "<no location>")), line if isinstance(line, int) else None
 
 
+def _macro_resolution(run: dict) -> float | None:
+    properties = run.get("properties") if isinstance(run.get("properties"), dict) else {}
+    metrics = properties.get("metricResults") if isinstance(properties.get("metricResults"), list) else []
+    for metric in metrics:
+        if not isinstance(metric, dict):
+            continue
+        rule = metric.get("rule") if isinstance(metric.get("rule"), dict) else {}
+        message = metric.get("message") if isinstance(metric.get("message"), dict) else {}
+        if (metric.get("ruleId") or rule.get("id")) != EXTRACTION_METRIC_RULE:
+            continue
+        if message.get("text") != MACRO_RESOLUTION_METRIC:
+            continue
+        value = metric.get("value")
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
+            return float(value)
+    return None
+
+
 def parse_sarif(document: object, label: str) -> Sarif:
     """Read every result of a SARIF document with its effective level and security severity."""
     if not isinstance(document, dict) or not isinstance(document.get("runs"), list):
@@ -224,6 +257,7 @@ def parse_sarif(document: object, label: str) -> Sarif:
 
     results: list[SarifResult] = []
     tools: list[str] = []
+    resolutions: list[float] = []
     for run in document["runs"]:
         if not isinstance(run, dict) or not isinstance(run.get("tool"), dict):
             raise GateError(f"A run in the {label} SARIF does not name its tool.")
@@ -235,6 +269,9 @@ def parse_sarif(document: object, label: str) -> Sarif:
             for component in components
             if isinstance(component, dict)
         )
+        resolution = _macro_resolution(run)
+        if resolution is not None:
+            resolutions.append(resolution)
         run_results = run.get("results") or []
         if not isinstance(run_results, list):
             raise GateError(f"A run in the {label} SARIF has a 'results' value that is not a list.")
@@ -257,7 +294,11 @@ def parse_sarif(document: object, label: str) -> Sarif:
                     message=str(message.get("text", "")),
                 )
             )
-    return Sarif(results=results, tools=tuple(sorted(set(tools))))
+    return Sarif(
+        results=results,
+        tools=tuple(sorted(set(tools))),
+        macro_resolution=min(resolutions) if resolutions else None,
+    )
 
 
 def parse_sarif_bytes(data: bytes, label: str) -> Sarif:
@@ -269,10 +310,27 @@ def parse_sarif_bytes(data: bytes, label: str) -> Sarif:
 
 
 def merge_sarif(parts: list[Sarif]) -> Sarif:
+    resolutions = [part.macro_resolution for part in parts if part.macro_resolution is not None]
     return Sarif(
         results=[result for part in parts for result in part.results],
         tools=tuple(sorted({tool for part in parts for tool in part.tools})),
+        macro_resolution=min(resolutions) if resolutions else None,
     )
+
+
+def incomplete_extraction(sarif: Sarif) -> str | None:
+    """Why an analysis cannot be trusted to contain all its results, or None."""
+    if sarif.macro_resolution is None:
+        return (
+            f"it does not report '{MACRO_RESOLUTION_METRIC}' ({EXTRACTION_METRIC_RULE}), so whether its "
+            "extraction was complete cannot be told; if CodeQL renamed that metric, update codeql_new_alerts.py"
+        )
+    if sarif.macro_resolution < MIN_MACRO_RESOLUTION:
+        return (
+            f"it resolved {sarif.macro_resolution:.1f}% of macro calls (complete analyses resolve about 92%, the "
+            f"gate requires {MIN_MACRO_RESOLUTION:g}%), so its extraction was incomplete and results are missing"
+        )
+    return None
 
 
 def sarif_from_archive(data: bytes, label: str) -> Sarif:
@@ -410,24 +468,17 @@ def successful_push_run(github: GitHub, repository: str, branch: str, sha: str) 
     return matching[0] if matching else None
 
 
-def find_baseline_run(
-    github: GitHub, repository: str, branch: str, base_sha: str, max_ancestors: int
-) -> tuple[dict, str, int]:
-    """Walk first parents from `base_sha` to the nearest commit with a successful push analysis."""
+def baseline_candidates(github: GitHub, repository: str, branch: str, base_sha: str, max_ancestors: int):
+    """Yield (run, sha, depth) for each commit with a successful push analysis, walking first parents."""
     sha: str | None = base_sha
     for depth in range(max_ancestors + 1):
         if sha is None:
-            break
+            return
         run = successful_push_run(github, repository, branch, sha)
         if run is not None:
-            return run, sha, depth
-        sha = first_parent(github, repository, sha)
-    raise GateError(
-        f"No successful CodeQL push analysis of '{branch}' exists for the batch's base commit "
-        f"{base_sha[:12]} or its {max_ancestors} nearest first-parent ancestors, so there is no baseline "
-        f"to compare this batch with and the gate fails closed. Wait for the CodeQL run on the latest "
-        f"'{branch}' push to finish, then requeue the pull request."
-    )
+            yield run, sha, depth
+        if depth < max_ancestors:
+            sha = first_parent(github, repository, sha)
 
 
 def run_sarif(github: GitHub, repository: str, run_id: int, artifact: str, label: str, remedy: str) -> Sarif:
@@ -539,27 +590,44 @@ def run_gate(
         )
         notes.append(f"`{ANALYSIS_WORKFLOW}` differs from the base commit.")
 
-    head = run_sarif(
-        github,
-        repository,
-        run_id,
-        artifact,
-        "batch",
-        "Re-run the failed jobs of this workflow run, or requeue the pull request.",
-    )
-    baseline_run, baseline_sha, depth = find_baseline_run(github, repository, branch, base_sha, max_ancestors)
-    baseline = (
-        f"the '{branch}' push analysis of {baseline_sha[:12]} (run {baseline_run['id']}, "
-        f"{depth} first-parent step(s) from base {base_sha[:12]})"
-    )
-    base = run_sarif(
-        github,
-        repository,
-        baseline_run["id"],
-        artifact,
-        "baseline",
-        f"Re-run CodeQL run {baseline_run['id']}, or wait for a newer '{branch}' push analysis, then requeue.",
-    )
+    rerun = "Re-run the Analyze job of this workflow run, or requeue the pull request."
+    head = run_sarif(github, repository, run_id, artifact, "batch", rerun)
+    problem = incomplete_extraction(head)
+    if problem:
+        raise GateError(f"This batch's CodeQL analysis cannot be checked: {problem}. {rerun}")
+
+    base: Sarif | None = None
+    baseline = ""
+    passed_over = 0
+    for baseline_run, baseline_sha, depth in baseline_candidates(github, repository, branch, base_sha, max_ancestors):
+        candidate = run_sarif(
+            github,
+            repository,
+            baseline_run["id"],
+            artifact,
+            "baseline",
+            f"Re-run CodeQL run {baseline_run['id']}, or wait for a newer '{branch}' push analysis, then requeue.",
+        )
+        described = (
+            f"the '{branch}' push analysis of {baseline_sha[:12]} (run {baseline_run['id']}, "
+            f"{depth} first-parent step(s) from base {base_sha[:12]})"
+        )
+        problem = incomplete_extraction(candidate)
+        if problem:
+            passed_over += 1
+            print(f"Not using {described} as the baseline: {problem}.", file=out)
+            notes.append(f"Passed over {described}: incomplete extraction.")
+            continue
+        base, baseline = candidate, described
+        break
+    if base is None:
+        skipped = f" ({passed_over} with an incomplete extraction were passed over)" if passed_over else ""
+        raise GateError(
+            f"No usable CodeQL push analysis of '{branch}' exists for the batch's base commit {base_sha[:12]} "
+            f"or its {max_ancestors} nearest first-parent ancestors{skipped}, so there is no baseline to compare "
+            f"this batch with and the gate fails closed. Wait for the CodeQL run on the latest '{branch}' push "
+            "to finish, then requeue the pull request."
+        )
 
     new = new_blocking_results(head, base)
     report(new, head, base, baseline, out)
@@ -577,6 +645,10 @@ def compare_files(head_path: str, base_path: str, out=sys.stdout) -> int:
 
     head = load(head_path, "batch")
     base = load(base_path, "baseline")
+    for label, sarif in (("batch", head), ("baseline", base)):
+        problem = incomplete_extraction(sarif)
+        if problem:
+            raise GateError(f"The {label} analysis cannot be used: {problem}.")
     new = new_blocking_results(head, base)
     report(new, head, base, os.path.basename(base_path), out)
     return EXIT_BLOCKED if new else EXIT_PASS
