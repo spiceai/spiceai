@@ -160,8 +160,8 @@ mod tests {
 
     #[test]
     fn zero_iterations_is_rejected() {
-        assert!(bench(&["--iterations", "0"]).is_err());
-        assert!(throughput(&["--iterations", "0"]).is_err());
+        bench(&["--iterations", "0"]).expect_err("zero iterations");
+        throughput(&["--iterations", "0"]).expect_err("zero iterations");
     }
 
     #[test]

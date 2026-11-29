@@ -19,7 +19,7 @@ use std::path::PathBuf;
 use clap::{ArgAction, Parser, Subcommand};
 
 mod runs;
-pub use runs::{BenchArgs, DurationArgs, Runs, RunsArgs, ThroughputArgs};
+pub use runs::{BenchArgs, DurationArgs, Runs, ThroughputArgs};
 
 mod dataset;
 pub use dataset::{
