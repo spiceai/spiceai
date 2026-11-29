@@ -268,6 +268,10 @@ class ClassificationTest(unittest.TestCase):
         self.assertTrue(lines[1].startswith("::error::CodeQL reports 1 new result(s)"))
         self.assertIn("first line ::warning::injected ::add-mask::secret", lines[2])
 
+    def test_sarif_text_cannot_carry_a_legacy_workflow_command(self):
+        # The runner reads `##[` commands anywhere in a line.
+        self.assertEqual(gate.one_line("value ##[add-mask]hidden ##[error]spoofed"), "value ## [add-mask]hidden ## [error]spoofed")
+
 
 REPO = "spiceai/spiceai"
 RUN_ID = 100
@@ -294,7 +298,7 @@ class FakeGitHub:
     """Serves the gate's REST calls from dictionaries and records them."""
 
     def __init__(self):
-        self.blobs = {QUEUE: WORKFLOW_BLOB, BASE: WORKFLOW_BLOB}
+        self.blobs = {QUEUE: WORKFLOW_BLOB, BASE: WORKFLOW_BLOB, "trunk": WORKFLOW_BLOB, "release/2.4": WORKFLOW_BLOB}
         self.parents = {BASE: [PARENT], PARENT: [GRANDPARENT], GRANDPARENT: []}
         self.runs = {}
         self.artifacts = {RUN_ID: [{"id": 9000, "name": "codeql-sarif-rust", "expired": False}]}
@@ -450,15 +454,29 @@ class GateTest(unittest.TestCase):
         github.add_baseline(BASE, 200, sarif())
         code, out = self.run_gate(github)
         self.assertEqual(code, gate.EXIT_BLOCKED, out)
-        self.assertIn("::error::This batch changes '.github/workflows/codeql-analysis.yml'", out)
+        self.assertIn("::error::This batch's '.github/workflows/codeql-analysis.yml' differs from 'trunk'", out)
         self.assertIn("No new results", out)
 
-    def test_workflow_is_compared_with_the_base_commit_not_a_branch(self):
+    def test_batch_queued_behind_a_workflow_change_fails(self):
+        # A queued group's base is the previous group's queue commit. When that
+        # group edited the workflow, the base already carries the edit, so only
+        # the branch shows the difference.
         github = FakeGitHub()
+        github.blobs[QUEUE] = CHANGED_BLOB
+        github.blobs[BASE] = CHANGED_BLOB
         github.add_baseline(BASE, 200, sarif())
-        self.run_gate(github)
+        code, out = self.run_gate(github)
+        self.assertEqual(code, gate.EXIT_BLOCKED, out)
+        self.assertIn("differs from 'trunk'", out)
+
+    def test_workflow_is_compared_with_the_base_branch(self):
+        github = FakeGitHub()
+        github.runs[BASE] = [push_run(250, BASE, head_branch="release/2.4")]
+        github.artifacts[250] = [{"id": 5250, "name": "codeql-sarif-rust", "expired": False}]
+        github.archives[5250] = archive(sarif())
+        self.run_gate(github, base_ref="refs/heads/release/2.4")
         refs = [params["ref"] for path, params in github.calls if "/contents/" in path]
-        self.assertEqual(refs, [QUEUE, BASE])
+        self.assertEqual(refs, [QUEUE, "release/2.4"])
 
     def test_release_branch_batches_use_that_branch_s_push_analyses(self):
         github = FakeGitHub()

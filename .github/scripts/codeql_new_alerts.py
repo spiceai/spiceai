@@ -38,12 +38,20 @@
 # the one truncated analysis seen resolved none. Below MIN_MACRO_RESOLUTION
 # the batch fails closed, and a baseline is passed over for the next ancestor.
 #
-# The gate also fails a batch that changes `codeql-analysis.yml` against its
-# base commit, because that file defines this gate and a batch must not judge
-# itself with its own copy. The workflow downloads this script from the
-# default branch for the same reason. Neither stops a pull request that deletes
-# the gate from its copy of the workflow: `merge_group` runs the workflow file
-# from the queue commit. Review of `.github/` changes is that control.
+# The gate also fails a batch whose `codeql-analysis.yml` differs from the
+# base branch's current copy, because that file defines this gate and a batch
+# must not judge itself with its own copy. It compares with the branch, not
+# with the merge group's base commit: a queued group's base is the previous
+# group's queue commit, so an edit made earlier in the queue would already be
+# in it. The workflow downloads this script from the default branch for the
+# same reason.
+#
+# What this protects against is a batch that adds results by accident or
+# oversight. It is not a defense against a batch that sets out to defeat it:
+# `merge_group` runs the workflow from the queue commit, so a pull request can
+# delete the gate from its copy, and the analysis job runs the batch's own
+# code and same-repository actions, which can rewrite the SARIF this gate
+# reads. Review of the pull request is the control for that.
 #
 # Usage (the workflow passes the merge_group event's fields):
 #   codeql_new_alerts.py gate --repository OWNER/REPO --run-id ID \
@@ -138,8 +146,14 @@ class Sarif:
 
 
 def one_line(text: object, limit: int = 300) -> str:
-    """Flatten text from a SARIF file so it cannot start a workflow command or a new log line."""
-    flat = CONTROL_CHARACTERS.sub(" ", str(text)).strip()
+    """Flatten text from a SARIF file so the runner reads no workflow command in it.
+
+    The runner splits output into lines at CR and LF and reads `::` commands
+    only at the start of a line, so removing control characters and printing
+    the text after a fixed prefix stops those. Its legacy `##[` commands are
+    read anywhere in a line, so that sequence is broken up.
+    """
+    flat = CONTROL_CHARACTERS.sub(" ", str(text)).strip().replace("##[", "## [")
     return flat if len(flat) <= limit else flat[: limit - 3] + "..."
 
 
@@ -579,16 +593,17 @@ def run_gate(
     notes: list[str] = []
     workflow_changed = False
     queue_blob = file_blob(github, repository, ANALYSIS_WORKFLOW, queue_sha)
-    base_blob = file_blob(github, repository, ANALYSIS_WORKFLOW, base_sha)
-    if queue_blob != base_blob:
+    branch_blob = file_blob(github, repository, ANALYSIS_WORKFLOW, branch)
+    if queue_blob != branch_blob:
         workflow_changed = True
         print(
-            f"::error::This batch changes '{ANALYSIS_WORKFLOW}' (blob {queue_blob[:12]} at the batch commit, "
-            f"{base_blob[:12]} at base {base_sha[:12]}). That file defines this gate, so a batch cannot pass it "
-            "with its own copy. Merge the workflow change on its own, with a repository admin bypassing this check.",
+            f"::error::This batch's '{ANALYSIS_WORKFLOW}' differs from '{branch}' (blob {queue_blob[:12]} at the "
+            f"batch commit, {branch_blob[:12]} on '{branch}'). That file defines this gate, so a batch that changes "
+            "it, or is queued behind a pull request that does, cannot pass it. Merge the workflow change on its "
+            "own, with a repository admin bypassing this check.",
             file=out,
         )
-        notes.append(f"`{ANALYSIS_WORKFLOW}` differs from the base commit.")
+        notes.append(f"`{ANALYSIS_WORKFLOW}` differs from `{branch}`.")
 
     rerun = "Re-run the Analyze job of this workflow run, or requeue the pull request."
     head = run_sarif(github, repository, run_id, artifact, "batch", rerun)

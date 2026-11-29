@@ -158,6 +158,16 @@ class CodeQlWorkflowTest(unittest.TestCase):
         # The token reaches curl on stdin, never on its command line.
         self.assertIn("curl --config - ", download["run"])
         self.assertNotIn('-H "Authorization', download["run"])
+        # Only a 200 with a body counts as a downloaded script: `--fail` lets a
+        # 3xx through, and an empty script would run and exit 0.
+        for status, body, expected in (
+            ("200", "print('gate')\n", 0),
+            ("200", "", 1),
+            ("302", "", 1),
+            ("404", "", 1),
+        ):
+            with self.subTest(status=status, body=body):
+                self.assertEqual(_run_download(download["run"], status, body), expected)
         self.assertIn('python3 -I "${RUNNER_TEMP}/codeql-gate/codeql_new_alerts.py" gate', compare["run"])
         self.assertNotIn(".github/scripts/codeql_new_alerts.py", compare["run"])
         self.assertEqual(
@@ -199,6 +209,39 @@ class CodeQlWorkflowTest(unittest.TestCase):
         for ref, gh_exit, gh_stderr, expected in cases:
             with self.subTest(ref=ref, gh_stderr=gh_stderr):
                 self.assertEqual(_run_guard(guard["run"], ref, gh_exit, gh_stderr), expected)
+
+
+def _run_download(script, status, body):
+    """Run the download step with a stub `curl` that answers `status` with `body`."""
+    import os
+    import subprocess
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as tmp:
+        stub = Path(tmp) / "bin" / "curl"
+        stub.parent.mkdir()
+        # Writes the body to the `-o` path, prints the status as --write-out
+        # would, and fails like `--fail` for 400 and up.
+        stub.write_text(
+            "#!/usr/bin/env bash\n"
+            "cat >/dev/null\n"
+            "while [[ $# -gt 0 ]]; do [[ $1 == -o ]] && out=$2; shift; done\n"
+            f"printf '%s' {body!r} > \"$out\"\n"
+            f"printf '%s' {status!r}\n"
+            f"[[ {status} -lt 400 ]]\n",
+            newline="\n",
+        )
+        stub.chmod(0o755)
+        env = dict(
+            os.environ,
+            PATH=f"{stub.parent}{os.pathsep}{os.environ['PATH']}",
+            RUNNER_TEMP=tmp,
+            GH_TOKEN="token",
+            DEFAULT_BRANCH="trunk",
+            GITHUB_API_URL="https://api.github.com",
+            GITHUB_REPOSITORY="spiceai/spiceai",
+        )
+        return subprocess.run(["bash", "-c", script], env=env, capture_output=True, check=False).returncode
 
 
 def _run_guard(script, upload_ref, gh_exit, gh_stderr):
