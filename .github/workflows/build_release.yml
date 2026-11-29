@@ -300,7 +300,8 @@ jobs:
     runs-on: ${{ matrix.target.runner }}
     permissions:
       contents: read
-      id-token: write  # RustFS credentials
+      id-token: write  # RustFS credentials, and signing the CI store's spiced attestations
+      attestations: write  # storing the CI store's spiced attestations
     needs: setup-matrix
     # Trunk macOS builds run one at a time on `spiceai-macos-large`: a newer push replaces the
     # build still waiting, never the one running, so a burst of merges builds its first and
@@ -483,6 +484,15 @@ jobs:
           duration-seconds: '21600'
           export-env: 'false'
 
+      # On trunk, the CI store's spiced carries this workflow's attestation, so a job can check
+      # with `gh attestation verify` that trunk built it, at that commit, before running it.
+      # Downstream repositories that merge this workflow attest nothing here.
+      - name: Attest spiced for the CI store
+        if: matrix.target.use_minio && matrix.target.target_os == 'linux' && matrix.target.target_arch == 'x86_64' && contains(matrix.target.tags, 'default') && github.ref == 'refs/heads/trunk' && github.repository == 'spiceai/spiceai'
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: spiced_linux_x86_64.tar.gz
+
       - name: Upload spiced to Minio
         if: matrix.target.use_minio && matrix.target.target_os == 'linux' && matrix.target.target_arch == 'x86_64' && contains(matrix.target.tags, 'default')
         uses: $/.github/actions/upload-to-minio
@@ -517,6 +527,12 @@ jobs:
         with:
           name: spiced_odbc_${{ matrix.target.target_os }}_${{ matrix.target.target_arch }}
           path: spiced_odbc_${{ matrix.target.target_os }}_${{ matrix.target.target_arch }}.tar.gz
+
+      - name: Attest spiced_odbc for the CI store
+        if: matrix.target.use_minio && matrix.target.target_os == 'linux' && matrix.target.target_arch == 'x86_64' && contains(matrix.target.tags, 'odbc') && github.ref == 'refs/heads/trunk' && github.repository == 'spiceai/spiceai'
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: spiced_odbc_linux_x86_64.tar.gz
 
       - name: Upload spiced_odbc to Minio
         if: matrix.target.use_minio && matrix.target.target_os == 'linux' && matrix.target.target_arch == 'x86_64' && contains(matrix.target.tags, 'odbc')
