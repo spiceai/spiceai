@@ -700,7 +700,7 @@ impl LogsService for LogsIngestService {
 /// Builds the OpenTelemetry logs ingest service.
 ///
 /// Exposed so the handler can be driven directly (e.g. in tests) without a gRPC transport;
-/// production wiring goes through [`create_logs_service`].
+/// production wiring goes through `create_logs_service`.
 #[must_use]
 pub fn build_logs_service(
     datafusion: Arc<dyn QueryEngine>,

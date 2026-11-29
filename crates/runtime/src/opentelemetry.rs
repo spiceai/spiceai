@@ -1627,7 +1627,7 @@ fn append_null_to_column(field: &Field, column: &mut DimensionColumn) {
 /// Builds the OpenTelemetry metrics ingest [`Service`] (the `MetricsService::export` handler).
 ///
 /// Exposed so the ingest handler can be driven directly (e.g. in tests) without standing up a
-/// gRPC transport; production wiring goes through [`create_metrics_service`].
+/// gRPC transport; production wiring goes through `create_metrics_service`.
 #[must_use]
 pub fn build_metrics_service(
     datafusion: Arc<dyn QueryEngine>,

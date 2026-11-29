@@ -42,7 +42,7 @@ use opentelemetry_proto::tonic::collector::metrics::v1::{
 };
 use prost::Message;
 use prost::bytes::Buf;
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, SemaphorePermit};
 
 use crate::opentelemetry::Service as MetricsIngestService;
 use crate::opentelemetry_logs::LogsIngestService;
@@ -150,9 +150,9 @@ const JSON_CONTENT_TYPE: &str = "application/json";
 /// authenticated router's limit on the compressed body.
 pub(crate) const MAX_DECOMPRESSED_BODY_BYTES: usize = 128 * 1024 * 1024;
 
-/// Most exports decompressed and decoded at once. Each can inflate to
+/// Most exports decompressed and decoded at once, over HTTP and gRPC. Each can inflate to
 /// [`MAX_DECOMPRESSED_BODY_BYTES`], so this bounds the memory they use together; other exports
-/// wait for a permit.
+/// wait for a permit with only the bytes they sent.
 const MAX_CONCURRENT_DECODES: usize = 4;
 
 static DECODE_PERMITS: Semaphore = Semaphore::const_new(MAX_CONCURRENT_DECODES);
@@ -502,9 +502,9 @@ impl<'de> serde::de::Visitor<'de> for JsonValueCounter<'_> {
 /// Cap on the values `prost` reads from one OTLP protobuf body: each key, number, length, and
 /// string or bytes value is one. An empty entry of a repeated message is two values and decodes
 /// to a message of up to a few hundred bytes, so the cap holds what one body decodes to under
-/// about 1 GiB, as [`MAX_JSON_VALUES`] does for JSON. A string attribute is about 10 values, so
-/// exports of attribute-heavy data above about 13 to 21 MiB are refused and must be sent in
-/// smaller batches.
+/// about 1 GiB, as [`MAX_JSON_VALUES`] does for JSON. A string attribute is about 10 values and a
+/// packed number is one, so exports above about 13 to 21 MiB of attribute-heavy data, or about 5
+/// to 9 MiB of exponential histogram buckets, are refused and must be sent in smaller batches.
 pub(crate) const MAX_PROTOBUF_VALUES: usize = 4 * 1024 * 1024;
 
 /// Decodes a protobuf body, and fails once `prost` has read more than `max` values from it.
@@ -729,13 +729,19 @@ pub(crate) async fn handle<S: Signal>(service: &S, headers: &HeaderMap, body: By
     }
 }
 
-/// The OTLP gRPC receiver of signal `S` on the Flight port. tonic reads and decompresses each
-/// message; the export then waits for a decode permit and is decoded as the HTTP receiver does,
-/// so a small compressed message cannot decode to an unbounded size, and a client that is slow to
-/// send holds no permit.
+/// tonic's limit on a received message when a service sets none.
+const DEFAULT_GRPC_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Bytes of a gRPC frame before its message: the compression flag and the message length.
+const GRPC_FRAME_HEADER_BYTES: usize = 5;
+
+/// The OTLP gRPC receiver of signal `S` on the Flight port. It reads the whole request body and
+/// then waits for a decode permit, under which tonic decompresses the message and
+/// [`GrpcExport`] decodes it, as the HTTP receiver does. A client that is slow to send holds no
+/// permit, and an export that waits holds only the bytes it sent.
 pub(crate) struct GrpcService<S> {
     inner: Arc<S>,
-    max_decoding_message_size: Option<usize>,
+    max_decoding_message_size: usize,
     permits: &'static Semaphore,
 }
 
@@ -744,7 +750,8 @@ impl<S> GrpcService<S> {
     pub(crate) fn new(inner: S, max_decoding_message_size: Option<usize>) -> Self {
         Self {
             inner: Arc::new(inner),
-            max_decoding_message_size,
+            max_decoding_message_size: max_decoding_message_size
+                .unwrap_or(DEFAULT_GRPC_MESSAGE_BYTES),
             permits: &DECODE_PERMITS,
         }
     }
@@ -768,6 +775,7 @@ impl<S, B> tonic::codegen::Service<tonic::codegen::http::Request<B>> for GrpcSer
 where
     S: Signal,
     B: tonic::codegen::Body + Send + 'static,
+    B::Data: Send,
     B::Error: Into<tonic::codegen::StdError> + Send + 'static,
 {
     type Response = tonic::codegen::http::Response<tonic::body::Body>;
@@ -782,30 +790,49 @@ where
     }
 
     fn call(&mut self, request: tonic::codegen::http::Request<B>) -> Self::Future {
-        let export = GrpcExport {
-            inner: Arc::clone(&self.inner),
-            permits: self.permits,
-        };
-        let max_decoding_message_size = self.max_decoding_message_size;
+        let inner = Arc::clone(&self.inner);
+        let permits = self.permits;
+        let limit = self.max_decoding_message_size;
         Box::pin(async move {
             if request.uri().path() != S::GRPC_EXPORT_PATH {
                 return Ok(tonic::Status::unimplemented("").into_http());
             }
+            let (parts, body) = request.into_parts();
+            let limited = http_body_util::Limited::new(body, limit + GRPC_FRAME_HEADER_BYTES);
+            let body = match http_body_util::BodyExt::collect(limited).await {
+                Ok(body) => body.to_bytes(),
+                Err(e) if e.is::<http_body_util::LengthLimitError>() => {
+                    return Ok(tonic::Status::out_of_range(format!(
+                        "The OTLP {} export is larger than the {limit} byte limit",
+                        S::NAME
+                    ))
+                    .into_http());
+                }
+                Err(e) => return Ok(tonic::Status::from_error(e).into_http()),
+            };
+            let permit = match permits.acquire().await {
+                Ok(permit) => permit,
+                Err(e) => return Ok(tonic::Status::internal(e.to_string()).into_http()),
+            };
+            let export = GrpcExport {
+                inner,
+                permit: Some(permit),
+            };
             let mut grpc = tonic::server::Grpc::new(GrpcCodec::<S>(PhantomData))
-                .accept_compressed(tonic::codec::CompressionEncoding::Gzip);
-            if let Some(limit) = max_decoding_message_size {
-                grpc = grpc.max_decoding_message_size(limit);
-            }
+                .accept_compressed(tonic::codec::CompressionEncoding::Gzip)
+                .max_decoding_message_size(limit);
+            let request =
+                tonic::codegen::http::Request::from_parts(parts, http_body_util::Full::new(body));
             Ok(grpc.unary(export, request).await)
         })
     }
 }
 
-/// The `Export` method of a [`GrpcService`]: decodes the message under a decode permit, then
-/// ingests the export.
+/// The `Export` method of a [`GrpcService`]: decodes the message on the blocking pool under the
+/// decode permit its call took, releases the permit, then ingests the export.
 struct GrpcExport<S> {
     inner: Arc<S>,
-    permits: &'static Semaphore,
+    permit: Option<SemaphorePermit<'static>>,
 }
 
 impl<S: Signal> tonic::server::UnaryService<Bytes> for GrpcExport<S> {
@@ -814,10 +841,11 @@ impl<S: Signal> tonic::server::UnaryService<Bytes> for GrpcExport<S> {
 
     fn call(&mut self, request: tonic::Request<Bytes>) -> Self::Future {
         let inner = Arc::clone(&self.inner);
-        let permits = self.permits;
+        let permit = self.permit.take();
         Box::pin(async move {
             let message = request.into_inner();
-            let request = spawn_blocking_with_permit(permits, move || {
+            let request = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
                 decode::<S>(Encoding::Protobuf, &message)
             })
             .await
@@ -1336,6 +1364,42 @@ mod tests {
         assert_eq!(service.inner.0.load(Ordering::SeqCst), 1);
         assert!(!stalled.is_finished());
         stalled.abort();
+    }
+
+    #[tokio::test]
+    async fn a_grpc_message_is_decompressed_only_under_a_decode_permit() {
+        use tonic::codegen::Service as _;
+        static PERMITS: Semaphore = Semaphore::const_new(1);
+        let mut service = GrpcService::new(CountedLogs::default(), Some(1024));
+        service.permits = &PERMITS;
+        // A gzip message that inflates past the service's 1 KiB limit.
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        encoder.write_all(&[0; 4096]).expect("gzip");
+        let message = encoder.finish().expect("gzip");
+        let mut frame = vec![1];
+        frame.extend(u32::try_from(message.len()).expect("fits").to_be_bytes());
+        frame.extend(message);
+        let mut request = grpc_request(http_body_util::Full::new(Bytes::from(frame)));
+        request
+            .headers_mut()
+            .insert("grpc-encoding", HeaderValue::from_static("gzip"));
+
+        let held = PERMITS.acquire().await.expect("a permit");
+        let call = tokio::spawn(service.call(request));
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!call.is_finished(), "the message waits for a permit");
+        drop(held);
+        let response = call.await.expect("joins").expect("infallible");
+        assert_eq!(
+            response.headers().get("grpc-status"),
+            Some(&HeaderValue::from(i32::from(
+                tonic::Code::ResourceExhausted
+            )))
+        );
+        assert_eq!(PERMITS.available_permits(), 1);
+        assert_eq!(service.inner.0.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
