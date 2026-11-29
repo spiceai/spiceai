@@ -2811,6 +2811,16 @@ type TestSchemaStatisticsLockProbe = (
 #[cfg(test)]
 type TestPostCaptureHook = Box<dyn FnOnce() -> futures::future::BoxFuture<'static, ()> + Send>;
 
+/// Test-only seams fired by `load_deletion_vectors_all` after it reads the
+/// delete-file rows and before it reads their files, by table id, so a test can
+/// land a commit in the window a deletion-vector load reads the table across.
+/// Keyed by table id because the load has no provider; each is consumed on
+/// first fire.
+#[cfg(test)]
+static TEST_POST_DELETION_ROWS_READ_HOOKS: std::sync::LazyLock<
+    ParkingMutex<HashMap<String, TestPostCaptureHook>>,
+> = std::sync::LazyLock::new(|| ParkingMutex::new(HashMap::new()));
+
 /// Test-only probe of the writer-concurrent full rewrite's capture: the first
 /// sender fires once the rewrite holds `write_lock` to capture, the second once it
 /// has taken its cutoff. See `CayenneTableProvider::test_rewrite_capture_probe`.
@@ -36600,6 +36610,16 @@ impl CayenneTableProvider {
         }
     }
 
+    /// Fire (and consume) the test-only hook [`TEST_POST_DELETION_ROWS_READ_HOOKS`]
+    /// holds for `table_id`, if one is installed.
+    #[cfg(test)]
+    async fn run_test_post_deletion_rows_read_hook(table_id: &str) {
+        let hook = TEST_POST_DELETION_ROWS_READ_HOOKS.lock().remove(table_id);
+        if let Some(hook) = hook {
+            hook().await;
+        }
+    }
+
     /// Fire (and consume) the test-only post-staged-publish hook, if one is
     /// installed. See [`Self::test_post_staged_publish_hook`].
     #[cfg(test)]
@@ -45226,6 +45246,8 @@ impl CayenneTableProvider {
                 message: "Failed to load deletion vectors from catalog.".to_string(),
                 source: Box::new(e),
             })?;
+        #[cfg(test)]
+        Self::run_test_post_deletion_rows_read_hook(table_id).await;
 
         // Load insert records from catalog (only for PK-based strategies)
         let insert_records_bytes = if strategy == PkDeletionStrategy::PositionBased {
@@ -90308,6 +90330,8 @@ mod tests {
     mod bake_isolation;
 
     mod bake_partial;
+
+    mod datalake_tombstone_rewrite;
 
     mod first_load_pk_filter;
 
