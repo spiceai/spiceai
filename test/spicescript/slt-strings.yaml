@@ -1,4 +1,6 @@
 name: slt-strings
+duration: 30s
+tags: [long]
 description: >
   String functions over non-ASCII text answer as recorded through Spice, over
   PostgreSQL and MySQL, federated and accelerated.
@@ -13,6 +15,8 @@ variants:
   federated: {}
   cayenne:
     datasets: { '*': { acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full } } }
+  # `cayenne` with the prototype object-native Cayenne metastore.
+  cayenne-object-native: { datasets: { '*': { acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full } } }, spicepod: { runtime: { params: { cayenne_vnext: enabled } } } }
 
 spicepod:
   version: v1

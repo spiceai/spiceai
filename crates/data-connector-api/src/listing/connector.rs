@@ -19,7 +19,7 @@ use crate::parameters::ConnectorContext;
 use data_components::cdc::{AccelerationContents, ChangesStream};
 use data_components::csv_header_projection::HeaderProjectedCsvFormat;
 use data_components::file_schema_drift::{FileSchemaDriftGuard, FileSchemaDriftLayer};
-use data_components::fresh_file_listing::FreshFileListingLayer;
+use data_components::fresh_file_listing::{FreshFileListingLayer, ScanSkipsListing};
 use std::any::Any;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Display;
@@ -51,7 +51,9 @@ use datafusion::execution::cache::cache_manager::{
 };
 use datafusion::execution::cache::default_cache::DefaultCache;
 use datafusion::execution::context::SessionContext;
+use datafusion::execution::memory_pool::MemoryPool;
 use datafusion::execution::object_store::ObjectStoreUrl;
+use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::physical_plan::empty::EmptyExec;
 use datafusion_datasource::file_groups::FileGroup;
 use datafusion_datasource::file_scan_config::FileScanConfigBuilder;
@@ -262,20 +264,27 @@ impl ListingTableTemplate {
         table: Arc<ListingTable>,
         table_path: ListingTableUrl,
     ) -> Arc<dyn TableProvider> {
-        let table: Arc<dyn TableProvider> = if has_location_metadata(table.options()) {
+        let pruning = has_location_metadata(table.options()).then(|| {
             Arc::new(LocationPruningListingTable::new(
-                table,
+                Arc::clone(&table),
                 Arc::clone(&self.object_store),
                 table_path.clone(),
                 Arc::clone(&self.schema),
                 self.extension.as_str(),
             ))
-        } else {
-            table
-        };
+        });
         // A file dataset is read as its files are at query time, not as they were
-        // listed at its first scan.
-        let table = FreshFileListingLayer::over(table, vec![table_path]);
+        // listed at its first scan. A listing with no matching data file is an
+        // error (the path is missing, or every matching file was removed) rather
+        // than an empty table, so a full refresh cannot persist a wipe. A file
+        // that still exists and holds no rows still scans as zero rows.
+        let table = reject_empty_listing(
+            table,
+            pruning,
+            table_path,
+            self.dataset_name.clone(),
+            self.extension.clone(),
+        );
         match self.schema_drift_guard() {
             Some(guard) => FileSchemaDriftLayer::over(table, guard),
             None => table,
@@ -294,6 +303,61 @@ impl ListingTableTemplate {
                 Arc::clone(&self.options.format),
             )
         })
+    }
+}
+
+/// Stacks the empty-listing guard over a single-object table that does not go
+/// through [`ListingTableTemplate::wrap`] (the S3 single-file version cache). A
+/// deleted object (`404 NoSuchKey`) lists nothing, so the scan fails rather than
+/// refreshing the acceleration to zero rows.
+fn reject_empty_single_object(
+    below: Arc<dyn TableProvider>,
+    table_path: ListingTableUrl,
+    dataset_name: String,
+    extension: String,
+) -> Arc<dyn TableProvider> {
+    FreshFileListingLayer::over_rejecting_empty(
+        below,
+        vec![table_path],
+        dataset_name,
+        move |meta: &ObjectMeta| listed_object_is_data_file(meta, &extension),
+    )
+}
+
+/// Stacks the empty-listing guard over `table`, or over `pruning` when the dataset
+/// has `_location` metadata. A scan the pruning table answers by `head()`ing the
+/// named objects skips the guard's listing, so it needs no list call (or list
+/// permission) it did not need before.
+fn reject_empty_listing(
+    table: Arc<ListingTable>,
+    pruning: Option<Arc<LocationPruningListingTable>>,
+    table_path: ListingTableUrl,
+    dataset_name: String,
+    extension: String,
+) -> Arc<dyn TableProvider> {
+    let is_data_file = move |meta: &ObjectMeta| listed_object_is_data_file(meta, &extension);
+    match pruning {
+        Some(pruning) => {
+            let skips: ScanSkipsListing = {
+                let pruning = Arc::clone(&pruning);
+                Arc::new(move |filters: &[datafusion_expr::Expr]| {
+                    pruning.answers_without_listing(filters)
+                })
+            };
+            FreshFileListingLayer::over_rejecting_empty_unless(
+                pruning,
+                vec![table_path],
+                dataset_name,
+                is_data_file,
+                Some(skips),
+            )
+        }
+        None => FreshFileListingLayer::over_rejecting_empty(
+            table,
+            vec![table_path],
+            dataset_name,
+            is_data_file,
+        ),
     }
 }
 
@@ -342,6 +406,17 @@ impl LocationPruningListingTable {
     /// through to `inner`.
     fn has_location_column(&self) -> bool {
         self.inner.schema().field_with_name("_location").is_ok()
+    }
+
+    /// Whether [`TableProvider::scan`] answers `filters` without listing the prefix:
+    /// an unsatisfiable pushed-down filter, or `_location` predicates it `head()`s.
+    fn answers_without_listing(&self, filters: &[datafusion_expr::Expr]) -> bool {
+        filters.iter().any(|filter| {
+            matches!(
+                filter,
+                datafusion_expr::Expr::Literal(ScalarValue::Boolean(None | Some(false)), _)
+            )
+        }) || (self.has_location_column() && extract_location_predicates(filters).is_some())
     }
 
     fn partition_column_types(&self) -> &[(String, datafusion::arrow::datatypes::DataType)] {
@@ -1089,6 +1164,22 @@ pub trait ListingTableConnector: DataConnector {
             detected_extension.and_then(|ext| ext.compression),
         )?;
 
+        // An explicitly empty `file_format` (for example `""`, or a secret
+        // reference that resolved to nothing) is a configuration error. It
+        // used to fall through to the unknown-format text-table path and load
+        // a CSV as a one-row document table while the dataset reported Ready.
+        if file_format_param
+            .as_deref()
+            .is_some_and(|format| format.trim().is_empty())
+        {
+            return Err(crate::DataConnectorError::InvalidConfiguration {
+                dataconnector: format!("{self}"),
+                message: empty_file_format_message(dataset, params),
+                connector_component: ConnectorComponent::from(dataset),
+                source: "Empty file format".into(),
+            });
+        }
+
         // Annotate before `?` so rustc unifies each arm as `Arc<dyn FileFormat>`
         // instead of pinning the match to the first (`CsvFormat`) arm.
         let result: DataConnectorResult<(Option<Arc<dyn FileFormat>>, ListingSuffix)> =
@@ -1465,7 +1556,11 @@ pub trait ListingTableConnector: DataConnector {
     {
         let mut format = SpiceJsonFormat::default()
             .with_format(default_format)
-            .with_file_compression_type(file_compression_type);
+            .with_file_compression_type(file_compression_type)
+            .with_source(
+                dataset.name.to_string(),
+                connector_docs_page(&format!("{self}")),
+            );
 
         if let ExposedParamLookup::Present(infer_max_rec_str) =
             params.get("schema_infer_max_records").expose()
@@ -1728,18 +1823,22 @@ pub trait ListingTableConnector: DataConnector {
         ))
     }
 
+    /// The listing table for `dataset`. Its schema is inferred from the source files under
+    /// `memory_pool`, the runtime's query memory pool, since inference can hold a file
+    /// whole (a JSON document is parsed whole).
     async fn create_listing_table(
         &self,
         dataset: &DatasetSpec,
         url: &Url,
         extension: &str,
         file_format: Arc<dyn FileFormat>,
+        memory_pool: &Arc<dyn MemoryPool>,
     ) -> DataConnectorResult<Arc<dyn TableProvider>>
     where
         Self: Display,
     {
         let template = self
-            .listing_table_template(dataset, url, extension, file_format)
+            .listing_table_template(dataset, url, extension, file_format, memory_pool)
             .await?;
 
         // This shouldn't error because `listing_table_template` already parsed the same URL.
@@ -1782,7 +1881,14 @@ pub trait ListingTableConnector: DataConnector {
                 Some(guard) => cached_table.with_schema_drift_guard(guard),
                 None => cached_table,
             };
-            return Ok(Arc::new(cached_table));
+            // This table skips `template.wrap`, so it needs the same guard: a deleted
+            // object must fail the refresh, not replace the acceleration with zero rows.
+            return Ok(reject_empty_single_object(
+                Arc::new(cached_table),
+                table_path,
+                dataset.name.to_string(),
+                template.extension.clone(),
+            ));
         }
 
         Ok(template.wrap(table_arc, table_path))
@@ -1801,6 +1907,7 @@ pub trait ListingTableConnector: DataConnector {
         url: &Url,
         extension: &str,
         file_format: Arc<dyn FileFormat>,
+        memory_pool: &Arc<dyn MemoryPool>,
     ) -> DataConnectorResult<ListingTableTemplate>
     where
         Self: Display,
@@ -1817,13 +1924,28 @@ pub trait ListingTableConnector: DataConnector {
 
         let object_store = self.get_object_store(dataset)?;
 
-        let ctx: SessionContext = self.get_session_context();
+        // Inference reads source files, holding a JSON document whole, so it is charged to
+        // the runtime's query memory pool rather than to an unbounded one of its own.
+        let ctx = self.get_session_context();
+        let runtime_env = RuntimeEnvBuilder::from_runtime_env(&ctx.runtime_env())
+            .with_memory_pool(Arc::clone(memory_pool))
+            .build_arc()
+            .boxed()
+            .context(crate::InternalSnafu {
+                dataconnector: format!("{self}"),
+                connector_component: ConnectorComponent::from(dataset),
+                code: "LTC-RP-RTE".to_string(), // ListingTableConnector-ReadProvider-RuntimeEnv
+            })?;
+        let ctx = SessionContext::new_with_config_rt(ctx.copied_config(), runtime_env);
         let params = self.get_params();
         let displayed_extension = if params.secret_source("file_extension").is_some() {
             params.display_value("file_extension", extension)
         } else {
             extension.to_string()
         };
+
+        // `table_path` can carry connector secrets in its fragment; use this for anything displayed.
+        let sensitive_table_path = SensitiveListingTableUrl::new(table_path.clone(), url.clone());
 
         let (schema_infer_url, schema_infer_meta) =
             if table_path.is_collection() && listing_extension_is_orc(extension) {
@@ -1835,37 +1957,34 @@ pub trait ListingTableConnector: DataConnector {
                     dataset,
                     extension,
                     &displayed_extension,
-                    table_path.clone(),
+                    &sensitive_table_path,
                     &ctx,
                     &object_store,
                 )
                 .await?;
-                (
-                    SensitiveListingTableUrl::new(table_path.clone(), url.clone()),
-                    None,
-                )
+                (sensitive_table_path.clone(), None)
             } else if let Some(url) = dataset.params.get("schema_source_path") {
                 let url = self.get_object_store_url(dataset, Some(url))?;
-                let schema_infer_url = ListingTableUrl::parse(&url).boxed().context(
-                    crate::UnableToGetSchemaInternalSnafu {
-                        dataconnector: format!("{self}"),
-                        connector_component: ConnectorComponent::from(dataset),
-                    },
-                )?;
+                let schema_infer_url = SensitiveListingTableUrl::new(
+                    ListingTableUrl::parse(&url).boxed().context(
+                        crate::UnableToGetSchemaInternalSnafu {
+                            dataconnector: format!("{self}"),
+                            connector_component: ConnectorComponent::from(dataset),
+                        },
+                    )?,
+                    url,
+                );
                 let schema_infer_meta = verify_schema_source_path(
                     format!("{self}"),
                     dataset,
                     extension,
                     &displayed_extension,
-                    schema_infer_url.clone(),
+                    &schema_infer_url,
                     &ctx,
                     &object_store,
                 )
                 .await?;
-                (
-                    SensitiveListingTableUrl::new(schema_infer_url, url),
-                    schema_infer_meta,
-                )
+                (schema_infer_url, schema_infer_meta)
             } else {
                 // Get the last modified object for the provided ObjectStore to infer the schema.
                 // Report an error if no files matching required extension are found.
@@ -1874,7 +1993,7 @@ pub trait ListingTableConnector: DataConnector {
                     dataset,
                     extension,
                     &displayed_extension,
-                    table_path.clone(),
+                    &sensitive_table_path,
                     &ctx,
                     &object_store,
                 )
@@ -1967,7 +2086,8 @@ pub trait ListingTableConnector: DataConnector {
                         Ok(files) => infer_partitions_with_types_from_files(&table_path, &files),
                         Err(e) => {
                             tracing::debug!(
-                                "Failed to list files for partition inference for {table_path:?}: {e}"
+                                "Failed to list files for partition inference for {}: {e}",
+                                sensitive_table_path.sanitized_url()
                             );
                             Ok(Vec::new())
                         }
@@ -1980,7 +2100,8 @@ pub trait ListingTableConnector: DataConnector {
             match inferred_partitions {
                 Ok(partitions) => {
                     tracing::debug!(
-                        "Inferred partitions for {table_path:?}: {:?}",
+                        "Inferred partitions for {}: {:?}",
+                        sensitive_table_path.sanitized_url(),
                         partitions
                             .iter()
                             .map(|(k, _)| k.as_str())
@@ -1990,7 +2111,10 @@ pub trait ListingTableConnector: DataConnector {
                 }
                 Err(e) => {
                     // This might not be an error, it could be that the table is not partitioned.
-                    tracing::debug!("Failed to infer partitions for {table_path:?}: {e}");
+                    tracing::debug!(
+                        "Failed to infer partitions for {}: {e}",
+                        sensitive_table_path.sanitized_url()
+                    );
                 }
             }
         }
@@ -2110,7 +2234,7 @@ impl<T: ListingTableConnector + Display> DataConnector for T {
 
     async fn read_provider(
         &self,
-        _context: &dyn ConnectorContext,
+        context: &dyn ConnectorContext,
         dataset: &DatasetSpec,
     ) -> DataConnectorResult<Arc<dyn TableProvider>> {
         ListingTableConnector::validate_dataset(self, dataset)?;
@@ -2126,10 +2250,28 @@ impl<T: ListingTableConnector + Display> DataConnector for T {
             }
             Some(file_format) => {
                 // Structured tabular data, use a [`ListingTable`].
-                self.create_listing_table(dataset, &url, &extension, file_format)
+                let memory_pool = Arc::clone(
+                    &context
+                        .datafusion_session_context()
+                        .runtime_env()
+                        .memory_pool,
+                );
+                self.create_listing_table(dataset, &url, &extension, file_format, &memory_pool)
                     .await
             }
         }
+    }
+
+    async fn object_store_scope(
+        &self,
+        dataset: &DatasetSpec,
+    ) -> DataConnectorResult<Option<crate::ObjectStoreScope>> {
+        let store_url = self.get_object_store_url(dataset, None)?;
+        let (_, listing_suffix) = self.get_file_format_and_extension(dataset).await?;
+        Ok(Some(crate::ObjectStoreScope {
+            store_url,
+            listing_suffix: listing_suffix.as_str().to_string(),
+        }))
     }
 
     async fn register_object_stores(
@@ -2586,6 +2728,20 @@ fn adjacent_transposition_match(typo: &str, valid: &[&str]) -> Option<String> {
     None
 }
 
+/// Error message for an explicitly empty `file_format`, naming the secret
+/// reference when the value came from one.
+fn empty_file_format_message(dataset: &DatasetSpec, params: &Parameters) -> String {
+    let valid_list = valid_listing_file_formats().join(", ");
+    let dataset_name = dataset.name.to_string();
+    let source_clause = params
+        .secret_source("file_format")
+        .map(|source| format!(" (it came from {source})"))
+        .unwrap_or_default();
+    format!(
+        "The `file_format` parameter for dataset '{dataset_name}' is empty{source_clause}. Set it to one of: {valid_list}, or remove it to infer the format from the file extension. See: https://spiceai.org/docs/components/data-connectors#object-store-file-formats"
+    )
+}
+
 fn unknown_file_format_message(dataset: &DatasetSpec, params: &Parameters, format: &str) -> String {
     let valid = valid_listing_file_formats();
     let valid_list = valid.join(", ");
@@ -2647,14 +2803,16 @@ async fn get_last_modified(
     dataset: &DatasetSpec,
     extension: &str,
     displayed_extension: &str,
-    table_path: ListingTableUrl,
+    table_path: &SensitiveListingTableUrl,
     ctx: &SessionContext,
     object_store: &Arc<dyn ObjectStore>,
 ) -> DataConnectorResult<ObjectMeta> {
-    tracing::debug!("Detecting the most recently modified object for the path: {table_path}");
+    let display_path = table_path.sanitized_url();
+    tracing::debug!("Detecting the most recently modified object for the path: {display_path}");
 
     let state = ctx.state();
     let mut file_stream = table_path
+        .expose_sensitive_url()
         .list_all_files(&state, object_store, "")
         .await
         .map_err(|err| DataConnectorError::UnableToConnectInternal {
@@ -2685,7 +2843,7 @@ async fn get_last_modified(
         #[expect(clippy::cast_precision_loss)]
         if file_count % 1_000_000 == 0 {
             tracing::debug!(
-                "Continuing to process {table_path} metadata... {file_count} objects processed so far, representing a total size of: {:.2} GiB",
+                "Continuing to process {display_path} metadata... {file_count} objects processed so far, representing a total size of: {:.2} GiB",
                 total_size as f64 / BYTES_PER_GIB
             );
         }
@@ -2747,12 +2905,13 @@ async fn verify_schema_source_path(
     dataset: &DatasetSpec,
     extension: &str,
     displayed_extension: &str,
-    schema_source_path: ListingTableUrl,
+    schema_source_path: &SensitiveListingTableUrl,
     ctx: &SessionContext,
     object_store: &Arc<dyn ObjectStore>,
 ) -> DataConnectorResult<Option<ObjectMeta>> {
+    let display_path = schema_source_path.sanitized_url();
     tracing::debug!(
-        "Verifying dataset {table_name} schema source path is valid: {schema_source_path}",
+        "Verifying dataset {table_name} schema source path is valid: {display_path}",
         table_name = dataset.name
     );
 
@@ -2760,6 +2919,7 @@ async fn verify_schema_source_path(
     // Intentionally not passing the `file_extension` parameter to `list_all_files` because we want to
     // short-circuit the listing process if we need to iterate over too many files.
     let mut file_stream = schema_source_path
+        .expose_sensitive_url()
         .list_all_files(&state, object_store, "")
         .await
         .map_err(|err| DataConnectorError::UnableToConnectInternal {
@@ -2789,7 +2949,7 @@ async fn verify_schema_source_path(
             // We've reached the limit of files to scan, but have not found any with the expected extension.
             // We do warning, not an error, as the dataset might have a large number of files.
             tracing::warn!(
-                "Failed to find any files matching the extension '{displayed_extension}' at the specified path `{schema_source_path}` after scanning {SCHEMA_SOURCE_PATH_FILE_SCAN_LIMIT} files. Ensure the `schema_source_path` is correct."
+                "Failed to find any files matching the extension '{displayed_extension}' at the specified path `{display_path}` after scanning {SCHEMA_SOURCE_PATH_FILE_SCAN_LIMIT} files. Ensure the `schema_source_path` is correct."
             );
             return Ok(None);
         }
@@ -2799,7 +2959,7 @@ async fn verify_schema_source_path(
         dataconnector: dataconnector.clone(),
         connector_component: ConnectorComponent::from(dataset),
         message: format!(
-            "Failed to find any files matching the extension '{displayed_extension}' at the specified path `{schema_source_path}`. Verify that `schema_source_path` is correct and try again."
+            "Failed to find any files matching the extension '{displayed_extension}' at the specified path `{display_path}`. Verify that `schema_source_path` is correct and try again."
         ),
     })
 }
@@ -3075,9 +3235,19 @@ fn sanitize_url(mut url: Url) -> Url {
 
 /// Wrapper struct that contains a potentially sensitive URL with fragments containing secrets,
 /// and a sanitized URL without the fragments that can be used for logging and error messages.
+///
+/// `Display` shows only the sanitized URL. There is deliberately no `Debug`, because the
+/// sensitive URL would print with it.
+#[derive(Clone)]
 struct SensitiveListingTableUrl {
     sensitive_url: ListingTableUrl,
     sanitized_url: Url,
+}
+
+impl Display for SensitiveListingTableUrl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        Display::fmt(&self.sanitized_url, f)
+    }
 }
 
 impl SensitiveListingTableUrl {
@@ -3166,6 +3336,16 @@ fn parquet_page_index_options(app: &Arc<App>) -> ParquetPageIndexOptions {
             );
             ParquetPageIndexOptions::default()
         }
+    }
+}
+
+/// The connector's documentation page under `components/data-connectors/`, which an
+/// error about one of its files links: the connector's name, except where its page is
+/// named for the scheme users write.
+fn connector_docs_page(connector: &str) -> String {
+    match connector {
+        "http_listing" => "https".to_string(),
+        other => other.to_string(),
     }
 }
 
@@ -3343,6 +3523,72 @@ mod tests {
                 "Cannot setup the dataset test (TestConnector) with an invalid configuration. The required 'file_format' parameter is missing. Ensure the parameter is provided, and try again."
             ),
         }
+    }
+
+    #[tokio::test]
+    async fn test_empty_file_format_is_rejected_not_loaded_as_text() {
+        // An empty `file_format` used to fall through to the text-table path,
+        // so a CSV loaded as a one-row `location`/`content` table.
+        for format in ["", "  "] {
+            let (connector, dataset, _dir) = setup_listed_connector(&["nation.csv"], format);
+            let err = connector
+                .get_file_format_and_extension(&dataset)
+                .await
+                .expect_err("an empty file_format must fail dataset setup");
+            let message = err.to_string();
+            assert!(
+                message.contains("The `file_format` parameter for dataset 'test' is empty"),
+                "{message}"
+            );
+            assert!(
+                message.contains("csv"),
+                "must list valid formats: {message}"
+            );
+        }
+
+        // The same CSV with an explicit `csv` format is unchanged.
+        let (connector, dataset, _dir) = setup_listed_connector(&["nation.csv"], "csv");
+        let (file_format, extension) = connector
+            .get_file_format_and_extension(&dataset)
+            .await
+            .expect("csv resolves");
+        assert!(file_format.is_some(), "csv uses the structured reader");
+        assert_eq!(extension, ".csv");
+    }
+
+    #[tokio::test]
+    async fn test_empty_file_format_from_secret_names_the_reference() {
+        const REFERENCE: &str = "${ secrets:FMT }";
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("nation.csv"), "a\n1\n").expect("write csv");
+        let connector = TestConnector {
+            params: Parameters::new(
+                to_secret_map(HashMap::from([("file_format".to_string(), String::new())]))
+                    .into_iter()
+                    .collect(),
+                "test",
+                TEST_PARAMETERS,
+            )
+            .with_secret_sources(HashMap::from([(
+                "file_format".to_string(),
+                REFERENCE.to_string(),
+            )])),
+        };
+        let dataset = DatasetSpec::new(
+            format!("file://{}/nation.csv", dir.path().display()),
+            TableReference::bare("test"),
+        );
+
+        let err = connector
+            .get_file_format_and_extension(&dataset)
+            .await
+            .expect_err("an empty secret-derived file_format must fail");
+        let message = err.to_string();
+        assert!(message.contains("is empty"), "{message}");
+        assert!(
+            message.contains(REFERENCE),
+            "must name the reference: {message}"
+        );
     }
 
     fn setup_listed_connector(
@@ -4221,7 +4467,14 @@ mod tests {
             .expect("csv plus file_extension must resolve");
         let file_format = file_format.expect("csv must use the listing-table path");
         let err = connector
-            .create_listing_table(&dataset, &url, &extension, file_format)
+            .create_listing_table(
+                &dataset,
+                &url,
+                &extension,
+                file_format,
+                &(Arc::new(datafusion::execution::memory_pool::UnboundedMemoryPool::default())
+                    as Arc<dyn MemoryPool>),
+            )
             .await
             .expect_err("secret-derived file_extension with no matching files must fail");
         assert_error_hides_canary(&err, "CANARYPGPW7731", REFERENCE);
@@ -4526,7 +4779,14 @@ mod tests {
         };
 
         let template = connector
-            .listing_table_template(&dataset, &url, &extension, Arc::clone(&file_format))
+            .listing_table_template(
+                &dataset,
+                &url,
+                &extension,
+                Arc::clone(&file_format),
+                &(Arc::new(datafusion::execution::memory_pool::UnboundedMemoryPool::default())
+                    as Arc<dyn MemoryPool>),
+            )
             .await
             .expect("template");
         assert!(
@@ -4540,7 +4800,14 @@ mod tests {
         );
 
         let provider = connector
-            .create_listing_table(&dataset, &url, &extension, file_format)
+            .create_listing_table(
+                &dataset,
+                &url,
+                &extension,
+                file_format,
+                &(Arc::new(datafusion::execution::memory_pool::UnboundedMemoryPool::default())
+                    as Arc<dyn MemoryPool>),
+            )
             .await
             .expect("listing table");
 
@@ -4623,7 +4890,14 @@ mod tests {
         };
 
         let provider = connector
-            .create_listing_table(&dataset, &url, &extension, file_format)
+            .create_listing_table(
+                &dataset,
+                &url,
+                &extension,
+                file_format,
+                &(Arc::new(datafusion::execution::memory_pool::UnboundedMemoryPool::default())
+                    as Arc<dyn MemoryPool>),
+            )
             .await
             .expect("listing table");
 
@@ -4707,7 +4981,14 @@ mod tests {
         };
 
         let provider = connector
-            .create_listing_table(&dataset, &url, &extension, file_format)
+            .create_listing_table(
+                &dataset,
+                &url,
+                &extension,
+                file_format,
+                &(Arc::new(datafusion::execution::memory_pool::UnboundedMemoryPool::default())
+                    as Arc<dyn MemoryPool>),
+            )
             .await
             .unwrap_or_else(|e| panic!("{label}: listing table: {e}"));
 
@@ -4817,7 +5098,14 @@ mod tests {
         };
 
         let provider = connector
-            .create_listing_table(&dataset, &url, &extension, file_format)
+            .create_listing_table(
+                &dataset,
+                &url,
+                &extension,
+                file_format,
+                &(Arc::new(datafusion::execution::memory_pool::UnboundedMemoryPool::default())
+                    as Arc<dyn MemoryPool>),
+            )
             .await
             .unwrap_or_else(|e| panic!("{label}: listing table: {e}"));
 
@@ -4910,7 +5198,14 @@ mod tests {
             panic!("expected a JSONL file format");
         };
         let provider = connector
-            .create_listing_table(&dataset, &url, &extension, file_format)
+            .create_listing_table(
+                &dataset,
+                &url,
+                &extension,
+                file_format,
+                &(Arc::new(datafusion::execution::memory_pool::UnboundedMemoryPool::default())
+                    as Arc<dyn MemoryPool>),
+            )
             .await
             .expect("listing table");
 
@@ -4951,7 +5246,14 @@ mod tests {
             panic!("expected a JSONL file format");
         };
         let provider = connector
-            .create_listing_table(&dataset, &url, &extension, file_format)
+            .create_listing_table(
+                &dataset,
+                &url,
+                &extension,
+                file_format,
+                &(Arc::new(datafusion::execution::memory_pool::UnboundedMemoryPool::default())
+                    as Arc<dyn MemoryPool>),
+            )
             .await
             .expect("listing table");
 
@@ -5006,7 +5308,14 @@ mod tests {
             "listing must enable flatten_json so user.name is a registered column"
         );
         let provider = connector
-            .create_listing_table(&dataset, &url, &extension, file_format)
+            .create_listing_table(
+                &dataset,
+                &url,
+                &extension,
+                file_format,
+                &(Arc::new(datafusion::execution::memory_pool::UnboundedMemoryPool::default())
+                    as Arc<dyn MemoryPool>),
+            )
             .await
             .expect("listing table");
         assert_eq!(
@@ -5325,7 +5634,7 @@ mod tests {
             &dataset,
             ".orc",
             ".orc",
-            table_path,
+            &sensitive_listing_url(&table_path),
             &ctx,
             &store,
         )
@@ -5359,7 +5668,14 @@ mod tests {
         );
 
         let provider = connector
-            .create_listing_table(&dataset, &url, &extension, file_format)
+            .create_listing_table(
+                &dataset,
+                &url,
+                &extension,
+                file_format,
+                &(Arc::new(datafusion::execution::memory_pool::UnboundedMemoryPool::default())
+                    as Arc<dyn MemoryPool>),
+            )
             .await
             .expect("create_listing_table production path");
 
@@ -5482,7 +5798,14 @@ mod tests {
         assert_eq!(extension, ".orc");
 
         let provider = connector
-            .create_listing_table(&dataset, &url, &extension, file_format)
+            .create_listing_table(
+                &dataset,
+                &url,
+                &extension,
+                file_format,
+                &(Arc::new(datafusion::execution::memory_pool::UnboundedMemoryPool::default())
+                    as Arc<dyn MemoryPool>),
+            )
             .await
             .expect("create_listing_table must not publish a schema_source_path prefix schema");
 
@@ -5774,6 +6097,14 @@ mod tests {
         }
     }
 
+    /// Wraps a test URL that carries no secrets, so its sanitized form is the same URL.
+    fn sensitive_listing_url(url: &ListingTableUrl) -> SensitiveListingTableUrl {
+        SensitiveListingTableUrl::new(
+            url.clone(),
+            <ListingTableUrl as AsRef<Url>>::as_ref(url).clone(),
+        )
+    }
+
     fn create_meta(location: &str, last_modified_secs: i64, size: u64) -> ObjectMeta {
         ObjectMeta {
             location: Path::from(location),
@@ -5808,7 +6139,7 @@ mod tests {
             &dataset,
             ".parquet",
             ".parquet",
-            table_path,
+            &sensitive_listing_url(&table_path),
             &ctx,
             &test_store,
         )
@@ -6028,7 +6359,14 @@ mod tests {
             panic!("expected a parquet file format");
         };
         let provider = connector
-            .create_listing_table(&dataset, &url, &extension, file_format)
+            .create_listing_table(
+                &dataset,
+                &url,
+                &extension,
+                file_format,
+                &(Arc::new(datafusion::execution::memory_pool::UnboundedMemoryPool::default())
+                    as Arc<dyn MemoryPool>),
+            )
             .await
             .expect("create_listing_table production path");
         ctx.register_table(name, provider)
@@ -6156,7 +6494,14 @@ mod tests {
             "the production listing path must wrap Parquet so float stats cannot be trusted"
         );
         let provider = connector
-            .create_listing_table(&dataset, &url, &extension, file_format)
+            .create_listing_table(
+                &dataset,
+                &url,
+                &extension,
+                file_format,
+                &(Arc::new(datafusion::execution::memory_pool::UnboundedMemoryPool::default())
+                    as Arc<dyn MemoryPool>),
+            )
             .await
             .expect("create_listing_table production path");
         let ctx = SessionContext::new();
@@ -6925,7 +7270,7 @@ mod tests {
             &dataset,
             "*.orc",
             "*.orc",
-            table_path,
+            &sensitive_listing_url(&table_path),
             &ctx,
             &test_store,
         )
@@ -6953,7 +7298,7 @@ mod tests {
             &dataset,
             "*.orc",
             "*.orc",
-            table_path,
+            &sensitive_listing_url(&table_path),
             &ctx,
             &test_store,
         )
@@ -6998,7 +7343,7 @@ mod tests {
             &dataset,
             ".parquet",
             ".parquet",
-            table_path,
+            &sensitive_listing_url(&table_path),
             &ctx,
             &test_store,
         )
@@ -7049,7 +7394,7 @@ mod tests {
             &dataset,
             ".csv.gz",
             ".csv.gz",
-            table_path,
+            &sensitive_listing_url(&table_path),
             &ctx,
             &test_store,
         )
@@ -7153,6 +7498,110 @@ mod tests {
         }
     }
 
+    /// The S3 single-object table (`S3SingleFileCached`) does not go through `wrap`,
+    /// so it gets the guard from `reject_empty_single_object`: a deleted key
+    /// (`404 NoSuchKey`, which lists nothing) fails the scan instead of answering
+    /// zero rows, and the refresh-skip check still reaches the cached table beneath.
+    #[tokio::test]
+    async fn reject_empty_single_object_errors_on_a_deleted_s3_key() {
+        let store = Arc::new(object_store::memory::InMemory::new());
+        let ctx = SessionContext::new();
+        ctx.runtime_env().register_object_store(
+            &Url::parse("s3://bucket").expect("store url"),
+            Arc::clone(&store) as Arc<dyn ObjectStore>,
+        );
+        let key = Path::from("one/orders.parquet");
+        let parquet = |ids: &[i64]| {
+            let schema = Arc::new(Schema::new(vec![Field::new(
+                "id",
+                arrow_schema::DataType::Int64,
+                false,
+            )]));
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![Arc::new(arrow::array::Int64Array::from(ids.to_vec()))],
+            )
+            .expect("batch");
+            let mut buffer = Vec::new();
+            let mut writer =
+                datafusion::parquet::arrow::ArrowWriter::try_new(&mut buffer, schema, None)
+                    .expect("parquet writer");
+            writer.write(&batch).expect("write batch");
+            writer.close().expect("close parquet writer");
+            object_store::PutPayload::from(buffer)
+        };
+        let id_rows = |ctx: SessionContext| async move {
+            let batches = ctx.sql("SELECT id FROM facts").await?.collect().await?;
+            DFResult::Ok(batches.iter().map(RecordBatch::num_rows).sum::<usize>())
+        };
+        store
+            .put(&key, parquet(&[1, 2, 3]))
+            .await
+            .expect("put object");
+
+        let table_path =
+            ListingTableUrl::parse("s3://bucket/one/orders.parquet").expect("listing table url");
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "id",
+            arrow_schema::DataType::Int64,
+            false,
+        )]));
+        let listing = Arc::new(
+            ListingTable::try_new(
+                ListingTableConfig::new(table_path.clone())
+                    .with_listing_options(
+                        ListingOptions::new(Arc::new(ParquetFormat::default()))
+                            .with_file_extension(".parquet"),
+                    )
+                    .with_schema(schema),
+            )
+            .expect("create listing table"),
+        );
+        let cached = data_components::s3_single_file_cached::S3SingleFileCached::try_new(
+            listing,
+            Arc::clone(&store) as Arc<dyn ObjectStore>,
+            "facts".to_string(),
+        )
+        .expect("a single object is cached");
+        let provider = reject_empty_single_object(
+            Arc::new(cached),
+            table_path,
+            "facts".to_string(),
+            ".parquet".to_string(),
+        );
+        assert!(
+            data_components::refresh_skip::should_skip_refresh_for_table_provider(
+                provider.as_ref()
+            )
+            .await
+            .expect("skip check")
+            .is_some(),
+            "the refresh-skip check must still reach the cached table under the guard"
+        );
+        ctx.register_table("facts", provider)
+            .expect("register table");
+        assert_eq!(id_rows(ctx.clone()).await.expect("initial scan"), 3);
+
+        store.delete(&key).await.expect("delete object");
+        let err: DataFusionError = id_rows(ctx.clone())
+            .await
+            .expect_err("a deleted key is an error, not zero rows");
+        let err = err.to_string();
+        assert!(
+            err.contains("No data files are yet available for dataset facts"),
+            "{err}"
+        );
+
+        store
+            .put(&key, parquet(&[1, 2, 3, 4]))
+            .await
+            .expect("restore object");
+        assert_eq!(
+            id_rows(ctx.clone()).await.expect("a restored key is read"),
+            4
+        );
+    }
+
     #[tokio::test]
     async fn test_location_pruning_skips_listing() {
         let ctx = SessionContext::new();
@@ -7186,17 +7635,27 @@ mod tests {
         )
         .expect("create listing table");
 
-        let provider = LocationPruningListingTable::new(
-            Arc::new(listing),
+        let listing = Arc::new(listing);
+        let pruning = Arc::new(LocationPruningListingTable::new(
+            Arc::clone(&listing),
             ctx.runtime_env()
                 .object_store(&table_path)
                 .expect("object store"),
             table_path.clone(),
             file_schema,
             ".parquet",
+        ));
+        // The stack `ListingTableTemplate::wrap` registers: the empty-listing guard
+        // over the pruning table must not list for a `_location`-pruned scan either.
+        let provider = reject_empty_listing(
+            listing,
+            Some(pruning),
+            table_path.clone(),
+            "test_table".to_string(),
+            ".parquet".to_string(),
         );
 
-        ctx.register_table("test_table", Arc::new(provider))
+        ctx.register_table("test_table", provider)
             .expect("register table");
 
         let df = ctx
@@ -7349,7 +7808,14 @@ mod tests {
             panic!("expected a parquet file format");
         };
         let provider = connector
-            .create_listing_table(&dataset, &url, &extension, file_format)
+            .create_listing_table(
+                &dataset,
+                &url,
+                &extension,
+                file_format,
+                &(Arc::new(datafusion::execution::memory_pool::UnboundedMemoryPool::default())
+                    as Arc<dyn MemoryPool>),
+            )
             .await
             .expect("create_listing_table production path");
 
@@ -7540,7 +8006,14 @@ mod tests {
             panic!("expected a parquet file format");
         };
         let provider = connector
-            .create_listing_table(&dataset, &url, &extension, file_format)
+            .create_listing_table(
+                &dataset,
+                &url,
+                &extension,
+                file_format,
+                &(Arc::new(datafusion::execution::memory_pool::UnboundedMemoryPool::default())
+                    as Arc<dyn MemoryPool>),
+            )
             .await
             .expect("create_listing_table production path");
 
@@ -7915,7 +8388,7 @@ mod tests {
             &dataset,
             ".csv",
             ".csv",
-            table_path,
+            &sensitive_listing_url(&table_path),
             &ctx,
             &test_store,
         )
@@ -7962,7 +8435,7 @@ mod tests {
             &dataset,
             ".parquet",
             ".parquet",
-            table_path,
+            &sensitive_listing_url(&table_path),
             &ctx,
             &test_store,
         )
@@ -7999,7 +8472,7 @@ mod tests {
             &dataset,
             ".parquet",
             ".parquet",
-            schema_source_path,
+            &sensitive_listing_url(&schema_source_path),
             &ctx,
             &test_store,
         )
@@ -8027,7 +8500,7 @@ mod tests {
             &dataset,
             ".csv.gz",
             ".csv.gz",
-            schema_source_path,
+            &sensitive_listing_url(&schema_source_path),
             &ctx,
             &test_store,
         )
@@ -8055,7 +8528,7 @@ mod tests {
             &dataset,
             ".parquet",
             ".parquet",
-            schema_source_path.clone(),
+            &sensitive_listing_url(&schema_source_path),
             &ctx,
             &test_store,
         )
@@ -8070,6 +8543,109 @@ mod tests {
                 )
             );
         }
+    }
+
+    /// Object-store connectors put credentials in the URL fragment. These fake values must
+    /// not appear in any error built from that URL.
+    const FAKE_CREDENTIAL_FRAGMENT: &str =
+        "key=AKIAFAKEKEYID&secret=fake-secret-value&session_token=fake-token";
+    const FAKE_CREDENTIALS: [&str; 3] = ["AKIAFAKEKEYID", "fake-secret-value", "fake-token"];
+
+    fn assert_error_hides_fake_credentials(err: &DataConnectorError) {
+        let chain = error_chain_text(err);
+        let debug = format!("{err:?}");
+        for credential in FAKE_CREDENTIALS {
+            assert!(
+                !chain.contains(credential),
+                "error Display/source must not contain a credential from the URL fragment: {chain}"
+            );
+            assert!(
+                !debug.contains(credential),
+                "error Debug must not contain a credential from the URL fragment: {debug}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_verify_schema_source_path_no_matching_files_hides_url_credentials() {
+        let url = Url::parse(&format!("s3://bucket/schema/#{FAKE_CREDENTIAL_FRAGMENT}"))
+            .expect("to parse url");
+        let schema_source_path = SensitiveListingTableUrl::new(
+            ListingTableUrl::parse(url.clone()).expect("to parse url"),
+            url,
+        );
+        let ctx = SessionContext::new();
+        let dataset = DatasetSpec::new("s3://bucket/schema/", TableReference::bare("test"));
+
+        let meta_files = vec![create_meta("schema/file1.csv", 100, 100)];
+        let test_store = Arc::new(TestObjectStore::new(meta_files)) as Arc<dyn ObjectStore>;
+
+        let err = verify_schema_source_path(
+            "TestListingConnector".to_string(),
+            &dataset,
+            ".parquet",
+            ".parquet",
+            &schema_source_path,
+            &ctx,
+            &test_store,
+        )
+        .await
+        .expect_err("no matching files must fail");
+
+        assert_error_hides_fake_credentials(&err);
+        assert!(
+            err.to_string()
+                .contains("at the specified path `s3://bucket/schema/`."),
+            "error must still name the path without its fragment: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_create_listing_table_schema_source_path_no_matching_files_hides_url_credentials()
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let schema_dir = dir.path().join("schema");
+        std::fs::create_dir(&schema_dir).expect("create schema dir");
+        std::fs::write(schema_dir.join("notes.txt"), "hello").expect("write non-matching object");
+
+        let table_url = format!("file://{}/", dir.path().display());
+        let mut params = HashMap::new();
+        params.insert("file_format".to_string(), "csv".to_string());
+        let (connector, mut dataset) = setup_connector(table_url.clone(), params);
+        dataset.params.insert(
+            "schema_source_path".to_string(),
+            format!(
+                "file://{}/#{FAKE_CREDENTIAL_FRAGMENT}",
+                schema_dir.display()
+            ),
+        );
+
+        let url = Url::parse(&table_url).expect("table url");
+        let (Some(file_format), extension) = connector
+            .get_file_format_and_extension(&dataset)
+            .await
+            .expect("csv listing format")
+        else {
+            panic!("expected a CSV file format");
+        };
+
+        let err = connector
+            .create_listing_table(
+                &dataset,
+                &url,
+                &extension,
+                file_format,
+                &(Arc::new(datafusion::execution::memory_pool::UnboundedMemoryPool::default())
+                    as Arc<dyn MemoryPool>),
+            )
+            .await
+            .expect_err("a schema_source_path with no matching files must fail");
+
+        assert_error_hides_fake_credentials(&err);
+        assert!(
+            err.to_string().contains("schema_source_path"),
+            "error must come from the schema_source_path check: {err}"
+        );
     }
 
     #[tokio::test]
@@ -8092,7 +8668,7 @@ mod tests {
             &dataset,
             ".parquet",
             ".parquet",
-            schema_source_path,
+            &sensitive_listing_url(&schema_source_path),
             &ctx,
             &test_store,
         )
@@ -8737,6 +9313,113 @@ mod tests {
         assert!(
             error.to_string().contains("exceeds the maximum allowed"),
             "the scan failed, but not on the page-size bound: {error}"
+        );
+    }
+
+    /// A Parquet dictionary page whose header declares more values than its body can
+    /// hold is a scan error, raised before the reader sizes the dictionary to that
+    /// count, and an honest dictionary page still reads.
+    ///
+    /// A Spice patch to `decode_page` in the `spiceai/arrow-rs` fork bounds a
+    /// dictionary page's declared value count by what its PLAIN-encoded body can
+    /// hold. Without it, the reader allocates the declared count before decoding a
+    /// value, so a small file whose dictionary pages declare far more values than
+    /// they carry makes every scan of it allocate that much. Driven through a
+    /// `DataFusion` Parquet scan, the reader path a file or object-store dataset takes.
+    #[tokio::test]
+    async fn a_dictionary_page_declaring_more_values_than_its_body_holds_is_an_error() {
+        use datafusion::execution::context::SessionContext;
+        use datafusion::parquet::arrow::ArrowWriter;
+        use datafusion::parquet::basic::Compression;
+        use datafusion::parquet::file::properties::WriterProperties;
+        use datafusion::parquet::file::reader::{FileReader, SerializedFileReader};
+        use datafusion::prelude::ParquetReadOptions;
+
+        const VALUES: [i64; 5] = [10, 20, 10, 30, 20];
+
+        async fn scan(path: &std::path::Path) -> datafusion::error::Result<Vec<RecordBatch>> {
+            SessionContext::new()
+                .read_parquet(
+                    path.to_str().expect("a UTF-8 path"),
+                    ParquetReadOptions::default(),
+                )
+                .await?
+                .collect()
+                .await
+        }
+
+        let schema = Arc::new(arrow::datatypes::Schema::new(vec![
+            arrow::datatypes::Field::new("id", arrow::datatypes::DataType::Int64, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(arrow::array::Int64Array::from(VALUES.to_vec()))],
+        )
+        .expect("builds a batch");
+        let properties = WriterProperties::builder()
+            .set_compression(Compression::UNCOMPRESSED)
+            .set_dictionary_enabled(true)
+            .build();
+        let mut file = Vec::new();
+        let mut writer = ArrowWriter::try_new(&mut file, Arc::clone(&schema), Some(properties))
+            .expect("parquet writer");
+        writer.write(&batch).expect("writes the batch");
+        writer.close().expect("closes the file");
+
+        // The dictionary holds the three distinct values: 24 bytes, room for exactly 3.
+        let reader =
+            SerializedFileReader::new(bytes::Bytes::from(file.clone())).expect("reads the footer");
+        let dictionary_offset = reader
+            .metadata()
+            .row_group(0)
+            .column(0)
+            .dictionary_page_offset()
+            .expect("the column is dictionary-encoded");
+        let dictionary_offset = usize::try_from(dictionary_offset).expect("a file offset");
+
+        // In the compact Thrift page header, the `dictionary_page_header` struct field
+        // opens with `num_values` (field 1, an i32: 0x15) and its zigzag varint, which
+        // is 0x06 for 3. 0x08 declares 4.
+        let num_values_at = file[dictionary_offset..]
+            .windows(3)
+            .position(|bytes| bytes[0] & 0x0F == 0x0C && bytes[1..] == [0x15, 0x06])
+            .map(|at| dictionary_offset + at + 2)
+            .expect("the dictionary page header declares 3 values");
+        let mut over_capacity = file.clone();
+        over_capacity[num_values_at] = 0x08;
+
+        let dir = tempfile::tempdir().expect("creates a temporary directory");
+        let honest_path = dir.path().join("honest.parquet");
+        let over_capacity_path = dir.path().join("over_capacity.parquet");
+        std::fs::write(&honest_path, &file).expect("writes the honest file");
+        std::fs::write(&over_capacity_path, &over_capacity).expect("writes the patched file");
+
+        let batches = scan(&honest_path).await.expect("scans the honest file");
+        let read: Vec<i64> = batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<arrow::array::Int64Array>()
+                    .expect("an Int64 column")
+                    .values()
+                    .to_vec()
+            })
+            .collect();
+        assert_eq!(
+            read, VALUES,
+            "the honest dictionary page has to read back unchanged"
+        );
+
+        let Err(error) = scan(&over_capacity_path).await else {
+            panic!("a dictionary page declaring 4 values in 24 bytes was decoded");
+        };
+        assert!(
+            error.to_string().contains(
+                "Dictionary page declares 4 values but its 24 bytes can hold at most 3 INT64 values"
+            ),
+            "the scan failed, but not on the dictionary bound: {error}"
         );
     }
 

@@ -156,6 +156,25 @@ impl DataSink for CayenneDataSink {
         data: SendableRecordBatchStream,
         context: &Arc<TaskContext>,
     ) -> DFResult<u64> {
+        let rows = self.write_all_uncommitted(data, context).await?;
+        // A write that returns has been acknowledged to its caller, so every
+        // metastore change it made must be committed first.
+        crate::catalog::commit_at_acknowledgement_for(
+            self.table.catalog().as_ref(),
+            self.table.table_id(),
+        )
+        .await
+        .map_err(|source| datafusion_common::DataFusionError::External(Box::new(source)))?;
+        Ok(rows)
+    }
+}
+
+impl CayenneDataSink {
+    async fn write_all_uncommitted(
+        &self,
+        data: SendableRecordBatchStream,
+        context: &Arc<TaskContext>,
+    ) -> DFResult<u64> {
         self.table
             .ensure_publication_outcome_known()
             .map_err(datafusion_common::DataFusionError::from)?;
@@ -326,6 +345,12 @@ impl DataSink for CayenneDataSink {
                 .into_empty_table()
                 .write(normalized, write_guard)
                 .await?;
+            // The append published the load without feeding the maintained
+            // aggregates, which marks them stale; rebuild them from the rows it
+            // wrote before the load returns, so the queries that follow it are
+            // served from maintained state. The write lock is released, so CDC
+            // changes after the load are held as deltas, not lost.
+            self.table.rebuild_stale_maintained_aggregates().await;
             // A load too large for an exact keyset cached a filter of the keys it
             // wrote (`first_load_pk`), which this finds and keeps. Otherwise warm
             // the index the next refresh validates against now, rather than on

@@ -1,4 +1,5 @@
 name: acceleration-source-change
+duration: 194s
 description: >
   A file acceleration answers from the source its dataset names once the
   Spicepod points the dataset at another source: across a restart, while Spice
@@ -12,7 +13,8 @@ sources:
 
 variants:
   cayenne: cayenne-file
-  duckdb: duckdb-file
+  # `cayenne` with the prototype object-native Cayenne metastore.
+  cayenne-object-native: cayenne-file-object-native
 
 spicepod:
   version: v1
@@ -64,7 +66,7 @@ steps:
           - from: postgres:public.items_b
             name: items
             params: ${sources.src.params}
-            acceleration: { enabled: true, engine: '${variant.name}', mode: file }
+            acceleration: { enabled: true, engine: cayenne, mode: file }
   - query: SELECT id, name FROM items ORDER BY id
     eventually: 30s
     expect: { rows: [['20', 'y']] }

@@ -1,4 +1,5 @@
 name: flight-rate-limit
+duration: 8s
 description: >
   Flight DoPut is limited to 100 requests a minute by default: a burst of
   100, refilled at that rate, so a quick run of 150 is refused partway
@@ -12,6 +13,8 @@ sources:
 variants:
   limited: {}
   unlimited: { spicepod: { runtime: { flight: { do_put_rate_limit_enabled: false } } } }
+  # The spicepod as written, with the prototype object-native Cayenne metastore.
+  object-native: object-native
 
 # DoPut requires an API key.
 
@@ -38,7 +41,7 @@ steps:
   # however busy the machine.
   - flight-put: { dataset: items, rows: [[1, one]], times: 150 }
     expect-error: Too many requests
-    only: limited
+    only: [limited, object-native]
   - flight-put: { dataset: items, rows: [[1, one]], times: 150 }
     only: unlimited
   - query: SELECT id, name FROM items

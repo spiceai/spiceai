@@ -84,7 +84,9 @@ async fn routes(auth: bool) -> Router {
     );
     let search = Arc::new(SearchEngine::new(
         Arc::clone(&rt.df) as Arc<dyn runtime_query_engine::query_engine::QueryEngine>,
-        parse_explicit_primary_keys(Arc::clone(&rt.app)).await,
+        parse_explicit_primary_keys(Arc::clone(&rt.app))
+            .await
+            .into(),
         crate::search::util::RuntimeTableProviderExplorer,
     ));
     let auth_layer = auth.then(|| {
@@ -93,6 +95,12 @@ async fn routes(auth: bool) -> Router {
             ApiKey::parse_str(&format!("{READ_WRITE_KEY}:rw")),
         ])) as Arc<dyn HttpAuth + Send + Sync>)
     });
+    let request_origin = Arc::new(super::host_policy::RequestOriginPolicy::new(
+        auth_layer.is_some(),
+        None,
+        &CorsConfig::default(),
+        false,
+    ));
     super::routes::routes(
         &rt,
         Arc::new(Config::new()),
@@ -100,8 +108,7 @@ async fn routes(auth: bool) -> Router {
         auth_layer,
         &CorsConfig::default(),
         false,
-        #[cfg(feature = "mcp")]
-        None,
+        request_origin,
     )
 }
 

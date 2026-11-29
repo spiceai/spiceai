@@ -1,4 +1,6 @@
 name: edge-values
+duration: 22s
+tags: [long]
 description: >
   The boundary values of each type answer through Spice as PostgreSQL answers
   them: NaN, infinities and negative zero in ordering, grouping, comparison and
@@ -14,9 +16,9 @@ sources:
 variants:
   federated: {}
   cayenne: cayenne-file
-  duckdb: duckdb-file
-  sqlite: sqlite-file
-  arrow: arrow
+  # `cayenne` with the prototype object-native Cayenne metastore.
+  cayenne-object-native: cayenne-file-object-native
+  cayenne-memory: cayenne-memory
 
 spicepod:
   version: v1

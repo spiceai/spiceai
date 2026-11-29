@@ -20,7 +20,7 @@ use clap::{CommandFactory, Parser, Subcommand};
 use spice::commands::acceleration::{AccelerationArgs, SnapshotArgs, SnapshotsArgs};
 use spice::commands::component::{ComponentSection, SingletonSection};
 use spice::commands::{
-    acceleration, add, catalogs, chat, cloud, cluster, coding_agent, completions, component,
+    acceleration, add, build, catalogs, chat, cloud, cluster, coding_agent, completions, component,
     connect, dataset, datasets, feedback, init, install, login, models, nsql, pods, query, refresh,
     run, search, sql, status, trace, upgrade, validate, version, workers,
 };
@@ -131,19 +131,14 @@ struct Cli {
     #[arg(long, global = true, action = clap::ArgAction::SetTrue)]
     cloud: bool,
 
-    /// Spice.ai Cloud runtime endpoint region used with --cloud.
-    ///
-    /// The `--cloud` requirement is enforced by
-    /// [`validate_cloud_region_usage`] so the CLI can provide a specific
-    /// diagnosis.
+    /// Spice.ai Cloud runtime endpoint region used with `--cloud`.
     #[arg(long, global = true, value_parser = parse_cloud_region)]
     cloud_region: Option<String>,
 
-    /// HTTP endpoint of the Spice runtime to talk to (default `http://127.0.0.1:8090`).
-    ///
-    /// The default is applied by the runtime context rather than by clap, so that omitting
-    /// this flag stays distinguishable from passing the default value: `spice sql` refuses to
-    /// send a natural-language query to an HTTP endpoint nobody chose. See #11005.
+    /// HTTP endpoint of the Spice runtime (default `http://127.0.0.1:8090`).
+    // The default is applied by the runtime context rather than by clap, so that omitting
+    // this flag stays distinguishable from passing the default value: `spice sql` refuses to
+    // send a natural-language query to an HTTP endpoint nobody chose. See #11005.
     #[arg(long, global = true)]
     http_endpoint: Option<String>,
 
@@ -167,6 +162,8 @@ enum Commands {
 
     Run(run::RunArgs),
 
+    Build(build::BuildArgs),
+
     Status(status::StatusArgs),
 
     // ── Spicepod scaffolding & dependencies ──────────────────────────────────
@@ -183,31 +180,31 @@ enum Commands {
 
     /// Add or configure catalog entries in `spicepod.yaml`.
     #[command(long_about = component::COMPONENT_LONG_ABOUT)]
-    Catalog(component::ComponentArgs),
+    Catalog(component::ComponentArgsWithoutEnable),
 
     /// Add or configure model entries in `spicepod.yaml`.
     #[command(long_about = component::COMPONENT_LONG_ABOUT)]
-    Model(component::ComponentArgs),
+    Model(component::ComponentArgsWithoutEnable),
 
     /// Add or configure view entries in `spicepod.yaml`.
     #[command(long_about = component::COMPONENT_LONG_ABOUT)]
-    View(component::ComponentArgs),
+    View(component::ComponentArgsWithoutEnable),
 
     /// Add or configure embedding entries in `spicepod.yaml`.
     #[command(long_about = component::COMPONENT_LONG_ABOUT)]
-    Embedding(component::ComponentArgs),
+    Embedding(component::ComponentArgsWithoutEnable),
 
     /// Add or configure reranker entries in `spicepod.yaml`.
     #[command(long_about = component::COMPONENT_LONG_ABOUT)]
-    Reranker(component::ComponentArgs),
+    Reranker(component::ComponentArgsWithoutEnable),
 
     /// Add or configure tool entries in `spicepod.yaml`.
     #[command(long_about = component::COMPONENT_LONG_ABOUT)]
-    Tool(component::ComponentArgs),
+    Tool(component::ComponentArgsWithoutEnable),
 
     /// Add or configure worker entries in `spicepod.yaml`.
     #[command(long_about = component::COMPONENT_LONG_ABOUT)]
-    Worker(component::ComponentArgs),
+    Worker(component::ComponentArgsWithoutEnable),
 
     /// Add or configure function entries in `spicepod.yaml`.
     #[command(long_about = component::COMPONENT_LONG_ABOUT)]
@@ -215,11 +212,11 @@ enum Commands {
 
     /// Add or configure secret entries in `spicepod.yaml`.
     #[command(long_about = component::COMPONENT_LONG_ABOUT)]
-    Secret(component::ComponentArgs),
+    Secret(component::ComponentArgsWithoutEnable),
 
     /// Configure the `runtime:` section of `spicepod.yaml`.
     #[command(long_about = component::SINGLETON_LONG_ABOUT)]
-    Runtime(component::SingletonArgs),
+    Runtime(component::SingletonArgsWithoutEnable),
 
     /// Configure the `management:` section of `spicepod.yaml`.
     #[command(long_about = component::SINGLETON_LONG_ABOUT)]
@@ -253,6 +250,7 @@ enum Commands {
 
     Nsql(nsql::NsqlArgs),
 
+    #[command(disable_help_subcommand = true)]
     Search(search::SearchArgs),
 
     Chat(chat::ChatArgs),
@@ -413,12 +411,16 @@ fn main() {
     //
     // A coding agent's stdout is the agent's own — `spice claude -p … | jq` reads
     // what Claude Code printed — so spice's messages go to stderr there too.
+    //
+    // `spice search` is scriptable in table mode as well as JSON: errors and
+    // logs must not join the result stream a caller is capturing on stdout.
     let agent_stdout = cli.command.coding_agent_args().is_some();
+    let search_command = matches!(cli.command, Commands::Search(_));
     let subscriber = tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_target(false)
         .without_time();
-    if json_stdout || agent_stdout {
+    if json_stdout || agent_stdout || search_command {
         subscriber
             .with_ansi(ansi_colors::colors_enabled_for(ansi_colors::Target::Stderr))
             .with_writer(std::io::stderr)
@@ -814,6 +816,7 @@ fn apply_machine_mode(command: &mut Commands) {
         | Commands::Install(_)
         | Commands::Upgrade(_)
         | Commands::Run(_)
+        | Commands::Build(_)
         | Commands::Add(_)
         | Commands::Connect(_)
         | Commands::Validate(_)
@@ -955,10 +958,14 @@ fn machine_error_code(error: &spice::error::Error) -> &'static str {
         spice::error::Error::ResponseIncomplete { .. } => "response_incomplete",
         spice::error::Error::Registry { .. } => "registry",
         spice::error::Error::ConfigIo { .. } => "config_io",
+        spice::error::Error::BuildFailed { .. } | spice::error::Error::BuildRefused { .. } => {
+            "build_failed"
+        }
         spice::error::Error::ConfigParse { .. } => "config_parse",
         spice::error::Error::CreateDirectory { .. } => "create_directory",
         spice::error::Error::RuntimeExecution { .. } => "runtime_execution",
         spice::error::Error::RuntimeVersion { .. } => "runtime_version",
+        spice::error::Error::NightlyInstall { .. } => "nightly_install",
         spice::error::Error::Environment { .. } => "environment",
         spice::error::Error::InvalidArgument { .. } | spice::error::Error::InvalidUsage { .. } => {
             "invalid_argument"
@@ -1039,6 +1046,7 @@ fn is_json_output(cmd: &mut Commands) -> bool {
         | Commands::Install(_)
         | Commands::Upgrade(_)
         | Commands::Run(_)
+        | Commands::Build(_)
         | Commands::Add(_)
         | Commands::Connect(_)
         | Commands::Validate(_)
@@ -1105,6 +1113,11 @@ fn run_cli(cli: Cli) -> Result<()> {
                 .map_err(|e| spice::error::Error::RuntimeExecution { source: e })?;
             rt.block_on(run::execute(&ctx, &args, cli.verbose))?;
         }
+        Commands::Build(args) => {
+            let rt = tokio::runtime::Runtime::new()
+                .map_err(|e| spice::error::Error::RuntimeExecution { source: e })?;
+            rt.block_on(build::execute(&ctx, &args))?;
+        }
         Commands::Sql(args) => {
             let rt = tokio::runtime::Runtime::new()
                 .map_err(|e| spice::error::Error::RuntimeExecution { source: e })?;
@@ -1144,7 +1157,7 @@ fn run_cli(cli: Cli) -> Result<()> {
             rt.block_on(catalogs::execute(&ctx, &args))?;
         }
         Commands::Catalog(args) => {
-            component::execute_component(ComponentSection::Catalog, &args)?;
+            component::execute_component(ComponentSection::Catalog, &args.into())?;
         }
         Commands::Models(args) => {
             let rt = tokio::runtime::Runtime::new()
@@ -1152,7 +1165,7 @@ fn run_cli(cli: Cli) -> Result<()> {
             rt.block_on(models::execute(&ctx, &args))?;
         }
         Commands::Model(args) => {
-            component::execute_component(ComponentSection::Model, &args)?;
+            component::execute_component(ComponentSection::Model, &args.into())?;
         }
         Commands::Pods(args) => {
             let rt = tokio::runtime::Runtime::new()
@@ -1175,7 +1188,7 @@ fn run_cli(cli: Cli) -> Result<()> {
             rt.block_on(workers::execute(&ctx, &args))?;
         }
         Commands::Worker(args) => {
-            component::execute_component(ComponentSection::Worker, &args)?;
+            component::execute_component(ComponentSection::Worker, &args.into())?;
         }
         Commands::Acceleration(args) => {
             let rt = tokio::runtime::Runtime::new()
@@ -1186,25 +1199,25 @@ fn run_cli(cli: Cli) -> Result<()> {
             dataset::execute(&args)?;
         }
         Commands::View(args) => {
-            component::execute_component(ComponentSection::View, &args)?;
+            component::execute_component(ComponentSection::View, &args.into())?;
         }
         Commands::Embedding(args) => {
-            component::execute_component(ComponentSection::Embedding, &args)?;
+            component::execute_component(ComponentSection::Embedding, &args.into())?;
         }
         Commands::Reranker(args) => {
-            component::execute_component(ComponentSection::Reranker, &args)?;
+            component::execute_component(ComponentSection::Reranker, &args.into())?;
         }
         Commands::Tool(args) => {
-            component::execute_component(ComponentSection::Tool, &args)?;
+            component::execute_component(ComponentSection::Tool, &args.into())?;
         }
         Commands::Function(args) => {
             component::execute_component(ComponentSection::Function, &args)?;
         }
         Commands::Secret(args) => {
-            component::execute_component(ComponentSection::Secret, &args)?;
+            component::execute_component(ComponentSection::Secret, &args.into())?;
         }
         Commands::Runtime(args) => {
-            component::execute_singleton(SingletonSection::Runtime, &args)?;
+            component::execute_singleton(SingletonSection::Runtime, &args.into())?;
         }
         Commands::Management(args) => {
             component::execute_singleton(SingletonSection::Management, &args)?;
@@ -1308,6 +1321,30 @@ mod tests {
         Cli::try_parse_from(args).expect("failed to parse CLI args")
     }
 
+    #[test]
+    fn search_help_is_a_query_not_a_subcommand() {
+        let cli = parse(&["spice", "search", "help"]);
+        match cli.command {
+            Commands::Search(args) => {
+                assert_eq!(args.query.as_deref(), Some("help"));
+            }
+            _ => panic!("expected search"),
+        }
+    }
+
+    #[test]
+    fn search_help_flag_still_shows_help() {
+        let Err(error) = Cli::try_parse_from(["spice", "search", "--help"]) else {
+            panic!("--help should render help rather than search");
+        };
+        assert_eq!(error.kind(), clap::error::ErrorKind::DisplayHelp);
+        let help = error.to_string();
+        assert!(help.contains("QUERY"), "{help}");
+        assert!(help.contains("--datasets"), "{help}");
+        assert!(!help.contains("validate_cloud_region_usage"), "{help}");
+        assert!(!help.contains("Within the REPL you can scope"), "{help}");
+    }
+
     fn parse_normalized(args: &[&str]) -> Cli {
         let args = normalize_direct_command_args(args.iter().map(OsString::from));
         Cli::try_parse_from(args).expect("failed to parse CLI args")
@@ -1326,6 +1363,62 @@ mod tests {
     fn try_parse_normalized(args: &[&str]) -> std::result::Result<Cli, clap::Error> {
         let args = normalize_direct_command_args(args.iter().map(OsString::from));
         Cli::try_parse_from(args)
+    }
+
+    fn subcommand_help(parent: &str, name: &str) -> String {
+        let mut command = Cli::command();
+        let parent_cmd = command
+            .find_subcommand_mut(parent)
+            .unwrap_or_else(|| panic!("{parent} should exist"));
+        let subcommand = parent_cmd
+            .find_subcommand_mut(name)
+            .unwrap_or_else(|| panic!("{parent} {name} should exist"));
+        subcommand.render_long_help().to_string()
+    }
+
+    #[test]
+    fn help_hides_enable_where_the_schema_has_no_enabled_field() {
+        let hidden = [
+            ("dataset", "add"),
+            ("dataset", "configure"),
+            ("view", "add"),
+            ("view", "configure"),
+            ("model", "add"),
+            ("model", "configure"),
+            ("catalog", "add"),
+            ("catalog", "configure"),
+            ("embedding", "add"),
+            ("embedding", "configure"),
+            ("reranker", "add"),
+            ("reranker", "configure"),
+            ("tool", "add"),
+            ("tool", "configure"),
+            ("worker", "add"),
+            ("worker", "configure"),
+            ("secret", "add"),
+            ("secret", "configure"),
+            ("runtime", "configure"),
+        ];
+        for (parent, name) in hidden {
+            let help = subcommand_help(parent, name);
+            assert!(!help.contains("--enable"), "{parent} {name}: {help}");
+            assert!(!help.contains("--disable"), "{parent} {name}: {help}");
+            assert!(help.contains("--set"), "{parent} {name}: {help}");
+        }
+
+        let visible = [
+            ("function", "add"),
+            ("function", "configure"),
+            ("management", "configure"),
+            ("snapshots", "configure"),
+            ("extension", "add"),
+            ("extension", "configure"),
+        ];
+        for (parent, name) in visible {
+            let help = subcommand_help(parent, name);
+            assert!(help.contains("--enable"), "{parent} {name}: {help}");
+            assert!(help.contains("--disable"), "{parent} {name}: {help}");
+        }
     }
 
     fn is_json(args: &[&str]) -> bool {
@@ -1815,6 +1908,34 @@ mod tests {
         assert_eq!(args.message.as_deref(), Some("Summarize loaded datasets"));
     }
 
+    /// `--temperature -1` must reach `chat::execute`'s range check; read as a flag, it fails
+    /// with clap's "unexpected argument '-1'" and the user never learns the valid range.
+    #[test]
+    fn chat_temperature_accepts_a_negative_value() {
+        for argv in [
+            &["spice", "chat", "--temperature", "-1", "-m", "llm"][..],
+            &["spice", "-p", "--temperature", "-1", "-m", "llm", "hello"][..],
+        ] {
+            let cli = parse_normalized(argv);
+            let Commands::Chat(args) = cli.command else {
+                panic!("expected chat command for {argv:?}");
+            };
+            assert_eq!(args.temperature, Some(-1.0), "{argv:?}");
+            assert_eq!(args.model.as_deref(), Some("llm"), "{argv:?}");
+        }
+    }
+
+    /// Only numbers are taken as negative values: a flag after `--temperature` is still a flag.
+    #[test]
+    fn chat_temperature_does_not_swallow_a_following_flag() {
+        let args = normalize_direct_command_args(
+            ["spice", "chat", "--temperature", "-m", "llm"]
+                .into_iter()
+                .map(OsString::from),
+        );
+        assert!(Cli::try_parse_from(args).is_err());
+    }
+
     #[test]
     fn direct_prompt_flag_keeps_model_option() {
         let cli = parse_normalized(&["spice", "-p", "--model", "llm", "Summarize loaded datasets"]);
@@ -2178,7 +2299,7 @@ mod tests {
     #[test]
     fn every_argument_after_orca_is_orcas() {
         let cli = parse_normalized(&["spice", "orca"]);
-        assert!(agent_args(&cli.command).is_empty());
+        assert_eq!(agent_args(&cli.command), [] as [String; 0]);
         let cli = parse_normalized(&[
             "spice",
             "--http-endpoint",

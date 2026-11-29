@@ -18,9 +18,19 @@ use std::cmp::min;
 use std::path::{Path, PathBuf};
 use std::slice;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::{any::Any, collections::HashSet, sync::Arc};
+use std::{
+    any::Any,
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
-use arrow::{array::RecordBatch, datatypes::DataType};
+use arrow::{
+    array::{ArrayRef, BooleanArray, RecordBatch},
+    compute::filter_record_batch,
+    datatypes::DataType,
+    error::ArrowError,
+    row::{RowConverter, SortField},
+};
 use arrow_schema::Field;
 use async_trait::async_trait;
 use datafusion::datasource::{DefaultTableSource, TableProvider};
@@ -202,6 +212,66 @@ fn rollback_writer(writer: &mut tantivy::IndexWriter) -> Result<(), TantivyError
     Ok(())
 }
 
+/// `batches` with only the last row for each primary key, in order: the row an upsert or a
+/// CDC change keeps, and the rule the index already follows across writes. A tantivy delete
+/// removes only the documents added before it, so two rows for one key in one write would
+/// both stay searchable. Batches without every key column are returned unchanged.
+fn last_row_per_key(
+    batches: &[RecordBatch],
+    primary_key: &[String],
+) -> Result<Vec<RecordBatch>, ArrowError> {
+    let total: usize = batches.iter().map(RecordBatch::num_rows).sum();
+    let Some(first) = batches.first() else {
+        return Ok(Vec::new());
+    };
+    let key_columns = |batch: &RecordBatch| {
+        primary_key
+            .iter()
+            .map(|name| batch.column_by_name(name).map(Arc::clone))
+            .collect::<Option<Vec<ArrayRef>>>()
+    };
+    let Some(first_keys) = key_columns(first) else {
+        return Ok(batches.to_vec());
+    };
+    if total < 2 || primary_key.is_empty() {
+        return Ok(batches.to_vec());
+    }
+    let converter = RowConverter::new(
+        first_keys
+            .iter()
+            .map(|column| SortField::new(column.data_type().clone()))
+            .collect(),
+    )?;
+    let mut rows = converter.empty_rows(total, 0);
+    for batch in batches {
+        let Some(keys) = key_columns(batch) else {
+            return Ok(batches.to_vec());
+        };
+        converter.append(&mut rows, &keys)?;
+    }
+
+    let mut keep = vec![true; total];
+    let mut last_occurrence = HashMap::with_capacity(total);
+    for row in 0..total {
+        if let Some(earlier) = last_occurrence.insert(rows.row(row), row) {
+            keep[earlier] = false;
+        }
+    }
+    if keep.iter().all(|&kept| kept) {
+        return Ok(batches.to_vec());
+    }
+
+    let mut offset = 0;
+    batches
+        .iter()
+        .map(|batch| {
+            let mask = BooleanArray::from(keep[offset..offset + batch.num_rows()].to_vec());
+            offset += batch.num_rows();
+            filter_record_batch(batch, &mask)
+        })
+        .collect()
+}
+
 #[derive(Clone)]
 pub struct FullTextDatabaseIndex {
     pub search_fields: Vec<String>,
@@ -272,6 +342,12 @@ impl Index for FullTextDatabaseIndex {
 
     async fn delete_by_keys(&self, keys: RecordBatch) -> Result<(), DataFusionError> {
         self.delete_terms_for(&keys)
+            .await
+            .map_err(|e| DataFusionError::External(Box::new(e)))
+    }
+
+    async fn truncate(&self) -> Result<(), DataFusionError> {
+        self.delete_all()
             .await
             .map_err(|e| DataFusionError::External(Box::new(e)))
     }
@@ -576,6 +652,13 @@ impl FullTextDatabaseIndex {
     /// an additional column is used in the [`tantivy::Index`] for unique lookup (required since
     /// updates = deletion -> insertion).
     async fn update_index(&self, rb: &[RecordBatch]) -> Result<(), super::Error> {
+        let rb = last_row_per_key(rb, &self.primary_key)
+            .boxed()
+            .context(InvalidIndexingSnafu {
+                context: "Failed to resolve repeated primary keys for the full text search index"
+                    .to_string(),
+            })?;
+
         // Construct column for `INDEX_UNIQUE_FIELD_NAME` if needed.
         let rb = if needs_unique_field(&self.primary_key, &self.search_fields) {
             rb.iter()
@@ -585,7 +668,7 @@ impl FullTextDatabaseIndex {
                     context: "An error occured creating the a unique column for the full text search index".to_string(),
                 })?
         } else {
-            rb.to_vec()
+            rb
         };
 
         // Updates in tantivy are a deletion then insertion.
@@ -721,7 +804,27 @@ impl FullTextDatabaseIndex {
             return Ok(());
         }
 
-        // delete_term/commit and the reader reload are synchronous tantivy work
+        self.commit_delete(move |index_writer| {
+            for t in terms_to_delete {
+                index_writer.delete_term(t);
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    /// Deletes every document (a CDC truncate).
+    async fn delete_all(&self) -> Result<(), super::Error> {
+        self.commit_delete(|index_writer| index_writer.delete_all_documents().map(|_| ()))
+            .await
+    }
+
+    /// Stages `delete` on the writer and commits it, unless a sink write window is open.
+    async fn commit_delete(
+        &self,
+        delete: impl FnOnce(&mut tantivy::IndexWriter) -> Result<(), TantivyError> + Send + 'static,
+    ) -> Result<(), super::Error> {
+        // delete/commit and the reader reload are synchronous tantivy work
         // (commit fsyncs), so run them off the async runtime thread. The deferral
         // flag is read under the writer lock inside the task, exactly as
         // `update_index` does.
@@ -735,9 +838,7 @@ impl FullTextDatabaseIndex {
             // clear that `on_write_start` stages for a `WriteWindow::ReplaceAll`. Stage the
             // deletes and let the window's own `on_write_complete` commit publish them together.
             let defer_commit = defer_commit_flag.load(Ordering::Acquire);
-            for t in terms_to_delete {
-                index_writer.delete_term(t);
-            }
+            delete(&mut index_writer).context(FailedToInsertDataIntoIndexSnafu)?;
             if defer_commit {
                 // The reader is reloaded once in `on_write_complete`, after the commit.
                 return Ok(());
@@ -748,7 +849,7 @@ impl FullTextDatabaseIndex {
                 .context(FailedToInsertDataIntoIndexSnafu);
             if let Err(e) = &commit_result {
                 tracing::warn!("Rolling back index writer after failed delete commit: {e}");
-                if let Err(rb_err) = index_writer.rollback() {
+                if let Err(rb_err) = rollback_writer(&mut index_writer) {
                     tracing::error!("Failed to rollback index writer: {rb_err}");
                 }
             }
@@ -1135,6 +1236,61 @@ mod tests {
         .expect("Failed to create FullTextDatabaseIndex")
     }
 
+    /// One write that carries a key twice (two updates of one row in a source transaction)
+    /// leaves one document for the key, with its last text, as the table keeps.
+    #[tokio::test]
+    async fn a_key_written_twice_in_one_write_keeps_only_its_last_text() {
+        let index = new_test_index();
+        index
+            .compute_index(vec![
+                record_batch!(
+                    ("id", Int32, [1, 2]),
+                    ("content", Utf8, ["apple", "banana"])
+                )
+                .expect("Failed to create test batch"),
+            ])
+            .await
+            .expect("failed to compute_index");
+
+        index
+            .compute_index(vec![
+                record_batch!(
+                    ("id", Int32, [2, 1, 2]),
+                    ("content", Utf8, ["cherry", "plum", "damson"])
+                )
+                .expect("Failed to create test batch"),
+            ])
+            .await
+            .expect("failed to compute_index");
+
+        assert_eq!(search_ids(&index, "cherry").await, Vec::<i32>::new());
+        assert_eq!(search_ids(&index, "damson").await, vec![2]);
+        assert_eq!(search_ids(&index, "cherry damson banana").await, vec![2]);
+        assert_eq!(search_ids(&index, "plum").await, vec![1]);
+        assert_eq!(index.reader.searcher().num_docs(), 2);
+    }
+
+    /// A CDC truncate leaves nothing searchable.
+    #[tokio::test]
+    async fn a_truncate_removes_every_document() {
+        let index = new_test_index();
+        index
+            .compute_index(vec![
+                record_batch!(
+                    ("id", Int32, [1, 2]),
+                    ("content", Utf8, ["apple", "banana"])
+                )
+                .expect("Failed to create test batch"),
+            ])
+            .await
+            .expect("failed to compute_index");
+
+        index.truncate().await.expect("failed to truncate");
+
+        assert_eq!(search_ids(&index, "apple banana").await, Vec::<i32>::new());
+        assert_eq!(index.reader.searcher().num_docs(), 0);
+    }
+
     /// Regression test for #14618: an index holding no documents asks to be rebuilt from its
     /// accelerator, and stops asking once it holds them.
     #[tokio::test]
@@ -1339,10 +1495,6 @@ mod tests {
     /// applied. With `id = 47` pushed down, the matching document remains available even when
     /// `limit = 1`. Regression test for #12231.
     #[tokio::test]
-    #[expect(
-        clippy::float_cmp,
-        reason = "asserts the relevance score is bit-identical whether or not a pushed SQL filter is applied"
-    )]
     async fn filter_pushdown_finds_row_beyond_candidate_cap() {
         use crate::SEARCH_SCORE_COLUMN_NAME;
         use arrow::array::{Float64Array, Int32Array};
@@ -2698,6 +2850,128 @@ mod tests {
             file_backed_index(directory.path(), &["content"], &["id"])
                 .expect("dropping a search column must not reject the persisted index"),
         );
+    }
+
+    /// `text_search` / `/v1/search` query strings that use `AND NOT` must return the same
+    /// documents as the equivalent `-` form. Regression test for the documented query
+    /// syntax (`title:(spice OR runtime) AND NOT draft`) matching nothing.
+    #[tokio::test]
+    async fn and_not_matches_the_minus_form() {
+        let batch = record_batch!(
+            ("id", Int32, [1, 2, 3, 4, 5, 6]),
+            (
+                "title",
+                Utf8,
+                [
+                    "spice runtime",
+                    "spice draft",
+                    "runtime notes",
+                    "draft only",
+                    "other",
+                    "spice"
+                ]
+            ),
+            (
+                "comment",
+                Utf8,
+                [
+                    "dolphins play",
+                    "dolphins furiously",
+                    "pearls and dolphins",
+                    "pearls furiously",
+                    "only pearls",
+                    "furiously alone"
+                ]
+            )
+        )
+        .expect("Failed to create test batch");
+
+        let index = FullTextDatabaseIndex::try_new(
+            Arc::new(
+                MemTable::try_new(batch.schema(), vec![vec![batch.clone()]])
+                    .expect("Failed to create test table"),
+            ),
+            vec!["title".to_string(), "comment".to_string()],
+            Some(vec!["id".to_string()]),
+            None,
+            &["title".to_string(), "comment".to_string()],
+            false,
+        )
+        .expect("Failed to create FullTextDatabaseIndex");
+        index
+            .compute_index(vec![batch])
+            .await
+            .expect("failed to compute_index");
+
+        let and_not = search_ids_on(&index, "comment", "dolphins AND NOT furiously").await;
+        let minus = search_ids_on(&index, "comment", "dolphins -furiously").await;
+        let and_minus = search_ids_on(&index, "comment", "dolphins AND -furiously").await;
+        let not_word = search_ids_on(&index, "comment", "dolphins NOT furiously").await;
+        let paren = search_ids_on(&index, "comment", "dolphins AND (NOT furiously)").await;
+        assert_eq!(and_not, minus, "AND NOT must match the '-' form");
+        assert_eq!(and_not, and_minus, "AND NOT must match AND -");
+        assert_eq!(and_not, not_word, "AND NOT must match NOT without AND");
+        assert_eq!(and_not, paren, "AND NOT must match AND (NOT …)");
+        assert_eq!(and_not, vec![1, 3]);
+
+        let grouped_and_not = search_ids_on(
+            &index,
+            "comment",
+            "comment:(dolphins OR pearls) AND NOT furiously",
+        )
+        .await;
+        let grouped_minus =
+            search_ids_on(&index, "comment", "comment:(dolphins OR pearls) -furiously").await;
+        assert_eq!(
+            grouped_and_not, grouped_minus,
+            "field-grouped AND NOT must match the '-' form"
+        );
+        assert_eq!(grouped_and_not, vec![1, 3, 5]);
+
+        let doc_and_not =
+            search_ids_on(&index, "title", "title:(spice OR runtime) AND NOT draft").await;
+        let doc_minus = search_ids_on(&index, "title", "title:(spice OR runtime) -draft").await;
+        assert_eq!(
+            doc_and_not, doc_minus,
+            "the documented title:(a OR b) AND NOT c form must match the '-' form"
+        );
+        assert_eq!(doc_and_not, vec![1, 3, 6]);
+
+        assert_eq!(
+            search_ids_on(&index, "comment", "NOT furiously").await,
+            vec![1, 3, 5],
+            "a leading NOT matches every document except the term"
+        );
+    }
+
+    async fn search_ids_on(index: &FullTextDatabaseIndex, field: &str, query: &str) -> Vec<i32> {
+        index.reader.reload().expect("failed to reload the reader");
+        let search_index = index
+            .full_text_search_field_index(field)
+            .expect("Failed to create FullTextSearchFieldIndex");
+        let batches: Vec<RecordBatch> = search_index
+            .search(query.to_string(), vec![], 1000)
+            .expect("Failed to search")
+            .try_collect()
+            .await
+            .expect("Failed to collect search results");
+
+        let mut ids: Vec<i32> = batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column_by_name("id")
+                    .expect("results carry the id column")
+                    .as_any()
+                    .downcast_ref::<arrow::array::Int32Array>()
+                    .expect("id is Int32")
+                    .iter()
+                    .flatten()
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        ids.sort_unstable();
+        ids
     }
 
     // Regression test for #12274: an index created before the runtime changed the tokenizer it

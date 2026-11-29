@@ -1,4 +1,5 @@
 name: case-mixed-widths
+duration: 16s
 description: >
   A CASE with branches of different integer widths answers with the wider
   type, and ranking functions can be negated, wherever the query runs.
@@ -7,9 +8,10 @@ sources:
   src: { kind: postgres }
 
 variants:
-  arrow: arrow
   cayenne: cayenne-file
-  duckdb: duckdb
+  # `cayenne` with the prototype object-native Cayenne metastore.
+  cayenne-object-native: cayenne-file-object-native
+  cayenne-memory: cayenne-memory
   federated: {}
 
 spicepod:

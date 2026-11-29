@@ -2,6 +2,7 @@
 # as before no longer answers with it, with the SQL and search results caches
 # disabled or enabled (#15392).
 name: text-search-stale-after-refresh
+duration: 11s
 description: >
   After a refresh, text_search answers from the refreshed rows whatever the
   query's text. (From search.yaml:) Full-text and vector search answer correctly on every acceleration engine:
@@ -17,6 +18,8 @@ sources:
 variants:
   search-cache-on: {}
   search-cache-off: { spicepod: { runtime: { caching: { search_results: { enabled: false } } } } }
+  # The spicepod as written, with the prototype object-native Cayenne metastore.
+  object-native: object-native
 
 spicepod:
   version: v1
