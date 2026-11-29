@@ -30,7 +30,7 @@ use std::sync::Arc;
 
 use anyhow::ensure;
 use app::AppBuilder;
-use arrow::array::{Int32Array, Int64Array, RecordBatch};
+use arrow::array::{Array as _, Int32Array, Int64Array, RecordBatch};
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::util::pretty::pretty_format_batches;
 use datafusion::parquet::arrow::ArrowWriter;
