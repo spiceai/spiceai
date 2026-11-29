@@ -30,6 +30,7 @@ object_store.workspace = true
 object_store_spawn = { path = "../object_store_spawn" }
 percent-encoding.workspace = true
 rand.workspace = true
+redact = { path = "../redact" }
 reqwest.workspace = true
 secrecy.workspace = true
 serde.workspace = true

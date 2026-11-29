@@ -1341,6 +1341,7 @@ async fn a_run_over_a_file_of_a_snapshot_not_yet_live_is_not_retired() {
                 min_sequence: 1,
                 max_sequence: 1,
                 digest: None,
+                recorded_statistics: None,
             }],
         )
         .await
