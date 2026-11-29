@@ -300,8 +300,7 @@ jobs:
     runs-on: ${{ matrix.target.runner }}
     permissions:
       contents: read
-      id-token: write  # RustFS credentials, and signing the CI store's spiced attestations
-      attestations: write  # storing the CI store's spiced attestations
+      id-token: write  # RustFS credentials
     needs: setup-matrix
     # Trunk macOS builds run one at a time on `spiceai-macos-large`: a newer push replaces the
     # build still waiting, never the one running, so a burst of merges builds its first and
@@ -317,6 +316,12 @@ jobs:
       CARGO_TERM_COLOR: always
       CARGO_INCREMENTAL: 0
       CARGO_NET_GIT_FETCH_WITH_CLI: true
+    # The SHA-256 of each archive the Linux x86_64 leg stored in the CI object store on trunk, for
+    # attest-ci-store. Every other leg leaves them unset, and GitHub combines a matrix job's
+    # outputs across its legs, so an unset value does not replace one that leg set.
+    outputs:
+      spiced-sha256: ${{ steps.spiced-digest.outputs.sha256 }}
+      spiced-odbc-sha256: ${{ steps.spiced-odbc-digest.outputs.sha256 }}
 
     strategy:
       matrix:
@@ -484,15 +489,6 @@ jobs:
           duration-seconds: '21600'
           export-env: 'false'
 
-      # On trunk, the CI store's spiced carries this workflow's attestation, so a job can check
-      # with `gh attestation verify` that trunk built it, at that commit, before running it.
-      # Downstream repositories that merge this workflow attest nothing here.
-      - name: Attest spiced for the CI store
-        if: matrix.target.use_minio && matrix.target.target_os == 'linux' && matrix.target.target_arch == 'x86_64' && contains(matrix.target.tags, 'default') && github.ref == 'refs/heads/trunk' && github.repository == 'spiceai/spiceai'
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
-        with:
-          subject-path: spiced_linux_x86_64.tar.gz
-
       - name: Upload spiced to Minio
         if: matrix.target.use_minio && matrix.target.target_os == 'linux' && matrix.target.target_arch == 'x86_64' && contains(matrix.target.tags, 'default')
         uses: $/.github/actions/upload-to-minio
@@ -503,6 +499,17 @@ jobs:
           minio_session_token: ${{ steps.rustfs.outputs.session-token }}
           source_path: spiced_linux_x86_64.tar.gz
           destination_path: spice-minio/artifacts/spiced/linux-x86_64/${{ github.sha }}/
+
+      # Recorded after the upload step, so a leg that fails before it attests nothing. The upload
+      # only warns when `mc cp` fails, so the store may lack an attested digest, which is harmless.
+      - name: Record spiced's digest for attest-ci-store
+        id: spiced-digest
+        if: matrix.target.use_minio && matrix.target.target_os == 'linux' && matrix.target.target_arch == 'x86_64' && contains(matrix.target.tags, 'default') && github.ref == 'refs/heads/trunk' && github.repository == 'spiceai/spiceai'
+        run: |
+          set -euo pipefail
+          sha256="$(sha256sum spiced_linux_x86_64.tar.gz | cut -d ' ' -f 1)"
+          echo "sha256=$sha256" >> "$GITHUB_OUTPUT"
+          echo "spiced_linux_x86_64.tar.gz: sha256:$sha256"
 
       ## ODBC variant - for internal testing
       # Keep the CLI selected so shared dependency features match the default build.
@@ -528,12 +535,6 @@ jobs:
           name: spiced_odbc_${{ matrix.target.target_os }}_${{ matrix.target.target_arch }}
           path: spiced_odbc_${{ matrix.target.target_os }}_${{ matrix.target.target_arch }}.tar.gz
 
-      - name: Attest spiced_odbc for the CI store
-        if: matrix.target.use_minio && matrix.target.target_os == 'linux' && matrix.target.target_arch == 'x86_64' && contains(matrix.target.tags, 'odbc') && github.ref == 'refs/heads/trunk' && github.repository == 'spiceai/spiceai'
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
-        with:
-          subject-path: spiced_odbc_linux_x86_64.tar.gz
-
       - name: Upload spiced_odbc to Minio
         if: matrix.target.use_minio && matrix.target.target_os == 'linux' && matrix.target.target_arch == 'x86_64' && contains(matrix.target.tags, 'odbc')
         uses: $/.github/actions/upload-to-minio
@@ -544,6 +545,15 @@ jobs:
           minio_session_token: ${{ steps.rustfs.outputs.session-token }}
           source_path: spiced_odbc_linux_x86_64.tar.gz
           destination_path: spice-minio/artifacts/spiced/linux-x86_64/${{ github.sha }}/
+
+      - name: Record spiced_odbc's digest for attest-ci-store
+        id: spiced-odbc-digest
+        if: matrix.target.use_minio && matrix.target.target_os == 'linux' && matrix.target.target_arch == 'x86_64' && contains(matrix.target.tags, 'odbc') && github.ref == 'refs/heads/trunk' && github.repository == 'spiceai/spiceai'
+        run: |
+          set -euo pipefail
+          sha256="$(sha256sum spiced_odbc_linux_x86_64.tar.gz | cut -d ' ' -f 1)"
+          echo "sha256=$sha256" >> "$GITHUB_OUTPUT"
+          echo "spiced_odbc_linux_x86_64.tar.gz: sha256:$sha256"
 
       ## Metal variant (macOS with Metal GPU acceleration, models included by default)
       - name: Build spiced (metal)
@@ -626,6 +636,42 @@ jobs:
           minio_session_token: ${{ steps.rustfs.outputs.session-token }}
           source_path: spice_linux_x86_64.tar.gz
           destination_path: spice-minio/artifacts/spice/linux-x86_64/${{ github.sha }}/
+
+  # On trunk, attests the Linux x86_64 spiced archives the build job uploads to the CI object
+  # store, so a job can check with `gh attestation verify` that trunk built one, at that commit,
+  # before running it. Only this job can sign and store attestations: it runs on an ephemeral
+  # GitHub-hosted runner and checks out and builds nothing. The build legs run every dependency's
+  # build script, some of them on shared self-hosted hosts, so they hold neither permission. It
+  # attests the digests the build job recorded after each upload, so no archive moves between
+  # jobs. Downstream repositories that merge this workflow attest nothing here.
+  attest-ci-store:
+    environment: secret-free
+    name: Attest the CI store's spiced
+    needs: build
+    # always(): an archive the build job uploaded is attested even when another leg failed, or the
+    # run was cancelled after the upload.
+    if: always() && github.ref == 'refs/heads/trunk' && github.repository == 'spiceai/spiceai' && (needs.build.outputs.spiced-sha256 != '' || needs.build.outputs.spiced-odbc-sha256 != '')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      # Signs the attestations with this run's OIDC identity, and stores them.
+      id-token: write
+      attestations: write
+    steps:
+      - name: Attest spiced for the CI store
+        if: needs.build.outputs.spiced-sha256 != ''
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: spiced_linux_x86_64.tar.gz
+          subject-digest: sha256:${{ needs.build.outputs.spiced-sha256 }}
+
+      - name: Attest spiced_odbc for the CI store
+        if: needs.build.outputs.spiced-odbc-sha256 != ''
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: spiced_odbc_linux_x86_64.tar.gz
+          subject-digest: sha256:${{ needs.build.outputs.spiced-odbc-sha256 }}
 
   # The CUDA binaries of a release are built in this run, so one run holds every
   # binary publish_release needs. Trunk pushes build CUDA in
