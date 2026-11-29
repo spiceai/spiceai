@@ -701,8 +701,12 @@ fn parse_non_tombstone_message<K: DeserializeOwned, V: DeserializeOwned>(
 
 impl KafkaConsumer {
     /// Construct a consumer for an existing consumer group, restoring partition
-    /// offsets from the sidecar before any rebalance can fire. Pass an empty
-    /// slice for `restore_offsets` when there is nothing to restore.
+    /// offsets from the sidecar before any rebalance can fire.
+    ///
+    /// A partition with no entry in `restore_offsets` starts from the
+    /// group-committed offset. For a recorded checkpoint that has stored no
+    /// offsets yet, use [`Self::create_for_checkpoint`]: an empty restore map
+    /// is not "start from the beginning".
     pub fn create_with_existing_group_id(
         dataset: &str,
         group_id: impl Into<String>,
@@ -716,6 +720,25 @@ impl KafkaConsumer {
             StartOffsets::Restore(Self::restore_map(restore_offsets)),
             true,
         )
+    }
+
+    /// Construct a consumer that reads as a recorded checkpoint says.
+    ///
+    /// An empty `offsets` slice means nothing has been read yet: each partition
+    /// starts at the beginning of the topic, even if `group_id` has a committed
+    /// offset. Non-empty offsets are restored before any rebalance can fire.
+    pub fn create_for_checkpoint(
+        dataset: &str,
+        group_id: impl Into<String>,
+        kafka_config: &KafkaConfig,
+        offsets: &[KafkaOffset],
+    ) -> Result<Self> {
+        let group_id = group_id.into();
+        if offsets.is_empty() {
+            Self::create_for_dataset(dataset, Some(group_id), kafka_config)
+        } else {
+            Self::create_with_existing_group_id(dataset, group_id, kafka_config, offsets)
+        }
     }
 
     /// Construct a consumer for a dataset with no stored offsets. Each partition starts
@@ -2180,6 +2203,76 @@ mod tests {
         assert_eq!(
             offsets(&second),
             vec![(0, Offset::Offset(10)), (1, Offset::Beginning)]
+        );
+    }
+
+    /// Restore of an empty map does not set [`Offset::Beginning`]. librdkafka then
+    /// starts at the group-committed offset, which is why a recorded checkpoint
+    /// with no offsets must not use [`KafkaConsumer::create_with_existing_group_id`].
+    #[test]
+    fn restoring_no_offsets_leaves_the_group_committed_start() {
+        let context = KafkaConsumerContext::new(
+            Arc::new(KafkaMetrics::new()),
+            "ds".to_string(),
+            StartOffsets::Restore(HashMap::new()),
+        );
+        let mut assigned = assignment(&[0]);
+        assert!(context.apply_start_offsets(&mut assigned).is_none());
+        assert_eq!(
+            offsets(&assigned),
+            vec![(0, Offset::Invalid)],
+            "an empty Restore map leaves the assignment unset, so librdkafka uses the group commit"
+        );
+    }
+
+    fn assignment_start_offsets(consumer: &KafkaConsumer) -> Vec<(i32, Offset)> {
+        let mut assigned = assignment(&[0]);
+        let _ = consumer
+            .consumer
+            .context()
+            .apply_start_offsets(&mut assigned);
+        offsets(&assigned)
+    }
+
+    /// A recorded checkpoint with no offsets starts each partition at the beginning,
+    /// even though Restore of an empty map would leave the group-committed offset.
+    #[tokio::test]
+    async fn empty_checkpoint_offsets_start_each_partition_at_the_beginning() {
+        let cluster = cluster_holding_payloads(&[]);
+        let consumer = KafkaConsumer::create_for_checkpoint(
+            "t",
+            "recorded",
+            &mock_cluster_config(&cluster),
+            &[],
+        )
+        .expect("consumer");
+        assert_eq!(
+            assignment_start_offsets(&consumer),
+            vec![(0, Offset::Beginning)],
+            "an empty checkpoint must start at the beginning, not at the group-committed offset"
+        );
+    }
+
+    /// Offsets stored in the checkpoint are restored onto the assignment, so a
+    /// later rebalance does not fall back to the group commit.
+    #[tokio::test]
+    async fn checkpoint_offsets_are_restored_onto_the_assignment() {
+        let cluster = cluster_holding_payloads(&[]);
+        let consumer = KafkaConsumer::create_for_checkpoint(
+            "t",
+            "recorded",
+            &mock_cluster_config(&cluster),
+            &[KafkaOffset {
+                topic: "t".to_string(),
+                partition: 0,
+                offset: 4,
+            }],
+        )
+        .expect("consumer");
+        assert_eq!(
+            assignment_start_offsets(&consumer),
+            vec![(0, Offset::Offset(5))],
+            "the assignment must resume one past the committed sidecar offset"
         );
     }
 
