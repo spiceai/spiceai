@@ -2057,6 +2057,16 @@ struct ScanViewKey {
     lookup_index_ptr: Option<usize>,
 }
 
+/// The input plans of a rewrite, planned by the closure
+/// [`CayenneTableProvider::plan_rewrite_inputs`] takes.
+type RewriteInputs<'a> =
+    futures::future::BoxFuture<'a, datafusion_common::Result<Vec<Arc<dyn ExecutionPlan>>>>;
+
+/// The input plan of a rewrite with one, planned by the closure
+/// [`CayenneTableProvider::plan_rewrite_input`] takes.
+type RewriteInput<'a> =
+    futures::future::BoxFuture<'a, datafusion_common::Result<Arc<dyn ExecutionPlan>>>;
+
 /// A scan-ready, internally-consistent view of the table: a [`RawScanInput`]
 /// capture PLUS the computed KDI merge + visible mem-tier segments derived from
 /// it. This is the whole unit a scan runs on; every field descends from the SAME
@@ -2766,6 +2776,11 @@ pub struct CayenneTableProvider {
     /// copies. Diagnostic: tests read it to require that the stored values were
     /// read.
     json_key_stored_reads: Arc<AtomicU64>,
+    /// JSON key values this table's writes stored: computed from the written
+    /// rows' documents, or carried from the key columns a rewrite's input
+    /// already held. Shared by `clone_for_write` copies. Diagnostic: tests read
+    /// it to require that a rewrite carried the values its inputs store.
+    json_key_values_written: Arc<json_shred::StoredKeyCounts>,
     /// Unpruned snapshot directory listing (paths + footer stats) for the
     /// current file set. Keyed by snapshot id, [`Self::current_dir_generation`],
     /// and [`Self::listing_cache_epoch`] so a publish that adds files cannot
@@ -12506,6 +12521,7 @@ impl CayenneTableProvider {
             ),
             scan_file_statistics_flights: Arc::default(),
             json_key_stored_reads: Arc::default(),
+            json_key_values_written: Arc::default(),
             cached_snapshot_listing: Arc::new(ArcSwapOption::empty()),
             listing_cache_epoch: Arc::new(AtomicU64::new(0)),
             table_statistics: Arc::new(RwLock::new(CachedTableStatistics {
@@ -13579,12 +13595,18 @@ impl CayenneTableProvider {
 
         // The JSON key columns each file stores after the written columns, chosen
         // from the write's first rows before its first file opens.
-        let (stream, stored_json_keys) =
+        let (stream, stored_json_keys, carried_json_keys) =
             self.sample_stored_json_keys(stream, &write_schema).await?;
         let file_schema = stored_json_keys.as_ref().map_or_else(
             || Arc::clone(&write_schema),
             |keys| keys.file_schema(&write_schema),
         );
+        // The key columns the input carries ride beside each batch's written
+        // columns until they become its stored key columns.
+        let carrying = (stored_json_keys.is_some() && !carried_json_keys.is_empty()).then(|| {
+            let schema = carried_json_keys.schema(&write_schema);
+            (carried_json_keys, schema)
+        });
 
         // Create a new ListingTable pointing to the snapshot directory
         let snapshot_listing_table = Self::create_listing_table(
@@ -13666,7 +13688,7 @@ impl CayenneTableProvider {
             let start = start_time;
 
             stream.map(move |batch_result| {
-                let batch = batch_result?;
+                let input = batch_result?;
                 // Internal compaction reads can come from the query scan path,
                 // whose output schema may intentionally differ from the stored
                 // write schema (for example Utf8View when
@@ -13676,7 +13698,7 @@ impl CayenneTableProvider {
                 // read-schema/write-schema dtype mismatch in the background
                 // compactor.
                 let batch = arrow_tools::record_batch::try_cast_to(
-                    batch,
+                    input.clone(),
                     Arc::clone(&target_schema),
                 )
                 .map_err(|e| {
@@ -13716,14 +13738,18 @@ impl CayenneTableProvider {
                     }
                 }
 
-                Ok(batch)
+                match &carrying {
+                    Some((carried, schema)) => carried.attach(&batch, &input, schema),
+                    None => Ok(batch),
+                }
             })
         };
 
         // Each batch's stored JSON key columns follow its written columns, which
         // the statistics above have already counted: they are none of the
-        // table's. Computed off the async runtime, as many batches at once as the
-        // write has encode shards.
+        // table's. Carried from the input where it holds them, otherwise
+        // computed; off the async runtime, as many batches at once as the write
+        // has encode shards.
         let tracked_stream: futures::stream::BoxStream<'static, DataFusionResult<RecordBatch>> =
             match stored_json_keys {
                 Some(keys) => json_shred::append_to_stream(
@@ -13731,6 +13757,7 @@ impl CayenneTableProvider {
                     keys,
                     Arc::clone(&file_schema),
                     shard_count,
+                    Arc::clone(&self.json_key_values_written),
                 )
                 .boxed(),
                 None => tracked_stream.boxed(),
@@ -14997,6 +15024,7 @@ impl CayenneTableProvider {
             scan_file_statistics: Arc::clone(&self.scan_file_statistics),
             scan_file_statistics_flights: Arc::clone(&self.scan_file_statistics_flights),
             json_key_stored_reads: Arc::clone(&self.json_key_stored_reads),
+            json_key_values_written: Arc::clone(&self.json_key_values_written),
             cached_snapshot_listing: Arc::clone(&self.cached_snapshot_listing),
             listing_cache_epoch: Arc::clone(&self.listing_cache_epoch),
             table_statistics: Arc::clone(&self.table_statistics),
@@ -17193,11 +17221,101 @@ impl CayenneTableProvider {
             .with_schema(self.table_schema());
         let listing = ListingTable::try_new(config)
             .map_err(|err| invalid(format!("failed to read superseded files: {err}")))?;
-        ctx.read_table(Arc::new(listing))
+        let plan = ctx
+            .read_table(Arc::new(listing))
             .map_err(|err| invalid(format!("failed to read superseded files: {err}")))?
-            .execute_stream()
+            .create_physical_plan()
             .await
+            .map_err(|err| invalid(format!("failed to read superseded files: {err}")))?;
+        // The fold rewrites the files, so it carries their stored JSON key
+        // values as every rewrite does.
+        let plan = self
+            .reading_carried_json_keys(&ctx.state(), plan)
+            .await
+            .map_err(|err| invalid(format!("failed to read superseded files: {err}")))?;
+        datafusion_physical_plan::execute_stream(plan, ctx.task_ctx())
             .map_err(|err| invalid(format!("failed to read superseded files: {err}")))
+    }
+
+    /// `plan`, a full scan of some of the table's data files, reading after the
+    /// table columns the JSON key columns a rewrite of those files carries
+    /// ([`Self::json_keys_carried_by`]): its file scans read each file's stored
+    /// values where it has them and compute them from its JSON column where it
+    /// does not. `plan` unchanged when there are none to carry, or when it is not
+    /// a scan whose output follows its file scans' (a projection above them, say),
+    /// and the write computes the values itself.
+    async fn reading_carried_json_keys(
+        &self,
+        state: &dyn Session,
+        plan: Arc<dyn ExecutionPlan>,
+    ) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
+        use datafusion_common::tree_node::Transformed;
+        use datafusion_datasource::source::DataSourceExec;
+
+        let keys = self
+            .json_keys_carried_by(state, std::slice::from_ref(&plan))
+            .await?;
+        if keys.is_empty() {
+            return Ok(plan);
+        }
+        let table_schema = self.table_schema();
+        let all = self.all_table_columns();
+        let mut every_scan_reads_keys = true;
+        let reading = Arc::clone(&plan)
+            .transform_up(|node| {
+                let Some(config) = node
+                    .downcast_ref::<DataSourceExec>()
+                    .and_then(|exec| exec.data_source().downcast_ref::<FileScanConfig>())
+                else {
+                    return Ok(Transformed::no(node));
+                };
+                // The key columns are planned over the table's columns, so only a
+                // scan that outputs exactly those, in order, can take them.
+                let file_source = config.file_source();
+                let reads_table_columns = file_source.table_schema().table_schema().as_ref()
+                    == table_schema.as_ref()
+                    && file_source.projection().is_none_or(|projection| {
+                        projection.iter().count() == all.len()
+                            && projection.iter().enumerate().all(|(index, projected)| {
+                                projected
+                                    .expr
+                                    .downcast_ref::<Column>()
+                                    .is_some_and(|column| {
+                                        column.index() == index
+                                            && column.name() == table_schema.field(index).name()
+                                    })
+                                    && projected.alias == *table_schema.field(index).name()
+                            })
+                    });
+                let source = if reads_table_columns {
+                    Self::json_key_file_source(file_source, Some(&all), &keys, &[])?
+                } else {
+                    None
+                };
+                let Some(source) = source else {
+                    every_scan_reads_keys = false;
+                    return Ok(Transformed::no(node));
+                };
+                let scan: Arc<dyn ExecutionPlan> = DataSourceExec::from_data_source(
+                    FileScanConfigBuilder::from(config.clone())
+                        .with_source(source)
+                        .with_expr_adapter(Some(json_shred::JsonKeyExprAdapterFactory::counting(
+                            Arc::clone(&self.json_key_stored_reads),
+                        )))
+                        .build(),
+                );
+                Ok(Transformed::yes(scan))
+            })?
+            .data;
+        let schema = reading.schema();
+        let fields = schema.fields();
+        let reads_keys = every_scan_reads_keys
+            && fields.len() == all.len() + keys.len()
+            && fields[all.len()..]
+                .iter()
+                .zip(&keys)
+                .all(|(field, key)| field.name() == key.name());
+        Ok(if reads_keys { reading } else { plan })
     }
 
     /// Delete the files at `locations` from an unpublished snapshot, and release
@@ -22875,17 +22993,23 @@ impl CayenneTableProvider {
     }
 
     /// The JSON key columns every file of a write of `write_schema` stores
-    /// ([`json_shred::StoredJsonKeys`]), chosen from the head of `data`: its
-    /// first batches, up to [`json_shred::STORED_KEYS_SAMPLE_ROWS`] rows. `None`
-    /// when the table has no string column, or the head shows no JSON column
-    /// with a key in at least half of its rows.
+    /// ([`json_shred::StoredJsonKeys`]), and the key columns `data` carries after
+    /// the write's columns ([`json_shred::CarriedJsonKeys`]). `None` when the
+    /// table has no string column, or no JSON column has keys to store.
+    ///
+    /// A JSON column whose key columns `data` carries (a rewrite's scan read them
+    /// with its rows) stores exactly those, taken from `data`. Any other has its
+    /// keys chosen from the head of `data`: its first batches, up to
+    /// [`json_shred::STORED_KEYS_SAMPLE_ROWS`] rows, and stores the keys found in
+    /// at least half of them.
     ///
     /// The head is read before the write opens its first file, since a file's
     /// schema is fixed from its first byte, and stays charged to the memory pool
     /// until the writer takes it, as [`Self::input_range_plan`]'s does. A batch
     /// the pool refuses ends the head; it is sampled, since it is already held,
     /// and written next. The returned stream yields the head, then the rest of
-    /// `data`, unchanged.
+    /// `data`, unchanged. No head is read when every JSON column's keys are
+    /// carried.
     async fn sample_stored_json_keys(
         &self,
         mut data: SendableRecordBatchStream,
@@ -22893,12 +23017,31 @@ impl CayenneTableProvider {
     ) -> DataFusionResult<(
         SendableRecordBatchStream,
         Option<Arc<json_shred::StoredJsonKeys>>,
+        Arc<json_shred::CarriedJsonKeys>,
     )> {
         use datafusion::execution::memory_pool::MemoryConsumer;
 
         let candidates = json_shred::StoredJsonKeys::candidates(write_schema, &self.table_schema());
         if candidates.is_empty() {
-            return Ok((data, None));
+            return Ok((data, None, Arc::default()));
+        }
+        let carried = Arc::new(json_shred::CarriedJsonKeys::find(
+            write_schema,
+            &candidates,
+            &data.schema(),
+        ));
+        if json_shred::StoredJsonKeys::sampled(&candidates, &carried).is_empty() {
+            let stored =
+                json_shred::StoredJsonKeys::choose(write_schema, &candidates, &carried, &[])
+                    .map(Arc::new);
+            if let Some(stored) = &stored {
+                tracing::debug!(
+                    table = self.table_name(),
+                    keys = ?stored.keys(write_schema),
+                    "Carries the JSON key columns its input read into the files of a write"
+                );
+            }
+            return Ok((data, stored, carried));
         }
         let reservation =
             MemoryConsumer::new(format!("cayenne_json_key_sample:{}", self.table_name()))
@@ -22924,8 +23067,9 @@ impl CayenneTableProvider {
         // One walk of each sampled document, off the async runtime.
         let sample: Vec<RecordBatch> = head.iter().chain(refused.as_ref()).cloned().collect();
         let schema = Arc::clone(write_schema);
+        let chosen_from = Arc::clone(&carried);
         let stored = tokio::task::spawn_blocking(move || {
-            json_shred::StoredJsonKeys::choose(&schema, &candidates, &sample)
+            json_shred::StoredJsonKeys::choose(&schema, &candidates, &chosen_from, &sample)
         })
         .await
         .map_err(|error| DataFusionError::ExecutionJoin(Box::new(error)))?
@@ -22934,6 +23078,7 @@ impl CayenneTableProvider {
             tracing::debug!(
                 table = self.table_name(),
                 keys = ?stored.keys(write_schema),
+                carried = ?carried.keys(write_schema),
                 head_rows,
                 "Stores JSON key columns in the files of a write"
             );
@@ -22942,7 +23087,7 @@ impl CayenneTableProvider {
         let rest = ChargedInputHead::new(head, head_sizes, refused, data, reservation);
         let data: SendableRecordBatchStream =
             Box::pin(RecordBatchStreamAdapter::new(input_schema, rest));
-        Ok((data, stored))
+        Ok((data, stored, carried))
     }
 
     /// Key-range split points for a mem-tier checkpoint's encode shards, cut
@@ -24386,53 +24531,31 @@ impl CayenneTableProvider {
         //    the destination alongside the carried files.
         let ctx = self.create_compaction_session_context();
         let state = ctx.state();
-        let planned = match picked_files {
-            Some(picked_files) => {
-                self.create_snapshot_scan_plan_with_config(
-                    &state,
-                    source_snapshot_id,
-                    None,
-                    &[],
-                    None,
-                    state.config(),
-                    false,
-                    None,
-                    self.table_schema(),
-                    false,
-                    Self::SMALL_GROUP_REPARTITION_OPT_OUT_BYTES,
-                    Some(&picked_files),
-                    None,
-                    None,
-                    None,
-                    &[],
-                )
-                .await
-            }
-            None => {
-                self.create_snapshot_scan_plan(
-                    &state,
-                    staging_snapshot_id.as_deref().unwrap_or_default(),
-                    None,
-                    &[],
-                    None,
-                )
-                .await
-            }
-        };
-        let plan = match planned {
-            Ok(p) => p,
-            Err(source) => {
-                self.cleanup_failed_subset_snapshots(
-                    &new_snapshot_id,
-                    staging_snapshot_id.as_deref(),
-                )
-                .await;
-                return Err(Error::DataFusion { source });
-            }
-        };
         let deletion_snapshot = self.pk_deletion_snapshot();
-        let pk_indices = self.pk_column_indices.clone();
-        let with_deletes = match self.apply_deletion_filter(plan, &pk_indices, &deletion_snapshot) {
+        let planned = async {
+            // The picked files are read from the source snapshot in place, or from
+            // the staging snapshot they were linked into.
+            let (scanned_snapshot, captured) = if let Some(picked_files) = picked_files {
+                (source_snapshot_id, picked_files)
+            } else {
+                let staging = staging_snapshot_id.as_deref().unwrap_or_default();
+                (
+                    staging,
+                    self.capture_snapshot_files_under_fence(staging).await?,
+                )
+            };
+            let (scan_state, captured, deletion_snapshot) = (&state, &captured, &deletion_snapshot);
+            self.plan_rewrite_input(&state, move |keys| {
+                Box::pin(async move {
+                    let plan = self
+                        .create_rewrite_scan_plan(scan_state, scanned_snapshot, captured, &keys)
+                        .await?;
+                    self.apply_deletion_filter(plan, &self.pk_column_indices, deletion_snapshot)
+                })
+            })
+            .await
+        };
+        let with_deletes = match planned.await {
             Ok(p) => p,
             Err(source) => {
                 self.cleanup_failed_subset_snapshots(
@@ -29788,21 +29911,37 @@ impl CayenneTableProvider {
         scan_view: Arc<ScanView>,
     ) -> Result<(SendableRecordBatchStream, Arc<dyn ExecutionPlan>)> {
         let state = ctx.state();
-        let plan = self
-            .plan_scan_from_view(
-                &state,
-                None,
-                &[],
-                None,
-                scan_view,
-                TombstonePushdown::Skip,
-                &[],
-            )
-            .await?;
+        let plan = self.plan_rewrite_scan_from_view(&state, scan_view).await?;
         let task_ctx = ctx.task_ctx();
         let ordered = self.order_rewrite_plan(plan, order, &task_ctx)?;
         let stream = datafusion_physical_plan::execute_stream(Arc::clone(&ordered), task_ctx)?;
         Ok((stream, ordered))
+    }
+
+    /// A rewrite's scan of every row `scan_view` holds: every table column, then
+    /// the JSON key columns the rewrite carries (see [`Self::plan_rewrite_input`]).
+    async fn plan_rewrite_scan_from_view(
+        &self,
+        state: &dyn Session,
+        scan_view: Arc<ScanView>,
+    ) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
+        let scan_view = &scan_view;
+        self.plan_rewrite_input(state, move |keys| {
+            Box::pin(async move {
+                let projection = (!keys.is_empty()).then(|| self.all_table_columns());
+                self.plan_scan_from_view(
+                    state,
+                    projection.as_ref(),
+                    &[],
+                    None,
+                    Arc::clone(scan_view),
+                    TombstonePushdown::Skip,
+                    &keys,
+                )
+                .await
+            })
+        })
+        .await
     }
 
     async fn visible_file_stream_for_rewrite(
@@ -29829,15 +29968,7 @@ impl CayenneTableProvider {
     ) -> Result<(Arc<dyn ExecutionPlan>, u64)> {
         let (scan_view, generation_before) = self.rewrite_scan_view(ctx).await?;
         let plan = self
-            .plan_scan_from_view(
-                &ctx.state(),
-                None,
-                &[],
-                None,
-                scan_view,
-                TombstonePushdown::Skip,
-                &[],
-            )
+            .plan_rewrite_scan_from_view(&ctx.state(), scan_view)
             .await?;
         Ok((plan, generation_before))
     }
@@ -30093,14 +30224,38 @@ impl CayenneTableProvider {
     ) -> Result<()> {
         let table_schema = self.table_schema();
         // As every warm write, a cold file stores its JSON key columns after the
-        // table's (see `write_to_snapshot_with_schema`).
-        let (stream, stored_json_keys) =
+        // table's (see `write_to_snapshot_with_schema`), carried from the input
+        // where it holds them.
+        let (stream, stored_json_keys, carried) =
             self.sample_stored_json_keys(stream, &table_schema).await?;
         let (file_schema, stream): (SchemaRef, SendableRecordBatchStream) = match stored_json_keys {
             Some(keys) => {
                 let file_schema = keys.file_schema(&table_schema);
-                let stream =
-                    json_shred::append_to_stream(stream, keys, Arc::clone(&file_schema), 1);
+                let stream: SendableRecordBatchStream = if carried.is_empty() {
+                    stream
+                } else {
+                    let input_schema = stream.schema();
+                    let written = table_schema
+                        .fields()
+                        .iter()
+                        .map(|field| input_schema.index_of(field.name()))
+                        .collect::<std::result::Result<Vec<_>, _>>()
+                        .map_err(|error| DataFusionError::ArrowError(Box::new(error), None))?;
+                    let schema = carried.schema(&table_schema);
+                    let carrying_schema = Arc::clone(&schema);
+                    let carrying = stream.map(move |input| {
+                        let input = input?;
+                        carried.attach(&input.project(&written)?, &input, &carrying_schema)
+                    });
+                    Box::pin(RecordBatchStreamAdapter::new(schema, carrying))
+                };
+                let stream = json_shred::append_to_stream(
+                    stream,
+                    keys,
+                    Arc::clone(&file_schema),
+                    1,
+                    Arc::clone(&self.json_key_values_written),
+                );
                 (
                     Arc::clone(&file_schema),
                     Box::pin(RecordBatchStreamAdapter::new(file_schema, stream)),
@@ -30187,7 +30342,6 @@ impl CayenneTableProvider {
             Self::register_object_store_if_needed(&cold_renv, cold_config);
         }
         let session_state = Arc::new(ctx.state());
-        let schema = self.table_schema();
 
         // Bloom-eligible (upsert) tables split output so each file stays under the
         // PK-bloom row cap (else no bloom → full cold scan on keyset rebuild). Only
@@ -30198,7 +30352,9 @@ impl CayenneTableProvider {
             // fresh per-write `write_id` UUID, so sequential writes never collide
             // (flat layout, identical to the single-write path).
             let row_cap = Self::cold_file_row_cap();
-            let source = super::streaming::ChunkedSource::new(Arc::clone(&schema), stream);
+            // The stream's own schema: a rewrite's rows may carry JSON key
+            // columns after the table's.
+            let source = super::streaming::ChunkedSource::new(stream.schema(), stream);
             let mut chunk_idx: usize = 0;
             while !source.is_exhausted() {
                 if chunk_idx == 1 {
@@ -31184,25 +31340,47 @@ impl CayenneTableProvider {
         let pass_start = Instant::now();
         let ctx = self.create_compaction_session_context();
         let schema = self.table_schema();
-        let Some(branch) = self
-            .build_cold_tier_scan_plan(ColdTierScan {
-                state: &ctx.state(),
-                projection: None,
-                filters: &[],
-                limit: None,
-                scan_config: &ctx.copied_config(),
-                read_schema_override: None,
-                file_statistics_schema: Arc::clone(&schema),
-                cold_files: &inputs,
-                selective: false,
-                per_file_thresholds: cold_files_need_deletion_filter(&deletions, &inputs),
-                json_keys: &[],
+        let state = ctx.state();
+        let scan_config = ctx.copied_config();
+        let per_file_thresholds = cold_files_need_deletion_filter(&deletions, &inputs);
+        // No plan when the cold tier yields no branch to read.
+        let (scan_state, scan_config, schema_ref, cold_inputs, cold_deletions) =
+            (&state, &scan_config, &schema, &inputs, &deletions);
+        let mut planned = self
+            .plan_rewrite_inputs(&state, move |keys| {
+                Box::pin(async move {
+                    let projection = (!keys.is_empty()).then(|| self.all_table_columns());
+                    let branch = self
+                        .build_cold_tier_scan_plan(ColdTierScan {
+                            state: scan_state,
+                            projection: projection.as_ref(),
+                            filters: &[],
+                            limit: None,
+                            scan_config,
+                            read_schema_override: None,
+                            file_statistics_schema: Arc::clone(schema_ref),
+                            cold_files: cold_inputs,
+                            selective: false,
+                            per_file_thresholds,
+                            json_keys: &keys,
+                        })
+                        .await?;
+                    branch
+                        .map(|branch| {
+                            self.apply_cold_deletion_filter(
+                                branch,
+                                &self.pk_column_indices,
+                                cold_deletions,
+                            )
+                        })
+                        .into_iter()
+                        .collect()
+                })
             })
-            .await?
-        else {
+            .await?;
+        let Some(plan) = planned.pop() else {
             return Ok(false);
         };
-        let plan = self.apply_cold_deletion_filter(branch, &self.pk_column_indices, &deletions)?;
         let clustering = self.resolve_cold_clustering_indices();
         let clustering_is_empty = clustering.is_empty();
         let task_ctx = ctx.task_ctx();
@@ -31873,22 +32051,11 @@ impl CayenneTableProvider {
         let phase2_start = std::time::Instant::now();
         let ctx = self.create_compaction_session_context();
         let state = ctx.state();
-        let pk_indices = self.pk_column_indices.clone();
 
         let target_partitions_hint = state.config().target_partitions();
-        let mut plans: Vec<Arc<dyn ExecutionPlan>> = Vec::with_capacity(inputs.len());
-        for (snapshot_id, threshold) in &inputs {
-            let plan = self
-                .create_snapshot_scan_plan(&state, snapshot_id, None, &[], None)
-                .await?;
-            let filtered = self.apply_partial_deletion_filter(
-                plan,
-                &pk_indices,
-                *threshold,
-                &deletion_snapshot,
-            )?;
-            plans.push(filtered);
-        }
+        let mut plans = self
+            .protected_merge_input_plans(&state, &inputs, &deletion_snapshot)
+            .await?;
 
         // Captured before `UnionExec` consumes `plans`: the inputs' own statistics
         // are a histogram of the key, where the union's merged statistic is only
@@ -32730,21 +32897,10 @@ impl CayenneTableProvider {
         // filter, streamed into one fresh snapshot whose dead rows are removed. ---
         let ctx = self.create_compaction_session_context();
         let state = ctx.state();
-        let pk_indices = self.pk_column_indices.clone();
 
-        let mut plans: Vec<Arc<dyn ExecutionPlan>> = Vec::with_capacity(selected.len());
-        for (snapshot_id, threshold) in &selected {
-            let plan = self
-                .create_snapshot_scan_plan(&state, snapshot_id, None, &[], None)
-                .await?;
-            let filtered = self.apply_partial_deletion_filter(
-                plan,
-                &pk_indices,
-                *threshold,
-                &deletion_snapshot,
-            )?;
-            plans.push(filtered);
-        }
+        let mut plans = self
+            .protected_merge_input_plans(&state, &selected, &deletion_snapshot)
+            .await?;
         let merged_plan: Arc<dyn ExecutionPlan> = if plans.len() == 1 {
             plans.remove(0)
         } else {
@@ -45658,6 +45814,236 @@ impl CayenneTableProvider {
             })
     }
 
+    /// The input plans of a rewrite, reading with their rows the JSON key
+    /// columns the rewrite carries into the files it writes.
+    ///
+    /// `build` plans the inputs, each outputting every table column in order and
+    /// then the key columns it is given (none, it outputs the table columns
+    /// alone). This plans them without key columns, picks the keys from the data
+    /// files those plans read ([`Self::json_keys_carried_by`]), and plans them
+    /// again with those keys, so each file's stored values are read where it has
+    /// them, and computed from its JSON column where it does not, by the scan
+    /// that reads its rows. The write takes the key columns its input carries as
+    /// its stored ones ([`json_shred::CarriedJsonKeys`]).
+    ///
+    /// `build` must plan the same rows both times: a rewrite builds from a
+    /// capture (a scan view, captured files) taken before it calls this.
+    async fn plan_rewrite_inputs<'a>(
+        &'a self,
+        state: &'a dyn Session,
+        build: impl Fn(Arc<[JsonKeyColumn]>) -> RewriteInputs<'a> + Send + Sync,
+    ) -> datafusion_common::Result<Vec<Arc<dyn ExecutionPlan>>> {
+        let plans = build(Arc::from([])).await?;
+        let keys: Arc<[JsonKeyColumn]> = self.json_keys_carried_by(state, &plans).await?.into();
+        if keys.is_empty() {
+            return Ok(plans);
+        }
+        drop(plans);
+        let plans = build(Arc::clone(&keys)).await?;
+        if let Some(plan) = plans.iter().find(|plan| {
+            let schema = plan.schema();
+            schema.fields().len() < keys.len()
+                || schema.fields()[schema.fields().len() - keys.len()..]
+                    .iter()
+                    .zip(keys.iter())
+                    .any(|(field, key)| field.name() != key.name())
+        }) {
+            return Err(DataFusionError::Internal(format!(
+                "A rewrite of table {} planned an input without the JSON key columns it carries: {}",
+                self.table_metadata.table_name,
+                plan.schema()
+            )));
+        }
+        Ok(plans)
+    }
+
+    /// [`Self::plan_rewrite_inputs`] for a rewrite with one input plan.
+    async fn plan_rewrite_input<'a>(
+        &'a self,
+        state: &'a dyn Session,
+        build: impl Fn(Arc<[JsonKeyColumn]>) -> RewriteInput<'a> + Send + Sync,
+    ) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
+        let build = &build;
+        let mut plans = self
+            .plan_rewrite_inputs(state, move |keys| {
+                Box::pin(async move { Ok(vec![build(keys).await?]) })
+            })
+            .await?;
+        plans.pop().ok_or_else(|| {
+            DataFusionError::Internal(format!(
+                "A rewrite of table {} planned no input",
+                self.table_metadata.table_name
+            ))
+        })
+    }
+
+    /// The JSON key columns a rewrite reading `plans` carries into the files it
+    /// writes: the keys [`json_shred::keys_to_carry`] picks from the data files
+    /// those plans scan, each read once, with its row count and schema from its
+    /// footer (which the scan reads too, and the footer cache serves both). None
+    /// when the table has no string column.
+    async fn json_keys_carried_by(
+        &self,
+        state: &dyn Session,
+        plans: &[Arc<dyn ExecutionPlan>],
+    ) -> datafusion_common::Result<Vec<JsonKeyColumn>> {
+        use datafusion_common::tree_node::TreeNodeRecursion;
+        use datafusion_datasource::source::DataSourceExec;
+
+        let table_schema = self.table_schema();
+        if json_shred::StoredJsonKeys::candidates(&table_schema, &table_schema).is_empty() {
+            return Ok(Vec::new());
+        }
+        // Each data file once, though a scan may read it in byte ranges.
+        let mut seen: HashSet<(String, ObjectStorePath)> = HashSet::new();
+        let mut files: Vec<(
+            datafusion_execution::object_store::ObjectStoreUrl,
+            PartitionedFile,
+        )> = Vec::new();
+        for plan in plans {
+            plan.apply(|node| {
+                if let Some(config) = node
+                    .downcast_ref::<DataSourceExec>()
+                    .and_then(|exec| exec.data_source().downcast_ref::<FileScanConfig>())
+                {
+                    let store = config.object_store_url.as_str().to_string();
+                    for file in config.file_groups.iter().flat_map(FileGroup::iter) {
+                        if seen.insert((store.clone(), file.object_meta.location.clone())) {
+                            files.push((config.object_store_url.clone(), file.clone()));
+                        }
+                    }
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })?;
+        }
+        if files.is_empty() {
+            return Ok(Vec::new());
+        }
+        let format = self.context.file_format();
+        let concurrency =
+            usize::from(state.config_options().execution.meta_fetch_concurrency).max(1);
+        let described: Vec<(u64, SchemaRef)> = futures::stream::iter(files)
+            .map(|(url, file)| Self::describe_data_file(state, format, url, file))
+            .buffer_unordered(concurrency)
+            .try_collect()
+            .await?;
+        let keys = json_shred::keys_to_carry(&table_schema, &described);
+        if !keys.is_empty() {
+            tracing::debug!(
+                target: "cayenne::compaction",
+                table = self.table_name(),
+                files = described.len(),
+                keys = ?keys.iter().map(|key| (key.source_name(), key.key())).collect::<Vec<_>>(),
+                "A rewrite carries the JSON key columns its input files store"
+            );
+        }
+        Ok(keys)
+    }
+
+    /// The row count and schema of the data `file` in the store at `url`, from
+    /// its footer: the row count the listing read with it when it has one for
+    /// the whole file.
+    async fn describe_data_file(
+        state: &dyn Session,
+        format: &Arc<VortexFormat>,
+        url: datafusion_execution::object_store::ObjectStoreUrl,
+        file: PartitionedFile,
+    ) -> datafusion_common::Result<(u64, SchemaRef)> {
+        let store = state.runtime_env().object_store(&url)?;
+        let schema = format
+            .infer_schema(state, &store, std::slice::from_ref(&file.object_meta))
+            .await?;
+        let listed_rows = file
+            .statistics
+            .as_ref()
+            .filter(|_| file.range.is_none())
+            .and_then(|statistics| statistics.num_rows.get_value().copied());
+        let rows = match listed_rows {
+            Some(rows) => rows,
+            None => format
+                .infer_stats(state, &store, Arc::clone(&schema), &file.object_meta)
+                .await?
+                .num_rows
+                .get_value()
+                .copied()
+                .unwrap_or(0),
+        };
+        Ok((u64::try_from(rows).unwrap_or(u64::MAX), schema))
+    }
+
+    /// Every column of the table, in order: the projection of a rewrite's scan
+    /// that reads JSON key columns after them.
+    fn all_table_columns(&self) -> Vec<usize> {
+        (0..self.table_schema().fields().len()).collect()
+    }
+
+    /// The input plans of a merge of protected snapshots: each of `inputs`
+    /// (`(snapshot id, the lowest delete sequence that applies to it)`) scanned
+    /// with its own partial deletion filter, as the read path applies it, and
+    /// reading the JSON key columns the merge carries.
+    async fn protected_merge_input_plans(
+        &self,
+        state: &dyn Session,
+        inputs: &[(String, i64)],
+        deletion_snapshot: &PkDeletionSnapshot,
+    ) -> datafusion_common::Result<Vec<Arc<dyn ExecutionPlan>>> {
+        let pk_indices = &self.pk_column_indices;
+        let mut captured = Vec::with_capacity(inputs.len());
+        for (snapshot_id, _) in inputs {
+            captured.push(self.capture_snapshot_files_under_fence(snapshot_id).await?);
+        }
+        let captured = &captured;
+        self.plan_rewrite_inputs(state, move |keys| {
+            Box::pin(async move {
+                let mut plans: Vec<Arc<dyn ExecutionPlan>> = Vec::with_capacity(inputs.len());
+                for ((snapshot_id, threshold), captured) in inputs.iter().zip(captured) {
+                    let plan = self
+                        .create_rewrite_scan_plan(state, snapshot_id, captured, &keys)
+                        .await?;
+                    plans.push(self.apply_partial_deletion_filter(
+                        plan,
+                        pk_indices,
+                        *threshold,
+                        deletion_snapshot,
+                    )?);
+                }
+                Ok(plans)
+            })
+        })
+        .await
+    }
+
+    /// A rewrite's scan of `snapshot_id`'s `captured` files, as
+    /// [`Self::create_snapshot_scan_plan`] plans it, followed by `json_keys`.
+    async fn create_rewrite_scan_plan(
+        &self,
+        state: &dyn Session,
+        snapshot_id: &str,
+        captured: &CapturedSnapshotFiles,
+        json_keys: &[JsonKeyColumn],
+    ) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
+        let projection = (!json_keys.is_empty()).then(|| self.all_table_columns());
+        self.create_snapshot_scan_plan_with_config(
+            state,
+            snapshot_id,
+            projection.as_ref(),
+            &[],
+            None,
+            state.config(),
+            false,
+            None,
+            self.table_schema(),
+            false,
+            Self::SMALL_GROUP_REPARTITION_OPT_OUT_BYTES,
+            Some(captured),
+            None,
+            None,
+            None,
+            json_keys,
+        )
+        .await
+    }
+
     /// Build the cold object-store tier scan branch, or `Ok(None)` when the cold
     /// tier is disabled or empty (no added plan nodes — byte-identical to a
     /// warm-only scan).
@@ -46747,6 +47133,25 @@ impl CayenneTableProvider {
     pub fn json_key_stored_reads(&self) -> u64 {
         self.json_key_stored_reads
             .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// How many JSON key values (rows times stored key columns) this table's
+    /// writes have computed from their rows' documents. Exposed so tests can
+    /// require that a rewrite did not recompute values its inputs store.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn json_key_values_computed(&self) -> u64 {
+        self.json_key_values_written.computed()
+    }
+
+    /// How many JSON key values (rows times stored key columns) this table's
+    /// writes have carried from the key columns their input already held, rather
+    /// than computing them. Exposed so tests can require that a rewrite carried
+    /// the values its inputs store.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn json_key_values_carried(&self) -> u64 {
+        self.json_key_values_written.carried()
     }
 
     /// Per-file statistics collection accounting for this table: footer reads,

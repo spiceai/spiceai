@@ -34,7 +34,7 @@ use std::time::{Duration, Instant};
 
 use arrow::array::{ArrayRef, RecordBatch, StringBuilder};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
-use cayenne::json_shred::StoredJsonKeys;
+use cayenne::json_shred::{CarriedJsonKeys, StoredJsonKeys};
 use criterion::{Criterion, Throughput};
 
 const ROWS: usize = 1 << 20;
@@ -158,7 +158,13 @@ fn percentile(sorted: &[Duration], percent: f64) -> Duration {
 fn report(schema: &SchemaRef, batches: &[RecordBatch]) -> StoredJsonKeys {
     let candidates = StoredJsonKeys::candidates(schema, schema);
     let started = Instant::now();
-    let stored = StoredJsonKeys::choose(schema, &candidates, &batches[..1]).expect("keys");
+    let stored = StoredJsonKeys::choose(
+        schema,
+        &candidates,
+        &CarriedJsonKeys::default(),
+        &batches[..1],
+    )
+    .expect("keys");
     let choose = started.elapsed();
     let file_schema = stored.file_schema(schema);
     println!(
