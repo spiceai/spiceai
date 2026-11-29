@@ -163,6 +163,11 @@ pub enum CayenneSnapshotError {
     },
 
     #[snafu(display(
+        "Snapshots of dataset '{dataset}' are not created or restored, because its source positions cannot be read or written: {message}"
+    ))]
+    SidecarUnavailable { dataset: String, message: String },
+
+    #[snafu(display(
         "The snapshot of dataset '{dataset}' carries source positions this build cannot read: {source}"
     ))]
     ParsePositions {
@@ -571,6 +576,9 @@ pub struct CayenneSnapshotEngine {
     /// Where the dataset's source positions are kept; a snapshot carries them with
     /// its rows.
     sidecar: Option<Arc<dyn AcceleratorSidecar>>,
+    /// Why the dataset's sidecar did not open. A snapshot is then neither created nor
+    /// restored: either would pair the rows with no source positions.
+    sidecar_error: Option<String>,
 }
 
 impl CayenneSnapshotEngine {
@@ -585,6 +593,7 @@ impl CayenneSnapshotEngine {
             data_dir_anchor,
             serving: Arc::default(),
             sidecar: None,
+            sidecar_error: None,
         }
     }
 
@@ -594,6 +603,27 @@ impl CayenneSnapshotEngine {
     pub fn with_sidecar(mut self, sidecar: Arc<dyn AcceleratorSidecar>) -> Self {
         self.sidecar = Some(sidecar);
         self
+    }
+
+    /// Refuse to create or restore a snapshot, because the dataset's sidecar did not
+    /// open for the reason `error`.
+    #[must_use]
+    pub fn with_sidecar_error(mut self, error: impl Into<String>) -> Self {
+        self.sidecar_error = Some(error.into());
+        self
+    }
+
+    /// The error for a snapshot that the missing sidecar refuses, if it did not open.
+    fn refuse_without_sidecar(&self) -> Result<(), SnapshotEngineError> {
+        match &self.sidecar_error {
+            Some(message) => Err(Self::engine_err(
+                &CayenneSnapshotError::SidecarUnavailable {
+                    dataset: self.dataset_name.clone(),
+                    message: message.clone(),
+                },
+            )),
+            None => Ok(()),
+        }
     }
 
     /// Quiesce the provider `serving` records for this dataset before a restore.
@@ -667,6 +697,8 @@ impl SnapshotEngine for CayenneSnapshotEngine {
                 self.dataset_name, dataset_name
             )));
         }
+
+        self.refuse_without_sidecar()?;
 
         // 1. Export the source positions, then the per-dataset metastore slice.
         //    Positions read before the rows are never ahead of them, so a restore
@@ -764,6 +796,8 @@ impl SnapshotEngine for CayenneSnapshotEngine {
                 self.dataset_name, dataset_name
             )));
         }
+        // Before the restore quiesces the serving table or extracts a file.
+        self.refuse_without_sidecar()?;
         if let Some(provider) = self.serving.get(dataset_name) {
             crate::change_sink::quiesce_table_maintenance(&provider).await;
         }
@@ -796,6 +830,8 @@ impl SnapshotEngine for CayenneSnapshotEngine {
                 self.dataset_name, dataset_name
             )));
         }
+
+        self.refuse_without_sidecar()?;
 
         // The archive was extracted via prefix mappings, so the slice
         // landed at `<metadata_dir>/<dataset_name>.slice.json` (its
@@ -2164,6 +2200,95 @@ mod tests {
                 .expect("kafka get")
                 .is_none(),
             "positions without their rows would resume past every row the snapshot held"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_dataset_whose_sidecar_did_not_open_neither_creates_nor_restores_a_snapshot() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let (meta, data) = (
+            tmp.path().join("w/metadata"),
+            tmp.path().join("w/data/trips"),
+        );
+        std::fs::create_dir_all(&meta).expect("mkdir metadata");
+        std::fs::create_dir_all(&data).expect("mkdir data");
+        let catalog = fresh_catalog(&meta).await;
+        catalog
+            .create_table(CreateTableOptions {
+                table_name: "trips".to_string(),
+                schema: schema(),
+                primary_key: vec![],
+                on_conflict: None,
+                base_path: data.to_string_lossy().into_owned(),
+                partition_column: None,
+                vortex_config: cayenne::metadata::VortexConfig::default(),
+            })
+            .await
+            .expect("create_table");
+        let dirs = [
+            (meta.clone(), "metadata/".to_string()),
+            (data.clone(), "data/".to_string()),
+        ];
+        let engine =
+            CayenneSnapshotEngine::new(catalog as Arc<dyn MetadataCatalog>, "trips", data.clone());
+        let plan = engine
+            .prepare_directory_snapshot(&dirs, "trips")
+            .await
+            .expect("prepare_directory_snapshot");
+        let err = engine
+            .with_sidecar_error("database is locked")
+            .prepare_directory_snapshot(&dirs, "trips")
+            .await
+            .expect_err("no snapshot without the source positions of its rows");
+        assert!(
+            err.to_string().contains("are not created or restored"),
+            "{err}"
+        );
+
+        let (reader_meta, reader_data) = (
+            tmp.path().join("r/metadata"),
+            tmp.path().join("r/data/trips"),
+        );
+        std::fs::create_dir_all(&reader_meta).expect("mkdir metadata");
+        std::fs::create_dir_all(&reader_data).expect("mkdir data");
+        let reader_catalog = fresh_catalog(&reader_meta).await;
+        let reader_dirs = [
+            (reader_meta.clone(), "metadata/".to_string()),
+            (reader_data.clone(), "data/".to_string()),
+        ];
+        let reader = CayenneSnapshotEngine::new(
+            Arc::clone(&reader_catalog) as Arc<dyn MetadataCatalog>,
+            "trips",
+            reader_data.clone(),
+        )
+        .with_sidecar_error("database is locked");
+        let err = reader
+            .prepare_directory_restore(&reader_dirs, "trips")
+            .await
+            .expect_err("a refused restore extracts nothing");
+        assert!(
+            err.to_string().contains("are not created or restored"),
+            "{err}"
+        );
+        std::fs::write(
+            reader_meta.join("trips.slice.json"),
+            &plan.extra_entries[0].bytes,
+        )
+        .expect("extract the slice");
+        let err = reader
+            .finalize_directory_snapshot(&reader_dirs, "trips")
+            .await
+            .expect_err("no restore without the source positions of its rows");
+        assert!(
+            err.to_string().contains("are not created or restored"),
+            "{err}"
+        );
+        assert!(
+            matches!(
+                reader_catalog.get_table("trips").await,
+                Err(cayenne::CatalogError::TableNotFound { .. })
+            ),
+            "the refused restore imports no rows"
         );
     }
 

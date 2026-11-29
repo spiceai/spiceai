@@ -192,11 +192,13 @@ pub async fn append_cursor_store_for(
 }
 
 /// Clears the source positions `source` has in its sidecar, for a table recreated
-/// empty. A sidecar that does not exist has none.
+/// empty. A sidecar that does not exist, or an engine that keeps none, has none.
 ///
 /// # Errors
 ///
-/// Returns [`CheckpointError::Store`] when the sidecar fails to clear them.
+/// Returns the error when the sidecar exists but does not open, or fails to clear
+/// them: the connector would otherwise resume from positions past every row the
+/// recreated table lost.
 pub async fn clear_source_positions(
     source: &dyn AccelerationSource,
     registry: Arc<AcceleratorEngineRegistry>,
@@ -207,13 +209,16 @@ pub async fn clear_source_positions(
     }
     match sidecar_for(source, registry, open_option).await {
         Ok(sidecar) => sidecar.clear_source_positions().await,
-        Err(e) => {
+        Err(
+            CheckpointError::NotFound { source: e } | CheckpointError::Unsupported { source: e },
+        ) => {
             tracing::debug!(
                 "Dataset '{}' has no sidecar with source positions to clear ({e})",
                 source.name()
             );
             Ok(())
         }
+        Err(e) => Err(e),
     }
 }
 

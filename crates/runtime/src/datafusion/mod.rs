@@ -8926,6 +8926,66 @@ mod tests {
         );
     }
 
+    /// The Cayenne source of the recreate tests, with its data and metastore under `root`.
+    fn file_create_source(
+        root: &std::path::Path,
+    ) -> runtime_acceleration::testing::TestAccelerationSource {
+        use runtime_acceleration::{
+            Engine,
+            acceleration::{Acceleration, Mode},
+            testing::TestAccelerationSource,
+        };
+        TestAccelerationSource::new("events").with_acceleration(Acceleration {
+            enabled: true,
+            engine: Engine::Cayenne,
+            mode: Mode::FileCreate,
+            params: [
+                (
+                    "cayenne_file_path".to_string(),
+                    root.join("data").to_string_lossy().into_owned(),
+                ),
+                (
+                    "cayenne_metadata_dir".to_string(),
+                    root.join("metadata").to_string_lossy().into_owned(),
+                ),
+            ]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        })
+    }
+
+    /// A first start has no metastore, so no positions to clear.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_recreate_without_a_metastore_has_no_source_positions_to_clear() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let source = file_create_source(root.path());
+        let runtime = RuntimeBuilder::new().build().await;
+
+        clear_recreated_acceleration_state(&source, runtime.accelerator_engine_registry())
+            .await
+            .expect("a missing metastore holds no positions");
+    }
+
+    /// A metastore that exists but does not open fails the recreate: the connector would
+    /// otherwise resume from the positions of the table it dropped.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_recreate_fails_when_the_metastore_does_not_open() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let source = file_create_source(root.path());
+        std::fs::create_dir_all(root.path().join("metadata")).expect("metadata dir");
+        std::fs::write(
+            root.path().join("metadata").join("cayenne.db"),
+            b"not a SQLite database",
+        )
+        .expect("an unreadable metastore");
+        let runtime = RuntimeBuilder::new().build().await;
+
+        clear_recreated_acceleration_state(&source, runtime.accelerator_engine_registry())
+            .await
+            .expect_err("positions that cannot be cleared must not reach the new connector");
+    }
+
     #[test]
     fn settings_rebuild_messages_name_the_dataset_the_change_and_the_outcome() {
         let cause = "the existing acceleration of dataset 'trips' was built with settings it cannot adopt in place (`primary_key`: none -> ['id'])";

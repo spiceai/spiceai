@@ -238,16 +238,19 @@ pub(crate) fn import(
 /// restored offsets still set where the group starts. A configured group is kept,
 /// as the connector requires it to match.
 fn own_consumer_group(dataset: &str, group: &PositionValue, local: Option<&str>) -> PositionValue {
-    let generated = format!("spice.ai-{dataset}-");
+    let prefix = format!("spice.ai-{dataset}-");
+    let generated = |group: &str| {
+        group
+            .strip_prefix(&prefix)
+            .is_some_and(|suffix| uuid::Uuid::parse_str(suffix).is_ok())
+    };
     match group {
-        PositionValue::Text(group) if group.starts_with(&generated) => PositionValue::Text(
-            local
-                .filter(|local| local.starts_with(&generated))
-                .map_or_else(
-                    || format!("{generated}{}", uuid::Uuid::new_v4()),
-                    ToString::to_string,
-                ),
-        ),
+        PositionValue::Text(group) if generated(group) => {
+            PositionValue::Text(local.filter(|local| generated(local)).map_or_else(
+                || format!("{prefix}{}", uuid::Uuid::new_v4()),
+                ToString::to_string,
+            ))
+        }
         _ => group.clone(),
     }
 }
@@ -289,10 +292,14 @@ fn table_exists(conn: &Connection, table: &str) -> rusqlite::Result<bool> {
     )
 }
 
-/// Creates `table` as its store creates it, unless it exists. `false` for a table
-/// that does not exist and that no store here creates.
+/// Creates `table` as its store creates it, unless it exists, and adds the columns
+/// its store adds to a table an earlier release created. `false` for a table that
+/// does not exist and that no store here creates.
 fn ensure_table(conn: &Connection, table: &str, columns: &[String]) -> rusqlite::Result<bool> {
     if table_exists(conn, table)? {
+        if table == mysql_binlog::MYSQL_BINLOG_TABLE_NAME {
+            mysql_binlog::migrate_columns(conn);
+        }
         return Ok(true);
     }
     match table {
@@ -728,6 +735,70 @@ mod tests {
                 Some(r#"{"_data":"w"}"#.to_string())
             ),
             "the snapshot's positions replace the ones the dataset held"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_restore_adds_the_binlog_columns_a_table_from_an_earlier_release_lacks() {
+        let (writer_pool, _writer_dir) = temp_pool("writer").await;
+        let writer = SqliteSidecar::new(writer_pool, "orders".to_string());
+        seed_dropped(
+            &writer,
+            "binlog.000009",
+            r#"{"shards":["w"]}"#,
+            r#"{"_data":"w"}"#,
+        )
+        .await;
+        let positions = writer
+            .export_source_positions()
+            .await
+            .expect("export")
+            .expect("the SQLite sidecar carries positions");
+
+        let (reader_pool, reader_dir) = temp_pool("reader").await;
+        rusqlite::Connection::open(reader_dir.path().join("reader.db"))
+            .expect("open the reader's database")
+            .execute_batch(
+                "CREATE TABLE spice_sys_mysql_binlog (
+                    dataset_name TEXT PRIMARY KEY,
+                    binlog_file TEXT NOT NULL,
+                    binlog_pos BIGINT NOT NULL,
+                    schema_json TEXT,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                );
+                INSERT INTO spice_sys_mysql_binlog (dataset_name, binlog_file, binlog_pos)
+                VALUES ('orders', 'binlog.000001', 4);",
+            )
+            .expect("a binlog table without the GTID columns");
+        let reader = SqliteSidecar::new(reader_pool, "orders".to_string());
+        reader
+            .import_source_positions(Some(&positions))
+            .await
+            .expect("import");
+
+        assert_eq!(
+            dropped(&reader).await.0,
+            Some("binlog.000009".to_string()),
+            "the snapshot's binlog position replaces the one the earlier table held"
+        );
+    }
+
+    #[test]
+    fn a_configured_group_named_like_a_generated_one_is_kept() {
+        use runtime_acceleration::sidecar::PositionValue;
+
+        let configured = PositionValue::Text("spice.ai-orders-prod".to_string());
+        assert_eq!(
+            super::own_consumer_group("orders", &configured, None),
+            configured,
+            "only a group with Spice's generated suffix is replaced"
+        );
+        let generated = PositionValue::Text(format!("spice.ai-orders-{}", uuid::Uuid::new_v4()));
+        assert_ne!(
+            super::own_consumer_group("orders", &generated, None),
+            generated,
+            "a restored generated group is replaced with this instance's own"
         );
     }
 

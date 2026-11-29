@@ -5551,8 +5551,8 @@ fn setting_under_vnext_refusal(dataset: &str, setting: UnsupportedSetting) -> St
 }
 
 impl CayenneAccelerator {
-    /// `engine`, carrying the dataset's source positions with its snapshots. Without
-    /// its sidecar a snapshot carries none, and a restore clears none.
+    /// `engine`, carrying the dataset's source positions with its snapshots. When its
+    /// sidecar does not open, the engine neither creates nor restores a snapshot.
     async fn with_position_sidecar(
         &self,
         engine: crate::snapshot_engine::CayenneSnapshotEngine,
@@ -5565,10 +5565,10 @@ impl CayenneAccelerator {
             Ok(sidecar) => engine.with_sidecar(sidecar),
             Err(err) => {
                 tracing::warn!(
-                    "Snapshots of dataset '{}' do not carry its source positions, because its sidecar did not open: {err}",
+                    "Snapshots of dataset '{}' are not created or restored, because its sidecar did not open: {err}",
                     source.name()
                 );
-                engine
+                engine.with_sidecar_error(err.to_string())
             }
         }
     }

@@ -206,7 +206,7 @@ pub trait AcceleratorSidecar: Send + Sync {
 /// caller sees when it asks an in-memory accelerator for a CDC checkpoint.
 #[must_use]
 pub fn unsupported_sidecar(engine: &str, store: &str) -> CheckpointError {
-    CheckpointError::Store {
+    CheckpointError::Unsupported {
         source: format!(
             "The {engine} accelerator does not store {store} state. Accelerate this dataset with `engine: cayenne`, or remove the setting that needs it. See: https://spiceai.org/docs/components/data-accelerators"
         )
