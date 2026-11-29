@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 # Copyright 2024-2026 The Spice.ai OSS Authors
-"""CodeQL runs on the merge queue and trunk, and publishes SARIF for the uploader."""
+"""CodeQL runs on the merge queue and trunk, publishes SARIF for the uploader, and gates the queue."""
 
 from __future__ import annotations
 
+import os
+import subprocess
 import unittest
 from pathlib import Path
 
@@ -17,23 +19,35 @@ def _on(doc):
     return doc[True] if True in doc else doc["on"]
 
 
+GATE_NAME = "CodeQL merge-queue gate"
+
+
 class CodeQlWorkflowTest(unittest.TestCase):
-    def test_codeql_does_not_scan_pull_requests(self):
+    def test_codeql_never_analyzes_a_pull_request(self):
         import yaml
 
-        triggers = _on(yaml.safe_load(WORKFLOW.read_text()))
-        self.assertEqual(set(triggers), {"merge_group", "push"})
+        doc = yaml.safe_load(WORKFLOW.read_text())
+        triggers = _on(doc)
+        self.assertEqual(set(triggers), {"pull_request", "merge_group", "push"})
+        for event in ("pull_request", "merge_group", "push"):
+            self.assertEqual(triggers[event]["branches"], ["trunk", "release-*", "release/*"])
+        # A pull request whose run never triggers reports no gate check at all.
+        self.assertFalse({"paths", "paths-ignore"} & set(triggers["pull_request"]))
+
+        # `pull_request` exists only to report the gate as skipped. Each job's
+        # condition is pinned exactly: an added `||` could re-enable a job.
+        self.assertEqual(set(doc["jobs"]), {"analyze", "gate"})
+        self.assertEqual(doc["jobs"]["analyze"]["if"], "${{ github.event_name != 'pull_request' }}")
         self.assertEqual(
-            triggers["merge_group"]["branches"],
-            ["trunk", "release-*", "release/*"],
-        )
-        self.assertEqual(
-            triggers["push"]["branches"],
-            ["trunk", "release-*", "release/*"],
+            doc["jobs"]["gate"]["if"], "${{ !cancelled() && github.event_name == 'merge_group' }}"
         )
 
         upload = yaml.safe_load(UPLOAD.read_text())
-        script = upload["jobs"]["upload"]["steps"][0]["run"]
+        job = upload["jobs"]["upload"]
+        # Skipped pull-request runs conclude `skipped`, so this keeps the
+        # uploader from starting for them; the script refuses them regardless.
+        self.assertEqual(job["if"], "github.event.workflow_run.conclusion == 'success'")
+        script = job["steps"][0]["run"]
         self.assertIn("pull_request|pull_request_target)", script)
         self.assertNotIn("refs/pull/", script)
 
@@ -43,8 +57,9 @@ class CodeQlWorkflowTest(unittest.TestCase):
         doc = yaml.safe_load(WORKFLOW.read_text())
         # Extraction and query evaluation share one job. The spiceai-macos-large
         # runners are persistent and all run merge-queue extractions, so a
-        # second job on that pool would add no isolation.
-        self.assertEqual(set(doc["jobs"]), {"analyze"})
+        # second job on that pool would add no isolation. The gate is the only
+        # other job, and it runs none of the batch's code.
+        self.assertEqual(set(doc["jobs"]), {"analyze", "gate"})
         analyze = doc["jobs"]["analyze"]
         self.assertEqual(analyze["runs-on"], "spiceai-macos-large")
         self.assertEqual(
@@ -110,6 +125,55 @@ class CodeQlWorkflowTest(unittest.TestCase):
         # The token stays read-only. codeql-upload.yml is what publishes.
         self.assertNotIn("security-events", doc["permissions"])
         self.assertNotIn("security-events", analyze["permissions"])
+
+    def test_gate_is_the_merge_queue_check(self):
+        import yaml
+
+        doc = yaml.safe_load(WORKFLOW.read_text())
+        gate = doc["jobs"]["gate"]
+        # The admin makes this exact context required; renaming it strands the
+        # ruleset on a check nothing reports.
+        self.assertEqual(gate["name"], GATE_NAME)
+        self.assertEqual(gate["needs"], "analyze")
+        self.assertEqual(gate["runs-on"], "spiceai-dev-runners")
+        self.assertEqual(gate["environment"], "secret-free")
+        self.assertEqual(gate["permissions"], {"actions": "read", "contents": "read"})
+        # No checkout and no action: the job runs none of the batch's code.
+        self.assertFalse([step for step in gate["steps"] if "uses" in step])
+
+        require, download, compare = gate["steps"]
+        self.assertEqual(require["if"], "needs.analyze.result != 'success'")
+        for result, expected in (("failure", 1), ("cancelled", 1), ("skipped", 1)):
+            with self.subTest(result=result):
+                env = dict(os.environ, ANALYZE_RESULT=result)
+                completed = subprocess.run(["bash", "-c", require["run"]], env=env, capture_output=True, check=False)
+                self.assertEqual(completed.returncode, expected)
+
+        # The script comes from the default branch, never from the queue commit.
+        self.assertEqual(download["env"]["DEFAULT_BRANCH"], "${{ github.event.repository.default_branch }}")
+        self.assertIn(
+            "/contents/.github/scripts/codeql_new_alerts.py?ref=${DEFAULT_BRANCH}", download["run"]
+        )
+        self.assertNotRegex(download["run"], r"(^|\s)(-L|--location)(\s|$)")
+        # The token reaches curl on stdin, never on its command line.
+        self.assertIn("curl --config - ", download["run"])
+        self.assertNotIn('-H "Authorization', download["run"])
+        self.assertIn('python3 -I "${RUNNER_TEMP}/codeql-gate/codeql_new_alerts.py" gate', compare["run"])
+        self.assertNotIn(".github/scripts/codeql_new_alerts.py", compare["run"])
+        self.assertEqual(
+            {key: compare["env"][key] for key in ("QUEUE_SHA", "BASE_SHA", "BASE_REF")},
+            {
+                "QUEUE_SHA": "${{ github.event.merge_group.head_sha }}",
+                "BASE_SHA": "${{ github.event.merge_group.base_sha }}",
+                "BASE_REF": "${{ github.event.merge_group.base_ref }}",
+            },
+        )
+
+        # The gate reads the artifact the analysis job publishes.
+        analyze = doc["jobs"]["analyze"]
+        self.assertEqual(analyze["strategy"]["matrix"]["language"], ["rust"])
+        script = (ROOT / ".github" / "scripts" / "codeql_new_alerts.py").read_text()
+        self.assertIn('DEFAULT_ARTIFACT = "codeql-sarif-rust"', script)
 
     def test_upload_excuses_only_a_deleted_merge_queue_ref(self):
         import yaml
