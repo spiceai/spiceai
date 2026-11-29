@@ -33,6 +33,20 @@ mod slot;
 mod transactions;
 pub use registry::{ObjectNativeCatalog, TableDeletionHolds, dataset_log_at, new_dataset_folder};
 
+/// A lookup-index run file to retire once a data file it covers is gone
+/// ([`ObjectNativeCatalog::retire_index_runs`]).
+#[derive(Clone, Copy, Debug)]
+pub struct IndexRunFile<'a> {
+    /// The index the run belongs to.
+    pub index_key: &'a str,
+    /// The run's name, its file's name.
+    pub run_name: &'a str,
+    /// The names of the data files the run covers.
+    pub files: &'a [String],
+    /// The run file's key, relative to the table's directory.
+    pub run_key: &'a str,
+}
+
 /// One head log: a serial writer and its last acknowledged state. The catalog
 /// keeps one for its name registry and one per dataset. No database is used.
 struct Domain {
