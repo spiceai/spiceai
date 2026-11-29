@@ -34,7 +34,9 @@ use arrow::array::{Int64Array, UInt64Array};
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
 use cayenne::metadata::{ColdTierFile, CreateTableOptions, DeletionMode, VortexConfig};
-use cayenne::{CayenneTableProvider, CayenneTableProviderBuilder, MetadataCatalog};
+use cayenne::{
+    CayenneTableProvider, CayenneTableProviderBuilder, ColdTombstoneKeep, MetadataCatalog,
+};
 use datafusion::datasource::TableProvider;
 use datafusion::prelude::*;
 use datafusion_table_providers::util::{
@@ -1119,7 +1121,7 @@ async fn test_composite_key_datalake_promotion_and_merge_impl(
 
 /// Tombstoned keys the durable key-based delete files hold, summed over files.
 async fn durable_key_tombstones(
-    catalog: &CayenneCatalog,
+    catalog: &Arc<common::FixtureCatalog>,
     table: &CayenneTableProvider,
 ) -> TestResult<i64> {
     Ok(catalog
@@ -1303,7 +1305,7 @@ async fn test_composite_key_promotion_keeps_only_tombstones_that_hide_datalake_r
     table.drain_in_flight_maintenance().await?;
     drop(ctx);
     drop(table);
-    let catalog_2 = Arc::new(CayenneCatalog::new(fixture.connection_string())?);
+    let catalog_2 = common::fixture_catalog(fixture.connection_string()).await?;
     catalog_2.init().await?;
     let ctx_2 = SessionContext::new();
     let reopened = Arc::new(
@@ -1448,7 +1450,7 @@ async fn datalake_catalog_contracts(
             &table_id,
             &uuid::Uuid::now_v7().to_string(),
             &[cold("s3://b/a.vortex", 1), cold("s3://b/b.vortex", 2)],
-            Some(10),
+            ColdTombstoneKeep::Above(10),
         )
         .await?;
     assert_eq!(
@@ -1504,6 +1506,49 @@ async fn datalake_catalog_contracts(
         "the clear keeps only the insert records above 12"
     );
 
+    // A promotion that rewrites its kept tombstones: every existing vector,
+    // key-based and position-based, is replaced by the rewritten ones, which
+    // keep their sequence and re-insert sequence, and only the insert records
+    // above the cutoff survive, in the commit that registers the manifest.
+    catalog
+        .add_insert_records_batch(&table_id, vec![vec![4_u8; 8]], 14)
+        .await?;
+    let rewritten = cayenne::metadata::DeleteFile {
+        reinsert_sequence: Some(15),
+        ..deletion_vector(&table_id, "/tmp/contracts_r14.arrow", 14, None)
+    };
+    catalog
+        .commit_overwrite_to_cold(
+            &table_id,
+            &uuid::Uuid::now_v7().to_string(),
+            &[cold("s3://b/a.vortex", 1), cold("s3://b/b.vortex", 2)],
+            ColdTombstoneKeep::Rewritten {
+                delete_files: std::slice::from_ref(&rewritten),
+                insert_records_above: 13,
+            },
+        )
+        .await?;
+    let kept: Vec<(String, i64, Option<i64>)> = catalog
+        .get_table_delete_files(&table_id)
+        .await?
+        .into_iter()
+        .map(|file| (file.path, file.sequence_number, file.reinsert_sequence))
+        .collect();
+    assert_eq!(
+        kept,
+        vec![("/tmp/contracts_r14.arrow".to_string(), 14, Some(15))],
+        "only the rewritten vector survives, with its sequence and re-insert sequence"
+    );
+    assert_eq!(
+        insert_records(&catalog, &table_id).await?,
+        vec![(vec![4_u8; 8], 14)],
+        "only the insert record above the rewritten commit's cutoff survives"
+    );
+    assert_eq!(
+        manifest_urls(&catalog, &table_id).await?,
+        vec!["s3://b/a.vortex".to_string(), "s3://b/b.vortex".to_string()]
+    );
+
     // A promotion with no cutoff clears every vector and insert record.
     catalog
         .commit_overwrite_to_cold(
@@ -1514,7 +1559,7 @@ async fn datalake_catalog_contracts(
                 cold("s3://b/b.vortex", 2),
                 cold("s3://b/c.vortex", 3),
             ],
-            None,
+            ColdTombstoneKeep::Nothing,
         )
         .await?;
     assert_eq!(deletion_vectors(&catalog, &table_id).await?, vec![]);

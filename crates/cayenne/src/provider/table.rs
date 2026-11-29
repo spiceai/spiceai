@@ -31542,7 +31542,11 @@ impl CayenneTableProvider {
                         .iter()
                         .map(|file| std::path::PathBuf::from(&file.path))
                         .collect();
-                    super::delete::cleanup_uncommitted_delete_paths(&paths).await;
+                    super::delete::cleanup_uncommitted_delete_paths(
+                        &paths,
+                        self.dataset_storage.as_deref(),
+                    )
+                    .await;
                 }
                 return Err(error.into());
             }
@@ -31566,10 +31570,7 @@ impl CayenneTableProvider {
         if rewritten_delete_files.is_some()
             && let Some(kept) = retention.kept_keys
         {
-            super::delete::remove_dropped_deletion_vector_files(
-                kept.superseded,
-                Arc::clone(&self.file_deletion_fence),
-            );
+            self.remove_dropped_deletion_vector_files(kept.superseded);
         }
 
         // Re-baseline the maintained live row count from the manifest this commit
@@ -36167,7 +36168,9 @@ impl CayenneTableProvider {
                 .with_sequence_number(group[0].delete_sequence)
             })
             .collect();
-        let written = DeletionVectorWriter::new(&table).write(specs).await?;
+        let written = DeletionVectorWriter::new(&table, self.dataset_storage.as_ref())
+            .write(specs)
+            .await?;
         // `write` returns one result per non-empty spec, in spec order, and no
         // group is empty.
         Ok(written
