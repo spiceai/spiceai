@@ -117,6 +117,7 @@ pub mod extension;
 pub use runtime_table::federated;
 pub mod flight;
 mod http;
+pub use http::host_policy::no_authentication_message as http_no_authentication_message;
 pub use http::v1::datasets::dataset_infos_with_status;
 
 pub mod http_types {
@@ -2237,6 +2238,13 @@ impl Runtime {
     pub async fn load_components(self: Arc<Self>) {
         self.secrets_preflight().await;
 
+        // Object-store URL tables borrow credentials only from the Spicepod's datasets.
+        self.df.set_url_table_datasets(Arc::new(
+            crate::datafusion::url_table_datasets::RuntimeUrlTableDatasets::new(Arc::downgrade(
+                &self,
+            )),
+        ));
+
         if let Some(app) = self.read_app().await {
             log_refused_components(&app, None);
         }
@@ -2275,6 +2283,15 @@ impl Runtime {
         // Must be loaded before datasets
         self.load_embeddings().await;
         self.load_rerankers().await;
+
+        // A dataset whose writer changes (another instance took its shared
+        // acceleration over, or this one did) reloads.
+        if let Some(changes) = self.df.take_writer_role_changes() {
+            tokio::spawn(Self::reload_on_writer_changes(
+                Arc::downgrade(&self),
+                changes,
+            ));
+        }
 
         // Spawn each remaining component load in its own task to run in parallel
         let datasets = tokio::spawn({

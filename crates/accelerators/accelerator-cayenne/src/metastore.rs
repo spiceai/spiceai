@@ -52,6 +52,13 @@ pub(super) struct OpenedCatalog {
     native: Option<Arc<ObjectNativeCatalog>>,
 }
 
+impl OpenedCatalog {
+    /// The object-native catalog, when the dataset is in the state location.
+    pub(super) fn native(&self) -> Option<&Arc<ObjectNativeCatalog>> {
+        self.native.as_ref()
+    }
+}
+
 const OBJECT_NATIVE_DIR: &str = "object_native";
 
 /// `runtime.params` key that puts new file-mode Cayenne datasets on the
@@ -138,8 +145,8 @@ impl CayenneAccelerator {
     }
 
     /// Whether the local SQLite metastore database exists.
-    pub(super) fn metadata_db_exists(source: &dyn AccelerationSource) -> bool {
-        let metadata_dir = Self::resolve_metadata_dir(source.acceleration());
+    pub(super) fn metadata_db_exists(&self, source: &dyn AccelerationSource) -> bool {
+        let metadata_dir = self.metadata_dir_for(source.acceleration());
         let metadata_db_path = format!("{metadata_dir}/{METASTORE_DB_FILE}");
         PathBuf::from(metadata_db_path).exists()
     }
@@ -471,7 +478,15 @@ impl CayenneAccelerator {
             }
             Metastore::Sqlite => {
                 let connection_string = format!("sqlite://{metadata_dir}/{METASTORE_DB_FILE}");
-                let catalog = Self::init_cayenne_catalog(&self.catalog, connection_string).await?;
+                let cell = {
+                    let mut catalogs = self.catalogs.lock();
+                    Arc::clone(
+                        catalogs
+                            .entry(connection_string.clone())
+                            .or_insert_with(|| Arc::new(OnceCell::new())),
+                    )
+                };
+                let catalog = Self::init_cayenne_catalog(&cell, connection_string).await?;
                 Ok(OpenedCatalog {
                     catalog,
                     native: None,
@@ -487,8 +502,8 @@ impl CayenneAccelerator {
         &self,
         source: &dyn AccelerationSource,
     ) -> Result<Arc<dyn cayenne::MetadataCatalog>> {
-        Self::ensure_supported_metastore(source).await?;
-        let metadata_dir = Self::resolve_metadata_dir(source.acceleration());
+        self.ensure_supported_metastore(source).await?;
+        let metadata_dir = self.metadata_dir_for(source.acceleration());
         let metastore_type = self.metastore_type_for(source, &metadata_dir).await?;
         self.get_or_create_catalog(&metadata_dir, metastore_type, source)
             .await
@@ -502,10 +517,13 @@ impl CayenneAccelerator {
     /// the dataset before anything opens, creates, or changes a file. Otherwise the param
     /// has no effect: the dataset runs on the `SQLite` metastore and loads, including in
     /// `mode: memory`, which never had a Turso metastore to select.
-    pub(super) async fn ensure_supported_metastore(source: &dyn AccelerationSource) -> Result<()> {
+    pub(super) async fn ensure_supported_metastore(
+        &self,
+        source: &dyn AccelerationSource,
+    ) -> Result<()> {
         let acceleration = source.acceleration();
         if source.is_file_accelerated() {
-            let metadata_dir = Self::resolve_metadata_dir(acceleration);
+            let metadata_dir = self.metadata_dir_for(acceleration);
             let metastore_path = Path::new(&metadata_dir).join(METASTORE_DB_FILE);
             if is_turso_metastore(&metastore_path).await {
                 return TursoMetastoreOnDiskSnafu {
@@ -562,14 +580,23 @@ impl CayenneAccelerator {
                     Arc::clone(&store),
                     runtime_state_location::StateFeature::CayenneData,
                 );
-                let native =
-                    cayenne::metastore::object_native::ObjectNativeCatalog::open_or_create_at(
+                // Instances on one location share its accelerations: a writer
+                // lease on each dataset decides which instance writes it, and
+                // the others serve it as replicas until it lapses.
+                let config = cayenne::metastore::object_native::NativeCatalogConfig {
+                    access: cayenne::metastore::object_native::Access::Leased(
+                        cayenne::metastore::object_native::LeaseSettings::default(),
+                    ),
+                    ..cayenne::metastore::object_native::NativeCatalogConfig::default()
+                };
+                let native = cayenne::metastore::object_native::ObjectNativeCatalog::open_or_create_at_with_config(
                         runtime_state_location::metrics::metered(
                             store,
                             runtime_state_location::StateFeature::CayenneMetastore,
                         ),
                         prefix.join("v1").join("catalog"),
                         &format!("{}/cayenne/v1", location.location.trim_end_matches('/')),
+                        config,
                     )
                     .await
                     .map(|native| native.with_data_store(data_store));
@@ -623,13 +650,13 @@ impl CayenneAccelerator {
 
             // The sidecar opens `cayenne.db` itself, so it refuses a Turso metastore
             // here as well as through the catalog.
-            Self::ensure_supported_metastore(source)
+            self.ensure_supported_metastore(source)
                 .await
                 .map_err(|source| CheckpointError::Store {
                     source: Box::new(source),
                 })?;
 
-            let metadata_dir = Self::resolve_metadata_dir(source.acceleration());
+            let metadata_dir = self.metadata_dir_for(source.acceleration());
             let metastore_type = self
                 .metastore_type_for(source, &metadata_dir)
                 .await
@@ -806,7 +833,7 @@ impl CayenneAccelerator {
         source: &dyn AccelerationSource,
         table_name: &str,
     ) -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let metadata_dir = Self::resolve_metadata_dir(source.acceleration());
+        let metadata_dir = self.metadata_dir_for(source.acceleration());
         if !self
             .existing_native_catalog_holds(&metadata_dir, source, table_name)
             .await?
