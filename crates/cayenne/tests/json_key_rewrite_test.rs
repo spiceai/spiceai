@@ -216,7 +216,7 @@ fn document(rng: &mut Rng) -> Option<String> {
         7 => r#"{"http.response.status_code": 404, "url.path": "/trunc"#.to_string(),
         // Escaped keys decode to the keys the queries ask for.
         8 => format!(
-            r#"{{"url.path":{ws}"/escaped/key","esc.aped": "e","http.response.status_code": 201}}"#
+            r#"{{"url\u002epath":{ws}"/escaped/key","esc\u002eaped": "e","http.response.status\u005fcode": 201}}"#
         ),
         // A duplicate key: the first one answers.
         9 => r#"{"dup": "first", "url.path": "/dup", "dup": "second", "http.response.status_code": 200}"#

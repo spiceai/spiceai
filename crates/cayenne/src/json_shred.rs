@@ -603,12 +603,12 @@ mod tests {
     /// match must compare decoded keys.
     const KEYS: [&str; 9] = [
         r#""a""#,
-        r#""a""#,
+        r#""\u0061""#,
         r#""url.path""#,
-        r#""url.path""#,
+        r#""url\u002epath""#,
         r#""dup""#,
         r#""ké""#,
-        r#""ké""#,
+        r#""k\u00e9""#,
         r#""b""#,
         r#""0""#,
     ];
