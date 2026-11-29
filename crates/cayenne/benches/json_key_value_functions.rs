@@ -541,7 +541,9 @@ fn end_to_end() {
         println!("end to end: wrote {rows} rows in {:?}", started.elapsed());
 
         let mut arms = Vec::new();
-        for original_functions in [true, !same_arms()] {
+        // The original functions, then the value functions (or the original
+        // functions again, for an A/A run).
+        for original_functions in [true, same_arms()] {
             let ctx = session(original_functions);
             ctx.register_table("t", Arc::clone(&table) as Arc<dyn TableProvider>)
                 .expect("register");
