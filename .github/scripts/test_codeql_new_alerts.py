@@ -14,6 +14,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import unittest.mock
 import zipfile
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -861,14 +862,12 @@ class GateTest(unittest.TestCase):
                 self.run_gate(FakeGitHub(), **overrides)
 
     def test_main_records_a_verdict_only_on_a_pass(self):
-        from unittest import mock
-
-        args = ["gate", "--repository", REPO, "--run-id", "1", "--queue-sha", QUEUE, "--base-sha", BASE,
+        args =["gate", "--repository", REPO, "--run-id", "1", "--queue-sha", QUEUE, "--base-sha", BASE,
                 "--base-ref", "refs/heads/trunk"]
         for code, expected in ((gate.EXIT_PASS, "pass"), (gate.EXIT_BLOCKED, None), (gate.EXIT_UNDECIDED, None)):
             with self.subTest(code=code), tempfile.TemporaryDirectory() as tmp:
                 verdict = Path(tmp) / "verdict"
-                with mock.patch.dict("os.environ", {"GITHUB_TOKEN": "t"}), mock.patch.object(
+                with unittest.mock.patch.dict("os.environ", {"GITHUB_TOKEN": "t"}), unittest.mock.patch.object(
                     gate, "run_gate", return_value=code
                 ):
                     self.assertEqual(gate.main([*args, "--verdict-file", str(verdict)]), code)
