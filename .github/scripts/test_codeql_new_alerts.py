@@ -298,7 +298,12 @@ class FakeGitHub:
     """Serves the gate's REST calls from dictionaries and records them."""
 
     def __init__(self):
-        self.blobs = {QUEUE: WORKFLOW_BLOB, BASE: WORKFLOW_BLOB, "trunk": WORKFLOW_BLOB, "release/2.4": WORKFLOW_BLOB}
+        self.blobs = {
+            QUEUE: WORKFLOW_BLOB,
+            BASE: WORKFLOW_BLOB,
+            "refs/heads/trunk": WORKFLOW_BLOB,
+            "refs/heads/release/2.4": WORKFLOW_BLOB,
+        }
         self.parents = {BASE: [PARENT], PARENT: [GRANDPARENT], GRANDPARENT: []}
         self.runs = {}
         self.artifacts = {RUN_ID: [{"id": 9000, "name": "codeql-sarif-rust", "expired": False}]}
@@ -476,7 +481,7 @@ class GateTest(unittest.TestCase):
         github.archives[5250] = archive(sarif())
         self.run_gate(github, base_ref="refs/heads/release/2.4")
         refs = [params["ref"] for path, params in github.calls if "/contents/" in path]
-        self.assertEqual(refs, [QUEUE, "release/2.4"])
+        self.assertEqual(refs, [QUEUE, "refs/heads/release/2.4"])
 
     def test_release_branch_batches_use_that_branch_s_push_analyses(self):
         github = FakeGitHub()

@@ -593,7 +593,8 @@ def run_gate(
     notes: list[str] = []
     workflow_changed = False
     queue_blob = file_blob(github, repository, ANALYSIS_WORKFLOW, queue_sha)
-    branch_blob = file_blob(github, repository, ANALYSIS_WORKFLOW, branch)
+    # The full ref, so a tag that shares the branch's name is never read instead.
+    branch_blob = file_blob(github, repository, ANALYSIS_WORKFLOW, base_ref)
     if queue_blob != branch_blob:
         workflow_changed = True
         print(

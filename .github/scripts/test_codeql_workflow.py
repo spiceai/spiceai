@@ -152,7 +152,7 @@ class CodeQlWorkflowTest(unittest.TestCase):
         # The script comes from the default branch, never from the queue commit.
         self.assertEqual(download["env"]["DEFAULT_BRANCH"], "${{ github.event.repository.default_branch }}")
         self.assertIn(
-            "/contents/.github/scripts/codeql_new_alerts.py?ref=${DEFAULT_BRANCH}", download["run"]
+            "/contents/.github/scripts/codeql_new_alerts.py?ref=refs/heads/${DEFAULT_BRANCH}", download["run"]
         )
         self.assertNotRegex(download["run"], r"(^|\s)(-L|--location)(\s|$)")
         # The token reaches curl on stdin, never on its command line.
