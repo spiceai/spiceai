@@ -192,6 +192,10 @@ name = "json_key_compaction"
 
 [[bench]]
 harness = false
+name = "logs_string_encodings"
+
+[[bench]]
+harness = false
 name = "lookup_index_freshness"
 
 [[bench]]
