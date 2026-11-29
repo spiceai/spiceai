@@ -28,9 +28,9 @@ bytes.workspace = true
 chrono.workspace = true
 futures.workspace = true
 hex.workspace = true
+http-egress = { path = "../http-egress" }
 moka.workspace = true
 object_store.workspace = true
-object_store_spawn = { path = "../object_store_spawn" }
 percent-encoding.workspace = true
 reqwest = { workspace = true, features = ["stream"] }
 runtime-object-store = { path = "../runtime-object-store" }

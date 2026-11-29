@@ -39,9 +39,9 @@ use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use futures::StreamExt;
 use futures::stream::BoxStream;
+use http_egress::DestinationRefused;
 use moka::future::Cache;
 use object_store::GetRange;
-use object_store_spawn::DestinationGuard;
 use reqwest::header::{
     AUTHORIZATION, CONTENT_RANGE, HeaderMap, HeaderValue, LINK, LOCATION, RANGE, RETRY_AFTER,
 };
@@ -70,8 +70,6 @@ const MAX_BACKOFF: Duration = Duration::from_secs(8);
 const MAX_RATE_LIMIT_WAIT: Duration = Duration::from_secs(30);
 /// Redirects followed for one file read (resolve → resolve-cache or CDN).
 const MAX_REDIRECTS: usize = 5;
-/// Why a download redirect's host is refused when it resolves to an internal address.
-const INTERNAL_REDIRECT_REFUSED: &str = "a Hugging Face download does not follow a redirect to a private, loopback, or link-local address";
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Longest wait for the next bytes of a response; a slow but progressing download never trips it.
@@ -542,13 +540,8 @@ impl Hub {
         // only to the Hub's own origin, and a redirect off the endpoint's host is checked for
         // internal addresses (see `Hub::check_redirect`). Transparent decompression is off: a
         // byte range must address the file as stored, and its length must be the file's.
-        let redirect_hosts = (!ssrf::allow_private_hosts()).then(|| {
-            RedirectHostResolver::new(DestinationGuard::new(
-                ssrf::is_internal_ip,
-                ssrf::redirect_target_is_internal,
-                INTERNAL_REDIRECT_REFUSED,
-            ))
-        });
+        let redirect_hosts = (!ssrf::allow_private_hosts())
+            .then(|| RedirectHostResolver::new(ssrf::connector_redirect_guard("Hugging Face")));
         let mut http = reqwest::Client::builder()
             .user_agent(util::spiceai_user_agent())
             .redirect(reqwest::redirect::Policy::none())
@@ -1071,8 +1064,8 @@ impl Hub {
         let Some(hosts) = &self.redirect_hosts else {
             return Ok(());
         };
-        let host = location.host_str().map(ssrf::redirect_host_key);
-        if host.is_some() && host == self.config.endpoint.host_str().map(ssrf::redirect_host_key) {
+        let host = location.host_str().map(host_key);
+        if host.is_some() && host == self.config.endpoint.host_str().map(host_key) {
             return Ok(());
         }
         if ssrf::redirect_target_is_internal(location) {
@@ -1807,7 +1800,13 @@ fn is_transient_status(status: StatusCode) -> bool {
 /// Whether `error` comes from the redirect guard refusing an address a host resolved to.
 fn is_refused(error: &(dyn std::error::Error + 'static)) -> bool {
     std::iter::successors(Some(error), |error| error.source())
-        .any(<dyn std::error::Error>::is::<ssrf::DestinationRefused>)
+        .any(<dyn std::error::Error>::is::<DestinationRefused>)
+}
+
+/// `host` as a redirect is compared with the endpoint's: `example.com.` and `example.com` name
+/// the same host.
+fn host_key(host: &str) -> String {
+    host.trim_end_matches('.').to_ascii_lowercase()
 }
 
 /// `error`, or the refusal of the download of `path` when the redirect guard refused to connect
