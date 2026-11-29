@@ -277,16 +277,38 @@ fn answer_plain_rows(
     values: &dyn Array,
     return_type: &DataType,
 ) -> Result<Option<Answered>> {
+    // Every answer's text is at most its value's, so the bytes of the values in
+    // `values` (not of the buffers a slice of them shares) bound a string result's.
     macro_rules! answer {
-        ($values:expr) => {{
+        ($values:expr, $bytes:expr) => {{
             let values = $values;
-            answer_rows(function, values.len(), values.iter(), return_type)
+            let bytes = usize::try_from($bytes).unwrap_or(0);
+            answer_rows(function, values.len(), bytes, values.iter(), return_type)
         }};
     }
     match values.data_type() {
-        DataType::Utf8View => answer!(values.as_string_view()),
-        DataType::Utf8 => answer!(values.as_string::<i32>()),
-        DataType::LargeUtf8 => answer!(values.as_string::<i64>()),
+        DataType::Utf8View => {
+            let views = values.as_string_view();
+            answer!(views, views.lengths().map(u64::from).sum::<u64>())
+        }
+        DataType::Utf8 => {
+            let strings = values.as_string::<i32>();
+            let offsets = strings.value_offsets();
+            let bytes = offsets
+                .last()
+                .zip(offsets.first())
+                .map_or(0, |(last, first)| last - first);
+            answer!(strings, bytes)
+        }
+        DataType::LargeUtf8 => {
+            let strings = values.as_string::<i64>();
+            let offsets = strings.value_offsets();
+            let bytes = offsets
+                .last()
+                .zip(offsets.first())
+                .map_or(0, |(last, first)| last - first);
+            answer!(strings, bytes)
+        }
         _ => Ok(None),
     }
 }
@@ -294,6 +316,7 @@ fn answer_plain_rows(
 fn answer_rows<'a>(
     function: Function,
     len: usize,
+    bytes: usize,
     texts: impl Iterator<Item = Option<&'a str>>,
     return_type: &DataType,
 ) -> Result<Option<Answered>> {
@@ -320,7 +343,7 @@ fn answer_rows<'a>(
     }
     let array: ArrayRef = match (function, return_type) {
         (Function::GetStr | Function::GetJson | Function::AsText, DataType::Utf8) => {
-            let mut out = StringBuilder::with_capacity(len, len.saturating_mul(16));
+            let mut out = StringBuilder::with_capacity(len, bytes);
             for_each_row!(|row| {
                 let answer = match row {
                     Row::Null | Row::Other => None,
@@ -368,7 +391,7 @@ fn answer_rows<'a>(
         (Function::Get, DataType::Union(fields, UnionMode::Sparse))
             if is_json_union_layout(fields) =>
         {
-            let mut union = JsonUnionRows::new(len);
+            let mut union = JsonUnionRows::new(len, bytes);
             for_each_row!(|row| union.push(row));
             union.finish(fields.clone())?
         }
@@ -458,17 +481,21 @@ fn classify<'r>(text: &'r str, scratch: &'r mut String) -> Option<Plain<'r>> {
 /// content `jiter` decodes to its end, `"`.
 fn classify_string<'r>(text: &'r str, scratch: &'r mut String) -> Option<&'r str> {
     let content = text.strip_prefix('"')?.strip_suffix('"')?;
-    // Branch-free, so it vectorizes: whether any byte ends the string early, starts
-    // an escape, or is a control character `jiter` rejects in a string.
-    let special = content.bytes().fold(0_u8, |any, byte| {
-        any | u8::from(byte < 0x20) | u8::from(byte == b'"') | u8::from(byte == b'\\')
-    });
-    if special == 0 {
+    if !has_special_byte(content.as_bytes()) {
         return Some(content);
     }
     scratch.clear();
     decode_string_content(content, scratch)?;
     Some(scratch.as_str())
+}
+
+/// Whether any of `bytes` ends a JSON string early (`"`), starts an escape (`\\`),
+/// or is a control character `jiter` rejects in a string (below `0x20`).
+fn has_special_byte(bytes: &[u8]) -> bool {
+    // Branch-free, without an early exit, so it compiles to a vector loop.
+    bytes.iter().fold(0_u8, |any, &byte| {
+        any | u8::from(byte < 0x20) | u8::from(byte == b'"') | u8::from(byte == b'\\')
+    }) != 0
 }
 
 /// Decodes `content`, the bytes between a JSON string's quotes, as `jiter`'s
@@ -632,12 +659,12 @@ fn is_json_union_layout(fields: &UnionFields) -> bool {
 }
 
 impl JsonUnionRows {
-    fn new(capacity: usize) -> Self {
+    fn new(capacity: usize, bytes: usize) -> Self {
         Self {
             bools: BooleanBuilder::with_capacity(capacity),
             ints: Int64Builder::with_capacity(capacity),
             floats: Float64Builder::with_capacity(capacity),
-            strings: StringBuilder::with_capacity(capacity, capacity.saturating_mul(16)),
+            strings: StringBuilder::with_capacity(capacity, bytes),
             type_ids: Vec::with_capacity(capacity),
         }
     }
@@ -1195,6 +1222,36 @@ mod tests {
             .expect("answer")
             .expect("string views");
         assert_eq!(answered.others, vec![1, 3, 4, 5]);
+    }
+
+    /// Every byte value at every position of contents up to 24 bytes long, past
+    /// where a vector loop starts: the scan finds exactly the bytes `jiter` stops
+    /// a string at.
+    #[test]
+    fn special_bytes_are_found_at_every_position() {
+        for len in 0..=24 {
+            assert!(!has_special_byte(&vec![b'a'; len]), "{len} plain bytes");
+            for position in 0..len {
+                for byte in 0..=u8::MAX {
+                    let mut content = vec![b'a'; len];
+                    content[position] = byte;
+                    assert_eq!(
+                        has_special_byte(&content),
+                        byte < 0x20 || byte == b'"' || byte == b'\\',
+                        "byte {byte:#04x} at {position} of {len}"
+                    );
+                }
+            }
+        }
+        // Special bytes beside each other and beside bytes with the high bit set.
+        for content in [
+            &b"\x80\x1f"[..],
+            b"\xff\"",
+            b"\\\x7f\x80\x81\x9f\xa0\xc2\x80",
+        ] {
+            assert!(has_special_byte(content), "{content:?}");
+        }
+        assert!(!has_special_byte(b"\x7f\x80\xff\xc3\xa9 !#[]~"));
     }
 
     #[test]
