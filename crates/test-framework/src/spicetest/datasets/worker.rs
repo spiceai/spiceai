@@ -2060,7 +2060,11 @@ mod tests {
         let result = build_unique_query_sets(&queries);
 
         let names = |set: &Vec<Query>| set.iter().map(|q| q.name.to_string()).collect::<Vec<_>>();
-        assert_eq!(result.len(), 3, "one set for each query of the largest group");
+        assert_eq!(
+            result.len(),
+            3,
+            "one set for each query of the largest group"
+        );
         assert_eq!(names(&result[0]), ["big", "small"]);
         assert_eq!(names(&result[1]), ["big"]);
         assert_eq!(names(&result[2]), ["big"]);
