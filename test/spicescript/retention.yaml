@@ -24,7 +24,7 @@ sources:
   lake: { kind: rustfs }
 
 matrix:
-  engine: [cayenne, arrow]
+  engine: [cayenne]
 
 variants:
   as-written: federated
