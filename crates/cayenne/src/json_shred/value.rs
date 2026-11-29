@@ -984,59 +984,86 @@ mod tests {
         (return_field, result)
     }
 
-    /// `texts` as each string encoding a key column can arrive in.
+    /// `texts` as each string encoding a key column can arrive in, and as a
+    /// dictionary, which the value functions leave to the functions.
     fn encodings(texts: &[Option<String>]) -> Vec<ArrayRef> {
         let texts: Vec<Option<&str>> = texts.iter().map(Option::as_deref).collect();
+        let utf8: ArrayRef = Arc::new(StringArray::from(texts.clone()));
+        let dictionary = arrow::compute::cast(
+            &utf8,
+            &DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
+        )
+        .expect("dictionary");
         vec![
             Arc::new(StringViewArray::from(texts.clone())),
-            Arc::new(StringArray::from(texts.clone())),
+            utf8,
             Arc::new(LargeStringArray::from(texts)),
+            dictionary,
         ]
     }
 
     /// Requires every value function to give its function's result field and
-    /// array, row for row, over `texts` in every encoding; returns, per function,
-    /// the non-NULL answers compared.
+    /// array, row for row, over `texts` in every encoding, whole and as a slice
+    /// (as a batch split from a larger one arrives); counts, per function, the
+    /// non-NULL answers compared.
     fn assert_value_functions_match(label: &str, texts: &[Option<String>], answered: &mut [usize]) {
         for values in encodings(texts) {
-            for (slot, (original, value)) in FUNCTIONS.iter().enumerate() {
-                let (expected_field, expected) = call(original, &values);
-                let (field, got) = call(value, &values);
-                assert_eq!(
-                    field,
-                    expected_field,
-                    "{label}: {} over {} returns another field",
-                    value.name(),
-                    values.data_type()
-                );
-                assert_eq!(
-                    got.data_type(),
-                    expected.data_type(),
-                    "{label}: {} over {} returns another type",
-                    value.name(),
-                    values.data_type()
-                );
-                for (row, text) in texts.iter().enumerate() {
-                    let want = ScalarValue::try_from_array(&expected, row).expect("expected");
-                    let have = ScalarValue::try_from_array(&got, row).expect("got");
-                    assert_eq!(
-                        have,
-                        want,
-                        "{label}: {}({text:?}) over {}",
-                        value.name(),
-                        values.data_type()
-                    );
-                    answered[slot] += usize::from(!expected.is_null(row));
-                }
-                // Byte for byte: values, nulls and every child, floats by their bits.
-                assert_eq!(
-                    got.as_ref(),
-                    expected.as_ref(),
-                    "{label}: {} over {}",
-                    value.name(),
-                    values.data_type()
+            assert_arrays_match(label, &values, texts, answered);
+            if values.len() > 2 {
+                let sliced = values.slice(1, values.len() - 2);
+                assert_arrays_match(
+                    &format!("{label}, sliced"),
+                    &sliced,
+                    &texts[1..texts.len() - 1],
+                    answered,
                 );
             }
+        }
+    }
+
+    fn assert_arrays_match(
+        label: &str,
+        values: &ArrayRef,
+        texts: &[Option<String>],
+        answered: &mut [usize],
+    ) {
+        for (slot, (original, value)) in FUNCTIONS.iter().enumerate() {
+            let (expected_field, expected) = call(original, values);
+            let (field, got) = call(value, values);
+            assert_eq!(
+                field,
+                expected_field,
+                "{label}: {} over {} returns another field",
+                value.name(),
+                values.data_type()
+            );
+            assert_eq!(
+                got.data_type(),
+                expected.data_type(),
+                "{label}: {} over {} returns another type",
+                value.name(),
+                values.data_type()
+            );
+            for (row, text) in texts.iter().enumerate() {
+                let want = ScalarValue::try_from_array(&expected, row).expect("expected");
+                let have = ScalarValue::try_from_array(&got, row).expect("got");
+                assert_eq!(
+                    have,
+                    want,
+                    "{label}: {}({text:?}) over {}",
+                    value.name(),
+                    values.data_type()
+                );
+                answered[slot] += usize::from(!expected.is_null(row));
+            }
+            // Byte for byte: values, nulls and every child, floats by their bits.
+            assert_eq!(
+                got.as_ref(),
+                expected.as_ref(),
+                "{label}: {} over {}",
+                value.name(),
+                values.data_type()
+            );
         }
     }
 
@@ -1082,6 +1109,43 @@ mod tests {
                 "{} answered only {count} times: the texts exercise too little",
                 original.name()
             );
+        }
+    }
+
+    /// A scalar argument, which a projection never passes a key column as, is
+    /// answered by the function itself.
+    #[test]
+    fn a_scalar_value_is_answered_as_the_function_answers_it() {
+        for text in EDGE_TEXTS.iter().map(|text| Some(*text)).chain([None]) {
+            for (original, value) in FUNCTIONS.iter() {
+                let answer = |udf: &ScalarUDF| {
+                    let arg_fields = vec![Arc::new(Field::new("value", DataType::Utf8View, true))];
+                    let return_field = udf
+                        .return_field_from_args(ReturnFieldArgs {
+                            arg_fields: &arg_fields,
+                            scalar_arguments: &[None],
+                        })
+                        .expect("return field");
+                    udf.invoke_with_args(ScalarFunctionArgs {
+                        args: vec![ColumnarValue::Scalar(ScalarValue::Utf8View(
+                            text.map(str::to_string),
+                        ))],
+                        arg_fields,
+                        number_rows: 1,
+                        return_field,
+                        config_options: Arc::new(ConfigOptions::default()),
+                    })
+                    .expect("invoke")
+                    .into_array(1)
+                    .expect("array")
+                };
+                assert_eq!(
+                    answer(value).as_ref(),
+                    answer(original).as_ref(),
+                    "{}({text:?})",
+                    value.name()
+                );
+            }
         }
     }
 
