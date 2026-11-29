@@ -40,29 +40,38 @@ use datafusion::execution::object_store::ObjectStoreUrl;
 use datafusion::logical_expr::expr::ScalarFunction;
 use datafusion::logical_expr::utils::{conjunction, split_conjunction_owned};
 use datafusion::logical_expr::{ColumnarValue, Expr, Operator, TableProviderFilterPushDown, lit};
-use datafusion::parquet::arrow::arrow_reader::RowSelection;
+use datafusion::parquet::arrow::arrow_reader::{RowSelection, RowSelector};
 use datafusion::parquet::file::metadata::RowGroupMetaData;
 use datafusion::physical_plan::expressions::Column;
 use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::{ExecutionPlan, PhysicalExpr};
 use datafusion::scalar::ScalarValue;
-use delta_kernel::expressions::{BinaryExpressionOp, DecimalData, Expression, Scalar};
+use delta_kernel::actions::deletion_vector::DeletionVectorDescriptor;
+use delta_kernel::engine_data::{GetData, RowIndexIterator, TypedGetData};
+use delta_kernel::expressions::{
+    BinaryExpressionOp, ColumnName, DecimalData, Expression, Scalar, column_name,
+};
 use delta_kernel::scan::ScanBuilder;
-use delta_kernel::scan::state::ScanFile;
+use delta_kernel::scan::state::{DvInfo, ScanFile};
 use delta_kernel::schema::{DecimalType, PrimitiveType};
 use delta_kernel::snapshot::Snapshot;
 use delta_kernel::table_features::ColumnMappingMode;
-use delta_kernel::{ExpressionRef, Predicate, SnapshotRef};
+use delta_kernel::{
+    DeltaResult, Engine, ExpressionRef, FilteredRowVisitor, Predicate, SnapshotRef,
+};
 use delta_kernel_default_engine::DefaultEngine;
 use delta_kernel_default_engine::executor::tokio::TokioBackgroundExecutor;
 use delta_kernel_default_engine::storage::store_from_url_opts;
 use indexmap::IndexMap;
 use object_store::ObjectMeta;
 use pruning::{can_be_evaluted_for_partition_pruning, prune_partitions};
+use roaring::RoaringTreemap;
 use secrecy::{ExposeSecret, SecretString};
 use snafu::prelude::*;
-use std::sync::RwLock;
+use std::collections::VecDeque;
+use std::ops::Range;
+use std::sync::{LazyLock, RwLock};
 use std::{collections::HashMap, sync::Arc};
 use tokio::runtime::Handle;
 use url::Url;
@@ -111,10 +120,27 @@ pub enum Error {
         data_type: String,
     },
 
+    #[snafu(display(
+        "The Delta Lake table '{table_url}' changed column '{column}' after Spice loaded it: {change}. The query is refused because Spice planned it with the column as it was loaded. Restart Spice to load the new schema. See: https://spiceai.org/docs/components/data-connectors/delta-lake"
+    ))]
+    SchemaChanged {
+        table_url: String,
+        column: String,
+        change: &'static str,
+    },
+
     #[snafu(display("Failed to create object store for Delta Lake table {table_url}: {source}"))]
     ObjectStore {
         table_url: String,
         source: object_store::Error,
+    },
+
+    #[snafu(display(
+        "Failed to load Delta Lake table '{table_url}' because loading it stopped unexpectedly. This is a bug in Spice; report it at https://github.com/spiceai/spiceai/issues"
+    ))]
+    LoadTaskFailed {
+        table_url: String,
+        source: tokio::task::JoinError,
     },
 }
 
@@ -158,7 +184,8 @@ impl Read for DeltaTableFactory {
         table_reference: TableReference,
     ) -> Result<Arc<dyn TableProvider + 'static>, Box<dyn std::error::Error + Send + Sync>> {
         let delta_path = table_reference.table().to_string();
-        let delta: DeltaTable = DeltaTable::from(delta_path, self.params.clone(), &self.io_runtime)
+        let delta: DeltaTable = DeltaTable::open(delta_path, self.params.clone(), &self.io_runtime)
+            .await
             .boxed()?
             .with_table_parquet_options(self.table_parquet_options.clone());
         Ok(Arc::new(delta))
@@ -183,7 +210,48 @@ pub struct DeltaTable {
 }
 
 impl DeltaTable {
-    pub fn from(
+    /// Opens the Delta table at `table_location`.
+    ///
+    /// Reading the Delta log blocks the calling thread until the reads finish
+    /// (delta-kernel waits on its own background runtime), so the load runs on
+    /// the blocking pool. On a Tokio worker it would stall every task queued
+    /// behind it, including the tasks that drive the worker's I/O.
+    pub async fn open(
+        table_location: String,
+        options: HashMap<String, SecretString>,
+        io_runtime: &Handle,
+    ) -> Result<Self> {
+        let table_url = table_location.clone();
+        let io_runtime = io_runtime.clone();
+        let span = tracing::Span::current();
+        tokio::task::spawn_blocking(move || {
+            span.in_scope(|| Self::from(table_location, options, &io_runtime))
+        })
+        .await
+        .context(LoadTaskFailedSnafu { table_url })?
+    }
+
+    /// Opens the Delta table at `table_location` through a pre-built object
+    /// store, bypassing the credential resolution in [`DeltaTable::open`].
+    ///
+    /// Used by Unity Catalog credential vending, where the store
+    /// authenticates with vended, refresh-aware credentials. Like
+    /// [`DeltaTable::open`], the blocking Delta log read runs on the blocking pool.
+    pub async fn open_with_object_store(
+        table_location: String,
+        object_store: Arc<dyn object_store::ObjectStore>,
+    ) -> Result<Self> {
+        let table_url = table_location.clone();
+        let span = tracing::Span::current();
+        tokio::task::spawn_blocking(move || {
+            span.in_scope(|| Self::from_object_store(table_location, object_store))
+        })
+        .await
+        .context(LoadTaskFailedSnafu { table_url })?
+    }
+
+    /// Blocks until the Delta log is read; async callers use [`DeltaTable::open`].
+    fn from(
         table_location: String,
         options: HashMap<String, SecretString>,
         io_runtime: &Handle,
@@ -283,12 +351,9 @@ impl DeltaTable {
         Ok((parquet_store, engine))
     }
 
-    /// Creates a `DeltaTable` backed by a pre-built object store, bypassing
-    /// the credential resolution in [`DeltaTable::from`].
-    ///
-    /// Used by Unity Catalog credential vending, where the store
-    /// authenticates with vended, refresh-aware credentials.
-    pub fn from_object_store(
+    /// Blocks until the Delta log is read; async callers use
+    /// [`DeltaTable::open_with_object_store`].
+    fn from_object_store(
         table_location: String,
         object_store: Arc<dyn object_store::ObjectStore>,
     ) -> Result<Self> {
@@ -444,12 +509,14 @@ impl DeltaTable {
                     .collect::<Vec<_>>(),
             )
             .build();
-        tracing::trace!(
-            table_parquet_options = ?self.table_parquet_options,
-            "Creating Delta Lake ParquetSource"
-        );
+        // Spark and Databricks write `timestamp` columns as INT96 by default. Read them at the
+        // table's microsecond UTC type: as nanoseconds, a value outside 1677-2262 wraps.
+        let mut table_parquet_options = self.table_parquet_options.clone();
+        table_parquet_options.global.coerce_int96 = Some("us".to_string());
+        table_parquet_options.global.coerce_int96_tz = Some("UTC".to_string());
+        tracing::trace!(?table_parquet_options, "Creating Delta Lake ParquetSource");
         let parquet_source = ParquetSource::new(table_schema)
-            .with_table_parquet_options(self.table_parquet_options.clone())
+            .with_table_parquet_options(table_parquet_options)
             .with_parquet_file_reader_factory(Arc::clone(parquet_file_reader_factory))
             .with_predicate(Arc::clone(physical_expr));
 
@@ -720,6 +787,16 @@ fn as_one_line(text: &str) -> String {
         rendered.push('\u{2026}');
     }
     rendered
+}
+
+/// The refusal for a scan whose loaded `column` reads differently in the latest snapshot. The
+/// name comes out of the table, so it is rendered through [`as_one_line`].
+fn schema_changed(table_url: String, column: &str, change: &'static str) -> DataFusionError {
+    DataFusionError::External(Box::new(Error::SchemaChanged {
+        table_url,
+        column: as_one_line(column),
+        change,
+    }))
 }
 
 /// The refusal [`logical_target_in_source_order`] returns, in the shape this connector's other
@@ -1044,6 +1121,132 @@ impl PhysicalExpr for RelabelFieldsExpr {
         write!(f, "{self}")
     }
 }
+
+/// The first loaded column that the `latest` schema no longer reads the same way, and how it
+/// changed. A scan reads the latest snapshot but plans with the loaded schema, so a column that
+/// was dropped, renamed, dropped and added again (a new physical name) or given another type
+/// would read the wrong values. Columns and nested fields added after loading, and metadata other
+/// than physical names, change nothing for the loaded ones. A dropped top-level NOT NULL is
+/// checked by [`first_dropped_not_null`].
+fn first_changed_column(
+    loaded: &delta_kernel::schema::StructType,
+    loaded_mode: ColumnMappingMode,
+    latest: &delta_kernel::schema::StructType,
+    latest_mode: ColumnMappingMode,
+) -> Option<(String, &'static str)> {
+    loaded.fields().find_map(|field| {
+        let change = match latest.field(field.name()) {
+            None => "it was dropped or renamed",
+            Some(now) if now.physical_name(latest_mode) != field.physical_name(loaded_mode) => {
+                if loaded_mode == latest_mode {
+                    "it was dropped and added again"
+                } else {
+                    "the table's column mapping changed"
+                }
+            }
+            Some(now)
+                if !type_reads_the_same(
+                    field.data_type(),
+                    loaded_mode,
+                    now.data_type(),
+                    latest_mode,
+                ) =>
+            {
+                "its type or a field inside it changed"
+            }
+            Some(_) => return None,
+        };
+        Some((field.name().clone(), change))
+    })
+}
+
+/// The first loaded column, or field reached through NOT NULL structs, that was NOT NULL and is
+/// nullable in the `latest` schema, as a dotted path. The planner turns a NULL test on a
+/// non-nullable value into a constant and drops the column from the scan, so this is checked on
+/// every loaded column, not only the ones a scan reads. A field under a nullable struct reads as
+/// nullable already, so it is not checked.
+fn first_dropped_not_null(
+    loaded: &delta_kernel::schema::StructType,
+    latest: &delta_kernel::schema::StructType,
+) -> Option<String> {
+    loaded.fields().find_map(|field| {
+        latest
+            .field(field.name())
+            .and_then(|now| dropped_not_null_path(field, now))
+    })
+}
+
+fn dropped_not_null_path(
+    loaded: &delta_kernel::schema::StructField,
+    latest: &delta_kernel::schema::StructField,
+) -> Option<String> {
+    use delta_kernel::schema::DataType as D;
+    if loaded.nullable {
+        return None;
+    }
+    if latest.nullable {
+        return Some(loaded.name().clone());
+    }
+    match (loaded.data_type(), latest.data_type()) {
+        (D::Struct(loaded_fields), D::Struct(latest_fields)) => {
+            first_dropped_not_null(loaded_fields, latest_fields)
+                .map(|path| format!("{}.{path}", loaded.name()))
+        }
+        _ => None,
+    }
+}
+
+/// Whether values of the `latest` type read into the `loaded` one: every loaded struct field is
+/// still there under the same physical name, with a type that reads the same and no NOT NULL
+/// dropped, and an array or map that had no NULL elements still has none.
+fn type_reads_the_same(
+    loaded: &delta_kernel::schema::DataType,
+    loaded_mode: ColumnMappingMode,
+    latest: &delta_kernel::schema::DataType,
+    latest_mode: ColumnMappingMode,
+) -> bool {
+    use delta_kernel::schema::DataType as D;
+    match (loaded, latest) {
+        (D::Struct(loaded), D::Struct(latest)) => loaded.fields().all(|field| {
+            latest.field(field.name()).is_some_and(|now| {
+                now.physical_name(latest_mode) == field.physical_name(loaded_mode)
+                    && (field.nullable || !now.nullable)
+                    && type_reads_the_same(
+                        field.data_type(),
+                        loaded_mode,
+                        now.data_type(),
+                        latest_mode,
+                    )
+            })
+        }),
+        (D::Array(loaded), D::Array(latest)) => {
+            (loaded.contains_null() || !latest.contains_null())
+                && type_reads_the_same(
+                    loaded.element_type(),
+                    loaded_mode,
+                    latest.element_type(),
+                    latest_mode,
+                )
+        }
+        (D::Map(loaded), D::Map(latest)) => {
+            (loaded.value_contains_null() || !latest.value_contains_null())
+                && type_reads_the_same(
+                    loaded.key_type(),
+                    loaded_mode,
+                    latest.key_type(),
+                    latest_mode,
+                )
+                && type_reads_the_same(
+                    loaded.value_type(),
+                    loaded_mode,
+                    latest.value_type(),
+                    latest_mode,
+                )
+        }
+        (loaded, latest) => loaded == latest,
+    }
+}
+
 /// Finds the first column (by dotted path) whose Delta type Spice does not map to an
 /// Arrow type yet: `void`, and the year-month and day-time interval types.
 ///
@@ -1178,12 +1381,20 @@ impl TableProvider for DeltaTable {
         let parquet_file_reader_factory = Arc::new(DefaultParquetFileReaderFactory::new(
             Arc::clone(&self.parquet_object_store),
         )) as Arc<dyn ParquetFileReaderFactory>;
-        let projected_delta_schema = project_delta_schema(
+        let loaded_schema = project_delta_schema(
             &self.arrow_schema,
             Arc::clone(&self.delta_schema),
             projection,
         )?;
         let engine = Arc::clone(&self.engine);
+        let loaded_table_schema = Arc::clone(&self.delta_schema);
+        let loaded_mode = self
+            .physical_schema_mapping
+            .as_ref()
+            .map_or(ColumnMappingMode::None, |mapping| {
+                mapping.column_mapping_mode
+            });
+        let table_url = self.table_url.to_string();
 
         // Clone the filters since we need to move them into the spawn_blocking closure
         let filters_clone = filters.to_vec();
@@ -1197,12 +1408,34 @@ impl TableProvider for DeltaTable {
                 else {
                     return exec_err!("Unable to get latest Delta table snapshot");
                 };
+                let latest_schema = snapshot.schema();
+                if let Some((column, change)) = first_changed_column(
+                    &loaded_schema,
+                    loaded_mode,
+                    &latest_schema,
+                    snapshot.table_configuration().column_mapping_mode(),
+                )
+                .or_else(|| {
+                    first_dropped_not_null(&loaded_table_schema, &latest_schema)
+                        .map(|column| (column, "its NOT NULL was dropped"))
+                }) {
+                    return Err(schema_changed(table_url, &column, change));
+                }
 
                 // We'll convert all filters for delta_kernel predicates since
                 // partition pruning is already handled separately later in the code
 
+                // The loaded columns read the same in the latest schema, whose fields carry the
+                // annotations its column mapping needs (a table upgraded to column mapping
+                // annotates every field).
+                let scan_schema = delta_kernel::schema::StructType::try_new(
+                    loaded_schema
+                        .fields()
+                        .filter_map(|field| latest_schema.field(field.name()).cloned()),
+                )
+                .map_err(map_delta_error_to_datafusion_err)?;
                 let mut scan_builder =
-                    ScanBuilder::new(Arc::clone(&snapshot)).with_schema(projected_delta_schema);
+                    ScanBuilder::new(Arc::clone(&snapshot)).with_schema(Arc::new(scan_schema));
 
                 // Convert and apply predicate if possible
                 if let Some(predicate) = filters_to_delta_kernel_predicate(&filters_clone) {
@@ -1225,6 +1458,11 @@ impl TableProvider for DeltaTable {
 
                 for scan_result in scan_iter {
                     let scan = scan_result.map_err(map_delta_error_to_datafusion_err)?;
+                    let mut deletion_vectors = DeletionVectorVisitor::default();
+                    deletion_vectors
+                        .visit_rows_of(&scan.scan_files)
+                        .map_err(map_delta_error_to_datafusion_err)?;
+                    scan_context.deletion_vectors = deletion_vectors.descriptors;
                     scan_context = scan
                         .visit_scan_files(scan_context, handle_scan_file)
                         .map_err(map_delta_error_to_datafusion_err)?;
@@ -1311,12 +1549,12 @@ impl TableProvider for DeltaTable {
                 })
                 .collect::<Result<Vec<_>, DataFusionError>>()?;
 
-            // If there is a selection vector, create a ParquetAccessPlan that will be used to skip rows based on the selection vector
-            if let Some(selection_vector) = file.selection_vector {
+            // If the file has a deletion vector, create a ParquetAccessPlan that skips the deleted rows
+            if let Some(deleted_rows) = &file.deleted_rows {
                 let access_plan = get_parquet_access_plan(
                     &parquet_file_reader_factory,
                     &partitioned_file,
-                    selection_vector,
+                    deleted_rows,
                 )
                 .await?;
                 partitioned_file = partitioned_file.with_extension(access_plan);
@@ -1363,9 +1601,31 @@ impl TableProvider for DeltaTable {
         if let Some(mapping) = &self.physical_schema_mapping {
             // Rewrite filter references, nested field names included, from logical to physical
             // names so ParquetSource can match them against the physical parquet schema.
-            let physical_df_schema = DFSchema::try_from(Arc::new(mapping.schema.clone()))?;
+            // Partition columns keep their logical names: the scan registers them under those.
+            let is_partition_col = |name: &str| table_partition_col_names.contains(&name);
+            let data_delta_schema = delta_kernel::schema::StructType::try_new(
+                self.delta_schema
+                    .fields()
+                    .filter(|field| !is_partition_col(field.name()))
+                    .cloned(),
+            )
+            .map_err(map_delta_error_to_datafusion_err)?;
+            let filter_fields = mapping
+                .schema
+                .fields()
+                .iter()
+                .map(
+                    |field| match mapping.physical_to_logical.get(field.name()) {
+                        Some(logical) if is_partition_col(logical) => Ok(Arc::new(
+                            self.arrow_schema.field_with_name(logical)?.clone(),
+                        )),
+                        _ => Ok(Arc::clone(field)),
+                    },
+                )
+                .collect::<Result<Vec<_>, arrow::error::ArrowError>>()?;
+            let physical_df_schema = DFSchema::try_from(Arc::new(Schema::new(filter_fields)))?;
             let physical_expr = physical_filter(state, filters, &physical_df_schema, |filter| {
-                rewrite_to_physical_names(filter, &self.delta_schema, mapping.column_mapping_mode)
+                rewrite_to_physical_names(filter, &data_delta_schema, mapping.column_mapping_mode)
             })?;
 
             let physical_non_partition_schema =
@@ -1410,6 +1670,9 @@ struct ScanContext {
     engine: Arc<DefaultEngine<TokioBackgroundExecutor>>,
     pub files: Vec<PartitionFileContext>,
     table_root: Url,
+    /// The deletion vectors of the scan metadata batch being visited, in the order in which
+    /// `handle_scan_file` receives their files.
+    deletion_vectors: VecDeque<DeletionVectorDescriptor>,
 }
 
 impl ScanContext {
@@ -1419,7 +1682,86 @@ impl ScanContext {
             errs: Vec::new(),
             files: Vec::new(),
             table_root,
+            deletion_vectors: VecDeque::new(),
         }
+    }
+}
+
+/// Reads the deletion vector descriptors of a batch of scan metadata, in the order in which
+/// `ScanMetadata::visit_scan_files` visits their files: the selected rows that have a path.
+#[derive(Default)]
+struct DeletionVectorVisitor {
+    descriptors: VecDeque<DeletionVectorDescriptor>,
+}
+
+impl FilteredRowVisitor for DeletionVectorVisitor {
+    fn selected_column_names_and_types(
+        &self,
+    ) -> (
+        &'static [ColumnName],
+        &'static [delta_kernel::schema::DataType],
+    ) {
+        static NAMES_AND_TYPES: LazyLock<(Vec<ColumnName>, Vec<delta_kernel::schema::DataType>)> =
+            LazyLock::new(|| {
+                use delta_kernel::schema::DataType;
+                [
+                    (column_name!("path"), DataType::STRING),
+                    (column_name!("deletionVector.storageType"), DataType::STRING),
+                    (
+                        column_name!("deletionVector.pathOrInlineDv"),
+                        DataType::STRING,
+                    ),
+                    (column_name!("deletionVector.offset"), DataType::INTEGER),
+                    (
+                        column_name!("deletionVector.sizeInBytes"),
+                        DataType::INTEGER,
+                    ),
+                    (column_name!("deletionVector.cardinality"), DataType::LONG),
+                ]
+                .into_iter()
+                .unzip()
+            });
+        (&NAMES_AND_TYPES.0, &NAMES_AND_TYPES.1)
+    }
+
+    fn visit_filtered<'a>(
+        &mut self,
+        getters: &[&'a dyn GetData<'a>],
+        rows: RowIndexIterator<'_>,
+    ) -> DeltaResult<()> {
+        for row in rows {
+            let Some(path): Option<&str> = getters[0].get_opt(row, "scanFile.path")? else {
+                continue;
+            };
+            let Some(storage_type): Option<&str> =
+                getters[1].get_opt(row, "deletionVector.storageType")?
+            else {
+                continue;
+            };
+            let path_or_inline_dv: String = getters[2].get(row, "deletionVector.pathOrInlineDv")?;
+            let offset: Option<i32> = getters[3].get_opt(row, "deletionVector.offset")?;
+            let size_in_bytes: i32 = getters[4].get(row, "deletionVector.sizeInBytes")?;
+            let cardinality: i64 = getters[5].get(row, "deletionVector.cardinality")?;
+            let descriptor = storage_type
+                .parse()
+                .and_then(|storage_type| {
+                    DeletionVectorDescriptor::try_new(
+                        storage_type,
+                        path_or_inline_dv,
+                        offset,
+                        size_in_bytes,
+                        cardinality,
+                    )
+                })
+                .map_err(|e| {
+                    delta_kernel::Error::generic(format!(
+                        "Delta Lake table is corrupt: the deletion vector of data file '{path}' is \
+                         not valid: {e}"
+                    ))
+                })?;
+            self.descriptors.push_back(descriptor);
+        }
+        Ok(())
     }
 }
 
@@ -1445,7 +1787,8 @@ fn project_delta_schema(
 
 struct PartitionFileContext {
     partitioned_file: PartitionedFile,
-    selection_vector: Option<Vec<bool>>,
+    /// Row indexes that the file's deletion vector deletes.
+    deleted_rows: Option<RoaringTreemap>,
     partition_values: HashMap<String, String>,
 
     /// These are transforms that Delta wants to apply to the physical data read from the Parquet files.
@@ -1470,22 +1813,16 @@ fn handle_scan_file(scan_context: &mut ScanContext, scan_file: ScanFile) {
         ..
     } = scan_file;
 
+    let deletion_vector = dv_info
+        .has_vector()
+        .then(|| scan_context.deletion_vectors.pop_front());
+
     let root_url = &scan_context.table_root;
 
-    let path = if root_url.path().ends_with('/') {
-        format!("{}{}", root_url.path(), path)
-    } else {
-        format!("{}/{}", root_url.path(), path)
-    };
-
-    let partitioned_file_path = match object_store::path::Path::from_url_path(&path) {
+    let partitioned_file_path = match data_file_location(root_url, &path) {
         Ok(path) => path,
         Err(e) => {
-            scan_context
-                .errs
-                .push(datafusion::error::DataFusionError::Execution(format!(
-                    "Error parsing file path: {e}",
-                )));
+            scan_context.errs.push(e);
             return;
         }
     };
@@ -1502,73 +1839,172 @@ fn handle_scan_file(scan_context: &mut ScanContext, scan_file: ScanFile) {
 
     let partitioned_file = PartitionedFile::from(partitioned_file_object_meta);
 
-    // Get the selection vector (i.e. inverse deletion vector)
-    let selection_vector =
-        match dv_info.get_selection_vector(scan_context.engine.as_ref(), root_url) {
-            Ok(selection_vector) => selection_vector,
-            Err(e) => {
-                scan_context
-                    .errs
-                    .push(datafusion::error::DataFusionError::Execution(format!(
-                        "Error getting selection vector: {e}",
-                    )));
-                return;
-            }
-        };
+    let deleted_rows = deletion_vector
+        .map(|descriptor| {
+            descriptor
+                .filter(|descriptor| DvInfo::from(descriptor.clone()) == dv_info)
+                .ok_or_else(|| {
+                    delta_kernel::Error::internal_error(
+                        "the deletion vector read from the scan metadata is not the file's",
+                    )
+                })?
+                .read(scan_context.engine.storage_handler(), root_url)
+        })
+        .transpose();
+    let deleted_rows = match deleted_rows {
+        Ok(deleted_rows) => deleted_rows,
+        Err(e) => {
+            scan_context
+                .errs
+                .push(datafusion::error::DataFusionError::Execution(format!(
+                    "Error reading the deletion vector of Delta Lake data file '{path}': {e}",
+                )));
+            return;
+        }
+    };
 
     scan_context.files.push(PartitionFileContext {
         partitioned_file,
-        selection_vector,
+        deleted_rows,
         partition_values,
         _transform: transform,
     });
+}
+
+/// Resolves a data file's `path` from the Delta log to its location in the table's object store.
+///
+/// The path is a URL relative to the table root or, in a shallow clone, an absolute URL. It is
+/// resolved the way the Delta kernel resolves it. A relative path must stay inside the table root.
+/// The scan reads every file through the table's own object store, so a file in another store is
+/// refused. Hadoop's other scheme names for a store (`s3a`, `s3n`, `abfs`) name the same store.
+fn data_file_location(
+    table_root: &Url,
+    path: &str,
+) -> Result<object_store::path::Path, DataFusionError> {
+    fn object_store_of(url: &Url) -> (&str, &str) {
+        let scheme = match url.scheme() {
+            "s3a" | "s3n" => "s3",
+            "abfs" => "abfss",
+            scheme => scheme,
+        };
+        (
+            scheme,
+            &url[url::Position::BeforeUsername..url::Position::AfterPort],
+        )
+    }
+    fn shown(url: &Url) -> String {
+        format!(
+            "{}://{}{}",
+            url.scheme(),
+            url.host_str().unwrap_or_default(),
+            url.path()
+        )
+    }
+
+    let file_url = table_root
+        .join(path)
+        .map_err(|e| DataFusionError::Execution(format!("Error parsing file path: {e}")))?;
+
+    let is_absolute = Url::parse(path).is_ok();
+    if object_store_of(&file_url) != object_store_of(table_root)
+        || (!is_absolute && !file_url.path().starts_with(table_root.path()))
+    {
+        return Err(DataFusionError::Execution(format!(
+            "Delta Lake data file '{}' is outside the table's storage location '{}'.",
+            shown(&file_url),
+            shown(table_root),
+        )));
+    }
+
+    object_store::path::Path::from_url_path(file_url.path())
+        .map_err(|e| DataFusionError::Execution(format!("Error parsing file path: {e}")))
 }
 
 fn map_delta_error_to_datafusion_err(e: delta_kernel::Error) -> datafusion::error::DataFusionError {
     datafusion::error::DataFusionError::External(Box::new(e))
 }
 
-fn get_row_group_access(
-    selection_vector: &[bool],
-    row_group_row_start: usize,
-    row_group_num_rows: usize,
-) -> RowGroupAccess {
-    // If all rows in the row group are deleted (i.e. not selected), skip the row group
-    if selection_vector[row_group_row_start..row_group_row_start + row_group_num_rows]
-        .iter()
-        .all(|&x| !x)
-    {
-        return RowGroupAccess::Skip;
-    }
-    // If all rows in the row group are present (i.e. selected), scan the full row group
-    if selection_vector[row_group_row_start..row_group_row_start + row_group_num_rows]
-        .iter()
-        .all(|&x| x)
-    {
-        return RowGroupAccess::Scan;
+/// Plans how to read each row group of a data file, given the row indexes its deletion vector
+/// deletes and the row count of each row group from the file's footer.
+///
+/// A row group with no deleted rows is scanned and one with every row deleted is skipped. Any
+/// other row group selects the runs of rows between deleted ones, so the work and memory follow
+/// the deleted rows and the number of runs, not the file's row count.
+fn row_group_accesses(
+    deleted_rows: &RoaringTreemap,
+    row_group_num_rows: &[i64],
+    file: &str,
+) -> Result<Vec<RowGroupAccess>, DataFusionError> {
+    let mut row_groups = Vec::with_capacity(row_group_num_rows.len());
+    let mut total_rows = 0_u64;
+    for &num_rows in row_group_num_rows {
+        let end = u64::try_from(num_rows)
+            .ok()
+            .and_then(|num_rows| total_rows.checked_add(num_rows))
+            .ok_or_else(|| {
+                DataFusionError::Execution(format!(
+                    "Delta Lake data file '{file}' is corrupt: its row group row counts are not \
+                     valid."
+                ))
+            })?;
+        row_groups.push(total_rows..end);
+        total_rows = end;
     }
 
-    let mask =
-        selection_vector[row_group_row_start..row_group_row_start + row_group_num_rows].to_vec();
+    if let Some(last_deleted) = deleted_rows.max()
+        && last_deleted >= total_rows
+    {
+        return Err(DataFusionError::Execution(format!(
+            "Delta Lake table is corrupt: the deletion vector of data file '{file}' deletes row \
+             {last_deleted}, but the file has {total_rows} rows."
+        )));
+    }
 
-    // If some rows are deleted, get a row selection that skips the deleted rows
-    let row_selection = RowSelection::from_filters(&[mask.into()]);
-    RowGroupAccess::Selection(row_selection)
+    Ok(row_groups
+        .into_iter()
+        .map(|rows| {
+            let deleted = deleted_rows.range_cardinality(rows.clone());
+            if deleted == rows.end - rows.start {
+                RowGroupAccess::Skip
+            } else if deleted == 0 {
+                RowGroupAccess::Scan
+            } else {
+                RowGroupAccess::Selection(row_selection(deleted_rows, &rows))
+            }
+        })
+        .collect())
 }
 
-fn get_full_selection_vector(selection_vector: &[bool], total_rows: usize) -> Vec<bool> {
-    let mut new_selection_vector = vec![true; total_rows];
-    let copy_len = std::cmp::min(selection_vector.len(), total_rows);
-    new_selection_vector[..copy_len].copy_from_slice(&selection_vector[..copy_len]);
-    new_selection_vector
+/// Selects the rows of a row group, which spans `rows` of its file, that `deleted_rows` keeps.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "row counts fit in usize on the 64-bit runtime"
+)]
+fn row_selection(deleted_rows: &RoaringTreemap, rows: &Range<u64>) -> RowSelection {
+    let mut selectors: Vec<RowSelector> = Vec::new();
+    let mut next = rows.start;
+    let mut deleted = deleted_rows.iter();
+    deleted.advance_to(rows.start);
+    for row in deleted.take_while(|&row| row < rows.end) {
+        if row > next {
+            selectors.push(RowSelector::select((row - next) as usize));
+        }
+        match selectors.last_mut() {
+            Some(selector) if selector.skip => selector.row_count += 1,
+            _ => selectors.push(RowSelector::skip(1)),
+        }
+        next = row + 1;
+    }
+    if next < rows.end {
+        selectors.push(RowSelector::select((rows.end - next) as usize));
+    }
+    RowSelection::from(selectors)
 }
 
-#[expect(clippy::cast_possible_truncation)]
-#[expect(clippy::cast_sign_loss)]
 async fn get_parquet_access_plan(
     parquet_file_reader_factory: &Arc<dyn ParquetFileReaderFactory>,
     partitioned_file: &PartitionedFile,
-    selection_vector: Vec<bool>,
+    deleted_rows: &RoaringTreemap,
 ) -> Result<ParquetAccessPlan, datafusion::error::DataFusionError> {
     let mut parquet_file_reader = parquet_file_reader_factory.create_reader(
         0,
@@ -1583,31 +2019,16 @@ async fn get_parquet_access_plan(
         ))
     })?;
 
-    let total_rows = parquet_metadata
+    let row_group_num_rows = parquet_metadata
         .row_groups()
         .iter()
         .map(RowGroupMetaData::num_rows)
-        .sum::<i64>();
-
-    let selection_vector = get_full_selection_vector(&selection_vector, total_rows as usize);
-
-    // Create a ParquetAccessPlan that will be used to skip rows based on the selection vector
-    let mut row_groups: Vec<RowGroupAccess> = vec![];
-    let mut row_group_row_start = 0;
-    for (i, row_group) in parquet_metadata.row_groups().iter().enumerate() {
-        // If all rows in the row group are deleted, skip the row group
-        tracing::debug!(
-            "Row group {i} num_rows={} row_group_row_start={row_group_row_start}",
-            row_group.num_rows()
-        );
-        let row_group_access = get_row_group_access(
-            &selection_vector,
-            row_group_row_start,
-            row_group.num_rows() as usize,
-        );
-        row_groups.push(row_group_access);
-        row_group_row_start += row_group.num_rows() as usize;
-    }
+        .collect::<Vec<_>>();
+    let row_groups = row_group_accesses(
+        deleted_rows,
+        &row_group_num_rows,
+        partitioned_file.object_meta.location.as_ref(),
+    )?;
 
     tracing::debug!("Created ParquetAccessPlan with {row_groups:?}");
     Ok(ParquetAccessPlan::new(row_groups))
@@ -2331,6 +2752,18 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_changed_column_name_cannot_split_the_refusal() {
+        let message = schema_changed(
+            "file:///t/".to_string(),
+            "two\nlines",
+            "it was dropped or renamed",
+        )
+        .to_string();
+        assert!(!message.contains('\n'), "{message:?}");
+        assert!(message.contains("changed column 'two"), "{message}");
+    }
+
     /// The names in a refusal come out of the table, so the one-line guarantee above has to hold
     /// for a schema that names a column with a newline in it rather than only for the names a
     /// test picks.
@@ -2840,91 +3273,194 @@ mod tests {
         assert!(dk_expr.is_some(), "NOT expression should be supported");
     }
 
+    fn deleted(rows: &[u64]) -> RoaringTreemap {
+        rows.iter().copied().collect()
+    }
+
+    /// Plans the row groups of a data file named `part-0.parquet`.
+    fn accesses(
+        deleted_rows: &[u64],
+        row_group_num_rows: &[i64],
+    ) -> Result<Vec<RowGroupAccess>, DataFusionError> {
+        row_group_accesses(&deleted(deleted_rows), row_group_num_rows, "part-0.parquet")
+    }
+
+    fn selection(selectors: Vec<RowSelector>) -> RowGroupAccess {
+        RowGroupAccess::Selection(selectors.into())
+    }
+
+    /// The plan built from a boolean per row of the file, with `false` for a deleted row.
+    fn dense_mask_plan(deleted_rows: &[u64], row_group_num_rows: &[usize]) -> Vec<RowGroupAccess> {
+        let mut keep = vec![true; row_group_num_rows.iter().sum()];
+        for &row in deleted_rows {
+            keep[usize::try_from(row).expect("row index")] = false;
+        }
+        let mut start = 0;
+        row_group_num_rows
+            .iter()
+            .map(|&num_rows| {
+                let mask = &keep[start..start + num_rows];
+                start += num_rows;
+                if mask.iter().all(|&kept| !kept) {
+                    RowGroupAccess::Skip
+                } else if mask.iter().all(|&kept| kept) {
+                    RowGroupAccess::Scan
+                } else {
+                    RowGroupAccess::Selection(RowSelection::from_filters(&[mask.to_vec().into()]))
+                }
+            })
+            .collect()
+    }
+
     #[test]
-    fn test_get_row_group_access() {
-        // Test case where all rows are selected (should use Scan)
-        let selection_vector = &[true, true, true, true, true];
-        let row_group_row_start = 0;
-        let row_group_num_rows = 5;
-        let row_group_access =
-            get_row_group_access(selection_vector, row_group_row_start, row_group_num_rows);
-        assert_eq!(row_group_access, RowGroupAccess::Scan);
-
-        // Test case where all rows are deleted (should use Skip)
-        let selection_vector = &[false, false, false, false, false];
-        let row_group_access =
-            get_row_group_access(selection_vector, row_group_row_start, row_group_num_rows);
-        assert_eq!(row_group_access, RowGroupAccess::Skip);
-
-        // Test case with mixed selection (should use Selection)
-        let selection_vector = &[true, true, true, false, true];
-        let row_group_access =
-            get_row_group_access(selection_vector, row_group_row_start, row_group_num_rows);
-
-        // Expected selection should have:
-        // - Select first 3 rows
-        // - Skip 1 row
-        // - Select 1 row
-        let selectors = vec![
-            RowSelector::select(3),
-            RowSelector::skip(1),
-            RowSelector::select(1),
-        ];
+    fn a_row_group_is_scanned_skipped_or_read_around_its_deleted_rows() {
+        assert_eq!(accesses(&[], &[5]).expect("plan"), [RowGroupAccess::Scan]);
         assert_eq!(
-            row_group_access,
-            RowGroupAccess::Selection(selectors.into())
+            accesses(&[0, 1, 2, 3, 4], &[5]).expect("plan"),
+            [RowGroupAccess::Skip]
+        );
+        assert_eq!(
+            accesses(&[3], &[5]).expect("plan"),
+            [selection(vec![
+                RowSelector::select(3),
+                RowSelector::skip(1),
+                RowSelector::select(1),
+            ])]
         );
     }
 
     #[test]
-    fn test_get_row_group_access_with_offset() {
-        // Test with offset starting row
-        // Full selection vector: [true, true, true, true, true, false, false, false, true, true]
-        let selection_vector = &[
-            true, true, true, true, true, false, false, false, true, true,
-        ];
-        let row_group_row_start = 5; // Start at index 5
-        let row_group_num_rows = 5; // Take 5 rows (5-9)
-
-        // The selection should consider rows 5-9: [false, false, false, true, true]
-        let row_group_access =
-            get_row_group_access(selection_vector, row_group_row_start, row_group_num_rows);
-
-        // Expected selectors:
-        // - Skip first 3 rows (false, false, false)
-        // - Select last 2 rows (true, true)
-        let selectors = vec![RowSelector::skip(3), RowSelector::select(2)];
+    fn deleted_rows_are_placed_by_their_row_group_offset() {
         assert_eq!(
-            row_group_access,
-            RowGroupAccess::Selection(selectors.into())
+            accesses(&[5, 6, 7], &[5, 5]).expect("plan"),
+            [
+                RowGroupAccess::Scan,
+                selection(vec![RowSelector::skip(3), RowSelector::select(2)]),
+            ]
         );
     }
 
     #[test]
-    fn test_get_full_selection_vector() {
-        // Test expanding a shorter selection vector to a longer one
-        let selection_vector = &[true, false, true];
-        let total_rows = 5;
-        let full_vector = get_full_selection_vector(selection_vector, total_rows);
+    fn rows_after_the_last_deleted_row_are_kept() {
+        assert_eq!(
+            accesses(&[1], &[5]).expect("plan"),
+            [selection(vec![
+                RowSelector::select(1),
+                RowSelector::skip(1),
+                RowSelector::select(3),
+            ])]
+        );
+        assert_eq!(
+            accesses(&[], &[3, 2]).expect("plan"),
+            [RowGroupAccess::Scan, RowGroupAccess::Scan]
+        );
+        assert_eq!(
+            accesses(&[1], &[0, 5]).expect("plan"),
+            [
+                RowGroupAccess::Skip,
+                selection(vec![
+                    RowSelector::select(1),
+                    RowSelector::skip(1),
+                    RowSelector::select(3),
+                ]),
+            ]
+        );
+    }
 
-        // Should copy the provided values and fill the rest with true
-        assert_eq!(full_vector, vec![true, false, true, true, true]);
+    #[test]
+    fn every_deletion_of_a_small_file_plans_what_a_dense_mask_plans() {
+        // Ten rows in three row groups, with every subset of them deleted.
+        for subset in 0_u32..1 << 10 {
+            let deleted_rows = (0..10_u64)
+                .filter(|row| subset & (1 << row) != 0)
+                .collect::<Vec<_>>();
+            assert_eq!(
+                accesses(&deleted_rows, &[3, 4, 3]).expect("plan"),
+                dense_mask_plan(&deleted_rows, &[3, 4, 3]),
+                "deleted rows {deleted_rows:?}"
+            );
+        }
+    }
 
-        // Test truncating a longer selection vector to a shorter one
-        let selection_vector = &[true, false, true, false, true];
-        let total_rows = 3;
-        let full_vector = get_full_selection_vector(selection_vector, total_rows);
+    #[test]
+    fn a_huge_file_with_a_few_deleted_rows_plans_a_few_selectors() {
+        const ROWS: u64 = 1 << 40;
+        let row_group = i64::try_from(ROWS).expect("row count");
+        assert_eq!(
+            accesses(&[7, ROWS / 2, ROWS + 3], &[row_group; 3]).expect("plan"),
+            [
+                selection(vec![
+                    RowSelector::select(7),
+                    RowSelector::skip(1),
+                    RowSelector::select(usize::try_from(ROWS / 2 - 8).expect("rows")),
+                    RowSelector::skip(1),
+                    RowSelector::select(usize::try_from(ROWS / 2 - 1).expect("rows")),
+                ]),
+                selection(vec![
+                    RowSelector::select(3),
+                    RowSelector::skip(1),
+                    RowSelector::select(usize::try_from(ROWS - 4).expect("rows")),
+                ]),
+                RowGroupAccess::Scan,
+            ]
+        );
+    }
 
-        // Should only copy the first 3 values
-        assert_eq!(full_vector, vec![true, false, true]);
+    #[test]
+    fn a_row_group_that_starts_in_a_block_of_2_pow_32_rows_with_no_deleted_row_keeps_its_deletions()
+    {
+        // The deleted row is in the second block of 2^32 rows, at a lower offset in its block than
+        // where its row group starts in the first block.
+        const BLOCK: u64 = 1 << 32;
+        let first_row_group = i64::try_from(BLOCK - 10).expect("row count");
+        assert_eq!(
+            accesses(&[BLOCK + 3], &[first_row_group, 30]).expect("plan"),
+            [
+                RowGroupAccess::Scan,
+                selection(vec![
+                    RowSelector::select(13),
+                    RowSelector::skip(1),
+                    RowSelector::select(16),
+                ]),
+            ]
+        );
+    }
 
-        // Test with empty selection vector
-        let selection_vector = &[];
-        let total_rows = 3;
-        let full_vector = get_full_selection_vector(selection_vector, total_rows);
+    #[test]
+    fn a_deleted_row_past_the_end_of_its_file_is_refused() {
+        // Ten rows: row 9 is the last one, and row 10 does not exist.
+        assert_eq!(
+            accesses(&[9], &[5, 5]).expect("row 9 exists"),
+            [
+                RowGroupAccess::Scan,
+                selection(vec![RowSelector::select(4), RowSelector::skip(1)]),
+            ]
+        );
+        assert_eq!(
+            accesses(&[9, 10], &[5, 5])
+                .expect_err("row 10 does not exist")
+                .to_string(),
+            "Execution error: Delta Lake table is corrupt: the deletion vector of data file \
+             'part-0.parquet' deletes row 10, but the file has 10 rows."
+        );
+    }
 
-        // Should create a vector of all true values
-        assert_eq!(full_vector, vec![true, true, true]);
+    #[test]
+    fn a_row_group_with_a_negative_or_overflowing_row_count_is_refused() {
+        let refusal = "Execution error: Delta Lake data file 'part-0.parquet' is corrupt: its row \
+                       group row counts are not valid.";
+        assert_eq!(
+            accesses(&[1], &[i64::MAX, i64::MAX, i64::MAX])
+                .expect_err("the row counts add up to more than u64::MAX")
+                .to_string(),
+            refusal
+        );
+        assert_eq!(
+            accesses(&[1], &[5, -1])
+                .expect_err("a row group cannot have -1 rows")
+                .to_string(),
+            refusal
+        );
     }
 
     #[test]
@@ -2978,6 +3514,232 @@ mod column_mapping_filter_tests {
 
     fn struct_of(fields: Vec<StructField>) -> StructType {
         StructType::try_new(fields).expect("a valid test struct")
+    }
+
+    #[test]
+    fn a_loaded_column_the_latest_snapshot_reads_differently_refuses_the_scan() {
+        let id = || mapped("id", "col-id", 1, DeltaType::INTEGER);
+        let amount = || mapped("amount", "col-amount", 2, DeltaType::INTEGER);
+        let status = || mapped("status", "col-status", 3, DeltaType::STRING);
+        let a = || mapped("a", "col-st-a", 5, DeltaType::INTEGER);
+        let st = |fields: Vec<StructField>| mapped("st", "col-st", 4, struct_of(fields));
+        let loaded = struct_of(vec![id(), amount(), status(), st(vec![a()])]);
+        let mode = ColumnMappingMode::Name;
+        let changed = |latest: Vec<StructField>| {
+            first_changed_column(&loaded, mode, &struct_of(latest), mode)
+        };
+        let changed_column =
+            |column: &str, change: &'static str| Some((column.to_string(), change));
+
+        let note = mapped("note", "col-note", 6, DeltaType::STRING);
+        let nested_note = mapped("note", "col-st-note", 7, DeltaType::STRING);
+        assert_eq!(
+            changed(vec![
+                id(),
+                amount(),
+                status(),
+                st(vec![a(), nested_note]),
+                note
+            ]),
+            None
+        );
+        let commented = a().add_metadata([("comment", MetadataValue::String("x".to_string()))]);
+        assert_eq!(
+            changed(vec![id(), amount(), status(), st(vec![commented])]),
+            None
+        );
+
+        let renamed = mapped("total", "col-amount", 2, DeltaType::INTEGER);
+        assert_eq!(
+            changed(vec![id(), renamed, status(), st(vec![a()])]),
+            changed_column("amount", "it was dropped or renamed")
+        );
+        let added_again = mapped("status", "col-status-2", 8, DeltaType::STRING);
+        assert_eq!(
+            changed(vec![id(), amount(), added_again, st(vec![a()])]),
+            changed_column("status", "it was dropped and added again")
+        );
+        let widened = mapped("amount", "col-amount", 2, DeltaType::LONG);
+        assert_eq!(
+            changed(vec![id(), widened, status(), st(vec![a()])]),
+            changed_column("amount", "its type or a field inside it changed")
+        );
+        let nested_renamed = mapped("b", "col-st-a", 5, DeltaType::INTEGER);
+        let nested_added_again = mapped("a", "col-st-a-2", 9, DeltaType::INTEGER);
+        let not_null = |field: StructField| StructField {
+            nullable: false,
+            ..field
+        };
+        let loaded_not_null = struct_of(vec![mapped(
+            "st",
+            "col-st",
+            4,
+            struct_of(vec![not_null(a())]),
+        )]);
+        for latest in [vec![nested_renamed], vec![nested_added_again]] {
+            assert_eq!(
+                changed(vec![id(), amount(), status(), st(latest)]),
+                changed_column("st", "its type or a field inside it changed")
+            );
+        }
+        assert_eq!(
+            first_changed_column(
+                &loaded_not_null,
+                mode,
+                &struct_of(vec![st(vec![a()])]),
+                mode
+            ),
+            changed_column("st", "its type or a field inside it changed")
+        );
+        let loaded_required = struct_of(vec![id(), not_null(amount())]);
+        let relaxed = struct_of(vec![id(), amount()]);
+        assert_eq!(
+            first_dropped_not_null(&loaded_required, &relaxed),
+            Some("amount".to_string())
+        );
+        assert_eq!(first_dropped_not_null(&relaxed, &loaded_required), None);
+        assert_eq!(
+            first_dropped_not_null(&loaded_required, &struct_of(vec![id()])),
+            None
+        );
+        let required_st = |a: StructField| not_null(st(vec![a]));
+        assert_eq!(
+            first_dropped_not_null(
+                &struct_of(vec![id(), required_st(not_null(a()))]),
+                &struct_of(vec![id(), required_st(a())])
+            ),
+            Some("st.a".to_string())
+        );
+        assert_eq!(
+            first_dropped_not_null(
+                &struct_of(vec![id(), st(vec![not_null(a())])]),
+                &struct_of(vec![id(), st(vec![a()])])
+            ),
+            None
+        );
+
+        let element = |fields: Vec<StructField>, contains_null: bool| {
+            mapped(
+                "l",
+                "col-l",
+                10,
+                ArrayType::new(struct_of(fields), contains_null),
+            )
+        };
+        let value = |fields: Vec<StructField>, value_contains_null: bool| {
+            let map = MapType::new(DeltaType::STRING, struct_of(fields), value_contains_null);
+            mapped("m", "col-m", 11, map)
+        };
+        let loaded_nested = struct_of(vec![element(vec![a()], false), value(vec![a()], false)]);
+        let changed_nested = |latest: Vec<StructField>| {
+            first_changed_column(&loaded_nested, mode, &struct_of(latest), mode)
+        };
+        let b = || mapped("b", "col-b", 12, DeltaType::INTEGER);
+        assert_eq!(
+            changed_nested(vec![
+                element(vec![a(), b()], false),
+                value(vec![a(), b()], false)
+            ]),
+            None
+        );
+        let in_element = changed_column("l", "its type or a field inside it changed");
+        let in_value = changed_column("m", "its type or a field inside it changed");
+        let renamed_a = || mapped("b", "col-st-a", 5, DeltaType::INTEGER);
+        assert_eq!(
+            changed_nested(vec![
+                element(vec![renamed_a()], false),
+                value(vec![a()], false)
+            ]),
+            in_element
+        );
+        assert_eq!(
+            changed_nested(vec![
+                element(vec![a()], false),
+                value(vec![renamed_a()], false)
+            ]),
+            in_value
+        );
+        assert_eq!(
+            changed_nested(vec![element(vec![a()], true), value(vec![a()], false)]),
+            in_element
+        );
+        assert_eq!(
+            changed_nested(vec![element(vec![a()], false), value(vec![a()], true)]),
+            in_value
+        );
+        // A nested field that became NOT NULL still reads into the loaded, nullable one.
+        assert_eq!(
+            changed(vec![id(), amount(), status(), st(vec![not_null(a())])]),
+            None
+        );
+
+        // Upgrading a table to column mapping keeps each name, nested ones too, as its physical name.
+        let plain = struct_of(vec![
+            StructField::new("id", DeltaType::INTEGER, true),
+            StructField::new(
+                "st",
+                struct_of(vec![StructField::new("a", DeltaType::INTEGER, true)]),
+                true,
+            ),
+        ]);
+        let upgraded = struct_of(vec![
+            mapped("id", "id", 1, DeltaType::INTEGER),
+            mapped(
+                "st",
+                "st",
+                2,
+                struct_of(vec![mapped("a", "a", 3, DeltaType::INTEGER)]),
+            ),
+        ]);
+        assert_eq!(
+            first_changed_column(&plain, ColumnMappingMode::None, &upgraded, mode),
+            None
+        );
+        assert_eq!(
+            first_changed_column(&loaded, mode, &plain, ColumnMappingMode::None),
+            changed_column("id", "the table's column mapping changed")
+        );
+        // Upgraded, then dropped and added again: a new physical name under the new mode.
+        let added_after_upgrade = struct_of(vec![mapped("id", "col-id-2", 1, DeltaType::INTEGER)]);
+        assert_eq!(
+            first_changed_column(&plain, ColumnMappingMode::None, &added_after_upgrade, mode),
+            changed_column("id", "the table's column mapping changed")
+        );
+        let nested_added_after_upgrade = struct_of(vec![
+            mapped("id", "id", 1, DeltaType::INTEGER),
+            mapped(
+                "st",
+                "st",
+                2,
+                struct_of(vec![mapped("a", "col-st-a-2", 3, DeltaType::INTEGER)]),
+            ),
+        ]);
+        assert_eq!(
+            first_changed_column(
+                &plain,
+                ColumnMappingMode::None,
+                &nested_added_after_upgrade,
+                mode
+            ),
+            changed_column("st", "its type or a field inside it changed")
+        );
+        let keyed = |key: DeltaType| {
+            struct_of(vec![mapped(
+                "k",
+                "col-k",
+                13,
+                MapType::new(key, DeltaType::STRING, true),
+            )])
+        };
+        assert_eq!(
+            first_changed_column(
+                &keyed(DeltaType::INTEGER),
+                mode,
+                &keyed(DeltaType::LONG),
+                mode
+            ),
+            changed_column("k", "its type or a field inside it changed")
+        );
     }
 
     /// `id INT`, `st STRUCT<a INT, label STRING>` where `label` was renamed from `b`,
@@ -3185,5 +3947,812 @@ mod column_mapping_filter_tests {
         })
         .expect("an unplannable filter must not fail the scan");
         assert_eq!(planned.to_string(), "true");
+    }
+}
+
+#[cfg(test)]
+mod table_read_tests {
+    //! Reads small Delta tables written to a temporary directory in the shapes Spark writes.
+    use super::*;
+    use chrono::NaiveDate;
+    use datafusion::assert_batches_eq;
+    use datafusion::execution::context::SessionContext;
+    use parquet::data_type::{Int32Type, Int96, Int96Type};
+    use parquet::file::properties::WriterProperties;
+    use parquet::file::writer::SerializedFileWriter;
+    use parquet::schema::parser::parse_message_type;
+    use std::path::Path;
+
+    const ID_TS_SCHEMA: &str = r#"{"type":"struct","fields":[{"name":"id","type":"integer","nullable":true,"metadata":{}},{"name":"ts","type":"timestamp","nullable":true,"metadata":{}}]}"#;
+
+    /// Writes `rows` to `file` with `ts` stored as INT96, Spark's default for `timestamp` columns.
+    fn write_int96_file(file: &Path, rows: &[(i32, &str)]) -> u64 {
+        let schema =
+            parse_message_type("message spark_schema { optional int32 id; optional int96 ts; }")
+                .expect("schema");
+        let out = std::fs::File::create(file).expect("create parquet file");
+        let mut writer = SerializedFileWriter::new(
+            out,
+            Arc::new(schema),
+            Arc::new(WriterProperties::builder().build()),
+        )
+        .expect("parquet writer");
+        let ids: Vec<i32> = rows.iter().map(|(id, _)| *id).collect();
+        let timestamps: Vec<Int96> = rows
+            .iter()
+            .map(|(_, ts)| {
+                let ts = chrono::NaiveDateTime::parse_from_str(ts, "%Y-%m-%d %H:%M:%S")
+                    .expect("timestamp");
+                let epoch = NaiveDate::from_ymd_opt(1970, 1, 1).expect("epoch");
+                let julian_day = (ts.date() - epoch).num_days() + 2_440_588;
+                let nanos_of_day = (ts.time() - chrono::NaiveTime::MIN)
+                    .num_nanoseconds()
+                    .expect("nanoseconds of the day");
+                let mut value = Int96::new();
+                value.set_data(
+                    u32::try_from(nanos_of_day & 0xFFFF_FFFF).expect("low bits"),
+                    u32::try_from(nanos_of_day >> 32).expect("high bits"),
+                    u32::try_from(julian_day).expect("julian day"),
+                );
+                value
+            })
+            .collect();
+        let definition_levels = vec![1; rows.len()];
+        let mut row_group = writer.next_row_group().expect("row group");
+        let mut column = row_group.next_column().expect("id").expect("id column");
+        column
+            .typed::<Int32Type>()
+            .write_batch(&ids, Some(&definition_levels), None)
+            .expect("write id");
+        column.close().expect("close id");
+        let mut column = row_group.next_column().expect("ts").expect("ts column");
+        column
+            .typed::<Int96Type>()
+            .write_batch(&timestamps, Some(&definition_levels), None)
+            .expect("write ts");
+        column.close().expect("close ts");
+        row_group.close().expect("close row group");
+        writer.close().expect("close parquet file");
+        std::fs::metadata(file).expect("parquet file").len()
+    }
+
+    /// Writes version 0 of a Delta log that adds `files` (`add.path`, size).
+    fn write_delta_log(table: &Path, schema: &str, files: &[(String, u64)]) {
+        let log = table.join("_delta_log");
+        std::fs::create_dir_all(&log).expect("create _delta_log");
+        let mut actions = vec![
+            serde_json::json!({"protocol": {"minReaderVersion": 1, "minWriterVersion": 2}}),
+            serde_json::json!({"metaData": {
+                "id": "00000000-0000-0000-0000-000000000000",
+                "format": {"provider": "parquet", "options": {}},
+                "schemaString": schema,
+                "partitionColumns": [],
+                "configuration": {},
+                "createdTime": 0
+            }}),
+        ];
+        for (path, size) in files {
+            actions.push(serde_json::json!({"add": {
+                "path": path,
+                "partitionValues": {},
+                "size": size,
+                "modificationTime": 0,
+                "dataChange": true
+            }}));
+        }
+        let commit = actions
+            .iter()
+            .map(serde_json::Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(log.join("00000000000000000000.json"), commit).expect("write commit");
+    }
+
+    /// An object store whose reads run on the runtime that opened the table, the way a
+    /// store served from inside the same process does.
+    #[derive(Debug)]
+    struct CallerRuntimeStore {
+        inner: Arc<dyn object_store::ObjectStore>,
+        caller: Handle,
+    }
+
+    impl std::fmt::Display for CallerRuntimeStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "CallerRuntimeStore({})", self.inner)
+        }
+    }
+
+    #[async_trait]
+    impl object_store::ObjectStore for CallerRuntimeStore {
+        async fn put_opts(
+            &self,
+            location: &object_store::path::Path,
+            payload: object_store::PutPayload,
+            opts: object_store::PutOptions,
+        ) -> object_store::Result<object_store::PutResult> {
+            self.inner.put_opts(location, payload, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &object_store::path::Path,
+            opts: object_store::PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+
+        async fn get_opts(
+            &self,
+            location: &object_store::path::Path,
+            options: object_store::GetOptions,
+        ) -> object_store::Result<object_store::GetResult> {
+            let inner = Arc::clone(&self.inner);
+            let location = location.clone();
+            self.caller
+                .spawn(async move { inner.get_opts(&location, options).await })
+                .await
+                .map_err(|e| object_store::Error::Generic {
+                    store: "CallerRuntimeStore",
+                    source: Box::new(e),
+                })?
+        }
+
+        fn delete_stream(
+            &self,
+            locations: futures::stream::BoxStream<
+                'static,
+                object_store::Result<object_store::path::Path>,
+            >,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>
+        {
+            self.inner.delete_stream(locations)
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&object_store::path::Path>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<ObjectMeta>> {
+            self.inner.list(prefix)
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&object_store::path::Path>,
+        ) -> object_store::Result<object_store::ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &object_store::path::Path,
+            to: &object_store::path::Path,
+            options: object_store::CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+    }
+
+    /// Opening a table through a pre-built object store must not read the Delta log on the
+    /// calling Tokio worker. With a single worker, a worker blocked on the log read leaves the
+    /// store's reads, which run on that same runtime, unable to make progress.
+    #[test]
+    fn open_with_object_store_does_not_block_the_calling_worker() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_delta_log(dir.path(), ID_TS_SCHEMA, &[]);
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let store: Arc<dyn object_store::ObjectStore> = Arc::new(CallerRuntimeStore {
+            inner: Arc::new(
+                object_store::local::LocalFileSystem::new_with_prefix(dir.path())
+                    .expect("local store"),
+            ),
+            caller: runtime.handle().clone(),
+        });
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        runtime.spawn(async move {
+            let opened =
+                DeltaTable::open_with_object_store("s3://bucket/".to_string(), store).await;
+            sender
+                .send(opened.map(|table| {
+                    table
+                        .schema()
+                        .fields()
+                        .iter()
+                        .map(|field| field.name().clone())
+                        .collect::<Vec<_>>()
+                }))
+                .expect("the test is waiting for the result");
+        });
+        let opened = receiver.recv_timeout(std::time::Duration::from_secs(30));
+        // A worker blocked on the log read never finishes, so don't wait for it on drop.
+        runtime.shutdown_background();
+
+        let columns = opened
+            .expect("the table must open without blocking the only Tokio worker")
+            .expect("the table opens");
+        assert_eq!(columns, vec!["id".to_string(), "ts".to_string()]);
+    }
+
+    /// Writes an `INT32` Parquet file whose columns carry the given (physical) names.
+    fn write_i32_file(file: &Path, columns: &[(&str, Vec<Option<i32>>)]) -> u64 {
+        use datafusion::arrow::array::{ArrayRef, Int32Array};
+        use parquet::arrow::ArrowWriter;
+        let schema = Arc::new(Schema::new(
+            columns
+                .iter()
+                .map(|(name, _)| Field::new(*name, DataType::Int32, true))
+                .collect::<Vec<_>>(),
+        ));
+        let arrays = columns
+            .iter()
+            .map(|(_, values)| Arc::new(Int32Array::from(values.clone())) as ArrayRef)
+            .collect();
+        let batch = RecordBatch::try_new(Arc::clone(&schema), arrays).expect("batch");
+        let out = std::fs::File::create(file).expect("create parquet file");
+        let mut writer = ArrowWriter::try_new(out, schema, None).expect("parquet writer");
+        writer.write(&batch).expect("write batch");
+        writer.close().expect("close parquet file");
+        std::fs::metadata(file).expect("parquet file").len()
+    }
+
+    /// An `integer` column, with a physical name and id when the table uses column mapping.
+    fn int_column(name: &str, mapping: Option<(&str, i64)>, nullable: bool) -> serde_json::Value {
+        let metadata = mapping.map_or_else(
+            || serde_json::json!({}),
+            |(physical, id)| {
+                serde_json::json!({
+                    "delta.columnMapping.id": id,
+                    "delta.columnMapping.physicalName": physical
+                })
+            },
+        );
+        serde_json::json!({"name": name, "type": "integer", "nullable": nullable, "metadata": metadata})
+    }
+
+    fn table_metadata(columns: &[serde_json::Value], column_mapping: bool) -> serde_json::Value {
+        let schema = serde_json::json!({"type": "struct", "fields": columns}).to_string();
+        let configuration = if column_mapping {
+            serde_json::json!({"delta.columnMapping.mode": "name", "delta.columnMapping.maxColumnId": "9"})
+        } else {
+            serde_json::json!({})
+        };
+        serde_json::json!({"metaData": {
+            "id": "00000000-0000-0000-0000-000000000000",
+            "format": {"provider": "parquet", "options": {}},
+            "schemaString": schema,
+            "partitionColumns": [],
+            "configuration": configuration,
+            "createdTime": 0
+        }})
+    }
+
+    fn protocol(reader: u32, writer: u32) -> serde_json::Value {
+        serde_json::json!({"protocol": {"minReaderVersion": reader, "minWriterVersion": writer}})
+    }
+
+    fn add_file(path: &str, size: u64) -> serde_json::Value {
+        serde_json::json!({"add": {
+            "path": path,
+            "partitionValues": {},
+            "size": size,
+            "modificationTime": 0,
+            "dataChange": true
+        }})
+    }
+
+    /// Writes commit `version` of the table's Delta log.
+    fn write_commit(table: &Path, version: u64, actions: &[serde_json::Value]) {
+        let log = table.join("_delta_log");
+        std::fs::create_dir_all(&log).expect("create _delta_log");
+        let commit = actions
+            .iter()
+            .map(serde_json::Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(log.join(format!("{version:020}.json")), commit).expect("write commit");
+    }
+
+    /// Registers the table once, the way a dataset keeps its provider while the table changes.
+    fn registered(table: &Path) -> SessionContext {
+        let provider = DeltaTable::from(
+            table.to_str().expect("utf-8 path").to_string(),
+            HashMap::new(),
+            &Handle::current(),
+        )
+        .expect("open Delta table");
+        let ctx = SessionContext::new();
+        ctx.register_table("t", Arc::new(provider))
+            .expect("register table");
+        ctx
+    }
+
+    async fn rows(ctx: &SessionContext, sql: &str) -> Vec<RecordBatch> {
+        ctx.sql(sql)
+            .await
+            .expect("plan")
+            .collect()
+            .await
+            .expect("execute")
+    }
+
+    async fn refusal(ctx: &SessionContext, sql: &str) -> String {
+        ctx.sql(sql)
+            .await
+            .expect("plan")
+            .collect()
+            .await
+            .expect_err("the scan is refused")
+            .to_string()
+    }
+
+    async fn query(table: &Path, sql: &str) -> Vec<RecordBatch> {
+        let provider = DeltaTable::from(
+            table.to_str().expect("utf-8 path").to_string(),
+            HashMap::new(),
+            &Handle::current(),
+        )
+        .expect("open Delta table");
+        let ctx = SessionContext::new();
+        ctx.register_table("t", Arc::new(provider))
+            .expect("register table");
+        ctx.sql(sql)
+            .await
+            .expect("plan")
+            .collect()
+            .await
+            .expect("execute")
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn int96_timestamps_keep_their_value_outside_the_nanosecond_range() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let size = write_int96_file(
+            &dir.path().join("part-0.parquet"),
+            &[
+                (1, "9999-12-31 00:00:00"),
+                (2, "2024-01-01 12:00:00"),
+                (3, "0001-01-01 00:00:00"),
+            ],
+        );
+        write_delta_log(
+            dir.path(),
+            ID_TS_SCHEMA,
+            &[("part-0.parquet".to_string(), size)],
+        );
+
+        let rows = query(dir.path(), "SELECT id, ts FROM t ORDER BY id").await;
+        assert_batches_eq!(
+            [
+                "+----+----------------------+",
+                "| id | ts                   |",
+                "+----+----------------------+",
+                "| 1  | 9999-12-31T00:00:00Z |",
+                "| 2  | 2024-01-01T12:00:00Z |",
+                "| 3  | 0001-01-01T00:00:00Z |",
+                "+----+----------------------+",
+            ],
+            &rows
+        );
+
+        let rows = query(
+            dir.path(),
+            "SELECT id FROM t WHERE ts > TIMESTAMP '2100-01-01T00:00:00Z' ORDER BY id",
+        )
+        .await;
+        assert_batches_eq!(["+----+", "| id |", "+----+", "| 1  |", "+----+"], &rows);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_shallow_clone_reads_files_by_their_absolute_path() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let source = dir.path().join("source");
+        let clone = dir.path().join("clone");
+        std::fs::create_dir_all(&source).expect("source dir");
+        std::fs::create_dir_all(&clone).expect("clone dir");
+        let file = source.join("part-0.parquet");
+        let size = write_int96_file(
+            &file,
+            &[(1, "2024-01-01 00:00:00"), (2, "2024-01-02 00:00:00")],
+        );
+        let absolute = Url::from_file_path(&file).expect("file URL").to_string();
+        write_delta_log(&clone, ID_TS_SCHEMA, &[(absolute, size)]);
+
+        let rows = query(&clone, "SELECT id FROM t ORDER BY id").await;
+        assert_batches_eq!(
+            ["+----+", "| id |", "+----+", "| 1  |", "| 2  |", "+----+"],
+            &rows
+        );
+    }
+
+    #[test]
+    fn data_file_paths_resolve_against_the_table_root() {
+        let root = Url::parse("s3://bucket/tables/t/").expect("root");
+        let location = |path: &str| data_file_location(&root, path).map(|p| p.to_string());
+
+        assert_eq!(
+            location("part-0.parquet").expect("relative"),
+            "tables/t/part-0.parquet"
+        );
+        assert_eq!(
+            location("day=2024-01-01%2012%3A00%3A00/part-0.parquet").expect("encoded"),
+            "tables/t/day=2024-01-01 12:00:00/part-0.parquet"
+        );
+        assert_eq!(
+            location("s3://bucket/tables/source/part-0.parquet").expect("absolute"),
+            "tables/source/part-0.parquet"
+        );
+        assert_eq!(
+            location("s3a://bucket/tables/source/part-0.parquet").expect("Hadoop scheme name"),
+            "tables/source/part-0.parquet"
+        );
+        location("../source/part-0.parquet").expect_err("relative path above the root");
+        location("/tables/source/part-0.parquet").expect_err("path from the bucket root");
+        location("s3://other-bucket/tables/source/part-0.parquet").expect_err("other bucket");
+        location("gs://bucket/tables/source/part-0.parquet").expect_err("other store");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_scan_after_a_schema_change_refuses_the_changed_columns_and_reads_the_rest() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let table = dir.path();
+        let size = write_i32_file(
+            &table.join("part-0.parquet"),
+            &[
+                ("col-id", vec![Some(1), Some(2)]),
+                ("col-status", vec![Some(10), Some(20)]),
+                ("col-c", vec![Some(5), Some(6)]),
+            ],
+        );
+        let loaded = [
+            int_column("id", Some(("col-id", 1)), true),
+            int_column("status", Some(("col-status", 2)), true),
+            int_column("c", Some(("col-c", 3)), false),
+        ];
+        write_commit(
+            table,
+            0,
+            &[
+                protocol(2, 5),
+                table_metadata(&loaded, true),
+                add_file("part-0.parquet", size),
+            ],
+        );
+        let ctx = registered(table);
+        assert_batches_eq!(
+            [
+                "+----+--------+---+",
+                "| id | status | c |",
+                "+----+--------+---+",
+                "| 1  | 10     | 5 |",
+                "| 2  | 20     | 6 |",
+                "+----+--------+---+",
+            ],
+            &rows(&ctx, "SELECT id, status, c FROM t ORDER BY id").await
+        );
+
+        // `status` is dropped and added again, and a row is written under the new schema while the
+        // table stays registered.
+        let size = write_i32_file(
+            &table.join("part-1.parquet"),
+            &[
+                ("col-id", vec![Some(3)]),
+                ("col-c", vec![Some(7)]),
+                ("col-status-2", vec![Some(30)]),
+            ],
+        );
+        let latest = [
+            int_column("id", Some(("col-id", 1)), true),
+            int_column("c", Some(("col-c", 3)), false),
+            int_column("status", Some(("col-status-2", 4)), true),
+        ];
+        write_commit(
+            table,
+            1,
+            &[
+                table_metadata(&latest, true),
+                add_file("part-1.parquet", size),
+            ],
+        );
+
+        let error = refusal(&ctx, "SELECT id, status FROM t").await;
+        assert!(
+            error.contains(
+                "changed column 'status' after Spice loaded it: it was dropped and added again"
+            ),
+            "{error}"
+        );
+        assert_batches_eq!(
+            [
+                "+----+", "| id |", "+----+", "| 1  |", "| 2  |", "| 3  |", "+----+"
+            ],
+            &rows(&ctx, "SELECT id FROM t ORDER BY id").await
+        );
+
+        // `c` loses its NOT NULL. The planner reads `c IS NOT NULL` as `true` and leaves `c` out of
+        // the scan, so even a query that does not read `c` is refused.
+        let size = write_i32_file(
+            &table.join("part-2.parquet"),
+            &[
+                ("col-id", vec![Some(4)]),
+                ("col-c", vec![None]),
+                ("col-status-2", vec![Some(40)]),
+            ],
+        );
+        let relaxed = [
+            int_column("id", Some(("col-id", 1)), true),
+            int_column("c", Some(("col-c", 3)), true),
+            int_column("status", Some(("col-status-2", 4)), true),
+        ];
+        write_commit(
+            table,
+            2,
+            &[
+                table_metadata(&relaxed, true),
+                add_file("part-2.parquet", size),
+            ],
+        );
+        for sql in [
+            "SELECT id FROM t",
+            "SELECT count(*) FROM t WHERE c IS NOT NULL",
+        ] {
+            let error = refusal(&ctx, sql).await;
+            assert!(
+                error
+                    .contains("changed column 'c' after Spice loaded it: its NOT NULL was dropped"),
+                "{sql}: {error}"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_table_upgraded_to_column_mapping_keeps_reading() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let table = dir.path();
+        let size = write_i32_file(
+            &table.join("part-0.parquet"),
+            &[("id", vec![Some(1)]), ("v", vec![Some(10)])],
+        );
+        let plain = [int_column("id", None, true), int_column("v", None, true)];
+        write_commit(
+            table,
+            0,
+            &[
+                protocol(1, 2),
+                table_metadata(&plain, false),
+                add_file("part-0.parquet", size),
+            ],
+        );
+        let ctx = registered(table);
+
+        // The upgrade keeps each name as its physical name, so the old files still read.
+        let size = write_i32_file(
+            &table.join("part-1.parquet"),
+            &[("id", vec![Some(2)]), ("v", vec![Some(20)])],
+        );
+        let upgraded = [
+            int_column("id", Some(("id", 1)), true),
+            int_column("v", Some(("v", 2)), true),
+        ];
+        write_commit(
+            table,
+            1,
+            &[
+                protocol(2, 5),
+                table_metadata(&upgraded, true),
+                add_file("part-1.parquet", size),
+            ],
+        );
+        assert_batches_eq!(
+            [
+                "+----+----+",
+                "| id | v  |",
+                "+----+----+",
+                "| 1  | 10 |",
+                "| 2  | 20 |",
+                "+----+----+",
+            ],
+            &rows(&ctx, "SELECT id, v FROM t ORDER BY id").await
+        );
+
+        // `v` is then dropped and added again under the new mode, with a new physical name.
+        let size = write_i32_file(
+            &table.join("part-2.parquet"),
+            &[("id", vec![Some(3)]), ("col-v-2", vec![Some(30)])],
+        );
+        let added_again = [
+            int_column("id", Some(("id", 1)), true),
+            int_column("v", Some(("col-v-2", 3)), true),
+        ];
+        write_commit(
+            table,
+            2,
+            &[
+                table_metadata(&added_again, true),
+                add_file("part-2.parquet", size),
+            ],
+        );
+        let error = refusal(&ctx, "SELECT id, v FROM t").await;
+        assert!(
+            error.contains(
+                "changed column 'v' after Spice loaded it: the table's column mapping changed"
+            ),
+            "{error}"
+        );
+    }
+
+    /// Writes a table with one data file holding the `id`s 0 to 9 in two row groups of five rows,
+    /// and a deletion vector that deletes `deleted_rows` of that file.
+    fn write_table_with_deletion_vector(table: &Path, deleted_rows: &[u64]) {
+        write_table_with_deletion_vectors(table, &[Some(deleted_rows)]);
+    }
+
+    /// Writes a table with one data file `part-<i>.parquet` per entry of `files`, holding the
+    /// `id`s `10 * i` to `10 * i + 9` in two row groups of five rows. A file whose entry is `Some`
+    /// has a deletion vector that deletes those rows of the file.
+    fn write_table_with_deletion_vectors(table: &Path, files: &[Option<&[u64]>]) {
+        use datafusion::arrow::array::Int64Array;
+        use delta_kernel::actions::deletion_vector_writer::{
+            KernelDeletionVector, StreamingDeletionVectorWriter,
+        };
+        use parquet::arrow::ArrowWriter;
+
+        let schema = serde_json::json!({"type": "struct", "fields": [
+            {"name": "id", "type": "long", "nullable": true, "metadata": {}}
+        ]})
+        .to_string();
+        let mut actions = vec![
+            serde_json::json!({"protocol": {
+                "minReaderVersion": 3,
+                "minWriterVersion": 7,
+                "readerFeatures": ["deletionVectors"],
+                "writerFeatures": ["deletionVectors"]
+            }}),
+            serde_json::json!({"metaData": {
+                "id": "00000000-0000-0000-0000-000000000000",
+                "format": {"provider": "parquet", "options": {}},
+                "schemaString": schema,
+                "partitionColumns": [],
+                "configuration": {"delta.enableDeletionVectors": "true"},
+                "createdTime": 0
+            }}),
+        ];
+        for (i, deleted_rows) in (0_i64..).zip(files) {
+            let path = format!("part-{i}.parquet");
+            let file = table.join(&path);
+            let arrow_schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, true)]));
+            let batch = RecordBatch::try_new(
+                Arc::clone(&arrow_schema),
+                vec![Arc::new(Int64Array::from_iter_values(10 * i..10 * i + 10))],
+            )
+            .expect("batch");
+            let properties = WriterProperties::builder()
+                .set_max_row_group_row_count(Some(5))
+                .build();
+            let out = std::fs::File::create(&file).expect("create parquet file");
+            let mut writer =
+                ArrowWriter::try_new(out, arrow_schema, Some(properties)).expect("parquet writer");
+            writer.write(&batch).expect("write batch");
+            let metadata = writer.close().expect("close parquet file");
+            assert_eq!(metadata.num_row_groups(), 2, "the file has two row groups");
+            let size = std::fs::metadata(&file).expect("parquet file").len();
+
+            let stats = serde_json::json!({
+                "numRecords": 10,
+                "minValues": {"id": 10 * i},
+                "maxValues": {"id": 10 * i + 9},
+                "nullCount": {"id": 0}
+            });
+            let mut add = serde_json::json!({
+                "path": path,
+                "partitionValues": {},
+                "size": size,
+                "modificationTime": 0,
+                "dataChange": true,
+                "stats": stats.to_string()
+            });
+            if let Some(deleted_rows) = deleted_rows {
+                let dv_file = table.join(format!("deletion_vector-{i}.bin"));
+                let mut out = std::fs::File::create(&dv_file).expect("create deletion vector file");
+                let mut dv_writer = StreamingDeletionVectorWriter::new(&mut out);
+                let mut dv = KernelDeletionVector::new();
+                dv.add_deleted_row_indexes(deleted_rows.iter().copied());
+                let written = dv_writer
+                    .write_deletion_vector(dv)
+                    .expect("write deletion vector");
+                dv_writer.finalize().expect("finish deletion vector file");
+                add["deletionVector"] = serde_json::json!({
+                    "storageType": "p",
+                    "pathOrInlineDv": Url::from_file_path(&dv_file).expect("file URL").to_string(),
+                    "offset": written.offset,
+                    "sizeInBytes": written.size_in_bytes,
+                    "cardinality": written.cardinality
+                });
+            }
+            actions.push(serde_json::json!({ "add": add }));
+        }
+        write_commit(table, 0, &actions);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_deletion_vector_across_two_row_groups_returns_the_surviving_rows() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_table_with_deletion_vector(dir.path(), &[1, 3, 7]);
+        assert_batches_eq!(
+            [
+                "+----+", "| id |", "+----+", "| 0  |", "| 2  |", "| 4  |", "| 5  |", "| 6  |",
+                "| 8  |", "| 9  |", "+----+",
+            ],
+            &query(dir.path(), "SELECT id FROM t ORDER BY id").await
+        );
+        assert_batches_eq!(
+            ["+---+", "| n |", "+---+", "| 7 |", "+---+"],
+            &query(dir.path(), "SELECT count(*) AS n FROM t").await
+        );
+
+        // Every row of the first row group is deleted.
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_table_with_deletion_vector(dir.path(), &[0, 1, 2, 3, 4, 8]);
+        assert_batches_eq!(
+            [
+                "+----+", "| id |", "+----+", "| 5  |", "| 6  |", "| 7  |", "| 9  |", "+----+",
+            ],
+            &query(dir.path(), "SELECT id FROM t ORDER BY id").await
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn each_deletion_vector_deletes_rows_of_its_own_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_table_with_deletion_vectors(dir.path(), &[None, Some(&[1, 3, 7]), None, Some(&[0])]);
+        // The ids are 0 to 39 (sum 780), less 11, 13, 17 and 30.
+        assert_batches_eq!(
+            [
+                "+----+-----+",
+                "| n  | s   |",
+                "+----+-----+",
+                "| 36 | 709 |",
+                "+----+-----+",
+            ],
+            &query(dir.path(), "SELECT count(*) AS n, sum(id) AS s FROM t").await
+        );
+        // The file statistics skip files 0 and 1, so the scan metadata deselects their rows,
+        // including the row of the file 1 deletion vector.
+        assert_batches_eq!(
+            [
+                "+----+-----+",
+                "| n  | s   |",
+                "+----+-----+",
+                "| 19 | 560 |",
+                "+----+-----+",
+            ],
+            &query(
+                dir.path(),
+                "SELECT count(*) AS n, sum(id) AS s FROM t WHERE id >= 20"
+            )
+            .await
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_deletion_vector_that_deletes_a_row_past_the_end_of_its_file_refuses_the_scan() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_table_with_deletion_vector(dir.path(), &[9]);
+        assert_batches_eq!(
+            ["+---+", "| n |", "+---+", "| 9 |", "+---+"],
+            &query(dir.path(), "SELECT count(*) AS n FROM t").await
+        );
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_table_with_deletion_vector(dir.path(), &[9, 10]);
+        let error = refusal(&registered(dir.path()), "SELECT id FROM t").await;
+        assert!(
+            error.contains("Delta Lake table is corrupt: the deletion vector of data file '")
+                && error.contains("/part-0.parquet' deletes row 10, but the file has 10 rows."),
+            "{error}"
+        );
     }
 }
