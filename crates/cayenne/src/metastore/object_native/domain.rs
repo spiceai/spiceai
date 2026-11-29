@@ -176,6 +176,7 @@ impl Domain {
                 self.data_writes.set(false);
                 lease.release().await;
             }
+            self.forget_own_writer(lease);
             return true;
         }
         let writer = match &role {
@@ -278,6 +279,20 @@ impl Domain {
     /// Spicepod defines the dataset differently from its copy, so it must not
     /// write the copy, and the instance whose definition matches takes the
     /// lease over without waiting for it to lapse.
+    /// Stop naming this instance as the writer once it hands its lease back:
+    /// it no longer writes the copy, and no later renewal of a declined lease
+    /// refreshes the watch, so status would otherwise keep naming it.
+    fn forget_own_writer(&self, lease: &WriterLease) {
+        let own = lease.identity();
+        self.writer.send_if_modified(|current| {
+            let named = current.as_deref() == Some(&*own);
+            if named {
+                *current = None;
+            }
+            named
+        });
+    }
+
     pub(super) async fn decline_lease(&self) {
         let Some(lease) = &self.lease else {
             return;
@@ -291,6 +306,7 @@ impl Domain {
         }
         inner.data_writes.set(false);
         lease.release().await;
+        self.forget_own_writer(lease);
         if let Err(error) = inner.reload_committed().await {
             // The gate stays closed and the next writer's head fences this one,
             // so a reload that fails leaves nothing to write here.

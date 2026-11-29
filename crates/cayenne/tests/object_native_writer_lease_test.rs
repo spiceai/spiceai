@@ -203,6 +203,15 @@ impl Instance {
         Ok(())
     }
 
+    /// The writer this instance's status names for the dataset now.
+    fn named_writer(&self) -> Option<String> {
+        self.catalog
+            .as_any()
+            .downcast_ref::<ObjectNativeCatalog>()
+            .and_then(|catalog| catalog.writer_identity(TABLE))
+            .and_then(|watch| watch.borrow().as_deref().map(str::to_owned))
+    }
+
     /// Whether this instance writes the dataset now.
     fn writes_dataset(&self) -> bool {
         self.catalog
@@ -665,6 +674,37 @@ async fn an_instance_refused_its_copy_hands_back_a_lease_it_won_meanwhile() {
         .expect("C serves the copy");
     c.insert_once_writer(&c.data_url.clone(), 1, 10).await;
     assert_eq!(c.count_and_sum().await, expected(1..=10));
+}
+
+/// The writer an instance's status names stops being this instance once it is
+/// refused its copy and hands the writer lease back: it no longer writes the
+/// dataset, and no later renewal of the declined lease refreshes the name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_instance_refused_its_copy_stops_naming_itself_the_writer() {
+    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let a = Instance::start(&objects, "a", LEASE).await;
+    a.load_defined(Some(defined_at("shop", "db-a")))
+        .await
+        .expect("A creates the copy");
+    assert!(a.writes_dataset(), "A writes the copy it created");
+    assert_eq!(a.named_writer().as_deref(), Some("a"));
+
+    a.load_defined(Some(defined_at("store", "db-b")))
+        .await
+        .expect_err("another definition is refused");
+    assert!(
+        !a.writes_dataset(),
+        "A no longer writes a copy it does not serve"
+    );
+    let deadline = Instant::now() + LEASE * 2;
+    while Instant::now() < deadline {
+        assert_ne!(
+            a.named_writer().as_deref(),
+            Some("a"),
+            "A's status still names it the writer after it handed the lease back"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 /// A copy built with no definition (as by DDL) says nothing about its source,
