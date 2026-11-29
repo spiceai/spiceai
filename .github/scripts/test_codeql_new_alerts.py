@@ -862,7 +862,7 @@ class GateTest(unittest.TestCase):
                 self.run_gate(FakeGitHub(), **overrides)
 
     def test_main_records_a_verdict_only_on_a_pass(self):
-        args =["gate", "--repository", REPO, "--run-id", "1", "--queue-sha", QUEUE, "--base-sha", BASE,
+        args = ["gate", "--repository", REPO, "--run-id", "1", "--queue-sha", QUEUE, "--base-sha", BASE,
                 "--base-ref", "refs/heads/trunk"]
         for code, expected in ((gate.EXIT_PASS, "pass"), (gate.EXIT_BLOCKED, None), (gate.EXIT_UNDECIDED, None)):
             with self.subTest(code=code), tempfile.TemporaryDirectory() as tmp:
