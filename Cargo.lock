@@ -17646,6 +17646,7 @@ dependencies = [
  "aws-sdk-s3",
  "aws-sdk-sqs",
  "aws-sdk-sts",
+ "aws-smithy-http-client",
  "axum",
  "axum-extra",
  "azure_core 0.31.0",
