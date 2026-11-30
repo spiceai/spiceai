@@ -590,3 +590,7 @@ required-features = ["result-correctness-chdb"]
 [[bench]]
 name = "object_native_grouping"
 harness = false
+
+[[bench]]
+name = "object_native_follow_copy"
+harness = false

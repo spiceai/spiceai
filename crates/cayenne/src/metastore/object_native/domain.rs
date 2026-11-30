@@ -1575,25 +1575,7 @@ impl Inner {
         };
         match poll {
             Poll::Unchanged => {}
-            Poll::Records(entries) => {
-                if entries.is_empty() {
-                    return Ok(self.revision);
-                }
-                self.revision += 1;
-                // Applied to a copy, so the state published for reads holds
-                // either none of the batch or all of it.
-                let mut reader = DatasetStateReader::clone(&self.reader);
-                if let Err(error) = Self::apply_followed(
-                    &mut reader,
-                    &mut self.served_ahead,
-                    &mut self.shown,
-                    entries,
-                ) {
-                    self.reread = true;
-                    return Err(error);
-                }
-                self.reader = Arc::new(reader);
-            }
+            Poll::Records(entries) => self.follow_records(entries)?,
             Poll::Reopen => {
                 // The writer checkpointed past this replica's cursor and the
                 // records in between may be collected, or a batch failed to
@@ -1603,6 +1585,32 @@ impl Inner {
             }
         }
         Ok(self.revision)
+    }
+
+    /// Apply a batch of records followed from the writer and publish the
+    /// result. A batch that fails to apply leaves the log to be read again.
+    pub(super) fn follow_records(
+        &mut self,
+        entries: Vec<object_store_occ::headlog::RecordWithCommit>,
+    ) -> CatalogResult<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        self.revision += 1;
+        // Applied to a copy, so the state published for reads holds either
+        // none of the batch or all of it.
+        let mut reader = DatasetStateReader::clone(&self.reader);
+        if let Err(error) = Self::apply_followed(
+            &mut reader,
+            &mut self.served_ahead,
+            &mut self.shown,
+            entries,
+        ) {
+            self.reread = true;
+            return Err(error);
+        }
+        self.reader = Arc::new(reader);
+        Ok(())
     }
 
     /// Whether other processes append to this log under its writer's lease:

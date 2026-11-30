@@ -1,18 +1,35 @@
 // Copyright 2026 The Spice.ai OSS Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Benchmark access to the real buffer, without timing storage or growing pending records.
+//! Benchmark access to the real buffer and to the real copy-and-apply steps,
+//! without timing storage or growing pending records.
 
 use super::{Domain, NativeCatalogConfig};
 use crate::catalog::CatalogResult;
 use cayenne_metastore_actions::{Action, Kind, Record, proto};
 use object_store::{memory::InMemory, path::Path};
+use prost::Message;
 use std::sync::Arc;
 
 /// A native dataset log with one partitioned parent and its children.
 pub struct GroupingBench {
     domain: Domain,
     record: Record,
+    partitions: usize,
+}
+
+/// A step that copies the state published for reads, applies one record and
+/// publishes the result.
+#[derive(Clone, Copy, Debug)]
+pub enum CopyStep {
+    /// A replica follows one record from the writer (`Inner::follow_records`).
+    Follow,
+    /// The writer adopts one partition another executor registered
+    /// (`Inner::take_appended`).
+    Register,
+    /// The writer applies its own record while a read still holds the
+    /// published state (`Inner::apply_record`, as a commit applies it).
+    ApplyHeld,
 }
 
 impl GroupingBench {
@@ -84,7 +101,63 @@ impl GroupingBench {
                 super::position("source/events", "", Some(vec![1])),
             ],
         };
-        Ok(Self { domain, record })
+        Ok(Self {
+            domain,
+            record,
+            partitions,
+        })
+    }
+
+    /// Time one `step` through the real path, then restore the state outside
+    /// measurement so every sample does the same work on the same state.
+    /// # Errors
+    /// Returns a catalog error if the record does not apply.
+    pub async fn copy_step(&self, step: CopyStep) -> CatalogResult<std::time::Duration> {
+        let entry = |record: &Record| object_store_occ::headlog::RecordWithCommit {
+            commit: u64::MAX,
+            record: object_store_occ::headlog::Record {
+                payload: object_store_occ::headlog::Group {
+                    payloads: vec![record.encode_to_vec().into()],
+                }
+                .encode_to_vec()
+                .into(),
+                ..Default::default()
+            },
+        };
+        let register = Record {
+            actions: vec![Action::new(Kind::AddPartition(proto::AddPartition {
+                table_id: "parent".into(),
+                partition_id: format!("{:08}", self.partitions),
+                values: vec![self.partitions.to_string()],
+                ..Default::default()
+            }))],
+        };
+        let mut inner = self.domain.inner.take().await;
+        let published = Arc::clone(&inner.reader);
+        let (revision, floor) = (inner.revision, inner.since_floor.len());
+        let result = match step {
+            CopyStep::Follow => {
+                let entries = vec![entry(&self.record)];
+                let start = std::time::Instant::now();
+                inner.follow_records(entries).map(|()| start.elapsed())
+            }
+            CopyStep::Register => {
+                let entries = vec![entry(&register)];
+                let start = std::time::Instant::now();
+                inner.take_appended(entries).map(|()| start.elapsed())
+            }
+            CopyStep::ApplyHeld => {
+                let start = std::time::Instant::now();
+                inner
+                    .apply_record(&self.record, false)
+                    .map(|()| start.elapsed())
+                    .map_err(super::invalid)
+            }
+        };
+        inner.reader = published;
+        inner.revision = revision;
+        inner.since_floor.truncate(floor);
+        result
     }
 
     /// Buffer a fixed record through `Inner::buffer`. The caller enters a deferred scope.
