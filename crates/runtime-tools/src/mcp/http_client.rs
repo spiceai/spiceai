@@ -1110,17 +1110,22 @@ mod tests {
     /// Short `mcp_call_timeout` for the cancellation tests, which run on the real clock.
     const SHORT_CALL_TIMEOUT: McpCallTimeout = McpCallTimeout(Duration::from_secs(1));
 
-    /// Calls `hang` through the gateway path (`McpProxy::call_tool_once`, one round).
+    /// Calls `hang` through the gateway path (`McpProxy::call_tool_once`, one round), as a
+    /// caller that may call read-write tools.
     async fn call_hang_once(tool: &dyn SpiceModelTool) -> Result<CallToolResponse, String> {
-        let proxy = tool
-            .authorized_mcp_proxy()
+        read_write_request()
+            .scope(async move {
+                let proxy = tool
+                    .authorized_mcp_proxy()
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .expect("an MCP tool is an MCP proxy");
+                proxy
+                    .call_tool_once(CallToolRequestParams::new("hang"))
+                    .await
+                    .map_err(|e| e.to_string())
+            })
             .await
-            .map_err(|e| e.to_string())?
-            .expect("an MCP tool is an MCP proxy");
-        proxy
-            .call_tool_once(CallToolRequestParams::new("hang"))
-            .await
-            .map_err(|e| e.to_string())
     }
 
     /// regression test: a `tools/call` that timed out failed in Spice but kept running on the
@@ -1133,11 +1138,12 @@ mod tests {
             let catalog = connect_with_timeout(url, SHORT_CALL_TIMEOUT).await;
             let tool = catalog.get("hang").await.expect("tool 'hang' is listed");
 
-            let error = tokio::time::timeout(CALL_TIMEOUT, tool.call("{}"))
-                .await
-                .expect("the configured timeout ends the call")
-                .expect_err("a call that is never answered must fail")
-                .to_string();
+            let error =
+                tokio::time::timeout(CALL_TIMEOUT, read_write_request().scope(tool.call("{}")))
+                    .await
+                    .expect("the configured timeout ends the call")
+                    .expect_err("a call that is never answered must fail")
+                    .to_string();
             assert!(
                 error.contains("timeout"),
                 "model path (json_response={json_response}): unexpected error: {error}"
@@ -1180,7 +1186,11 @@ mod tests {
                 if gateway {
                     call_hang_once(tool.as_ref()).await.map(|_| ())
                 } else {
-                    tool.call("{}").await.map(|_| ()).map_err(|e| e.to_string())
+                    read_write_request()
+                        .scope(tool.call("{}"))
+                        .await
+                        .map(|_| ())
+                        .map_err(|e| e.to_string())
                 }
             });
             wait_until_received(&upstream.hang_received, "the tool call").await;
