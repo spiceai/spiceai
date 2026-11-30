@@ -1,0 +1,111 @@
+name: perf-object-native-queries
+duration: 175s
+tags: [long]
+description: >
+  Query latency with object-native Cayenne data (#16140), against the SQLite
+  metastore with local data: warm point lookups (P99.9) and the TPC-H SF1
+  query set, then the same after a restart, and after a restart that lost the
+  working directory, each with its time to ready and its first query timed
+  alone. Every answer is checked against PostgreSQL. A measurement, not a
+  gate: it sets no latency bounds.
+
+sources:
+  # The source and the oracle. Not MySQL, as the other perf scripts use:
+  # here the source only loads the accelerations, and the oracle answers the
+  # TPC-H set once per phase, which PostgreSQL does at SF1 in about a minute.
+  src: { kind: postgres }
+  # The state location of the flag-on-s3 arm, with S3 Standard's latency per
+  # method. For one fixed delay instead, use `slow-lake: { kind: rustfs,
+  # latency: 20ms }` here and `object-native-s3-latency` below.
+  s3-standard-lake: { kind: rustfs, latency: s3-standard }
+
+# Flag off (Cayenne `mode: file`, SQLite metastore, local data), flag on with
+# a local state location, and flag on with the state location in RustFS
+# behind S3 Standard's latency.
+variants:
+  flag-off: {}
+  flag-on-local: object-native
+  flag-on-s3: object-native-s3-standard
+
+# Acceleration settings from the customer scenarios' object-native configs:
+# `storage_profile: ebs` and the segment and footer caches (Juniper).
+# Results caching, on in those configs, is off here. Left out: the pod's CPU,
+# memory and query limits.
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: perf-object-native-queries
+  runtime:
+    params: { cayenne_segment_cache_mb: '2048', cayenne_footer_cache_mb: '256' }
+    # On by default; it would answer repeated queries from memory.
+    caching: { sql_results: { enabled: false } }
+  datasets:
+    - { from: 'postgres:region', name: region, params: '${sources.src.params}', acceleration: &cayenne { enabled: true, engine: cayenne, mode: file, storage_profile: ebs, refresh_check_interval: 1h } }
+    - { from: 'postgres:nation', name: nation, params: '${sources.src.params}', acceleration: *cayenne }
+    - { from: 'postgres:supplier', name: supplier, params: '${sources.src.params}', acceleration: *cayenne }
+    - { from: 'postgres:customer', name: customer, params: '${sources.src.params}', acceleration: *cayenne }
+    - { from: 'postgres:part', name: part, params: '${sources.src.params}', acceleration: *cayenne }
+    - { from: 'postgres:partsupp', name: partsupp, params: '${sources.src.params}', acceleration: *cayenne }
+    - { from: 'postgres:orders', name: orders, params: '${sources.src.params}', acceleration: *cayenne }
+    - { from: 'postgres:lineitem', name: lineitem, params: '${sources.src.params}', acceleration: *cayenne }
+
+defaults:
+  expect: { oracle: src }
+  compare-variants: false
+  query-timeout: 120s
+
+steps:
+  - dbgen: { scale: 1, into: [src] }
+  # For the oracle: without them PostgreSQL runs Q21's EXISTS subqueries as
+  # scans of `lineitem`, for over 17 minutes at SF1.
+  - source-exec:
+      src: |
+        CREATE INDEX lineitem_orderkey ON lineitem (l_orderkey);
+        CREATE INDEX orders_orderkey ON orders (o_orderkey);
+        ANALYZE;
+  - start: {}
+  # Non-vacuous: all of SF1 is there.
+  - query: SELECT (SELECT count(*) FROM orders) AS orders, (SELECT count(*) FROM lineitem) AS lineitem
+    expect: { rows: [['1500000', '6001215']] }
+
+  # Warm: each TPC-H query once, then the loads.
+  - corpus: ../../crates/test-framework/src/queries/tpch/q*.sql
+  - load: &lookups
+      queries:
+        - SELECT o_orderkey, o_totalprice, o_orderdate FROM orders WHERE o_orderkey = 1
+        - SELECT o_orderkey, o_totalprice, o_orderdate FROM orders WHERE o_orderkey = 600001
+        - SELECT o_orderkey, o_totalprice, o_orderdate FROM orders WHERE o_orderkey = 1200001
+        - SELECT o_orderkey, o_totalprice, o_orderdate FROM orders WHERE o_orderkey = 1800002
+        - SELECT o_orderkey, o_totalprice, o_orderdate FROM orders WHERE o_orderkey = 2400002
+        - SELECT o_orderkey, o_totalprice, o_orderdate FROM orders WHERE o_orderkey = 3000003
+        - SELECT o_orderkey, o_totalprice, o_orderdate FROM orders WHERE o_orderkey = 3600006
+        - SELECT o_orderkey, o_totalprice, o_orderdate FROM orders WHERE o_orderkey = 4200006
+        - SELECT o_orderkey, o_totalprice, o_orderdate FROM orders WHERE o_orderkey = 4800007
+        - SELECT o_orderkey, o_totalprice, o_orderdate FROM orders WHERE o_orderkey = 5999975
+      clients: 4
+      count: 12000
+  # P99 needs 1,000 answers, which TPC-H at SF1 is too slow for here: two
+  # passes give the count and the maximum.
+  - load: &tpch
+      corpus: ../../crates/test-framework/src/queries/tpch/q*.sql
+      clients: 2
+      count: 44
+
+  # After a restart: time to ready, the first query alone, then the same.
+  - restart: {}
+  - spice-exec: &first SELECT o_orderkey, o_totalprice FROM orders WHERE o_orderkey = 3000003
+    times: 1
+  - load: *lookups
+  - load: *tpch
+
+  # After a restart that lost the working directory: flag off loads every
+  # table from the source again, flag on serves them from the state location.
+  - stop: {}
+  - wipe-instance-dir: { keep: [state] }
+  - start: {}
+  - spice-exec: *first
+    times: 1
+  - query: SELECT (SELECT count(*) FROM orders) AS orders, (SELECT count(*) FROM lineitem) AS lineitem
+    expect: { rows: [['1500000', '6001215']] }
+  - load: *lookups
+  - load: *tpch
