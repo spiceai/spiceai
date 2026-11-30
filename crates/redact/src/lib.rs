@@ -15,7 +15,7 @@ limitations under the License.
 */
 
 //! Credential redaction for URLs, for component sources that hold one, and for
-//! messages that embed them.
+//! messages that embed them — including resolved secret values and S3 error bodies.
 //!
 //! A URL can carry a credential in three places: its userinfo
 //! (`https://user:password@host/...`), the values of secret-looking query keys
@@ -62,6 +62,69 @@ const SECRET_QUERY_KEY_ENDINGS: &[&str] = &[
 ];
 
 const REDACTED: &str = "***";
+
+/// Secrets shorter than this are only replaced where they stand alone (not
+/// inside a longer alphanumeric word), so a short password does not mangle the
+/// message. Values of this length or more are replaced wherever they appear.
+pub const MIN_UNBOUNDED_SECRET_LEN: usize = 4;
+
+/// Parameter names (punctuation stripped, lowercased) that hold credentials.
+/// `auth` is not in this list: its values name a method (`key`, `iam_role`),
+/// not a secret.
+const CREDENTIAL_PARAM_NAMES: &[&str] = &[
+    "key",
+    "secret",
+    "password",
+    "passwd",
+    "pwd",
+    "pass",
+    "token",
+    "sessiontoken",
+    "accesskey",
+    "secretkey",
+    "accesstoken",
+    "clientsecret",
+    "accountkey",
+    "sharedkey",
+    "sasstring",
+    "bearertoken",
+    "privatekey",
+    "connectionstring",
+    "serviceaccountkey",
+    "apikey",
+    "authorization",
+];
+
+/// Endings of parameter names that hold credentials (`mysql_password`,
+/// `odbc_connection_string`), compared the same way. `sort_key` does not match.
+const CREDENTIAL_PARAM_ENDINGS: &[&str] = &[
+    "password",
+    "passwd",
+    "secret",
+    "token",
+    "apikey",
+    "accesskey",
+    "secretkey",
+    "privatekey",
+    "accountkey",
+    "sharedkey",
+    "sasstring",
+    "connectionstring",
+    "credential",
+    "credentials",
+    "authorization",
+    "bearertoken",
+];
+
+/// AWS S3 error-body elements that echo credentials or the request they signed.
+/// Tag match is case-insensitive.
+const S3_ERROR_BODY_TAGS: &[&str] = &[
+    "AWSAccessKeyId",
+    "StringToSign",
+    "StringToSignBytes",
+    "CanonicalRequest",
+    "CanonicalRequestBytes",
+];
 
 fn is_scheme_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')
@@ -333,11 +396,16 @@ fn connector_prefix_len(from: &str) -> Option<usize> {
 }
 
 /// `message` with every URL in it redacted as [`redact_url_credentials`]
-/// would. For error messages, which connectors often build from a source URL.
-/// A URL in free text ends at whitespace or a quote, so a message that quotes a
-/// whole source redacts it with [`redact_source_credentials`] instead.
+/// would, and S3 error-body fields that echo credentials stripped. For error
+/// messages, which connectors often build from a source URL. A URL in free
+/// text ends at whitespace or a quote, so a message that quotes a whole source
+/// redacts it with [`redact_source_credentials`] instead.
 #[must_use]
 pub fn redact_message_credentials(message: &str) -> String {
+    redact_s3_error_body(&redact_embedded_urls(message))
+}
+
+fn redact_embedded_urls(message: &str) -> String {
     let mut out = String::with_capacity(message.len());
     let mut rest = message;
     let mut prev: Option<char> = None;
@@ -356,6 +424,148 @@ pub fn redact_message_credentials(message: &str) -> String {
         rest = &rest[c.len_utf8()..];
     }
     out
+}
+
+/// Whether `name` is a component parameter that holds a credential (`key`,
+/// `secret`, `password`, `connection_string`, `session_token`, …). Compared
+/// with case and punctuation removed. `auth` is not a credential: it names
+/// the method (`key`, `iam_role`). `region` and `endpoint` are not either.
+#[must_use]
+pub fn is_credential_param_name(name: &str) -> bool {
+    let key: String = name
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    CREDENTIAL_PARAM_NAMES.contains(&key.as_str())
+        || CREDENTIAL_PARAM_ENDINGS
+            .iter()
+            .any(|ending| key.ends_with(ending))
+}
+
+fn percent_decoded(value: &str) -> String {
+    percent_encoding::percent_decode_str(value)
+        .decode_utf8_lossy()
+        .into_owned()
+}
+
+/// The distinct secret strings in `values`, each as written and percent-decoded,
+/// longest first so a secret that contains another is replaced whole. Empty
+/// strings are dropped. Callers decide which values are secrets; this only
+/// prepares them for [`scrub_secret_values`].
+#[must_use]
+pub fn collect_secret_values<'a, I>(values: I) -> Vec<String>
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    let mut secrets = Vec::new();
+    for value in values {
+        push_secret_form(&mut secrets, value);
+        let decoded = percent_decoded(value);
+        if decoded != value {
+            push_secret_form(&mut secrets, &decoded);
+        }
+    }
+    secrets.sort_by_key(|secret| std::cmp::Reverse(secret.len()));
+    secrets
+}
+
+fn push_secret_form(secrets: &mut Vec<String>, value: &str) {
+    if value.is_empty() || secrets.iter().any(|existing| existing == value) {
+        return;
+    }
+    secrets.push(value.to_string());
+}
+
+/// `message` with every value from `secrets` replaced by `***`.
+///
+/// A secret of [`MIN_UNBOUNDED_SECRET_LEN`] bytes or more is replaced wherever
+/// it appears. A shorter secret is replaced only where it is not part of a
+/// longer alphanumeric word, so a two-character password does not mangle the
+/// message. Pass values collected by [`collect_secret_values`] or an ADBC
+/// connection's own secret list; longest-first order is required when one
+/// secret contains another.
+#[must_use]
+pub fn scrub_secret_values(message: &str, secrets: &[String]) -> String {
+    secrets.iter().fold(message.to_string(), |message, secret| {
+        if secret.len() >= MIN_UNBOUNDED_SECRET_LEN {
+            return message.replace(secret.as_str(), REDACTED);
+        }
+        let is_word = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
+        let mut out = String::with_capacity(message.len());
+        let mut last = 0;
+        for (start, _) in message.match_indices(secret.as_str()) {
+            if start < last {
+                continue;
+            }
+            let end = start + secret.len();
+            if is_word(message[..start].chars().next_back())
+                || is_word(message[end..].chars().next())
+            {
+                continue;
+            }
+            out.push_str(&message[last..start]);
+            out.push_str(REDACTED);
+            last = end;
+        }
+        out.push_str(&message[last..]);
+        out
+    })
+}
+
+/// `message` with URL credentials, S3 error-body credential fields, and every
+/// configured secret value removed. This is the function dataset and catalog
+/// errors go through before they reach the status API, logs, or task history.
+#[must_use]
+pub fn redact_error_message(message: &str, secrets: &[String]) -> String {
+    scrub_secret_values(&redact_message_credentials(message), secrets)
+}
+
+fn find_ignore_ascii_case(haystack: &str, needle: &str) -> Option<usize> {
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .position(|window| window.eq_ignore_ascii_case(needle.as_bytes()))
+}
+
+fn replace_xml_element(message: &str, tag: &str) -> String {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let mut out = String::with_capacity(message.len());
+    let mut rest = message;
+    loop {
+        let Some(start) = find_ignore_ascii_case(rest, &open) else {
+            out.push_str(rest);
+            break;
+        };
+        out.push_str(&rest[..start]);
+        out.push_str(&rest[start..start + open.len()]);
+        out.push_str(REDACTED);
+        let after_open = start + open.len();
+        match find_ignore_ascii_case(&rest[after_open..], &close) {
+            Some(relative) => {
+                let close_at = after_open + relative;
+                out.push_str(&rest[close_at..close_at + close.len()]);
+                rest = &rest[close_at + close.len()..];
+            }
+            None => break,
+        }
+    }
+    out
+}
+
+/// `message` with the contents of AWS S3 error-body elements that echo an
+/// access key or the signed request (`AWSAccessKeyId`, `StringToSign`,
+/// `CanonicalRequest`, and their `Bytes` variants) replaced with `***`.
+/// Tag names are matched case-insensitively. The rest of the body, including
+/// `<Code>` and `<Message>`, is kept so the error can still be classified.
+#[must_use]
+pub fn redact_s3_error_body(message: &str) -> String {
+    S3_ERROR_BODY_TAGS
+        .iter()
+        .fold(message.to_string(), |message, tag| {
+            replace_xml_element(&message, tag)
+        })
 }
 
 /// The URL [`redact_url_at`] found at the start of `rest`, `len` bytes long, without the
@@ -761,5 +971,88 @@ mod tests {
         ] {
             assert_eq!(redact_source_credentials(from), want, "{from:?}");
         }
+    }
+
+    #[test]
+    fn is_credential_param_name_covers_keys_and_not_auth_or_region() {
+        for name in [
+            "key",
+            "secret",
+            "password",
+            "session_token",
+            "connection_string",
+            "sas_string",
+            "service_account_key",
+            "api_key",
+        ] {
+            assert!(is_credential_param_name(name), "{name}");
+        }
+        for name in ["auth", "region", "endpoint", "file_format", "sort_key"] {
+            assert!(!is_credential_param_name(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn scrub_secret_values_replaces_four_or_more_and_short_standalone() {
+        let secrets = collect_secret_values(["AKIAMINREPRO0000TEST", "abc"]);
+        assert_eq!(
+            scrub_secret_values(
+                "InvalidAccessKeyId AKIAMINREPRO0000TEST and password abc inside abcd",
+                &secrets
+            ),
+            "InvalidAccessKeyId *** and password *** inside abcd"
+        );
+    }
+
+    #[test]
+    fn redact_s3_error_body_strips_access_key_and_signature_material() {
+        let body = concat!(
+            "Server returned non-2xx status code: 403 Forbidden: ",
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
+            "<Error><Code>InvalidAccessKeyId</Code>",
+            "<Message>The AWS Access Key Id you provided does not exist in our records.</Message>",
+            "<AWSAccessKeyId>AKIAMINREPRO0000TEST</AWSAccessKeyId>",
+            "<StringToSign>AWS4-HMAC-SHA256\n20260101</StringToSign>",
+            "<StringToSignBytes>41 57 53</StringToSignBytes>",
+            "<CanonicalRequest>GET\n/nation/</CanonicalRequest>",
+            "<CanonicalRequestBytes>47 45 54</CanonicalRequestBytes>",
+            "</Error>"
+        );
+        let redacted = redact_s3_error_body(body);
+        assert!(!redacted.contains("AKIAMINREPRO0000TEST"), "{redacted}");
+        assert!(!redacted.contains("AWS4-HMAC-SHA256"), "{redacted}");
+        assert!(!redacted.contains("GET\n/nation/"), "{redacted}");
+        assert!(
+            redacted.contains("<AWSAccessKeyId>***</AWSAccessKeyId>"),
+            "{redacted}"
+        );
+        assert!(
+            redacted.contains("<Code>InvalidAccessKeyId</Code>"),
+            "{redacted}"
+        );
+        assert!(
+            redacted.contains("does not exist in our records"),
+            "{redacted}"
+        );
+    }
+
+    #[test]
+    fn redact_error_message_scrubs_urls_xml_and_secret_values() {
+        let secrets = collect_secret_values(["AKIAMINREPRO0000TEST", "tok-secret-1"]);
+        let message = concat!(
+            "Cannot connect (https). GET https://alice:tok-secret-1@files.example.com/x ",
+            "Server returned non-2xx status code: 403 Forbidden: ",
+            "<Error><Code>InvalidAccessKeyId</Code>",
+            "<AWSAccessKeyId>AKIAMINREPRO0000TEST</AWSAccessKeyId></Error> ",
+            "echoed token tok-secret-1"
+        );
+        let redacted = redact_error_message(message, &secrets);
+        assert!(!redacted.contains("tok-secret-1"), "{redacted}");
+        assert!(!redacted.contains("AKIAMINREPRO0000TEST"), "{redacted}");
+        assert!(!redacted.contains("alice"), "{redacted}");
+        assert!(
+            redacted.contains("<AWSAccessKeyId>***</AWSAccessKeyId>"),
+            "{redacted}"
+        );
     }
 }

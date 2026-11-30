@@ -1034,20 +1034,20 @@ impl ListingTableConnector for HuggingFaceListing {
                 DataConnectorError::InsufficientPermissions {
                     dataconnector,
                     connector_component,
-                    source,
+                    source: self.params.redact_error_source(source),
                 }
             }
             object_store::Error::NotFound { source, .. } => {
                 DataConnectorError::UnableToGetReadProvider {
                     dataconnector,
                     connector_component,
-                    source,
+                    source: self.params.redact_error_source(source),
                 }
             }
             error => DataConnectorError::UnableToConnectInternal {
                 dataconnector,
                 connector_component,
-                source: error.into(),
+                source: self.params.redact_error_source(error.into()),
             },
         }
     }

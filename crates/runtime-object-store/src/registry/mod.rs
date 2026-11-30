@@ -508,7 +508,7 @@ impl SpiceObjectStoreRegistry {
             }
         }
 
-        Ok(Arc::new(s3_builder.build()?))
+        Ok(crate::builder::wrap_redacted(s3_builder.build()?, params))
     }
 
     /// Builds the store a URL table reads `target` through. Unless `allow_private` is set, it
@@ -603,7 +603,7 @@ impl SpiceObjectStoreRegistry {
             .with_http_connector(connector)
             .with_client_options(client_options);
 
-        Ok(Arc::new(builder.build()?))
+        Ok(crate::builder::wrap_redacted(builder.build()?, &params))
     }
 
     #[cfg(feature = "ftp")]

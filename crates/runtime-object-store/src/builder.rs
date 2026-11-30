@@ -200,22 +200,57 @@ pub fn build_azure_object_store<S: ::std::hash::BuildHasher>(
         .build()
         .map_err(|e| DataFusionError::ObjectStore(Box::new(e)))?;
 
-    Ok(Arc::new(RedactedErrors(azure_store)) as Arc<dyn ObjectStore>)
+    Ok(wrap_redacted(azure_store, params))
+}
+
+/// Wrap `store` so its errors have URL credentials, S3 error-body credential
+/// fields, and credential-named param values (`key`, `secret`, `sas_string`,
+/// …) replaced with `***`.
+pub(crate) fn wrap_redacted<S: ::std::hash::BuildHasher>(
+    store: impl ObjectStore,
+    params: &HashMap<String, String, S>,
+) -> Arc<dyn ObjectStore> {
+    Arc::new(RedactedErrors {
+        inner: store,
+        secrets: redact::collect_secret_values(
+            params
+                .iter()
+                .filter(|(key, _)| redact::is_credential_param_name(key))
+                .map(|(_, value)| value.as_str()),
+        ),
+    })
 }
 
 /// A store whose errors pass through credential redaction.
-#[derive(Debug)]
-struct RedactedErrors<T>(T);
+struct RedactedErrors<T> {
+    inner: T,
+    secrets: Vec<String>,
+}
+
+impl<T: std::fmt::Debug> std::fmt::Debug for RedactedErrors<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RedactedErrors")
+            .field("inner", &self.inner)
+            .field("secrets", &format_args!("{} redacted", self.secrets.len()))
+            .finish()
+    }
+}
+
+impl<T> RedactedErrors<T> {
+    fn redact(&self, error: object_store::Error) -> object_store::Error {
+        redact_error(error, &self.secrets)
+    }
+}
 
 /// The error with its source replaced by masked text when that text holds a credential.
 /// The kind and path stay; the original source goes, since it would print the credential again.
-fn redact_error(error: object_store::Error) -> object_store::Error {
+fn redact_error(error: object_store::Error, secrets: &[String]) -> object_store::Error {
     use object_store::Error;
 
     type Source = Box<dyn std::error::Error + Send + Sync + 'static>;
-    fn masked(source: Source) -> Source {
+    fn masked(source: Source, secrets: &[String]) -> Source {
         let text = source.to_string();
-        let redacted = redact::redact_message_credentials(&text);
+        let redacted = redact::redact_error_message(&text, secrets);
         if redacted == text {
             source
         } else {
@@ -226,34 +261,34 @@ fn redact_error(error: object_store::Error) -> object_store::Error {
     match error {
         Error::Generic { store, source } => Error::Generic {
             store,
-            source: masked(source),
+            source: masked(source, secrets),
         },
         Error::NotFound { path, source } => Error::NotFound {
             path,
-            source: masked(source),
+            source: masked(source, secrets),
         },
         Error::NotSupported { source } => Error::NotSupported {
-            source: masked(source),
+            source: masked(source, secrets),
         },
         Error::AlreadyExists { path, source } => Error::AlreadyExists {
             path,
-            source: masked(source),
+            source: masked(source, secrets),
         },
         Error::Precondition { path, source } => Error::Precondition {
             path,
-            source: masked(source),
+            source: masked(source, secrets),
         },
         Error::NotModified { path, source } => Error::NotModified {
             path,
-            source: masked(source),
+            source: masked(source, secrets),
         },
         Error::PermissionDenied { path, source } => Error::PermissionDenied {
             path,
-            source: masked(source),
+            source: masked(source, secrets),
         },
         Error::Unauthenticated { path, source } => Error::Unauthenticated {
             path,
-            source: masked(source),
+            source: masked(source, secrets),
         },
         other => other,
     }
@@ -261,7 +296,7 @@ fn redact_error(error: object_store::Error) -> object_store::Error {
 
 impl<T: ObjectStore> std::fmt::Display for RedactedErrors<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Display::fmt(&self.0, f)
+        std::fmt::Display::fmt(&self.inner, f)
     }
 }
 
@@ -274,10 +309,10 @@ impl<T: ObjectStore> ObjectStore for RedactedErrors<T> {
         payload: PutPayload,
         opts: PutOptions,
     ) -> object_store::Result<PutResult> {
-        self.0
+        self.inner
             .put_opts(location, payload, opts)
             .await
-            .map_err(redact_error)
+            .map_err(|error| self.redact(error))
     }
 
     async fn put_multipart_opts(
@@ -285,10 +320,10 @@ impl<T: ObjectStore> ObjectStore for RedactedErrors<T> {
         location: &Path,
         opts: PutMultipartOptions,
     ) -> object_store::Result<Box<dyn MultipartUpload>> {
-        self.0
+        self.inner
             .put_multipart_opts(location, opts)
             .await
-            .map_err(redact_error)
+            .map_err(|error| self.redact(error))
     }
 
     async fn get_opts(
@@ -296,10 +331,10 @@ impl<T: ObjectStore> ObjectStore for RedactedErrors<T> {
         location: &Path,
         options: GetOptions,
     ) -> object_store::Result<GetResult> {
-        self.0
+        self.inner
             .get_opts(location, options)
             .await
-            .map_err(redact_error)
+            .map_err(|error| self.redact(error))
     }
 
     async fn get_ranges(
@@ -307,24 +342,29 @@ impl<T: ObjectStore> ObjectStore for RedactedErrors<T> {
         location: &Path,
         ranges: &[Range<u64>],
     ) -> object_store::Result<Vec<Bytes>> {
-        self.0
+        self.inner
             .get_ranges(location, ranges)
             .await
-            .map_err(redact_error)
+            .map_err(|error| self.redact(error))
     }
 
     fn delete_stream(
         &self,
         locations: BoxStream<'static, object_store::Result<Path>>,
     ) -> BoxStream<'static, object_store::Result<Path>> {
-        self.0
+        let secrets = self.secrets.clone();
+        self.inner
             .delete_stream(locations)
-            .map_err(redact_error)
+            .map_err(move |error| redact_error(error, &secrets))
             .boxed()
     }
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-        self.0.list(prefix).map_err(redact_error).boxed()
+        let secrets = self.secrets.clone();
+        self.inner
+            .list(prefix)
+            .map_err(move |error| redact_error(error, &secrets))
+            .boxed()
     }
 
     fn list_with_offset(
@@ -332,17 +372,18 @@ impl<T: ObjectStore> ObjectStore for RedactedErrors<T> {
         prefix: Option<&Path>,
         offset: &Path,
     ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-        self.0
+        let secrets = self.secrets.clone();
+        self.inner
             .list_with_offset(prefix, offset)
-            .map_err(redact_error)
+            .map_err(move |error| redact_error(error, &secrets))
             .boxed()
     }
 
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
-        self.0
+        self.inner
             .list_with_delimiter(prefix)
             .await
-            .map_err(redact_error)
+            .map_err(|error| self.redact(error))
     }
 
     async fn copy_opts(
@@ -351,10 +392,10 @@ impl<T: ObjectStore> ObjectStore for RedactedErrors<T> {
         to: &Path,
         options: CopyOptions,
     ) -> object_store::Result<()> {
-        self.0
+        self.inner
             .copy_opts(from, to, options)
             .await
-            .map_err(redact_error)
+            .map_err(|error| self.redact(error))
     }
 
     async fn rename_opts(
@@ -363,10 +404,10 @@ impl<T: ObjectStore> ObjectStore for RedactedErrors<T> {
         to: &Path,
         options: RenameOptions,
     ) -> object_store::Result<()> {
-        self.0
+        self.inner
             .rename_opts(from, to, options)
             .await
-            .map_err(redact_error)
+            .map_err(|error| self.redact(error))
     }
 }
 
@@ -474,13 +515,11 @@ pub fn build_gcs_object_store<S: ::std::hash::BuildHasher>(
     builder = builder.with_retry(parse_retry_config(params)?);
     builder = builder.with_client_options(client_options);
 
-    let gcs_store = Arc::new(
-        builder
-            .build()
-            .map_err(|e| DataFusionError::ObjectStore(Box::new(e)))?,
-    );
+    let gcs_store = builder
+        .build()
+        .map_err(|e| DataFusionError::ObjectStore(Box::new(e)))?;
 
-    Ok(gcs_store as Arc<dyn ObjectStore>)
+    Ok(wrap_redacted(gcs_store, params))
 }
 
 /// Parse the common retry/backoff params that both Azure and GCS builders

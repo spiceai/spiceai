@@ -265,6 +265,7 @@ impl ListingTableConnector for GoogleCloudStorage {
                     };
                 }
 
+                let source = self.params.redact_error_source(source);
                 let has_service_account_path = self
                     .params
                     .get("service_account_path")
@@ -311,7 +312,7 @@ impl ListingTableConnector for GoogleCloudStorage {
             error => DataConnectorError::UnableToConnectInternal {
                 dataconnector: format!("{self}"),
                 connector_component: ConnectorComponent::from(dataset),
-                source: error.into(),
+                source: self.params.redact_error_source(error.into()),
             },
         }
     }
