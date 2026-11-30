@@ -1343,9 +1343,9 @@ mod tests {
         );
     }
 
-    /// A stream-attached index commits every write as it arrives, except inside a `Rebuild`
-    /// or `ReplaceAll` window: a startup replay that fails part-way must leave a file-backed index empty, so
-    /// the next startup still sees it needs a rebuild instead of trusting a partial one.
+    /// A stream-attached index does not commit the writes of a `Rebuild` window as they arrive:
+    /// a startup replay that fails part-way must leave a file-backed index empty, so the next
+    /// startup still sees it needs a rebuild instead of trusting a partial one.
     #[tokio::test]
     async fn a_failed_rebuild_of_a_stream_attached_index_commits_nothing() {
         let dir = tempfile::tempdir().expect("failed to create a temp dir");

@@ -665,12 +665,14 @@ impl RefreshTask {
             }
         }
         // A change the indexes could not take is not applied. Stop, as for a change the
-        // sink could not build: the source position stays before it, and a restart
-        // streams it again. Reading on would commit a later position past it.
+        // sink could not build: the source position stays before it. Reading on would
+        // commit a later position past it.
         if matches!(error, cdc::StreamError::Index(_)) {
+            let reason = error.to_string();
             return Err(DataFusionError::Execution(format!(
-                "Changes stream for {} stopped: {error}. The change is applied when spiced restarts; fix its cause first (for example a document the index refuses, or the embedding model), or remove the index from the dataset.",
-                context.dataset_name
+                "Changes stream for {} stopped: {}. No later change is applied until the dataset reloads or spiced restarts. If an index or embedding model refused the change, fix that index or model, or remove it from the dataset.",
+                context.dataset_name,
+                reason.trim_end_matches('.')
             )));
         }
         if handle_stream_error(error, context.dataset_name) != StreamErrorType::Transient {
