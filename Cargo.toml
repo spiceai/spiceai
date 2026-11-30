@@ -469,7 +469,7 @@ sysinfo = "0.38.4"
 system-adapter-protocol = { git = "https://github.com/spiceai/spicebench.git", rev = "8a90555dcb14e2bbbde8263d225f2c4e7ee547fc", features = ["client", "server"] }
 tantivy = "0.26.0"
 tempfile = "3"
-tiberius = { git = "https://github.com/spiceai/tiberius", rev = "9ae93c65222b51b0579945ffce5cba053cb23cca", default-features = false, features = [
+tiberius = { git = "https://github.com/spiceai/tiberius", rev = "bae9c2b045417e7b418deb4bd86a9beb6cac1f16", default-features = false, features = [
     "tds73",
     "rustls",
     "chrono",
