@@ -291,7 +291,7 @@ chrono = { path = "crates/chrono" }
 clap = { version = "4.5.60", features = ["derive", "env"] }
 crash-handler = "0.8"
 ctor = "1.0.13"
-clickhouse-rs = { git = "https://github.com/spiceai/clickhouse-rs.git", rev = "b7298e854d1633ccb4e42da860149c743fc65ddd", features = [
+clickhouse-rs = { git = "https://github.com/spiceai/clickhouse-rs.git", rev = "9637abb68a4b492f2a8a3d78301b5e97cddc3943", features = [
     "tokio_io",
     "tls",
 ] } # branch: async-await
