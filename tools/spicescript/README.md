@@ -638,9 +638,16 @@ so each run can write different rows:
 ```
 
 `stop-background` and `load` print the same percentiles, with their right
-answers per second. Each of these steps, when it passes, also writes every
+answers per second. A load's rate is over its window: from its start, with
+every client already connected, until its last answer, the queries in flight
+when it ends included. A background's is over the time from its start to its
+`stop-background`; with `every:` its loops are paced, so its rate is that pace
+(the line says `paced at one per …`), not what the runtime could serve. A
+`stop-background` whose loops never succeeded fails: it measured nothing.
+Each of these steps, when it passes, also writes every
 sample to `--results` (`timings`; for a load or a background, also
-`answers_per_s`, and for a load `by_query`), so the
+`answers_per_s`, for a load `by_query`, and for a paced background
+`paced_every_ms`), so the
 samples of several runs (`--runs-per-script`, or separate runs) can be pooled
 for a percentile no one run has the samples for. The steps set no bounds: the
 hosts that run them vary too much for a fixed one, so judging a number is left

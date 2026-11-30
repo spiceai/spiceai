@@ -194,8 +194,14 @@ pub(super) async fn run_load(
             typed: OnceLock::new(),
         });
     }
+    // Every client connects before the load starts, so no sample and no part
+    // of the load's time is connecting.
+    let target = instance.spiced_on(tier).flight_target();
+    let connections = futures::future::try_join_all((0..load.clients).map(|_| target.connect()))
+        .await
+        .context("a load client could not connect before the load started")?;
     let shared = Arc::new(Shared {
-        target: instance.spiced_on(tier).flight_target(),
+        target,
         queries: queries.into(),
         label: instance.label.clone(),
         start: Instant::now(),
@@ -207,8 +213,9 @@ pub(super) async fn run_load(
         issued: AtomicU64::new(0),
         halt: AtomicBool::new(false),
     });
-    let clients: Vec<_> = (0..load.clients)
-        .map(|_| tokio::spawn(client(Arc::clone(&shared))))
+    let clients: Vec<_> = connections
+        .into_iter()
+        .map(|connection| tokio::spawn(client(Arc::clone(&shared), connection)))
         .collect();
 
     // The faults run on the instance as the steps around the load see it,
@@ -248,6 +255,9 @@ pub(super) async fn run_load(
     for handle in clients {
         samples.extend(handle.await.context("a load client panicked")?);
     }
+    // The load's window: from its start, with every client connected, until
+    // its last answer, the queries in flight at the end included. Its rate
+    // is over this window.
     let ran = shared.start.elapsed();
     if let Some(error) = fault_error {
         return Err(error);
@@ -278,6 +288,7 @@ pub(super) async fn run_load(
         all,
         by_query,
         per_second: Some(per_second),
+        paced_every: None,
     });
     let shown = judge(load, &sqls, &samples, &faults, ran)?;
     Ok(breakdown
@@ -324,14 +335,15 @@ fn fault_applies(step: &Step, instance: &Instance) -> bool {
         && step.cluster.is_none_or(|c| c == clustered)
 }
 
-/// One client: queries until the load ends, on a connection of its own. The
+/// One client: queries until the load ends, on the connection it was given
+/// (opened before the load started). The
 /// connection is kept across errors, as an application's would be: its
 /// channel connects again by itself after the server goes away, while
 /// opening a new one per error would run the host out of ports under a
 /// long outage.
-async fn client(shared: Arc<Shared>) -> Vec<Sample> {
+async fn client(shared: Arc<Shared>, connection: FlightClient) -> Vec<Sample> {
     let mut samples = Vec::new();
-    let mut connection: Option<FlightClient> = None;
+    let mut connection = Some(connection);
     let mut reported_wrong = false;
     let count = u64::try_from(shared.queries.len()).unwrap_or(u64::MAX);
     while !shared.halt.load(Ordering::Relaxed) {

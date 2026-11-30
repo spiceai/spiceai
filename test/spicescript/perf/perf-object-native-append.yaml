@@ -87,9 +87,11 @@ steps:
     expect: { rows: [['0']] }
 
   # (a) Single-window appends, about 6,000 rows each, the windows tiling the
-  # key range once, with point lookups 100 times a second on the table they
-  # read from, each required to find its row: TPC-H uses the first eight of
-  # every 32 order keys, and every order has a first line.
+  # key range once. Point lookups 100 times a second measure query latency on
+  # the same runtime while it writes. They read `lineitem`, which stays the
+  # same, since `lineitem_w`'s rows change under the appends; each must find
+  # its row (TPC-H uses the first eight of every 32 order keys, and every
+  # order has a first line).
   - background:
       id: lookups-during-appends
       every: 10ms
