@@ -18,18 +18,23 @@ limitations under the License.
 //! as one build of Cayenne runs them: for comparing two builds, run alternately
 //! sample by sample.
 //!
-//! The table holds logs-like rows with an `attributes` and a `resource_attributes`
-//! JSON column. Uses only APIs every build with stored JSON key columns has, so
-//! the same file runs against an older build.
+//! The table holds logs-like rows with a `severity_text` column and an
+//! `attributes` and a `resource_attributes` JSON column. Uses only APIs every
+//! build with stored JSON key columns has, so the same file runs against an
+//! older build. Each mode prints the encoding trees of the columns of the files
+//! it writes (the load; a flush; a compaction's output).
 //!
 //! - `JSON_KEY_BENCH=queries` (the default): writes `JSON_KEY_ROWS` rows (default
-//!   4,194,304) in one append, uncompacted, then runs three queries
+//!   4,194,304) in one append (`JSON_KEY_LOAD=overwrite`: one overwrite, which
+//!   encodes as a compaction does), uncompacted, then runs four queries
 //!   `JSON_KEY_SAMPLES` times each (default 10,000), in a session with
-//!   `CayenneJsonKeyRewrite`: paths by status code, logs per pod, and the 99th
-//!   percentile duration. Reports P99, P99.9, max and min per query with the
-//!   sample count, a hash of each query's rows (exact aggregates for the
-//!   percentile, whose approximation may merge in any order), and whether the
-//!   plan reads answer columns.
+//!   `CayenneJsonKeyRewrite`: paths by status code, logs per pod, the 99th
+//!   percentile duration, and, reading no JSON column, the count of errors.
+//!   Reports P99, P99.9, max and min of each query's wall time and process CPU
+//!   time (every thread) with the sample count (`JSON_KEY_ONLY` runs only the
+//!   queries whose names start with it), a hash of
+//!   each query's rows (exact aggregates for the percentile, whose approximation
+//!   may merge in any order), and whether the plan reads answer columns.
 //! - `JSON_KEY_BENCH=writes`: `JSON_KEY_SAMPLES` (default 1,000) inline flushes
 //!   of 32,768 rows, each preceded by the inline appends it flushes, on tables
 //!   renewed every 100 flushes; then as many samples of four appends of 16,384
@@ -146,15 +151,27 @@ fn resource_attributes(rng: &mut Rng) -> String {
     )
 }
 
+/// A log record's severity: INFO 80%, WARN 12%, ERROR 6%, DEBUG 2%.
+fn severity(rng: &mut Rng) -> &'static str {
+    match rng.below(100) {
+        0..80 => "INFO",
+        80..92 => "WARN",
+        92..98 => "ERROR",
+        _ => "DEBUG",
+    }
+}
+
 fn table_schema() -> SchemaRef {
     Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int64, false),
+        Field::new("severity_text", DataType::Utf8, true),
         Field::new("attributes", DataType::Utf8, true),
         Field::new("resource_attributes", DataType::Utf8, true),
     ]))
 }
 
 fn logs_batch(rng: &mut Rng, start: i64, rows: usize) -> RecordBatch {
+    let severities: Vec<&str> = (0..rows).map(|_| severity(rng)).collect();
     let docs: Vec<String> = (0..rows).map(|_| attributes(rng)).collect();
     let resources: Vec<String> = (0..rows).map(|_| resource_attributes(rng)).collect();
     RecordBatch::try_new(
@@ -163,6 +180,7 @@ fn logs_batch(rng: &mut Rng, start: i64, rows: usize) -> RecordBatch {
             Arc::new(arrow::array::Int64Array::from_iter_values(
                 start..start + rows as i64,
             )),
+            Arc::new(StringArray::from(severities)),
             Arc::new(StringArray::from(docs)),
             Arc::new(StringArray::from(resources)),
         ],
@@ -208,10 +226,14 @@ async fn create_table(
 }
 
 async fn append(table: &Arc<CayenneTableProvider>, batches: Vec<RecordBatch>) {
+    write(table, batches, InsertOp::Append).await;
+}
+
+async fn write(table: &Arc<CayenneTableProvider>, batches: Vec<RecordBatch>, op: InsertOp) {
     let ctx = SessionContext::new();
     let input = MemorySourceConfig::try_new_exec(&[batches], table_schema(), None).expect("exec");
     let insert = table
-        .insert_into(&ctx.state(), input, InsertOp::Append)
+        .insert_into(&ctx.state(), input, op)
         .await
         .expect("insert plan");
     datafusion::physical_plan::collect(insert, ctx.task_ctx())
@@ -251,7 +273,7 @@ impl Turns {
     /// `<label>.ready` in `JSON_KEY_READY_DIR` and waits for
     /// `JSON_KEY_PROCESSES` of them, so no process measures while another still
     /// writes its table.
-    fn start(&mut self) {
+    fn start() {
         let (Ok(dir), Ok(processes)) = (
             std::env::var("JSON_KEY_READY_DIR"),
             std::env::var("JSON_KEY_PROCESSES"),
@@ -441,9 +463,127 @@ fn report_column_bytes(label: &str, dir: &Path) {
     }
 }
 
-/// The three logs queries: name, the SQL timed, and SQL whose rows both builds
-/// must return identically (the timed SQL itself where its answer is exact).
-const QUERIES: [(&str, &str, &str); 3] = [
+/// Every `.vortex` file under `dir`.
+fn vortex_files_under(dir: &Path) -> Vec<std::path::PathBuf> {
+    let mut files = Vec::new();
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        for entry in std::fs::read_dir(&dir).expect("list").flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                pending.push(path);
+            } else if path
+                .extension()
+                .is_some_and(|extension| extension == "vortex")
+            {
+                files.push(path);
+            }
+        }
+    }
+    files
+}
+
+/// The current files of `table`, whose listing names them by their local
+/// object-store paths (absolute paths without the leading `/`).
+async fn current_files(table: &Arc<CayenneTableProvider>) -> Vec<std::path::PathBuf> {
+    table
+        .list_snapshot_files_with_sizes(&table.current_snapshot_id())
+        .await
+        .expect("files")
+        .into_iter()
+        .map(|(path, _)| {
+            let path = path.strip_prefix("file://").unwrap_or(&path);
+            std::path::Path::new("/").join(path.trim_start_matches('/'))
+        })
+        .collect()
+}
+
+/// Per column of the Vortex `files`, each distinct encoding tree (of encodings
+/// only) their chunks have, with how many chunks have it.
+async fn column_encodings(
+    files: &[std::path::PathBuf],
+) -> std::collections::BTreeMap<String, std::collections::BTreeMap<String, usize>> {
+    use futures::StreamExt;
+    use vortex::VortexSessionDefault;
+    use vortex::file::OpenOptionsSessionExt;
+
+    let mut encodings: std::collections::BTreeMap<
+        String,
+        std::collections::BTreeMap<String, usize>,
+    > = std::collections::BTreeMap::new();
+    for path in files {
+        let session = vortex_session::VortexSession::default();
+        let file = session
+            .open_options()
+            .open_buffer(vortex::buffer::ByteBuffer::from(
+                tokio::fs::read(path).await.expect("read"),
+            ))
+            .expect("open");
+        let names: Vec<String> = file
+            .dtype()
+            .as_struct_fields()
+            .names()
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        let stream = file
+            .scan()
+            .expect("scan")
+            .into_array_stream()
+            .expect("stream");
+        futures::pin_mut!(stream);
+        while let Some(chunk) = stream.next().await {
+            for (name, array) in chunk.expect("chunk").named_children() {
+                if names.contains(&name) {
+                    let tree = array
+                        .display_tree_encodings_only()
+                        .to_string()
+                        .lines()
+                        .map(str::trim)
+                        .collect::<Vec<_>>()
+                        .join(" / ");
+                    *encodings.entry(name).or_default().entry(tree).or_default() += 1;
+                }
+            }
+        }
+    }
+    encodings
+}
+
+/// Prints the encoding trees of the columns of the Vortex `files`: every table
+/// column, and the stored key and answer columns, each kind of stored column
+/// once per distinct tree with how many columns' chunks have it.
+async fn report_column_encodings(label: &str, what: &str, files: &[std::path::PathBuf]) {
+    let encodings = column_encodings(files).await;
+    let mut stored: std::collections::BTreeMap<(bool, String), usize> =
+        std::collections::BTreeMap::new();
+    for (column, trees) in &encodings {
+        if column.starts_with("__cayenne_json_key:") {
+            let answer = column
+                .split(':')
+                .nth(2)
+                .is_some_and(|part| part.starts_with("json_"));
+            for (tree, chunks) in trees {
+                *stored.entry((answer, tree.clone())).or_default() += chunks;
+            }
+        } else {
+            for (tree, chunks) in trees {
+                println!("{label}: {what} encodings: {column}: {chunks} chunks: {tree}");
+            }
+        }
+    }
+    for ((answer, tree), chunks) in stored {
+        println!(
+            "{label}: {what} encodings: {} columns: {chunks} chunks: {tree}",
+            if answer { "answer" } else { "key text" }
+        );
+    }
+}
+
+/// The logs queries: name, the SQL timed, and SQL whose rows both builds must
+/// return identically (the timed SQL itself where its answer is exact). The
+/// last reads no JSON column.
+const QUERIES: [(&str, &str, &str); 4] = [
     (
         "status by path",
         "SELECT json_get_str(attributes, 'url.path') AS path, \
@@ -466,6 +606,11 @@ const QUERIES: [(&str, &str, &str); 3] = [
          (ORDER BY json_get_int(attributes, 'duration_ms')) AS p99 FROM t",
         "SELECT count(d), sum(d), min(d), max(d) FROM \
          (SELECT json_get_int(attributes, 'duration_ms') AS d FROM t)",
+    ),
+    (
+        "errors",
+        "SELECT count(*) AS c FROM t WHERE severity_text = 'ERROR'",
+        "SELECT count(*) AS c FROM t WHERE severity_text = 'ERROR'",
     ),
 ];
 
@@ -526,7 +671,13 @@ async fn queries(turns: &mut Turns) {
     )
     .await;
     // One write of every row, so the files are what the writer cuts them into,
-    // the same for both builds.
+    // the same for both builds: an append, encoded as a delta is, or with
+    // `JSON_KEY_LOAD=overwrite` an overwrite, encoded as a compaction's output.
+    let op = match std::env::var("JSON_KEY_LOAD").as_deref() {
+        Ok("overwrite") => InsertOp::Overwrite,
+        _ => InsertOp::Append,
+    };
+    println!("{label}: loads the table with {op:?}");
     let mut rng = Rng(20_261_128);
     let started = Instant::now();
     let mut batches = Vec::new();
@@ -536,7 +687,7 @@ async fn queries(turns: &mut Turns) {
         batches.push(logs_batch(&mut rng, generated as i64, chunk));
         generated += chunk;
     }
-    append(&table, batches).await;
+    write(&table, batches, op).await;
     table
         .drain_in_flight_maintenance()
         .await
@@ -552,6 +703,7 @@ async fn queries(turns: &mut Turns) {
         files.iter().map(|(_, size)| *size).sum::<u64>()
     );
     report_column_bytes(&label, dir.path());
+    report_column_encodings(&label, "loaded", &vortex_files_under(dir.path())).await;
 
     let ctx = session();
     ctx.register_table("t", Arc::clone(&table) as Arc<dyn TableProvider>)
@@ -597,12 +749,24 @@ async fn queries(turns: &mut Turns) {
         .iter()
         .map(|_| Vec::with_capacity(samples))
         .collect();
+    let mut cpu: Vec<Vec<Duration>> = QUERIES
+        .iter()
+        .map(|_| Vec::with_capacity(samples))
+        .collect();
     println!("{label}: load before: {}", load_average());
-    turns.start();
+    Turns::start();
+    // `JSON_KEY_ONLY` keeps the queries whose names start with it.
+    let only = std::env::var("JSON_KEY_ONLY").unwrap_or_default();
     for _ in 0..samples {
-        for (query, (_, timed, _)) in QUERIES.iter().enumerate() {
+        for (query, (name, timed, _)) in QUERIES.iter().enumerate() {
+            if !name.starts_with(only.as_str()) {
+                continue;
+            }
             turns.wait();
-            let started = Instant::now();
+            // Only this process runs while it holds the turn, so its CPU time over
+            // the query is the query's: planning, the scan's decoding, and the
+            // operators above it, on every thread.
+            let (started_cpu, started) = (process_cpu(), Instant::now());
             let batches = ctx
                 .sql(timed)
                 .await
@@ -611,13 +775,18 @@ async fn queries(turns: &mut Turns) {
                 .await
                 .expect("run");
             times[query].push(started.elapsed());
+            cpu[query].push(process_cpu().saturating_sub(started_cpu));
             turns.pass();
             black_box(batches);
         }
     }
     println!("{label}: load after: {}", load_average());
-    for ((name, _, _), times) in QUERIES.iter().zip(&mut times) {
-        report(&label, name, times);
+    for ((name, _, _), (times, cpu)) in QUERIES.iter().zip(times.iter_mut().zip(&mut cpu)) {
+        if times.is_empty() {
+            continue;
+        }
+        report(&label, &format!("{name} wall"), times);
+        report(&label, &format!("{name} process CPU"), cpu);
     }
 }
 
@@ -637,7 +806,7 @@ async fn writes(turns: &mut Turns) {
         batch
     };
     println!("{label}: load before: {}", load_average());
-    turns.start();
+    Turns::start();
 
     let (mut flush_wall, mut flush_cpu, mut flush_bytes) = (Vec::new(), Vec::new(), 0_u64);
     let mut table: Option<Arc<CayenneTableProvider>> = None;
@@ -708,6 +877,10 @@ async fn writes(turns: &mut Turns) {
             .map(|(_, size)| *size)
             .sum::<u64>();
         flush_bytes += after - before;
+        if sample == 0 {
+            // A new table's first flush: its files are the flush's.
+            report_column_encodings(&label, "inline flush", &current_files(table).await).await;
+        }
         turns.pass();
     }
     drop(table);
@@ -754,6 +927,9 @@ async fn writes(turns: &mut Turns) {
         );
         compacted_files += files.len();
         compacted_bytes += files.iter().map(|(_, size)| *size).sum::<u64>();
+        if sample == 0 {
+            report_column_encodings(&label, "compacted", &current_files(&table).await).await;
+        }
         drop(table);
         let _ = tokio::fs::remove_dir_all(&dir).await;
         turns.pass();

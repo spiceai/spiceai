@@ -80,6 +80,15 @@ pub mod __bench_clustering {
     pub use crate::provider::clustering::cluster_keys;
 }
 
+/// The write strategies Cayenne encodes its files with, re-exported for benchmarks only. Not a
+/// stable API.
+#[doc(hidden)]
+pub mod __bench_write_strategy {
+    pub use crate::provider::delta_encoding::{
+        AUTO_LIGHT_LEVEL, FULL_LEVEL, full_strategy_builder_for, write_strategy_for,
+    };
+}
+
 /// In-memory segment statistics pruning, re-exported for benchmarks only. Not a stable API.
 #[doc(hidden)]
 pub mod __bench_segment_pruning {
