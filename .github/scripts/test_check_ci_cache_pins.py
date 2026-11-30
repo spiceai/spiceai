@@ -367,7 +367,7 @@ class CheckCiCachePinsTest(unittest.TestCase):
         path.write_text(json.dumps(versions))
         result = self.run_check()
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-        self.assertIn("ducklake_bootstrap.txt pins duckdb 2.0.0, but test/duckdb_versions.json lists 9.9.9 last", result.stdout)
+        self.assertIn("ducklake_bootstrap.txt pins duckdb 2.0.1, but test/duckdb_versions.json lists 9.9.9 last", result.stdout)
 
 
 if __name__ == "__main__":

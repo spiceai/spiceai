@@ -521,11 +521,11 @@ mod tests {
             }
         }
         assert_eq!(
-            archive(VERSIONS_JSON, "2.0.0", Part::Cli, "osx-universal").expect("listed"),
+            archive(VERSIONS_JSON, "2.0.1", Part::Cli, "osx-universal").expect("listed"),
             Archive {
-                version: "2.0.0".into(),
+                version: "2.0.1".into(),
                 asset: "duckdb-cli-osx-universal.tar.gz".into(),
-                sha256: "8a8f67e7c7f7d1392fa63ba3971948391392fe2a25fca63e7008e33c50beb4c2".into(),
+                sha256: "9d6ea079e8c3b5698f559fc64e7e5e43dd21a51e8a618b29b18de4716299ca40".into(),
                 file: "duckdb".into(),
             }
         );
