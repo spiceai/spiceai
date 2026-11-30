@@ -77,6 +77,7 @@ mod api;
 mod background;
 mod checks;
 mod cluster;
+mod container_host;
 mod generators;
 mod load;
 mod query;
@@ -506,6 +507,10 @@ struct Instance {
     spicepod_yaml: String,
     /// The rendered spicepod, which `patch:` on a start changes.
     spicepod: Value,
+    /// The name and port host-network source containers reach `spiced` at,
+    /// when it is a name, which the spicepod the binary under test is served
+    /// lets in (see [`container_host`]).
+    container_host: Option<container_host::ContainerHost>,
     /// Where its bridged executors reach this machine (see
     /// [`crate::spiced::ContainerRun::bridge`]); every rendering of the
     /// spicepod names sources there.
@@ -589,6 +594,27 @@ struct BackgroundStats {
 impl Instance {
     fn sql(&self, text: &str) -> Result<String> {
         template::substitute_text(text, &self.context)
+    }
+
+    /// The spicepod `spiced` is given when it starts or its spicepod is
+    /// rewritten: the instance's, letting in the name host-network containers
+    /// post to it by. A release (`from:`, `--from`) is given the instance's as
+    /// it is, since the releases before the HTTP `Host` policy refuse a
+    /// spicepod that sets `runtime.allowed_hosts`.
+    fn served_spicepod_yaml(&self) -> Result<std::borrow::Cow<'_, str>> {
+        container_host::served(
+            &self.spicepod,
+            &self.spicepod_yaml,
+            self.served_container_host(),
+            self.spiced.extra_args(),
+        )
+    }
+
+    /// The container host the spicepod is served with: none on a release.
+    fn served_container_host(&self) -> Option<&container_host::ContainerHost> {
+        self.container_host
+            .as_ref()
+            .filter(|_| self.spiced.binary == self.target_binary)
     }
 
     /// The `spiced` a step reaches: the one its `on:` names, else the one its
@@ -1247,6 +1273,11 @@ async fn create_instances(
             } else {
                 loopback_ip
             };
+            let container_host = if script.sources.values().any(|s| s.host_network) {
+                container_host::ContainerHost::named(&host_from_container, http_port)
+            } else {
+                None
+            };
             let context = json!({
                 "sources": source_ctx,
                 "matrix": combo,
@@ -1454,6 +1485,7 @@ async fn create_instances(
                 executors,
                 spicepod_yaml,
                 spicepod,
+                container_host,
                 bridge,
                 namespaces,
                 broken: None,
@@ -1874,9 +1906,15 @@ fn when_matches(when: &Map<String, Value>, combo: &Map<String, Value>) -> bool {
 /// The value of a `--role` in `spiced` arguments, given as `--role <role>` or
 /// `--role=<role>`.
 fn role_arg(args: &[String]) -> Option<&str> {
+    arg_value(args, "--role")
+}
+
+/// The value of the first `flag` in `spiced` arguments, given as
+/// `<flag> <value>` or `<flag>=<value>`.
+fn arg_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
     args.iter()
         .enumerate()
-        .find_map(|(i, arg)| match arg.strip_prefix("--role") {
+        .find_map(|(i, arg)| match arg.strip_prefix(flag) {
             Some("") => args.get(i + 1).map(String::as_str),
             Some(value) => value.strip_prefix('='),
             None => None,

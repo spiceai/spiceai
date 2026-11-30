@@ -293,9 +293,22 @@ fn adopt_spicepod(
     );
     match tier {
         Tier::Upstream => {
-            instance.spicepod = yaml::from_str(&on_disk)
+            let mut spicepod: Value = yaml::from_str(&on_disk)
                 .with_context(|| format!("the spicepod `spice` wrote is not YAML: {on_disk}"))?;
-            instance.spicepod_yaml = on_disk;
+            // `spice` rewrote the spicepod `spiced` was served, which may let in
+            // the host-network containers' name; the instance's own does not,
+            // so that a later patch can serve it without that name again.
+            let forgot = instance.served_container_host().is_some_and(|host| {
+                let mut served = instance.spicepod.clone();
+                host.allow(&mut served, instance.spiced.extra_args())
+                    .is_some_and(|joined| host.forget(&mut spicepod, joined))
+            });
+            instance.spicepod_yaml = if forgot {
+                yaml::to_string(&spicepod)?
+            } else {
+                on_disk
+            };
+            instance.spicepod = spicepod;
         }
         Tier::Sidecar => {
             instance
