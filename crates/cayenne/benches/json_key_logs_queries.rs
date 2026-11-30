@@ -498,6 +498,21 @@ async fn current_files(table: &Arc<CayenneTableProvider>) -> Vec<std::path::Path
         .collect()
 }
 
+/// `line` of an encoding tree without its array lengths (`len=8192`), which
+/// differ from chunk to chunk where a column's blocks are split.
+fn without_lengths(line: &str) -> String {
+    match line.find(", len=") {
+        Some(at) => {
+            let rest = &line[at + ", len=".len()..];
+            let end = rest
+                .find(|c: char| !c.is_ascii_digit())
+                .unwrap_or(rest.len());
+            format!("{}{}", &line[..at], &rest[end..])
+        }
+        None => line.to_string(),
+    }
+}
+
 /// Per column of the Vortex `files`, each distinct encoding tree (of encodings
 /// only) their chunks have, with how many chunks have it.
 async fn column_encodings(
@@ -539,7 +554,7 @@ async fn column_encodings(
                         .display_tree_encodings_only()
                         .to_string()
                         .lines()
-                        .map(str::trim)
+                        .map(|line| without_lengths(line.trim()))
                         .collect::<Vec<_>>()
                         .join(" / ");
                     *encodings.entry(name).or_default().entry(tree).or_default() += 1;
