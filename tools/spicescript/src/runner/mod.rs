@@ -42,7 +42,7 @@ use serde_json::{Map, Value, json};
 use crate::{
     compare,
     script::{
-        Action, RunVariants, Script, SidecarSpec, Step, Tier, Timing, VariantSpec,
+        Action, ProxyFault, RunVariants, Script, SidecarSpec, Step, Tier, Timing, VariantSpec,
         matrix_combinations,
     },
     source::{self, Source},
@@ -322,6 +322,7 @@ fn schedule(script: &Script, steps: &[Step]) -> Schedule {
                     | Action::StopSource(_)
                     | Action::PauseSource(_)
                     | Action::UnpauseSource(_)
+                    | Action::ProxyFault { .. }
             )
         })
     {
@@ -662,6 +663,14 @@ impl Sources {
         self.state.insert(name.to_string(), target);
         Ok(())
     }
+
+    fn inject_fault(&self, name: &str, fault: ProxyFault) -> Result<()> {
+        ensure!(
+            self.get(name)?.inject_fault(fault),
+            "source '{name}' is not partitionable"
+        );
+        Ok(())
+    }
 }
 
 pub async fn run_script(script: &Script, options: &Options, slots: &Slots) -> Result<Report> {
@@ -939,7 +948,8 @@ async fn run_combination(
                 script.defaults.compare_to.as_deref(),
                 report,
                 run_label,
-            )?;
+            )
+            .await?;
         } else if options.targets.len() > 1 {
             // Variants may differ from one another, but each answers the same
             // on every binary.
@@ -951,7 +961,7 @@ async fn run_combination(
                     .push(instance);
             }
             for group in by_variant.values() {
-                compare_instances(&steps, group, None, report, run_label)?;
+                compare_instances(&steps, group, None, report, run_label).await?;
             }
         }
         // Every process of every instance at once.
@@ -1555,6 +1565,7 @@ fn is_source_step(action: &Action) -> bool {
             | Action::StopSource(_)
             | Action::PauseSource(_)
             | Action::UnpauseSource(_)
+            | Action::ProxyFault { .. }
             | Action::Sleep(_)
     )
 }
@@ -2041,7 +2052,7 @@ fn namespace(instance: &Instance, source: &str) -> Result<String> {
 }
 
 /// Every instance must have given the same final answer to every query.
-fn compare_instances(
+async fn compare_instances(
     steps: &[Step],
     instances: &[&Instance],
     compare_to: Option<&str>,
@@ -2073,7 +2084,9 @@ fn compare_instances(
         };
         let mut mismatches = String::new();
         for (label, answer) in rest {
-            if let Some(diff) = compare::compare(label, &q.sql, answer, base, q.expect_empty)? {
+            if let Some(diff) =
+                compare::compare_async(label, &q.sql, answer, base, q.expect_empty).await?
+            {
                 let _ = writeln!(mismatches, "{label} vs {base_label}: {diff}");
             }
         }
