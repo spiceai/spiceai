@@ -1,0 +1,172 @@
+version: v1
+kind: Spicepod
+name: postgres-cayenne[file]-adaptive-vnext-s3
+
+# postgres-cayenne[file]-adaptive-vnext with `runtime.state` on S3, so Cayenne's data files and
+# object-native metastore live there; every other setting matches that pod (see its comments).
+# It tracks correctness (the HTAP gates) and regressions on an object store: in CI the in-cluster
+# RustFS with no added latency. testoperator resolves `${env:GITHUB_RUN_ID}`, so each run has its
+# own prefix, which the HTAP workflow deletes. Local runs: tools/testoperator/README.md.
+
+postgres_connection_params: &postgres_params
+  pg_host: ${env:CHBENCH_PG_HOST}
+  pg_port: 5432
+  pg_db: chbench
+  pg_user: bench
+  pg_pass: bench
+  pg_sslmode: disable
+
+runtime:
+  adaptive_tuning: enabled
+  query:
+    cte_materialization: auto
+  flight:
+    ipc_compression: lz4_frame
+  caching:
+    sql_results:
+      enabled: false
+  task_history:
+    enabled: false
+  state:
+    location: s3://benchmarks/cayenne-vnext-state/${env:GITHUB_RUN_ID}/
+    params:
+      s3_endpoint: ${secrets:S3_ENDPOINT}
+      s3_region: us-east-1
+      s3_auth: key
+      s3_key: ${secrets:S3_KEY}
+      s3_secret: ${secrets:S3_SECRET}
+      s3_session_token: ${secrets:S3_SESSION_TOKEN}
+      allow_http: 'true'
+  params:
+    cayenne_vnext: enabled
+    cdc_prefetch_buffer: '16384'
+    cdc_max_coalesced_envelopes: '16384'
+    cdc_max_coalesced_bytes: '536870912' # 512 MB
+    cdc_max_coalesce_age_ms: '2000'
+    target_replication_lag: '5s'
+    target_freshness: '30s'
+    target_query_latency: '10s'
+    target_qph: '5000'
+
+datasets:
+
+  - from: postgres:warehouse
+    name: warehouse
+    params:
+      <<: *postgres_params
+      pg_replication_slot: spice_light
+      pg_replication_initial_snapshot: auto
+    acceleration: &cayenne_accel
+      enabled: true
+      engine: cayenne
+      mode: file
+      refresh_mode: changes
+      params: &cayenne_params
+        cayenne_cdc_mem_tier_shards: '4'
+
+  - from: postgres:district
+    name: district
+    params:
+      <<: *postgres_params
+      pg_replication_slot: spice_light
+      pg_replication_initial_snapshot: auto
+    acceleration: *cayenne_accel
+
+  - from: postgres:customer
+    name: customer
+    params:
+      <<: *postgres_params
+      pg_replication_slot: spice_light
+      pg_replication_initial_snapshot: auto
+    acceleration:
+      <<: *cayenne_accel
+      params:
+        <<: *cayenne_params
+        cayenne_cluster_by: c_w_id,c_state
+
+  - from: postgres:new_order
+    name: new_order
+    params:
+      <<: *postgres_params
+      pg_replication_slot: spice_new_order
+      pg_replication_initial_snapshot: auto
+    acceleration: *cayenne_accel
+
+  - from: postgres:oorder
+    name: oorder
+    params:
+      <<: *postgres_params
+      pg_replication_slot: spice_light
+      pg_replication_initial_snapshot: auto
+    acceleration:
+      <<: *cayenne_accel
+      params:
+        <<: *cayenne_params
+        cayenne_cluster_by: o_w_id,o_carrier_id
+
+  - from: postgres:order_line
+    name: order_line
+    params:
+      <<: *postgres_params
+      pg_replication_slot: spice_order_line
+      pg_replication_initial_snapshot: auto
+    acceleration:
+      <<: *cayenne_accel
+      params:
+        <<: *cayenne_params
+        cayenne_cluster_by: ol_w_id,ol_i_id
+      maintained_aggregates:
+        - group_by: [ol_number]
+          filter_sql: "ol_delivery_d > '2007-01-02 00:00:00.000000'"
+          aggregates:
+            - function: sum
+              column: ol_quantity
+            - function: sum
+              column: ol_amount
+            - function: avg
+              column: ol_quantity
+            - function: avg
+              column: ol_amount
+            - function: count
+        - group_by: []
+          filter_sql: "ol_delivery_d >= '1997-01-01 00:00:00' AND ol_delivery_d < '2030-01-01 00:00:00' AND ol_quantity BETWEEN 1 AND 100000"
+          aggregates:
+            - function: sum
+              column: ol_amount
+
+  - from: postgres:stock
+    name: stock
+    params:
+      <<: *postgres_params
+      pg_replication_slot: spice_stock
+      pg_replication_initial_snapshot: auto
+    acceleration: *cayenne_accel
+
+  - from: postgres:item
+    name: item
+    params:
+      <<: *postgres_params
+    acceleration: &cayenne_accel_full
+      enabled: true
+      engine: cayenne
+      mode: file
+      refresh_mode: full
+      params: *cayenne_params
+
+  - from: postgres:region
+    name: region
+    params:
+      <<: *postgres_params
+    acceleration: *cayenne_accel_full
+
+  - from: postgres:nation
+    name: nation
+    params:
+      <<: *postgres_params
+    acceleration: *cayenne_accel_full
+
+  - from: postgres:supplier
+    name: supplier
+    params:
+      <<: *postgres_params
+    acceleration: *cayenne_accel_full

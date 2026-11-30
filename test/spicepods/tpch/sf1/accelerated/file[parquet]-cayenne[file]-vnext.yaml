@@ -1,0 +1,50 @@
+version: v1
+kind: Spicepod
+name: file[parquet]-cayenne[file]-vnext
+
+# file[parquet]-cayenne[file] with `runtime.params.cayenne_vnext: enabled` and `runtime.state` on
+# S3, so Cayenne's data files and object-native metastore live there. It tracks correctness
+# (`--validate`) and regressions on an object store: in CI the in-cluster RustFS with no added
+# latency. testoperator resolves `${env:GITHUB_RUN_ID}`, so each run has its own prefix, which the
+# bench workflow deletes. Local runs: tools/testoperator/README.md.
+runtime:
+  params:
+    cayenne_vnext: enabled
+  state:
+    location: s3://benchmarks/cayenne-vnext-state/${env:GITHUB_RUN_ID}/
+    params:
+      s3_endpoint: ${secrets:S3_ENDPOINT}
+      s3_region: us-east-1
+      s3_auth: key
+      s3_key: ${secrets:S3_KEY}
+      s3_secret: ${secrets:S3_SECRET}
+      s3_session_token: ${secrets:S3_SESSION_TOKEN}
+      allow_http: 'true'
+datasets:
+  - from: file:data/customer.parquet
+    name: customer
+    acceleration: &acceleration
+      enabled: true
+      engine: cayenne
+      mode: file
+  - from: file:data/lineitem.parquet
+    name: lineitem
+    acceleration: *acceleration
+  - from: file:data/nation.parquet
+    name: nation
+    acceleration: *acceleration
+  - from: file:data/orders.parquet
+    name: orders
+    acceleration: *acceleration
+  - from: file:data/part.parquet
+    name: part
+    acceleration: *acceleration
+  - from: file:data/partsupp.parquet
+    name: partsupp
+    acceleration: *acceleration
+  - from: file:data/region.parquet
+    name: region
+    acceleration: *acceleration
+  - from: file:data/supplier.parquet
+    name: supplier
+    acceleration: *acceleration
