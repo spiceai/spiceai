@@ -270,7 +270,7 @@ impl Units {
         let units: Vec<Arc<UnitLease>> = self
             .live_units()
             .into_iter()
-            .filter(|unit| unit.balanced)
+            .filter(|unit| unit.balanced && !unit.declined())
             .collect();
         let held: Vec<(Arc<UnitLease>, String)> = units
             .iter()
@@ -597,7 +597,7 @@ impl UnitLease {
     /// How the member log at `prefix` opens: as the writer when this process
     /// holds the unit, at a generation above its head's.
     pub(super) async fn open_as(&self, prefix: &Path) -> CatalogResult<OpenAs> {
-        if self.units.upgrade().is_none_or(|units| units.closing()) {
+        if self.units.upgrade().is_none_or(|units| units.closing()) || self.declined() {
             return Ok(OpenAs::Replica);
         }
         let mut held = self.held.lock().await;
@@ -854,6 +854,9 @@ impl UnitLease {
     /// once all members are written at the generation this process holds:
     /// a consumer is never started for some of its datasets only.
     fn open_writes(&self, valid_until: Option<Instant>) {
+        if self.declined() {
+            return;
+        }
         for member in self.members() {
             if let Some(until) = valid_until {
                 member.data_writes.hold_until(until);
@@ -898,7 +901,7 @@ impl UnitLease {
     /// One renewal: see [`Self::keep_while_open`].
     pub(super) async fn keep(self: &Arc<Self>) {
         let mut held = self.held.lock().await;
-        if self.units.upgrade().is_none_or(|units| units.closing()) {
+        if self.units.upgrade().is_none_or(|units| units.closing()) || self.declined() {
             return;
         }
         let found = match self.find(&mut held, None).await {
@@ -912,6 +915,14 @@ impl UnitLease {
                 return;
             }
         };
+        // Declined while the request was in flight: hand back what it acquired
+        // rather than become the writer of a copy this instance does not serve.
+        if self.declined() {
+            if matches!(found, Found::Holder { .. }) {
+                self.decline_held(&mut held).await;
+            }
+            return;
+        }
         match found {
             Found::Standby { holder } => {
                 self.holder.lock().clone_from(&holder);
@@ -1054,6 +1065,67 @@ impl UnitLease {
     /// takes it over at once, or to whichever instance renews first.
     pub(super) async fn hand_over(&self, to: Option<&str>) {
         let mut held = self.held.lock().await;
+        self.hand_over_held(&mut held, to).await;
+    }
+
+    /// Whether a member's copy was refused this instance
+    /// ([`Domain::decline_lease`]): it then writes no member of the unit.
+    fn declined(&self) -> bool {
+        self.members().iter().any(|member| member.declined())
+    }
+
+    /// Stop writing the unit, because a member declined its lease, and hand
+    /// the lease back if this process holds it. A renewal in flight hands back
+    /// what it acquires itself ([`Self::keep`]), so this waits for none.
+    pub(super) async fn decline(self: &Arc<Self>) {
+        self.close_writes();
+        if self.shared {
+            tracing::warn!(
+                "{} is not written by this instance while one of its datasets is refused its copy, so none of its datasets ingests here; the instance whose Spicepod matches every copy writes them",
+                self.subject()
+            );
+        }
+        // A handoff this instance asked for would hand it a lease it no longer
+        // takes, and every other instance would wait for that lease to lapse.
+        let requested = self.units.upgrade().and_then(|units| {
+            let mut requested = units.requested.lock();
+            (requested.as_ref() == Some(&self.request))
+                .then(|| requested.take())
+                .flatten()
+        });
+        if let Some(request) = requested
+            && let Err(error) = self.store.delete(&request).await
+        {
+            tracing::debug!("Failed to withdraw handoff request {request}: {error}");
+        }
+        if let Ok(mut held) = self.held.try_lock() {
+            self.decline_held(&mut held).await;
+            return;
+        }
+        // Whatever holds the lease state now may have opened writes before
+        // the decline was set: close them, and hand back, once it is done.
+        let unit = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut held = unit.held.lock().await;
+            if unit.declined() {
+                unit.decline_held(&mut held).await;
+            }
+        });
+    }
+
+    /// Hand back the unit's lease, every member's own lease, and every member
+    /// this process writes, whatever generation the lease state is at: a
+    /// renewal that wrote members' own leases may have lost the unit lease.
+    async fn decline_held(&self, held: &mut Held) {
+        self.hand_over_held(held, None).await;
+        for member in self.members() {
+            member.hand_over(None).await;
+        }
+        self.release_member_leases(None).await;
+    }
+
+    /// [`Self::hand_over`], with the lease state already locked.
+    async fn hand_over_held(&self, held: &mut Held, to: Option<&str>) {
         if held.generation == 0 {
             return;
         }
