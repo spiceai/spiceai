@@ -1,5 +1,5 @@
 name: perf-object-native-cdc
-duration: 0s
+duration: 598s
 tags: [long]
 description: >
   CDC lag with object-native Cayenne data (#16140), against the SQLite
