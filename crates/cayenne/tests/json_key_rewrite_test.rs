@@ -237,6 +237,31 @@ const DURATIONS: [&str; 9] = [
 /// Flags: booleans, `null`, and strings `json_get_bool` parses or does not.
 const FLAGS: [&str; 5] = ["true", "false", "null", "\"true\"", "\"no\""];
 
+/// Values of other JSON types a string-valued key holds now and then: numbers,
+/// booleans, an object, an array, a numeric string. `json_get_str` answers them
+/// NULL, `json_as_text` with their text, and the typed functions each their own
+/// way, so a stored answer of the wrong function differs from the right one.
+const ODD_VALUES: [&str; 8] = [
+    "404",
+    "-7",
+    "1.5",
+    "true",
+    "false",
+    "{\"p\": \"/x\"}",
+    "[\"/x\", 1]",
+    "\"12\"",
+];
+
+/// A path as most logs spell it: one of [`PATHS`], and about one in twenty times
+/// one of [`ODD_VALUES`], so a file's head is still nearly all strings.
+fn http_path(rng: &mut Rng) -> &'static str {
+    if rng.below(20) == 0 {
+        rng.pick(&ODD_VALUES)
+    } else {
+        rng.pick(&PATHS)
+    }
+}
+
 /// An HTTP status code as most logs spell it: a plain integer, and about one in
 /// twelve times any of [`STATUSES`], so a file's head is nearly all integers and
 /// still holds every spelling `json_get_int` reads differently.
@@ -350,7 +375,7 @@ fn logs_document(rng: &mut Rng, profile: Profile) -> Option<String> {
         }
         _ if rng.below(7) == 0 => return document(rng),
         Profile::Http => [
-            format!("\"url.path\":{ws}{}", rng.pick(&PATHS)),
+            format!("\"url.path\":{ws}{}", http_path(rng)),
             format!("\"http.response.status_code\":{ws}{}", http_status(rng)),
             format!("\"duration\":{ws}{}", rng.pick(&DURATIONS)),
             format!("\"flag\":{ws}{}", http_flag(rng)),
@@ -364,8 +389,15 @@ fn logs_document(rng: &mut Rng, profile: Profile) -> Option<String> {
         .filter(|_| rng.below(4) != 0)
         .collect::<Vec<_>>(),
         Profile::K8s => vec![
-            format!("\"url.path\":{ws}{}", rng.pick(&PATHS)),
-            format!("\"k8s.pod.name\":{ws}\"pod-{}\"", rng.below(4)),
+            format!("\"url.path\":{ws}{}", http_path(rng)),
+            format!(
+                "\"k8s.pod.name\":{ws}{}",
+                if rng.below(20) == 0 {
+                    (*rng.pick(&ODD_VALUES)).to_string()
+                } else {
+                    format!("\"pod-{}\"", rng.below(4))
+                }
+            ),
             format!("\"http.response.status_code\":{ws}{}", rng.pick(&STATUSES)),
         ],
     };
