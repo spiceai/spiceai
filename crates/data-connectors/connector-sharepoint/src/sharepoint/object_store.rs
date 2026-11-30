@@ -1516,7 +1516,8 @@ mod tests {
         assert!(!is_empty_range(&GetRange::Suffix(8)));
     }
 
-    /// A response that declares its length in `Content-Length`.
+    /// A response whose body reports its exact length, so
+    /// `content_length()` returns it.
     fn response_with_body(len: usize) -> reqwest::Response {
         reqwest::Response::from(http::Response::new(vec![7u8; len]))
     }
@@ -1733,12 +1734,22 @@ mod tests {
 
         #[derive(Default)]
         struct DriveMockLog {
-            /// Request heads of `/content` requests, in arrival order.
+            /// Request heads of `GET …/content` requests, each answered with a
+            /// redirect, in arrival order.
+            redirects: std::sync::Mutex<Vec<String>>,
+            /// Request heads of download requests, in arrival order.
             content_requests: std::sync::Mutex<Vec<String>>,
             content_bytes_sent: AtomicUsize,
         }
 
         impl DriveMockLog {
+            fn content_redirects(&self) -> Vec<String> {
+                self.redirects
+                    .lock()
+                    .expect("mock log lock should not be poisoned")
+                    .clone()
+            }
+
             fn content_requests(&self) -> Vec<String> {
                 self.content_requests
                     .lock()
@@ -1781,90 +1792,114 @@ mod tests {
             (range.start < range.end).then_some(range)
         }
 
-        /// Serve one drive item: `GET …/content` returns its content and any
-        /// other request returns its metadata. Every response closes the
-        /// connection.
+        /// Serve one drive item the way Graph does: `GET …/content` answers
+        /// `302` to a download URL on another origin (a second port), which
+        /// serves the content, and any other request returns the item
+        /// metadata. Every response closes the connection.
         async fn start_drive_mock(item: MockDriveItem) -> (String, Arc<DriveMockLog>) {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            let graph = tokio::net::TcpListener::bind("127.0.0.1:0")
                 .await
                 .expect("bind mock");
-            let addr = listener.local_addr().expect("mock listener local_addr");
+            let download = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind mock download host");
+            let graph_addr = graph.local_addr().expect("mock listener local_addr");
+            let download_addr = download
+                .local_addr()
+                .expect("mock download listener local_addr");
             let item = Arc::new(item);
             let log = Arc::new(DriveMockLog::default());
-            let log_srv = Arc::clone(&log);
-            tokio::spawn(async move {
-                while let Ok((mut stream, _)) = listener.accept().await {
-                    let item = Arc::clone(&item);
-                    let log = Arc::clone(&log_srv);
-                    tokio::spawn(async move {
-                        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-                        let mut head = Vec::new();
-                        let mut buf = [0u8; 4096];
-                        while !head.windows(4).any(|w| w == b"\r\n\r\n") {
-                            match stream.read(&mut buf).await {
-                                Ok(0) | Err(_) => return,
-                                Ok(n) => head.extend_from_slice(&buf[..n]),
+            for listener in [graph, download] {
+                let item = Arc::clone(&item);
+                let log_srv = Arc::clone(&log);
+                tokio::spawn(async move {
+                    while let Ok((mut stream, _)) = listener.accept().await {
+                        let item = Arc::clone(&item);
+                        let log = Arc::clone(&log_srv);
+                        tokio::spawn(async move {
+                            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                            let mut head = Vec::new();
+                            let mut buf = [0u8; 4096];
+                            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                                match stream.read(&mut buf).await {
+                                    Ok(0) | Err(_) => return,
+                                    Ok(n) => head.extend_from_slice(&buf[..n]),
+                                }
                             }
-                        }
-                        let head = String::from_utf8_lossy(&head).into_owned();
-                        let is_content = head
-                            .split_whitespace()
-                            .nth(1)
-                            .is_some_and(|p| p.ends_with("/content"));
-                        let len = item.content.len();
-                        let (status, extra, body): (&str, String, &[u8]) = if !is_content {
-                            (
-                                "200 OK",
-                                "Content-Type: application/json\r\n".to_string(),
-                                item.item_json.as_bytes(),
-                            )
-                        } else if let Some(spec) =
-                            header_value(&head, "range").filter(|_| item.honour_range)
-                        {
-                            match mock_range(spec, len) {
-                                Some(w) => (
-                                    "206 Partial Content",
+                            let head = String::from_utf8_lossy(&head).into_owned();
+                            let path = head.split_whitespace().nth(1).unwrap_or_default();
+                            let is_content = path.starts_with(MOCK_DOWNLOAD_PATH);
+                            let len = item.content.len();
+                            let (status, extra, body): (&str, String, &[u8]) = if path
+                                .ends_with("/content")
+                            {
+                                log.redirects
+                                    .lock()
+                                    .expect("mock log lock should not be poisoned")
+                                    .push(head.clone());
+                                (
+                                    "302 Found",
                                     format!(
-                                        "Content-Range: bytes {}-{}/{len}\r\n",
-                                        w.start,
-                                        w.end - 1
+                                        "Location: http://{download_addr}{MOCK_DOWNLOAD_PATH}\r\n"
                                     ),
-                                    &item.content[w],
-                                ),
-                                None => (
-                                    "416 Range Not Satisfiable",
-                                    format!("Content-Range: bytes */{len}\r\n"),
                                     &[],
-                                ),
+                                )
+                            } else if !is_content {
+                                (
+                                    "200 OK",
+                                    "Content-Type: application/json\r\n".to_string(),
+                                    item.item_json.as_bytes(),
+                                )
+                            } else if let Some(spec) =
+                                header_value(&head, "range").filter(|_| item.honour_range)
+                            {
+                                match mock_range(spec, len) {
+                                    Some(w) => (
+                                        "206 Partial Content",
+                                        format!(
+                                            "Content-Range: bytes {}-{}/{len}\r\n",
+                                            w.start,
+                                            w.end - 1
+                                        ),
+                                        &item.content[w],
+                                    ),
+                                    None => (
+                                        "416 Range Not Satisfiable",
+                                        format!("Content-Range: bytes */{len}\r\n"),
+                                        &[],
+                                    ),
+                                }
+                            } else {
+                                ("200 OK", String::new(), &item.content[..])
+                            };
+                            let length = if is_content && !item.declare_length {
+                                String::new()
+                            } else {
+                                format!("Content-Length: {}\r\n", body.len())
+                            };
+                            if is_content {
+                                log.content_bytes_sent
+                                    .fetch_add(body.len(), Ordering::SeqCst);
+                                log.content_requests
+                                    .lock()
+                                    .expect("mock log lock should not be poisoned")
+                                    .push(head.clone());
                             }
-                        } else {
-                            ("200 OK", String::new(), &item.content[..])
-                        };
-                        let length = if is_content && !item.declare_length {
-                            String::new()
-                        } else {
-                            format!("Content-Length: {}\r\n", body.len())
-                        };
-                        if is_content {
-                            log.content_bytes_sent
-                                .fetch_add(body.len(), Ordering::SeqCst);
-                            log.content_requests
-                                .lock()
-                                .expect("mock log lock should not be poisoned")
-                                .push(head.clone());
-                        }
-                        let mut resp = format!(
-                            "HTTP/1.1 {status}\r\n{extra}{length}Connection: close\r\n\r\n"
-                        )
-                        .into_bytes();
-                        resp.extend_from_slice(body);
-                        let _ = stream.write_all(&resp).await;
-                        let _ = stream.shutdown().await;
-                    });
-                }
-            });
-            (format!("http://{addr}"), log)
+                            let mut resp = format!(
+                                "HTTP/1.1 {status}\r\n{extra}{length}Connection: close\r\n\r\n"
+                            )
+                            .into_bytes();
+                            resp.extend_from_slice(body);
+                            let _ = stream.write_all(&resp).await;
+                            let _ = stream.shutdown().await;
+                        });
+                    }
+                });
+            }
+            (format!("http://{graph_addr}"), log)
         }
+
+        const MOCK_DOWNLOAD_PATH: &str = "/download/data.bin";
 
         const ITEM_LEN: u64 = 4 * 1024 * 1024;
 
@@ -2142,9 +2177,19 @@ mod tests {
                 let bytes = result.bytes().await.expect("suffix bytes should collect");
                 assert_eq!(bytes.as_ref(), expected.as_slice());
 
+                // The download host is another origin: the `Range` header
+                // survives the redirect and the Graph token does not.
+                let redirects = log.content_redirects();
+                assert_eq!(redirects.len(), 1);
+                assert_eq!(header_value(&redirects[0], "range"), Some("bytes=-8"));
+                assert_eq!(
+                    header_value(&redirects[0], "authorization"),
+                    Some("Bearer unused-test-token")
+                );
                 let requests = log.content_requests();
                 assert_eq!(requests.len(), 1);
                 assert_eq!(header_value(&requests[0], "range"), Some("bytes=-8"));
+                assert_eq!(header_value(&requests[0], "authorization"), None);
                 assert!(
                     log.content_bytes_sent() <= 4096,
                     "transferred {} content bytes for an 8-byte read",
@@ -2232,10 +2277,12 @@ mod tests {
                     .await
                     .expect_err("a read over max_get_bytes should fail");
                 assert_max_get_error(&err);
-                assert!(
-                    log.content_requests().is_empty(),
-                    "content should not be fetched when HEAD reports a size over the limit"
+                assert_eq!(
+                    log.content_redirects(),
+                    Vec::<String>::new(),
+                    "content should not be requested when HEAD reports a size over the limit"
                 );
+                assert_eq!(log.content_requests(), Vec::<String>::new());
             });
         }
 

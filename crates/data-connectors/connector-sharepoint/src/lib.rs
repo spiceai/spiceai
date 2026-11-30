@@ -738,7 +738,7 @@ static PARAMETERS: LazyLock<Vec<ParameterSpec>> = LazyLock::new(|| {
         ParameterSpec::component("max_put_bytes")
             .description("Hard cap (in bytes) on the size of a single put/multipart upload. Writes above this limit are rejected rather than silently buffered. Default: 1 GiB."),
         ParameterSpec::component("max_get_bytes")
-            .description("Hard cap (in bytes) on the response body a single read may buffer in memory. Reads above this limit are rejected. Default: 2 GiB."),
+            .description("Hard cap (in bytes) on the response body a single read of a `sharepoint://` dataset may buffer in memory. Reads above this limit are rejected. Default: 2 GiB."),
     ];
     params.extend_from_slice(LISTING_TABLE_PARAMETERS);
     params
