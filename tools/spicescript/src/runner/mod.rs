@@ -567,6 +567,9 @@ struct Instance {
     cache_dir: PathBuf,
     /// Work running in the background, by id, until a `stop-background`.
     background: BTreeMap<String, Background>,
+    /// The iteration latencies of each background stopped so far, by id, for
+    /// a `lag` sampler to show beside its lags the writer that stamped them.
+    stopped_background: BTreeMap<String, Vec<Duration>>,
     /// `/metrics` scrapes taken by `mark-metrics`, by id.
     metric_marks: BTreeMap<String, String>,
     /// Files recorded by `mark-files`, by id.
@@ -616,6 +619,8 @@ struct Background {
     stop: Arc<std::sync::atomic::AtomicBool>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
     stats: Arc<parking_lot::Mutex<BackgroundStats>>,
+    /// What a `lag` sampler has seen.
+    lag: Option<Arc<background::LagSampler>>,
     started: Instant,
     /// `every:`: each loop runs at most once per this long, so its rate is
     /// set by the script rather than measured.
@@ -1510,6 +1515,7 @@ async fn create_instances(
                 context: context_for_steps,
                 spice_cli: options.spice_cli.clone(),
                 background: BTreeMap::new(),
+                stopped_background: BTreeMap::new(),
                 cache_dir: options.work_dir.join("cache"),
                 corpus_started: BTreeMap::new(),
                 sidecar,

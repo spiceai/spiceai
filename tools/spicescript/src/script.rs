@@ -629,6 +629,13 @@ pub enum Action {
         id: String,
         /// Failures matching one of these do not fail the step.
         allow: Vec<regex::Regex>,
+        /// For a `lag` sampler: a source and a query answering the number of
+        /// changed rows it must have sampled.
+        expect_samples: Option<(String, String)>,
+        /// For a `lag` sampler: the background, stopped before it, that wrote
+        /// the stamped rows, whose iteration latencies bound how far each
+        /// stamp precedes its commit.
+        writer: Option<String>,
     },
     /// Runs the `spice` CLI against the instance's runtime, in the instance's
     /// directory, with `input` on its standard input.
@@ -924,6 +931,11 @@ pub enum BackgroundWork {
         source: String,
         sql: String,
     },
+    /// A query through `/v1/sql` that samples how long changes take to become
+    /// visible: each answer row is a change, `stamp_us` the host time in
+    /// microseconds its writer stamped it with, and `${since}` the greatest
+    /// stamp seen so far.
+    Lag(String),
 }
 
 impl BackgroundWork {
@@ -931,6 +943,7 @@ impl BackgroundWork {
         match self {
             Self::Query(sql) => format!("query {sql}"),
             Self::SourceExec { source, sql } => format!("source-exec {source}: {sql}"),
+            Self::Lag(sql) => format!("lag {sql}"),
         }
     }
 }
@@ -1340,6 +1353,8 @@ impl Script {
             );
         }
         let mut ids = std::collections::BTreeSet::new();
+        // Each background's id, and whether it is a `lag` sampler.
+        let mut backgrounds = std::collections::BTreeMap::new();
         // A load's faults are steps too, checked as the steps around them.
         let nested: Vec<&Step> = script
             .steps
@@ -1369,6 +1384,30 @@ impl Script {
                             step.index
                         );
                     }
+                }
+            }
+            if let Action::Background(b) = &step.action {
+                backgrounds.insert(b.id.clone(), matches!(b.work, BackgroundWork::Lag(_)));
+            }
+            if let Action::StopBackground {
+                id,
+                expect_samples,
+                writer,
+                ..
+            } = &step.action
+                && (expect_samples.is_some() || writer.is_some())
+            {
+                ensure!(
+                    backgrounds.get(id) == Some(&true),
+                    "step {}: `expect-samples` and `writer` apply to a `lag` background, and no earlier `lag` background has the id '{id}'",
+                    step.index
+                );
+                if let Some(writer) = writer {
+                    ensure!(
+                        backgrounds.contains_key(writer),
+                        "step {}: `writer: {writer}` names no earlier background",
+                        step.index
+                    );
                 }
             }
             if let Action::Query(q) = &step.action {
@@ -2369,16 +2408,24 @@ fn parse_step(index: usize, step: Value, base: &Path) -> Result<Step> {
             let id = inner.string("id")?.context("`background` needs an `id`")?;
             let query = inner.string("query")?;
             let source_exec = inner.take("source-exec");
-            let work = match (query, source_exec) {
-                (Some(sql), None) => BackgroundWork::Query(sql),
-                (None, Some(Value::Object(m))) => {
+            let lag = inner.string("lag")?;
+            let work = match (query, source_exec, lag) {
+                (Some(sql), None, None) => BackgroundWork::Query(sql),
+                (None, Some(Value::Object(m)), None) => {
                     let (source, sql) = single_entry(m, "`source-exec` takes exactly one source")?;
                     let Value::String(sql) = sql else {
                         bail!("background `source-exec` SQL must be a string");
                     };
                     BackgroundWork::SourceExec { source, sql }
                 }
-                _ => bail!("`background` needs one of `query` or `source-exec`"),
+                (None, None, Some(sql)) => {
+                    ensure!(
+                        sql.contains("${since}"),
+                        "background `lag` must filter on `${{since}}`, the greatest stamp seen so far, or every poll reads every change again"
+                    );
+                    BackgroundWork::Lag(sql)
+                }
+                _ => bail!("`background` needs one of `query`, `source-exec` or `lag`"),
             };
             let concurrency = inner
                 .parse("concurrency", "`concurrency` must be a number")?
@@ -2405,6 +2452,12 @@ fn parse_step(index: usize, step: Value, base: &Path) -> Result<Step> {
                 expect.is_none() || matches!(work, BackgroundWork::Query(_)),
                 "background `expect` applies to a `query`"
             );
+            if matches!(work, BackgroundWork::Lag(_)) {
+                ensure!(
+                    concurrency == 1 && every.is_some(),
+                    "background `lag` polls from one loop, so it needs `every` and a `concurrency` of 1"
+                );
+            }
             inner.finish()?;
             Action::Background(BackgroundStep {
                 id,
@@ -2415,20 +2468,47 @@ fn parse_step(index: usize, step: Value, base: &Path) -> Result<Step> {
             })
         }
         "stop-background" => {
-            let (id, allow) = match arg {
-                Value::String(id) => (id, Vec::new()),
+            let (id, allow, expect_samples, writer) = match arg {
+                Value::String(id) => (id, Vec::new(), None, None),
                 Value::Object(m) => {
                     let mut inner = Opts(m);
                     let id = inner
                         .string("id")?
                         .context("`stop-background` needs an `id`")?;
                     let allow = one_or_many(inner.take("allow"), "allow", "a pattern or a list")?;
+                    let expect_samples = match inner.take("expect-samples") {
+                        None => None,
+                        Some(Value::Object(m)) => {
+                            let (source, sql) = single_entry(
+                                m,
+                                "`expect-samples` takes exactly one source and its query",
+                            )?;
+                            let Value::String(sql) = sql else {
+                                bail!("`expect-samples` takes a source and its query, as a string");
+                            };
+                            Some((source, sql))
+                        }
+                        Some(_) => {
+                            bail!("`expect-samples` takes a mapping of one source to its query")
+                        }
+                    };
+                    let writer = inner.string("writer")?;
                     inner.finish()?;
-                    (id, compile_patterns("allow", &allow)?)
+                    (
+                        id,
+                        compile_patterns("allow", &allow)?,
+                        expect_samples,
+                        writer,
+                    )
                 }
                 _ => bail!("`stop-background` takes an id"),
             };
-            Action::StopBackground { id, allow }
+            Action::StopBackground {
+                id,
+                allow,
+                expect_samples,
+                writer,
+            }
         }
         "http" => {
             let mut inner = Opts::of_mapping(arg, "`http` takes a mapping with a `path`")?;
@@ -3655,6 +3735,68 @@ mod tests {
             (
                 "  - refresh: { dataset: t, drive: { src: 'INSERT INTO t VALUES (1)' } }\n",
                 "step 1: `drive` writes before each of the `times` refreshes, so it needs `times`",
+            ),
+        ] {
+            assert_eq!(
+                format!("{:#}", parse(steps).expect_err(steps)),
+                expected,
+                "{steps}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_lag_background_polls_since_the_last_stamp_and_its_stop_counts_the_samples() {
+        let parse =
+            |steps: &str| Script::parse(&format!("name: s\nspicepod: {{}}\nsteps:\n{steps}"));
+        let script = parse(
+            "  - background: { id: w, source-exec: { src: 'UPDATE t SET stamp_us = ${now_us}' } }\n  - background: { id: lag, lag: 'SELECT id, ver, stamp_us FROM t WHERE stamp_us >= ${since}', every: 25ms }\n  - stop-background: w\n  - stop-background: { id: lag, expect-samples: { src: SELECT sum(ver) FROM t }, writer: w }\n",
+        )
+        .expect("script parses");
+        let Action::Background(b) = &script.steps[1].action else {
+            panic!("expected background");
+        };
+        assert!(
+            matches!(&b.work, BackgroundWork::Lag(sql) if sql == "SELECT id, ver, stamp_us FROM t WHERE stamp_us >= ${since}")
+        );
+        assert_eq!(b.every, Some(Duration::from_millis(25)));
+        assert!(matches!(
+            &script.steps[3].action,
+            Action::StopBackground { id, expect_samples: Some((source, sql)), writer: Some(writer), .. }
+                if id == "lag" && source == "src" && sql == "SELECT sum(ver) FROM t" && writer == "w"
+        ));
+        for (steps, expected) in [
+            (
+                "  - background: { id: lag, lag: SELECT * FROM t, every: 25ms }\n",
+                "step 1: background `lag` must filter on `${since}`, the greatest stamp seen so far, or every poll reads every change again",
+            ),
+            (
+                "  - background: { id: lag, lag: 'SELECT * FROM t WHERE stamp_us >= ${since}' }\n",
+                "step 1: background `lag` polls from one loop, so it needs `every` and a `concurrency` of 1",
+            ),
+            (
+                "  - background: { id: lag, lag: 'SELECT * FROM t WHERE stamp_us >= ${since}', every: 25ms, concurrency: 2 }\n",
+                "step 1: background `lag` polls from one loop, so it needs `every` and a `concurrency` of 1",
+            ),
+            (
+                "  - background: { id: lag, query: SELECT 1, lag: 'SELECT ${since}', every: 25ms }\n",
+                "step 1: `background` needs one of `query`, `source-exec` or `lag`",
+            ),
+            (
+                "  - stop-background: { id: lag, expect-samples: SELECT 1 }\n",
+                "step 1: `expect-samples` takes a mapping of one source to its query",
+            ),
+            (
+                "  - stop-background: { id: lag, expect-samples: { a: SELECT 1, b: SELECT 1 } }\n",
+                "step 1: `expect-samples` takes exactly one source and its query",
+            ),
+            (
+                "  - background: { id: q, query: SELECT 1 }\n  - stop-background: { id: q, expect-samples: { src: SELECT 1 } }\n",
+                "step 2: `expect-samples` and `writer` apply to a `lag` background, and no earlier `lag` background has the id 'q'",
+            ),
+            (
+                "  - background: { id: lag, lag: 'SELECT ${since}', every: 25ms }\n  - stop-background: { id: lag, writer: nobody }\n",
+                "step 2: `writer: nobody` names no earlier background",
             ),
         ] {
             assert_eq!(
