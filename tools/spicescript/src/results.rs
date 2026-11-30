@@ -102,6 +102,23 @@ pub struct TimingResult {
     pub what: String,
     /// In the order they were taken, in milliseconds.
     pub samples_ms: Vec<f64>,
+    /// A load's samples again, by query.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub by_query: Vec<QueryTimingResult>,
+    /// A load's right answers per second.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub answers_per_s: Option<f64>,
+}
+
+#[derive(Serialize)]
+pub struct QueryTimingResult {
+    /// The query's corpus file name, or `#<n>`: its place in the load.
+    pub query: String,
+    pub samples_ms: Vec<f64>,
+}
+
+fn ms(samples: &[std::time::Duration]) -> Vec<f64> {
+    samples.iter().map(|d| d.as_secs_f64() * 1000.0).collect()
 }
 
 #[derive(Serialize, Clone, Copy, PartialEq, Eq, Debug)]
@@ -212,7 +229,17 @@ impl ScriptResult {
                     who: t.who.clone(),
                     step: t.step,
                     what: t.what.clone(),
-                    samples_ms: t.samples.iter().map(|d| d.as_secs_f64() * 1000.0).collect(),
+                    samples_ms: ms(&t.samples.all),
+                    by_query: t
+                        .samples
+                        .by_query
+                        .iter()
+                        .map(|(query, samples)| QueryTimingResult {
+                            query: query.clone(),
+                            samples_ms: ms(samples),
+                        })
+                        .collect(),
+                    answers_per_s: t.samples.per_second,
                 })
                 .collect(),
         }
@@ -476,10 +503,14 @@ mod tests {
             who: "default".into(),
             step: 1,
             what: "spice-exec: INSERT".into(),
-            samples: vec![
-                std::time::Duration::from_micros(1500),
-                std::time::Duration::from_millis(2),
-            ],
+            samples: crate::runner::Samples {
+                all: vec![
+                    std::time::Duration::from_micros(1500),
+                    std::time::Duration::from_millis(2),
+                ],
+                by_query: vec![("q1".into(), vec![std::time::Duration::from_micros(1500)])],
+                per_second: Some(12.5),
+            },
         });
         let mut results = Results {
             not_run: Vec::new(),
@@ -503,7 +534,9 @@ mod tests {
             json["scripts"][0]["timings"],
             serde_json::json!([{
                 "run": "s", "who": "default", "step": 1, "what": "spice-exec: INSERT",
-                "samples_ms": [1.5, 2.0]
+                "samples_ms": [1.5, 2.0],
+                "by_query": [{ "query": "q1", "samples_ms": [1.5] }],
+                "answers_per_s": 12.5
             }])
         );
         assert!(json["scripts"][0].get("repetition").is_none());

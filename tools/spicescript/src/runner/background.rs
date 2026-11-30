@@ -129,6 +129,7 @@ pub(super) fn start_background(
             stop: halt,
             tasks,
             stats,
+            started: Instant::now(),
         },
     );
     Ok(())
@@ -177,6 +178,7 @@ pub(super) async fn stop_background(
     for task in background.tasks {
         task.await.context("background task panicked")?;
     }
+    let ran = background.started.elapsed();
     let stats = background.stats.lock();
     let unexpected: Vec<&(chrono::DateTime<chrono::Utc>, String)> = stats
         .errors
@@ -220,12 +222,22 @@ pub(super) async fn stop_background(
         let _ = write!(common, "; {n}× {kind}");
     }
     let latencies = super::timing::percentiles(&stats.latencies, "successful iterations");
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "a count of iterations is far below 2^52"
+    )]
+    let per_second = stats.latencies.len() as f64 / ran.as_secs_f64().max(f64::EPSILON);
     let shown = format!(
-        "{} iterations, {} allowed errors, {latencies} (of {} successful iterations){common}",
+        "{} iterations over {:.1}s, {} allowed errors, {latencies} (of {} successful iterations, {per_second:.1}/s){common}",
         stats.iterations,
+        ran.as_secs_f64(),
         stats.errors.len(),
         stats.latencies.len(),
     );
-    instance.samples = Some(stats.latencies.clone());
+    instance.samples = Some(super::Samples {
+        all: stats.latencies.clone(),
+        by_query: Vec::new(),
+        per_second: Some(per_second),
+    });
     Ok(shown)
 }

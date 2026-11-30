@@ -488,7 +488,27 @@ pub struct StepTiming {
     pub who: String,
     pub step: usize,
     pub what: String,
-    pub samples: Vec<Duration>,
+    pub samples: Samples,
+}
+
+/// What a timed step measured.
+#[derive(Debug, Clone, Default)]
+pub struct Samples {
+    /// Every latency, in the order taken.
+    pub all: Vec<Duration>,
+    /// A load's latencies again, by query, in the load's query order.
+    pub by_query: Vec<(String, Vec<Duration>)>,
+    /// A load's right answers per second.
+    pub per_second: Option<f64>,
+}
+
+impl From<Vec<Duration>> for Samples {
+    fn from(all: Vec<Duration>) -> Self {
+        Self {
+            all,
+            ..Self::default()
+        }
+    }
 }
 
 #[derive(Default)]
@@ -554,7 +574,7 @@ struct Instance {
     /// The application sidecar in front of `spiced` (`sidecar:`).
     sidecar: Option<Sidecar>,
     /// The latencies the step running now timed, which `record` takes.
-    samples: Option<Vec<Duration>>,
+    samples: Option<Samples>,
 }
 
 /// An instance's application sidecar: a `spiced --role sidecar` whose
@@ -593,6 +613,7 @@ struct Background {
     stop: Arc<std::sync::atomic::AtomicBool>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
     stats: Arc<parking_lot::Mutex<BackgroundStats>>,
+    started: Instant,
 }
 
 #[derive(Default)]
@@ -1816,7 +1837,7 @@ fn record(
     who: &str,
     step: &Step,
     outcome: Result<String>,
-    samples: Option<Vec<Duration>>,
+    samples: Option<Samples>,
 ) {
     let what = describe_step(step);
     match outcome {
