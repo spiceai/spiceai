@@ -1085,3 +1085,33 @@ async fn test_concurrent_upsert_scan_no_duplicate_pk_inline_on_data_store() -> T
     })
     .await
 }
+
+
+// DIAGNOSTIC ONLY (never merged): loop the restart test to measure its failure rate.
+macro_rules! diag_restart_loop {
+    ($name:ident) => {
+        #[test]
+        fn $name() -> Result<(), String> {
+            let mut failures = Vec::new();
+            for i in 0..100 {
+                if let Err(e) = common::run_with_backend_blocking(
+                    common::BackendType::for_data_store(),
+                    test_inlined_upsert_survives_restart_impl,
+                ) {
+                    eprintln!("DIAG iteration {i} failed: {e}");
+                    failures.push(i);
+                }
+            }
+            eprintln!("DIAG {} failed {} of 100", stringify!($name), failures.len());
+            if failures.is_empty() { Ok(()) } else { Err(format!("{} of 100 failed", failures.len())) }
+        }
+    };
+}
+diag_restart_loop!(diag_restart_loop_0_on_data_store);
+diag_restart_loop!(diag_restart_loop_1_on_data_store);
+diag_restart_loop!(diag_restart_loop_2_on_data_store);
+diag_restart_loop!(diag_restart_loop_3_on_data_store);
+diag_restart_loop!(diag_restart_loop_4_on_data_store);
+diag_restart_loop!(diag_restart_loop_5_on_data_store);
+diag_restart_loop!(diag_restart_loop_6_on_data_store);
+diag_restart_loop!(diag_restart_loop_7_on_data_store);
