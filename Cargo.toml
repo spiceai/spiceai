@@ -469,11 +469,11 @@ sysinfo = "0.38.4"
 system-adapter-protocol = { git = "https://github.com/spiceai/spicebench.git", rev = "8a90555dcb14e2bbbde8263d225f2c4e7ee547fc", features = ["client", "server"] }
 tantivy = "0.26.0"
 tempfile = "3"
-tiberius = { git = "https://github.com/spiceai/tiberius", rev = "bae9c2b045417e7b418deb4bd86a9beb6cac1f16", default-features = false, features = [
+tiberius = { git = "https://github.com/spiceai/tiberius", rev = "bee2c7f12a2d47c788e81f166d730f885c29c311", default-features = false, features = [
     "tds73",
     "rustls",
     "chrono",
-] } # spiceai branch
+] } # refs/pull/3/head (spiceai/tiberius#3; on spiceai as squash 7db4348e)
 tokenizers = "0.21.2"
 tokio = { version = "1", features = [
     "io-std",
