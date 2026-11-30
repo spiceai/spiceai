@@ -287,6 +287,15 @@ pub enum Error {
         source: DataFusionError,
     },
 
+    #[snafu(display(
+        "Failed to rebuild the search index of dataset '{dataset_name}' from the committed acceleration, so `text_search` and `/v1/search` on this replica still miss rows the table holds. Retrying. For details, visit: https://spiceai.org/docs/features/search/full-text-search. Cause: {}",
+        format_datafusion_error(source)
+    ))]
+    FailedToFollowReplicaIndex {
+        dataset_name: String,
+        source: DataFusionError,
+    },
+
     #[snafu(transparent)]
     PkFilterExpr {
         source: data_components::pk_filter_expr::Error,
@@ -505,9 +514,12 @@ const SHARED_LOAD_POLL: Duration = Duration::from_secs(1);
 
 /// Mark a replica's dataset ready once the instance that writes its
 /// acceleration has recorded its completed initial load in the shared
-/// location. Until then the replica's scans are refused (`ready_state:
-/// on_load`) or served by the source, as during any initial load, rather than
-/// answered from a partial acceleration.
+/// location, then keep sidecar search indexes in step with that committed
+/// state. Until the writer load is recorded the replica's scans are refused
+/// (`ready_state: on_load`) or served by the source, as during any initial
+/// load, rather than answered from a partial acceleration. Ready waits for
+/// the first successful index replay so `text_search` and `/v1/search` never
+/// answer empty while `count(*)` is full.
 async fn wait_for_writer_load(
     initial_load: Arc<dyn runtime_checkpoint_api::BlobCheckpointStore>,
     refresher: Arc<refresh::Refresher>,
@@ -517,8 +529,63 @@ async fn wait_for_writer_load(
     while !matches!(initial_load.get().await, Ok(Some(_))) {
         tokio::time::sleep(SHARED_LOAD_POLL).await;
     }
+
+    refresher.prepare_replica_indexes();
+    catch_up_replica_indexes(&refresher, &dataset_name).await;
+
     refresher.set_initial_load_completed(true);
     runtime_status.update_dataset(&dataset_name, status::ComponentStatus::Ready);
+
+    let mut last_revision = refresher.follow_committed_revision().await.ok().flatten();
+    loop {
+        tokio::time::sleep(SHARED_LOAD_POLL).await;
+        match refresher.follow_committed_revision().await {
+            Ok(next_revision) if next_revision == last_revision => {}
+            Ok(next_revision) => match refresher.replace_sidecar_indexes_from_accelerator().await {
+                Ok(()) => last_revision = next_revision,
+                Err(error) => tracing::warn!("{error}"),
+            },
+            Err(error) => {
+                tracing::warn!(
+                    "Failed to follow the committed state of dataset '{dataset_name}', so this replica's search index may lag the table. Retrying. Cause: {error}"
+                );
+                if let Err(error) = refresher.replace_sidecar_indexes_from_accelerator().await {
+                    tracing::warn!("{error}");
+                }
+            }
+        }
+    }
+}
+
+/// Replay sidecar search indexes from the committed acceleration until a
+/// follow of the dataset head sees the same revision before and after the
+/// replay, so a writer commit mid-replay is not left unindexed.
+async fn catch_up_replica_indexes(refresher: &refresh::Refresher, dataset_name: &TableReference) {
+    loop {
+        let before = match refresher.follow_committed_revision().await {
+            Ok(revision) => revision,
+            Err(error) => {
+                tracing::warn!(
+                    "Failed to follow the committed state of dataset '{dataset_name}', so this replica's search index may lag the table. Retrying. Cause: {error}"
+                );
+                tokio::time::sleep(SHARED_LOAD_POLL).await;
+                continue;
+            }
+        };
+        match refresher.replace_sidecar_indexes_from_accelerator().await {
+            Ok(()) => match refresher.follow_committed_revision().await {
+                Ok(after) if after == before => return,
+                Ok(_) => tracing::debug!(
+                    "Replica search indexes of dataset '{dataset_name}' are catching up to a writer commit that landed during the replay"
+                ),
+                Err(error) => tracing::warn!(
+                    "Failed to follow the committed state of dataset '{dataset_name}', so this replica's search index may lag the table. Retrying. Cause: {error}"
+                ),
+            },
+            Err(error) => tracing::warn!("{error}"),
+        }
+        tokio::time::sleep(SHARED_LOAD_POLL).await;
+    }
 }
 
 /// Record, once this instance has loaded an acceleration other instances

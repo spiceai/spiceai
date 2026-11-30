@@ -213,6 +213,14 @@ impl Index for ChunkedSearchIndex {
         self.inner.requires_rebuild()
     }
 
+    fn follows_committed_accelerator(&self) -> bool {
+        self.inner.follows_committed_accelerator()
+    }
+
+    fn replica_has_no_stream(&self) {
+        self.inner.replica_has_no_stream();
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -1293,6 +1301,14 @@ impl Index for ChunkedVectorIndex {
 
     fn requires_rebuild(&self) -> bool {
         self.inner.requires_rebuild()
+    }
+
+    fn follows_committed_accelerator(&self) -> bool {
+        self.inner.follows_committed_accelerator()
+    }
+
+    fn replica_has_no_stream(&self) {
+        self.inner.replica_has_no_stream();
     }
 
     fn as_any(&self) -> &dyn Any {

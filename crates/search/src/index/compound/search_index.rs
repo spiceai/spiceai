@@ -194,6 +194,16 @@ impl Index for CompoundSearchIndex {
         self.primary.requires_rebuild() || self.secondary.requires_rebuild()
     }
 
+    fn follows_committed_accelerator(&self) -> bool {
+        self.primary.follows_committed_accelerator()
+            || self.secondary.follows_committed_accelerator()
+    }
+
+    fn replica_has_no_stream(&self) {
+        self.primary.replica_has_no_stream();
+        self.secondary.replica_has_no_stream();
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }

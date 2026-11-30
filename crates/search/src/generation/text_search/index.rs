@@ -376,6 +376,22 @@ impl Index for FullTextDatabaseIndex {
         self.reader.searcher().num_docs() == 0
     }
 
+    fn follows_committed_accelerator(&self) -> bool {
+        // Documents live in this process's tantivy store, not in the acceleration the
+        // replica already follows. A replica never runs refresh or the change stream, so
+        // it has to replay the committed table into this index and again when that table
+        // changes.
+        true
+    }
+
+    fn replica_has_no_stream(&self) {
+        // A replica never starts the dataset's change stream, so the index is filled only
+        // by replaying the committed acceleration. Clearing this flag lets a `ReplaceAll`
+        // window defer and wipe, which a stream-attached index otherwise refuses because
+        // it would drop the stream's documents.
+        self.stream_attached.store(false, Ordering::Release);
+    }
+
     async fn on_write_start(&self, window: WriteWindow) -> Result<(), DataFusionError> {
         // A stream-attached index never defers: its change/append stream calls
         // `compute_index` outside this lifecycle, and the shared writer cannot commit one
@@ -2672,6 +2688,54 @@ mod tests {
             results.contains("apple banana"),
             "committed stream documents must survive a failed write window, got:\n{results}"
         );
+    }
+
+    /// A replica never starts the dataset's change stream. After
+    /// [`Index::replica_has_no_stream`], a replacing window may wipe the index, so a
+    /// replay of the committed table is not merged into documents the replica never
+    /// received from a stream.
+    #[tokio::test]
+    async fn a_replica_replace_clears_an_index_that_was_built_stream_attached() {
+        let index = FullTextDatabaseIndex::try_new(
+            create_test_table(),
+            vec!["content".to_string()],
+            Some(vec!["id".to_string()]),
+            None,
+            &["content".to_string()],
+            true,
+        )
+        .expect("Failed to create FullTextDatabaseIndex");
+
+        index
+            .compute_index(vec![batch(&[1], &["apple"])])
+            .await
+            .expect("failed to compute_index");
+        assert_eq!(search_ids(&index, "apple").await, vec![1]);
+
+        assert!(
+            index.follows_committed_accelerator(),
+            "a full-text index lives outside the acceleration a replica follows"
+        );
+        index.replica_has_no_stream();
+        index
+            .on_write_start(WriteWindow::ReplaceAll)
+            .await
+            .expect("on_write_start failed");
+        index
+            .compute_index(vec![batch(&[2], &["banana"])])
+            .await
+            .expect("failed to compute_index");
+        index
+            .on_write_complete()
+            .await
+            .expect("on_write_complete failed");
+
+        assert_eq!(
+            search_ids(&index, "apple").await,
+            Vec::<i32>::new(),
+            "the replacing window must drop documents the committed table no longer holds"
+        );
+        assert_eq!(search_ids(&index, "banana").await, vec![2]);
     }
 
     /// A warm full-text tier can be registered inside a

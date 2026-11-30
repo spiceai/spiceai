@@ -1317,6 +1317,98 @@ impl Refresher {
         }
     }
 
+    /// A replica never starts this dataset's change stream. Indexes that skip a
+    /// replacing window while a stream is attached must clear that attachment
+    /// before the replica replays the committed acceleration.
+    pub(crate) fn prepare_replica_indexes(&self) {
+        for index in crate::accelerated::refresh_task::collect_all_indexes(
+            &self.accelerator,
+            &self.federated,
+        ) {
+            index.replica_has_no_stream();
+        }
+    }
+
+    /// Confirm the object-native dataset head and return the catalog revision
+    /// this acceleration now holds. `Ok(None)` when the accelerator is not
+    /// Cayenne.
+    pub(crate) async fn follow_committed_revision(
+        &self,
+    ) -> std::result::Result<Option<u64>, cayenne::provider::Error> {
+        let Some(cayenne) = spice_table::find_concrete::<cayenne::CayenneTableProvider>(
+            self.accelerator.as_ref(),
+            spice_table::LayerWalk::Write,
+        ) else {
+            return Ok(None);
+        };
+        cayenne.follow_committed_revision().await.map(Some)
+    }
+
+    /// Replays the rows the accelerator holds through every index of this dataset
+    /// that reports [`spice_table::Index::follows_committed_accelerator`], in a
+    /// replacing window so a later writer refresh is not merged into a stale
+    /// replica index.
+    pub(crate) async fn replace_sidecar_indexes_from_accelerator(&self) -> super::Result<()> {
+        if self.refresh_mode().await == RefreshMode::Caching {
+            return Ok(());
+        }
+
+        let indexes: Vec<Arc<dyn spice_table::Index + Send + Sync>> =
+            crate::accelerated::refresh_task::collect_all_indexes(
+                &self.accelerator,
+                &self.federated,
+            )
+            .into_iter()
+            .filter(|index| index.follows_committed_accelerator())
+            .collect();
+        if indexes.is_empty() {
+            return Ok(());
+        }
+
+        let _write_guard = self.accelerator_write_mutex.lock().await;
+        let start = std::time::Instant::now();
+        let dataset_name = self.dataset_name.clone();
+        let accelerator = Arc::clone(&self.accelerator);
+        let runtime_env = self.query_runtime_env.clone().unwrap_or_else(|| {
+            runtime_object_store::registry::default_runtime_env(self.io_runtime.clone())
+        });
+        let replace = async move {
+            super::index_rebuild::replace_indexes_from_accelerator(
+                &dataset_name,
+                &accelerator,
+                &indexes,
+                runtime_env,
+            )
+            .await
+        };
+        let result = match &self.cpu_runtime {
+            Some(cpu_runtime) => cpu_runtime
+                .spawn(tracing::Instrument::instrument(
+                    replace,
+                    tracing::Span::current(),
+                ))
+                .await
+                .unwrap_or_else(|e| Err(datafusion::error::DataFusionError::External(Box::new(e)))),
+            None => replace.await,
+        };
+
+        match result {
+            Ok(Some(rows)) => {
+                tracing::debug!(
+                    "Rebuilt the search index of dataset '{}' from {rows} committed row(s) in {}ms.",
+                    self.dataset_name,
+                    start.elapsed().as_millis()
+                );
+                Ok(())
+            }
+            Ok(None) => Ok(()),
+            Err(source) => Err(super::Error::FailedToFollowReplicaIndex {
+                dataset_name: self.dataset_name.to_string(),
+                source,
+            }),
+        }
+    }
+
     /// Starts the refresh loop for `acceleration_refresh_mode`, returning the
     /// spawned task handle when the mode runs one.
     ///

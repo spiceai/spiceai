@@ -4,14 +4,15 @@ description: >
   Two instances run the same Spicepod against one state location and one
   Postgres source. The first to start writes the dataset; the second serves its
   rows from the location as a replica, and adding it adds no replication slot.
-  The replica follows the writer's changes. When the writer is killed, the
-  replica takes over once its lease lapses and resumes the same slot from the
-  last commit, with no change missing or applied twice; the killed instance,
-  started again, follows the new writer, and takes the dataset over again
-  while the source is down, ingesting once it is back. A dataset the writer has not loaded
-  yet is not served from the replica's empty acceleration: the replica serves it
-  from the source until the writer records its load. Every answer is checked
-  against the source.
+  The replica follows the writer's changes, including `text_search` on a
+  full-refresh dataset whose index lives on the instance rather than in the
+  location. When the writer is killed, the replica takes over once its lease
+  lapses and resumes the same slot from the last commit, with no change missing
+  or applied twice; the killed instance, started again, follows the new writer,
+  and takes the dataset over again while the source is down, ingesting once it
+  is back. A dataset the writer has not loaded yet is not served from the
+  replica's empty acceleration: the replica serves it from the source until the
+  writer records its load. Every answer is checked against the source.
 
 sources:
   # One database for both instances: they share its replication slot.
@@ -64,6 +65,18 @@ spicepod:
         mode: file
         refresh_mode: full
         refresh_sql: SELECT * FROM unloaded WHERE u_id / (u_id - u_id) = 1
+    - from: postgres:public.docs
+      name: docs
+      params: ${sources.src.params}
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: full
+        primary_key: d_id
+      columns:
+        - name: d_body
+          full_text_search: { enabled: true, row_id: [d_id] }
 
 defaults:
   # The instances work together, so they run side by side; each answers from
@@ -79,6 +92,14 @@ steps:
         INSERT INTO orders SELECT i, 'O', i * 1.25 FROM generate_series(1, 1000) AS i;
         CREATE TABLE unloaded (u_id bigint PRIMARY KEY, u_v bigint);
         INSERT INTO unloaded SELECT i, i * 10 FROM generate_series(1, 300) AS i;
+        CREATE TABLE docs (d_id bigint PRIMARY KEY, d_body text);
+        INSERT INTO docs VALUES
+          (1, 'apple pie'),
+          (2, 'banana bread'),
+          (3, 'apple tart'),
+          (4, 'green apple'),
+          (5, 'orange juice'),
+          (6, 'pear tart');
     only: a
 
   # A starts first and writes the dataset.
@@ -102,6 +123,44 @@ steps:
   # its empty acceleration.
   - query: SELECT count(*) AS n, sum(u_v) AS total FROM unloaded
     only: b
+
+  # Sidecar full-text search on a replica: the table is shared, and the replica
+  # rebuilds its index from the committed acceleration rather than answering
+  # empty while count(*) is full.
+  - query: SELECT d_id FROM docs ORDER BY d_id
+    only: a
+    eventually: 60s
+  - query: SELECT d_id FROM text_search(docs, 'apple') ORDER BY d_id
+    oracle-sql: SELECT d_id FROM docs WHERE d_body LIKE '%apple%' ORDER BY d_id
+    only: a
+    eventually: 60s
+  - query: SELECT d_id FROM text_search(docs, 'apple') ORDER BY d_id
+    oracle-sql: SELECT d_id FROM docs WHERE d_body LIKE '%apple%' ORDER BY d_id
+    only: b
+    eventually: 60s
+  - http: { method: POST, path: /v1/search, headers: { content-type: application/json }, body: '{"datasets": ["docs"], "text": "apple"}' }
+    expect: { status: 200, json: [ { pointer: /results, length: 3 } ] }
+    only: b
+    eventually: 60s
+  - source-exec:
+      src: |
+        INSERT INTO docs VALUES (7, 'apple cider');
+        DELETE FROM docs WHERE d_id = 1;
+    only: a
+  - refresh: docs
+    only: a
+  - query: SELECT d_id FROM text_search(docs, 'apple') ORDER BY d_id
+    oracle-sql: SELECT d_id FROM docs WHERE d_body LIKE '%apple%' ORDER BY d_id
+    only: a
+    eventually: 60s
+  - query: SELECT d_id FROM text_search(docs, 'apple') ORDER BY d_id
+    oracle-sql: SELECT d_id FROM docs WHERE d_body LIKE '%apple%' ORDER BY d_id
+    only: b
+    eventually: 60s
+  - http: { method: POST, path: /v1/search, headers: { content-type: application/json }, body: '{"datasets": ["docs"], "text": "apple"}' }
+    expect: { status: 200, json: [ { pointer: /results, length: 3 } ] }
+    only: b
+    eventually: 60s
 
   # Changes A applies reach B.
   - source-exec:

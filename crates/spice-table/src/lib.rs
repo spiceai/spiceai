@@ -371,6 +371,33 @@ pub trait Index: Debug + Send + Sync + 'static {
         false
     }
 
+    /// Whether this index's entries live outside the accelerated table, so a replica that never
+    /// runs the refresh or change stream must replay the committed acceleration through
+    /// [`Index::compute_index`] to answer search — and again whenever that committed state
+    /// changes.
+    ///
+    /// Defaults to `false`: correct for an index whose entries live in the accelerated table
+    /// row itself, or in a store that is already shared with the writer (Elasticsearch, S3
+    /// Vectors).
+    ///
+    /// Wrapper implementations MUST forward this to the index they wrap — inheriting the default
+    /// silently leaves a replica's inner index empty while `count(*)` is correct.
+    fn follows_committed_accelerator(&self) -> bool {
+        false
+    }
+
+    /// A replica never starts this dataset's change stream. Indexes that skip a replacing
+    /// window while a stream is attached (so they would not drop the stream's documents) must
+    /// clear that attachment here, so a replay of the committed acceleration can wipe and
+    /// rebuild.
+    ///
+    /// Defaults to a no-op. Called once when the replica table is built, before the first
+    /// replay.
+    ///
+    /// Wrapper implementations MUST forward this to the index they wrap — inheriting the default
+    /// silently leaves a stream-attached inner index uncleared on every replica replay.
+    fn replica_has_no_stream(&self) {}
+
     fn as_any(&self) -> &dyn Any;
 }
 
@@ -402,6 +429,13 @@ mod tests {
     #[test]
     fn group_pruning_defaults_to_unsupported() {
         assert_eq!(UnknownIndex.group_pruning(), GroupPruning::Unsupported);
+    }
+
+    /// A replica only replays indexes that opt in; the default must not pull a co-located
+    /// or remote store through that path.
+    #[test]
+    fn follows_committed_accelerator_defaults_to_false() {
+        assert!(!UnknownIndex.follows_committed_accelerator());
     }
 
     /// The mapping decides whether an index clears itself, so each arm is spelled out. The

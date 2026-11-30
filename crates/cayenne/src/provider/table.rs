@@ -36931,6 +36931,20 @@ impl CayenneTableProvider {
         Ok(())
     }
 
+    /// Confirm the dataset head and return the catalog revision this table now
+    /// holds. A replica uses this to rebuild sidecar search indexes from the
+    /// committed contents the next scan would serve.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the head cannot be read or the cached catalog
+    /// state cannot be reloaded.
+    pub async fn follow_committed_revision(&self) -> Result<u64> {
+        let _guard = self.write_lock.lock().await;
+        self.confirm_head().await?;
+        Ok(self.loaded_revision.load(Ordering::Acquire))
+    }
+
     /// The table statistics and inline-corpus counters, read again from the
     /// catalog after another instance changed them.
     async fn reload_cached_statistics_and_inline_state(&self) -> Result<()> {

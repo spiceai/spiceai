@@ -446,6 +446,14 @@ impl Index for MemoryVectorIndex {
     // would promote the *other* half's best-effort failure (an Elasticsearch `refresh_interval`
     // override that could not be applied, a `_forcemerge` that failed) into one that fails the
     // whole write.
+
+    fn follows_committed_accelerator(&self) -> bool {
+        // Vectors live in this process's store, not in the acceleration the replica already
+        // follows. A replica never runs refresh, so it has to replay the committed table into
+        // this index and again when that table changes. Co-located embeddings (`NativeVectorIndex`)
+        // stay at the default: they are columns of the table.
+        true
+    }
 }
 
 #[async_trait]

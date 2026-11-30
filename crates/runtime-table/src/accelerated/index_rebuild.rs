@@ -14,7 +14,8 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-//! Rebuilds, at startup, an index that holds none of the rows its accelerator already holds.
+//! Rebuilds, at startup, an index that holds none of the rows its accelerator already holds,
+//! and replaces a replica's sidecar search index from the committed acceleration.
 //!
 //! An index whose entries live outside the accelerated table — an in-memory full-text index,
 //! or a file-backed one whose directory a snapshot bootstrap did not restore — is filled only
@@ -22,6 +23,11 @@ limitations under the License.
 //! refreshed with only what it is missing (or, for a checkpointed full-refresh dataset with no
 //! `refresh_check_interval`, not at all), so nothing would ever write the rows it already holds
 //! into that index, and every search would answer from an empty or partial index (#14618).
+//!
+//! A replica never runs that write path. Sidecar indexes that
+//! [`Index::follows_committed_accelerator`] are filled by
+//! [`replace_indexes_from_accelerator`] from the committed table, and again whenever the
+//! writer's catalog revision moves.
 
 use std::sync::Arc;
 
@@ -37,6 +43,7 @@ use spice_table::{Index, WriteWindow};
 use super::sink::{finalize_indexes, prepare_indexes, rollback_indexes};
 
 const SINK_NAME: &str = "IndexRebuild";
+const REPLICA_SINK_NAME: &str = "ReplicaIndexFollow";
 
 /// Replays every row `accelerator` holds through each of `indexes` that reports
 /// [`Index::requires_rebuild`], returning how many rows were replayed (`None` when no index
@@ -63,9 +70,64 @@ pub(crate) async fn rebuild_indexes_from_accelerator(
     indexes: &[Arc<dyn Index + Send + Sync>],
     runtime_env: Arc<RuntimeEnv>,
 ) -> Result<Option<usize>, DataFusionError> {
+    replay_matching(
+        dataset_name,
+        accelerator,
+        indexes,
+        runtime_env,
+        SINK_NAME,
+        WriteWindow::Rebuild,
+        Index::requires_rebuild,
+        "Rebuilding",
+    )
+    .await
+}
+
+/// Replays every row `accelerator` holds through each of `indexes` that reports
+/// [`Index::follows_committed_accelerator`], in a [`WriteWindow::ReplaceAll`] window so a
+/// later writer refresh replaces the replica's index rather than merging into it.
+///
+/// The caller has already told stream-attached indexes they have no stream
+/// ([`Index::replica_has_no_stream`]), so the replacing window may defer and clear.
+///
+/// # Errors
+///
+/// Returns the first error from scanning the accelerator, preparing, computing or finalizing an
+/// index. The indexes that opened a window are rolled back first, so a partial replay is never
+/// published.
+pub(crate) async fn replace_indexes_from_accelerator(
+    dataset_name: &TableReference,
+    accelerator: &Arc<dyn TableProvider>,
+    indexes: &[Arc<dyn Index + Send + Sync>],
+    runtime_env: Arc<RuntimeEnv>,
+) -> Result<Option<usize>, DataFusionError> {
+    replay_matching(
+        dataset_name,
+        accelerator,
+        indexes,
+        runtime_env,
+        REPLICA_SINK_NAME,
+        WriteWindow::ReplaceAll,
+        Index::follows_committed_accelerator,
+        "Replacing",
+    )
+    .await
+}
+
+#[expect(clippy::too_many_arguments)]
+async fn replay_matching(
+    dataset_name: &TableReference,
+    accelerator: &Arc<dyn TableProvider>,
+    indexes: &[Arc<dyn Index + Send + Sync>],
+    runtime_env: Arc<RuntimeEnv>,
+    sink_name: &'static str,
+    window: WriteWindow,
+    keep: impl Fn(&(dyn Index + Send + Sync)) -> bool,
+    action: &'static str,
+) -> Result<Option<usize>, DataFusionError> {
     let indexes: Vec<Arc<dyn Index + Send + Sync>> = indexes
         .iter()
-        .filter(|index| index.requires_rebuild())
+        .filter(|index| keep(index.as_ref()))
         .map(Arc::clone)
         .collect();
     if indexes.is_empty() {
@@ -73,19 +135,19 @@ pub(crate) async fn rebuild_indexes_from_accelerator(
     }
 
     tracing::debug!(
-        "Rebuilding {} index(es) of dataset {dataset_name} from its acceleration",
+        "{action} {} index(es) of dataset {dataset_name} from its acceleration",
         indexes.len()
     );
 
-    prepare_indexes(SINK_NAME, indexes.iter(), WriteWindow::Rebuild).await?;
+    prepare_indexes(sink_name, indexes.iter(), window).await?;
 
     match replay(accelerator, &indexes, runtime_env).await {
         Ok(rows) => {
-            finalize_indexes(SINK_NAME, indexes.iter()).await?;
+            finalize_indexes(sink_name, indexes.iter()).await?;
             Ok(Some(rows))
         }
         Err(e) => {
-            rollback_indexes(SINK_NAME, indexes.iter()).await;
+            rollback_indexes(sink_name, indexes.iter()).await;
             Err(e)
         }
     }
@@ -132,6 +194,7 @@ mod tests {
     #[derive(Debug, Default)]
     struct RecordingIndex {
         requires_rebuild: bool,
+        follows_committed: bool,
         fail_compute: bool,
         started: Mutex<Vec<WriteWindow>>,
         rows: AtomicUsize,
@@ -143,6 +206,13 @@ mod tests {
         fn new(requires_rebuild: bool) -> Arc<Self> {
             Arc::new(Self {
                 requires_rebuild,
+                ..Self::default()
+            })
+        }
+
+        fn following() -> Arc<Self> {
+            Arc::new(Self {
+                follows_committed: true,
                 ..Self::default()
             })
         }
@@ -189,6 +259,10 @@ mod tests {
 
         fn requires_rebuild(&self) -> bool {
             self.requires_rebuild
+        }
+
+        fn follows_committed_accelerator(&self) -> bool {
+            self.follows_committed
         }
 
         fn as_any(&self) -> &dyn Any {
@@ -404,6 +478,68 @@ mod tests {
             "Failed to rebuild the search index of dataset 'docs' from its acceleration, so the \
              dataset is not loaded rather than answering searches from an incomplete index. Fix \
              the cause below and restart; for details, visit: \
+             https://spiceai.org/docs/features/search/full-text-search. Cause: Execution error: \
+             index write failed"
+        );
+    }
+
+    /// A replica replays indexes that follow the committed table, even when they already
+    /// hold documents (`requires_rebuild` is false after the first fill), in a replacing
+    /// window so a later writer refresh is not merged into a stale index.
+    #[tokio::test]
+    async fn a_replica_replaces_indexes_that_follow_the_committed_table() {
+        let following = RecordingIndex::following();
+        let startup_only = RecordingIndex::new(true);
+        let rows = replace_indexes_from_accelerator(
+            &TableReference::bare("docs"),
+            &accelerator(&[1, 2, 3]),
+            &erase(&[&following, &startup_only]),
+            Arc::new(RuntimeEnv::default()),
+        )
+        .await
+        .expect("replace succeeds");
+
+        assert_eq!(rows, Some(3));
+        assert_eq!(following.rows.load(Ordering::SeqCst), 3);
+        assert_eq!(*following.started.lock(), vec![WriteWindow::ReplaceAll]);
+        assert!(following.completed.load(Ordering::SeqCst));
+        assert_eq!(startup_only.rows.load(Ordering::SeqCst), 0);
+        assert!(startup_only.started.lock().is_empty());
+    }
+
+    /// An index that does not follow the committed table is left alone by the replica
+    /// replace path, including one that would still ask for a startup rebuild.
+    #[tokio::test]
+    async fn a_replica_replace_skips_indexes_that_do_not_follow() {
+        let startup_only = RecordingIndex::new(true);
+        let rows = replace_indexes_from_accelerator(
+            &TableReference::bare("docs"),
+            &accelerator(&[1, 2]),
+            &erase(&[&startup_only]),
+            Arc::new(RuntimeEnv::default()),
+        )
+        .await
+        .expect("replace succeeds");
+
+        assert_eq!(rows, None);
+        assert!(startup_only.started.lock().is_empty());
+    }
+
+    /// The error a failed replica follow surfaces names the dataset, says search still
+    /// misses rows, and links the docs, so a reword cannot quietly drop the resource, the
+    /// consequence, or the fix.
+    #[test]
+    fn a_failed_replica_follow_names_the_dataset_and_that_search_misses_rows() {
+        let err = super::super::Error::FailedToFollowReplicaIndex {
+            dataset_name: "docs".to_string(),
+            source: DataFusionError::Execution("index write failed".to_string()),
+        };
+
+        assert_eq!(
+            err.to_string(),
+            "Failed to rebuild the search index of dataset 'docs' from the committed \
+             acceleration, so `text_search` and `/v1/search` on this replica still miss rows the \
+             table holds. Retrying. For details, visit: \
              https://spiceai.org/docs/features/search/full-text-search. Cause: Execution error: \
              index write failed"
         );
