@@ -314,11 +314,11 @@ mod tests {
     }
 
     #[test]
-    fn an_unmeasured_reclaim_records_no_yield_and_drops_the_carried_rows() {
+    fn an_unmeasured_reclaim_records_no_yield_and_carries_the_rows_on() {
         let inputs = ReclaimYieldInputs::default();
         inputs.record_rows_removed_before_reclaim(50_000);
         assert_eq!(inputs.rows_for_reclaim(10, 50_000, true), None);
-        assert_eq!(inputs.rows_for_reclaim(0, 50_000, false), Some(0));
+        assert_eq!(inputs.rows_for_reclaim(0, 50_000, false), Some(50_000));
     }
 
     #[test]

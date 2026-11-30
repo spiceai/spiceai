@@ -70259,6 +70259,59 @@ mod tests {
         assert_eq!(provider.tombstones_from_open_through(), held);
     }
 
+    /// Tombstones loaded at open can leave the index without a prune: an
+    /// overwrite clears them. The table stops tracking them once its index holds
+    /// none, so its next reclaim measures again.
+    #[tokio::test]
+    async fn a_table_stops_tracking_tombstones_from_open_its_index_no_longer_holds() {
+        let ctx = SessionContext::new();
+        let runtime_env = ctx.runtime_env();
+        let (provider, catalog, _tmp) = create_cdc_upsert_table_with_vortex_config(
+            "yield_forget_tombstones",
+            Arc::clone(&runtime_env),
+            VortexConfig {
+                inline_max_rows: 0,
+                deletion_mode: crate::metadata::DeletionMode::Key,
+                compaction_background_interval_ms: 0,
+                ..VortexConfig::default()
+            },
+        )
+        .await;
+        let schema = Arc::clone(&provider.table_metadata.schema);
+        insert_batch(
+            &provider,
+            id_value_batch(Arc::clone(&schema), &[1, 2], &[10, 20]),
+        )
+        .await;
+        insert_batch(&provider, id_value_batch(schema, &[1], &[11])).await;
+        drain_post_write_maintenance(&provider).await;
+        let held = provider.pk_deletion_snapshot().max_sequence_number();
+        assert!(held.is_some(), "precondition: the upsert left a tombstone");
+        drop(provider);
+
+        let reopened = CayenneTableProviderBuilder::new(catalog, runtime_env)
+            .open("yield_forget_tombstones")
+            .await
+            .expect("reopen");
+        assert_eq!(reopened.tombstones_from_open_through(), held);
+        assert!(reopened.holds_tombstones_from_open());
+
+        let overwrite_snapshot_id = uuid::Uuid::now_v7().to_string();
+        std::fs::create_dir_all(reopened.snapshot_dir_path_for(&overwrite_snapshot_id))
+            .expect("create empty overwrite snapshot dir");
+        reopened
+            .publish_overwrite_snapshot(&overwrite_snapshot_id, None, &HashMap::new())
+            .await
+            .expect("publish the overwrite");
+        assert_eq!(
+            reopened.pk_deletion_snapshot().delete_len(),
+            0,
+            "precondition: the overwrite cleared the index"
+        );
+        assert!(!reopened.holds_tombstones_from_open());
+        assert_eq!(reopened.tombstones_from_open_through(), None);
+    }
+
     /// A reclaim on an `auto` table still on position deletes, whose tombstones
     /// twin the position deletes of real upserts, removes a row per tombstone even
     /// though the scan's position vectors remove those rows before any key filter
