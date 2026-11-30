@@ -33,6 +33,8 @@ mod cayenne_append_overlap;
 #[cfg(not(target_os = "windows"))]
 mod cayenne_append_timestamptz;
 #[cfg(not(target_os = "windows"))]
+mod cayenne_eager_agg_not_in;
+#[cfg(not(target_os = "windows"))]
 mod cayenne_maintained_aggregates;
 #[cfg(not(target_os = "windows"))]
 mod cayenne_memory;
