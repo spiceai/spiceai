@@ -357,7 +357,10 @@ async fn two_live_processes_of_one_identity_do_not_both_write() {
     let lease = Duration::from_secs(60);
     let first = Instance::start(&objects, "a", lease).await;
     let data_url = first.create().await;
-    first.insert(1, 100).await.expect("the first process writes");
+    first
+        .insert(1, 100)
+        .await
+        .expect("the first process writes");
 
     let second = Instance::start(&objects, "a", lease).await;
     second.open_table(&data_url).await;
@@ -414,7 +417,10 @@ async fn a_restarted_instance_takes_over_at_once_after_a_clean_release() {
     let old = Instance::start(&objects, "a", lease).await;
     let data_url = old.create().await;
     old.insert(1, 100).await.expect("the first run writes");
-    old.catalog.shutdown().await.expect("release the writer lease");
+    old.catalog
+        .shutdown()
+        .await
+        .expect("release the writer lease");
 
     let new = Instance::start(&objects, "a", lease).await;
     let waited = new.insert_once_writer(&data_url, 101, 200).await;
