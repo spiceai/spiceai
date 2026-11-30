@@ -44,12 +44,12 @@ spicepod:
       name: lineitem
       params: ${sources.src.params}
       acceleration: { enabled: true, engine: cayenne, mode: file, storage_profile: ebs, refresh_mode: full }
-    # Written only through Spice; its source table stays empty.
     # Read only by the analytical query beside the writes.
     - from: mysql:orders
       name: orders
       params: ${sources.src.params}
       acceleration: { enabled: true, engine: cayenne, mode: file, storage_profile: ebs, refresh_mode: full }
+    # Written only through Spice; its source table stays empty.
     - from: mysql:lineitem_w
       name: lineitem_w
       params: ${sources.src.params}

@@ -92,13 +92,13 @@ steps:
   # the queries script's sweep. Every refresh loads the same rows, so its
   # answer, from DuckDB's TPC-H at SF1 and checked against the source here,
   # holds throughout.
-  - query: SELECT count(*) AS n, CAST(sum(l_extendedprice * 100) AS BIGINT) AS revenue_cents, count(DISTINCT o_custkey) AS customers FROM lineitem JOIN orders ON l_orderkey = o_orderkey WHERE o_orderkey <= 200000 AND o_orderpriority = '1-URGENT'
+  - query: &analytical SELECT count(*) AS n, CAST(sum(l_extendedprice * 100) AS BIGINT) AS revenue_cents, count(DISTINCT o_custkey) AS customers FROM lineitem JOIN orders ON l_orderkey = o_orderkey WHERE o_orderkey <= 200000 AND o_orderpriority = '1-URGENT'
     # MySQL casts to `SIGNED`, not `BIGINT`.
     oracle-sql: SELECT count(*) AS n, CAST(sum(l_extendedprice * 100) AS SIGNED) AS revenue_cents, count(DISTINCT o_custkey) AS customers FROM lineitem JOIN orders ON l_orderkey = o_orderkey WHERE o_orderkey <= 200000 AND o_orderpriority = '1-URGENT'
   - background:
       id: analytical
       every: 50ms
-      query: SELECT count(*) AS n, CAST(sum(l_extendedprice * 100) AS BIGINT) AS revenue_cents, count(DISTINCT o_custkey) AS customers FROM lineitem JOIN orders ON l_orderkey = o_orderkey WHERE o_orderkey <= 200000 AND o_orderpriority = '1-URGENT'
+      query: *analytical
       expect: { n: '39793', revenue_cents: '152414296464', customers: '9450' }
   - background:
       id: whole
