@@ -12667,7 +12667,7 @@ impl CayenneTableProvider {
         )
         .await?;
         context.record_tombstones_from_open(
-            pk_deletion_snapshot_for_strategy(&pk_deletion_strategy).max_delete_sequence(),
+            pk_deletion_snapshot_for_strategy(&pk_deletion_strategy).max_sequence_number(),
         );
         let pk_deletion_mode =
             Self::resolve_pk_deletion_mode(&table_metadata, &context, dataset_storage.is_some());
@@ -69939,7 +69939,7 @@ mod tests {
         )
         .await;
         insert_batch(&provider, id_value_batch(schema, &[1], &[11])).await;
-        let held = provider.pk_deletion_snapshot().max_delete_sequence();
+        let held = provider.pk_deletion_snapshot().max_sequence_number();
         assert!(held.is_some(), "precondition: the upsert left a tombstone");
         drop(provider);
 
