@@ -2494,7 +2494,12 @@ fn parse_step(index: usize, step: Value, base: &Path) -> Result<Step> {
                     };
                     let writer = inner.string("writer")?;
                     inner.finish()?;
-                    (id, compile_patterns("allow", &allow)?, expect_samples, writer)
+                    (
+                        id,
+                        compile_patterns("allow", &allow)?,
+                        expect_samples,
+                        writer,
+                    )
                 }
                 _ => bail!("`stop-background` takes an id"),
             };

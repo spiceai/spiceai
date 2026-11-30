@@ -321,9 +321,13 @@ pub(super) async fn stop_background(
     );
     let writer = writer
         .map(|w| {
-            instance.stopped_background.get(w).cloned().with_context(|| {
-                format!("`writer: {w}` names no background stopped before this one")
-            })
+            instance
+                .stopped_background
+                .get(w)
+                .cloned()
+                .with_context(|| {
+                    format!("`writer: {w}` names no background stopped before this one")
+                })
         })
         .transpose()?;
     let background = instance
@@ -397,7 +401,10 @@ pub(super) async fn stop_background(
             _ => None,
         }
         .with_context(|| {
-            format!("`expect-samples` must answer one count, got {:?}", answer.rows)
+            format!(
+                "`expect-samples` must answer one count, got {:?}",
+                answer.rows
+            )
         })?;
         ensure!(
             sampled.lags.len() == expected,
@@ -579,6 +586,9 @@ mod tests {
         let now = now_us();
         let millis = format!(r#"[{{"id":1,"stamp_us":{}}}]"#, now / 1000);
         assert!(state.ingest(&millis, now, now).is_err(), "{millis}");
-        assert!(state.lags.is_empty() && state.windows.is_empty(), "nothing refused is sampled");
+        assert!(
+            state.lags.is_empty() && state.windows.is_empty(),
+            "nothing refused is sampled"
+        );
     }
 }
