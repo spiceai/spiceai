@@ -33,7 +33,9 @@ pub mod testing;
 
 pub use acceleration::Acceleration;
 pub use acceleration::ParseError as AccelerationParseError;
-pub use acceleration_source::AccelerationSource;
+pub use acceleration_source::{
+    AccelerationSource, ConnectionSetting, DefinitionFuture, SourceDefinition,
+};
 pub use cayenne_workload::{CayenneAccelerationDemand, CayenneWorkload};
 pub use engine::{CAYENNE_MIGRATION_DOCS, Engine, removed_engine_message};
 pub use schema_change::OnSchemaChange;
@@ -43,7 +45,7 @@ pub use snapshot::{SnapshotDownloadInfo, SnapshotPoll, SnapshotPollOutcome};
 #[derive(Debug, Snafu)]
 pub enum Error {
     #[snafu(display(
-        "Unknown acceleration engine '{name}'. Valid engines are: arrow, cayenne/vortex. Docs: https://spiceai.org/docs/components/data-accelerators"
+        "Unknown acceleration engine '{name}'. Valid engines are: cayenne/vortex. Docs: https://spiceai.org/docs/components/data-accelerators"
     ))]
     AcceleratorEngineNotAvailable { name: String },
 

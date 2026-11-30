@@ -42,7 +42,7 @@ use serde_json::{Map, Value, json};
 use crate::{
     compare,
     script::{
-        Action, RunVariants, Script, SidecarSpec, Step, Tier, Timing, VariantSpec,
+        Action, ProxyFault, RunVariants, Script, SidecarSpec, Step, Tier, Timing, VariantSpec,
         matrix_combinations,
     },
     source::{self, Source},
@@ -322,6 +322,7 @@ fn schedule(script: &Script, steps: &[Step]) -> Schedule {
                     | Action::StopSource(_)
                     | Action::PauseSource(_)
                     | Action::UnpauseSource(_)
+                    | Action::ProxyFault { .. }
             )
         })
     {
@@ -620,6 +621,8 @@ struct Sources {
     state: BTreeMap<String, SourceState>,
     /// Each source's resolved kind (`postgres`, `mysql`).
     kinds: BTreeMap<String, String>,
+    /// Sources whose instances all share one namespace (`shared: true`).
+    shared: std::collections::BTreeSet<String>,
 }
 
 impl Sources {
@@ -658,6 +661,14 @@ impl Sources {
             _ => unreachable!("every pair of states is handled"),
         }
         self.state.insert(name.to_string(), target);
+        Ok(())
+    }
+
+    fn inject_fault(&self, name: &str, fault: ProxyFault) -> Result<()> {
+        ensure!(
+            self.get(name)?.inject_fault(fault),
+            "source '{name}' is not partitionable"
+        );
         Ok(())
     }
 }
@@ -816,6 +827,7 @@ async fn run_combination(
         by_name: IndexMap::new(),
         state: BTreeMap::new(),
         kinds: BTreeMap::new(),
+        shared: std::collections::BTreeSet::new(),
     };
     let result = async {
         // Bridged executors reach the sources at this address, not loopback.
@@ -834,6 +846,11 @@ async fn run_combination(
         // still being created is removed by the task creating it). Those
         // that had started are registered first, so the removal below stops
         // them.
+        for (name, spec, _, _) in &resolved {
+            if spec.shared {
+                sources.shared.insert(String::clone(name));
+            }
+        }
         let work = options.work_dir.join(run_id).join("sources");
         let mut starting: futures::stream::FuturesUnordered<_> = resolved
             .into_iter()
@@ -931,7 +948,8 @@ async fn run_combination(
                 script.defaults.compare_to.as_deref(),
                 report,
                 run_label,
-            )?;
+            )
+            .await?;
         } else if options.targets.len() > 1 {
             // Variants may differ from one another, but each answers the same
             // on every binary.
@@ -943,7 +961,7 @@ async fn run_combination(
                     .push(instance);
             }
             for group in by_variant.values() {
-                compare_instances(&steps, group, None, report, run_label)?;
+                compare_instances(&steps, group, None, report, run_label).await?;
             }
         }
         // Every process of every instance at once.
@@ -1164,6 +1182,8 @@ async fn create_instances(
         "host.docker.internal".to_string()
     };
     let mut instances = Vec::new();
+    // A shared source's namespace, created by the first instance.
+    let mut shared_namespaces: BTreeMap<String, crate::source::Namespace> = BTreeMap::new();
     for target in &options.targets {
         for (variant_name, variant) in variants {
             if !when_matches(&variant.when, combo) {
@@ -1179,8 +1199,22 @@ async fn create_instances(
             let mut namespaces = BTreeMap::new();
             let mut source_ctx = Map::new();
             for (name, src) in &sources.by_name {
-                let namespace = format!("i{index}_{}", sanitize(variant_name));
-                let created = src.create_namespace(&namespace).await?;
+                let shared = sources.shared.contains(name);
+                let namespace = if shared {
+                    "shared".to_string()
+                } else {
+                    format!("i{index}_{}", sanitize(variant_name))
+                };
+                let created = match shared_namespaces.get(name) {
+                    Some(created) if shared => created.clone(),
+                    _ => {
+                        let created = src.create_namespace(&namespace).await?;
+                        if shared {
+                            shared_namespaces.insert(name.clone(), created.clone());
+                        }
+                        created
+                    }
+                };
                 let mut entry = created.extra;
                 entry.insert("namespace".into(), json!(namespace));
                 let kind = sources.kinds.get(name).map_or("", String::as_str);
@@ -1397,7 +1431,9 @@ async fn create_instances(
             if let Some(port) = port("http_port") {
                 spiced.set_http_port(port);
             }
-            spiced.set_http_on_every_interface(rootless_reach);
+            spiced.set_http_on_every_interface(
+                rootless_reach || variant.http_bind == crate::script::HttpBind::EveryInterface,
+            );
             if let Some(port) = port("flight_port") {
                 spiced.set_flight_port(port);
             }
@@ -1495,6 +1531,7 @@ fn is_source_step(action: &Action) -> bool {
             | Action::StopSource(_)
             | Action::PauseSource(_)
             | Action::UnpauseSource(_)
+            | Action::ProxyFault { .. }
             | Action::Sleep(_)
     )
 }
@@ -1889,6 +1926,10 @@ fn apply_patch(instance: &mut Instance, patch: Option<&VariantSpec>) -> Result<(
         patch.env.is_empty(),
         "a start's `patch` cannot change `env`; an instance's environment is fixed when it is created"
     );
+    ensure!(
+        patch.http_bind == crate::script::HttpBind::Loopback,
+        "a start's `patch` cannot change `http-bind`; an instance's listeners are fixed when it is created"
+    );
     let resolved = VariantSpec {
         spicepod: patch
             .spicepod
@@ -1906,6 +1947,7 @@ fn apply_patch(instance: &mut Instance, patch: Option<&VariantSpec>) -> Result<(
             .map(|(k, v)| Ok((k.clone(), template::substitute(v, &instance.context)?)))
             .collect::<Result<_>>()?,
         env: patch.env.clone(),
+        http_bind: crate::script::HttpBind::Loopback,
         when: Map::new(),
     };
     template::apply_variant(&mut instance.spicepod, &resolved)?;
@@ -1926,7 +1968,7 @@ fn namespace(instance: &Instance, source: &str) -> Result<String> {
 }
 
 /// Every instance must have given the same final answer to every query.
-fn compare_instances(
+async fn compare_instances(
     steps: &[Step],
     instances: &[&Instance],
     compare_to: Option<&str>,
@@ -1958,7 +2000,9 @@ fn compare_instances(
         };
         let mut mismatches = String::new();
         for (label, answer) in rest {
-            if let Some(diff) = compare::compare(label, &q.sql, answer, base, q.expect_empty)? {
+            if let Some(diff) =
+                compare::compare_async(label, &q.sql, answer, base, q.expect_empty).await?
+            {
                 let _ = writeln!(mismatches, "{label} vs {base_label}: {diff}");
             }
         }

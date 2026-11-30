@@ -776,8 +776,6 @@ impl RefreshTask {
                     Arc::clone(&self.accelerator),
                 );
                 context.write_lock = Arc::clone(&self.accelerator_write_mutex);
-                let federated = Arc::clone(&self.federated);
-                context.external_indexes = Arc::new(move || indexes_from_federated(&federated));
                 ChangeSink::new(
                     Arc::new(ProviderChangeSinkBackend::new(context)),
                     util::session_state::session_context(),
@@ -1521,6 +1519,11 @@ impl RefreshTask {
                     source: error,
                 },
             ));
+        }
+
+        if data_update.update_type == UpdateType::Overwrite {
+            self.runtime_status
+                .clear_changes_decode_degraded(&self.dataset_name);
         }
 
         self.set_refresh_status(sql, status::ComponentStatus::Ready)
@@ -2593,6 +2596,8 @@ impl RefreshTask {
             );
         }
 
+        self.runtime_status
+            .clear_changes_decode_degraded(&self.dataset_name);
         self.set_refresh_status(None, status::ComponentStatus::Ready)
             .await;
         Ok(RefreshOutcome::Refreshed)
