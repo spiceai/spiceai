@@ -13,7 +13,7 @@
 //! | `Create`/`Cas`/`Put` | error, not applied | applied, error | captured until `deliver`/`respond` |
 //! | `MultipartComplete` | error, object absent, upload still open | applied (object present), error | captured until `deliver`/`respond` |
 //! | `MultipartBegin`/`Part`/`Abort` | error, not applied | applied, error | as `Fail` |
-//! | `Delete` (per path) | error for that path, object kept | deleted, error for that path | as `Fail` |
+//! | `Delete` (per path) | error for that path, object kept | deleted, error for that path | captured until `deliver`/`respond`; later paths of the stream wait behind it |
 //! | `Copy`/`Rename` | error, not applied | applied, error | as `Fail` |
 //! | `Get`/`GetConditional`/`Head`/`List` | error, not sent | as `Fail` | as `Fail` |
 //!
@@ -43,6 +43,8 @@ use tokio::sync::{Mutex as AsyncMutex, Notify, oneshot};
 use super::Op;
 
 type Predicate = Arc<dyn Fn(&Path) -> bool + Send + Sync>;
+/// Matches a request by its path and, for a put, its bytes.
+type RulePredicate = Arc<dyn Fn(&Path, Option<&PutPayload>) -> bool + Send + Sync>;
 /// Async work executed immediately before a held request reaches storage.
 pub type BeforeHook = Arc<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>;
 type SharedUpload = Arc<AsyncMutex<Box<dyn MultipartUpload>>>;
@@ -57,7 +59,7 @@ pub enum Fault {
 
 struct Rule {
     op: Op,
-    predicate: Predicate,
+    predicate: RulePredicate,
     fault: Fault,
     repeat: bool,
 }
@@ -70,6 +72,8 @@ enum Request {
         options: PutOptions,
     },
     Complete(SharedUpload),
+    /// One path of a delete stream.
+    Delete,
 }
 
 struct Held {
@@ -131,11 +135,16 @@ struct Shared {
 
 impl Shared {
     fn fault(&self, op: Op, path: &Path) -> Option<Fault> {
+        self.fault_for(op, path, None)
+    }
+
+    /// The fault of the first rule matching `op` on `path`, with `payload` for a put.
+    fn fault_for(&self, op: Op, path: &Path, payload: Option<&PutPayload>) -> Option<Fault> {
         let mut state = self.state.lock();
         let index = state
             .rules
             .iter()
-            .position(|r| r.op == op && (r.predicate)(path))?;
+            .position(|r| r.op == op && (r.predicate)(path, payload))?;
         let fault = state.rules[index].fault;
         if !state.rules[index].repeat {
             state.rules.remove(index);
@@ -225,6 +234,22 @@ fn lost() -> object_store::Error {
     injected("response lost after I/O")
 }
 
+/// Delete `path` from `inner` and log it.
+async fn delete_one(
+    inner: &Arc<dyn ObjectStore>,
+    shared: &Shared,
+    path: &Path,
+) -> object_store::Result<Path> {
+    let _guard = shared.applied.lock().await;
+    let answer = inner
+        .delete_stream(futures::stream::iter([Ok(path.clone())]).boxed())
+        .next()
+        .await
+        .unwrap_or_else(|| Err(injected("delete returned no result")));
+    shared.record(path, Op::Delete, "delete", None, &answer);
+    answer
+}
+
 /// Whether `fault` stops a request that cannot be held before it reaches storage.
 fn stops(fault: Option<Fault>) -> bool {
     matches!(fault, Some(Fault::Fail | Fault::Hold))
@@ -248,7 +273,26 @@ impl FaultStore {
     ) {
         self.shared.state.lock().rules.push(Rule {
             op,
-            predicate: Arc::new(predicate),
+            predicate: Arc::new(move |path, _| predicate(path)),
+            fault,
+            repeat: false,
+        });
+    }
+
+    /// Arm one put (`Create`, `Cas` or `Put`) whose path and bytes match
+    /// `predicate`, so a test can pick a write by what it writes. Rules are
+    /// consumed in insertion order.
+    pub fn arm_put(
+        &self,
+        op: Op,
+        predicate: impl Fn(&Path, &PutPayload) -> bool + Send + Sync + 'static,
+        fault: Fault,
+    ) {
+        self.shared.state.lock().rules.push(Rule {
+            op,
+            predicate: Arc::new(move |path, payload| {
+                payload.is_some_and(|payload| predicate(path, payload))
+            }),
             fault,
             repeat: false,
         });
@@ -258,7 +302,7 @@ impl FaultStore {
     pub fn fail_while(&self, op: Op, predicate: impl Fn(&Path) -> bool + Send + Sync + 'static) {
         self.shared.state.lock().rules.push(Rule {
             op,
-            predicate: Arc::new(predicate),
+            predicate: Arc::new(move |path, _| predicate(path)),
             fault: Fault::Fail,
             repeat: true,
         });
@@ -412,7 +456,8 @@ impl FaultStore {
 
     /// Apply the exact original request, even if already delivered: the same
     /// bytes and condition for a put, another `complete` for a multipart
-    /// completion (the inner store decides what a repeated completion does).
+    /// completion (the inner store decides what a repeated completion does),
+    /// the delete of its path for a delete.
     /// # Errors
     /// Unknown id or underlying storage failure.
     pub async fn deliver(&self, id: u64) -> object_store::Result<PutResult> {
@@ -430,6 +475,14 @@ impl FaultStore {
         let result = match request {
             Request::Put { payload, options } => self.put_inner(&path, payload, options).await,
             Request::Complete(upload) => self.shared.complete(&path, &upload).await,
+            Request::Delete => {
+                delete_one(&self.inner, &self.shared, &path)
+                    .await
+                    .map(|_| PutResult {
+                        e_tag: None,
+                        version: None,
+                    })
+            }
         };
         if let Some(held) = self.shared.state.lock().held.get_mut(&id)
             && held.first.is_none()
@@ -541,7 +594,10 @@ impl ObjectStore for FaultStore {
         payload: PutPayload,
         options: PutOptions,
     ) -> object_store::Result<PutResult> {
-        match self.shared.fault(put_op(&options.mode), path) {
+        match self
+            .shared
+            .fault_for(put_op(&options.mode), path, Some(&payload))
+        {
             Some(Fault::Fail) => {
                 self.shared
                     .state
@@ -631,16 +687,15 @@ impl ObjectStore for FaultStore {
                 async move {
                     let path = path?;
                     let fault = shared.fault(Op::Delete, &path);
+                    if fault == Some(Fault::Hold) {
+                        // In flight until delivered, and answered only when
+                        // its response is released.
+                        return shared.hold(&path, Request::Delete).await.map(|_| path);
+                    }
                     if stops(fault) {
                         return Err(refused(Op::Delete));
                     }
-                    let _guard = shared.applied.lock().await;
-                    let answer = inner
-                        .delete_stream(futures::stream::iter([Ok(path.clone())]).boxed())
-                        .next()
-                        .await
-                        .unwrap_or_else(|| Err(injected("delete returned no result")));
-                    shared.record(&path, Op::Delete, "delete", None, &answer);
+                    let answer = delete_one(&inner, &shared, &path).await;
                     if answer.is_ok() && fault == Some(Fault::DropResponse) {
                         return Err(lost());
                     }

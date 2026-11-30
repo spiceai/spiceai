@@ -33,6 +33,20 @@ mod slot;
 mod transactions;
 pub use registry::{ObjectNativeCatalog, TableDeletionHolds, dataset_log_at, new_dataset_folder};
 
+/// A lookup-index run file to retire once a data file it covers is gone
+/// ([`ObjectNativeCatalog::retire_index_runs`]).
+#[derive(Clone, Copy, Debug)]
+pub struct IndexRunFile<'a> {
+    /// The index the run belongs to.
+    pub index_key: &'a str,
+    /// The run's name, its file's name.
+    pub run_name: &'a str,
+    /// The names of the data files the run covers.
+    pub files: &'a [String],
+    /// The run file's key, relative to the table's directory.
+    pub run_key: &'a str,
+}
+
 /// One head log: a serial writer and its last acknowledged state. The catalog
 /// keeps one for its name registry and one per dataset. No database is used.
 struct Domain {
@@ -55,6 +69,10 @@ struct WriterLease {
     store: Arc<dyn object_store::ObjectStore>,
     /// The dataset the lease is for, named in its errors.
     dataset: Arc<str>,
+    /// Set while this instance's Spicepod defines the dataset differently from
+    /// its copy: the instance then never takes the lease, so it never becomes
+    /// the writer of a copy it does not serve.
+    declined: std::sync::atomic::AtomicBool,
 }
 
 /// What opening the catalog found, for the startup log.
@@ -125,16 +143,19 @@ impl WriteUnit {
 }
 
 struct Inner {
-    reader: DatasetStateReader,
+    /// Shared with the state published for reads until the next change, which
+    /// copies it first if it is still shared: a copy shares the state's
+    /// collections, so it costs what the change touches, not the state's size.
+    reader: Arc<DatasetStateReader>,
     head: Head,
     /// Rises each time the committed state changes: a commit, records
     /// followed from the writer, or the state read again. A table reloads
     /// what it caches from the catalog when the revision differs from the one
     /// it last loaded at (see [`crate::catalog::MetadataCatalog::follow_commits`]).
     revision: u64,
-    /// A batch of followed records failed to apply after part of it changed
-    /// the state, and the reader's cursor already covers it: the next follow
-    /// reads the log again rather than resume from there.
+    /// A batch of followed records failed to apply, and the reader's cursor
+    /// already covers it: the next follow reads the log again rather than
+    /// resume from there.
     reread: bool,
     /// The log's [`Domain::data_writes`], closed the moment this instance
     /// stops writing the log.
@@ -359,6 +380,20 @@ pub(crate) fn took_over_message(dataset: &str, location: &str) -> String {
     )
 }
 
+/// Logged when a dataset's copy was last served by an app of another name. A
+/// renamed app keeps its copies: only the definition decides which copy it serves.
+pub(crate) fn app_changed_message(
+    dataset: &str,
+    previous_app: &str,
+    location: &str,
+    app: &str,
+) -> String {
+    format!(
+        "{} is shared with app '{previous_app}', which last used '{location}'. This Spicepod is app '{app}'; datasets whose definitions match keep their copies.",
+        subject(dataset)
+    )
+}
+
 /// The refusal a replica gives a change: another instance writes the dataset.
 pub(crate) fn replica_change_message(dataset: &str) -> String {
     format!(
@@ -373,6 +408,14 @@ mod commit_outcome_message_tests {
         fenced_message, handed_over_message, refused_change_message, took_over_message,
         unknown_outcome_message, unresolved_commit_message,
     };
+
+    #[test]
+    fn an_app_change_names_both_apps_and_the_location() {
+        assert_eq!(
+            super::app_changed_message("orders", "shop", "s3://bucket/state", "store"),
+            "Dataset 'orders' (cayenne) is shared with app 'shop', which last used 's3://bucket/state'. This Spicepod is app 'store'; datasets whose definitions match keep their copies."
+        );
+    }
 
     #[test]
     fn each_stop_names_the_dataset_what_happens_and_the_fix() {

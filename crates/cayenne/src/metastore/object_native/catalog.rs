@@ -20,7 +20,10 @@ limitations under the License.
 
 use super::{Domain, invalid, registry::ObjectNativeCatalog};
 use crate::{
-    catalog::{CatalogResult, MemTierDurableCommit, MetadataCatalog, SnapshotSequenceCommit},
+    catalog::{
+        CatalogResult, ColdTombstoneKeep, MemTierDurableCommit, MetadataCatalog,
+        SnapshotSequenceCommit,
+    },
     metadata::{
         ColdTierFile, CreateTableOptions, DeleteFile, IndexRunRecord, InlinedData,
         InlinedDataStats, InlinedDelete, PartitionMetadata, SnapshotFile, SnapshotFileStatistics,
@@ -455,9 +458,10 @@ impl MetadataCatalog for ObjectNativeCatalog {
         table_id: &str,
         snapshot_id: &str,
         sequence_number: i64,
+        files: Option<&[SnapshotFile]>,
     ) -> CatalogResult<()> {
         self.for_table(table_id)
-            .set_snapshot_sequence(table_id, snapshot_id, sequence_number)
+            .set_snapshot_sequence(table_id, snapshot_id, sequence_number, files)
             .await
     }
     async fn clear_snapshot_sequence(
@@ -503,6 +507,7 @@ impl MetadataCatalog for ObjectNativeCatalog {
         old_snapshot_ids: &[String],
         new_snapshot_id: &str,
         new_sequence_number: i64,
+        files: Option<&[SnapshotFile]>,
     ) -> CatalogResult<bool> {
         self.for_table(table_id)
             .swap_protected_snapshots(
@@ -510,6 +515,7 @@ impl MetadataCatalog for ObjectNativeCatalog {
                 old_snapshot_ids,
                 new_snapshot_id,
                 new_sequence_number,
+                files,
             )
             .await
     }
@@ -620,15 +626,10 @@ impl MetadataCatalog for ObjectNativeCatalog {
         table_id: &str,
         new_snapshot_id: &str,
         cold_files: &[ColdTierFile],
-        retain_tombstones_above: Option<i64>,
+        keep: ColdTombstoneKeep<'_>,
     ) -> CatalogResult<()> {
         self.for_table(table_id)
-            .commit_overwrite_to_cold(
-                table_id,
-                new_snapshot_id,
-                cold_files,
-                retain_tombstones_above,
-            )
+            .commit_overwrite_to_cold(table_id, new_snapshot_id, cold_files, keep)
             .await
     }
     async fn swap_cold_tier_files(

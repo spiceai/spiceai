@@ -44,9 +44,9 @@ RUN \
 # `duckdb:` and `ducklake:` datasets read through the DuckDB library installed
 # on the host, loaded by name at runtime. Keep DUCKDB_VERSION at the newest
 # release test/duckdb_versions.json lists.
-ARG DUCKDB_VERSION=2.0.0
-ARG DUCKDB_SHA256_AMD64=993ad89e7dfca66cd6da994c2cad090c2fc160ddf9f550498a098ab4bb13cfb1
-ARG DUCKDB_SHA256_ARM64=c60eecf91143ca6bbac55c4f4d40dc22520488b0ac257c86e0fe9a2b451cf2b7
+ARG DUCKDB_VERSION=2.0.1
+ARG DUCKDB_SHA256_AMD64=e25502612fed533a243b61f23a2a574daad030e7e88906222a5f0ab30d06769e
+ARG DUCKDB_SHA256_ARM64=811e8b4d0226f5e531f583aadc798070ffb33b350e3823be563a2ebeb2c68593
 RUN set -eux; \
     case "${TARGETARCH}" in \
       amd64|"") duckdb_platform=linux-amd64; duckdb_sha256="${DUCKDB_SHA256_AMD64}" ;; \
@@ -58,7 +58,7 @@ RUN set -eux; \
     tar -C /root -xzf /tmp/libduckdb.tar.gz libduckdb.so; \
     rm -f /tmp/libduckdb.tar.gz
 
-FROM debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2 as sandbox-setup
+FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 as sandbox-setup
 
 ARG CARGO_FEATURES
 
