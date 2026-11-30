@@ -2051,13 +2051,14 @@ fn parse_step(index: usize, step: Value, base: &Path) -> Result<Step> {
         "refresh" => match arg {
             Value::String(dataset) => {
                 let expect_error = opts.bool("expect-error")?;
+                let times = timed_runs(&mut opts, expect_error)?;
                 Action::Refresh {
                     dataset,
                     expect_error,
                     wait: true,
                     refresh_sql: None,
-                    times: timed_runs(&mut opts, expect_error)?,
-                    drive: None,
+                    times,
+                    drive: refresh_drive(&mut opts, times)?,
                 }
             }
             Value::Object(mut m) => {
@@ -2078,22 +2079,7 @@ fn parse_step(index: usize, step: Value, base: &Path) -> Result<Step> {
                     wait || times.is_none(),
                     "`times` waits for each refresh, so it cannot be combined with `wait: false`"
                 );
-                let drive = match inner.take("drive") {
-                    None => None,
-                    Some(Value::Object(m)) => {
-                        let (source, sql) =
-                            single_entry(m, "`drive` takes exactly one `<source>: <sql>`")?;
-                        let Value::String(sql) = sql else {
-                            bail!("`drive` SQL must be a string");
-                        };
-                        Some((source, sql))
-                    }
-                    Some(_) => bail!("`drive` takes a mapping of one source to SQL"),
-                };
-                ensure!(
-                    drive.is_none() || times.is_some(),
-                    "`drive` writes before each of the `times` refreshes, so it needs `times`"
-                );
+                let drive = refresh_drive(&mut inner, times)?;
                 inner.finish()?;
                 Action::Refresh {
                     dataset,
@@ -3088,7 +3074,6 @@ pub fn parse_duration(v: &Value) -> Result<Duration> {
     }
 }
 
-/// The sibling option keys of a step; [`Opts::finish`] rejects any left unread.
 /// A step's `times: n`: run it n times in a row and report their latency.
 /// Each run must succeed, so it does not combine with `expect-error`.
 fn timed_runs(opts: &mut Opts, expect_error: bool) -> Result<Option<usize>> {
@@ -3101,6 +3086,28 @@ fn timed_runs(opts: &mut Opts, expect_error: bool) -> Result<Option<usize>> {
     Ok(times)
 }
 
+/// A `refresh`'s `drive: { <source>: <sql> }`: a write before each of its
+/// `times` refreshes.
+fn refresh_drive(opts: &mut Opts, times: Option<usize>) -> Result<Option<(String, String)>> {
+    let drive = match opts.take("drive") {
+        None => None,
+        Some(Value::Object(m)) => {
+            let (source, sql) = single_entry(m, "`drive` takes exactly one `<source>: <sql>`")?;
+            let Value::String(sql) = sql else {
+                bail!("`drive` SQL must be a string");
+            };
+            Some((source, sql))
+        }
+        Some(_) => bail!("`drive` takes a mapping of one source to SQL"),
+    };
+    ensure!(
+        drive.is_none() || times.is_some(),
+        "`drive` writes before each of the `times` refreshes, so it needs `times`"
+    );
+    Ok(drive)
+}
+
+/// The sibling option keys of a step; [`Opts::finish`] rejects any left unread.
 struct Opts(Map<String, Value>);
 
 impl Opts {
@@ -3575,7 +3582,7 @@ mod tests {
         let parse =
             |steps: &str| Script::parse(&format!("name: s\nspicepod: {{}}\nsteps:\n{steps}"));
         let script = parse(
-            "  - spice-exec: INSERT INTO t SELECT ${i}\n    times: 3\n  - flight-exec: DELETE FROM t\n    times: 2\n    count: 0\n  - refresh: t\n    times: 20\n  - refresh: { dataset: t, times: 4, drive: { src: 'INSERT INTO t VALUES (${i})' } }\n  - spice-exec: DELETE FROM t\n",
+            "  - spice-exec: INSERT INTO t SELECT ${i}\n    times: 3\n  - flight-exec: DELETE FROM t\n    times: 2\n    count: 0\n  - refresh: t\n    times: 20\n    drive: { src: 'INSERT INTO t VALUES (${i})' }\n  - refresh: { dataset: t, times: 4, drive: { src: 'INSERT INTO t VALUES (${i})' } }\n  - spice-exec: DELETE FROM t\n",
         )
         .expect("script parses");
         let times: Vec<Option<usize>> = script
@@ -3589,11 +3596,17 @@ mod tests {
             })
             .collect();
         assert_eq!(times, [Some(3), Some(2), Some(20), Some(4), None]);
-        assert!(matches!(
-            &script.steps[3].action,
-            Action::Refresh { drive: Some((source, sql)), .. }
-                if source == "src" && sql == "INSERT INTO t VALUES (${i})"
-        ));
+        for step in &script.steps[2..4] {
+            assert!(
+                matches!(
+                    &step.action,
+                    Action::Refresh { drive: Some((source, sql)), .. }
+                        if source == "src" && sql == "INSERT INTO t VALUES (${i})"
+                ),
+                "{:?}",
+                step.action
+            );
+        }
         for (steps, expected) in [
             (
                 "  - spice-exec: DELETE FROM t\n    times: 0\n",

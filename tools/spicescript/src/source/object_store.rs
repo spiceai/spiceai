@@ -377,10 +377,21 @@ async fn wait_for_envoy(port: u16, proxy: &Container) -> Result<()> {
     let mut last = None;
     for _ in 0..80 {
         match client.get(format!("http://127.0.0.1:{port}/")).send().await {
-            Ok(_) => return Ok(()),
-            Err(e) => last = Some(e),
+            Ok(response) => {
+                let status = response.status();
+                let body = response.text().await.unwrap_or_default();
+                // Envoy answers by itself while the store is unreachable;
+                // only the store's own answer means the path is up.
+                if !is_envoy_local_reply(status, &body) {
+                    return Ok(());
+                }
+                last = Some(anyhow::anyhow!(
+                    "Envoy answered by itself: {status}: {body}"
+                ));
+            }
+            Err(e) => last = Some(anyhow::Error::from(e)),
         }
-        if !proxy.is_running().await {
+        if !proxy.is_running().await? {
             let logs = proxy.last_logs(20).await.unwrap_or_default();
             bail!("Envoy exited; it rejected its config or failed to start:\n{logs}");
         }
@@ -388,8 +399,15 @@ async fn wait_for_envoy(port: u16, proxy: &Container) -> Result<()> {
     }
     Err(last.map_or_else(
         || anyhow::anyhow!("Envoy did not answer"),
-        |e| anyhow::Error::from(e).context("Envoy did not answer"),
+        |e| e.context("Envoy did not answer with the store's own response"),
     ))
+}
+
+/// Whether a response is one Envoy made itself because it could not reach the
+/// store, rather than the store's.
+fn is_envoy_local_reply(status: reqwest::StatusCode, body: &str) -> bool {
+    status == reqwest::StatusCode::SERVICE_UNAVAILABLE
+        && (body.starts_with("upstream connect error") || body.starts_with("no healthy upstream"))
 }
 
 /// Envoy's config for `latency: s3-standard`: S3 Standard's latency by method,

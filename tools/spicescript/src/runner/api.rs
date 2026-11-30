@@ -40,6 +40,10 @@ pub(super) async fn refresh(
     poll: Duration,
 ) -> Result<Duration> {
     const TIMEOUT: Duration = Duration::from_mins(5);
+    // Executor logs and `/metrics` are costly to read, so however often the
+    // status is polled, they are read at most every 100 ms: a timed refresh
+    // must not load the `spiced` it measures.
+    const COSTLY_EVERY: Duration = Duration::from_millis(100);
     let field = |info: &Value, key: &str| info.get(key).and_then(Value::as_str).map(str::to_string);
     // A runtime that does not report `last_refresh` (releases before it was
     // added) still publishes the time of the last refresh as a metric.
@@ -101,6 +105,7 @@ pub(super) async fn refresh(
     instance.spiced.refresh(dataset, refresh_sql).await?;
     let limit = max_wait(TIMEOUT);
     let deadline = Instant::now() + limit;
+    let mut costly_at: Option<Instant> = None;
     let outcome = loop {
         let info = instance.spiced.dataset_info(dataset).await?;
         let last = field(&info, "last_refresh");
@@ -108,7 +113,11 @@ pub(super) async fn refresh(
         if last.is_some() && last != last_before {
             break Ok(());
         }
-        if !instance.executors.is_empty() {
+        let costly = costly_at.is_none_or(|at| at.elapsed() >= COSTLY_EVERY);
+        if costly {
+            costly_at = Some(Instant::now());
+        }
+        if costly && !instance.executors.is_empty() {
             if executor_loads(instance) > executors_before {
                 break Ok(());
             }
@@ -117,7 +126,7 @@ pub(super) async fn refresh(
                 break Err(format!("an executor: {failure}"));
             }
         }
-        if by_metric {
+        if costly && by_metric {
             let at = refreshed_at(instance).await?;
             if at.is_some() && at != metric_before {
                 break Ok(());

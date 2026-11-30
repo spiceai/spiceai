@@ -598,6 +598,7 @@ struct Background {
 #[derive(Default)]
 struct BackgroundStats {
     iterations: u64,
+    /// How long each iteration that succeeded took.
     latencies: Vec<Duration>,
     /// Every failure's time and message, in order.
     errors: Vec<(chrono::DateTime<chrono::Utc>, String)>,
