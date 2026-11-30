@@ -30144,6 +30144,8 @@ impl CayenneTableProvider {
         self.run_test_pre_publish_hook().await;
         #[cfg(test)]
         self.run_test_pre_rewrite_commit_hook().await;
+        // Read before the fence: the check can walk the deletion index.
+        let held_tombstones_from_open = self.holds_tombstones_from_open();
         {
             let listing_guard = self.listing_fence.write().await;
             let snapshot_id_now = self.get_current_snapshot_id();
@@ -30264,7 +30266,6 @@ impl CayenneTableProvider {
             // As for the bake: a tombstone recorded meanwhile only shrinks the
             // difference, which overstates the yield.
             let held_before_clear = self.pk_deletion_snapshot().delete_len();
-            let held_tombstones_from_open = self.holds_tombstones_from_open();
             match &scope {
                 // The position-delete scope clears every tombstone below the
                 // datalake cap, through the shared in-memory clear, which keeps
@@ -33879,7 +33880,7 @@ impl CayenneTableProvider {
             .await?;
             let reclaimed =
                 held_before_prune.saturating_sub(self.pk_deletion_snapshot().delete_len());
-            self.record_reclaim_yield(
+            let rows_counted = self.record_reclaim_yield(
                 &bake_plan,
                 bake_position_deletes || held_tombstones_from_open,
                 reclaimed,
@@ -33891,7 +33892,7 @@ impl CayenneTableProvider {
                 held_before_prune,
                 tombstones_reclaimed = reclaimed,
                 rows_removed = rows_deleted_by(&bake_plan),
-                measured = !(bake_position_deletes || held_tombstones_from_open),
+                rows_counted = ?rows_counted,
                 yield_per_thousand = self.context.deletion_index_yield_per_thousand(),
                 effective_trigger = self.context.effective_bake_deletion_index_trigger(),
                 "Seq-prefix bake recorded its deletion index yield"
@@ -35809,9 +35810,6 @@ impl CayenneTableProvider {
         if let Some(retained) = retained {
             self.install_retained_tombstones(retained);
         }
-        // What stays is the tombstones above the cap, as after a prune at it.
-        self.reclaim_yield_inputs
-            .record_prune_at_or_below(cold_cap.unwrap_or(i64::MAX));
     }
 
     /// The ids of every protected snapshot currently registered on this table.
@@ -35920,8 +35918,8 @@ impl CayenneTableProvider {
     }
 
     /// The newest delete sequence of the tombstones this table loaded from the
-    /// catalog, at open or by a reload, until a prune has dropped every tombstone
-    /// at or below it (see [`super::deletion_yield`]).
+    /// catalog, at open or by a reload, until the index was found to hold none at
+    /// or below it (see [`super::deletion_yield`]).
     fn tombstones_from_open_through(&self) -> Option<i64> {
         self.reclaim_yield_inputs.loaded_tombstones_through()
     }
@@ -35935,8 +35933,21 @@ impl CayenneTableProvider {
     /// Whether the deletion index may still hold a tombstone loaded from the
     /// catalog, whose rows a rewrite this process did not count may have removed
     /// (see [`super::deletion_yield`]). Read before a reclaim takes tombstones out.
+    /// The walk stops at the first such tombstone, and once the index holds none,
+    /// the table stops tracking them and later calls do not walk.
     fn holds_tombstones_from_open(&self) -> bool {
-        self.tombstones_from_open_through().is_some()
+        let Some(through) = self.tombstones_from_open_through() else {
+            return false;
+        };
+        if self
+            .pk_deletion_snapshot()
+            .holds_delete_at_or_below(through)
+        {
+            return true;
+        }
+        self.reclaim_yield_inputs
+            .forget_loaded_tombstones_through(through);
+        false
     }
 
     /// Track the tombstones a reload of the deletion index from the catalog
@@ -35960,22 +35971,23 @@ impl CayenneTableProvider {
     /// Record a reclaim's yield (see [`super::deletion_yield`]), unless it cannot
     /// be measured — its scan ran with position deletes it could not count, or it
     /// took out tombstones loaded from the catalog — in which case the yield
-    /// measured before it stands.
+    /// measured before it stands. Returns the rows the yield counted, or `None`
+    /// when it recorded none.
     fn record_reclaim_yield(
         &self,
         plan: &Arc<dyn ExecutionPlan>,
         unmeasurable: bool,
         tombstones_reclaimed: usize,
-    ) {
+    ) -> Option<u64> {
         let tombstones_reclaimed = u64::try_from(tombstones_reclaimed).unwrap_or(u64::MAX);
-        if let Some(rows_removed) = self.reclaim_yield_inputs.rows_for_reclaim(
+        let rows_counted = self.reclaim_yield_inputs.rows_for_reclaim(
             rows_deleted_by(plan),
             tombstones_reclaimed,
             unmeasurable,
-        ) {
-            self.context
-                .record_deletion_index_yield(rows_removed, tombstones_reclaimed);
-        }
+        )?;
+        self.context
+            .record_deletion_index_yield(rows_counted, tombstones_reclaimed);
+        Some(rows_counted)
     }
 
     /// Drop the position deletes that target files of `snapshot_ids` — snapshots
@@ -36077,7 +36089,7 @@ impl CayenneTableProvider {
         input_ids: &[String],
     ) -> Result<()> {
         // This off-fence publish bypasses `prune_deletion_index_at_or_below`, so it
-        // raises the floor and records the prune for the reclaim yield itself.
+        // raises the floor itself.
         let pruned_through = self.pruned_through(cutoff);
         let bake = BakeOutput {
             snapshot_at_capture,
@@ -36144,14 +36156,9 @@ impl CayenneTableProvider {
         match outcome {
             OffFencePrune::Published => {
                 self.raise_pruned_delete_floor(pruned_through);
-                self.reclaim_yield_inputs.record_prune_at_or_below(cutoff);
                 return Ok(());
             }
-            OffFencePrune::NothingToPrune => {
-                self.reclaim_yield_inputs.record_prune_at_or_below(cutoff);
-                return Ok(());
-            }
-            OffFencePrune::OutputNotLive => return Ok(()),
+            OffFencePrune::NothingToPrune | OffFencePrune::OutputNotLive => return Ok(()),
             OffFencePrune::LostRace => {}
         }
         let _fence = self.listing_fence.write().await;
@@ -36457,7 +36464,6 @@ impl CayenneTableProvider {
     #[doc(hidden)]
     pub fn prune_deletion_index_at_or_below(&self, cutoff: i64) {
         let pruned_through = self.pruned_through(cutoff);
-        self.reclaim_yield_inputs.record_prune_at_or_below(cutoff);
         match &self.pk_deletion_strategy {
             PkDeletionStrategyWithCache::Int64Pk {
                 deletion_snapshot, ..
