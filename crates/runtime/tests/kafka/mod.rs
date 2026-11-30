@@ -21,8 +21,12 @@ use app::AppBuilder;
 use arrow::array::{Int64Array, UInt64Array};
 use data_components::kafka::{KafkaConfig, KafkaConsumer, SslIdentification};
 use futures::TryStreamExt;
+use rdkafka::Offset;
+use rdkafka::config::ClientConfig;
+use rdkafka::consumer::{BaseConsumer, CommitMode, Consumer};
+use rdkafka::topic_partition_list::TopicPartitionList;
 use runtime::Runtime;
-use serde_json::json;
+use serde_json::{Value, json};
 
 pub mod bootstrap;
 mod full_text;
@@ -374,6 +378,107 @@ async fn kafka_fetch_latest_message_multi_partition_test() -> anyhow::Result<()>
                 "latest non-tombstone across all partitions should be the message with timestamp 2000"
             );
 
+            Ok(())
+        })
+        .await
+}
+
+fn integration_kafka_config(port: u16) -> KafkaConfig {
+    KafkaConfig {
+        brokers: format!("localhost:{port}"),
+        security_protocol: "SASL_PLAINTEXT".to_string(),
+        sasl_mechanism: bootstrap::KAFKA_SASL_MECHANISM.to_string(),
+        sasl_username: Some(bootstrap::KAFKA_SASL_USERNAME.to_string()),
+        sasl_password: Some(bootstrap::KAFKA_SASL_PASSWORD.to_string()),
+        ssl_ca_location: None,
+        ssl_certificate_location: None,
+        ssl_key_location: None,
+        ssl_key_password: None,
+        enable_ssl_certificate_verification: true,
+        ssl_endpoint_identification_algorithm: SslIdentification::None,
+        consumer_group_id: None,
+        metrics_store: None,
+    }
+}
+
+fn commit_group_past_start(
+    port: u16,
+    group_id: &str,
+    topic: &str,
+    next_offset: i64,
+) -> anyhow::Result<()> {
+    let mut config = ClientConfig::new();
+    config
+        .set("bootstrap.servers", format!("localhost:{port}"))
+        .set("group.id", group_id)
+        .set("security.protocol", "SASL_PLAINTEXT")
+        .set("sasl.mechanism", bootstrap::KAFKA_SASL_MECHANISM)
+        .set("sasl.username", bootstrap::KAFKA_SASL_USERNAME)
+        .set("sasl.password", bootstrap::KAFKA_SASL_PASSWORD)
+        .set("enable.auto.commit", "false")
+        .set("auto.offset.reset", "earliest");
+    let consumer: BaseConsumer = config.create()?;
+    let mut assignment = TopicPartitionList::new();
+    assignment.add_partition_offset(topic, 0, Offset::Offset(next_offset))?;
+    consumer.assign(&assignment)?;
+    consumer.commit(&assignment, CommitMode::Sync)?;
+    Ok(())
+}
+
+async fn collect_json_ids(consumer: &KafkaConsumer, n: usize) -> anyhow::Result<Vec<i64>> {
+    let mut ids = Vec::with_capacity(n);
+    for i in 0..n {
+        let msg = tokio::time::timeout(
+            Duration::from_secs(15),
+            consumer.next_json::<Value, Value>(),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("timed out waiting for Kafka message {i}"))?
+        .map_err(|e| anyhow::anyhow!("failed to read Kafka message {i}: {e}"))?
+        .ok_or_else(|| anyhow::anyhow!("Kafka returned no message at {i}"))?;
+        let id = msg
+            .value()
+            .get("id")
+            .and_then(Value::as_i64)
+            .ok_or_else(|| anyhow::anyhow!("Kafka message {i} had no numeric id"))?;
+        ids.push(id);
+    }
+    Ok(ids)
+}
+
+/// A recorded checkpoint with no offsets must start at the beginning of the topic
+/// even when the recorded consumer group has already committed past those messages.
+#[tokio::test]
+async fn kafka_empty_checkpoint_starts_from_the_beginning() -> anyhow::Result<()> {
+    let _tracing = init_tracing(Some("integration=debug,info"));
+
+    test_request_context()
+        .scope(async {
+            let topic = "empty_checkpoint_begin";
+            let group = "recorded-empty-checkpoint";
+            let (running_container, producer) = start_kafka_docker_container(&[topic]).await?;
+            let port = running_container.host_port(19092)?;
+
+            let messages: Vec<serde_json::Value> =
+                vec![json!({"id": 1}), json!({"id": 2}), json!({"id": 3})];
+            send_messages_to_kafka(&producer, topic, &messages).await?;
+
+            commit_group_past_start(port, group, topic, 3)?;
+
+            let kafka_config = integration_kafka_config(port);
+            let consumer = KafkaConsumer::create_for_checkpoint(topic, group, &kafka_config, &[])?;
+            consumer.subscribe(topic)?;
+
+            let ids = collect_json_ids(&consumer, 3).await?;
+            running_container.remove().await.map_err(|e| {
+                tracing::error!("running_container.remove: {e}");
+                anyhow::Error::msg(e.to_string())
+            })?;
+
+            anyhow::ensure!(
+                ids == vec![1, 2, 3],
+                "empty checkpoint must re-read from the beginning, got {ids:?}"
+            );
             Ok(())
         })
         .await

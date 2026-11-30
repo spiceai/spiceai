@@ -521,14 +521,15 @@ async fn init_kafka_consumer(
 }
 
 /// The consumer that reads `topic` for `dataset` as `metadata`, the dataset's
-/// recorded checkpoint, says: in its consumer group, from its offsets.
+/// recorded checkpoint, says: in its consumer group, from its offsets, or from
+/// the beginning of each partition when it has stored none.
 fn consumer_for_metadata(
     dataset: &DatasetSpec,
     topic: &str,
     kafka_config: &KafkaConfig,
     metadata: KafkaMetadata,
 ) -> DataConnectorResult<(KafkaConsumer, SchemaRef)> {
-    let kafka_consumer = KafkaConsumer::create_with_existing_group_id(
+    let kafka_consumer = KafkaConsumer::create_for_checkpoint(
         &dataset.name.to_string(),
         &metadata.consumer_group_id,
         kafka_config,
