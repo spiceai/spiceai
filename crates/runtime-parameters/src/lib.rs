@@ -1585,6 +1585,41 @@ mod test {
     }
 
     #[test]
+    fn redact_error_message_scrubs_a_gcs_401_service_account_key_echo() {
+        static SPECS: &[ParameterSpec] =
+            &[ParameterSpec::component("service_account_key").secret()];
+        const KEY: &str = concat!(
+            r#"{"type":"service_account","private_key_id":"gcs-repro-key-id-0001","#,
+            r#""private_key":"-----BEGIN PRIVATE KEY-----\nGCSREPROCANARY0001\n-----END PRIVATE KEY-----\n"}"#
+        );
+        let params = Parameters::new(
+            vec![(
+                "service_account_key".to_string(),
+                SecretString::from(KEY.to_string()),
+            )],
+            "gcs",
+            SPECS,
+        )
+        .with_secret_sources(HashMap::from([(
+            "service_account_key".to_string(),
+            "${secrets:GCS_SA_KEY}".to_string(),
+        )]));
+        let echoed = format!(
+            "Client error with status 401 Unauthorized: Invalid Credentials invalid jwt {KEY}"
+        );
+        let redacted = params.redact_error_message(&echoed);
+        assert!(
+            !redacted.contains(KEY),
+            "resolved GCS service account key leaked: {redacted}"
+        );
+        assert!(
+            !redacted.contains("GCSREPROCANARY0001"),
+            "GCS private key canary leaked: {redacted}"
+        );
+        assert!(redacted.contains("401 Unauthorized"), "{redacted}");
+    }
+
+    #[test]
     fn redact_error_message_keeps_auth_method_and_region() {
         static SPECS: &[ParameterSpec] = &[
             ParameterSpec::component("auth").secret(),

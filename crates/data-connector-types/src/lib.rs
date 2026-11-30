@@ -422,6 +422,17 @@ mod tests {
         }
     }
 
+    fn s3_connect_error(body: String) -> DataConnectorError {
+        DataConnectorError::UnableToConnectInternal {
+            dataconnector: "s3".to_string(),
+            connector_component: ConnectorComponent::from(&DatasetSpec::new(
+                "s3://spiceai-demo-datasets/tpch/nation/",
+                "nation".into(),
+            )),
+            source: body.into(),
+        }
+    }
+
     #[test]
     fn s3_error_body_hides_access_key_id_in_connect_error() {
         const KEY: &str = "AKIAMINREPRO0000TEST";
@@ -431,20 +442,33 @@ mod tests {
              <Message>The AWS Access Key Id you provided does not exist in our records.</Message>\
              <AWSAccessKeyId>{KEY}</AWSAccessKeyId></Error>"
         );
-        let error = DataConnectorError::UnableToConnectInternal {
-            dataconnector: "s3".to_string(),
-            connector_component: ConnectorComponent::from(&DatasetSpec::new(
-                "s3://spiceai-demo-datasets/tpch/nation/",
-                "nation".into(),
-            )),
-            source: body.into(),
-        };
-        let shown = error.to_string();
+        let shown = s3_connect_error(body).to_string();
         assert!(!shown.contains(KEY), "{shown}");
         assert!(
             shown.contains("<AWSAccessKeyId>***</AWSAccessKeyId>"),
             "{shown}"
         );
         assert!(shown.contains("InvalidAccessKeyId"), "{shown}");
+    }
+
+    #[test]
+    fn s3_error_body_hides_signature_does_not_match_material() {
+        const KEY: &str = "AKIAMINREPRO0000TEST";
+        const SIGNATURE: &str = "7a9c3e1f0b2d4e6a8c0e1f3b5d7a9c1e2f4b6d8a";
+        let body = format!(
+            "Generic {{ store: S3 }}: Server returned non-2xx status code: 403 Forbidden: \
+             <Error><Code>SignatureDoesNotMatch</Code>\
+             <Message>The request signature we calculated does not match the signature you provided.</Message>\
+             <AWSAccessKeyId>{KEY}</AWSAccessKeyId>\
+             <SignatureProvided>{SIGNATURE}</SignatureProvided></Error>"
+        );
+        let shown = s3_connect_error(body).to_string();
+        assert!(!shown.contains(KEY), "{shown}");
+        assert!(!shown.contains(SIGNATURE), "{shown}");
+        assert!(
+            shown.contains("<SignatureProvided>***</SignatureProvided>"),
+            "{shown}"
+        );
+        assert!(shown.contains("SignatureDoesNotMatch"), "{shown}");
     }
 }

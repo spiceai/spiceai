@@ -103,3 +103,5 @@ A claim of before/after needs the same helper on trunk and on the branch, with t
 ```
 
 `compare` launches each binary in its own work directory, drives, then checks: trunk's datasets JSON and log grep contain `AKIAMINREPRO0000TEST`; the branch's contain none.
+
+The live harness is `InvalidAccessKeyId`. `SignatureDoesNotMatch` (including `<SignatureProvided>`), a GCS 401 that echoes `service_account_key`, HTTP 401, and a connection-string parse error are covered by unit tests in `redact`, `runtime-object-store` (`RedactedErrors` / `redact_error`), `runtime-parameters`, `data-connector-types`, and `connector-gcs`. The object-store wrap is `build_s3_object_store` and `build_gcs_object_store`.

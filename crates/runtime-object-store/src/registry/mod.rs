@@ -1197,6 +1197,19 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn s3_store_wraps_errors_for_redaction() {
+        let url =
+            Url::parse("s3://spiceai-demo-datasets/tpch/nation/#auth=public").expect("valid URL");
+        let store = SpiceObjectStoreRegistry::new(Handle::current())
+            .get_store(&url)
+            .expect("a public S3 store builds without credentials");
+        assert!(
+            format!("{store:?}").contains("RedactedErrors"),
+            "S3 store must wrap errors so they are redacted: {store:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn an_unsupported_store_error_leaves_out_the_url_credentials() {
         let url = Url::parse(
             "s3a://user:url-password@bucket/tables/t/?sig=query-secret#key=AKIAEXAMPLE&secret=fragment-secret",

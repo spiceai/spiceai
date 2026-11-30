@@ -117,13 +117,15 @@ const CREDENTIAL_PARAM_ENDINGS: &[&str] = &[
 ];
 
 /// AWS S3 error-body elements that echo credentials or the request they signed.
-/// Tag match is case-insensitive.
+/// Tag match is case-insensitive. `SignatureDoesNotMatch` includes
+/// `SignatureProvided` and the access key id; both are stripped.
 const S3_ERROR_BODY_TAGS: &[&str] = &[
     "AWSAccessKeyId",
     "StringToSign",
     "StringToSignBytes",
     "CanonicalRequest",
     "CanonicalRequestBytes",
+    "SignatureProvided",
 ];
 
 fn is_scheme_char(c: char) -> bool {
@@ -556,9 +558,10 @@ fn replace_xml_element(message: &str, tag: &str) -> String {
 
 /// `message` with the contents of AWS S3 error-body elements that echo an
 /// access key or the signed request (`AWSAccessKeyId`, `StringToSign`,
-/// `CanonicalRequest`, and their `Bytes` variants) replaced with `***`.
-/// Tag names are matched case-insensitively. The rest of the body, including
-/// `<Code>` and `<Message>`, is kept so the error can still be classified.
+/// `CanonicalRequest`, their `Bytes` variants, and `SignatureProvided`)
+/// replaced with `***`. Tag names are matched case-insensitively. The rest of
+/// the body, including `<Code>` and `<Message>`, is kept so the error can
+/// still be classified.
 #[must_use]
 pub fn redact_s3_error_body(message: &str) -> String {
     S3_ERROR_BODY_TAGS
@@ -1004,24 +1007,48 @@ mod tests {
         );
     }
 
+    /// Real-shaped `InvalidAccessKeyId` body from S3 (`object_store` wraps this
+    /// after `Server returned non-2xx status code: 403 Forbidden:`).
+    fn s3_invalid_access_key_id_xml(key: &str) -> String {
+        format!(
+            "Server returned non-2xx status code: 403 Forbidden: \
+             <?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+             <Error>\
+             <Code>InvalidAccessKeyId</Code>\
+             <Message>The AWS Access Key Id you provided does not exist in our records.</Message>\
+             <AWSAccessKeyId>{key}</AWSAccessKeyId>\
+             <RequestId>EXAMPLEREQUESTID</RequestId>\
+             <HostId>ePyh1examplehostid</HostId>\
+             </Error>"
+        )
+    }
+
+    /// Real-shaped `SignatureDoesNotMatch` body. S3 echoes the access key id
+    /// and the signature that was sent.
+    fn s3_signature_does_not_match_xml(key: &str, signature: &str) -> String {
+        format!(
+            "Server returned non-2xx status code: 403 Forbidden: \
+             <?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+             <Error>\
+             <Code>SignatureDoesNotMatch</Code>\
+             <Message>The request signature we calculated does not match the signature you provided. Check your key and signing method.</Message>\
+             <AWSAccessKeyId>{key}</AWSAccessKeyId>\
+             <StringToSign>AWS4-HMAC-SHA256\n20261130T031900Z\n20261130/us-east-1/s3/aws4_request\ncanonical-hash</StringToSign>\
+             <StringToSignBytes>41 57 53 34 2d 48 4d 41 43 2d 53 48 41 32 35 36</StringToSignBytes>\
+             <CanonicalRequest>GET\n/tpch/nation/\n\nhost:spiceai-demo-datasets.s3.amazonaws.com\nx-amz-content-sha256:UNSIGNED-PAYLOAD\nx-amz-date:20261130T031900Z\n\nhost;x-amz-content-sha256;x-amz-date\nUNSIGNED-PAYLOAD</CanonicalRequest>\
+             <CanonicalRequestBytes>47 45 54 0a 2f 74 70 63 68</CanonicalRequestBytes>\
+             <SignatureProvided>{signature}</SignatureProvided>\
+             <RequestId>EXAMPLEREQUESTID</RequestId>\
+             <HostId>ePyh1examplehostid</HostId>\
+             </Error>"
+        )
+    }
+
     #[test]
-    fn redact_s3_error_body_strips_access_key_and_signature_material() {
-        let body = concat!(
-            "Server returned non-2xx status code: 403 Forbidden: ",
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
-            "<Error><Code>InvalidAccessKeyId</Code>",
-            "<Message>The AWS Access Key Id you provided does not exist in our records.</Message>",
-            "<AWSAccessKeyId>AKIAMINREPRO0000TEST</AWSAccessKeyId>",
-            "<StringToSign>AWS4-HMAC-SHA256\n20260101</StringToSign>",
-            "<StringToSignBytes>41 57 53</StringToSignBytes>",
-            "<CanonicalRequest>GET\n/nation/</CanonicalRequest>",
-            "<CanonicalRequestBytes>47 45 54</CanonicalRequestBytes>",
-            "</Error>"
-        );
-        let redacted = redact_s3_error_body(body);
-        assert!(!redacted.contains("AKIAMINREPRO0000TEST"), "{redacted}");
-        assert!(!redacted.contains("AWS4-HMAC-SHA256"), "{redacted}");
-        assert!(!redacted.contains("GET\n/nation/"), "{redacted}");
+    fn redact_s3_error_body_strips_invalid_access_key_id_xml() {
+        const KEY: &str = "AKIAMINREPRO0000TEST";
+        let redacted = redact_s3_error_body(&s3_invalid_access_key_id_xml(KEY));
+        assert!(!redacted.contains(KEY), "{redacted}");
         assert!(
             redacted.contains("<AWSAccessKeyId>***</AWSAccessKeyId>"),
             "{redacted}"
@@ -1032,6 +1059,45 @@ mod tests {
         );
         assert!(
             redacted.contains("does not exist in our records"),
+            "{redacted}"
+        );
+        assert!(
+            redacted.contains("<HostId>ePyh1examplehostid</HostId>"),
+            "{redacted}"
+        );
+    }
+
+    #[test]
+    fn redact_s3_error_body_strips_signature_does_not_match_xml() {
+        const KEY: &str = "AKIAMINREPRO0000TEST";
+        const SIGNATURE: &str = "7a9c3e1f0b2d4e6a8c0e1f3b5d7a9c1e2f4b6d8a";
+        let redacted = redact_s3_error_body(&s3_signature_does_not_match_xml(KEY, SIGNATURE));
+        assert!(!redacted.contains(KEY), "{redacted}");
+        assert!(!redacted.contains(SIGNATURE), "{redacted}");
+        assert!(!redacted.contains("AWS4-HMAC-SHA256"), "{redacted}");
+        assert!(!redacted.contains("GET\n/tpch/nation/"), "{redacted}");
+        assert!(
+            redacted.contains("<AWSAccessKeyId>***</AWSAccessKeyId>"),
+            "{redacted}"
+        );
+        assert!(
+            redacted.contains("<SignatureProvided>***</SignatureProvided>"),
+            "{redacted}"
+        );
+        assert!(
+            redacted.contains("<StringToSign>***</StringToSign>"),
+            "{redacted}"
+        );
+        assert!(
+            redacted.contains("<CanonicalRequest>***</CanonicalRequest>"),
+            "{redacted}"
+        );
+        assert!(
+            redacted.contains("<Code>SignatureDoesNotMatch</Code>"),
+            "{redacted}"
+        );
+        assert!(
+            redacted.contains("does not match the signature you provided"),
             "{redacted}"
         );
     }
