@@ -39,6 +39,16 @@ limitations under the License.
 //! A key that parses as an integer is never extracted: those functions use such a
 //! key as an index when the document is an array, which a top-level value cannot
 //! reproduce.
+//!
+//! A file may also store, for a key whose values are nearly all of one JSON type,
+//! the answer of the function that reads that type (`json_get_str` for strings,
+//! `json_get_int` for integers, `json_get_float` for other numbers, `json_get_bool`
+//! for booleans): [`JsonAnswer`]. A scan then reads `json_get_str(json, key)` for
+//! that file's rows as a column, with nothing to evaluate per row. The answer is
+//! the function's value function over the key's text, which equals the function
+//! over the whole document for every row, so where a file has no stored answer the
+//! scan computes it from the stored text or the JSON column instead, with the same
+//! result.
 
 mod adapter;
 mod rewrite;
@@ -68,11 +78,12 @@ use datafusion::physical_expr::projection::{ProjectionExpr, ProjectionExprs};
 use datafusion::physical_plan::{ExecutionPlan, PhysicalExpr};
 use jiter::{Jiter, Peek};
 
-pub(crate) use adapter::JsonKeyExprAdapterFactory;
+pub(crate) use adapter::{JsonKeyExprAdapterFactory, StoredReads};
 pub use rewrite::{CayenneJsonKeyRewrite, JsonKeyScanResolver, JsonKeyScanTable};
 #[doc(hidden)]
 pub use stored::StoredJsonKeys;
 pub(crate) use stored::{SAMPLE_ROWS as STORED_KEYS_SAMPLE_ROWS, append_to_stream};
+pub use value::JsonAnswer;
 
 /// The text of the value under top-level `key` in `json`, as the `json_get_*`
 /// functions find it; `None` when they find nothing: `json` is not an object, it
@@ -188,15 +199,18 @@ fn for_each_top_level_key(json: &str, mut on_key: impl FnMut(&str)) -> bool {
     }
 }
 
-/// Prefix of the name of every column Cayenne derives from a JSON column's key.
+/// Prefix of the name of every column Cayenne derives from a JSON column's key:
+/// the key's text ([`hidden_column_name`]) and a function's answer over it
+/// ([`hidden_answer_column_name`]).
 const JSON_KEY_COLUMN_PREFIX: &str = "__cayenne_json_key";
 
 /// Version of the rules a JSON key column's values follow: [`top_level_value`],
 /// as proven against the `json_get_*` functions of the `datafusion-functions-json`
 /// version Cayenne links. It is part of every key column's name
-/// ([`hidden_column_name`]), and a scan reads only a file's column of the current
-/// name, so a file written under other rules has its values computed again from
-/// its JSON column rather than read.
+/// ([`hidden_column_name`]) and every answer column's
+/// ([`hidden_answer_column_name`]), and a scan reads only a file's column of the
+/// current name, so a file written under other rules has its values computed
+/// again from its JSON column rather than read.
 ///
 /// Bump it whenever [`top_level_value`] changes what it returns, or a
 /// `datafusion-functions-json` or `jiter` upgrade changes an answer the
@@ -205,6 +219,20 @@ const JSON_KEY_COLUMN_PREFIX: &str = "__cayenne_json_key";
 /// `the_semantics_version_was_proven_against_the_linked_json_crates` fails when
 /// either crate's locked version moves, to make that check happen.
 pub(crate) const JSON_KEY_SEMANTICS_VERSION: u32 = 1;
+
+/// Version of the answers a stored answer column holds: what `json_get_str`,
+/// `json_get_int`, `json_get_float` and `json_get_bool` return for a key's text
+/// ([`JsonAnswer`]). It is part of every answer column's name
+/// ([`hidden_answer_column_name`]), beside [`JSON_KEY_SEMANTICS_VERSION`], so a file
+/// whose answers were computed by functions that answered differently is computed
+/// again rather than read, while its key text, which does not depend on what the
+/// functions return, is still read.
+///
+/// Bump it whenever one of those functions answers a value's text differently: the
+/// test `stored_answers_were_recorded_under_the_current_semantics_version` fails
+/// when any of their answers over a fixed corpus of texts changes, and names the
+/// fingerprint to record with the bumped version.
+pub(crate) const JSON_ANSWER_SEMANTICS_VERSION: u32 = 1;
 
 /// The name of the column holding [`top_level_value`] of `key` in JSON column
 /// `json_column`: what a scan calls the column it derives, and what a data file
@@ -222,9 +250,30 @@ pub fn hidden_column_name(json_column: &str, key: &str) -> String {
     )
 }
 
+/// The name of the column holding `answer`'s function over `key` of JSON column
+/// `json_column`, `f(json_column, key)`: what a scan calls the column it derives,
+/// and what a data file calls the column storing those answers for its rows:
+/// `__cayenne_json_key:v<key rules>:<function>.v<answer rules>:<length of the
+/// column name>:<column>:<key>`. It carries [`JSON_KEY_SEMANTICS_VERSION`] and
+/// [`JSON_ANSWER_SEMANTICS_VERSION`], so an answer computed under other rules for
+/// either has another name.
+///
+/// It never equals a [`hidden_column_name`], whose third segment is the column's
+/// length, all digits, where this one's is a function name; distinct `(function,
+/// json_column, key)` triples never share a name, as there.
+#[must_use]
+pub fn hidden_answer_column_name(json_column: &str, key: &str, answer: JsonAnswer) -> String {
+    format!(
+        "{JSON_KEY_COLUMN_PREFIX}:v{JSON_KEY_SEMANTICS_VERSION}:{}.v{JSON_ANSWER_SEMANTICS_VERSION}:{}:{json_column}:{key}",
+        answer.function_name(),
+        json_column.len()
+    )
+}
+
 /// A column a Cayenne scan derives from one of its table's JSON columns: per row,
 /// the text of the value under one top-level key ([`top_level_value`]), as
-/// `Utf8View`, NULL where the key is not found.
+/// `Utf8View`, NULL where the key is not found; or, with an [`JsonAnswer`], that
+/// function's answer for the key, in the function's own result type.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct JsonKeyColumn {
     /// Index of the JSON column in the table's schema.
@@ -232,7 +281,11 @@ pub struct JsonKeyColumn {
     /// Name of the JSON column, which the scan checks against its own schema.
     source_name: String,
     key: String,
+    /// The function whose answer the column holds; `None` for the key's text.
+    answer: Option<JsonAnswer>,
     name: String,
+    /// The column's field in a scan's output.
+    field: FieldRef,
 }
 
 impl JsonKeyColumn {
@@ -240,11 +293,47 @@ impl JsonKeyColumn {
     /// for a key that parses as an integer (see [`is_shreddable_key`]).
     #[must_use]
     pub(crate) fn new(source: usize, source_name: &str, key: &str) -> Option<Self> {
-        is_shreddable_key(key).then(|| Self {
+        if !is_shreddable_key(key) {
+            return None;
+        }
+        let name = hidden_column_name(source_name, key);
+        Some(Self {
             source,
             source_name: source_name.to_string(),
             key: key.to_string(),
-            name: hidden_column_name(source_name, key),
+            answer: None,
+            field: Arc::new(Field::new(&name, DataType::Utf8View, true)),
+            name,
+        })
+    }
+
+    /// `answer`'s function over `key` of the JSON column `source_name` at
+    /// `source`, or `None` for a key that parses as an integer.
+    #[must_use]
+    pub(crate) fn answer(
+        source: usize,
+        source_name: &str,
+        key: &str,
+        answer: JsonAnswer,
+    ) -> Option<Self> {
+        if !is_shreddable_key(key) {
+            return None;
+        }
+        let name = hidden_answer_column_name(source_name, key, answer);
+        // The function's own result field, under the column's name.
+        let field = answer
+            .return_field()
+            .ok()?
+            .as_ref()
+            .clone()
+            .with_name(&name);
+        Some(Self {
+            source,
+            source_name: source_name.to_string(),
+            key: key.to_string(),
+            answer: Some(answer),
+            field: Arc::new(field),
+            name,
         })
     }
 
@@ -266,16 +355,23 @@ impl JsonKeyColumn {
         &self.key
     }
 
+    /// The function whose answer this column holds; `None` for the key's text.
+    #[must_use]
+    pub fn answer_of(&self) -> Option<JsonAnswer> {
+        self.answer
+    }
+
     /// The column's name in a scan's output.
     #[must_use]
     pub fn name(&self) -> &str {
         &self.name
     }
 
-    /// The column's field in a scan's output.
+    /// The column's field in a scan's output: `Utf8View` for the key's text, the
+    /// function's own result field for an answer.
     #[must_use]
     pub fn field(&self) -> FieldRef {
-        Arc::new(Field::new(&self.name, DataType::Utf8View, true))
+        Arc::clone(&self.field)
     }
 
     /// Whether `schema` (a table's schema) holds this column's JSON column at its
@@ -288,17 +384,57 @@ impl JsonKeyColumn {
     }
 
     /// `__cayenne_json_top_level_value(<json column>, '<key>')` over `schema`,
-    /// where the JSON column is at [`Self::source`].
+    /// where the JSON column is at [`Self::source`]; for an answer, its value
+    /// function over that.
     fn computed(&self, schema: &Schema) -> Result<Arc<dyn PhysicalExpr>> {
         let json: Arc<dyn PhysicalExpr> = Arc::new(Column::new(&self.source_name, self.source));
+        self.computed_from(json, schema, &Arc::new(ConfigOptions::default()))
+    }
+
+    /// This column computed from `json`, an expression over `schema` returning
+    /// the JSON column's documents.
+    pub(crate) fn computed_from(
+        &self,
+        json: Arc<dyn PhysicalExpr>,
+        schema: &Schema,
+        config: &Arc<ConfigOptions>,
+    ) -> Result<Arc<dyn PhysicalExpr>> {
         let key: Arc<dyn PhysicalExpr> =
             Arc::new(Literal::new(ScalarValue::Utf8(Some(self.key.clone()))));
-        Ok(Arc::new(ScalarFunctionExpr::try_new(
+        let text: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::try_new(
             Arc::clone(&JSON_TOP_LEVEL_VALUE_UDF),
             vec![json, key],
             schema,
-            Arc::new(ConfigOptions::default()),
-        )?))
+            Arc::clone(config),
+        )?);
+        let Some(answer) = self.answer else {
+            return Ok(text);
+        };
+        let answer: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::try_new(
+            answer.value_function(),
+            vec![text],
+            schema,
+            Arc::clone(config),
+        )?);
+        // A scan declares the column with this column's field.
+        let computed = answer.data_type(schema)?;
+        if computed != *self.field.data_type() {
+            return exec_err!(
+                "Cannot compute JSON key column '{}': its function returns {computed}, not {}",
+                self.name,
+                self.field.data_type()
+            );
+        }
+        Ok(answer)
+    }
+
+    /// This column for the rows of `json`, a JSON column's documents.
+    fn values(&self, json: &dyn Array) -> Result<ArrayRef> {
+        let text = top_level_values(json, &self.key)?;
+        match self.answer {
+            None => Ok(text),
+            Some(answer) => answer.evaluate(&text),
+        }
     }
 }
 
@@ -425,7 +561,7 @@ pub(crate) fn with_json_key_columns(
                 key.source
             );
         };
-        columns.push(top_level_values(json.as_ref(), &key.key)?);
+        columns.push(key.values(json.as_ref())?);
     }
     Ok(RecordBatch::try_new_with_options(
         Arc::clone(schema),
@@ -923,8 +1059,12 @@ mod tests {
                  answer changed, fix top_level_value and bump JSON_KEY_SEMANTICS_VERSION in \
                  crates/cayenne/src/json_shred.rs, so files whose key columns were stored \
                  under the old rules are computed again rather than read; if a value \
-                 function's answer changed, fix its fast path in json_shred/value.rs. Then \
-                 record {name} at its new version in PROVEN_AGAINST."
+                 function's answer changed, fix its fast path in json_shred/value.rs, and \
+                 if json_get_str, json_get_int, json_get_float or json_get_bool answer a \
+                 value differently, bump JSON_ANSWER_SEMANTICS_VERSION as \
+                 stored_answers_were_recorded_under_the_current_semantics_version asks, so \
+                 stored answers are computed again rather than read. Then record {name} \
+                 at its new version in PROVEN_AGAINST."
             );
         }
     }

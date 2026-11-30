@@ -15,7 +15,9 @@ limitations under the License.
 */
 
 //! Per file, a scan reads a JSON key column from the values the file stores for
-//! it, or computes it from the file's JSON column when the file stores none.
+//! it, or computes it from the file's JSON column when the file stores none; and
+//! an answer column from the answers the file stores for it, or computes it with
+//! its function's value function over the key column, read or computed as above.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -30,21 +32,45 @@ use datafusion::physical_expr_adapter::{
 };
 use datafusion::physical_plan::PhysicalExpr;
 
-use super::{JsonTopLevelValue, hidden_column_name, is_json_text_type};
+use super::value::JsonValueFunction;
+use super::{JsonTopLevelValue, hidden_answer_column_name, hidden_column_name, is_json_text_type};
+
+/// How many key columns scans read from files' stored columns rather than
+/// computed, one per file and column.
+#[derive(Debug, Default)]
+pub(crate) struct StoredReads {
+    /// Key columns read from a file's stored key text.
+    pub(crate) values: AtomicU64,
+    /// Answer columns read from a file's stored answers.
+    pub(crate) answers: AtomicU64,
+}
 
 /// Adapts a file scan's expressions to each file, as `DataFusion`'s default
-/// adapter does, after replacing every `__cayenne_json_top_level_value(<column>,
-/// '<key>')` with the column the file stores those values in, when it has one.
+/// adapter does, after replacing what the file stores:
 ///
-/// A file stores them under [`hidden_column_name`], a column the table itself does
-/// not have; a column of that name that is also the table's is the table's data and
-/// is never read in place of the computed values. A file without such a column
-/// keeps the computation, which reads the file's JSON column.
+/// - every `<value function>(__cayenne_json_top_level_value(<column>, '<key>'))`
+///   whose function's answer a file can store ([`super::JsonAnswer`]) with the
+///   column the file stores those answers in, when it has one of the
+///   expression's type;
+/// - every remaining `__cayenne_json_top_level_value(<column>, '<key>')` with the
+///   column the file stores those values in, when it has one.
+///
+/// The first is the expression of an answer column, and also of a value function
+/// over a key column that the plan pushed into the scan: either way the stored
+/// answer is its value for every row.
+///
+/// A file stores them under [`hidden_answer_column_name`] and
+/// [`hidden_column_name`], columns the table itself does not have; a column of
+/// either name that is also the table's is the table's data and is never read in
+/// place of the computed values. A file without such a column keeps the
+/// computation: an answer the value function computes from the key column, which
+/// the file may still store; a key column the extraction computes from the
+/// file's JSON column.
 #[derive(Debug)]
 pub(crate) struct JsonKeyExprAdapterFactory {
     inner: Arc<dyn PhysicalExprAdapterFactory>,
-    /// Counts each key column read from a file's stored values.
-    stored_reads: Option<Arc<AtomicU64>>,
+    /// Counts each column read from a file's stored columns.
+    stored_reads: Option<Arc<StoredReads>>,
 }
 
 impl JsonKeyExprAdapterFactory {
@@ -61,9 +87,9 @@ impl JsonKeyExprAdapterFactory {
         Arc::new(Self::new())
     }
 
-    /// [`Self::shared`], adding one to `stored_reads` for each key column it
-    /// reads from a file's stored values.
-    pub(crate) fn counting(stored_reads: Arc<AtomicU64>) -> Arc<dyn PhysicalExprAdapterFactory> {
+    /// [`Self::shared`], counting in `stored_reads` each key and answer column it
+    /// reads from a file's stored columns.
+    pub(crate) fn counting(stored_reads: Arc<StoredReads>) -> Arc<dyn PhysicalExprAdapterFactory> {
         Arc::new(Self {
             stored_reads: Some(stored_reads),
             ..Self::new()
@@ -94,21 +120,24 @@ struct JsonKeyExprAdapter {
     inner: Arc<dyn PhysicalExprAdapter>,
     logical_file_schema: SchemaRef,
     physical_file_schema: SchemaRef,
-    stored_reads: Option<Arc<AtomicU64>>,
+    stored_reads: Option<Arc<StoredReads>>,
 }
 
 impl PhysicalExprAdapter for JsonKeyExprAdapter {
     fn rewrite(&self, expr: Arc<dyn PhysicalExpr>) -> Result<Arc<dyn PhysicalExpr>> {
         let expr = expr
             .transform_down(|expr| {
+                // A stored answer replaces the whole call; without one, the key
+                // column under it may still be stored.
                 Ok(self
-                    .stored_values(&expr)
+                    .stored_answers(&expr)
+                    .or_else(|| self.stored_values(&expr))
                     .map_or(Transformed::no(expr), |stored| {
                         Transformed::new(stored, true, TreeNodeRecursion::Jump)
                     }))
             })
             .data()?;
-        // The stored column is not in the logical schema; the default adapter
+        // The stored columns are not in the logical schema; the default adapter
         // resolves such a column against the file's own schema.
         self.inner.rewrite(expr)
     }
@@ -118,40 +147,86 @@ impl JsonKeyExprAdapter {
     /// The file's stored values for `expr`, when `expr` computes a JSON key column
     /// and the file stores that column.
     fn stored_values(&self, expr: &Arc<dyn PhysicalExpr>) -> Option<Arc<dyn PhysicalExpr>> {
-        let call = ScalarFunctionExpr::try_downcast_func::<JsonTopLevelValue>(expr.as_ref())?;
-        let [json, key] = call.args() else {
-            return None;
-        };
-        let json = json.downcast_ref::<Column>()?;
-        let ScalarValue::Utf8(Some(key)) = key.downcast_ref::<Literal>()?.value() else {
-            return None;
-        };
-        let name = hidden_column_name(json.name(), key);
-        if self.logical_file_schema.field_with_name(&name).is_ok() {
+        let (json, key) = top_level_value_call(expr)?;
+        let name = hidden_column_name(json, key);
+        let (stored, data_type) = self.stored_column(&name)?;
+        if !is_json_text_type(&data_type) {
             return None;
         }
-        let index = self.physical_file_schema.index_of(&name).ok()?;
-        let data_type = self.physical_file_schema.field(index).data_type();
-        if !is_json_text_type(data_type) {
-            return None;
-        }
-        let stored: Arc<dyn PhysicalExpr> = Arc::new(Column::new(&name, index));
-        if let Some(stored_reads) = &self.stored_reads {
-            stored_reads.fetch_add(1, Ordering::Relaxed);
-        }
-        Some(if *data_type == DataType::Utf8View {
+        self.count(|reads| &reads.values);
+        Some(if data_type == DataType::Utf8View {
             stored
         } else {
             Arc::new(CastExpr::new(stored, DataType::Utf8View, None))
         })
     }
+
+    /// The file's stored answers for `expr`, when `expr` computes an answer column
+    /// (an answer's value function over a computed key column) and the file stores
+    /// that function's answers for that key in the type `expr` returns, or in
+    /// another string type when `expr` returns a string.
+    fn stored_answers(&self, expr: &Arc<dyn PhysicalExpr>) -> Option<Arc<dyn PhysicalExpr>> {
+        let call = ScalarFunctionExpr::try_downcast_func::<JsonValueFunction>(expr.as_ref())?;
+        let answer = call
+            .fun()
+            .inner()
+            .downcast_ref::<JsonValueFunction>()?
+            .answer()?;
+        let [text] = call.args() else {
+            return None;
+        };
+        let (json, key) = top_level_value_call(text)?;
+        let name = hidden_answer_column_name(json, key, answer);
+        let (stored, data_type) = self.stored_column(&name)?;
+        let expected = call.return_type();
+        let read = if data_type == *expected {
+            stored
+        } else if is_json_text_type(&data_type) && is_json_text_type(expected) {
+            Arc::new(CastExpr::new(stored, expected.clone(), None))
+        } else {
+            return None;
+        };
+        self.count(|reads| &reads.answers);
+        Some(read)
+    }
+
+    /// The file's column `name` and its type, when the file has it and the table
+    /// does not: a table column of that name is the table's data.
+    fn stored_column(&self, name: &str) -> Option<(Arc<dyn PhysicalExpr>, DataType)> {
+        if self.logical_file_schema.field_with_name(name).is_ok() {
+            return None;
+        }
+        let index = self.physical_file_schema.index_of(name).ok()?;
+        let data_type = self.physical_file_schema.field(index).data_type().clone();
+        Some((Arc::new(Column::new(name, index)), data_type))
+    }
+
+    fn count(&self, counter: impl Fn(&StoredReads) -> &AtomicU64) {
+        if let Some(stored_reads) = &self.stored_reads {
+            counter(stored_reads).fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// The JSON column's name and the key of `expr`, when it is
+/// `__cayenne_json_top_level_value(<column>, '<key>')`.
+fn top_level_value_call(expr: &Arc<dyn PhysicalExpr>) -> Option<(&str, &str)> {
+    let call = ScalarFunctionExpr::try_downcast_func::<JsonTopLevelValue>(expr.as_ref())?;
+    let [json, key] = call.args() else {
+        return None;
+    };
+    let json = json.downcast_ref::<Column>()?;
+    let ScalarValue::Utf8(Some(key)) = key.downcast_ref::<Literal>()?.value() else {
+        return None;
+    };
+    Some((json.name(), key.as_str()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    use arrow::array::{Array, AsArray, Int64Array, RecordBatch, StringArray};
+    use arrow::array::{Array, ArrayRef, AsArray, Int64Array, RecordBatch, StringArray};
     use arrow::datatypes::{Field, Schema};
     use datafusion::datasource::file_format::FileFormat;
     use datafusion::datasource::listing::PartitionedFile;
@@ -385,5 +460,318 @@ mod tests {
             .await,
             computed
         );
+    }
+
+    /// `id` and `key`'s column, rendered, of a scan of `files` under
+    /// `table_schema`, with what the scan read from stored columns.
+    async fn scan_key(
+        dir: &std::path::Path,
+        files: &[(&str, u64)],
+        table_schema: &Arc<Schema>,
+        key: &JsonKeyColumn,
+        pushdown: ProjectionPushdown,
+    ) -> (Vec<(i64, Option<String>)>, DataType, Arc<StoredReads>) {
+        use arrow::util::display::array_value_to_string;
+
+        let ctx = SessionContext::new();
+        let options = VortexTableOptions {
+            projection_pushdown: pushdown,
+            ..VortexTableOptions::default()
+        };
+        let format =
+            VortexFormat::new_with_options(vortex_session::VortexSession::default(), options);
+        let projection =
+            file_projection_with_json_keys(table_schema, &[0], std::slice::from_ref(key), &[])
+                .expect("projection");
+        let source = format
+            .file_source(TableSchema::from(Arc::clone(table_schema)))
+            .try_pushdown_projection(&projection)
+            .expect("push the projection")
+            .expect("the source takes expressions");
+        let reads = Arc::new(StoredReads::default());
+        let mut builder = FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), source)
+            .with_expr_adapter(Some(JsonKeyExprAdapterFactory::counting(Arc::clone(
+                &reads,
+            ))));
+        for (name, size) in files {
+            let path = object_store::path::Path::from_filesystem_path(dir.join(name))
+                .expect("a filesystem path");
+            builder = builder.with_file(PartitionedFile::new(path.to_string(), *size));
+        }
+        let plan = format
+            .create_physical_plan(&ctx.state(), builder.build())
+            .await
+            .expect("plan the scan");
+        let data_type = plan.schema().field(1).data_type().clone();
+        let batches = collect(plan, ctx.task_ctx()).await.expect("run the scan");
+        let mut rows = Vec::new();
+        for batch in &batches {
+            assert_eq!(
+                batch.column(1).data_type(),
+                &data_type,
+                "one type per batch"
+            );
+            let ids = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("ids");
+            for row in 0..batch.num_rows() {
+                let value = batch.column(1);
+                rows.push((
+                    ids.value(row),
+                    (!value.is_null(row))
+                        .then(|| array_value_to_string(value, row).expect("render")),
+                ));
+            }
+        }
+        rows.sort();
+        (rows, data_type, reads)
+    }
+
+    /// A file that stores a function's answers for a key is read for the answer
+    /// column, in the function's result type; a file storing only the key's text
+    /// answers with the value function over that text; a file storing neither is
+    /// computed from. Answers stored under other rules' names, another function's
+    /// answers, answers of another type than the function's, and a table column
+    /// named like the answer column are never read. The stored answers and texts
+    /// differ from the computed ones on purpose, so the test can tell which a row
+    /// came from.
+    #[tokio::test]
+    async fn a_file_s_stored_answers_are_read_in_place_of_the_computed_ones() {
+        use super::super::{JsonAnswer, hidden_answer_column_name};
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let int_answer = hidden_answer_column_name("attributes", "status", JsonAnswer::Int);
+        let str_answer = hidden_answer_column_name("attributes", "status", JsonAnswer::Str);
+        let text = hidden_column_name("attributes", "status");
+        assert_eq!(
+            int_answer,
+            "__cayenne_json_key:v1:json_get_int.v1:10:attributes:status"
+        );
+        let documents = || {
+            StringArray::from(vec![
+                Some(r#"{"status": 200}"#),
+                Some(r#"{"status": "404"}"#),
+                None,
+                Some("[1]"),
+                Some(r#"{"status": 2.0, "x": 1}"#),
+            ])
+        };
+        let ids = |first: i64| Int64Array::from((first..first + 5).collect::<Vec<_>>());
+        let file = |name: &str, first: i64, extra: Vec<(String, DataType, ArrayRef)>| {
+            let mut fields = vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new("attributes", DataType::Utf8, true),
+            ];
+            let mut columns: Vec<ArrayRef> = vec![Arc::new(ids(first)), Arc::new(documents())];
+            for (column, data_type, values) in extra {
+                fields.push(Field::new(column, data_type, true));
+                columns.push(values);
+            }
+            (
+                name.to_string(),
+                RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).expect("batch"),
+            )
+        };
+        let ints =
+            |values: [Option<i64>; 5]| Arc::new(Int64Array::from(values.to_vec())) as ArrayRef;
+        let strings =
+            |values: [Option<&str>; 5]| Arc::new(StringArray::from(values.to_vec())) as ArrayRef;
+        let files = [
+            // The int answers, and texts that would answer otherwise.
+            file(
+                "answers.vortex",
+                1,
+                vec![
+                    (
+                        text.clone(),
+                        DataType::Utf8,
+                        strings([Some("7"), Some("7"), None, None, Some("7")]),
+                    ),
+                    (
+                        int_answer.clone(),
+                        DataType::Int64,
+                        ints([Some(1001), Some(1002), None, Some(1004), None]),
+                    ),
+                ],
+            ),
+            // Only the texts: the value function over them.
+            file(
+                "text_only.vortex",
+                11,
+                vec![(
+                    text.clone(),
+                    DataType::Utf8,
+                    strings([Some("77"), Some("\"78\""), None, Some("{}"), Some("79.0")]),
+                )],
+            ),
+            file("plain.vortex", 21, vec![]),
+            // Answers under other rules, of another function, and of another type.
+            file(
+                "not_the_answer.vortex",
+                31,
+                vec![
+                    (
+                        "__cayenne_json_key:v1:json_get_int.v0:10:attributes:status".to_string(),
+                        DataType::Int64,
+                        ints([Some(-1); 5]),
+                    ),
+                    (
+                        "__cayenne_json_key:v0:json_get_int.v1:10:attributes:status".to_string(),
+                        DataType::Int64,
+                        ints([Some(-2); 5]),
+                    ),
+                    (
+                        "__cayenne_json_key:v2:json_get_int.v1:10:attributes:status".to_string(),
+                        DataType::Int64,
+                        ints([Some(-3); 5]),
+                    ),
+                    (
+                        "__cayenne_json_key:v1:json_get_int.v2:10:attributes:status".to_string(),
+                        DataType::Int64,
+                        ints([Some(-4); 5]),
+                    ),
+                    (str_answer.clone(), DataType::Utf8, strings([Some("-5"); 5])),
+                    (
+                        hidden_answer_column_name("attributes", "status", JsonAnswer::Float),
+                        DataType::Float64,
+                        Arc::new(arrow::array::Float64Array::from(vec![Some(-6.0); 5])),
+                    ),
+                ],
+            ),
+            file(
+                "wrong_type.vortex",
+                41,
+                vec![(int_answer.clone(), DataType::Utf8, strings([Some("-7"); 5]))],
+            ),
+        ];
+        let mut written = Vec::new();
+        for (name, batch) in &files {
+            let size = write_vortex(&dir.path().join(name), batch).await;
+            written.push((name.as_str(), size));
+        }
+
+        let table = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("attributes", DataType::Utf8View, true),
+        ]));
+        let int_key =
+            JsonKeyColumn::answer(1, "attributes", "status", JsonAnswer::Int).expect("a key");
+        // json_get_int of the documents: 200, '404' parsed, NULL, an array, 2.0.
+        let computed = |first: i64| {
+            vec![
+                (first, Some("200".to_string())),
+                (first + 1, Some("404".to_string())),
+                (first + 2, None),
+                (first + 3, None),
+                (first + 4, Some("2".to_string())),
+            ]
+        };
+        let mut expected = vec![
+            (1, Some("1001".to_string())),
+            (2, Some("1002".to_string())),
+            (3, None),
+            (4, Some("1004".to_string())),
+            (5, None),
+            // json_get_int of the stored texts.
+            (11, Some("77".to_string())),
+            (12, Some("78".to_string())),
+            (13, None),
+            (14, None),
+            (15, Some("79".to_string())),
+        ];
+        expected.extend(computed(21));
+        expected.extend(computed(31));
+        expected.extend(computed(41));
+        for pushdown in [ProjectionPushdown::Off, ProjectionPushdown::On] {
+            let (rows, data_type, reads) =
+                scan_key(dir.path(), &written, &table, &int_key, pushdown).await;
+            assert_eq!(
+                rows, expected,
+                "{pushdown:?}: each file answers as it stores"
+            );
+            assert_eq!(data_type, DataType::Int64, "{pushdown:?}");
+            assert_eq!(
+                (
+                    reads.answers.load(Ordering::Relaxed),
+                    reads.values.load(Ordering::Relaxed)
+                ),
+                (1, 1),
+                "{pushdown:?}: one file's answers and one file's texts are read"
+            );
+        }
+
+        // json_get_str: the file storing its answers is read for them, cast from
+        // the type the file reads strings in; every other file computes them,
+        // the one storing the texts from its texts.
+        let str_key =
+            JsonKeyColumn::answer(1, "attributes", "status", JsonAnswer::Str).expect("a key");
+        let mut expected = vec![
+            (1, None),
+            (2, None),
+            (3, None),
+            (4, None),
+            (5, None),
+            (11, None),
+            (12, Some("78".to_string())),
+            (13, None),
+            (14, None),
+            (15, None),
+        ];
+        for first in [21, 41] {
+            expected.extend([
+                (first, None),
+                (first + 1, Some("404".to_string())),
+                (first + 2, None),
+                (first + 3, None),
+                (first + 4, None),
+            ]);
+        }
+        expected.extend((31..36).map(|id| (id, Some("-5".to_string()))));
+        expected.sort();
+        let (rows, data_type, reads) = scan_key(
+            dir.path(),
+            &written,
+            &table,
+            &str_key,
+            ProjectionPushdown::On,
+        )
+        .await;
+        assert_eq!(rows, expected, "json_get_str");
+        assert_eq!(data_type, DataType::Utf8, "json_get_str's result type");
+        assert_eq!(reads.answers.load(Ordering::Relaxed), 1);
+
+        // A table column named like the answer column is the table's data.
+        let named_like_answer = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("attributes", DataType::Utf8View, true),
+            Field::new(&int_answer, DataType::Int64, true),
+        ]));
+        let (rows, _, reads) = scan_key(
+            dir.path(),
+            &written,
+            &named_like_answer,
+            &int_key,
+            ProjectionPushdown::On,
+        )
+        .await;
+        // The texts are still the file's own: the first file's answer with them.
+        let mut computed_everywhere: Vec<_> = [21, 31, 41].into_iter().flat_map(computed).collect();
+        computed_everywhere.extend([
+            (1, Some("7".to_string())),
+            (2, Some("7".to_string())),
+            (3, None),
+            (4, None),
+            (5, Some("7".to_string())),
+            (11, Some("77".to_string())),
+            (12, Some("78".to_string())),
+            (13, None),
+            (14, None),
+            (15, Some("79".to_string())),
+        ]);
+        computed_everywhere.sort();
+        assert_eq!(rows, computed_everywhere);
+        assert_eq!(reads.answers.load(Ordering::Relaxed), 0);
     }
 }

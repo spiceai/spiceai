@@ -31,6 +31,14 @@ limitations under the License.
 //! The stored values are exact for every row, whatever the choice: each is
 //! [`super::top_level_value`] of the row's document, from one walk of the
 //! document for all of a column's keys.
+//!
+//! A stored key whose sampled values are nearly all of one JSON type also stores
+//! the answer of the function that reads that type ([`JsonAnswer`]): strings
+//! `json_get_str`, integers `json_get_int`, other numbers `json_get_float`,
+//! booleans `json_get_bool`. Each row's answer is the function's value function
+//! over the row's stored text, so it equals the function over the row's document
+//! whatever the row holds; the type only decides which function a query is
+//! likely to ask, and so whether storing its answer pays.
 
 use std::collections::HashMap;
 use std::ops::Range;
@@ -43,8 +51,8 @@ use datafusion::common::{Result, exec_err};
 use futures::{Stream, StreamExt};
 
 use super::{
-    for_each_top_level_key, hidden_column_name, is_json_text_type, is_shreddable_key,
-    top_level_value_ranges,
+    JsonAnswer, for_each_top_level_key, hidden_answer_column_name, hidden_column_name,
+    is_json_text_type, is_shreddable_key, top_level_value_ranges,
 };
 
 /// Rows at the head of a write that choose its stored keys.
@@ -67,6 +75,10 @@ const MAX_KEY_BYTES: usize = 256;
 /// many are not counted.
 const MAX_COUNTED_KEYS: usize = 16_384;
 
+/// Share, in percent, of a stored key's sampled values (found, and not JSON
+/// `null`) that must be of one JSON type for its function's answer to be stored.
+const MIN_ANSWER_TYPE_PERCENT: usize = 90;
+
 /// The JSON key columns every file of one write stores, after the write's own
 /// columns.
 #[derive(Debug)]
@@ -84,6 +96,65 @@ struct StoredColumn {
     /// columns take.
     data_type: DataType,
     keys: Vec<String>,
+    /// The answers stored after the key columns, in file order: each the index
+    /// in `keys` of the key it answers for, and the function.
+    answers: Vec<(usize, JsonAnswer)>,
+}
+
+/// How a stored key's sampled values divide among JSON types, to choose the
+/// answer it stores.
+#[derive(Debug, Default)]
+struct ValueTypes {
+    strings: usize,
+    integers: usize,
+    /// Numbers with a fraction or an exponent.
+    other_numbers: usize,
+    booleans: usize,
+    /// Objects, arrays, and texts that are not JSON.
+    others: usize,
+}
+
+impl ValueTypes {
+    /// Counts `text`, a key's value text, by its JSON type, read from its
+    /// spelling. JSON `null` is not counted: every function answers it NULL.
+    fn observe(&mut self, text: &str) {
+        let bytes = text.as_bytes();
+        match bytes.first() {
+            Some(b'"') => self.strings += 1,
+            Some(b'-' | b'0'..=b'9') => {
+                if bytes.iter().any(|byte| matches!(byte, b'.' | b'e' | b'E')) {
+                    self.other_numbers += 1;
+                } else {
+                    self.integers += 1;
+                }
+            }
+            Some(b't' | b'f') => self.booleans += 1,
+            Some(b'n') => {}
+            _ => self.others += 1,
+        }
+    }
+
+    /// The answer to store: the function reading the type at least
+    /// [`MIN_ANSWER_TYPE_PERCENT`] of the counted values have, integers and other
+    /// numbers together counting as numbers (`json_get_float`) when integers
+    /// alone fall short. `None` without such a type.
+    fn answer(&self) -> Option<JsonAnswer> {
+        let counted =
+            self.strings + self.integers + self.other_numbers + self.booleans + self.others;
+        let dominant =
+            |of_type: usize| counted > 0 && of_type * 100 >= counted * MIN_ANSWER_TYPE_PERCENT;
+        if dominant(self.strings) {
+            Some(JsonAnswer::Str)
+        } else if dominant(self.integers) {
+            Some(JsonAnswer::Int)
+        } else if dominant(self.integers + self.other_numbers) {
+            Some(JsonAnswer::Float)
+        } else if dominant(self.booleans) {
+            Some(JsonAnswer::Bool)
+        } else {
+            None
+        }
+    }
 }
 
 /// How often each key was found while sampling one column.
@@ -146,6 +217,53 @@ impl KeyCounts {
     }
 }
 
+/// Calls `on_document` with each of the first [`SAMPLE_ROWS`] values of the
+/// column `name` in `head`, NULL included.
+fn for_each_sampled_document(
+    head: &[RecordBatch],
+    name: &str,
+    mut on_document: impl FnMut(Option<&str>),
+) {
+    let mut rows = 0;
+    for batch in head {
+        if rows >= SAMPLE_ROWS {
+            break;
+        }
+        let Some(json) = batch.column_by_name(name) else {
+            continue;
+        };
+        let take = (SAMPLE_ROWS - rows).min(json.len());
+        rows += take;
+        let json = json.slice(0, take);
+        match json.data_type() {
+            DataType::Utf8 => json.as_string::<i32>().iter().for_each(&mut on_document),
+            DataType::LargeUtf8 => json.as_string::<i64>().iter().for_each(&mut on_document),
+            DataType::Utf8View => json.as_string_view().iter().for_each(&mut on_document),
+            _ => {}
+        }
+    }
+}
+
+/// Per key of `keys`, the JSON types of its values in the sampled documents of
+/// column `name`: one walk of each document for every key.
+fn sampled_value_types(head: &[RecordBatch], name: &str, keys: &[String]) -> Vec<ValueTypes> {
+    let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
+    let mut types: Vec<ValueTypes> = keys.iter().map(|_| ValueTypes::default()).collect();
+    let mut found: Vec<Option<Range<usize>>> = vec![None; keys.len()];
+    for_each_sampled_document(head, name, |document| {
+        let Some(document) = document else {
+            return;
+        };
+        top_level_value_ranges(document, &keys, &mut found);
+        for (types, range) in types.iter_mut().zip(&found) {
+            if let Some(text) = range.clone().and_then(|range| document.get(range)) {
+                types.observe(text);
+            }
+        }
+    });
+    types
+}
+
 impl StoredJsonKeys {
     /// The columns of `write_schema` that may be JSON: string columns the table
     /// (`table_schema`) has.
@@ -166,8 +284,8 @@ impl StoredJsonKeys {
     }
 
     /// The keys a write of `write_schema` stores for its `candidates`, chosen from
-    /// the first [`SAMPLE_ROWS`] rows of `head`, its first batches. `None` when it
-    /// stores none.
+    /// the first [`SAMPLE_ROWS`] rows of `head`, its first batches, and the
+    /// answers stored with them. `None` when it stores none.
     #[must_use]
     pub fn choose(
         write_schema: &Schema,
@@ -175,40 +293,38 @@ impl StoredJsonKeys {
         head: &[RecordBatch],
     ) -> Option<Self> {
         let mut columns = Vec::new();
-        let mut fields = Vec::new();
+        let mut key_fields = Vec::new();
+        let mut answer_fields = Vec::new();
         for &source in candidates {
             let field = write_schema.fields().get(source)?;
             let mut counts = KeyCounts::default();
-            for batch in head {
-                if counts.rows >= SAMPLE_ROWS {
-                    break;
-                }
-                let Some(json) = batch.column_by_name(field.name()) else {
-                    continue;
-                };
-                let take = (SAMPLE_ROWS - counts.rows).min(json.len());
-                let json = json.slice(0, take);
-                match json.data_type() {
-                    DataType::Utf8 => json
-                        .as_string::<i32>()
-                        .iter()
-                        .for_each(|doc| counts.observe(doc)),
-                    DataType::LargeUtf8 => json
-                        .as_string::<i64>()
-                        .iter()
-                        .for_each(|doc| counts.observe(doc)),
-                    DataType::Utf8View => json
-                        .as_string_view()
-                        .iter()
-                        .for_each(|doc| counts.observe(doc)),
-                    _ => {}
-                }
-            }
+            for_each_sampled_document(head, field.name(), |doc| counts.observe(doc));
             let keys = counts.chosen(field.name(), write_schema);
             if keys.is_empty() {
                 continue;
             }
-            fields.extend(keys.iter().map(|key| {
+            // A key's answer, typed as its function's result, unless the file
+            // already has a column of the answer column's name.
+            let mut answers = Vec::new();
+            for (slot, types) in sampled_value_types(head, field.name(), &keys)
+                .iter()
+                .enumerate()
+            {
+                let Some(answer) = types.answer() else {
+                    continue;
+                };
+                let name = hidden_answer_column_name(field.name(), &keys[slot], answer);
+                if write_schema.field_with_name(&name).is_ok() {
+                    continue;
+                }
+                let Ok(answer_field) = answer.return_field() else {
+                    continue;
+                };
+                answer_fields
+                    .push(Arc::new(answer_field.as_ref().clone().with_name(name)) as FieldRef);
+                answers.push((slot, answer));
+            }
+            key_fields.extend(keys.iter().map(|key| {
                 Arc::new(Field::new(
                     hidden_column_name(field.name(), key),
                     field.data_type().clone(),
@@ -219,9 +335,15 @@ impl StoredJsonKeys {
                 source,
                 data_type: field.data_type().clone(),
                 keys,
+                answers,
             });
         }
-        (!columns.is_empty()).then_some(Self { columns, fields })
+        // Every key column, then every answer column.
+        key_fields.extend(answer_fields);
+        (!columns.is_empty()).then_some(Self {
+            columns,
+            fields: key_fields,
+        })
     }
 
     /// `write_schema` followed by the stored key columns: the schema of each file.
@@ -250,6 +372,43 @@ impl StoredJsonKeys {
             .collect()
     }
 
+    /// The stored answer columns' `(JSON column, key, function)`, in file order.
+    #[must_use]
+    pub fn answers(&self, write_schema: &Schema) -> Vec<(String, String, JsonAnswer)> {
+        self.columns
+            .iter()
+            .flat_map(|column| {
+                let name = write_schema.field(column.source).name().clone();
+                column
+                    .answers
+                    .iter()
+                    .map(move |&(slot, answer)| (name.clone(), column.keys[slot].clone(), answer))
+            })
+            .collect()
+    }
+
+    /// The same stored keys without their answers: what a write stored before it
+    /// stored answers. For benchmarks of what the answers cost.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn without_answers(&self) -> Self {
+        let columns: Vec<StoredColumn> = self
+            .columns
+            .iter()
+            .map(|column| StoredColumn {
+                source: column.source,
+                data_type: column.data_type.clone(),
+                keys: column.keys.clone(),
+                answers: Vec::new(),
+            })
+            .collect();
+        let keys: usize = columns.iter().map(|column| column.keys.len()).sum();
+        Self {
+            columns,
+            fields: self.fields[..keys].to_vec(),
+        }
+    }
+
     /// `batch` (rows of the write's schema) followed by its stored key columns,
     /// under `file_schema` ([`Self::file_schema`]).
     ///
@@ -260,6 +419,7 @@ impl StoredJsonKeys {
     pub fn append(&self, batch: &RecordBatch, file_schema: &SchemaRef) -> Result<RecordBatch> {
         let rows = batch.num_rows();
         let mut columns = batch.columns().to_vec();
+        let mut answers = Vec::new();
         for column in &self.columns {
             let Some(json) = batch.columns().get(column.source) else {
                 return exec_err!(
@@ -267,8 +427,21 @@ impl StoredJsonKeys {
                     column.source
                 );
             };
-            columns.extend(column.values(json.as_ref())?);
+            let values = column.values(json.as_ref())?;
+            // Each answer from its key's values, row for row.
+            for &(slot, answer) in &column.answers {
+                let Some(texts) = values.get(slot) else {
+                    return exec_err!(
+                        "Cannot store the answers of {}: no key column {slot}",
+                        answer.function_name()
+                    );
+                };
+                answers.push(answer.evaluate(texts)?);
+            }
+            columns.extend(values);
         }
+        // Every key column, then every answer column, as `fields` lists them.
+        columns.extend(answers);
         Ok(RecordBatch::try_new_with_options(
             Arc::clone(file_schema),
             columns,
@@ -550,6 +723,7 @@ mod tests {
                     source: 0,
                     data_type: data_type.clone(),
                     keys: keys.iter().map(ToString::to_string).collect(),
+                    answers: Vec::new(),
                 }],
                 fields: keys
                     .iter()
@@ -578,5 +752,263 @@ mod tests {
                 assert_eq!(got, expected, "{data_type}: key {key}");
             }
         }
+    }
+
+    /// A JSON column of 100 objects, each with every key of `members`: key name,
+    /// then the value text of row `row`.
+    fn objects(members: &[(&str, &dyn Fn(usize) -> String)]) -> Vec<Option<String>> {
+        (0..100)
+            .map(|row| {
+                let members: Vec<String> = members
+                    .iter()
+                    .map(|(key, value)| format!("\"{key}\": {}", value(row)))
+                    .collect();
+                Some(format!("{{{}}}", members.join(", ")))
+            })
+            .collect()
+    }
+
+    /// A stored key stores the answer of the function reading the JSON type at
+    /// least 90% of its sampled values (found, and not `null`) have: strings
+    /// `json_get_str`, integers `json_get_int`, numbers with integers short of
+    /// 90% `json_get_float`, booleans `json_get_bool`; a key with no such type
+    /// stores none, and neither does one whose answer column's name the file
+    /// already has.
+    #[test]
+    fn a_stored_key_stores_the_answer_its_values_type_asks_for() {
+        let taken = hidden_answer_column_name("attributes", "taken", JsonAnswer::Int);
+        let schema = schema(&[&taken]);
+        let string = |row: usize| format!("\"v{row}\"");
+        let int = |row: usize| row.to_string();
+        let attributes = objects(&[
+            // 91 strings, 9 integers.
+            ("s", &|row| if row < 91 { string(row) } else { int(row) }),
+            // 89 strings, 11 integers: neither type has 90%.
+            ("s89", &|row| if row < 89 { string(row) } else { int(row) }),
+            // 90 integers and 10 exponents: integers at exactly 90%.
+            ("i", &|row| {
+                if row < 90 {
+                    int(row)
+                } else {
+                    "1e3".to_string()
+                }
+            }),
+            // 50 integers, 45 decimals, 5 strings: 95% numbers.
+            ("f", &|row| match row {
+                0..50 => int(row),
+                50..95 => format!("{row}.5"),
+                _ => string(row),
+            }),
+            // 92 booleans and 8 nulls, which do not count.
+            ("b", &|row| match row {
+                0..8 => "null".to_string(),
+                _ if row % 2 == 0 => "true".to_string(),
+                _ => "false".to_string(),
+            }),
+            ("o", &|row| format!("{{\"x\": {row}}}")),
+            ("n", &|_| "null".to_string()),
+            // Integers, but the file already has a column of the answer's name.
+            ("taken", &int),
+        ]);
+        let body: Vec<&str> = (0..100).map(|_| "plain text").collect();
+        let candidates = StoredJsonKeys::candidates(&schema, &schema);
+        let stored =
+            StoredJsonKeys::choose(&schema, &candidates, &[batch(&schema, &attributes, &body)])
+                .expect("keys");
+        let answers: Vec<(String, JsonAnswer)> = stored
+            .answers(&schema)
+            .into_iter()
+            .map(|(column, key, answer)| {
+                assert_eq!(column, "attributes");
+                (key, answer)
+            })
+            .collect();
+        assert_eq!(
+            answers,
+            vec![
+                ("b".to_string(), JsonAnswer::Bool),
+                ("f".to_string(), JsonAnswer::Float),
+                ("i".to_string(), JsonAnswer::Int),
+                ("s".to_string(), JsonAnswer::Str),
+            ]
+        );
+        // Every key column, then every answer column, typed as its function's result.
+        let file_schema = stored.file_schema(&schema);
+        let stored_names: Vec<(&str, &DataType)> = file_schema
+            .fields()
+            .iter()
+            .skip(schema.fields().len())
+            .map(|field| (field.name().as_str(), field.data_type()))
+            .collect();
+        let mut expected: Vec<(String, DataType)> = ["b", "f", "i", "n", "o", "s", "s89", "taken"]
+            .iter()
+            .map(|key| (hidden_column_name("attributes", key), DataType::Utf8))
+            .collect();
+        expected.extend(
+            [
+                ("b", JsonAnswer::Bool, DataType::Boolean),
+                ("f", JsonAnswer::Float, DataType::Float64),
+                ("i", JsonAnswer::Int, DataType::Int64),
+                ("s", JsonAnswer::Str, DataType::Utf8),
+            ]
+            .map(|(key, answer, data_type)| {
+                (
+                    hidden_answer_column_name("attributes", key, answer),
+                    data_type,
+                )
+            }),
+        );
+        assert_eq!(
+            stored_names,
+            expected
+                .iter()
+                .map(|(name, data_type)| (name.as_str(), data_type))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(stored.without_answers().answers(&schema), Vec::new());
+        assert_eq!(
+            stored.without_answers().file_schema(&schema).fields().len(),
+            schema.fields().len() + 8
+        );
+    }
+
+    /// Each stored answer is its function's answer for the row's document, the
+    /// `datafusion-functions-json` function itself called on the documents, for
+    /// values of every type, malformed and duplicate values, non-objects and
+    /// NULL, in every string type a JSON column can have.
+    #[test]
+    fn stored_answers_are_each_row_s_function_answer() {
+        use datafusion::common::ScalarValue;
+        use datafusion::common::config::ConfigOptions;
+        use datafusion::logical_expr::{ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs};
+
+        let documents = vec![
+            Some(r#"{"k": "short", "v": 1}"#),
+            Some(r#"{"k": 404, "v": "12"}"#),
+            Some(r#"{"k": "404", "v": 2.0}"#),
+            Some(r#"{"v": [1, oops], "k": "after a malformed value"}"#),
+            Some(r#"{"k": [1, oops], "v": 3}"#),
+            None,
+            Some(r#"{"k": "a value longer than twelve bytes", "k": "dup", "v": true}"#),
+            Some(r#"{"k": "été \/", "v": "true"}"#),
+            Some(r#"{"k": 1.5e3, "v": false}"#),
+            Some(r#"{"k": null, "v": null}"#),
+            Some(r#"{"k": 99999999999999999999, "v": -0}"#),
+            Some("[1, 2]"),
+            Some(""),
+            Some(r#"{"v": {"nested": true}}"#),
+        ];
+        let keys = ["k", "v"];
+        let originals = [
+            (
+                JsonAnswer::Str,
+                datafusion_functions_json::udfs::json_get_str_udf(),
+            ),
+            (
+                JsonAnswer::Int,
+                datafusion_functions_json::udfs::json_get_int_udf(),
+            ),
+            (
+                JsonAnswer::Float,
+                datafusion_functions_json::udfs::json_get_float_udf(),
+            ),
+            (
+                JsonAnswer::Bool,
+                datafusion_functions_json::udfs::json_get_bool_udf(),
+            ),
+        ];
+        let mut answered = 0;
+        for data_type in [DataType::Utf8, DataType::LargeUtf8, DataType::Utf8View] {
+            let json: ArrayRef = match data_type {
+                DataType::Utf8 => Arc::new(StringArray::from(documents.clone())),
+                DataType::LargeUtf8 => {
+                    Arc::new(arrow::array::LargeStringArray::from(documents.clone()))
+                }
+                _ => Arc::new(StringViewArray::from(documents.clone())),
+            };
+            let write_schema = Arc::new(Schema::new(vec![Field::new(
+                "doc",
+                data_type.clone(),
+                true,
+            )]));
+            // Both keys store every answer, whatever their values' types.
+            let all_answers: Vec<(usize, JsonAnswer)> = (0..keys.len())
+                .flat_map(|slot| JsonAnswer::ALL.map(|answer| (slot, answer)))
+                .collect();
+            let mut fields: Vec<FieldRef> = keys
+                .iter()
+                .map(|key| {
+                    Arc::new(Field::new(
+                        hidden_column_name("doc", key),
+                        data_type.clone(),
+                        true,
+                    )) as FieldRef
+                })
+                .collect();
+            fields.extend(all_answers.iter().map(|&(slot, answer)| {
+                Arc::new(
+                    answer
+                        .return_field()
+                        .expect("field")
+                        .as_ref()
+                        .clone()
+                        .with_name(hidden_answer_column_name("doc", keys[slot], answer)),
+                ) as FieldRef
+            }));
+            let stored = StoredJsonKeys {
+                columns: vec![StoredColumn {
+                    source: 0,
+                    data_type: data_type.clone(),
+                    keys: keys.iter().map(ToString::to_string).collect(),
+                    answers: all_answers.clone(),
+                }],
+                fields,
+            };
+            let file_schema = stored.file_schema(&write_schema);
+            let batch = RecordBatch::try_new(write_schema, vec![Arc::clone(&json)]).expect("batch");
+            let written = stored.append(&batch, &file_schema).expect("append");
+            assert_eq!(written.schema(), file_schema);
+            for (position, &(slot, answer)) in all_answers.iter().enumerate() {
+                let got = written.column(1 + keys.len() + position);
+                let (_, original) = originals
+                    .iter()
+                    .find(|(of, _)| *of == answer)
+                    .expect("an original");
+                let key = ScalarValue::Utf8(Some(keys[slot].to_string()));
+                let arg_fields: Vec<FieldRef> = vec![
+                    Arc::new(Field::new("doc", data_type.clone(), true)),
+                    Arc::new(Field::new("key", DataType::Utf8, false)),
+                ];
+                let return_field = original
+                    .return_field_from_args(ReturnFieldArgs {
+                        arg_fields: &arg_fields,
+                        scalar_arguments: &[None, Some(&key)],
+                    })
+                    .expect("return field");
+                let expected = original
+                    .invoke_with_args(ScalarFunctionArgs {
+                        args: vec![
+                            ColumnarValue::Array(Arc::clone(&json)),
+                            ColumnarValue::Scalar(key),
+                        ],
+                        arg_fields,
+                        number_rows: json.len(),
+                        return_field,
+                        config_options: Arc::new(ConfigOptions::default()),
+                    })
+                    .expect("invoke")
+                    .into_array(json.len())
+                    .expect("array");
+                assert_eq!(
+                    got.as_ref(),
+                    expected.as_ref(),
+                    "{data_type}: {} of key {}",
+                    answer.function_name(),
+                    keys[slot]
+                );
+                answered += expected.len() - expected.null_count();
+            }
+        }
+        assert!(answered >= 40, "only {answered} answers compared");
     }
 }

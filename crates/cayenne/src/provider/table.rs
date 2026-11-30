@@ -2761,11 +2761,11 @@ pub struct CayenneTableProvider {
     /// [`Self::scan_file_statistics`]. Shared by `clone_for_write` copies, like the
     /// cache it fills.
     scan_file_statistics_flights: Arc<ScanFileStatisticsFlights>,
-    /// JSON key column reads a file scan answered from the values a data file
-    /// stores rather than from its JSON column; shared by `clone_for_write`
-    /// copies. Diagnostic: tests read it to require that the stored values were
-    /// read.
-    json_key_stored_reads: Arc<AtomicU64>,
+    /// JSON key and answer column reads a file scan answered from the columns a
+    /// data file stores rather than by computing them; shared by
+    /// `clone_for_write` copies. Diagnostic: tests read it to require that the
+    /// stored columns were read.
+    json_key_stored_reads: Arc<json_shred::StoredReads>,
     /// Unpruned snapshot directory listing (paths + footer stats) for the
     /// current file set. Keyed by snapshot id, [`Self::current_dir_generation`],
     /// and [`Self::listing_cache_epoch`] so a publish that adds files cannot
@@ -46746,6 +46746,19 @@ impl CayenneTableProvider {
     #[must_use]
     pub fn json_key_stored_reads(&self) -> u64 {
         self.json_key_stored_reads
+            .values
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// How many answer column reads (`json_get_str(json, key)` and the other
+    /// functions whose answers a file can store) this table's file scans have
+    /// answered from the answers a data file stores, rather than by computing
+    /// them. Exposed so tests can require that a scan read the stored answers.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn json_key_stored_answer_reads(&self) -> u64 {
+        self.json_key_stored_reads
+            .answers
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 

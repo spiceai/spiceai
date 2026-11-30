@@ -65,8 +65,9 @@ use arrow::array::{
 };
 use arrow::buffer::ScalarBuffer;
 use arrow::compute::{interleave, take};
-use arrow::datatypes::{DataType, FieldRef, UnionFields, UnionMode};
+use arrow::datatypes::{DataType, Field, FieldRef, UnionFields, UnionMode};
 use datafusion::common::Result;
+use datafusion::common::config::ConfigOptions;
 use datafusion::logical_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
     Volatility,
@@ -150,6 +151,144 @@ impl JsonValueFunction {
         Self {
             function,
             signature: Signature::any(1, Volatility::Immutable),
+        }
+    }
+
+    /// The answer this function computes, when a file can store it.
+    pub(crate) fn answer(&self) -> Option<JsonAnswer> {
+        JsonAnswer::ALL
+            .into_iter()
+            .find(|answer| answer.function() == self.function)
+    }
+}
+
+/// A JSON function whose answer for one key a data file can store beside the key's
+/// text, so a scan reads `f(json, key)` for those rows instead of computing it: one
+/// of the four functions that answer each row with one typed scalar.
+///
+/// The answer for a row is `f`'s value function over the row's key text, which
+/// equals `f(json, key)` of the row's document (see the parent module and this
+/// module's documentation). A file stores it under
+/// [`super::hidden_answer_column_name`], which names the function and the
+/// versions of the rules both the text and the answer follow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum JsonAnswer {
+    /// `json_get_str`: the string, NULL for any other value.
+    Str,
+    /// `json_get_int`: the integer, an integral float, or a string parsing as one.
+    Int,
+    /// `json_get_float`: any number, or a string parsing as one.
+    Float,
+    /// `json_get_bool`: the boolean, or a string parsing as one.
+    Bool,
+}
+
+impl JsonAnswer {
+    /// Every function whose answer a file can store.
+    pub const ALL: [Self; 4] = [Self::Str, Self::Int, Self::Float, Self::Bool];
+
+    fn function(self) -> Function {
+        match self {
+            Self::Str => Function::GetStr,
+            Self::Int => Function::GetInt,
+            Self::Float => Function::GetFloat,
+            Self::Bool => Function::GetBool,
+        }
+    }
+
+    /// The function's SQL name, as a stored answer column's name spells it.
+    #[must_use]
+    pub fn function_name(self) -> &'static str {
+        match self {
+            Self::Str => "json_get_str",
+            Self::Int => "json_get_int",
+            Self::Float => "json_get_float",
+            Self::Bool => "json_get_bool",
+        }
+    }
+
+    /// The answer `udf`, one of the JSON functions, gives for a key with no path
+    /// after it, when a file can store it. By identity, as the rewrite matches
+    /// functions.
+    pub(crate) fn of(udf: &ScalarUDF) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|answer| functions_of(answer.function()).0.as_ref() == udf)
+    }
+
+    /// The value function computing this answer from a key column.
+    pub(crate) fn value_function(self) -> Arc<ScalarUDF> {
+        Arc::clone(&functions_of(self.function()).1)
+    }
+
+    /// The answer's field over a key column: the function's own result field over
+    /// a `Utf8View` key column, which a scan returns. Its type is the same over any
+    /// string type: `return_type_check` in `datafusion-functions-json` changes it
+    /// only for a dictionary, which a key column never is.
+    ///
+    /// # Errors
+    ///
+    /// When the function rejects a string argument.
+    pub(crate) fn return_field(self) -> Result<FieldRef> {
+        let arg_fields: [FieldRef; 1] = [Arc::new(Field::new("value", DataType::Utf8View, true))];
+        self.value_function()
+            .return_field_from_args(ReturnFieldArgs {
+                arg_fields: &arg_fields,
+                scalar_arguments: &[None],
+            })
+    }
+
+    /// The answer for every row of `texts`, a key column in any string type: its
+    /// value function over the column, as a projection evaluates it.
+    ///
+    /// # Errors
+    ///
+    /// Any error of the function.
+    pub(crate) fn evaluate(self, texts: &ArrayRef) -> Result<ArrayRef> {
+        let udf = self.value_function();
+        let arg_fields: Vec<FieldRef> = vec![Arc::new(Field::new(
+            "value",
+            texts.data_type().clone(),
+            true,
+        ))];
+        let return_field = udf.return_field_from_args(ReturnFieldArgs {
+            arg_fields: &arg_fields,
+            scalar_arguments: &[None],
+        })?;
+        udf.invoke_with_args(ScalarFunctionArgs {
+            args: vec![ColumnarValue::Array(Arc::clone(texts))],
+            arg_fields,
+            number_rows: texts.len(),
+            return_field,
+            config_options: Arc::clone(&EVALUATE_CONFIG),
+        })?
+        .into_array(texts.len())
+    }
+}
+
+/// The configuration a stored answer is computed under. Neither the value
+/// functions nor the functions they fall back to read any of it.
+static EVALUATE_CONFIG: LazyLock<Arc<ConfigOptions>> =
+    LazyLock::new(|| Arc::new(ConfigOptions::default()));
+
+/// `function`'s original and value function in [`FUNCTIONS`].
+fn functions_of(function: Function) -> &'static (Arc<ScalarUDF>, Arc<ScalarUDF>) {
+    &FUNCTIONS[function.slot()]
+}
+
+impl Function {
+    /// Where this function is in [`Function::ALL`], and so in [`FUNCTIONS`].
+    fn slot(self) -> usize {
+        match self {
+            Self::Get => 0,
+            Self::GetStr => 1,
+            Self::GetInt => 2,
+            Self::GetFloat => 3,
+            Self::GetBool => 4,
+            Self::GetJson => 5,
+            Self::GetArray => 6,
+            Self::AsText => 7,
+            Self::Length => 8,
         }
     }
 }
@@ -713,9 +852,7 @@ impl JsonUnionRows {
 mod tests {
     use super::*;
     use arrow::array::{LargeStringArray, StringViewArray};
-    use arrow::datatypes::Field;
     use datafusion::common::ScalarValue;
-    use datafusion::common::config::ConfigOptions;
 
     /// A small seeded generator, so a failure names the seed that reproduces it.
     struct Rng(u64);
@@ -1287,5 +1424,115 @@ mod tests {
         ] {
             assert_eq!(plain(other), None, "{other:?} is not plain");
         }
+    }
+
+    #[test]
+    fn every_function_is_in_its_slot() {
+        for (slot, function) in Function::ALL.into_iter().enumerate() {
+            assert_eq!(function.slot(), slot, "{function:?}");
+            assert_eq!(functions_of(function).0.as_ref(), &*function.original());
+        }
+        for answer in JsonAnswer::ALL {
+            assert_eq!(answer.function().original().name(), answer.function_name());
+            assert_eq!(
+                JsonAnswer::of(&answer.function().original()),
+                Some(answer),
+                "{answer:?}"
+            );
+            assert_eq!(answer.value_function().name(), answer.function().name());
+        }
+        for function in [Function::Get, Function::GetJson, Function::AsText] {
+            assert_eq!(JsonAnswer::of(&function.original()), None, "{function:?}");
+        }
+    }
+
+    /// The fingerprint of what the functions whose answers files store return over
+    /// a fixed corpus of value texts, per [`super::super::JSON_ANSWER_SEMANTICS_VERSION`]
+    /// it was recorded under.
+    const RECORDED_ANSWER_FINGERPRINTS: [(u32, u64); 1] = [(1, 0xa833_bf56_c081_61f1)];
+
+    /// FNV-1a over `bytes`, continuing from `hash`.
+    fn fnv1a(mut hash: u64, bytes: &[u8]) -> u64 {
+        for &byte in bytes {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        hash
+    }
+
+    /// The answers stored answer columns hold were recorded under the current
+    /// [`super::super::JSON_ANSWER_SEMANTICS_VERSION`]: `json_get_str`,
+    /// `json_get_int`, `json_get_float` and `json_get_bool` (the functions
+    /// themselves, not their value functions) answer a fixed corpus of value texts
+    /// exactly as when the version was recorded. A file's stored answers were
+    /// computed by the functions linked when it was written; when the functions
+    /// answer differently, the version must move so those answers are computed
+    /// again rather than read.
+    #[test]
+    fn stored_answers_were_recorded_under_the_current_semantics_version() {
+        let mut texts: Vec<Option<String>> = EDGE_TEXTS
+            .iter()
+            .map(|text| Some((*text).to_string()))
+            .collect();
+        texts.push(None);
+        let mut rng = Rng(0x000a_75e5);
+        for _ in 0..4096 {
+            texts.push(Some(logs_text(&mut rng)));
+            texts.push(Some(number_text(&mut rng)));
+            texts.push(Some(fuzz_text(&mut rng)));
+        }
+        let values: ArrayRef = Arc::new(StringViewArray::from(
+            texts.iter().map(Option::as_deref).collect::<Vec<_>>(),
+        ));
+        let mut fingerprint = 0xcbf2_9ce4_8422_2325_u64;
+        for answer in JsonAnswer::ALL {
+            let (_, answers) = call(&answer.function().original(), &values);
+            fingerprint = fnv1a(fingerprint, answer.function_name().as_bytes());
+            for row in 0..answers.len() {
+                if answers.is_null(row) {
+                    fingerprint = fnv1a(fingerprint, &[0xff]);
+                    continue;
+                }
+                let bytes: Vec<u8> = match answers.data_type() {
+                    DataType::Utf8 => {
+                        let value = answers.as_string::<i32>().value(row);
+                        let mut bytes = value.len().to_le_bytes().to_vec();
+                        bytes.extend_from_slice(value.as_bytes());
+                        bytes
+                    }
+                    DataType::Int64 => answers
+                        .as_primitive::<arrow::datatypes::Int64Type>()
+                        .value(row)
+                        .to_le_bytes()
+                        .to_vec(),
+                    DataType::Float64 => answers
+                        .as_primitive::<arrow::datatypes::Float64Type>()
+                        .value(row)
+                        .to_bits()
+                        .to_le_bytes()
+                        .to_vec(),
+                    DataType::Boolean => vec![u8::from(answers.as_boolean().value(row))],
+                    other => panic!("{} returns {other}", answer.function_name()),
+                };
+                fingerprint = fnv1a(fingerprint, &[0]);
+                fingerprint = fnv1a(fingerprint, &bytes);
+            }
+        }
+        let version = super::super::JSON_ANSWER_SEMANTICS_VERSION;
+        let recorded = RECORDED_ANSWER_FINGERPRINTS
+            .iter()
+            .find(|(of, _)| *of == version)
+            .map(|(_, fingerprint)| *fingerprint);
+        assert_eq!(
+            recorded,
+            Some(fingerprint),
+            "json_get_str, json_get_int, json_get_float or json_get_bool answer a value \
+             differently than when JSON_ANSWER_SEMANTICS_VERSION {version} was recorded \
+             (fingerprint {fingerprint:#018x}). Files store these answers, and would serve \
+             the old ones: bump JSON_ANSWER_SEMANTICS_VERSION in crates/cayenne/src/json_shred.rs \
+             and record ({}, {fingerprint:#018x}) in RECORDED_ANSWER_FINGERPRINTS, after \
+             value_functions_answer_as_the_json_functions_do passes.",
+            version + 1
+        );
     }
 }

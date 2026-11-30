@@ -24,7 +24,11 @@ limitations under the License.
 //! JSON column, and the JSON column leaves the scan when nothing else reads it.
 //! With no path left after the key, the call becomes the function's value
 //! function instead ([`super::value`]), which answers as the function does on a
-//! value's text without parsing it as JSON where its spelling is plain.
+//! value's text without parsing it as JSON where its spelling is plain; and for
+//! `json_get_str`, `json_get_int`, `json_get_float` and `json_get_bool`
+//! ([`super::JsonAnswer`]) it becomes an *answer column* of the scan, which a file
+//! that stores the function's answer for the key serves as is, and any other file
+//! computes with the value function, from its stored key text where it has it.
 //!
 //! The rewritten scan is a [`JsonKeyScanTable`] over the table: its schema is the
 //! table's followed by the key columns. Planning it asks the table for the key
@@ -52,15 +56,13 @@ use datafusion::logical_expr::{
     Expr, Filter, LogicalPlan, Projection, TableProviderFilterPushDown, TableScan, TableScanBuilder,
 };
 use datafusion::optimizer::{ApplyOrder, OptimizerConfig, OptimizerRule};
-use datafusion::physical_expr::ScalarFunctionExpr;
-use datafusion::physical_expr::expressions::{Column, Literal};
+use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::{ExecutionPlan, PhysicalExpr};
 
 use super::value::{is_rewritten_function, value_function_for};
 use super::{
-    JSON_TOP_LEVEL_VALUE_UDF, JsonKeyColumn, JsonKeyColumnScan, is_json_text_type,
-    schema_with_json_keys,
+    JsonAnswer, JsonKeyColumn, JsonKeyColumnScan, is_json_text_type, schema_with_json_keys,
 };
 use crate::provider::CayenneTableProvider;
 
@@ -78,7 +80,10 @@ pub type JsonKeyScanResolver =
 /// `json_length`, where `<key>` is a non-NULL string literal that does not parse as
 /// an integer and every argument after it is a non-NULL string or integer literal.
 /// With no argument after the key, `f(<key column>)` is `f`'s value function, which
-/// gives `f`'s answers and output field.
+/// gives `f`'s answers and output field; for a function whose answer a file can
+/// store ([`super::JsonAnswer`]), the call is instead a column of the scan holding
+/// that answer, typed as `f`'s result, which each file serves from its stored
+/// answer where it has one and computes otherwise.
 ///
 /// `DataFusion`'s leaf-expression extraction has already moved such calls into a
 /// projection directly over their scan by the time this rule runs, which is why the
@@ -87,6 +92,8 @@ pub type JsonKeyScanResolver =
 /// scan filter reads it.
 pub struct CayenneJsonKeyRewrite {
     resolver: JsonKeyScanResolver,
+    /// Whether a call whose answer a file can store becomes an answer column.
+    answer_columns: bool,
 }
 
 impl Default for CayenneJsonKeyRewrite {
@@ -115,7 +122,24 @@ impl CayenneJsonKeyRewrite {
     /// The rule over scans whose provider `resolver` resolves.
     #[must_use]
     pub fn new_with_resolver(resolver: JsonKeyScanResolver) -> Self {
-        Self { resolver }
+        Self {
+            resolver,
+            answer_columns: true,
+        }
+    }
+
+    /// The rule rewriting every call with no path left to its value function over
+    /// the key's text column, never to an answer column. It answers the same;
+    /// tests and benchmarks compare the two plans. (Where the plan pushes the
+    /// value function into the scan, the expression is the answer column's, and a
+    /// file storing the answer still serves it.)
+    #[doc(hidden)]
+    #[must_use]
+    pub fn without_answer_columns(self) -> Self {
+        Self {
+            answer_columns: false,
+            ..self
+        }
     }
 
     fn rewrite_projection(&self, plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
@@ -160,7 +184,13 @@ impl CayenneJsonKeyRewrite {
             let saved = names.save(expr);
             let rewritten = expr.clone().transform_up(|expr| {
                 Ok(
-                    match key_column_call(&expr, &scan.table_name, &table_schema, &mut keys) {
+                    match key_column_call(
+                        &expr,
+                        &scan.table_name,
+                        &table_schema,
+                        &mut keys,
+                        self.answer_columns,
+                    ) {
                         Some(call) => Transformed::yes(call),
                         None => Transformed::no(expr),
                     },
@@ -327,12 +357,15 @@ fn same_fields(before: &Projection, after: &Projection) -> bool {
 }
 
 /// `expr` reading `scan_name`'s key column instead of its JSON column, registering
-/// the key column in `keys`, when `expr` is a call the rule rewrites.
+/// the key column in `keys`, when `expr` is a call the rule rewrites. With
+/// `answer_columns`, a call with no path left whose answer a file can store reads
+/// the scan's answer column for it instead.
 fn key_column_call(
     expr: &Expr,
     scan_name: &TableReference,
     table_schema: &Schema,
     keys: &mut Vec<JsonKeyColumn>,
+    answer_columns: bool,
 ) -> Option<Expr> {
     let Expr::ScalarFunction(call) = expr else {
         return None;
@@ -360,6 +393,19 @@ fn key_column_call(
     let source = table_schema.index_of(&column.name).ok()?;
     if !is_json_text_type(table_schema.field(source).data_type()) {
         return None;
+    }
+    // The answer itself, when a file can store it: a column of the scan, typed as
+    // the function's result.
+    if answer_columns
+        && rest.is_empty()
+        && let Some(answer) = JsonAnswer::of(call.func.as_ref())
+    {
+        let answer_column = JsonKeyColumn::answer(source, &column.name, key, answer)?;
+        let position = position_or_push(keys, answer_column);
+        return Some(Expr::Column(datafusion::common::Column::new(
+            Some(scan_name.clone()),
+            keys[position].name(),
+        )));
     }
     // The function over the key column: its value function when no path is left.
     let function = if rest.is_empty() {
@@ -546,15 +592,10 @@ impl JsonKeyScanTable {
         for (key, &position) in keys.iter().zip(&sources) {
             let json: Arc<dyn PhysicalExpr> =
                 Arc::new(Column::new(input.field(position).name(), position));
-            let name: Arc<dyn PhysicalExpr> =
-                Arc::new(Literal::new(ScalarValue::Utf8(Some(key.key().to_string()))));
-            let value = ScalarFunctionExpr::try_new(
-                Arc::clone(&JSON_TOP_LEVEL_VALUE_UDF),
-                vec![json, name],
-                &input,
-                Arc::clone(&config),
-            )?;
-            exprs.push((Arc::new(value), key.name().to_string()));
+            exprs.push((
+                key.computed_from(json, &input, &config)?,
+                key.name().to_string(),
+            ));
         }
         Ok(Arc::new(ProjectionExec::try_new(exprs, plan)?))
     }
@@ -749,5 +790,27 @@ mod tests {
             super::super::hidden_column_name("attributes", "url.path"),
             "__cayenne_json_key:v1:10:attributes:url.path"
         );
+        // An answer column names its function and both rules' versions, and never
+        // takes a key column's name, whatever the column and key.
+        assert_eq!(
+            super::super::hidden_answer_column_name("attributes", "url.path", JsonAnswer::Str),
+            "__cayenne_json_key:v1:json_get_str.v1:10:attributes:url.path"
+        );
+        let mut names = HashSet::new();
+        for (column, key) in [
+            ("a", "b"),
+            ("a:b", "c"),
+            ("a", "b:c"),
+            ("10", "x"),
+            ("a", "1x"),
+        ] {
+            assert!(names.insert(super::super::hidden_column_name(column, key)));
+            for answer in JsonAnswer::ALL {
+                assert!(
+                    names.insert(super::super::hidden_answer_column_name(column, key, answer)),
+                    "{column} {key} {answer:?}"
+                );
+            }
+        }
     }
 }
