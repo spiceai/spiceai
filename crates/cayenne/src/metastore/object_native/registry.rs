@@ -1172,8 +1172,26 @@ impl ObjectNativeCatalog {
         options: CreateTableOptions,
         shape: proto::LogShape,
     ) -> CatalogResult<String> {
-        let _ddl = self.ddl.lock().await;
-        self.create_dataset(options, shape).await
+        let name = options.table_name.clone();
+        let id = {
+            let _ddl = self.ddl.lock().await;
+            self.create_dataset(options, shape).await?
+        };
+        self.settle_writer(&name).await;
+        Ok(id)
+    }
+
+    /// Before dataset `name`'s table opens, wait for the unit this process
+    /// writes it under to open its writes (see [`super::unit::UnitLease::settle`]).
+    /// Called without the DDL lock, which the members it waits for are created
+    /// under.
+    pub(super) async fn settle_writer(&self, name: &str) {
+        let domain = self.routes.read().datasets.get(name).cloned();
+        if let Some(domain) = domain
+            && let Some(unit) = &domain.unit
+        {
+            unit.settle(&domain).await;
+        }
     }
 
     /// Check the stored shape without creating a dataset or waiting for registration.

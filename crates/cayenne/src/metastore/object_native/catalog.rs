@@ -139,13 +139,18 @@ impl MetadataCatalog for ObjectNativeCatalog {
     }
 
     async fn create_table(&self, options: CreateTableOptions) -> CatalogResult<String> {
-        let _ddl = self.ddl.lock().await;
-        if let Some(folder) = self.folder_named_by(&options.table_name, &options.base_path) {
-            // A create that names a folder whose deletion is pending keeps it.
-            self.dropping.lock().remove(&folder);
-        }
-        self.create_dataset(options, cayenne_metastore_actions::proto::LogShape::Dataset)
-            .await
+        let name = options.table_name.clone();
+        let id = {
+            let _ddl = self.ddl.lock().await;
+            if let Some(folder) = self.folder_named_by(&options.table_name, &options.base_path) {
+                // A create that names a folder whose deletion is pending keeps it.
+                self.dropping.lock().remove(&folder);
+            }
+            self.create_dataset(options, cayenne_metastore_actions::proto::LogShape::Dataset)
+                .await?
+        };
+        self.settle_writer(&name).await;
+        Ok(id)
     }
 
     async fn drop_table(&self, table_name: &str) -> CatalogResult<bool> {

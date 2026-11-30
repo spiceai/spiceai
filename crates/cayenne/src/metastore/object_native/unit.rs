@@ -686,6 +686,34 @@ impl UnitLease {
         })
     }
 
+    /// Wait, at most one lease duration, for member `domain`'s data writes to
+    /// open, when this process took it over as the writer of a unit that
+    /// waits only for its other members to open (a dataset loading beside
+    /// it). A table opened before then is served as a replica and replaced
+    /// once the unit completes, so the dataset would be loaded twice although
+    /// its writer never changed. Returns at once for a member another
+    /// instance writes, or whose writes are open.
+    pub(super) async fn settle(&self, domain: &Domain) {
+        if self.assigned.is_some()
+            || self.expected.len() < 2
+            || *domain.data_writes.watch().borrow()
+            || domain.writer_generation().await.is_none()
+        {
+            return;
+        }
+        let mut writes = domain.data_writes.watch();
+        if tokio::time::timeout(self.lease.duration(), writes.wait_for(|open| *open))
+            .await
+            .is_err()
+        {
+            tracing::debug!(
+                "{} has not opened every dataset it holds yet, so {} opens as a replica and is replaced once they open",
+                self.subject(),
+                domain.subject()
+            );
+        }
+    }
+
     /// Record member `domain`, just opened, and open every member's data
     /// writes once all are written by this process.
     pub(super) async fn join(self: &Arc<Self>, domain: &Arc<Domain>) {

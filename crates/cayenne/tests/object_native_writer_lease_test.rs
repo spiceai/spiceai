@@ -1781,6 +1781,27 @@ async fn datasets_on_one_consumer_are_written_by_one_instance() {
     b.insert("audit", 21, 25).await.expect("B writes audit");
 }
 
+/// Datasets on one consumer that one instance loads together open their
+/// tables as the writer: a member created before the others waits for them,
+/// rather than open a table that the unit's opening leaves unable to write,
+/// which the runtime would replace although the writer never changed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn datasets_loaded_together_on_one_consumer_write_without_reopening() {
+    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let units = cayenne::metastore::object_native::WriteUnits::default()
+        .with_consumer("postgres slot shared", &["orders", "audit"]);
+    let a = Node::start(&objects, "a", units).await;
+    tokio::join!(a.load("orders"), a.load("audit"));
+    assert!(a.writes("orders") && a.writes("audit"), "A writes both");
+    a.insert("orders", 1, 10)
+        .await
+        .expect("orders writes through the table it opened");
+    a.insert("audit", 1, 20)
+        .await
+        .expect("audit writes through the table it opened");
+    assert_eq!((a.count("orders").await, a.count("audit").await), (10, 20));
+}
+
 /// An instance that writes fewer datasets than its share asks the instance
 /// writing the most for one, through the location; that instance hands it
 /// over at a commit boundary, and the two settle at one each, with every row
