@@ -339,7 +339,7 @@ mod tests {
                 "default",
             )
         };
-        assert!(check(200).is_ok());
+        check(200).expect("a success status is not an error");
         for status in [302, 304, 401, 403, 404, 500, 503] {
             let message = check(status)
                 .expect_err("a status that is not a success must not read as a missing key")
