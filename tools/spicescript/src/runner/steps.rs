@@ -573,13 +573,15 @@ async fn run_step(
             key,
             ..
         } => {
+            // One connection for every run, so no sample includes connecting.
+            let mut client = instance.spiced.flight_sql_client(key).await?;
             let mut samples = Vec::with_capacity(*times);
             for (run, sql) in numbered_runs(instance, sql, *times)?.iter().enumerate() {
                 let began = Instant::now();
-                let n = instance
-                    .spiced
-                    .flight_update(sql, key)
+                let n = client
+                    .execute_update(sql.clone(), None)
                     .await
+                    .map_err(anyhow::Error::from)
                     .with_context(|| {
                         format!("run {} of {times}: Spice rejected the statement", run + 1)
                     })?;

@@ -1,8 +1,7 @@
 name: perf-object-native-full-refresh
 duration: 286s
-tags: [long]
 description: >
-  Full-refresh time with object-native Cayenne data (#16140), against the
+  Full-refresh time with object-native Cayenne data, against the
   SQLite metastore with local data: `lineitem` and `orders` (TPC-H SF1, 7.5M
   rows) refreshed in full from MySQL 20 times, ten each, timed per refresh,
   while point lookups run 100 times a second and their latency is reported.
@@ -25,9 +24,9 @@ variants:
   flag-on-s3: object-native-s3-standard
 
 # Acceleration settings from the object-native configs of the full-refresh
-# customer scenarios (MySQL sources): `storage_profile: ebs`,
-# `cayenne_write_concurrency: '2'`, the table's key as `primary_key` and sort
-# column, and the segment and footer caches. Results caching, on in those
+# customer scenarios in the e2e suite (tables refreshed in full from MySQL):
+# `storage_profile: ebs`, `cayenne_write_concurrency: '2'`, the table's key as
+# `primary_key` and sort column, and the segment and footer caches. Results caching, on in those
 # configs, is off here. Left out: the refresh retries and jitter (the
 # refreshes here are triggered, not scheduled), and the pod's CPU, memory and
 # query limits.

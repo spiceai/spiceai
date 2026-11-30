@@ -359,15 +359,15 @@ impl Container {
             .with_context(|| format!("Failed to write {}", path.display()))
     }
 
-    /// Whether the container is still running.
-    pub async fn is_running(&self) -> bool {
-        self.docker
+    /// Whether the container is still running; an error when Docker cannot
+    /// say.
+    pub async fn is_running(&self) -> Result<bool> {
+        let info = self
+            .docker
             .inspect_container(&self.id, None)
             .await
-            .ok()
-            .and_then(|info| info.state)
-            .and_then(|state| state.running)
-            .unwrap_or(false)
+            .with_context(|| format!("Failed to inspect container {}", self.id))?;
+        Ok(info.state.and_then(|state| state.running).unwrap_or(false))
     }
 
     /// The last `lines` lines of the container's output, as text.

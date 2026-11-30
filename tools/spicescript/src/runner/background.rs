@@ -114,9 +114,11 @@ pub(super) fn start_background(
                 {
                     let mut stats = stats.lock();
                     stats.iterations += 1;
-                    stats.latencies.push(began.elapsed());
-                    if let Err(e) = outcome {
-                        stats.errors.push((chrono::Utc::now(), format!("{e:#}")));
+                    // Only the iterations that succeeded are timed, as a load
+                    // times only its right answers.
+                    match outcome {
+                        Ok(()) => stats.latencies.push(began.elapsed()),
+                        Err(e) => stats.errors.push((chrono::Utc::now(), format!("{e:#}"))),
                     }
                 }
                 if let Some(every) = every {
@@ -383,11 +385,12 @@ pub(super) async fn stop_background(
     for (kind, n) in kinds.iter().take(2) {
         let _ = write!(common, "; {n}× {kind}");
     }
-    let latencies = super::timing::percentiles(&stats.latencies, "iterations");
+    let latencies = super::timing::percentiles(&stats.latencies, "successful iterations");
     let shown = format!(
-        "{} iterations, {} allowed errors, {latencies}{common}",
+        "{} iterations, {} allowed errors, {latencies} (of {} successful iterations){common}",
         stats.iterations,
         stats.errors.len(),
+        stats.latencies.len(),
     );
     let Some(lag) = background.lag else {
         instance

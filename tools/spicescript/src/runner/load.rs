@@ -253,7 +253,9 @@ pub(super) async fn run_load(
         return Err(error);
     }
     let sqls: Vec<&str> = shared.queries.iter().map(|q| q.sql.as_str()).collect();
-    // The right answers' latencies, the ones its percentiles are over.
+    // The right answers' latencies, the ones its percentiles are over. Faults
+    // are lifecycle steps (`FAULT_ACTIONS`), none of which keeps samples, so
+    // nothing of theirs is replaced here.
     instance.samples = Some(
         samples
             .iter()
