@@ -29,7 +29,7 @@ The binary is `target/debug/spiced`. For a before/after, build trunk in a separa
 
 The helper:
 
-1. Writes a six-row CSV (`id`, `body`; ids 1, 3, 4 contain `apple`) and a Spicepod with `cayenne_vnext: enabled`, `runtime.state.location: file://…/`, Cayenne `mode: file` full refresh, and FTS on `body`, under a fresh `mktemp -d` (override with `WORK_DIR`, which must be empty or new).
+1. Writes a six-row CSV (`id`, `body`; ids 1, 3, 4 contain `apple`) and a Spicepod with `cayenne_vnext: enabled`, `runtime.state.location: file://…/`, Cayenne `mode: file` full refresh, and FTS on `body`, under a fresh `mktemp -d` on `/tmp` (override with `WORK_DIR`, which must be empty or new). `WORK_DIR` must be on a filesystem that supports hard links — the `file://` state store uses them for conditional puts. `/tmp` on ext4 works; a FUSE artifact mount often returns `Operation not permitted`.
 2. Starts the writer (`SPICE_INSTANCE_ID=w`) then the replica (`SPICE_INSTANCE_ID=r`) on distinct ports. Refuses to run if anything already answers on those ports. Logs to `$WORK_DIR/{writer,replica}.log`.
 3. Prints `git_head` and binary identity, then:
    - writer `count(*)` and `text_search` ids

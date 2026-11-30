@@ -146,13 +146,23 @@ for name in ("writer", "replica"):
     (work / name / "spicepod.yaml").write_text(pod)
 PY
 
+stop_pid() {
+  local pid="$1"
+  [[ -n "$pid" ]] || return 0
+  kill -0 "$pid" 2>/dev/null || return 0
+  kill "$pid" 2>/dev/null || true
+  local i
+  for i in 1 2 3 4 5 6 7 8 9 10; do
+    kill -0 "$pid" 2>/dev/null || return 0
+    sleep 1
+  done
+  kill -9 "$pid" 2>/dev/null || true
+  wait "$pid" 2>/dev/null || true
+}
+
 cleanup() {
-  if [[ -n "$REPLICA_PID" ]] && kill -0 "$REPLICA_PID" 2>/dev/null; then
-    kill "$REPLICA_PID"; wait "$REPLICA_PID" 2>/dev/null || true
-  fi
-  if [[ -n "$WRITER_PID" ]] && kill -0 "$WRITER_PID" 2>/dev/null; then
-    kill "$WRITER_PID"; wait "$WRITER_PID" 2>/dev/null || true
-  fi
+  stop_pid "$REPLICA_PID"
+  stop_pid "$WRITER_PID"
   if [[ "$OWN_WORK_DIR" == 1 && "${KEEP:-0}" != 1 ]]; then rm -rf "$WORK_DIR"; fi
 }
 trap cleanup EXIT
@@ -169,15 +179,21 @@ echo "binary_sha256: $(sha256sum "$SPICED" | awk '{print $1}')"
 echo "git_head: $(git rev-parse HEAD 2>/dev/null || true)"
 echo "work_dir: $WORK_DIR"
 
-(cd "$WORK_DIR/writer" && env SPICE_INSTANCE_ID=w "$SPICED" --telemetry-enabled=false \
-  --http "$WRITER_HTTP" --flight "$WRITER_FLIGHT" --metrics "$WRITER_METRICS" . \
-  > "$WORK_DIR/writer.log" 2>&1) &
+(
+  cd "$WORK_DIR/writer" || exit 1
+  exec env SPICE_INSTANCE_ID=w "$SPICED" --telemetry-enabled=false \
+    --http "$WRITER_HTTP" --flight "$WRITER_FLIGHT" --metrics "$WRITER_METRICS" . \
+    > "$WORK_DIR/writer.log" 2>&1
+) &
 WRITER_PID=$!
 wait_ready "http://$WRITER_HTTP" "$WRITER_PID" "$WORK_DIR/writer.log"
 
-(cd "$WORK_DIR/replica" && env SPICE_INSTANCE_ID=r "$SPICED" --telemetry-enabled=false \
-  --http "$REPLICA_HTTP" --flight "$REPLICA_FLIGHT" --metrics "$REPLICA_METRICS" . \
-  > "$WORK_DIR/replica.log" 2>&1) &
+(
+  cd "$WORK_DIR/replica" || exit 1
+  exec env SPICE_INSTANCE_ID=r "$SPICED" --telemetry-enabled=false \
+    --http "$REPLICA_HTTP" --flight "$REPLICA_FLIGHT" --metrics "$REPLICA_METRICS" . \
+    > "$WORK_DIR/replica.log" 2>&1
+) &
 REPLICA_PID=$!
 wait_ready "http://$REPLICA_HTTP" "$REPLICA_PID" "$WORK_DIR/replica.log"
 
