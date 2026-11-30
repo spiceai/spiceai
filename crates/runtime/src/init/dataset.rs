@@ -2326,6 +2326,12 @@ impl Runtime {
                 }
                 .build()
             })?;
+        // The settings the initial load inferred from the source (a primary key a
+        // `refresh_mode: changes` stream needs, its indexes) are inferred again:
+        // the dataset passed in is the one the Spicepod declares.
+        let refresh_mode =
+            connector.resolve_refresh_mode(ds.acceleration.as_ref().and_then(|a| a.refresh_mode));
+        let ds = Self::apply_inferred_acceleration(ds, &read_table.schema(), refresh_mode);
         // Same recreate-bypass as the initial-load gate. Previously this honored only
         // `file_update`, so a reloaded `on_schema_change: drop_and_recreate` dataset would not
         // recreate on an incompatible source change; the shared helper fixes that.
