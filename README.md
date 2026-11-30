@@ -93,8 +93,8 @@ Next, connect your own sources with the [data connector docs](https://spiceai.or
 
 ## The data primitives agents need in one runtime
 
-- **SQL federation and acceleration.** Connect to and query operational databases, data lakes, warehouses, and APIs through a single SQL endpoint. Materialize and accelerate working sets in memory or on disk with Spice Cayenne for sub-second access, with secondary indexes for point lookups.
-- **RAG and agentic retrieval.** Combine structured filters, vector similarity, and keyword matches in one SQL query with `vector_search`, `text_search`, and `rrf`, then rerank the merged results by relevance with `rerank`, using a reranker, chat, or decision model.
+- **SQL federation and acceleration.** One SQL endpoint federates across databases, warehouses, data lakes, and APIs, with materialized, auto-refreshed datasets that accelerate the hot path.
+- **RAG and agentic retrieval.** Vector, keyword, and full-text search in SQL with `vector_search` and `text_search`, then reranked by a reranker, chat, or decision model into results that ground agents in data.
 - **Analytics replica.** Run large analytical queries against an analytics replica of your operational database, kept current through high-throughput CDC.
 - **AI router and SQL functions.** An OpenAI-compatible API that routes to local and hosted models, with AI SQL functions, decision functions such as `ai_if`, `ai_classify`, and `ai_score`, MCP tools, memory, evals, and observability built into the runtime.
 
@@ -140,7 +140,7 @@ docker pull spiceai/spiceai                                                     
 helm repo add spiceai https://helm.spiceai.org && helm install spiceai spiceai/spiceai  # Kubernetes
 ```
 
-Spice is also available on the [AWS Marketplace](https://aws.amazon.com/marketplace/pp/prodview-jmf6jskjvnq7i). For multi-node deployments, see the [distributed query docs](https://spiceai.org/docs/features/distributed-query), the [cluster-sidecar architecture](https://spice.ai/blog/cluster-sidecar-architecture), and the [Apache Ballista deep dive](https://spice.ai/blog/apache-ballista-at-spice-ai).
+Spice is also available on the [AWS Marketplace](https://aws.amazon.com/marketplace/pp/prodview-jmf6jskjvnq7i). For multi-node deployments, see the [distributed query docs](https://spiceai.org/docs/features/distributed-query), the [cluster-sidecar architecture](https://spice.ai/blog/cluster-sidecar-architecture), and [how Spice runs distributed queries on Apache Ballista](https://spice.ai/blog/apache-ballista-at-spice-ai).
 
 ## Learn more
 
