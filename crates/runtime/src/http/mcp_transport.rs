@@ -723,8 +723,14 @@ mod tests {
                 .to_string()
         }
 
-        fn owner(&self, session: &str) -> Option<Option<String>> {
-            self.sessions.owners.lock().get(session).cloned()
+        /// The `stable_id` of the authenticated principal session `session` is
+        /// bound to.
+        fn owner(&self, session: &str) -> Option<String> {
+            self.sessions.owners.lock().get(session).cloned().flatten()
+        }
+
+        fn is_bound(&self, session: &str) -> bool {
+            self.sessions.owners.lock().contains_key(session)
         }
     }
 
@@ -734,7 +740,8 @@ mod tests {
         let session = harness.initialize(Some(OWNER_KEY)).await;
         let owner = ApiKey::parse_str(OWNER_KEY)
             .stable_id()
-            .map(Cow::into_owned);
+            .expect("an API key has a stable_id")
+            .into_owned();
         assert_eq!(
             harness.owner(&session),
             Some(owner),
@@ -759,12 +766,12 @@ mod tests {
         let harness = Harness::new(inner);
         let session = harness.initialize(Some(OWNER_KEY)).await;
         assert!(
-            harness.owner(&session).is_some(),
+            harness.is_bound(&session),
             "initialize binds the session to its creator"
         );
 
         tokio::time::timeout(Duration::from_secs(10), async {
-            while harness.owner(&session).is_some() {
+            while harness.is_bound(&session) {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
