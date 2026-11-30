@@ -4,7 +4,9 @@ tags: [long]
 description: >
   Datasets that name the same PostgreSQL replication slot share one replication
   connection, beside a dataset on its own slot, and each follows its own table
-  (a partitioned one among them) as PostgreSQL applies changes: across a clean
+  (a partitioned one among them, and two keyed by the primary key the source
+  table declares rather than one the spicepod declares) as PostgreSQL applies
+  changes, with no dataset reloaded for a change of writer: across a clean
   restart with changes made while Spice was down (every member rejoining sees
   them, whatever order they rejoin in, and a quiet member resumes rather than
   re-reading its table), and after the slot is dropped underneath the running
@@ -33,13 +35,13 @@ spicepod:
       params:
         $merge: ${sources.src.params}
         pg_replication_slot: shared_${sources.src.namespace}
-      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: changes, primary_key: id }
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: changes }
     - from: postgres:public.tb
       name: b
       params:
         $merge: ${sources.src.params}
         pg_replication_slot: shared_${sources.src.namespace}
-      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: changes, primary_key: id }
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: changes }
     - from: postgres:public.tp
       name: p
       params:
@@ -80,6 +82,9 @@ steps:
   - query: SELECT * FROM c
     oracle-sql: SELECT * FROM tc
     eventually: 60s
+  # A single instance writes every dataset from the start, so none is reloaded
+  # for a change of writer.
+  - assert-log: { lacks: 'Accelerated Dataset \S+ updating' }
   # One shared slot for a, b and p; one of its own for c.
   - source-query: { src: "SELECT count(*), count(*) FILTER (WHERE slot_name = 'shared_' || current_database()) FROM pg_replication_slots WHERE database = current_database()" }
     expect: { rows: [["2", "1"]] }
@@ -130,8 +135,9 @@ steps:
   - query: SELECT * FROM c
     oracle-sql: SELECT * FROM tc
     eventually: 60s
-  # The members resumed from the slot rather than re-reading their tables.
-  - assert-log: { lacks: 'rebuilt from the source before changes are applied' }
+  # The members resumed from the slot rather than re-reading their tables,
+  # and none was reloaded for a change of writer on the way.
+  - assert-log: { lacks: ['rebuilt from the source before changes are applied', 'Accelerated Dataset \S+ updating'] }
 
   # The shared slot is dropped underneath the running stream; the stream is
   # re-established and later changes still arrive, without a restart.
