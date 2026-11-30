@@ -2498,7 +2498,14 @@ impl CayenneAccelerator {
             // and disk footprint, at identical convergence); `file` remains
             // the explicit conservative opt-out.
             let mut cdc_durability_explicit = false;
-            if let Some((key, value)) = ["cayenne_cdc_durability", "cdc_durability"]
+            if workload.in_state_location {
+                // In the state location a CDC row is visible once its commit lands
+                // there, on the writer as on every replica: every apply commits
+                // before its rows are served or its source position acknowledged,
+                // so the in-memory tier never holds rows. `cayenne_cdc_durability`
+                // is ignored, with a warning when the dataset opens.
+                config.cdc_durability = cayenne::metadata::CdcDurability::File;
+            } else if let Some((key, value)) = CDC_DURABILITY_PARAMS
                 .iter()
                 .find_map(|key| acceleration.params.get(*key).map(|value| (*key, value)))
             {
@@ -3308,13 +3315,19 @@ impl CayenneAccelerator {
         // object store; if S3 Express params linger while mode is memory, treat
         // them as inactive so we don't fail with a missing object-store error.
         let is_s3_express = !memory_mode && s3::is_s3_express_data_path(source);
+        let in_state_location = !memory_mode
+            && catalog
+                .as_any()
+                .downcast_ref::<cayenne::metastore::object_native::ObjectNativeCatalog>()
+                .is_some();
         let workload = build_workload_profile(
             source,
             acceleration,
             schema.as_ref(),
             &primary_keys,
             on_conflict.as_ref(),
-        );
+        )
+        .in_state_location(in_state_location);
         let mut vortex_config = Self::get_vortex_config_with_footer_cache(
             table_name,
             source,
@@ -3994,7 +4007,7 @@ const PARAMETERS: &[ParameterSpec] = &concat_arrays::<
         ParameterSpec::component("inline_flush_max_bytes")
             .description("Maximum inline IPC bytes before checkpointing inline data to Vortex. Default: 2097152 for refresh_mode: caching, changes, or append with refresh_check_interval <= 5m; 8388608 otherwise."),
         ParameterSpec::component("cdc_durability")
-            .description("Durability mode for the inline CDC write path. 'memory' (default, eligibility-gated) appends batches to an in-RAM tier and defers the source slot ack to a periodic/cap-triggered checkpoint, collapsing per-batch durability cost; on crash the un-checkpointed tail is replayed from the source slot (the apply is PK-idempotent, so exactly-once). Bounded by a per-table byte cap and a process-global byte budget so it cannot OOM. The memory path applies only to the small-write/CDC profile and non-partitioned tables; other profiles use 'file'. 'file' persists each CDC batch durably before advancing the source slot and remains the explicit conservative opt-out.")
+            .description("Durability mode for the inline CDC write path. 'memory' (default, eligibility-gated) appends batches to an in-RAM tier and defers the source slot ack to a periodic/cap-triggered checkpoint, collapsing per-batch durability cost; on crash the un-checkpointed tail is replayed from the source slot (the apply is PK-idempotent, so exactly-once). Bounded by a per-table byte cap and a process-global byte budget so it cannot OOM. The memory path applies only to the small-write/CDC profile and non-partitioned tables; other profiles use 'file'. 'file' persists each CDC batch durably before advancing the source slot and remains the explicit conservative opt-out. Ignored, with a warning, for a dataset whose acceleration is in `runtime.state.location` (`runtime.params.cayenne_vnext`): there a change is visible once it is committed to the location, on every instance.")
             .one_of(&["file", "memory"])
             .default("memory"),
         ParameterSpec::component("cdc_mem_tier_max_bytes")
@@ -5594,6 +5607,9 @@ fn ensure_setting_supported(dataset: &str, unsupported: Option<UnsupportedSettin
         None => Ok(()),
     }
 }
+
+/// The keys `cayenne_cdc_durability` is accepted under, in the order they are read.
+pub(crate) const CDC_DURABILITY_PARAMS: [&str; 2] = ["cayenne_cdc_durability", "cdc_durability"];
 
 /// The text of [`Error::SettingUnderVnextRefused`]: with `runtime.params.cayenne_vnext`
 /// enabled, a file-mode dataset sets `setting`, which its data in the state location

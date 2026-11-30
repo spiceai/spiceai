@@ -465,6 +465,11 @@ pub(crate) struct WorkloadProfile {
     /// index, and sort metadata are useful adaptive warm-start signals even when
     /// rough sizing is unavailable.
     pub inferred_metadata: InferredMetadata,
+    /// The table's data and commits are in `runtime.state.location` (the
+    /// object-native metastore). There a CDC row becomes visible when its commit
+    /// lands in the location, on the writer as on every replica, so the table
+    /// never holds uncommitted rows in the in-memory CDC tier.
+    pub in_state_location: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -521,7 +526,16 @@ impl WorkloadProfile {
             row_count: inferred.row_count,
             table_bytes: inferred.table_bytes,
             inferred_metadata: InferredMetadata::from_schema(inferred),
+            in_state_location: false,
         }
+    }
+
+    /// This profile for a table whose data and commits are, or are not, in
+    /// `runtime.state.location` (see [`Self::in_state_location`]).
+    #[must_use]
+    pub fn in_state_location(mut self, in_state_location: bool) -> Self {
+        self.in_state_location = in_state_location;
+        self
     }
 
     /// Average source row width in bytes (`table_bytes / row_count`) when both are

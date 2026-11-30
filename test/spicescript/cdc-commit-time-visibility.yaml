@@ -1,0 +1,117 @@
+name: cdc-commit-time-visibility
+duration: 90s
+description: >
+  A CDC row is visible only once it is committed to the state location, on the
+  writer as on a replica. Two instances run the same Spicepod against one state
+  location and one Postgres source, with Cayenne's default settings. Once the
+  writer answers with a change, the replica answers with it too on its next
+  query, and still does right after the writer is killed, before it takes the
+  dataset over; after the takeover it serves every row once. Every answer is
+  checked against the source.
+
+sources:
+  # One database for both instances: they share its replication slot.
+  src: { kind: postgres, shared: true }
+  # Its shared bucket holds the state location both instances use.
+  lake: { kind: rustfs }
+
+variants:
+  a: {}
+  b: {}
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: cdc-commit-time-visibility
+  runtime:
+    params: { cayenne_vnext: enabled }
+    state:
+      location: s3://${sources.lake.shared_bucket}/state/
+      params:
+        s3_endpoint: ${sources.lake.endpoint}
+        s3_region: us-east-1
+        s3_auth: key
+        s3_key: ${sources.lake.key}
+        s3_secret: ${sources.lake.secret}
+        allow_http: 'true'
+  datasets:
+    - from: postgres:public.orders
+      name: orders
+      params: ${sources.src.params}
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: changes
+        primary_key: o_id
+
+defaults:
+  # The instances work together, so they run side by side; each answers from
+  # the one shared source.
+  run-variants: side-by-side
+  compare-variants: false
+  expect: { oracle: src }
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE orders (o_id bigint PRIMARY KEY, o_status char(1), o_v bigint);
+        INSERT INTO orders SELECT i, 'O', i FROM generate_series(1, 1000) AS i;
+    only: a
+
+  # A starts first and writes the dataset; B serves it as a replica.
+  - start: {}
+    only: a
+  - query: SELECT count(*) AS n, sum(o_v) AS s FROM orders
+    eventually: 60s
+    only: a
+  - start: {}
+    only: b
+  - query: SELECT count(*) AS n, sum(o_v) AS s FROM orders
+    eventually: 60s
+    only: b
+
+  # A applies a change (no delete, which would commit at once). Once A answers
+  # with it, the change is committed, so B's next query answers with it too,
+  # with no wait.
+  - source-exec:
+      src: |
+        INSERT INTO orders SELECT i, 'N', i FROM generate_series(1001, 1100) AS i;
+        UPDATE orders SET o_status = 'U', o_v = o_v + 1 WHERE o_id % 7 = 0;
+    only: a
+  - query: SELECT o_status, count(*) AS n, sum(o_v) AS s FROM orders GROUP BY o_status ORDER BY o_status
+    eventually: 60s
+    only: a
+  - query: SELECT o_status, count(*) AS n, sum(o_v) AS s FROM orders GROUP BY o_status ORDER BY o_status
+    only: b
+
+  # Another change, then A dies right after answering with it. B, still a
+  # replica, serves every row A served: none disappears.
+  - source-exec:
+      src: |
+        INSERT INTO orders SELECT i, 'M', i FROM generate_series(1101, 1200) AS i;
+        UPDATE orders SET o_v = o_v * 2 WHERE o_id % 5 = 0;
+    only: a
+  - query: SELECT o_status, count(*) AS n, sum(o_v) AS s FROM orders GROUP BY o_status ORDER BY o_status
+    eventually: 60s
+    only: a
+  - kill-spiced: {}
+    only: a
+  - query: SELECT o_status, count(*) AS n, sum(o_v) AS s FROM orders GROUP BY o_status ORDER BY o_status
+    only: b
+
+  # B takes over from the last commit and serves every row once.
+  - assert-log: { contains: "is now written by this instance" }
+    eventually: 120s
+    only: b
+  - query: SELECT count(*) AS n, count(DISTINCT o_id) AS ids, sum(o_v) AS s FROM orders
+    eventually: 60s
+    only: b
+  - source-exec:
+      src: |
+        UPDATE orders SET o_status = 'X' WHERE o_id % 17 = 0;
+        DELETE FROM orders WHERE o_id % 11 = 0;
+    only: b
+  - query: SELECT o_status, count(*) AS n, sum(o_v) AS s FROM orders GROUP BY o_status ORDER BY o_status
+    eventually: 60s
+    only: b

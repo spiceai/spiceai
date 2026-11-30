@@ -323,6 +323,7 @@ impl CayenneAccelerator {
         if vnext {
             ensure_setting_supported(&table_name, object_native_data_unsupported(source))?;
             self.ignored_file_path_notice(source);
+            self.ignored_cdc_durability_notice(source);
             let location_supported = url::Url::parse(
                 &effective_state_location(&source.app())?.location,
             )
@@ -430,6 +431,29 @@ impl CayenneAccelerator {
                 target: "spiced::acceleration::cayenne",
                 "{}",
                 ignored_file_path_message(&dataset, &location)
+            );
+        }
+    }
+
+    /// Warns, once per dataset, that `cayenne_cdc_durability` no longer applies:
+    /// in the state location a CDC row is visible once its commit lands there, on
+    /// the writer as on every replica.
+    fn ignored_cdc_durability_notice(&self, source: &dyn AccelerationSource) {
+        let Some(param) = source.acceleration().and_then(|acceleration| {
+            crate::CDC_DURABILITY_PARAMS
+                .into_iter()
+                .find(|key| acceleration.params.contains_key(*key))
+        }) else {
+            return;
+        };
+        let dataset = source.name().to_string();
+        if self.vnext_notices.lock().insert(format!("{dataset}\0{param}")) {
+            // The accelerator crate's own target is below the default log level;
+            // this line is for the operator.
+            tracing::warn!(
+                target: "spiced::acceleration::cayenne",
+                "{}",
+                ignored_obsolete_param_message(&dataset, param)
             );
         }
     }
@@ -1038,9 +1062,25 @@ fn ignored_file_path_message(dataset: &str, location: &str) -> String {
     )
 }
 
+/// The warning for a dataset in the state location that sets a parameter which
+/// no longer applies there.
+fn ignored_obsolete_param_message(dataset: &str, param: &str) -> String {
+    format!(
+        "Dataset '{dataset}' (cayenne) ignores `{param}`, which no longer applies. Remove it. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_ignored_cdc_durability_warning_names_the_dataset_the_parameter_and_the_fix() {
+        assert_eq!(
+            ignored_obsolete_param_message("orders", "cayenne_cdc_durability"),
+            "Dataset 'orders' (cayenne) ignores `cayenne_cdc_durability`, which no longer applies. Remove it. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+        );
+    }
 
     #[test]
     fn the_ignored_file_path_warning_names_the_dataset_the_location_and_the_fix() {
