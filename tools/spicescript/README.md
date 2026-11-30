@@ -642,6 +642,22 @@ for a percentile no one run has the samples for. The steps set no bounds: the
 hosts that run them vary too much for a fixed one, so judging a number is left
 to whoever reads it.
 
+**Performance scripts** live in
+[`test/spicescript/perf/`](../../test/spicescript/perf/), one per workload,
+each with its arms as variants. No CI job runs them: CI passes
+`test/spicescript` and `test/spicescript/known-failing`, and a directory
+expands to the scripts directly in it. Run one arm, keeping every sample:
+
+```bash
+target/debug/testoperator script --jobs 1 --variant flag-off \
+  --spiced target/release/spiced --results perf-results.json \
+  test/spicescript/perf/perf-object-native-append.yaml
+```
+
+For numbers to quote, run with `--jobs 1` on an otherwise idle machine and
+interleave the arms; pool the `--results` samples of several runs for a
+percentile one run has too few samples for.
+
 ### Source-neutral writes
 
 ```yaml
