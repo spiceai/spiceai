@@ -46,10 +46,13 @@ testoperator object-store --latency s3-standard --env-file /tmp/s3.env &  # the 
 htap() { testoperator run htap -s spiced -p "test/spicepods/chbench/accelerated/$1.yaml" \
   --source-type postgres --query-set chbench --scale-factor 1 --rate 9250 --duration 600 \
   --ready-wait 600 --metrics-dump "$1-metrics.json" --summary-out "$1-summary.md"; }
+source /tmp/s3.env && export GITHUB_RUN_ID=local-1
 htap 'postgres-cayenne[file]-adaptive'          # flag off (SQLite metastore)
 htap 'postgres-cayenne[file]-adaptive-vnext'    # flag on, state in .spice/data
-(source /tmp/s3.env && GITHUB_RUN_ID=local-1 htap 'postgres-cayenne[file]-adaptive-vnext-s3')
+htap 'postgres-cayenne[file]-adaptive-vnext-s3' # flag on, state behind the proxy
 ```
+
+The flag-off pod's datalake tier reads the same `S3_*` variables and fails its CDC datasets' startup without them; at SF1 it moves no data there.
 
 Each run prints tpmC, QPH, each query's latency percentiles, replication lag and freshness, and its gates, and writes them to `--summary-out`; `--metrics-dump` keeps the series, including `spiced`'s `/metrics`.
 
