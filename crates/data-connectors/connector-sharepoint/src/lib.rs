@@ -110,6 +110,11 @@ pub enum Error {
         "Invalid sharepoint_max_put_bytes '{value}' — expected an unsigned integer (bytes)."
     ))]
     InvalidMaxPutBytes { value: String },
+
+    #[snafu(display(
+        "Invalid sharepoint_max_get_bytes '{value}' — expected an unsigned integer (bytes)."
+    ))]
+    InvalidMaxGetBytes { value: String },
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -328,7 +333,7 @@ fn registry_key_for(store_url: &Url) -> Url {
 /// don't false-positive against each other.
 ///
 /// The fingerprint hashes the connector's identity bits — tenant_id,
-/// client_id, scope, drive form, conflict_behavior, max_put_bytes, AND a
+/// client_id, scope, drive form, conflict_behavior, max_put_bytes, max_get_bytes, AND a
 /// non-reversible hash of whichever auth secret is present
 /// (`client_secret`/`bearer_token`/`auth_code`/`refresh_token`/
 /// `device_code`/`saml_assertion`) — so rotated tokens / different
@@ -381,6 +386,7 @@ fn store_fingerprint(
     drive_kind.map(|k| format!("{k:?}")).hash(&mut h);
     config.conflict_behavior.hash(&mut h);
     config.max_put_bytes.hash(&mut h);
+    config.max_get_bytes.hash(&mut h);
     for key in AUTH_SECRET_PARAMS {
         let v = params.get(key).expose().ok();
         // Discriminate "param absent" from "param present, empty value"
@@ -440,7 +446,8 @@ fn register_sharepoint_store(
                      Disambiguate by using a different drive form (e.g. \
                      sharepoint://sites/{{site-id}} vs sharepoint://drives/{{drive-id}}) for \
                      one of them, or align the connector params (tenant_id, client_id, \
-                     auth tokens, conflict_behavior, max_put_bytes) across the datasets."
+                     auth tokens, conflict_behavior, max_put_bytes, max_get_bytes) across the \
+                     datasets."
                 ),
                 connector_component: ConnectorComponent::from(dataset),
                 source: Box::new(std::io::Error::new(
@@ -518,12 +525,20 @@ fn parse_object_store_components(
             connector_component: ConnectorComponent::from(dataset),
             source: Box::new(e),
         })?;
+    let max_get_bytes =
+        parse_max_get_bytes(params).map_err(|e| DataConnectorError::InvalidConfiguration {
+            dataconnector: CONNECTOR_NAME.to_string(),
+            message: format!("{e}"),
+            connector_component: ConnectorComponent::from(dataset),
+            source: Box::new(e),
+        })?;
     Ok((
         store_url,
         kind,
         SharepointObjectStoreConfig {
             conflict_behavior,
             max_put_bytes,
+            max_get_bytes,
         },
     ))
 }
@@ -677,6 +692,17 @@ fn parse_max_put_bytes(params: &Parameters) -> Result<usize> {
     }
 }
 
+/// Parse `sharepoint_max_get_bytes` from connector params, falling back to
+/// `SharepointObjectStoreConfig::default().max_get_bytes` when unset.
+fn parse_max_get_bytes(params: &Parameters) -> Result<u64> {
+    match params.get("max_get_bytes").expose().ok() {
+        None => Ok(SharepointObjectStoreConfig::default().max_get_bytes),
+        Some(v) => v.parse::<u64>().map_err(|_| Error::InvalidMaxGetBytes {
+            value: v.to_string(),
+        }),
+    }
+}
+
 #[derive(Default, Copy, Clone)]
 pub struct SharepointFactory {}
 
@@ -711,6 +737,8 @@ static PARAMETERS: LazyLock<Vec<ParameterSpec>> = LazyLock::new(|| {
             .description("How to handle writes to an existing path: 'replace' (default; creates a new SharePoint version), 'fail' (reject), or 'rename' (write under a unique name)."),
         ParameterSpec::component("max_put_bytes")
             .description("Hard cap (in bytes) on the size of a single put/multipart upload. Writes above this limit are rejected rather than silently buffered. Default: 1 GiB."),
+        ParameterSpec::component("max_get_bytes")
+            .description("Hard cap (in bytes) on the response body a single read may buffer in memory. Reads above this limit are rejected. Default: 2 GiB."),
     ];
     params.extend_from_slice(LISTING_TABLE_PARAMETERS);
     params
