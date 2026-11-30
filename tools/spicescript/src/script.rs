@@ -193,12 +193,14 @@ pub struct SourceSpec {
     /// instance it reaches, so such steps take `only:`.
     #[serde(default)]
     pub shared: bool,
-    /// `rustfs` sources: put a toxiproxy in front of the store that delays
-    /// every response by this long, so `spiced` (`${sources.<name>.endpoint}`
-    /// and `.params`) sees a remote store's round trip. The harness's own
-    /// requests (buckets, `assert-objects`) go to the store directly.
-    #[serde(default, with = "opt_duration")]
-    pub latency: Option<Duration>,
+    /// `rustfs` sources: put a proxy in front of the store, so `spiced`
+    /// (`${sources.<name>.endpoint}` and `.params`) sees a remote store's
+    /// round trip: a duration delays every response by that long (toxiproxy),
+    /// `s3-standard` delays each request by S3 Standard's per-method profile
+    /// (Envoy). The harness's own requests (buckets, `assert-objects`) go to
+    /// the store directly.
+    #[serde(default)]
+    pub latency: Option<Latency>,
     /// `mysql` sources: route the connector through the partition proxy.
     #[serde(default)]
     pub partitionable: bool,
@@ -3176,6 +3178,29 @@ mod opt_duration {
     }
 }
 
+/// The `latency:` of a `rustfs` source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Latency {
+    /// Every response is this late.
+    Fixed(Duration),
+    /// Reads wait 10-30 ms and every other method 40-80 ms, as on S3 Standard.
+    S3Standard,
+}
+
+impl<'de> Deserialize<'de> for Latency {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let value = Value::deserialize(d)?;
+        if value.as_str() == Some("s3-standard") {
+            return Ok(Self::S3Standard);
+        }
+        parse_duration(&value).map(Self::Fixed).map_err(|e| {
+            serde::de::Error::custom(format!(
+                "bad latency {value}: {e:#}; expected a duration such as `20ms` or `s3-standard`"
+            ))
+        })
+    }
+}
+
 /// A script's `duration` is one line, `duration: 458s` (`  "duration": "458s",`
 /// in a JSON script), placed after `name`. `--record-durations` and
 /// `test/spicescript/update_durations.py` rewrite that line, and CI does not
@@ -3664,7 +3689,20 @@ steps:
         .expect("latency parses");
         assert_eq!(
             script.sources["slow"].latency,
-            Some(Duration::from_millis(20))
+            Some(Latency::Fixed(Duration::from_millis(20)))
+        );
+        let script = Script::parse(
+            "name: l\nsources: { slow: { kind: rustfs, latency: s3-standard } }\nspicepod: {}\nsteps: [{ start: {} }]\n",
+        )
+        .expect("s3-standard parses");
+        assert_eq!(script.sources["slow"].latency, Some(Latency::S3Standard));
+        let error = Script::parse(
+            "name: l\nsources: { slow: { kind: rustfs, latency: s3-premium } }\nspicepod: {}\nsteps: [{ start: {} }]\n",
+        )
+        .expect_err("unknown profile");
+        assert!(
+            format!("{error:#}").contains("bad latency \"s3-premium\""),
+            "{error:#}"
         );
         Script::parse(
             "name: l\nsources: { slow: { kind: rustfs, latency: soon } }\nspicepod: {}\nsteps: [{ start: {} }]\n",
