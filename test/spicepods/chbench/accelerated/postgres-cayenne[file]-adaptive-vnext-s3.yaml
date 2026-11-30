@@ -5,7 +5,7 @@ name: postgres-cayenne[file]-adaptive-vnext-s3
 # postgres-cayenne[file]-adaptive-vnext with `runtime.state` on S3, so Cayenne's data files and
 # object-native metastore live there; every other setting matches that pod (see its comments).
 # It tracks correctness (the HTAP gates) and regressions on an object store: in CI the in-cluster
-# RustFS with no added latency. testoperator resolves `${env:GITHUB_RUN_ID}`, so each run has its
+# RustFS with no added latency. testoperator resolves the run id and attempt, so each run has its
 # own prefix, which the HTAP workflow deletes. Local runs: tools/testoperator/README.md.
 
 postgres_connection_params: &postgres_params
@@ -28,7 +28,7 @@ runtime:
   task_history:
     enabled: false
   state:
-    location: s3://benchmarks/cayenne-vnext-state/${env:GITHUB_RUN_ID}/
+    location: s3://benchmarks/cayenne-vnext-state/${env:GITHUB_RUN_ID}-${env:GITHUB_RUN_ATTEMPT}/
     params:
       s3_endpoint: ${secrets:S3_ENDPOINT}
       s3_region: us-east-1

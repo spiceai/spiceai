@@ -449,7 +449,7 @@ pub(crate) async fn load_app(args: &CommonArgs) -> anyhow::Result<App> {
 /// `text` with each `${ env:NAME }` replaced by `lookup(NAME)`. `spiced` reads
 /// `runtime.state.location` as written, so testoperator resolves these there: a
 /// CI spicepod scopes its state to the run with `${ env:GITHUB_RUN_ID }`. Any
-/// other reference, or an unset variable, is an error, never left in place.
+/// other reference, or an unset or empty variable, is an error, never left in place.
 fn resolve_env_references(
     text: &str,
     lookup: impl Fn(&str) -> Option<String>,
@@ -474,6 +474,11 @@ fn resolve_env_references(
             })?;
         let value = lookup(name)
             .ok_or_else(|| anyhow::anyhow!("environment variable `{name}` is not set"))?;
+        // An empty value would collapse the run's own prefix into one every run shares.
+        anyhow::ensure!(
+            !value.is_empty(),
+            "environment variable `{name}` is set but empty"
+        );
         resolved.push_str(&value);
         rest = &after[end + 1..];
     }
@@ -844,7 +849,17 @@ mod tests {
 
     #[test]
     fn resolves_env_references_and_refuses_anything_else() {
-        let lookup = |name: &str| (name == "RUN").then(|| "42".to_string());
+        let lookup = |name: &str| match name {
+            "RUN" => Some("42".to_string()),
+            "ATTEMPT" => Some("1".to_string()),
+            "EMPTY" => Some(String::new()),
+            _ => None,
+        };
+        assert_eq!(
+            resolve_env_references("s3://b/state/${env:RUN}-${env:ATTEMPT}/", lookup)
+                .expect("resolves"),
+            "s3://b/state/42-1/"
+        );
         assert_eq!(
             resolve_env_references("s3://b/state/${env:RUN}/", lookup).expect("resolves"),
             "s3://b/state/42/"
@@ -861,6 +876,10 @@ mod tests {
             (
                 "s3://b/${env:MISSING}/",
                 "environment variable `MISSING` is not set",
+            ),
+            (
+                "s3://b/${env:EMPTY}/",
+                "environment variable `EMPTY` is set but empty",
             ),
             (
                 "s3://b/${secrets:RUN}/",
