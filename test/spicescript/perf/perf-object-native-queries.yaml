@@ -69,7 +69,7 @@ steps:
     expect: { rows: [['1500000', '6001215']] }
 
   # Warm: each TPC-H query once, then the loads.
-  - corpus: ../../crates/test-framework/src/queries/tpch/q*.sql
+  - corpus: ../../../crates/test-framework/src/queries/tpch/q*.sql
   - load: &lookups
       queries:
         - SELECT o_orderkey, o_totalprice, o_orderdate FROM orders WHERE o_orderkey = 1
@@ -87,7 +87,7 @@ steps:
   # P99 needs 1,000 answers, which TPC-H at SF1 is too slow for here: two
   # passes give the count and the maximum.
   - load: &tpch
-      corpus: ../../crates/test-framework/src/queries/tpch/q*.sql
+      corpus: ../../../crates/test-framework/src/queries/tpch/q*.sql
       clients: 2
       count: 44
 
