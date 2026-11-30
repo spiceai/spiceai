@@ -1,0 +1,46 @@
+# Phase A, task A3: a disk cache larger than RAM, modeled by bypassing the OS
+# page cache for the cache's entries and for the `local` arm's reads
+# (`page_cache=off`, macOS only; see src/page_cache.rs).
+#
+#   cache-bench suite suites/a3-no-page-cache.toml
+#
+# Criterion (plan A3): `hybrid:page_cache=off` warm P99 within 2x of
+# `local:page_cache=off`. The page-cache-on arms run alongside to show what
+# the bypass changes. 10,000 measured queries per phase, so P99.9 has ten
+# samples beyond it.
+#
+# Per repetition, arm order rotated, `hybrid:page_cache=off` run twice (A/A):
+#   point-hot, point-uniform: warm (10,000 after 1,000 warm-up), then a
+#     restart on the cache left behind with 10,000 keys not seen before
+
+name = "a3-no-page-cache"
+repetitions = 3
+first_rep = 1
+arms = ["hybrid:page_cache=off", "local:page_cache=off", "hybrid", "local"]
+aa = "hybrid:page_cache=off"
+reference = "local:page_cache=off"
+profile = "s3"
+table = "lineitem_engine"
+mem_mb = 512
+
+[[step]]
+workload = "point-hot"
+phases = "warm"
+samples = 10000
+warmup = 1000
+seed = 0
+  [[step.then]]
+  phases = "restart-fresh"
+  warmup = 0
+  seed = 100
+
+[[step]]
+workload = "point-uniform"
+phases = "warm"
+samples = 10000
+warmup = 1000
+seed = 0
+  [[step.then]]
+  phases = "restart-fresh"
+  warmup = 0
+  seed = 100

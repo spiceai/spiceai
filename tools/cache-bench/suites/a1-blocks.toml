@@ -1,0 +1,173 @@
+# Phase A, task A1: block size per store, plus V4a (a 256 KiB block under a
+# 512 MiB disk budget).
+#
+#   cache-bench suite suites/a1-blocks.toml
+#
+# Arms: `hybrid` with 256, 1024 (default, run twice for the A/A noise floor)
+# and 2048 KiB blocks; `local` as the reference. `mem` is left out: no row
+# here decides between it and a block size, and its q6 cold/warm phase would
+# take most of the suite's time.
+#
+# Per profile (`s3`, `express`), per repetition, arm order rotated:
+#   point-hot, point-uniform: cold (1,000 queries from an empty cache: the
+#     first-lookup P99), warm (1,000 after 1,000 more), then a restart with
+#     keys not seen before
+#   point-hot, point-uniform, q6: first query in a fresh process, 10 processes
+#   q6: cold and warm, 200 queries each (P90)
+#   point-uniform warm under a 512 MiB disk budget (seed 200: the unbudgeted
+#     warm phase follows a cold phase, so its query stream differs)
+# and on `s3` only (V4a): q6 first under the 512 MiB budget, 34 processes per
+# repetition (102 per arm, P90).
+
+name = "a1-blocks"
+repetitions = 3
+first_rep = 1
+arms = ["hybrid:block_kb=256", "hybrid", "hybrid:block_kb=2048", "local"]
+aa = "hybrid"
+reference = "local"
+profile = "s3"
+table = "lineitem_engine"
+mem_mb = 512
+
+# ---- profile s3 ----
+
+[[step]]
+workload = "point-hot"
+phases = "cold,warm"
+samples = 1000
+warmup = 1000
+seed = 0
+profile = "s3"
+  [[step.then]]
+  phases = "restart-fresh"
+  warmup = 0
+  seed = 100
+
+[[step]]
+workload = "point-uniform"
+phases = "cold,warm"
+samples = 1000
+warmup = 1000
+seed = 0
+profile = "s3"
+  [[step.then]]
+  phases = "restart-fresh"
+  warmup = 0
+  seed = 100
+
+[[step]]
+workload = "point-hot"
+phases = "first"
+samples = 1
+processes = 10
+seed = 3000
+profile = "s3"
+
+[[step]]
+workload = "point-uniform"
+phases = "first"
+samples = 1
+processes = 10
+seed = 4000
+profile = "s3"
+
+[[step]]
+workload = "q6"
+phases = "first"
+samples = 1
+processes = 10
+seed = 3000
+profile = "s3"
+
+[[step]]
+workload = "q6"
+phases = "cold,warm"
+samples = 200
+warmup = 50
+seed = 0
+profile = "s3"
+
+[[step]]
+workload = "point-uniform"
+phases = "warm"
+samples = 1000
+warmup = 1000
+seed = 200
+disk_mb = 512
+profile = "s3"
+
+[[step]]
+workload = "q6"
+phases = "first"
+samples = 1
+processes = 34
+seed = 5000
+disk_mb = 512
+profile = "s3"
+
+# ---- profile express ----
+
+[[step]]
+workload = "point-hot"
+phases = "cold,warm"
+samples = 1000
+warmup = 1000
+seed = 0
+profile = "express"
+  [[step.then]]
+  phases = "restart-fresh"
+  warmup = 0
+  seed = 100
+
+[[step]]
+workload = "point-uniform"
+phases = "cold,warm"
+samples = 1000
+warmup = 1000
+seed = 0
+profile = "express"
+  [[step.then]]
+  phases = "restart-fresh"
+  warmup = 0
+  seed = 100
+
+[[step]]
+workload = "point-hot"
+phases = "first"
+samples = 1
+processes = 10
+seed = 3000
+profile = "express"
+
+[[step]]
+workload = "point-uniform"
+phases = "first"
+samples = 1
+processes = 10
+seed = 4000
+profile = "express"
+
+[[step]]
+workload = "q6"
+phases = "first"
+samples = 1
+processes = 10
+seed = 3000
+profile = "express"
+
+[[step]]
+workload = "q6"
+phases = "cold,warm"
+samples = 200
+warmup = 50
+seed = 0
+profile = "express"
+
+[[step]]
+workload = "point-uniform"
+phases = "warm"
+samples = 1000
+warmup = 1000
+seed = 200
+disk_mb = 512
+profile = "express"

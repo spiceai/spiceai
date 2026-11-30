@@ -1,0 +1,63 @@
+# Batch 4a, task 1: eviction policy of the main index, TinyLFU (moka's
+# default, an admission filter on key popularity) against LRU, with
+# `admission=bypass` (adopted in batch 3) in both arms. Plan.md "Batch 3
+# outcome and batch 4 criteria", fixed 2026-10-31 before this run. Scan
+# sitting; the idle-control sitting is suites/b4-evict-control.toml and the
+# warm and restart rows suites/b4-evict-rows.toml. S3-FIFO is not run: moka
+# 0.12 (the engine of the harness and of the prototype) offers TinyLFU and LRU
+# only, and the plan runs S3-FIFO only "if available in the chosen engine".
+#
+#   cache-bench suite suites/b4-evict-scan.toml
+#
+# Arms: T = `hybrid:admission=bypass` (TinyLFU, run twice: A/A),
+# L = `hybrid:admission=bypass,eviction=lru`. Engine layout, 512 MiB budget,
+# 5 repetitions, arm order rotated.
+# Steps:
+#   1. One process: warm (1,000 point-hot after 1,000), scan (`scan-all`),
+#      hot2 (1,000), maint (`maint-read`), hot3 (1,000); the same phases and
+#      seeds as suites/a11b-scan.toml.
+#   2. One fresh process, empty cache: one full scan (`scan-all`), the
+#      F-A14 / t0-diag measurement.
+#
+# Criterion (plan.md, as written). Definitions fixed here before the run:
+#   Refetch ratio R = remote GET bytes of the step-2 scan / 1,876,756,660 (the
+#     table's bytes); R(arm) = median over repetitions. A/A spread S_R = the
+#     largest |R(T) - R(T, A/A)| over repetitions. "Lower beyond the A/A
+#     spread": R(L) < R(T) - S_R. (The step-1 scan's ratio, after the warm
+#     phase, is reported as a secondary row.)
+#   Control-paired hot P99 after a scan: D(arm) = median over repetitions of
+#     [hot2 P99, scan sitting - hot2 P99, control sitting], paired by
+#     repetition; F_ctl = the largest |hot2 P99 T - hot2 P99 T (A/A)| in the
+#     control sitting.
+#   Warm and restart rows (suites/b4-evict-control.toml, b4-evict-rows.toml,
+#     and the warm phase of both sittings): median over repetitions of the
+#     phase P99; floor F = the largest |T - T (A/A)| P99 over repetitions for
+#     that row.
+#   Adopt LRU if R(L) < R(T) - S_R, and every latency row is within the A/A
+#   floor of TinyLFU's or better: D(L) - D(T) <= F_ctl, and for every warm
+#   and restart row med P99(L) - med P99(T) <= F. Otherwise keep TinyLFU.
+
+name = "b4-evict-scan"
+repetitions = 5
+first_rep = 1
+arms = ["hybrid:admission=bypass", "hybrid:admission=bypass,eviction=lru"]
+aa = "hybrid:admission=bypass"
+reference = "hybrid:admission=bypass"
+profile = "s3"
+table = "lineitem_engine"
+mem_mb = 512
+disk_mb = 512
+
+[[step]]
+workload = "point-hot"
+phases = "warm,scan=scan-all:1,hot2,maint=maint-read:1,hot3"
+samples = 1000
+warmup = 1000
+seed = 0
+
+[[step]]
+workload = "scan-all"
+phases = "scan=scan-all:1"
+samples = 1
+warmup = 0
+seed = 0

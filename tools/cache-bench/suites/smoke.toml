@@ -1,0 +1,31 @@
+# Smoke suite: a few minutes on the modeled store. Checks that the three arms
+# run, return the same rows, and keep their tail latencies.
+#
+#   cache-bench suite suites/smoke.toml
+#
+# Seeds: point-hot uses seed 1 (= 0 + rep 1); q6 `first` uses 3010..3019
+# (= 3000 + 10 * rep + i), the seeds of the archived harness's runs, so
+# digests compare with earlier result files.
+
+name = "smoke"
+repetitions = 1
+first_rep = 1
+arms = ["mem", "hybrid", "local"]
+aa = "hybrid"
+reference = "local"
+profile = "s3"
+mem_mb = 512
+
+[[step]]
+workload = "point-hot"
+phases = "cold,warm"
+samples = 1000
+warmup = 1000
+seed = 0
+
+[[step]]
+workload = "q6"
+phases = "first"
+samples = 1
+processes = 10
+seed = 3000

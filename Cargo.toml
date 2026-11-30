@@ -125,6 +125,7 @@ members = [
     "tools/flightsubscriber/",
     "tools/flight-cookie-server/",
     "tools/cayenne-flightsql/",
+    "tools/cache-bench/",
     "tools/otelpublisher/",
     "tools/spicepodschema/",
     "tools/spiceschema",
@@ -475,6 +476,7 @@ tokio-postgres = { version = "0.7.15", features = [
 tokio-rusqlite = "0.7"
 tokio-stream = { version = "0.1.17", features = ["sync"] }
 tokio-util = { version = "0.7.18", features = ["compat"] }
+toml = "0.9.12"
 tonic = { version = "0.14", features = [
     "gzip",
     "tls-ring",

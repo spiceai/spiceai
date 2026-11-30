@@ -1,0 +1,82 @@
+# Batch 3, task 4: A11c, an aggressive first-attempt timeout with a retry of
+# the slow tail, hedging as one arm, under a heavy-tail latency model.
+#
+#   cache-bench suite suites/a11c-tail.toml
+#
+# Profile `s3tail` (src/modeled.rs): the `s3` model, plus 1 % of GETs whose
+# first byte is drawn uniformly from 2-10 s (StarRocks measured 1.3 % of
+# cold-scan queries hung ~59 s; the stall is shortened so runs finish).
+# Arms (engine layout):
+#   hybrid (A/A pair)  waits for every first byte
+#   hybrid:tail=retry  first attempt times out after 200 ms without a first
+#                      byte (ClickHouse's adaptive timeout) and a fresh attempt
+#                      is sent; later attempts wait
+#   hybrid:tail=hedge  a second attempt after the observed P95 first byte,
+#                      at most 10 % of requests; the first first byte wins
+# Steps, 3 repetitions:
+#   512 MiB budget: point-uniform warm, 4 clients x 2,500 queries = 10,000
+#     samples (P99.9 has 10 beyond it) after 4 x 250 warm-up; every query
+#     that misses pays GETs, so the tail shows here
+#   unbounded: point-hot cold and point-uniform cold (1,000 from an empty
+#     cache, one client)
+#   first query, fresh process (10 per arm and repetition, n = 30): point-hot,
+#     q6
+#
+# Criteria (ideas I1, fixed before the run; the model can reject, it cannot
+# adopt): for each policy,
+#   survives to A6 (real S3) if a cold P99 (point-hot or point-uniform cold)
+#     and the budget-row P99 fall beyond the A/A noise, with remote GETs per
+#     query <= +12 % of `hybrid` in those rows;
+#   rejected if remote GETs per query rise > 15 % in any row, or if no row
+#     moves beyond noise.
+# Noise: the largest |hybrid - hybrid (A/A)| of the statistic over
+# repetitions, per row (P99, and P99.9 where shown).
+
+name = "a11c-tail"
+repetitions = 3
+first_rep = 1
+arms = ["hybrid", "hybrid:tail=retry", "hybrid:tail=hedge"]
+aa = "hybrid"
+reference = "hybrid"
+profile = "s3tail"
+table = "lineitem_engine"
+mem_mb = 512
+
+[[step]]
+workload = "point-uniform"
+phases = "warm"
+samples = 2500
+warmup = 250
+seed = 0
+disk_mb = 512
+concurrency = 4
+
+[[step]]
+workload = "point-hot"
+phases = "cold"
+samples = 1000
+seed = 0
+disk_mb = 0
+
+[[step]]
+workload = "point-uniform"
+phases = "cold"
+samples = 1000
+seed = 0
+disk_mb = 0
+
+[[step]]
+workload = "point-hot"
+phases = "first"
+samples = 1
+processes = 10
+seed = 3000
+disk_mb = 0
+
+[[step]]
+workload = "q6"
+phases = "first"
+samples = 1
+processes = 10
+seed = 3000
+disk_mb = 0

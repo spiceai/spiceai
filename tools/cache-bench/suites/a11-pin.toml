@@ -1,0 +1,89 @@
+# Batch 3, task 3: A11, protected footer and zone-map blocks prefetched at
+# open (ideas I6), with GETs counted by file region (footer, zone maps,
+# data) in every result line.
+#
+#   cache-bench suite suites/a11-pin.toml
+#
+# Arms: `hybrid` (A/A pair) and `hybrid:pin=tails` (blocks holding each
+# file's footer and zone maps, 6.8 MiB on `lineitem_engine`, in a protected
+# LRU class of 2 % of the budget, fetched for every file at open before the
+# first query); `local` as the reference. Engine layout, 3 repetitions.
+# Steps:
+#   512 MiB: point-uniform warm (1,000 after 1,000), one full scan
+#     (`scan-all`), then 1,000 point-uniform (`after`: the budget row after a
+#     full scan); then a restart on that cache with keys not seen before.
+#   unbounded: point-uniform and point-hot warm, then restart-fresh.
+#   first point lookup (fresh process, empty cache): point-hot, point-uniform,
+#     10 processes per arm and repetition (n = 30).
+#
+# Criteria (ideas I6, fixed before the run):
+#   Adopt if the 512 MiB budget row after the full scan (`after`) P99 falls
+#   beyond the A/A noise and footer and zone-map GETs per query there fall to
+#   ~0 (<= 0.01), with no other row worse beyond noise.
+#   Reject if that P99 does not move beyond noise (the footer attribution was
+#   wrong), or if data P99 worsens from the reserved share (any warm or
+#   restart row worse beyond noise).
+# Noise: the largest |hybrid - hybrid (A/A)| P99 over repetitions for the
+# phase; first rows: |difference of medians| of the two `hybrid` runs.
+
+name = "a11-pin"
+repetitions = 3
+first_rep = 1
+arms = ["hybrid", "hybrid:pin=tails", "local"]
+aa = "hybrid"
+reference = "hybrid"
+profile = "s3"
+table = "lineitem_engine"
+mem_mb = 512
+
+[[step]]
+workload = "point-uniform"
+phases = "warm,scan=scan-all:1,after"
+samples = 1000
+warmup = 1000
+seed = 0
+disk_mb = 512
+  [[step.then]]
+  phases = "restart-fresh"
+  warmup = 0
+  seed = 100
+
+[[step]]
+workload = "point-uniform"
+phases = "warm"
+samples = 1000
+warmup = 1000
+seed = 0
+disk_mb = 0
+  [[step.then]]
+  phases = "restart-fresh"
+  warmup = 0
+  seed = 100
+
+[[step]]
+workload = "point-hot"
+phases = "warm"
+samples = 1000
+warmup = 1000
+seed = 0
+disk_mb = 0
+  [[step.then]]
+  phases = "restart-fresh"
+  warmup = 0
+  seed = 100
+
+[[step]]
+workload = "point-hot"
+phases = "first"
+samples = 1
+processes = 10
+seed = 3000
+disk_mb = 0
+
+[[step]]
+workload = "point-uniform"
+phases = "first"
+samples = 1
+processes = 10
+seed = 4000
+disk_mb = 0

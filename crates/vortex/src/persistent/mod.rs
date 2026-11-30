@@ -28,8 +28,9 @@ pub use format::VortexFormatFactory;
 pub use format::VortexTableOptions;
 pub use format::WriteShardConfig;
 pub use format::bounds_account_for_nan;
+pub use reader::install_object_store_coalesce_config;
 pub use segment_cache::{
-    install_process_segment_cache, process_segment_cache_capacity_bytes,
+    SegmentDiskTier, install_process_segment_cache, install_segment_disk_tier, process_segment_cache_capacity_bytes,
     register_segment_cache_metrics,
 };
 pub use source::VortexSource;

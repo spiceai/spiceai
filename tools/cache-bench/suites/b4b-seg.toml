@@ -1,0 +1,110 @@
+# Batch 4b, task 2: the segment tier against byte blocks on the decisive rows
+# (plan.md "Batch 3 and 4 additions", Task A7 steps 2-3, "Batch 4b"). Fixed
+# 2026-10-31 before the run.
+#
+#   cache-bench suite suites/b4b-seg.toml
+#
+# Arms (every one with the block design's fill policy: prefetch at open,
+# admission bypass, reader depth 16):
+#   B  = hybrid:admission=bypass,completion=off,prefetch=open,reader_depth=16
+#        (the block design, batch 4a; run twice per repetition: A/A)
+#   Bc = B + columns=used (prefetch at open fetches the columns queries have
+#        read, plus metadata and footer; a column read later is prefetched for
+#        every opened file)
+#   S  = seg: segments under the process segment cache + footer tails (V1) +
+#        Vortex merge window 4 MiB / 32 MiB (V2) + every whole segment of a
+#        merged read kept (V3), prefetch of every file's segments at open,
+#        admission bypass, reader depth 16 (ideas.md part 1)
+#   Sc = S + columns=used (as Bc, for segments)
+# Engine layout (`lineitem_engine`), modeled `s3`, 3 repetitions, arm order
+# rotated.
+#
+# Rows (lower is better on every row):
+#   R1 first Q6: one Q6 in a fresh process with an empty cache, unbounded,
+#      10 processes per arm and repetition (n = 30).
+#   R2 512 MiB point-uniform warm P99 (1,000 after 1,000 warm-up, after a
+#      1,000-query cold phase).
+#   R3 restart with unseen keys, unbounded: point-hot restart-fresh P99 and
+#   R4 point-uniform restart-fresh P99 (1,000 each, on the cache a
+#      cold + warm process left).
+#   R5 Q6 bytes kept on disk: resident bytes after 10 Q6 and 20 s idle
+#      (`settle` phase line), unbounded, fresh cache.
+# Statistics and floors: R2-R5, the median over repetitions; floor = the
+#   largest |B - B (A/A)| over repetitions. R1 at n = 30, by order statistics
+#   (n = 30 cannot give a P90): S30 = |median(B) - median(B A/A)|; for a
+#   segment arm X and a block arm Y, X is decided "worse" if min(X) >
+#   max(Y) + S30, "at least as good" if max(X) <= min(Y) + S30, and "better
+#   beyond noise" if max(X) < min(Y) - S30; otherwise undecided, and the
+#   undecided pair is rerun at n = 100 (new seeds) and judged on P90 with
+#   S100 = |P90(B) - P90(B A/A)| (b4b-seg-q6-100.toml, only if needed).
+# Rule (plan A7 step 3, unchanged): a segment arm X passes against a block arm
+#   Y if on every row X - Y <= floor (at least as good) and on at least one
+#   row X < Y - floor (better beyond noise). The segment design replaces byte
+#   blocks only if one segment arm (S or Sc) passes against both block arms
+#   (B and Bc). Digests must match across arms.
+
+name = "b4b-seg"
+repetitions = 3
+first_rep = 1
+arms = [
+  "hybrid:admission=bypass,completion=off,prefetch=open,reader_depth=16",
+  "hybrid:admission=bypass,columns=used,completion=off,prefetch=open,reader_depth=16",
+  "seg",
+  "seg:columns=used",
+]
+aa = "hybrid:admission=bypass,completion=off,prefetch=open,reader_depth=16"
+reference = "hybrid:admission=bypass,completion=off,prefetch=open,reader_depth=16"
+profile = "s3"
+table = "lineitem_engine"
+mem_mb = 512
+
+# R1: first Q6, unbounded.
+[[step]]
+workload = "q6"
+phases = "first"
+samples = 1
+processes = 10
+seed = 43000
+disk_mb = 0
+
+# R3, R4: restart with unseen keys, unbounded.
+[[step]]
+workload = "point-hot"
+phases = "cold,warm"
+samples = 1000
+warmup = 1000
+seed = 0
+disk_mb = 0
+  [[step.then]]
+  phases = "restart-fresh"
+  warmup = 0
+  seed = 100
+
+[[step]]
+workload = "point-uniform"
+phases = "cold,warm"
+samples = 1000
+warmup = 1000
+seed = 0
+disk_mb = 0
+  [[step.then]]
+  phases = "restart-fresh"
+  warmup = 0
+  seed = 100
+
+# R2: 512 MiB budget, point-uniform warm.
+[[step]]
+workload = "point-uniform"
+phases = "cold,warm"
+samples = 1000
+warmup = 1000
+seed = 0
+disk_mb = 512
+
+# R5: Q6 bytes kept, unbounded.
+[[step]]
+workload = "q6"
+phases = "cold,settle=idle:20"
+samples = 10
+seed = 45000
+disk_mb = 0

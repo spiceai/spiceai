@@ -1,0 +1,114 @@
+# Baseline suite: the arms in play on the workloads Phase A compares.
+# Phase A experiments extend this file (add an arm, a step or a condition)
+# rather than writing their own, so every comparison has its baseline arms
+# in the same sitting, interleaved.
+#
+#   cache-bench suite suites/baseline.toml
+#
+# Table: `lineitem_engine`, the 11 files Cayenne's datalake tier wrote for
+# TPC-H SF10 lineitem (overlapping l_orderkey ranges), copied to
+# `<data-dir>/lineitem_engine/`. The harness's own sorted, key-disjoint files
+# (`lineitem`) run as a layout-sensitivity row only (the last steps).
+#
+# Per repetition (arm order rotated each time, `hybrid` run twice for the
+# A/A noise floor):
+#   point-hot, point-uniform: warm (1,000 queries after 1,000 warm-up), then a
+#     restart on the cache left behind with keys not seen before
+#   point-hot, point-uniform, q6: first query in a fresh process, 10 processes
+#   point-uniform warm under a 512 MiB disk budget
+#   on `lineitem`: point-hot and point-uniform warm and restart, q6 first
+
+name = "baseline"
+repetitions = 3
+first_rep = 1
+arms = ["mem", "hybrid", "local"]
+aa = "hybrid"
+reference = "local"
+profile = "s3"
+table = "lineitem_engine"
+mem_mb = 512
+
+[[step]]
+workload = "point-hot"
+phases = "warm"
+samples = 1000
+warmup = 1000
+seed = 0
+  [[step.then]]
+  phases = "restart-fresh"
+  warmup = 0
+  seed = 100
+
+[[step]]
+workload = "point-uniform"
+phases = "warm"
+samples = 1000
+warmup = 1000
+seed = 0
+  [[step.then]]
+  phases = "restart-fresh"
+  warmup = 0
+  seed = 100
+
+[[step]]
+workload = "point-hot"
+phases = "first"
+samples = 1
+processes = 10
+seed = 3000
+
+[[step]]
+workload = "point-uniform"
+phases = "first"
+samples = 1
+processes = 10
+seed = 4000
+
+[[step]]
+workload = "q6"
+phases = "first"
+samples = 1
+processes = 10
+seed = 3000
+
+[[step]]
+workload = "point-uniform"
+phases = "warm"
+samples = 1000
+warmup = 1000
+seed = 0
+disk_mb = 512
+
+# Layout sensitivity: the sorted, key-disjoint files.
+
+[[step]]
+workload = "point-hot"
+phases = "warm"
+samples = 1000
+warmup = 1000
+seed = 0
+table = "lineitem"
+  [[step.then]]
+  phases = "restart-fresh"
+  warmup = 0
+  seed = 100
+
+[[step]]
+workload = "point-uniform"
+phases = "warm"
+samples = 1000
+warmup = 1000
+seed = 0
+table = "lineitem"
+  [[step.then]]
+  phases = "restart-fresh"
+  warmup = 0
+  seed = 100
+
+[[step]]
+workload = "q6"
+phases = "first"
+samples = 1
+processes = 10
+seed = 3000
+table = "lineitem"

@@ -1,0 +1,65 @@
+# Batch 4a, task 4: point rows for `reader_depth` on the block cache (the
+# no-harm half of the criterion in suites/b4-depth-first-hybrid.toml).
+#
+#   cache-bench suite suites/b4-depth-point-hybrid.toml
+#
+# Arms as in b4-depth-first-hybrid.toml (depth 8 A/A, 16, 32, default).
+# Engine layout, unbounded budget, 3 repetitions, arm order rotated.
+# Steps:
+#   point-hot, point-uniform: warm (1,000 after 1,000), then restart-fresh;
+#   point-hot, point-uniform: first lookup in a fresh process, 10 processes
+#     (n = 30).
+# Floors: warm and restart rows, the largest |depth 8 - depth 8 (A/A)| P99
+# over repetitions; first rows, the |difference of medians|.
+
+name = "b4-depth-point-hybrid"
+repetitions = 3
+first_rep = 1
+arms = [
+  "hybrid:admission=bypass,reader_depth=8",
+  "hybrid:admission=bypass,reader_depth=16",
+  "hybrid:admission=bypass,reader_depth=32",
+  "hybrid:admission=bypass",
+]
+aa = "hybrid:admission=bypass,reader_depth=8"
+reference = "hybrid:admission=bypass,reader_depth=8"
+profile = "s3"
+table = "lineitem_engine"
+mem_mb = 512
+disk_mb = 0
+
+[[step]]
+workload = "point-hot"
+phases = "warm"
+samples = 1000
+warmup = 1000
+seed = 0
+  [[step.then]]
+  phases = "restart-fresh"
+  warmup = 0
+  seed = 100
+
+[[step]]
+workload = "point-uniform"
+phases = "warm"
+samples = 1000
+warmup = 1000
+seed = 0
+  [[step.then]]
+  phases = "restart-fresh"
+  warmup = 0
+  seed = 100
+
+[[step]]
+workload = "point-hot"
+phases = "first"
+samples = 1
+processes = 10
+seed = 3000
+
+[[step]]
+workload = "point-uniform"
+phases = "first"
+samples = 1
+processes = 10
+seed = 4000

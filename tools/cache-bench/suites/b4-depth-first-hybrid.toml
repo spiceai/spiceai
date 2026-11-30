@@ -1,0 +1,60 @@
+# Batch 4a, task 4: the Vortex reader's split concurrency (`reader_depth`,
+# `ScanConcurrency::Explicit(N)`: splits in flight per opened file) on the
+# block cache, first Q6 and first Q1 at n = 100 (plan.md "Batch 3 outcome and
+# batch 4 criteria", fixed 2026-10-31 before this run). The `mem` arms are
+# suites/b4-depth-first-mem.toml; the point rows
+# suites/b4-depth-point-hybrid.toml and suites/b4-depth-point-mem.toml.
+#
+#   cache-bench suite suites/b4-depth-first-hybrid.toml
+#
+# Arms (all `admission=bypass`): reader_depth 8 (run twice: A/A), 16, 32,
+# and the default (`Auto`, which `resolve_scan_concurrency` in
+# crates/vortex/src/persistent/source.rs derives as target partitions over
+# planned file pieces; the plan calls depth 8 "today"; the default is run as
+# a reference only, outside the rule). Engine layout, unbounded budget,
+# 20 fresh processes per arm and repetition, 5 repetitions (arm order
+# rotated): n = 100 per arm and workload, so P90 has 10 samples beyond it.
+# New seeds: Q6 23000 + 20 * rep + i, Q1 26000 + 20 * rep + i.
+#
+# Criterion (plan), per family (hybrid here, mem in its own suite):
+#   P90 = nearest-rank P90 of the 100 first-query times; S = |P90(depth 8) -
+#   P90(depth 8, A/A)| per workload (the A/A spread); best = the lowest P90
+#   among depths 8, 16 and 32. A depth is within the spread of the best if its
+#   P90 <= best + S, on Q6 and on Q1. Adopt the lowest such depth whose point
+#   rows (b4-depth-point-*.toml: warm and restart-fresh P99, first-lookup
+#   median, point-hot and point-uniform) are none worse than depth 8's beyond
+#   that row's A/A floor; if it fails, the next lowest.
+# Also recorded for the slow first-query runs of batch 3 (F-A17): every
+# result line carries `started_unix_ms` and the entry-write times
+# (`arm_info.fill_write_us`, `fill_write_max_us`); a device I/O log runs
+# beside the suite (see the batch 4a write-up).
+
+name = "b4-depth-first-hybrid"
+repetitions = 5
+first_rep = 1
+arms = [
+  "hybrid:admission=bypass,reader_depth=8",
+  "hybrid:admission=bypass,reader_depth=16",
+  "hybrid:admission=bypass,reader_depth=32",
+  "hybrid:admission=bypass",
+]
+aa = "hybrid:admission=bypass,reader_depth=8"
+reference = "hybrid:admission=bypass,reader_depth=8"
+profile = "s3"
+table = "lineitem_engine"
+mem_mb = 512
+disk_mb = 0
+
+[[step]]
+workload = "q6"
+phases = "first"
+samples = 1
+processes = 20
+seed = 23000
+
+[[step]]
+workload = "q1"
+phases = "first"
+samples = 1
+processes = 20
+seed = 26000

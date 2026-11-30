@@ -1,0 +1,31 @@
+# Control for suites/a4-scan.toml: the same process sequence with the scan
+# and the maintenance read replaced by one second of idle each, so the drift
+# of point-hot P99 from phase to phase without a scan (the 512 MiB cache is
+# still converging) can be separated from the scan's effect. Supplementary to
+# the A4 criterion, which is decided on a4-scan alone.
+#
+#   cache-bench suite suites/a4-control.toml
+
+name = "a4-control"
+repetitions = 3
+first_rep = 1
+arms = [
+  "hybrid",
+  "hybrid:admission=probation",
+  "hybrid:admission=bypass",
+  "hybrid:completion=budget_aware",
+  "hybrid:completion=budget_aware,admission=probation",
+]
+aa = "hybrid"
+reference = "hybrid"
+profile = "s3"
+table = "lineitem_engine"
+mem_mb = 512
+disk_mb = 512
+
+[[step]]
+workload = "point-hot"
+phases = "warm,scan=idle:1,hot2,maint=idle:1,hot3"
+samples = 1000
+warmup = 1000
+seed = 0

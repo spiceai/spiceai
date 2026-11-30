@@ -1,0 +1,48 @@
+# Batch 3, task 2: the n = 100 rerun that suites/a9-first.toml prescribes
+# for arms whose order-statistic test was undetermined at n = 30 (column
+# readahead on Q6 and Q1; the reader-depth arms, which had one outlier each).
+# Supplementary suite, run with the frozen binary 2ca92ed2.
+#
+#   cache-bench suite suites/a9-first100.toml
+#
+# 20 fresh processes per arm and repetition, 5 repetitions (arm order rotated
+# each repetition): n = 100 per arm and workload, so P90 has 10 samples
+# beyond it. New seeds (13000 + 20 * rep + i for Q6, 16000 + ... for Q1).
+#
+# Criteria (unchanged from a9-first.toml, ideas I2): adopt column readahead
+# if first Q6 and first Q1 P90 <= 0.5x `hybrid`, fetched MiB <= 1.15x
+# `hybrid`, and point-hot within noise (a9-point.toml); reject if fetched
+# MiB > 1.3x or point-hot first worsens beyond noise. If `mem:reader_depth`
+# alone reaches the same P90 (its P90 <= 0.5x `hybrid` when the readahead
+# arm's is, and within the A/A P90 difference of the readahead arm's P90 or
+# below it), adopt the reader change and drop the cache-side readahead.
+
+name = "a9-first100"
+repetitions = 5
+first_rep = 1
+arms = [
+  "hybrid",
+  "hybrid:readahead=column",
+  "hybrid:reader_depth=32",
+  "mem:reader_depth=32",
+]
+aa = "hybrid"
+reference = "hybrid"
+profile = "s3"
+table = "lineitem_engine"
+mem_mb = 512
+disk_mb = 0
+
+[[step]]
+workload = "q6"
+phases = "first"
+samples = 1
+processes = 20
+seed = 13000
+
+[[step]]
+workload = "q1"
+phases = "first"
+samples = 1
+processes = 20
+seed = 16000

@@ -1,0 +1,31 @@
+# Batch 4a, task 4: `reader_depth` 8 (run twice: A/A), 16 and 32 on `mem`
+# (the remote under the memory caches only), first Q6 and Q1 at n = 100.
+# Seeds, design and criterion as in suites/b4-depth-first-hybrid.toml. The
+# `mem` default (`Auto`) is not rerun: its first Q6 takes ~8.6 s (batch 3).
+#
+#   cache-bench suite suites/b4-depth-first-mem.toml
+
+name = "b4-depth-first-mem"
+repetitions = 5
+first_rep = 1
+arms = ["mem:reader_depth=8", "mem:reader_depth=16", "mem:reader_depth=32"]
+aa = "mem:reader_depth=8"
+reference = "mem:reader_depth=8"
+profile = "s3"
+table = "lineitem_engine"
+mem_mb = 512
+disk_mb = 0
+
+[[step]]
+workload = "q6"
+phases = "first"
+samples = 1
+processes = 20
+seed = 23000
+
+[[step]]
+workload = "q1"
+phases = "first"
+samples = 1
+processes = 20
+seed = 26000

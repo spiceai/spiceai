@@ -1,0 +1,85 @@
+# Phase A, task A10: completion that respects the budget, newest files first
+# (ideas I7 + I3a), against the proposal's quarter-of-budget skip.
+#
+#   cache-bench suite suites/a10-budget-completion.toml
+#
+# Arms: `hybrid` (v3: files over budget/4 are not completed; run twice for
+# the A/A noise floor), `hybrid:completion=budget_aware` (complete while
+# resident bytes stay under 90 % of the budget, newest file first, nearest
+# blocks first), `local` as the reference. Engine layout.
+#
+# Per repetition, arm order rotated, under a 512 MiB budget and unbounded:
+#   point-hot, point-uniform: cold (1,000 from an empty cache), warm (1,000
+#   after 1,000 more), then a restart with keys not seen before.
+#
+# Criteria (ideas I7 and I3a, fixed before the run):
+#   I7 adopt: under 512 MiB, point-hot warm P90 <= 2x `local` and GETs per
+#     query fall >= 70 % against `hybrid`, with point-uniform warm P99 within
+#     noise and the hot-then-scan second phase within noise of the first
+#     (suites/a4-scan.toml). Reject: point-uniform warm P99 worse beyond
+#     noise, or hot-then-scan shows eviction of the hot set.
+#   I3a adopt: point-hot cold from an empty cache (unbounded) has <= 10 slow
+#     queries (> 20 ms) and the last slow query before 1.5 s beyond noise;
+#     reject if point-uniform cold worsens beyond noise.
+
+name = "a10-budget-completion"
+repetitions = 3
+first_rep = 1
+arms = ["hybrid", "hybrid:completion=budget_aware", "local"]
+aa = "hybrid"
+reference = "local"
+profile = "s3"
+table = "lineitem_engine"
+mem_mb = 512
+
+# ---- 512 MiB budget ----
+
+[[step]]
+workload = "point-hot"
+phases = "cold,warm"
+samples = 1000
+warmup = 1000
+seed = 0
+disk_mb = 512
+  [[step.then]]
+  phases = "restart-fresh"
+  warmup = 0
+  seed = 100
+
+[[step]]
+workload = "point-uniform"
+phases = "cold,warm"
+samples = 1000
+warmup = 1000
+seed = 0
+disk_mb = 512
+  [[step.then]]
+  phases = "restart-fresh"
+  warmup = 0
+  seed = 100
+
+# ---- unbounded ----
+
+[[step]]
+workload = "point-hot"
+phases = "cold,warm"
+samples = 1000
+warmup = 1000
+seed = 0
+disk_mb = 0
+  [[step.then]]
+  phases = "restart-fresh"
+  warmup = 0
+  seed = 100
+
+[[step]]
+workload = "point-uniform"
+phases = "cold,warm"
+samples = 1000
+warmup = 1000
+seed = 0
+disk_mb = 0
+  [[step.then]]
+  phases = "restart-fresh"
+  warmup = 0
+  seed = 100

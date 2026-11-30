@@ -1,0 +1,52 @@
+# Batch 3, task 1: A11b (an admission class for scans, maintenance reads and
+# fills) re-decided on the control-paired criterion of plan.md "Batch 3 and 4
+# additions", fixed 2026-10-31 before this run. Scan sitting; the idle-control
+# sitting with the same arms and seeds is suites/a11b-control.toml.
+#
+#   cache-bench suite suites/a11b-scan.toml
+#   cache-bench suite suites/a11b-control.toml
+#
+# One process per arm and repetition, disk budget 512 MiB, engine layout,
+# 5 repetitions, `hybrid` run twice (A/A):
+#   warm   1,000 point-hot queries after 1,000 warm-up
+#   scan   one aggregate over every column (`scan-all`); control: 1 s idle
+#   hot2   1,000 point-hot queries
+#   maint  one GET of the largest file (`maint-read`); control: 1 s idle
+#   hot3   1,000 point-hot queries
+# The scan, maintenance read and idle phases do not consume the query
+# stream, so hot2 and hot3 run the same queries in both sittings.
+#
+# Criterion (plan.md, as written). Definitions fixed here before the run:
+#   D(arm) = median over the 5 repetitions of [P99 hot2, scan sitting -
+#     P99 hot2, control sitting], paired by repetition (same seed).
+#   F_ctl = the control's A/A noise floor for hot2: the largest
+#     |P99 hybrid - P99 hybrid (A/A)| over repetitions, control sitting.
+#   F_warm(sitting) = the largest |warm P99 hybrid - warm P99 hybrid (A/A)|
+#     over repetitions in that sitting.
+# Adopt a class (probation, bypass) if
+#   (a) D(hybrid) > F_ctl, and
+#   (b) |D(class)| <= F_ctl ("within that floor", read two-sided as written),
+#       and
+#   (c) |median warm P99(class) - median warm P99(hybrid)| <= F_warm, in
+#       the scan sitting and in the control sitting.
+# If (a) fails, no class is adopted (the baseline shows no scan cost beyond
+# noise). A one-sided reading of (b) (D(class) <= F_ctl) is reported as
+# supplementary only.
+
+name = "a11b-scan"
+repetitions = 5
+first_rep = 1
+arms = ["hybrid", "hybrid:admission=probation", "hybrid:admission=bypass"]
+aa = "hybrid"
+reference = "hybrid"
+profile = "s3"
+table = "lineitem_engine"
+mem_mb = 512
+disk_mb = 512
+
+[[step]]
+workload = "point-hot"
+phases = "warm,scan=scan-all:1,hot2,maint=maint-read:1,hot3"
+samples = 1000
+warmup = 1000
+seed = 0

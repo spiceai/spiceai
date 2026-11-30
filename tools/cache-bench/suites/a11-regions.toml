@@ -1,0 +1,28 @@
+# Batch 3, task 3 (supplementary to a11-pin.toml): GETs by file region after
+# a restart for an arm with no disk cache (`mem`: memory caches only, so a
+# new process reads every footer again) against `hybrid`, unbounded, engine
+# layout, 1 repetition. Replaces the inference behind F-C7 (footer GETs after
+# a restart) with counts. No decision rests on it.
+#
+#   cache-bench suite suites/a11-regions.toml
+
+name = "a11-regions"
+repetitions = 1
+first_rep = 1
+arms = ["mem", "hybrid"]
+reference = "hybrid"
+profile = "s3"
+table = "lineitem_engine"
+mem_mb = 512
+disk_mb = 0
+
+[[step]]
+workload = "point-uniform"
+phases = "warm"
+samples = 1000
+warmup = 1000
+seed = 0
+  [[step.then]]
+  phases = "restart-fresh"
+  warmup = 0
+  seed = 100

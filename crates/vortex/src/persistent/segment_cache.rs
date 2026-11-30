@@ -133,6 +133,23 @@ fn live_caches() -> Vec<Arc<SharedSegmentCache>> {
 /// switched **off**, which must not be quietly re-enabled per table.
 static PROCESS_CACHE: OnceLock<Option<Arc<SharedSegmentCache>>> = OnceLock::new();
 
+/// A disk tier under the memory cache, keyed like it (store, path, segment id).
+/// Segments are compressed bytes with an alignment; the tier keeps both.
+#[async_trait]
+pub trait SegmentDiskTier: Send + Sync {
+    /// The segment's bytes and alignment, or `None` when not resident.
+    async fn get(&self, store: &str, path: &str, id: u32) -> Option<(bytes::Bytes, usize)>;
+    /// Keep a segment read from the store.
+    async fn put(&self, store: &str, path: &str, id: u32, data: bytes::Bytes, alignment: usize);
+}
+
+static DISK_TIER: OnceLock<Arc<dyn SegmentDiskTier>> = OnceLock::new();
+
+/// Install the process-wide segment disk tier. Returns `false` if one is set.
+pub fn install_segment_disk_tier(tier: Arc<dyn SegmentDiskTier>) -> bool {
+    DISK_TIER.set(tier).is_ok()
+}
+
 /// Keeps the process cache's observable instruments alive. `OpenTelemetry`
 /// retains observable callbacks for the meter provider's lifetime, so the
 /// instruments are registered once and never rebuilt.
@@ -782,6 +799,17 @@ impl SegmentCache for PathSegmentCache {
             .cache
             .get(&(Arc::clone(&self.store), Arc::clone(&self.path), id))
             .await;
+        let result = match (result, DISK_TIER.get()) {
+            (None, Some(tier)) => match tier.get(&self.store, self.path.as_ref().as_ref(), *id).await {
+                Some((bytes, alignment)) => {
+                    let buffer = ByteBuffer::copy_from_aligned(bytes.as_ref(), vortex::buffer::Alignment::new(alignment));
+                    self.shared.cache.insert(self.key(id), buffer.clone()).await;
+                    Some(buffer)
+                }
+                None => None,
+            },
+            (r, _) => r,
+        };
 
         // Collection reads these atomics directly, so the hot path never
         // allocates labels or synchronously records metrics.
@@ -859,6 +887,16 @@ impl SegmentCache for PathSegmentCache {
             }
         };
 
+        if let Some(tier) = DISK_TIER.get() {
+            tier.put(
+                &self.store,
+                self.path.as_ref().as_ref(),
+                *id,
+                bytes::Bytes::copy_from_slice(buffer.as_slice()),
+                usize::from(buffer.alignment()),
+            )
+            .await;
+        }
         self.shared.cache.insert(self.key(id), buffer).await;
 
         // The insert can land after a concurrent retirement enumerated this

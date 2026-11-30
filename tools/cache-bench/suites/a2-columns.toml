@@ -1,0 +1,60 @@
+# Phase A, task A2 (completion by column) and V4b (column-aware completion on
+# the standard table).
+#
+#   cache-bench suite suites/a2-columns.toml
+#
+# Data: `lineitem_pad`, the sorted harness `lineitem` with an unread column
+# `l_pad` of 64 hex characters per row (`load --pad-column-bytes 64`; 54.2 %
+# of the table's bytes by `cache-bench columns`), and `lineitem_engine` for
+# V4b. Budget unbounded.
+#
+# Arms: `hybrid` (whole-file completion; run twice for the A/A noise floor),
+# `hybrid:columns=used` (completion fetches only the columns queries read,
+# from the footer), `local` as the reference.
+#
+# Steps, per repetition, arm order rotated:
+#   lineitem_pad q6: cold (200), warm (200 after 50), settle (10 s idle, so
+#     completion finishes and is counted)
+#   lineitem_pad point-hot (SELECT *): cold (1,000 from an empty cache),
+#     warm (1,000 after 1,000 more)
+#   lineitem_engine q6: cold, warm, settle as above (V4b: Q6 bytes kept)
+#
+# Criteria (plan A2 and ideas V4b, fixed before the run):
+#   A2 adopt: q6 GET MiB (all phases) and disk use at the end fall by at least
+#     the padded column's share (54.2 %), with point-hot time to local no
+#     worse than the A/A noise (last query over 20 ms in the cold phase, and
+#     cold and warm P99).
+#   V4b: Q6 bytes kept on `lineitem_engine` <= 430 MiB; if not (and V4a
+#     missed, F-A6), the plan reopens the segment tier.
+
+name = "a2-columns"
+repetitions = 3
+first_rep = 1
+arms = ["hybrid", "hybrid:columns=used", "local"]
+aa = "hybrid"
+reference = "local"
+profile = "s3"
+table = "lineitem_pad"
+mem_mb = 512
+
+[[step]]
+workload = "q6"
+phases = "cold,warm,settle=idle:10"
+samples = 200
+warmup = 50
+seed = 0
+
+[[step]]
+workload = "point-hot"
+phases = "cold,warm"
+samples = 1000
+warmup = 1000
+seed = 0
+
+[[step]]
+workload = "q6"
+phases = "cold,warm,settle=idle:10"
+samples = 200
+warmup = 50
+seed = 0
+table = "lineitem_engine"

@@ -1,0 +1,32 @@
+# Batch 3, task 0: the double fetch under budget pressure (fact F-A13).
+#
+#   cache-bench suite suites/t0-scan.toml
+#
+# One process per arm: under a 512 MiB budget on the engine layout, one full
+# scan of every column (`scan-all`; the table is 1,876,756,660 bytes in 11
+# files) and then one maintenance read (`maint-read`, one GET of the largest
+# file, 268,972,260 B). The same suite runs with the batch-2 binary
+# (`434ce4e9`, before the fix) and the batch-3 binary.
+#
+# Criterion (fixed before the run): with the fix, the scan's remote GET bytes
+# are at most 1.05x the table's bytes and the maintenance read's at most 1.05x
+# the file's bytes, for every arm; before the fix `hybrid` fetched 3.1-3.5 GiB
+# for the scan and 440-458 MiB for the maintenance read (batch 2, a4-scan).
+
+name = "t0-scan"
+repetitions = 1
+first_rep = 1
+arms = ["hybrid", "hybrid:admission=probation", "hybrid:admission=bypass"]
+aa = "hybrid"
+reference = "hybrid"
+profile = "s3"
+table = "lineitem_engine"
+mem_mb = 512
+disk_mb = 512
+
+[[step]]
+workload = "scan-all"
+phases = "scan=scan-all:1,maint=maint-read:1"
+samples = 1
+warmup = 0
+seed = 0

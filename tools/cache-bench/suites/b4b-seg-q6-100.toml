@@ -1,0 +1,32 @@
+# Batch 4b, task 2, row R1 at n = 100: first Q6 for the arms of
+# b4b-seg.toml, run only if R1 is undecided at n = 30 for a pair the decision
+# needs (rule in b4b-seg.toml's header: P90 of 100 first queries per arm,
+# S100 = |P90(B) - P90(B A/A)|; X better if P90(X) < P90(Y) - S100, at least
+# as good if P90(X) <= P90(Y) + S100, else worse). 10 repetitions of 10
+# processes per arm, new seeds 47000 + 10 * rep + i. Added after the freeze;
+# runs with the frozen binary ce6b0908.
+#
+#   cache-bench suite suites/b4b-seg-q6-100.toml
+
+name = "b4b-seg-q6-100"
+repetitions = 10
+first_rep = 1
+arms = [
+  "hybrid:admission=bypass,completion=off,prefetch=open,reader_depth=16",
+  "hybrid:admission=bypass,columns=used,completion=off,prefetch=open,reader_depth=16",
+  "seg",
+  "seg:columns=used",
+]
+aa = "hybrid:admission=bypass,completion=off,prefetch=open,reader_depth=16"
+reference = "hybrid:admission=bypass,completion=off,prefetch=open,reader_depth=16"
+profile = "s3"
+table = "lineitem_engine"
+mem_mb = 512
+
+[[step]]
+workload = "q6"
+phases = "first"
+samples = 1
+processes = 10
+seed = 47000
+disk_mb = 0

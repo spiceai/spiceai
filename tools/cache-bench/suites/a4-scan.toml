@@ -1,0 +1,50 @@
+# Phase A, task A4 (scan resistance) with A11b (an admission class for scans,
+# maintenance reads and fills), and the hot-then-scan check of A10 (ideas I7).
+#
+#   cache-bench suite suites/a4-scan.toml
+#
+# One process per arm and repetition, disk budget 512 MiB, engine layout:
+#   warm   1,000 point-hot queries after 1,000 warm-up (the first hot phase)
+#   scan   one aggregate over every column (`scan-all`, 1.79 GB)
+#   hot2   1,000 point-hot queries (the second hot phase)
+#   maint  one GET of the largest file (`maint-read`, 268 MB: a modeled
+#          maintenance read)
+#   hot3   1,000 point-hot queries
+#
+# Arms: `hybrid` (W-TinyLFU only, run twice for the A/A noise floor);
+# `admission=probation` and `admission=bypass` (large reads, those over
+# budget/8 or past budget/8 within one query, and background fills to a
+# probation segment, or large reads not admitted); budget-aware completion
+# alone and with probation; `local` as the reference.
+#
+# Criterion (plan A4, ideas V4b/I7, fixed before the run): an arm passes when
+# |median over repetitions of hot2 P99 - median of warm P99| is within the A/A
+# noise floor (the largest |hybrid - hybrid A/A| P99 difference over
+# repetitions, the larger of the warm and hot2 floors). Adopt the admission
+# class if `hybrid` fails and the class passes, or if both pass and the class
+# does not cost the hot phase (its warm P99 within the noise of `hybrid`'s).
+
+name = "a4-scan"
+repetitions = 3
+first_rep = 1
+arms = [
+  "hybrid",
+  "hybrid:admission=probation",
+  "hybrid:admission=bypass",
+  "hybrid:completion=budget_aware",
+  "hybrid:completion=budget_aware,admission=probation",
+  "local",
+]
+aa = "hybrid"
+reference = "local"
+profile = "s3"
+table = "lineitem_engine"
+mem_mb = 512
+disk_mb = 512
+
+[[step]]
+workload = "point-hot"
+phases = "warm,scan=scan-all:1,hot2,maint=maint-read:1,hot3"
+samples = 1000
+warmup = 1000
+seed = 0

@@ -1,0 +1,52 @@
+# Batch 4a, task 4: point rows for `reader_depth` on `mem` (depth 8 A/A, 16,
+# 32). Steps and floors as in suites/b4-depth-point-hybrid.toml; `mem` has no
+# disk cache, so restart-fresh is a new process with keys not seen before.
+#
+#   cache-bench suite suites/b4-depth-point-mem.toml
+
+name = "b4-depth-point-mem"
+repetitions = 3
+first_rep = 1
+arms = ["mem:reader_depth=8", "mem:reader_depth=16", "mem:reader_depth=32"]
+aa = "mem:reader_depth=8"
+reference = "mem:reader_depth=8"
+profile = "s3"
+table = "lineitem_engine"
+mem_mb = 512
+disk_mb = 0
+
+[[step]]
+workload = "point-hot"
+phases = "warm"
+samples = 1000
+warmup = 1000
+seed = 0
+  [[step.then]]
+  phases = "restart-fresh"
+  warmup = 0
+  seed = 100
+
+[[step]]
+workload = "point-uniform"
+phases = "warm"
+samples = 1000
+warmup = 1000
+seed = 0
+  [[step.then]]
+  phases = "restart-fresh"
+  warmup = 0
+  seed = 100
+
+[[step]]
+workload = "point-hot"
+phases = "first"
+samples = 1
+processes = 10
+seed = 3000
+
+[[step]]
+workload = "point-uniform"
+phases = "first"
+samples = 1
+processes = 10
+seed = 4000

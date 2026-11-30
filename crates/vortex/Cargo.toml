@@ -11,6 +11,7 @@ rust-version = { workspace = true }
 version = { workspace = true }
 
 [dependencies]
+bytes = { workspace = true }
 arrow-schema = { workspace = true }
 async-trait = { workspace = true }
 # Sole source of the CPU entitlement, which caps the derived intra-file scan

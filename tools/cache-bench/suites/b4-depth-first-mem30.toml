@@ -1,0 +1,48 @@
+# Batch 4a, task 4: `reader_depth` 8 (A/A), 16, 32 on `mem`, first Q6 and Q1
+# at n = 30 first (coordinator's change to the repetition counts, made after
+# the freeze; binary 7d7d2b91 unchanged; it replaces b4-depth-first-mem.toml,
+# n = 100, which is not run). 10 fresh processes per arm and repetition,
+# 3 repetitions; new seeds: Q6 33000 + 10 * rep + i, Q1 36000 + 10 * rep + i.
+#
+#   cache-bench suite suites/b4-depth-first-mem30.toml
+#
+# The plan's rule (b4-depth-first-hybrid.toml) needs each depth's P90, which
+# n = 30 cannot give (3 samples beyond it). As in batch 3 (a9-first.toml), the
+# n = 30 run decides only what order statistics settle, with P90 bounded by
+# the arm's sample minimum and maximum; per workload:
+#   S30 = |median(depth 8) - median(depth 8, A/A)|;
+#   depth d is decided "not within the spread of the best" if, for some other
+#     depth e, min(d) > max(e) + S30 (every sample of d slower than every
+#     sample of e by more than S30);
+#   depth d is decided "within" if max(d) <= min(e) for every other depth e
+#     (it cannot be slower than any other at P90);
+#   otherwise d is undecided for that workload.
+# A depth decided on both workloads is settled at n = 30; the others, with
+# depth 8 and its A/A copy (needed for the spread), are rerun at n = 100 with
+# new seeds (b4-depth-first-mem100.toml), and the plan's rule is applied to
+# the n = 100 run.
+
+name = "b4-depth-first-mem30"
+repetitions = 3
+first_rep = 1
+arms = ["mem:reader_depth=8", "mem:reader_depth=16", "mem:reader_depth=32"]
+aa = "mem:reader_depth=8"
+reference = "mem:reader_depth=8"
+profile = "s3"
+table = "lineitem_engine"
+mem_mb = 512
+disk_mb = 0
+
+[[step]]
+workload = "q6"
+phases = "first"
+samples = 1
+processes = 10
+seed = 33000
+
+[[step]]
+workload = "q1"
+phases = "first"
+samples = 1
+processes = 10
+seed = 36000

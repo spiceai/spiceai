@@ -1,0 +1,58 @@
+# Batch 4a, task 1: the warm and restart rows of the eviction-policy
+# comparison, unbounded and at 512 MiB. Arms and criterion as in
+# suites/b4-evict-scan.toml.
+#
+#   cache-bench suite suites/b4-evict-rows.toml
+#
+# Steps (5 repetitions, arm order rotated):
+#   512 MiB: point-uniform warm (1,000 after 1,000), then restart-fresh.
+#     (The 512 MiB point-hot warm and restart rows come from the sittings.)
+#   unbounded: point-hot and point-uniform warm, then restart-fresh.
+# Unbounded, nothing is evicted, so the policies should differ only by their
+# bookkeeping; the rows are run because the plan's rule names them.
+
+name = "b4-evict-rows"
+repetitions = 5
+first_rep = 1
+arms = ["hybrid:admission=bypass", "hybrid:admission=bypass,eviction=lru"]
+aa = "hybrid:admission=bypass"
+reference = "hybrid:admission=bypass"
+profile = "s3"
+table = "lineitem_engine"
+mem_mb = 512
+
+[[step]]
+workload = "point-uniform"
+phases = "warm"
+samples = 1000
+warmup = 1000
+seed = 0
+disk_mb = 512
+  [[step.then]]
+  phases = "restart-fresh"
+  warmup = 0
+  seed = 100
+
+[[step]]
+workload = "point-hot"
+phases = "warm"
+samples = 1000
+warmup = 1000
+seed = 0
+disk_mb = 0
+  [[step.then]]
+  phases = "restart-fresh"
+  warmup = 0
+  seed = 100
+
+[[step]]
+workload = "point-uniform"
+phases = "warm"
+samples = 1000
+warmup = 1000
+seed = 0
+disk_mb = 0
+  [[step.then]]
+  phases = "restart-fresh"
+  warmup = 0
+  seed = 100

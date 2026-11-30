@@ -1,0 +1,43 @@
+# Batch 3, task 0: re-check, on the harness with the double-fetch fix, the
+# 512 MiB budget rows earlier decisions rested on.
+#
+#   cache-bench suite suites/recheck-512.toml
+#
+# Rows and the decisions they fed (same arms, workloads and seeds as the
+# original runs; budget 512 MiB, engine layout, 3 repetitions, `hybrid` A/A):
+#   point-uniform warm (1,000 after 1,000, seed 0)
+#     - F-A2 (baseline): `hybrid` against `mem`, "no gain" when the
+#       difference of medians of per-repetition P99 is inside the A/A noise.
+#     - F-A6 (V4a): adopt a 256 KiB block if its P99 is below 1 MiB's beyond
+#       noise and <= 126 ms (the Q6 half is suites/recheck-q6-512.toml).
+#   point-hot cold, warm (1,000 each, seed 0)
+#     - F-A10 (A10/I7): adopt budget-aware completion if point-hot warm P90
+#       <= 2x `local` and GETs per query fall >= 70 % against `hybrid`, with
+#       point-uniform warm P99 within noise.
+# An earlier decision changes if its rule, applied to these numbers, gives
+# the other answer.
+
+name = "recheck-512"
+repetitions = 3
+first_rep = 1
+arms = ["mem", "hybrid", "local", "hybrid:block_kb=256", "hybrid:completion=budget_aware"]
+aa = "hybrid"
+reference = "local"
+profile = "s3"
+table = "lineitem_engine"
+mem_mb = 512
+disk_mb = 512
+
+[[step]]
+workload = "point-uniform"
+phases = "warm"
+samples = 1000
+warmup = 1000
+seed = 0
+
+[[step]]
+workload = "point-hot"
+phases = "cold,warm"
+samples = 1000
+warmup = 1000
+seed = 0

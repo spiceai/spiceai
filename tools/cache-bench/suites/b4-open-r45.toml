@@ -1,0 +1,106 @@
+# Batch 4a, task 2 only: repetitions 4 and 5 of suites/b4-open.toml for
+# T = `hybrid:admission=bypass` (A/A) and C = `completion=off,prefetch=open`.
+# Added after the freeze (binary 7d7d2b91 unchanged) because the coordinator
+# set task 2 to 5 repetitions after b4-open (3 repetitions) had run; the
+# task 2 rule is applied to repetitions 1-5 together (floors over 5
+# repetitions; first rows n = 50). Same steps and seeds rule (seed + rep;
+# first: seed + 10 * rep + i), so repetitions 4 and 5 draw new seeds.
+#
+#   cache-bench suite suites/b4-open-r45.toml
+
+name = "b4-open-r45"
+repetitions = 2
+first_rep = 4
+arms = [
+  "hybrid:admission=bypass",
+  "hybrid:admission=bypass,completion=off,prefetch=open",
+]
+aa = "hybrid:admission=bypass"
+reference = "hybrid:admission=bypass"
+profile = "s3"
+table = "lineitem_engine"
+mem_mb = 512
+
+# ---- unbounded ----
+
+[[step]]
+workload = "point-hot"
+phases = "cold,warm"
+samples = 1000
+warmup = 1000
+seed = 0
+disk_mb = 0
+  [[step.then]]
+  phases = "restart-fresh"
+  warmup = 0
+  seed = 100
+
+[[step]]
+workload = "point-uniform"
+phases = "cold,warm"
+samples = 1000
+warmup = 1000
+seed = 0
+disk_mb = 0
+  [[step.then]]
+  phases = "restart-fresh"
+  warmup = 0
+  seed = 100
+
+[[step]]
+workload = "point-hot"
+phases = "first"
+samples = 1
+processes = 10
+seed = 3000
+disk_mb = 0
+
+[[step]]
+workload = "point-uniform"
+phases = "first"
+samples = 1
+processes = 10
+seed = 4000
+disk_mb = 0
+
+# ---- 512 MiB ----
+
+[[step]]
+workload = "point-hot"
+phases = "cold,warm"
+samples = 1000
+warmup = 1000
+seed = 0
+disk_mb = 512
+  [[step.then]]
+  phases = "restart-fresh"
+  warmup = 0
+  seed = 100
+
+[[step]]
+workload = "point-uniform"
+phases = "cold,warm"
+samples = 1000
+warmup = 1000
+seed = 0
+disk_mb = 512
+  [[step.then]]
+  phases = "restart-fresh"
+  warmup = 0
+  seed = 100
+
+[[step]]
+workload = "point-hot"
+phases = "first"
+samples = 1
+processes = 10
+seed = 3000
+disk_mb = 512
+
+[[step]]
+workload = "point-uniform"
+phases = "first"
+samples = 1
+processes = 10
+seed = 4000
+disk_mb = 512

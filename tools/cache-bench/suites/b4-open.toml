@@ -1,0 +1,133 @@
+# Batch 4a, tasks 2 and 3 in one sitting (plan.md "Batch 3 outcome and
+# batch 4 criteria", fixed 2026-10-31 before this run), every cache arm with
+# `admission=bypass`:
+#   task 2, is completion needed: C = `completion=off,prefetch=open` (no
+#     readahead) against T = `hybrid:admission=bypass`;
+#   task 3, footer and zone-map prefetch at open (A11e): M = `prefetch=meta`
+#     (the blocks holding every file's footer and zone maps, fetched into the
+#     main index at open, before the first query) against T.
+#
+#   cache-bench suite suites/b4-open.toml
+#
+# Engine layout, 3 repetitions, arm order rotated, T run twice (A/A).
+# Steps, unbounded and at 512 MiB:
+#   point-hot, point-uniform: cold (1,000 from an empty cache, right after
+#     open), warm (1,000 after 1,000 more), then a restart on the cache left
+#     behind with keys not seen before (restart-fresh);
+#   point-hot, point-uniform: first lookup in a fresh process, empty cache,
+#     10 processes per arm and repetition (n = 30).
+# Statistics: warm and restart rows, the median over repetitions of the phase
+# P99; first rows, the median of the 30 first lookups; time to local after
+# open, the median over repetitions of the cold phase's "last slow s" (query
+# time from the first query to the end of the last query slower than 20 ms,
+# the A2/A10 statistic). Floors: warm, restart and time-to-local rows, the
+# largest |T - T (A/A)| over repetitions; first rows, the |difference of the
+# medians| of T and T (A/A) (the A/A spread). Lower is better on every row.
+#
+# Task 2 criterion (plan): remove completion from the design if every row is
+#   within the A/A floor or better in both budgets: for each of warm, restart,
+#   first lookup and time to local, point-hot and point-uniform, unbounded and
+#   512 MiB (16 rows), C - T <= floor.
+# Task 3 criterion (plan): adopt `prefetch=meta` if the first point lookup
+#   median falls beyond the A/A spread (unbounded, for point-hot and for
+#   point-uniform: M < T - spread) and no warm or restart row (both workloads,
+#   both budgets) is worse beyond its floor (M - T <= floor). The 512 MiB first
+#   rows and the time-to-local rows are reported for M as supplementary.
+
+name = "b4-open"
+repetitions = 3
+first_rep = 1
+arms = [
+  "hybrid:admission=bypass",
+  "hybrid:admission=bypass,completion=off,prefetch=open",
+  "hybrid:admission=bypass,prefetch=meta",
+]
+aa = "hybrid:admission=bypass"
+reference = "hybrid:admission=bypass"
+profile = "s3"
+table = "lineitem_engine"
+mem_mb = 512
+
+# ---- unbounded ----
+
+[[step]]
+workload = "point-hot"
+phases = "cold,warm"
+samples = 1000
+warmup = 1000
+seed = 0
+disk_mb = 0
+  [[step.then]]
+  phases = "restart-fresh"
+  warmup = 0
+  seed = 100
+
+[[step]]
+workload = "point-uniform"
+phases = "cold,warm"
+samples = 1000
+warmup = 1000
+seed = 0
+disk_mb = 0
+  [[step.then]]
+  phases = "restart-fresh"
+  warmup = 0
+  seed = 100
+
+[[step]]
+workload = "point-hot"
+phases = "first"
+samples = 1
+processes = 10
+seed = 3000
+disk_mb = 0
+
+[[step]]
+workload = "point-uniform"
+phases = "first"
+samples = 1
+processes = 10
+seed = 4000
+disk_mb = 0
+
+# ---- 512 MiB ----
+
+[[step]]
+workload = "point-hot"
+phases = "cold,warm"
+samples = 1000
+warmup = 1000
+seed = 0
+disk_mb = 512
+  [[step.then]]
+  phases = "restart-fresh"
+  warmup = 0
+  seed = 100
+
+[[step]]
+workload = "point-uniform"
+phases = "cold,warm"
+samples = 1000
+warmup = 1000
+seed = 0
+disk_mb = 512
+  [[step.then]]
+  phases = "restart-fresh"
+  warmup = 0
+  seed = 100
+
+[[step]]
+workload = "point-hot"
+phases = "first"
+samples = 1
+processes = 10
+seed = 3000
+disk_mb = 512
+
+[[step]]
+workload = "point-uniform"
+phases = "first"
+samples = 1
+processes = 10
+seed = 4000
+disk_mb = 512

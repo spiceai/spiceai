@@ -1,0 +1,29 @@
+# Batch 3, task 0: re-check of the V4a Q6 row (F-A6) on the harness with the
+# double-fetch fix: first Q6 under a 512 MiB budget, 256 KiB against 1 MiB
+# blocks (seeds 5000 + 10 * rep + i; the A1 run used 5000 + 34 * rep + i).
+#
+#   cache-bench suite suites/recheck-q6-512.toml
+#
+# 10 fresh processes per arm and repetition, 3 repetitions: n = 30 per arm,
+# so no P90 (fewer than 10 samples beyond it); the comparison is the median
+# and the range. V4a's reject rule was "Q6 first worsens beyond noise"
+# (batch 1: P90 7,411 against 3,344 ms at n = 102). The decision changes if
+# the 256 KiB median is within the A/A difference of medians of 1 MiB.
+
+name = "recheck-q6-512"
+repetitions = 3
+first_rep = 1
+arms = ["hybrid", "hybrid:block_kb=256"]
+aa = "hybrid"
+reference = "hybrid"
+profile = "s3"
+table = "lineitem_engine"
+mem_mb = 512
+disk_mb = 512
+
+[[step]]
+workload = "q6"
+phases = "first"
+samples = 1
+processes = 10
+seed = 5000

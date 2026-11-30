@@ -1,0 +1,48 @@
+# Batch 3, task 0 (diagnostic, no decision rests on it): where a full scan's
+# remote bytes beyond the table's come from once the fill no longer reads its
+# entries back (suites/t0-scan.toml).
+#
+#   cache-bench suite suites/t0-diag.toml
+#
+# One full scan of every column (`scan-all`) per process, engine layout,
+# 3 repetitions:
+#   512 MiB: `hybrid` (TinyLFU admission, completion on), completion off,
+#     LRU main index (`eviction=lru`, every block admitted) with and without
+#     completion, and 256 KiB blocks with completion off;
+#   unbounded: `hybrid` with completion off (each block fetched once if
+#     nothing is evicted).
+# Remote GET bytes against the table's 1,876,756,660 bytes separate:
+# completion fills (on vs off), blocks rejected by TinyLFU admission and
+# fetched again by a later request of the same scan (TinyLFU vs LRU), and
+# eviction of partly read blocks under the budget (LRU 512 MiB vs unbounded).
+
+name = "t0-diag"
+repetitions = 3
+first_rep = 1
+arms = [
+  "hybrid",
+  "hybrid:completion=off",
+  "hybrid:eviction=lru",
+  "hybrid:completion=off,eviction=lru",
+  "hybrid:block_kb=256,completion=off",
+]
+reference = "hybrid"
+profile = "s3"
+table = "lineitem_engine"
+mem_mb = 512
+
+[[step]]
+workload = "scan-all"
+phases = "scan=scan-all:1"
+samples = 1
+warmup = 0
+seed = 0
+disk_mb = 512
+
+[[step]]
+workload = "scan-all"
+phases = "unbounded=scan-all:1"
+samples = 1
+warmup = 0
+seed = 0
+disk_mb = 0

@@ -1,0 +1,30 @@
+# Batch 4b, task 2, supplementary (no decision rests on it; added after
+# repetition 1 of b4b-seg showed the segment arms' 512 MiB warm P99 at
+# 300-319 ms against the block design's 133 ms): the 512 MiB point-uniform
+# warm row (R2) for the segment tier with Vortex's default merge window
+# (`seg:coalesce_kb=0`: V1 + V3 without V2) against the block design (A/A),
+# 3 repetitions, same steps and seeds as b4b-seg's R2. Runs with the frozen
+# binary ce6b0908.
+#
+#   cache-bench suite suites/b4b-seg-512diag.toml
+
+name = "b4b-seg-512diag"
+repetitions = 3
+first_rep = 1
+arms = [
+  "hybrid:admission=bypass,completion=off,prefetch=open,reader_depth=16",
+  "seg:coalesce_kb=0",
+]
+aa = "hybrid:admission=bypass,completion=off,prefetch=open,reader_depth=16"
+reference = "hybrid:admission=bypass,completion=off,prefetch=open,reader_depth=16"
+profile = "s3"
+table = "lineitem_engine"
+mem_mb = 512
+
+[[step]]
+workload = "point-uniform"
+phases = "cold,warm"
+samples = 1000
+warmup = 1000
+seed = 0
+disk_mb = 512

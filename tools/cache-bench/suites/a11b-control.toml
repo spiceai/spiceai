@@ -1,0 +1,23 @@
+# Batch 3, task 1: the idle-control sitting of suites/a11b-scan.toml (same
+# arms, seeds and point-hot query streams; the scan and the maintenance read
+# replaced by one second of idle each). The criterion is in a11b-scan.toml.
+#
+#   cache-bench suite suites/a11b-control.toml
+
+name = "a11b-control"
+repetitions = 5
+first_rep = 1
+arms = ["hybrid", "hybrid:admission=probation", "hybrid:admission=bypass"]
+aa = "hybrid"
+reference = "hybrid"
+profile = "s3"
+table = "lineitem_engine"
+mem_mb = 512
+disk_mb = 512
+
+[[step]]
+workload = "point-hot"
+phases = "warm,scan=idle:1,hot2,maint=idle:1,hot3"
+samples = 1000
+warmup = 1000
+seed = 0

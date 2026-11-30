@@ -1,0 +1,70 @@
+# Batch 3, task 2: A9 point rows (no harm from readahead; is completion
+# needed?). Criteria are in suites/a9-first.toml.
+#
+#   cache-bench suite suites/a9-point.toml
+#
+# Arms: those of a9-first.toml without the `mem` arms (they decide nothing
+# here and their warm phases take most of the time). Engine layout,
+# unbounded budget, 3 repetitions, `hybrid` A/A.
+# Steps:
+#   point-hot, point-uniform: warm (1,000 after 1,000), then a restart on the
+#     cache left behind with keys not seen before (restart-fresh)
+#   point-hot, point-uniform: first lookup in a fresh process, 10 processes
+# Noise: warm and restart rows, the largest |hybrid - hybrid (A/A)| P99 over
+# repetitions; first rows (n = 30), the |difference of medians| of the two
+# `hybrid` runs, with the range shown.
+
+name = "a9-point"
+repetitions = 3
+first_rep = 1
+arms = [
+  "hybrid",
+  "hybrid:readahead=column",
+  "hybrid:readahead=sequential",
+  "hybrid:reader_depth=32",
+  "hybrid:completion=off,readahead=column",
+  "hybrid:completion=off,readahead=column,prefetch=open",
+  "local",
+]
+aa = "hybrid"
+reference = "hybrid"
+profile = "s3"
+table = "lineitem_engine"
+mem_mb = 512
+disk_mb = 0
+
+[[step]]
+workload = "point-hot"
+phases = "warm"
+samples = 1000
+warmup = 1000
+seed = 0
+  [[step.then]]
+  phases = "restart-fresh"
+  warmup = 0
+  seed = 100
+
+[[step]]
+workload = "point-uniform"
+phases = "warm"
+samples = 1000
+warmup = 1000
+seed = 0
+  [[step.then]]
+  phases = "restart-fresh"
+  warmup = 0
+  seed = 100
+
+[[step]]
+workload = "point-hot"
+phases = "first"
+samples = 1
+processes = 10
+seed = 3000
+
+[[step]]
+workload = "point-uniform"
+phases = "first"
+samples = 1
+processes = 10
+seed = 4000

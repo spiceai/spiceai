@@ -1,0 +1,119 @@
+# Batch 4b, task 1: repetitions 4 and 5 of suites/b4-open.toml for the
+# footer and zone-map prefetch at open (A11e), M = `prefetch=meta`, against
+# T = `hybrid:admission=bypass` (A/A), the arms of batch 4a task 3.
+# Batch 4a's 3 repetitions failed the no-harm clause by 0.01 ms on one row
+# (unbounded point-uniform restart P99 +0.05 ms against a floor of 0.04 ms);
+# plan.md's repetition rule adds 2 repetitions to a row ending within about
+# 1x its floor. Every step of b4-open runs (the rule reads every warm and
+# restart row, and its floors are recomputed over 5 repetitions); the
+# decision pools repetitions 1-3 (b4-open-20261031-104515) with 4-5 (this
+# suite). Same steps and seed rule as b4-open (seed + rep; first: seed +
+# 10 * rep + i), so repetitions 4 and 5 use the seeds of b4-open-r45.
+# Run with the frozen batch-4a binary 7d7d2b91 so all 5 repetitions come
+# from one binary.
+#
+#   cache-bench suite suites/b4b-meta-r45.toml
+#
+# Rule (b4-open.toml, unchanged): adopt `prefetch=meta` if the first point
+# lookup median falls beyond the A/A spread (unbounded, for point-hot and for
+# point-uniform: M < T - spread, n = 50 per arm) and no warm or restart row
+# (both workloads, both budgets) is worse beyond its floor (M - T <= floor;
+# statistic: median over the 5 repetitions of the phase P99; floor: the
+# largest |T - T (A/A)| over the 5 repetitions).
+
+name = "b4b-meta-r45"
+repetitions = 2
+first_rep = 4
+arms = [
+  "hybrid:admission=bypass",
+  "hybrid:admission=bypass,prefetch=meta",
+]
+aa = "hybrid:admission=bypass"
+reference = "hybrid:admission=bypass"
+profile = "s3"
+table = "lineitem_engine"
+mem_mb = 512
+
+# ---- unbounded ----
+
+[[step]]
+workload = "point-hot"
+phases = "cold,warm"
+samples = 1000
+warmup = 1000
+seed = 0
+disk_mb = 0
+  [[step.then]]
+  phases = "restart-fresh"
+  warmup = 0
+  seed = 100
+
+[[step]]
+workload = "point-uniform"
+phases = "cold,warm"
+samples = 1000
+warmup = 1000
+seed = 0
+disk_mb = 0
+  [[step.then]]
+  phases = "restart-fresh"
+  warmup = 0
+  seed = 100
+
+[[step]]
+workload = "point-hot"
+phases = "first"
+samples = 1
+processes = 10
+seed = 3000
+disk_mb = 0
+
+[[step]]
+workload = "point-uniform"
+phases = "first"
+samples = 1
+processes = 10
+seed = 4000
+disk_mb = 0
+
+# ---- 512 MiB ----
+
+[[step]]
+workload = "point-hot"
+phases = "cold,warm"
+samples = 1000
+warmup = 1000
+seed = 0
+disk_mb = 512
+  [[step.then]]
+  phases = "restart-fresh"
+  warmup = 0
+  seed = 100
+
+[[step]]
+workload = "point-uniform"
+phases = "cold,warm"
+samples = 1000
+warmup = 1000
+seed = 0
+disk_mb = 512
+  [[step.then]]
+  phases = "restart-fresh"
+  warmup = 0
+  seed = 100
+
+[[step]]
+workload = "point-hot"
+phases = "first"
+samples = 1
+processes = 10
+seed = 3000
+disk_mb = 512
+
+[[step]]
+workload = "point-uniform"
+phases = "first"
+samples = 1
+processes = 10
+seed = 4000
+disk_mb = 512

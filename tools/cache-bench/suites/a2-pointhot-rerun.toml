@@ -1,0 +1,23 @@
+# Supplementary to suites/a2-columns.toml: its point-hot (SELECT *) step on
+# lineitem_pad again, 5 more repetitions with new seeds (reps 4-8), to check
+# whether column-aware completion's later time to local (and the 27 s
+# outlier of rep 3) reproduces. Same criterion as a2-columns.
+#
+#   cache-bench suite suites/a2-pointhot-rerun.toml
+
+name = "a2-pointhot-rerun"
+repetitions = 5
+first_rep = 4
+arms = ["hybrid", "hybrid:columns=used"]
+aa = "hybrid"
+reference = "hybrid"
+profile = "s3"
+table = "lineitem_pad"
+mem_mb = 512
+
+[[step]]
+workload = "point-hot"
+phases = "cold,warm"
+samples = 1000
+warmup = 1000
+seed = 0

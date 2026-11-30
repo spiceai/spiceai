@@ -1,0 +1,26 @@
+# Batch 4b, task 2, supplementary (no decision rests on it): does the widened
+# Vortex merge window (V2: 4 MiB / 32 MiB) change the segment tier's first Q6
+# against Vortex's object-store default (1 MiB / 16 MiB, `coalesce_kb=0`)?
+# First Q6 in a fresh process, unbounded; 2 repetitions of 5 processes per
+# arm (n = 10), `seg` run twice (A/A). Added after the freeze; runs with the
+# frozen binary ce6b0908.
+#
+#   cache-bench suite suites/b4b-seg-v2.toml
+
+name = "b4b-seg-v2"
+repetitions = 2
+first_rep = 1
+arms = ["seg", "seg:coalesce_kb=0"]
+aa = "seg"
+reference = "seg"
+profile = "s3"
+table = "lineitem_engine"
+mem_mb = 512
+
+[[step]]
+workload = "q6"
+phases = "first"
+samples = 1
+processes = 5
+seed = 49000
+disk_mb = 0

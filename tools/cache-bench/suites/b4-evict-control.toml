@@ -1,0 +1,29 @@
+# Batch 4a, task 1: the idle-control sitting of suites/b4-evict-scan.toml
+# (same arms, seeds and point-hot query streams; the scan and the maintenance
+# read replaced by one second of idle each), then a restart on the cache left
+# behind with keys not seen before (the 512 MiB point-hot restart row). The
+# criterion is in b4-evict-scan.toml.
+#
+#   cache-bench suite suites/b4-evict-control.toml
+
+name = "b4-evict-control"
+repetitions = 5
+first_rep = 1
+arms = ["hybrid:admission=bypass", "hybrid:admission=bypass,eviction=lru"]
+aa = "hybrid:admission=bypass"
+reference = "hybrid:admission=bypass"
+profile = "s3"
+table = "lineitem_engine"
+mem_mb = 512
+disk_mb = 512
+
+[[step]]
+workload = "point-hot"
+phases = "warm,scan=idle:1,hot2,maint=idle:1,hot3"
+samples = 1000
+warmup = 1000
+seed = 0
+  [[step.then]]
+  phases = "restart-fresh"
+  warmup = 0
+  seed = 100

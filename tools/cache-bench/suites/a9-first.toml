@@ -1,0 +1,78 @@
+# Batch 3, task 2: A9, column-aware readahead for scans at query priority
+# (ideas I2), its controls, and completion off. First queries; the point
+# rows are suites/a9-point.toml.
+#
+#   cache-bench suite suites/a9-first.toml
+#
+# Arms (engine layout, unbounded budget, modeled s3):
+#   hybrid (v3; A/A pair)
+#   hybrid:readahead=column      next 16 ranges of a column being scanned
+#                                (from the footer), 24 runs in flight
+#   hybrid:readahead=sequential  naive byte readahead (shape control)
+#   hybrid:reader_depth=32       only the Vortex reader's depth raised
+#                                (ScanConcurrency::Explicit(32)), same cache
+#   mem, mem:reader_depth=32     the reader-only control of ideas I2
+#   hybrid:completion=off,readahead=column             is completion needed?
+#   hybrid:completion=off,readahead=column,prefetch=open
+#   local (reference)
+# Steps: first Q6 and first Q1, one query in a fresh process with empty
+# caches, 10 processes per arm and repetition, 3 repetitions: n = 30 per arm.
+#
+# Criteria (ideas I2, fixed before the run):
+#   Adopt column readahead if first Q6 and first Q1 P90 <= 0.5x `hybrid`,
+#   with fetched MiB (remote GET bytes of the phase) <= 1.15x `hybrid`, and
+#   point-hot within noise (a9-point.toml). Reject if fetched MiB > 1.3x
+#   `hybrid` or point-hot first worsens beyond noise. If `mem:reader_depth`
+#   alone reaches the same P90, adopt the reader change and drop the
+#   cache-side readahead.
+# With n = 30 a P90 has 3 samples beyond it, too few to report, so the P90
+# condition is decided by order statistics (stricter than the P90 itself):
+#   met       if the arm's largest sample <= 0.5x the smallest `hybrid`
+#             sample (both `hybrid` runs);
+#   not met   if the arm's smallest sample > 0.5x the largest `hybrid`
+#             sample;
+#   otherwise undetermined, and the arm and `hybrid` are rerun with 100
+#   processes each before deciding.
+# "Same P90" for the reader control: the reader arm meets the same
+# order-statistic test against `hybrid` as the readahead arm does, and its
+# median is within the A/A difference of `hybrid` medians of the readahead
+# arm's median, or below it.
+# Completion (this batch's own rule, fixed here; ideas.md has none): a
+# completion-off arm shows completion is not needed only if it is at least
+# as good as `hybrid`, within noise, on every row here and in a9-point.toml;
+# otherwise completion stays.
+
+name = "a9-first"
+repetitions = 3
+first_rep = 1
+arms = [
+  "hybrid",
+  "hybrid:readahead=column",
+  "hybrid:readahead=sequential",
+  "hybrid:reader_depth=32",
+  "mem",
+  "mem:reader_depth=32",
+  "hybrid:completion=off,readahead=column",
+  "hybrid:completion=off,readahead=column,prefetch=open",
+  "local",
+]
+aa = "hybrid"
+reference = "hybrid"
+profile = "s3"
+table = "lineitem_engine"
+mem_mb = 512
+disk_mb = 0
+
+[[step]]
+workload = "q6"
+phases = "first"
+samples = 1
+processes = 10
+seed = 3000
+
+[[step]]
+workload = "q1"
+phases = "first"
+samples = 1
+processes = 10
+seed = 6000
