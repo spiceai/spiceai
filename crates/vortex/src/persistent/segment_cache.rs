@@ -20,6 +20,8 @@ use vortex::error::VortexResult;
 use vortex::layout::segments::{SegmentCache, SegmentId};
 use vortex_utils::aliases::dash_map::{DashMap, Entry};
 
+use crate::persistent::segment_disk_tier::{self, DiskTier};
+
 /// Hasher for the segment cache key. XXH3 matches the
 /// project-wide cache hashing default and is markedly faster than moka's default
 /// `SipHash` on the per-segment hot path.
@@ -157,6 +159,7 @@ static PROCESS_METRICS: OnceLock<SegmentCacheMetrics> = OnceLock::new();
 /// the cache has to exist before any table is registered, which is earlier than
 /// the point where the real meter provider is in place.
 pub fn install_process_segment_cache(max_capacity_bytes: u64) -> bool {
+    segment_disk_tier::start_process_disk_tier();
     let decision = (max_capacity_bytes > 0).then(|| {
         // Retirement tracking is always on here: Cayenne needs it to keep a late
         // put from repopulating a retired path, the per-put cost is one atomic
@@ -401,6 +404,32 @@ impl SharedSegmentCache {
             store,
             path: Arc::new(path),
             state,
+            disk: None,
+        })
+    }
+
+    /// A per-file view backed by `disk` below memory. `object_size` is part of
+    /// every disk key, so a file rewritten at another size never matches.
+    pub(crate) fn for_file(
+        self: &Arc<Self>,
+        store: StoreKey,
+        path: Path,
+        object_size: u64,
+        disk: Option<Arc<DiskTier>>,
+    ) -> Arc<dyn SegmentCache> {
+        let state = self.registered_state(&path);
+        let disk = disk.map(|tier| DiskView {
+            tier,
+            store: store.to_string(),
+            path: path.to_string(),
+            object_size,
+        });
+        Arc::new(PathSegmentCache {
+            shared: Arc::clone(self),
+            store,
+            path: Arc::new(path),
+            state,
+            disk,
         })
     }
 
@@ -722,6 +751,21 @@ struct PathSegmentCache {
     // is a refcount bump, not a `Path` (string) clone — segment reads are hot.
     path: Arc<Path>,
     state: Option<Arc<PathCacheState>>,
+    disk: Option<DiskView>,
+}
+
+/// The disk tier and this file's identity in it.
+struct DiskView {
+    tier: Arc<DiskTier>,
+    store: String,
+    path: String,
+    object_size: u64,
+}
+
+impl DiskView {
+    fn key(&self, id: SegmentId) -> object_store_cache::testing::BlockKey {
+        DiskTier::key(&self.store, &self.path, self.object_size, *id)
+    }
 }
 
 #[derive(Debug, Default)]
@@ -788,9 +832,22 @@ impl SegmentCache for PathSegmentCache {
         self.shared.accesses.fetch_add(1, Ordering::Relaxed);
         if result.is_some() {
             self.shared.hits.fetch_add(1, Ordering::Relaxed);
+            return Ok(result);
         }
 
-        Ok(result)
+        if let Some(disk) = self.disk.as_ref()
+            && !self.is_retired()
+            && let Some(buffer) = disk.tier.get(&disk.key(id)).await
+        {
+            // Promoted without the put path: the disk copy is already exact
+            // sized, and it must not be queued for writing again.
+            if !self.is_retired() {
+                self.shared.cache.insert(self.key(id), buffer.clone()).await;
+            }
+            return Ok(Some(buffer));
+        }
+
+        Ok(None)
     }
 
     async fn put(&self, id: SegmentId, buffer: ByteBuffer) -> VortexResult<()> {
@@ -859,6 +916,9 @@ impl SegmentCache for PathSegmentCache {
             }
         };
 
+        if let Some(disk) = self.disk.as_ref() {
+            disk.tier.offer(disk.key(id), buffer.clone());
+        }
         self.shared.cache.insert(self.key(id), buffer).await;
 
         // The insert can land after a concurrent retirement enumerated this

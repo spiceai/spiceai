@@ -288,9 +288,11 @@ impl FileOpener for VortexOpener {
                 .with_labels(labels);
 
             if let Some(segment_cache) = segment_cache.as_ref() {
-                open_opts = open_opts.with_segment_cache(segment_cache.for_path(
+                open_opts = open_opts.with_segment_cache(segment_cache.for_file(
                     Arc::clone(&object_store_url),
                     file.object_meta.location.clone(),
+                    file.object_meta.size,
+                    crate::persistent::segment_disk_tier::process_disk_tier().await,
                 ));
             }
 

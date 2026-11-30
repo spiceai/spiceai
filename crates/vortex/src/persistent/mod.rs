@@ -15,6 +15,7 @@ mod opener;
 mod pushdown_differential;
 mod reader;
 mod segment_cache;
+mod segment_disk_tier;
 mod sink;
 mod source;
 mod stream;
@@ -37,6 +38,7 @@ pub use segment_cache::{
     install_process_segment_cache, process_segment_cache_capacity_bytes,
     register_segment_cache_metrics,
 };
+pub use segment_disk_tier::close_process_segment_disk_tier;
 pub use source::VortexSource;
 pub use write_observer::VortexWriteObserver;
 

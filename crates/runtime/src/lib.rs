@@ -2523,6 +2523,8 @@ impl Runtime {
             shutdown_timeout.saturating_sub(start_time.elapsed()),
         )
         .await;
+        vortex_datafusion::close_process_segment_disk_tier(std::time::Duration::from_secs(5))
+            .await;
 
         // `dataconnector`, `catalogconnector`, and `document_parse` hold only
         // stateless factories (see the comments atop their `register_all()`)

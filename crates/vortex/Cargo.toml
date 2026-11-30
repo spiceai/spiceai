@@ -32,10 +32,13 @@ datafusion-pruning = { workspace = true }
 futures = { workspace = true }
 itertools = { workspace = true }
 moka = { workspace = true, features = ["future"] }
+# Benchmark-only prototype: the segment disk tier stores in the block cache's slab store.
+bytes = { workspace = true }
+object-store-cache = { path = "../object-store-cache" }
 object_store = { workspace = true }
 opentelemetry = { workspace = true }
 parking_lot = { workspace = true }
-tokio = { workspace = true, features = ["rt-multi-thread", "fs", "time"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "fs", "time", "sync"] }
 tokio-stream = { workspace = true }
 tracing = { workspace = true, features = ["std", "attributes"] }
 twox-hash = { workspace = true }
