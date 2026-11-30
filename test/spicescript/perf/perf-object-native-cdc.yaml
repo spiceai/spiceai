@@ -11,8 +11,9 @@ description: >
   default scan view reuse, so the lag is the freshness a reader sees and
   includes up to 1 s of reuse of an earlier view of the table; and with
   `CAYENNE_SCAN_VIEW_FRESHNESS_MS=0`, which captures a new view for every
-  scan, so the lag is the time to apply. Point lookups run beside the writer,
-  100 a second, on rows it does not change. The sampler must see every such
+  scan, so the lag is the time to apply. Point lookups (paced at 100 a
+  second) and an analytical query with a join (back to back, one client) run
+  beside the writer, on rows it does not change. The sampler must see every such
   change; then the table must equal the source, and again after a restart. A
   measurement, not a gate: it sets no latency bounds.
 
@@ -70,6 +71,11 @@ spicepod:
       name: orders
       params: ${sources.src.params}
       acceleration: { enabled: true, engine: cayenne, mode: file, storage_profile: ebs, refresh_mode: changes, primary_key: id }
+    # A small dimension table for the analytical query's join; it does not change.
+    - from: mysql:segments
+      name: segments
+      params: ${sources.src.params}
+      acceleration: { enabled: true, engine: cayenne, mode: file, storage_profile: ebs, refresh_mode: full, refresh_check_interval: 1h }
 
 defaults:
   expect: { oracle: src }
@@ -88,9 +94,25 @@ steps:
         CREATE TABLE orders (id BIGINT PRIMARY KEY, ver INT NOT NULL, stamp_us BIGINT NOT NULL, amount DECIMAL(12, 2) NOT NULL, note VARCHAR(64));
         INSERT INTO orders SELECT a.d + 10 * b.d + 100 * c.d + 1000 * e.d + 10000 * f.d + 100000 * g.d + 1, 0, 0, (a.d + 10 * b.d) * 1.25, CONCAT('seed ', a.d)
           FROM digits a, digits b, digits c, digits e, digits f, digits g WHERE g.d < 3;
+        CREATE TABLE segments (seg_id INT PRIMARY KEY, name VARCHAR(16) NOT NULL, weight INT NOT NULL);
+        INSERT INTO segments SELECT d, CONCAT('segment ', d), d + 1 FROM digits;
   - start: {}
   - query: SELECT * FROM orders
     eventually: 90s
+  # The analytical query below, before any change, against MySQL: its literal
+  # answer there comes from this oracle, not from Spice.
+  - query: &analytical >
+      SELECT count(*) AS g, sum(n) AS n, sum(w) AS w, CAST(sum(t) * 100 AS BIGINT) AS cents FROM (
+        SELECT s.name, count(*) AS n, sum(s.weight) AS w, sum(o.amount) AS t
+        FROM orders o JOIN segments s ON s.seg_id = (o.id - 1) % 10
+        WHERE o.id > 280000 AND o.id <= 300000 GROUP BY s.name) x
+    oracle-sql: >
+      SELECT count(*) AS g, sum(n) AS n, sum(w) AS w, CAST(sum(t) * 100 AS SIGNED) AS cents FROM (
+        SELECT s.name, count(*) AS n, sum(s.weight) AS w, sum(o.amount) AS t
+        FROM orders o JOIN segments s ON s.seg_id = (o.id - 1) % 10
+        WHERE o.id > 280000 AND o.id <= 300000 GROUP BY s.name) x
+  - query: *analytical
+    expect: { rows: [['10', '20000', '110000', '123750000']] }
 
   # The sampler: each (id, ver) is a change, and `stamp_us` the host time in
   # microseconds the writer stamped it with. A lag runs to the answer of the
@@ -114,6 +136,13 @@ steps:
           sum(CASE WHEN amount = ((id - 1) % 100) * 1.25 THEN 1 ELSE 0 END) AS a
         FROM orders WHERE id = 280001 + ${round} % 20000
       expect: { n: '1', v: '0', s: '0', a: '1' }
+  # An analytical query (a join, a GROUP BY and aggregates) over the same
+  # unchanged rows, back to back from one loop, so its rate is what one
+  # client gets while the writer runs, not a pace.
+  - background:
+      id: analytical
+      query: *analytical
+      expect: { g: '10', n: '20000', w: '110000', cents: '123750000' }
   # About 6.7 transactions a second of 300 changed rows each: 150 inserts, 135
   # updates and 15 deletes.
   - background:
@@ -131,6 +160,7 @@ steps:
   - sleep: 180s
   - stop-background: writer
   - stop-background: lookups
+  - stop-background: analytical
   - query: SELECT * FROM orders
     eventually: 120s
   # Every inserted or updated row's version was sampled: versions start at 0
