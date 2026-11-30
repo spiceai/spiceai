@@ -3302,7 +3302,9 @@ impl DataFusion {
         self.deferred_catalogs.read().await.contains_key(name)
     }
 
-    async fn ensure_sink_dataset(
+    /// Registers a parked `sink` dataset with `schema`, the schema of its first write. Does
+    /// nothing for any other dataset, or for a sink that is already registered.
+    pub(crate) async fn ensure_sink_dataset(
         &self,
         table_reference: TableReference,
         schema: SchemaRef,
