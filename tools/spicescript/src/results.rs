@@ -88,6 +88,20 @@ pub struct ScriptResult {
     /// Each problem as the run prints it after `FAILED`.
     pub problems: Vec<String>,
     pub notes: Vec<String>,
+    /// Every timed step that passed, with each latency it measured, so runs
+    /// can be pooled for a percentile one run has too few samples for.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub timings: Vec<TimingResult>,
+}
+
+#[derive(Serialize)]
+pub struct TimingResult {
+    pub run: String,
+    pub who: String,
+    pub step: usize,
+    pub what: String,
+    /// In the order they were taken, in milliseconds.
+    pub samples_ms: Vec<f64>,
 }
 
 #[derive(Serialize, Clone, Copy, PartialEq, Eq, Debug)]
@@ -190,6 +204,17 @@ impl ScriptResult {
             no_longer_failing: verdict.map(|v| v.gone.clone()).unwrap_or_default(),
             problems: problems.to_vec(),
             notes: verdict.map(|v| v.notes.clone()).unwrap_or_default(),
+            timings: report
+                .timings
+                .iter()
+                .map(|t| TimingResult {
+                    run: t.run.clone(),
+                    who: t.who.clone(),
+                    step: t.step,
+                    what: t.what.clone(),
+                    samples_ms: t.samples.iter().map(|d| d.as_secs_f64() * 1000.0).collect(),
+                })
+                .collect(),
         }
     }
 }
@@ -413,6 +438,7 @@ mod tests {
         let report = Report {
             passed: 1,
             failures: vec![failed],
+            timings: Vec::new(),
             ran: std::time::Duration::ZERO,
         };
         let problems = vec![report.failures[0].to_string(), gone];
@@ -444,7 +470,17 @@ mod tests {
     fn summaries_preserve_ledger_outcomes_and_single_run_json() {
         let script =
             Script::parse("name: s\nspicepod: {}\nsteps: [{start: {}}]").expect("script parses");
-        let report = Report::default();
+        let mut report = Report::default();
+        report.timings.push(crate::runner::StepTiming {
+            run: "s".into(),
+            who: "default".into(),
+            step: 1,
+            what: "spice-exec: INSERT".into(),
+            samples: vec![
+                std::time::Duration::from_micros(1500),
+                std::time::Duration::from_millis(2),
+            ],
+        });
         let mut results = Results {
             not_run: Vec::new(),
             partition: None,
@@ -462,6 +498,14 @@ mod tests {
         };
         let json = serde_json::to_value(&results).expect("serializes");
         assert!(json.get("summaries").is_none());
+        // Each sample in order, in milliseconds, for pooling across runs.
+        assert_eq!(
+            json["scripts"][0]["timings"],
+            serde_json::json!([{
+                "run": "s", "who": "default", "step": 1, "what": "spice-exec: INSERT",
+                "samples_ms": [1.5, 2.0]
+            }])
+        );
         assert!(json["scripts"][0].get("repetition").is_none());
         results.scripts[0].repetition = Some(1);
         let mut failed = ScriptResult::new(

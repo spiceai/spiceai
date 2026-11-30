@@ -40,16 +40,13 @@ use crate::compare::Expected;
 use crate::script::{Expect, LoadEnd, LoadStep, Script, Step, Tier};
 use crate::spiced::{FlightTarget, answer_with_schema};
 
+use super::timing::{needed_for, percentile};
 use super::{Instance, Sources, applies, namespace, note_broken, one_line, when_matches};
 
 /// How long a client waits after an error before its next query, as a
 /// retrying application would. Without it a client of a `spiced` that fails
 /// fast spins, and its errors crowd out the answers being measured.
 const RETRY_PAUSE: Duration = Duration::from_millis(100);
-
-/// Answers needed beyond a percentile for it to be reported: P99 needs
-/// 1,000 answers, P99.9 10,000.
-const BEYOND_PERCENTILE: usize = 10;
 
 /// One query of a running load.
 struct Query {
@@ -256,6 +253,14 @@ pub(super) async fn run_load(
         return Err(error);
     }
     let sqls: Vec<&str> = shared.queries.iter().map(|q| q.sql.as_str()).collect();
+    // The right answers' latencies, the ones its percentiles are over.
+    instance.samples = Some(
+        samples
+            .iter()
+            .filter(|s| s.outcome == Outcome::Right)
+            .map(|s| s.took)
+            .collect(),
+    );
     judge(load, &sqls, &samples, &faults, ran)
 }
 
@@ -334,27 +339,8 @@ async fn client(shared: Arc<Shared>) -> Vec<Sample> {
     samples
 }
 
-/// The latency below which `per_mille`/1000 of `sorted` fall (nearest rank),
-/// when there are at least [`BEYOND_PERCENTILE`] samples beyond it.
-fn percentile(sorted: &[Duration], per_mille: usize) -> Option<Duration> {
-    let beyond = sorted.len() * (1000 - per_mille) / 1000;
-    if beyond < BEYOND_PERCENTILE {
-        return None;
-    }
-    let rank = (sorted.len() * per_mille).div_ceil(1000);
-    sorted.get(rank.saturating_sub(1)).copied()
-}
-
-/// The answers a percentile needs.
-fn needed_for(per_mille: usize) -> usize {
-    BEYOND_PERCENTILE * 1000 / (1000 - per_mille)
-}
-
 fn shown(latency: Option<Duration>, per_mille: usize) -> String {
-    match latency {
-        Some(d) => format!("{:.1}ms", d.as_secs_f64() * 1000.0),
-        None => format!("n/a (needs {} answers)", needed_for(per_mille)),
-    }
+    super::timing::shown(latency, per_mille, "answers")
 }
 
 /// Judges a finished load: every answer right, every error within a fault's
@@ -587,21 +573,6 @@ mod tests {
             max_p99: None,
             max_p999: None,
         }
-    }
-
-    #[test]
-    fn percentiles_need_ten_samples_beyond_them() {
-        let sorted: Vec<Duration> = (1..=1000).map(Duration::from_millis).collect();
-        assert_eq!(percentile(&sorted, 990), Some(Duration::from_millis(990)));
-        assert_eq!(percentile(&sorted, 999), None, "1 sample beyond p99.9");
-        assert_eq!(
-            percentile(&sorted[..999], 990),
-            None,
-            "9 samples beyond p99"
-        );
-        let many: Vec<Duration> = (1..=10_000).map(Duration::from_millis).collect();
-        assert_eq!(percentile(&many, 999), Some(Duration::from_millis(9990)));
-        assert_eq!((needed_for(990), needed_for(999)), (1000, 10_000));
     }
 
     #[test]

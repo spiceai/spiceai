@@ -81,6 +81,7 @@ mod generators;
 mod load;
 mod query;
 mod steps;
+mod timing;
 
 use api::{http_step, refresh, source_query, spice_cli};
 use background::{start_background, stop_background};
@@ -478,10 +479,24 @@ impl std::fmt::Display for QueryFailures {
 
 impl std::error::Error for QueryFailures {}
 
+/// The latency samples of a timed step that passed, for `--results`.
+#[derive(Debug, Clone)]
+pub struct StepTiming {
+    /// The script and matrix combination, as `name[key=value,…]`.
+    pub run: String,
+    /// The instance.
+    pub who: String,
+    pub step: usize,
+    pub what: String,
+    pub samples: Vec<Duration>,
+}
+
 #[derive(Default)]
 pub struct Report {
     pub passed: usize,
     pub failures: Vec<Failure>,
+    /// Every timed step's samples, in the order the steps finished.
+    pub timings: Vec<StepTiming>,
     /// How long the script held slots: its run time, without the time it
     /// waited for them.
     pub ran: Duration,
@@ -538,6 +553,8 @@ struct Instance {
     corpus_started: BTreeMap<usize, Instant>,
     /// The application sidecar in front of `spiced` (`sidecar:`).
     sidecar: Option<Sidecar>,
+    /// The latencies the step running now timed, which `record` takes.
+    samples: Option<Vec<Duration>>,
 }
 
 /// An instance's application sidecar: a `spiced --role sidecar` whose
@@ -738,6 +755,7 @@ pub async fn run_script(script: &Script, options: &Options, slots: &Slots) -> Re
         say!("{}", out.trim_end_matches('\n'));
         report.passed += part.passed;
         report.failures.extend(part.failures);
+        report.timings.extend(part.timings);
     }
     report.ran = script_busy.total();
     Ok(report)
@@ -1468,6 +1486,7 @@ async fn create_instances(
                 corpus_started: BTreeMap::new(),
                 sidecar,
                 key_room: None,
+                samples: None,
             });
         }
     }
@@ -1547,7 +1566,7 @@ async fn run_lockstep(
     for step in steps {
         if is_source_step(&step.action) {
             let outcome = run_source_step(&step.action, sources).await;
-            record(report, run_label, "all", step, outcome);
+            record(report, run_label, "all", step, outcome, None);
             continue;
         }
         let shared: &Sources = sources;
@@ -1563,7 +1582,8 @@ async fn run_lockstep(
         .await;
         for (instance, mut outcome) in outcomes {
             note_broken(instance, step, &mut outcome).await;
-            record(report, run_label, &instance.label, step, outcome);
+            let samples = instance.samples.take();
+            record(report, run_label, &instance.label, step, outcome, samples);
         }
     }
 }
@@ -1586,7 +1606,8 @@ async fn run_sequential(
             run_instance_step(script, instance, step, sources).await
         };
         note_broken(instance, step, &mut outcome).await;
-        record(report, run_label, &instance.label, step, outcome);
+        let samples = instance.samples.take();
+        record(report, run_label, &instance.label, step, outcome, samples);
     }
 }
 
@@ -1640,7 +1661,15 @@ async fn run_independent(
                     _ => run_instance_step(script, instance, step, sources).await,
                 };
                 note_broken(instance, step, &mut outcome).await;
-                record(&mut part, run_label, &instance.label, step, outcome);
+                let samples = instance.samples.take();
+                record(
+                    &mut part,
+                    run_label,
+                    &instance.label,
+                    step,
+                    outcome,
+                    samples,
+                );
             }
             stop_processes(instance).await;
             part
@@ -1652,6 +1681,7 @@ async fn run_independent(
         }
         report.passed += part.passed;
         report.failures.extend(part.failures);
+        report.timings.extend(part.timings);
     }
 }
 
@@ -1779,11 +1809,27 @@ fn base_release_feature_gap(log: &str, version: &str, spec: &str) -> Option<Stri
     ))
 }
 
-fn record(report: &mut Report, run_label: &str, who: &str, step: &Step, outcome: Result<String>) {
+fn record(
+    report: &mut Report,
+    run_label: &str,
+    who: &str,
+    step: &Step,
+    outcome: Result<String>,
+    samples: Option<Vec<Duration>>,
+) {
     let what = describe_step(step);
     match outcome {
         Ok(detail) => {
             report.passed += 1;
+            if let Some(samples) = samples {
+                report.timings.push(StepTiming {
+                    run: run_label.to_string(),
+                    who: who.to_string(),
+                    step: step.index,
+                    what: what.clone(),
+                    samples,
+                });
+            }
             say!("   ok   {who:<20} {:>3} {what}{detail}", step.index);
         }
         Err(e) => {

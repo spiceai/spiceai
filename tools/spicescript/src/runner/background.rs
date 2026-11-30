@@ -176,12 +176,6 @@ pub(super) async fn stop_background(
         task.await.context("background task panicked")?;
     }
     let stats = background.stats.lock();
-    let mut latencies = stats.latencies.clone();
-    latencies.sort_unstable();
-    let p99 = latencies
-        .get((latencies.len() * 99).div_ceil(100).saturating_sub(1))
-        .copied()
-        .unwrap_or_default();
     let unexpected: Vec<&(chrono::DateTime<chrono::Utc>, String)> = stats
         .errors
         .iter()
@@ -223,10 +217,12 @@ pub(super) async fn stop_background(
     for (kind, n) in kinds.iter().take(2) {
         let _ = write!(common, "; {n}× {kind}");
     }
-    Ok(format!(
-        "{} iterations, {} allowed errors, p99 {:.0}ms{common}",
+    let latencies = super::timing::percentiles(&stats.latencies, "iterations");
+    let shown = format!(
+        "{} iterations, {} allowed errors, {latencies}{common}",
         stats.iterations,
         stats.errors.len(),
-        p99.as_secs_f64() * 1000.0
-    ))
+    );
+    instance.samples = Some(stats.latencies.clone());
+    Ok(shown)
 }

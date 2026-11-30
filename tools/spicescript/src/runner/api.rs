@@ -29,13 +29,16 @@ use super::{Instance, Sources, max_wait, metric_value, namespace, one_line, sett
 
 /// Triggers a refresh and waits for it to finish. The endpoint only starts a
 /// refresh, so the outcome is read from the dataset's status: a new
-/// `last_refresh` (recorded only on success) or a new `Error`.
+/// `last_refresh` (recorded only on success) or a new `Error`, polled every
+/// `poll`. Returns how long it took, from the trigger until its outcome was
+/// seen.
 pub(super) async fn refresh(
     instance: &mut Instance,
     dataset: &str,
     expect_error: bool,
     refresh_sql: Option<&str>,
-) -> Result<()> {
+    poll: Duration,
+) -> Result<Duration> {
     const TIMEOUT: Duration = Duration::from_mins(5);
     let field = |info: &Value, key: &str| info.get(key).and_then(Value::as_str).map(str::to_string);
     // A runtime that does not report `last_refresh` (releases before it was
@@ -94,6 +97,7 @@ pub(super) async fn refresh(
     let executors_before = executor_loads(instance);
     let failures_before = executor_failures(instance).len();
     let error_before = field(&before, "error_message");
+    let triggered = Instant::now();
     instance.spiced.refresh(dataset, refresh_sql).await?;
     let limit = max_wait(TIMEOUT);
     let deadline = Instant::now() + limit;
@@ -128,13 +132,14 @@ pub(super) async fn refresh(
                 field(&info, "status").unwrap_or_default()
             );
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::sleep(poll).await;
     };
+    let took = triggered.elapsed();
     match (outcome, expect_error) {
-        (Ok(()), false) => Ok(()),
+        (Ok(()), false) => Ok(took),
         (Err(e), true) => {
             say!("        refresh failed as expected: {}", one_line(&e, 160));
-            Ok(())
+            Ok(took)
         }
         (Ok(()), true) => {
             bail!("refresh of '{dataset}' succeeded, but the script expected it to fail")

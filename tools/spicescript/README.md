@@ -102,7 +102,7 @@ this run's other combinations have reserved does not count toward that.
 | `--work-dir DIR` | Where instances keep their spicepods, data and `spiced.log` (default `target/spicescript`). |
 | `--cell-width CHARS` | The widest a value is drawn in a mismatch report's tables (default 40): a longer one keeps its start and end around `…`. The report's first line still names the first mismatched value in full. `0` draws every value whole, for when you need the whole of a large value. |
 | `--log-capture DIR` | Leave each script with a failure's logs in `DIR/<script>/` (see **Logs and cleanup** below). CI uploads it from a failed shard as `spicescript-logs-<n>`. |
-| `--results PATH` | Write every script's outcome to this JSON file, passes included: its file, `outcome` (`passed`, or `failed` when anything failed other than as the ledger expects), run time, checks passed, every failed check with its `ledger` status (`expected`, `changed`, `new`, or `recorded` under `--record-failures`), the ledger entries that no longer fail, and the problems and notes the run prints. The file is rewritten as each script finishes, so an interrupted run leaves the scripts it finished; `complete` is set once the run reaches the end. CI uploads it from every shard as `spicescript-results-<n>`. |
+| `--results PATH` | Write every script's outcome to this JSON file, passes included: its file, `outcome` (`passed`, or `failed` when anything failed other than as the ledger expects), run time, checks passed, every failed check with its `ledger` status (`expected`, `changed`, `new`, or `recorded` under `--record-failures`), the ledger entries that no longer fail, the problems and notes the run prints, and under `timings` every timed step that passed (`times:` steps, `stop-background`, `load`) with each latency it measured (`samples_ms`, in order), so separate runs can be pooled for a percentile one run has too few samples for. The file is rewritten as each script finishes, so an interrupted run leaves the scripts it finished; `complete` is set once the run reaches the end. CI uploads it from every shard as `spicescript-results-<n>`. |
 | `--keep` | Leave source containers running after the run, for debugging. |
 | `--spice-cli PATH` | The `spice` CLI that `spice` steps run. |
 | `--record-failures` | Rewrite each run script's entries in its directory's `recordings/expected-failures.json` with the failures this run saw (see [Expected failures](#expected-failures)). |
@@ -319,7 +319,7 @@ Spice's own `${secrets:…}` and `${env:…}` pass through to `spiced`.
 | `start: {}` | Start `spiced` and wait for `/v1/ready` and the Flight port (`ready-timeout:` to change the wait). Fails early if a dataset stays in `Error` while not ready. `{ ready: false }` waits only for HTTP, for datasets expected to fail. `{ wait: false }` waits for nothing, for a `spiced` expected not to serve yet; a later `wait-ready` waits for it. `patch:` (shaped like a variant) changes the spicepod for this and every later start. `exits: <pattern>` expects `spiced` to refuse to start instead: it must exit with a failure, without answering `/health`, and its log must match the pattern; the steps after it run with `spiced` stopped. |
 | `stop: {}` | SIGTERM, then SIGKILL after 45 s; fails if the shutdown wasn't clean. |
 | `kill-spiced: {}` | SIGKILL; `{ signal: STOP-then-KILL }` freezes it first. |
-| `restart: {}` | Stop (or `{ kill: KILL }`) and start again; takes `start`'s options. |
+| `restart: {}` | Stop (or `{ kill: KILL }`) and start again; takes `start`'s options. Prints how long after the start it was ready. |
 | `upgrade: {}` | Like `restart`, but starts the binary under test (see [Upgrades](#upgrades)). |
 | `downgrade: {}` | Like `restart`, but starts the binary the instance started on, the release `from:` or `--from` names: a rollback after an `upgrade`. |
 | `wait-ready: { timeout }` | Wait for `/v1/ready`. |
@@ -333,12 +333,12 @@ Spice's own `${secrets:…}` and `${env:…}` pass through to `spiced`.
 | `generate: { <source>: <table spec> }` | Create a table of seeded generated rows (see below); `mirror: <source>` loads the same rows into a database. |
 | `dbgen: { scale, into: [<source>…] }` | Load TPC-H, generated with the `duckdb` CLI and cached. |
 | `query: <sql>` | Run SQL over Flight and check the answer (see Checking answers). |
-| `spice-exec: <sql>` | Run a statement through `/v1/sql` (accepts `BEGIN; …; COMMIT;`); `expect-error`. |
+| `spice-exec: <sql>` | Run a statement through `/v1/sql` (accepts `BEGIN; …; COMMIT;`); `expect-error`. `times: n` runs it n times in a row, `${i}` in it the run's number from 1, and prints the [latency](#latency). |
 | `flight-put: { dataset, rows \| from-source }` | Write rows with Flight `DoPut`; `times: n` repeats it. |
-| `flight-exec: <sql>` | Flight SQL `ExecuteUpdate`; `count: n` affected rows. |
+| `flight-exec: <sql>` | Flight SQL `ExecuteUpdate`; `count: n` affected rows. `times: n` as for `spice-exec`, with `count` checked on each run. |
 | `http: { path, method, query, headers, body, api-key }` | One request; `query:` maps URL parameters, which are encoded and appended to `path`. `expect: { status, headers, lacks-headers, body-contains, body-matches, body-lacks, json }`; `json` checks the body as JSON (see [JSON responses](#json-responses)). `expect: { refused: true }` requires that nothing accepts the connection. |
 | `spice: [args…]` | Run the `spice` CLI against the instance, in the instance's directory (so `spice dataset configure` edits its `spicepod.yaml`); `input` is written to its standard input, for an interactive command's prompts; `output-contains`, `expect-error`. A spicepod the command changes becomes that of the tier the step reaches (the upstream's, or the sidecar's on `on: sidecar`), so a later `start` or `restart` keeps the change. |
-| `refresh: <dataset>` | Trigger a refresh and wait for it to finish; `expect-error`; `wait: false` only triggers it. |
+| `refresh: <dataset>` | Trigger a refresh and wait for it to finish; `expect-error`; `wait: false` only triggers it. `times: n` refreshes n times in a row and prints the [latency](#latency) of each, from the trigger until it is seen finished (polled every 10 ms); `drive: { <source>: <sql> }` beside it runs a statement on the source before each, untimed, `${i}` in it the refresh's number, so each refresh has new rows to load. |
 | `explain: <sql>` | `EXPLAIN` (`analyze: true`), requiring `contains:` fragments or the absence of `omits:` ones. |
 | `assert-status: { dataset, status, message-contains, ready, has, lacks }` | Check a dataset's status from `/v1/datasets`. |
 | `assert-log: { contains, lacks, count, clean, allow }` | Check the instance's `spiced.log` with regular expressions; `count: { <pattern>: N \| '>=N' }`. |
@@ -350,7 +350,7 @@ Spice's own `${secrets:…}` and `${env:…}` pass through to `spiced`.
 | `mark-files: <id>` or `{ id, matching }` | Record the size and contents of every file under the instance's directory (but `spicepod.yaml` and `spiced.log`), or of those whose relative path matches a `matching` pattern, for a later `assert-files: { unchanged-since: <id> }`. Fails when it records nothing. |
 | `wait-metric: { name, labels, above \| below \| increases \| increased-by, since, timeout, drive }` | Wait for a series to meet a condition. `drive` writes new data each round while waiting, for conditions (such as a compaction) that need new data rather than time. |
 | `background: { id, query \| source-exec, concurrency, every, expect }` | Loop a query or a source write until `stop-background: <id>`. `expect: { column: value }` is an invariant every answer must keep. `${round}` counts iterations. |
-| `stop-background: { id, allow }` | Stop it; fails on any error not matching `allow`. Prints the iteration count, the P99 latency and the commonest allowed errors. |
+| `stop-background: { id, allow }` | Stop it; fails on any error not matching `allow`. Prints the iteration count, the [latency](#latency) of every iteration and the commonest allowed errors. |
 | `load: { queries \| corpus, clients, duration \| count, expect, faults, recover-within, … }` | Queries from many clients at once, every answer checked, with faults applied while they run (see [Load](#load)). |
 | `kill-executor: n`, `start-executors: {}`, `add-executor: {}` | Cluster: kill executor n, restart the stopped ones, or start a spare (`defaults.cluster.spare`). |
 | `corpus: <file.sql>` | One `query` per statement in the file (see Corpora). |
@@ -613,6 +613,34 @@ instance (`on:` chooses).
 
 - **Bounds** (`min-qps`, `max-p99`, `max-p999`) fail the step when missed;
   one whose percentile has too few answers fails rather than passes.
+
+### Latency
+
+A `spice-exec`, `flight-exec` or `refresh` step with `times: n` runs n times
+in a row, each run waiting for the one before, and prints their count, P99,
+P99.9 and maximum, under the same rule as a load: a percentile needs ten
+samples beyond it and reads `n/a` without them. Every run must succeed, so
+`times` does not combine with `expect-error`; the first failure fails the
+step and names its run. `${i}` in the statement is the run's number, from 1,
+so each run can write different rows:
+
+```yaml
+  - spice-exec: >
+      INSERT INTO lineitem_w SELECT * FROM lineitem
+      WHERE l_orderkey > (${i} - 1) * 6000 AND l_orderkey <= ${i} * 6000
+    times: 1000
+```
+
+```text
+   ok   flag-off              12 spice-exec: INSERT INTO lineitem_w SELECT * FROM lineitem WHERE l_orderkey > (${… (24.1s) 1000 runs: p99 41.3ms, p99.9 n/a (needs 10000 runs), max 77.9ms
+```
+
+`stop-background` and `load` print the same percentiles. Each of these steps,
+when it passes, also writes every sample to `--results` (`timings`), so the
+samples of several runs (`--runs-per-script`, or separate runs) can be pooled
+for a percentile no one run has the samples for. The steps set no bounds: the
+hosts that run them vary too much for a fixed one, so judging a number is left
+to whoever reads it.
 
 ### Source-neutral writes
 
@@ -877,6 +905,7 @@ fails anywhere.
 | `runner/checks.rs` | Status, log, file and metric assertions. |
 | `runner/background.rs` | Background loops and their invariants. |
 | `runner/load.rs` | Load steps: concurrent clients, every answer checked, faults and their windows, throughput and latency. |
+| `runner/timing.rs` | Latency percentiles and their summary line, for every step that reports them. |
 | `runner/api.rs` | Refreshes, the `spice` CLI, HTTP steps, source queries. |
 | `json_assert.rs` | JSON Pointer predicates for the `http` step's `expect: { json }`. |
 | `runner/generators.rs` | TLP, random queries, sqllogictest. |

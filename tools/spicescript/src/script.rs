@@ -516,6 +516,9 @@ pub enum Action {
     FlightExec {
         sql: String,
         count: Option<i64>,
+        /// Run it this many times, one after another, and report their
+        /// latency; `${i}` in the SQL is the run's number, from 1.
+        times: Option<usize>,
         key: crate::spiced::Key,
         expect_error: bool,
         error_contains: Option<String>,
@@ -555,6 +558,12 @@ pub enum Action {
         wait: bool,
         /// Overrides the dataset's `refresh_sql` for this refresh.
         refresh_sql: Option<String>,
+        /// Refresh this many times, one after another, and report how long
+        /// each took.
+        times: Option<usize>,
+        /// With `times`, a statement run on this source before each refresh,
+        /// untimed, `${i}` in it the refresh's number: (source, SQL).
+        drive: Option<(String, String)>,
     },
     Query(QueryStep),
     /// Run a statement (DML) through `spiced`.
@@ -563,6 +572,9 @@ pub enum Action {
         expect_error: bool,
         /// Text the error must contain.
         error_contains: Option<String>,
+        /// Run it this many times, one after another, and report their
+        /// latency; `${i}` in the SQL is the run's number, from 1.
+        times: Option<usize>,
     },
     /// `EXPLAIN` (or `EXPLAIN ANALYZE`) a query and check the plan's text.
     Explain(ExplainStep),
@@ -1966,6 +1978,7 @@ fn parse_step(index: usize, step: Value, base: &Path) -> Result<Step> {
             Action::FlightExec {
                 sql: string_arg(&arg, name)?,
                 count: opts.parse("count", "`count` is a number")?,
+                times: timed_runs(&mut opts, expect_error)?,
                 key: api_key_choice(opts.string("api-key")?),
                 expect_error,
                 error_contains,
@@ -2034,12 +2047,17 @@ fn parse_step(index: usize, step: Value, base: &Path) -> Result<Step> {
             Action::SourceExec { source, sql }
         }
         "refresh" => match arg {
-            Value::String(dataset) => Action::Refresh {
-                dataset,
-                expect_error: opts.bool("expect-error")?,
-                wait: true,
-                refresh_sql: None,
-            },
+            Value::String(dataset) => {
+                let expect_error = opts.bool("expect-error")?;
+                Action::Refresh {
+                    dataset,
+                    expect_error,
+                    wait: true,
+                    refresh_sql: None,
+                    times: timed_runs(&mut opts, expect_error)?,
+                    drive: None,
+                }
+            }
             Value::Object(mut m) => {
                 let dataset = m
                     .remove("dataset")
@@ -2053,12 +2071,35 @@ fn parse_step(index: usize, step: Value, base: &Path) -> Result<Step> {
                     Some(_) => bail!("`wait` must be true or false"),
                 };
                 let refresh_sql = inner.string("refresh-sql")?;
+                let times = timed_runs(&mut inner, expect_error)?;
+                ensure!(
+                    wait || times.is_none(),
+                    "`times` waits for each refresh, so it cannot be combined with `wait: false`"
+                );
+                let drive = match inner.take("drive") {
+                    None => None,
+                    Some(Value::Object(m)) => {
+                        let (source, sql) =
+                            single_entry(m, "`drive` takes exactly one `<source>: <sql>`")?;
+                        let Value::String(sql) = sql else {
+                            bail!("`drive` SQL must be a string");
+                        };
+                        Some((source, sql))
+                    }
+                    Some(_) => bail!("`drive` takes a mapping of one source to SQL"),
+                };
+                ensure!(
+                    drive.is_none() || times.is_some(),
+                    "`drive` writes before each of the `times` refreshes, so it needs `times`"
+                );
                 inner.finish()?;
                 Action::Refresh {
                     dataset,
                     expect_error,
                     wait,
                     refresh_sql,
+                    times,
+                    drive,
                 }
             }
             _ => bail!("`refresh` takes a dataset name"),
@@ -2100,6 +2141,7 @@ fn parse_step(index: usize, step: Value, base: &Path) -> Result<Step> {
                 sql: string_arg(&arg, name)?,
                 expect_error,
                 error_contains,
+                times: timed_runs(&mut opts, expect_error)?,
             }
         }
         "explain" => {
@@ -3045,6 +3087,18 @@ pub fn parse_duration(v: &Value) -> Result<Duration> {
 }
 
 /// The sibling option keys of a step; [`Opts::finish`] rejects any left unread.
+/// A step's `times: n`: run it n times in a row and report their latency.
+/// Each run must succeed, so it does not combine with `expect-error`.
+fn timed_runs(opts: &mut Opts, expect_error: bool) -> Result<Option<usize>> {
+    let times: Option<usize> = opts.parse("times", "`times` must be a positive number")?;
+    ensure!(times != Some(0), "`times` must be a positive number");
+    ensure!(
+        times.is_none() || !expect_error,
+        "`times` times runs that succeed, so it cannot be combined with `expect-error`"
+    );
+    Ok(times)
+}
+
 struct Opts(Map<String, Value>);
 
 impl Opts {
@@ -3489,6 +3543,56 @@ mod tests {
             ),
             "step 1: `sample-objects` needs at least six samples: `for` must be at least six times `every`"
         );
+    }
+
+    #[test]
+    fn times_repeats_a_write_or_a_refresh_and_refuses_what_it_cannot_time() {
+        let parse =
+            |steps: &str| Script::parse(&format!("name: s\nspicepod: {{}}\nsteps:\n{steps}"));
+        let script = parse(
+            "  - spice-exec: INSERT INTO t SELECT ${i}\n    times: 3\n  - flight-exec: DELETE FROM t\n    times: 2\n    count: 0\n  - refresh: t\n    times: 20\n  - refresh: { dataset: t, times: 4, drive: { src: 'INSERT INTO t VALUES (${i})' } }\n  - spice-exec: DELETE FROM t\n",
+        )
+        .expect("script parses");
+        let times: Vec<Option<usize>> = script
+            .steps
+            .iter()
+            .map(|s| match &s.action {
+                Action::SpiceExec { times, .. }
+                | Action::FlightExec { times, .. }
+                | Action::Refresh { times, .. } => *times,
+                other => panic!("unexpected step {other:?}"),
+            })
+            .collect();
+        assert_eq!(times, [Some(3), Some(2), Some(20), Some(4), None]);
+        assert!(matches!(
+            &script.steps[3].action,
+            Action::Refresh { drive: Some((source, sql)), .. }
+                if source == "src" && sql == "INSERT INTO t VALUES (${i})"
+        ));
+        for (steps, expected) in [
+            (
+                "  - spice-exec: DELETE FROM t\n    times: 0\n",
+                "step 1: `times` must be a positive number",
+            ),
+            (
+                "  - spice-exec: DELETE FROM t\n    times: 2\n    expect-error: true\n",
+                "step 1: `times` times runs that succeed, so it cannot be combined with `expect-error`",
+            ),
+            (
+                "  - refresh: { dataset: t, times: 2, wait: false }\n",
+                "step 1: `times` waits for each refresh, so it cannot be combined with `wait: false`",
+            ),
+            (
+                "  - refresh: { dataset: t, drive: { src: 'INSERT INTO t VALUES (1)' } }\n",
+                "step 1: `drive` writes before each of the `times` refreshes, so it needs `times`",
+            ),
+        ] {
+            assert_eq!(
+                format!("{:#}", parse(steps).expect_err(steps)),
+                expected,
+                "{steps}"
+            );
+        }
     }
 
     #[test]
