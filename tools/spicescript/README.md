@@ -632,7 +632,7 @@ so each run can write different rows:
 ```
 
 ```text
-   ok   flag-off              12 spice-exec: INSERT INTO lineitem_w SELECT * FROM lineitem WHERE l_orderkey > (${… (24.1s) 1000 runs: p99 41.3ms, p99.9 n/a (needs 10000 runs), max 77.9ms
+   ok   flag-off               6 spice-exec: INSERT INTO lineitem_w SELECT * FROM lineitem WHERE l_orderkey > (${i} - 1) … (10.3s) 1000 runs: p99 26.1ms, p99.9 n/a (needs 10000 runs), max 35.0ms
 ```
 
 `stop-background` and `load` print the same percentiles. Each of these steps,
