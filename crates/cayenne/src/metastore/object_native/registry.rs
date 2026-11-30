@@ -1045,7 +1045,7 @@ impl ObjectNativeCatalog {
             if self.registry.data_writes.allows() {
                 return Ok(());
             }
-            self.registry.follow_commits("").await?;
+            self.registry.follow_commits("", 0).await?;
             self.open_new_dataset_logs().await?;
             if self.routes.read().by_name.contains_key(name) {
                 return Ok(());
@@ -1114,6 +1114,24 @@ impl ObjectNativeCatalog {
         if let Some(units) = &self.units {
             units.release_all().await;
         }
+    }
+
+    /// Follow which instance writes dataset `name`, by the identity its write
+    /// unit's lease names: this instance's own while it writes the dataset.
+    /// `None` for a dataset that is not open, or whose log has no writer
+    /// lease; the value is `None` until the lease has been read, while it
+    /// names no holder, and once this instance stops writing a dataset whose
+    /// unit it declined.
+    #[must_use]
+    pub fn writer_identity(
+        &self,
+        name: &str,
+    ) -> Option<tokio::sync::watch::Receiver<Option<Arc<str>>>> {
+        self.routes
+            .read()
+            .datasets
+            .get(name)
+            .and_then(|domain| domain.writer_identity())
     }
     /// The prefix of the dataset folders (`…/cayenne/v1/datasets`) in [`Self::store`].
     #[must_use]

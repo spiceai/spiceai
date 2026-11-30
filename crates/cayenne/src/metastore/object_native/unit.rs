@@ -381,19 +381,21 @@ struct Held {
     /// The generation every member's head is taken over at; `0` when this
     /// process does not hold the lease.
     generation: u64,
-    /// When the lease could lapse unless renewed.
-    valid_until: Option<Instant>,
+    /// When the members' data writes close unless the lease is renewed, on
+    /// the boot clock ([`holder_deadline_boot_ns`]).
+    valid_until_boot_ns: Option<u64>,
 }
 
 /// What a member's log opens as.
 pub(super) enum OpenAs {
     /// The writer, taking its head over at this generation, with writes held
-    /// until `valid_until`.
+    /// until `valid_until_boot_ns` on the boot clock.
     Writer {
         generation: u64,
-        valid_until: Instant,
+        valid_until_boot_ns: u64,
     },
-    Replica,
+    /// A replica of the instance `holder`, when the lease names one.
+    Replica { holder: Option<Arc<str>> },
 }
 
 /// A writer lease on one write unit, shared by its member datasets' logs.
@@ -430,9 +432,10 @@ pub(super) struct UnitLease {
     /// When this process last handed the unit over.
     last_handoff: Mutex<Option<Instant>>,
     keeper: AtomicBool,
-    /// When the lease this process holds could lapse unless renewed, read
-    /// without waiting for a renewal in flight.
-    deadline: Mutex<Option<Instant>>,
+    /// When the members' data writes close unless the lease this process
+    /// holds is renewed, on the boot clock, read without waiting for a
+    /// renewal in flight.
+    deadline: Mutex<Option<u64>>,
 }
 
 /// What reading the lease found.
@@ -442,7 +445,7 @@ enum Found {
     Holder {
         generation: u64,
         fresh: bool,
-        valid_until: Instant,
+        valid_until_boot_ns: u64,
     },
     Standby {
         holder: Option<String>,
@@ -467,8 +470,19 @@ impl UnitLease {
         )
     }
 
-    fn identity(&self) -> &str {
+    /// The identity this instance's lease names when it holds it.
+    pub(super) fn identity(&self) -> &str {
         self.lease.holder().identity()
+    }
+
+    /// The instance that held the lease when it was last read, unless that is
+    /// this one.
+    fn other_holder(&self) -> Option<Arc<str>> {
+        self.holder
+            .lock()
+            .as_deref()
+            .filter(|holder| *holder != self.identity())
+            .map(Arc::from)
     }
 
     /// How often the keeper runs.
@@ -504,7 +518,12 @@ impl UnitLease {
     /// Create, renew or take over the lease, and give a holder a generation
     /// no member has been taken over at when it needs one.
     async fn find(&self, held: &mut Held, also: Option<&Path>) -> CatalogResult<Found> {
-        let started = Instant::now();
+        // Another instance judges the lease lapsed only once the version this
+        // call writes has stayed unchanged for the lease's duration since it
+        // received it, which is after this call started. The holder closes its
+        // writes early on a suspend-inclusive clock to cover clock rate
+        // differences; a failed clock read closes them until the next renewal.
+        let started_boot_ns = crate::boot_clock::now_ns();
         let role = self
             .lease
             .acquire(
@@ -520,7 +539,9 @@ impl UnitLease {
                     self.subject()
                 ))
             })?;
-        let valid_until = started + self.lease.duration();
+        let valid_until_boot_ns = started_boot_ns.map_or(0, |started| {
+            holder_deadline_boot_ns(started, self.lease.duration())
+        });
         let (generation, fresh) = match role {
             Role::Holder {
                 generation,
@@ -566,12 +587,12 @@ impl UnitLease {
             }
         };
         held.generation = generation;
-        held.valid_until = Some(valid_until);
-        *self.deadline.lock() = Some(valid_until);
+        held.valid_until_boot_ns = Some(valid_until_boot_ns);
+        *self.deadline.lock() = Some(valid_until_boot_ns);
         Ok(Found::Holder {
             generation,
             fresh,
-            valid_until,
+            valid_until_boot_ns,
         })
     }
 
@@ -598,14 +619,18 @@ impl UnitLease {
     /// holds the unit, at a generation above its head's.
     pub(super) async fn open_as(&self, prefix: &Path) -> CatalogResult<OpenAs> {
         if self.units.upgrade().is_none_or(|units| units.closing()) || self.declined() {
-            return Ok(OpenAs::Replica);
+            return Ok(OpenAs::Replica {
+                holder: self.other_holder(),
+            });
         }
         let mut held = self.held.lock().await;
         // Every member head counts toward the next generation, a replica's
         // too: it may take the member over later.
         self.prefixes.lock().insert(prefix.to_string());
-        let usable =
-            held.generation != 0 && held.valid_until.is_some_and(|until| until > Instant::now());
+        let usable = held.generation != 0
+            && held
+                .valid_until_boot_ns
+                .is_some_and(|until| crate::boot_clock::now_ns().is_some_and(|now| now < until));
         let generation = if usable {
             let head_generation =
                 object_store_occ::headlog::head_generation(self.store.as_ref(), prefix)
@@ -614,7 +639,7 @@ impl UnitLease {
             if head_generation.is_some_and(|head| head >= held.generation) {
                 match self.advance(&mut held, Some(prefix)).await? {
                     Some(generation) => generation,
-                    None => return Ok(OpenAs::Replica),
+                    None => return Ok(OpenAs::Replica { holder: None }),
                 }
             } else {
                 held.generation
@@ -623,18 +648,20 @@ impl UnitLease {
             match self.find(&mut held, Some(prefix)).await? {
                 Found::Holder { generation, .. } => generation,
                 Found::Standby { holder } => {
+                    let named = holder.as_deref().map(Arc::from);
                     *self.holder.lock() = holder;
-                    return Ok(OpenAs::Replica);
+                    return Ok(OpenAs::Replica { holder: named });
                 }
             }
         };
         *self.holder.lock() = Some(self.identity().to_string());
         if !self.take_member_leases().await? {
-            return Ok(OpenAs::Replica);
+            // Another instance writes a member under that dataset's own lease.
+            return Ok(OpenAs::Replica { holder: None });
         }
         Ok(OpenAs::Writer {
             generation,
-            valid_until: held.valid_until.unwrap_or_else(Instant::now),
+            valid_until_boot_ns: held.valid_until_boot_ns.unwrap_or(0),
         })
     }
 
@@ -827,7 +854,7 @@ impl UnitLease {
         {
             let held = self.held.lock().await;
             if self.complete(held.generation).await {
-                self.open_writes(held.valid_until);
+                self.open_writes(held.valid_until_boot_ns);
             }
         }
         if !self.keeper.swap(true, Ordering::AcqRel) {
@@ -860,8 +887,14 @@ impl UnitLease {
                     tokio::time::sleep(every).await;
                     continue;
                 };
-                if Instant::now() < deadline {
-                    tokio::time::sleep_until(deadline.into()).await;
+                // The deadline is on the boot clock, which counts host suspend
+                // and a timer may not: wake at least once per renewal period to
+                // read it again. A clock that cannot be read counts as past it.
+                if let Some(now) = crate::boot_clock::now_ns()
+                    && now < deadline
+                {
+                    let remaining = std::time::Duration::from_nanos(deadline - now);
+                    tokio::time::sleep(remaining.min(every)).await;
                     continue;
                 }
                 let Some(unit) = unit.upgrade() else {
@@ -932,16 +965,17 @@ impl UnitLease {
         true
     }
 
-    /// Open every member's data writes, held until `valid_until`. Called only
-    /// once all members are written at the generation this process holds:
-    /// a consumer is never started for some of its datasets only.
-    fn open_writes(&self, valid_until: Option<Instant>) {
+    /// Open every member's data writes, held until `valid_until_boot_ns` on
+    /// the boot clock. Called only once all members are written at the
+    /// generation this process holds: a consumer is never started for some of
+    /// its datasets only.
+    fn open_writes(&self, valid_until_boot_ns: Option<u64>) {
         if self.declined() {
             return;
         }
         for member in self.members() {
-            if let Some(until) = valid_until {
-                member.data_writes.hold_until(until);
+            if let Some(until) = valid_until_boot_ns {
+                member.data_writes.hold_until_boot_ns(until);
             }
             member.data_writes.set(true);
             #[cfg(test)]
@@ -1016,7 +1050,7 @@ impl UnitLease {
             Found::Holder {
                 generation,
                 fresh,
-                valid_until,
+                valid_until_boot_ns,
             } => {
                 *self.holder.lock() = Some(self.identity().to_string());
                 match self.take_member_leases().await {
@@ -1054,10 +1088,17 @@ impl UnitLease {
                     }
                 }
                 if !fresh && self.written_at(generation).await {
+                    // Every member is written here: name this instance their
+                    // writer again, in case a decline that was taken back
+                    // before it handed anything over stopped naming it.
+                    let own: Arc<str> = Arc::from(self.identity());
+                    for member in self.members() {
+                        member.name_writer(Some(Arc::clone(&own)));
+                    }
                     // A unit that still lacks members keeps its writes closed,
                     // and still answers handoff requests.
                     if self.complete(generation).await {
-                        self.open_writes(Some(valid_until));
+                        self.open_writes(Some(valid_until_boot_ns));
                     }
                     drop(held);
                     self.answer_handoff_request().await;
@@ -1096,9 +1137,9 @@ impl UnitLease {
                         ),
                     }
                 }
-                held.valid_until = Some(valid_until);
+                held.valid_until_boot_ns = Some(valid_until_boot_ns);
                 if self.complete(generation).await {
-                    self.open_writes(Some(valid_until));
+                    self.open_writes(Some(valid_until_boot_ns));
                 }
             }
         }
@@ -1161,6 +1202,11 @@ impl UnitLease {
     /// what it acquires itself ([`Self::keep`]), so this waits for none.
     pub(super) async fn decline(self: &Arc<Self>) {
         self.close_writes();
+        // No renewal reads the lease while the unit is declined, so nothing
+        // else would stop the members naming this instance as their writer.
+        for member in self.members() {
+            member.forget_own_writer();
+        }
         if self.shared {
             tracing::warn!(
                 "{} is not written by this instance while one of its datasets is refused its copy, so none of its datasets ingests here; the instance whose Spicepod matches every copy writes them",
@@ -1216,7 +1262,7 @@ impl UnitLease {
             member.hand_over(to).await;
         }
         held.generation = 0;
-        held.valid_until = None;
+        held.valid_until_boot_ns = None;
         *self.deadline.lock() = None;
         *self.last_handoff.lock() = Some(Instant::now());
         self.release_member_leases(to).await;
@@ -1238,9 +1284,31 @@ impl UnitLease {
     }
 }
 
+/// Close a twelfth of the lease early to cover a clock rate difference of up to
+/// a twelfth between this instance and a standby over one lease. This is the
+/// rule in `standby-reads-boot-clock`; `-suspend-monotonic` and `-no-rate-margin`
+/// model runs demonstrate why both suspend-inclusive time and the margin matter.
+fn holder_deadline_boot_ns(started_boot_ns: u64, duration: std::time::Duration) -> u64 {
+    let duration_ns = duration.as_nanos();
+    let held_ns = u64::try_from(duration_ns - duration_ns / 12).unwrap_or(u64::MAX);
+    started_boot_ns.saturating_add(held_ns).min(u64::MAX - 1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::HandoffRequest;
+
+    #[test]
+    fn lease_holder_deadline_includes_rate_margin() {
+        assert_eq!(
+            super::holder_deadline_boot_ns(123, std::time::Duration::from_secs(30)),
+            123 + 27_500_000_000,
+        );
+        assert_eq!(
+            super::holder_deadline_boot_ns(u64::MAX - 2, std::time::Duration::from_secs(30)),
+            u64::MAX - 1,
+        );
+    }
 
     /// Instances running different builds name one consumer's lease the same
     /// object, so its name is pinned.

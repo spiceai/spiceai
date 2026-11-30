@@ -25,6 +25,8 @@
 //! the lease holds, and the head's generation then drifts from the lease's.
 use stateright::{Model, Property};
 
+pub(crate) mod reads;
+
 /// Ticks a lease lasts after acquisition or renewal.
 const DURATION: usize = 3;
 /// Source changes available to ingest.

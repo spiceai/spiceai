@@ -203,6 +203,15 @@ impl Instance {
         Ok(())
     }
 
+    /// The writer this instance's status names for the dataset now.
+    fn named_writer(&self) -> Option<String> {
+        self.catalog
+            .as_any()
+            .downcast_ref::<ObjectNativeCatalog>()
+            .and_then(|catalog| catalog.writer_identity(TABLE))
+            .and_then(|watch| watch.borrow().as_deref().map(str::to_owned))
+    }
+
     /// Whether this instance writes the dataset now.
     fn writes_dataset(&self) -> bool {
         self.catalog
@@ -667,6 +676,37 @@ async fn an_instance_refused_its_copy_hands_back_a_lease_it_won_meanwhile() {
     assert_eq!(c.count_and_sum().await, expected(1..=10));
 }
 
+/// The writer an instance's status names stops being this instance once it is
+/// refused its copy and hands the writer lease back: it no longer writes the
+/// dataset, and no later renewal of the declined lease refreshes the name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_instance_refused_its_copy_stops_naming_itself_the_writer() {
+    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let a = Instance::start(&objects, "a", LEASE).await;
+    a.load_defined(Some(defined_at("shop", "db-a")))
+        .await
+        .expect("A creates the copy");
+    assert!(a.writes_dataset(), "A writes the copy it created");
+    assert_eq!(a.named_writer().as_deref(), Some("a"));
+
+    a.load_defined(Some(defined_at("store", "db-b")))
+        .await
+        .expect_err("another definition is refused");
+    assert!(
+        !a.writes_dataset(),
+        "A no longer writes a copy it does not serve"
+    );
+    let deadline = Instant::now() + LEASE * 2;
+    while Instant::now() < deadline {
+        assert_ne!(
+            a.named_writer().as_deref(),
+            Some("a"),
+            "A's status still names it the writer after it handed the lease back"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 /// A copy built with no definition (as by DDL) says nothing about its source,
 /// so a dataset a Spicepod defines is refused it rather than serve its rows:
 /// both the instance that writes it and a replica.
@@ -745,7 +785,7 @@ async fn a_writer_whose_clock_stood_still_deletes_nothing_its_successor_commits(
     // A resumes: on its own clock its lease's deadline is still ahead, and
     // the task that suspends its writes at that deadline has not fired.
     let gate = a.catalog.data_write_gate(&table_id);
-    gate.hold_until(Instant::now() + Duration::from_hours(3));
+    gate.hold_until_boot_ns(u64::MAX);
     gate.set(true);
     assert!(gate.allows(), "A's write gate is open, as its clock says");
 
@@ -934,7 +974,7 @@ async fn a_writer_taken_over_mid_sweep_with_deletes_in_flight_deletes_nothing_it
     // refused: A learns it was fenced, even with its lease's deadline ahead on
     // its own clock, and a later orphan sweep of A's retires nothing.
     let gate = a.catalog.data_write_gate(&table_id);
-    gate.hold_until(Instant::now() + Duration::from_hours(3));
+    gate.hold_until_boot_ns(u64::MAX);
     assert!(!gate.allows(), "A learned it no longer writes the dataset");
     let late = a_table.sweep_orphan_files_now().await;
     assert!(
@@ -1131,7 +1171,7 @@ async fn a_paused_index_load_deletes_no_run_its_successor_registers() {
     // A's clock stood still; its load resumes.
     a.catalog
         .data_write_gate(&table_id)
-        .hold_until(Instant::now() + Duration::from_hours(3));
+        .hold_until_boot_ns(u64::MAX);
     a.requests.open_reads();
     let reopened = tokio::time::timeout(Duration::from_secs(30), reopening)
         .await
