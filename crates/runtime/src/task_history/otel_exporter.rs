@@ -43,7 +43,7 @@ const REDACTED_TASK_HISTORY_VALUE: &str = "[redacted]";
 static REDACTED_TASK_HISTORY_VALUE_ARC: LazyLock<Arc<str>> =
     LazyLock::new(|| REDACTED_TASK_HISTORY_VALUE.into());
 const TRUNCATED_TASK_HISTORY_CONTEXT_CHARS: usize = 4096;
-const TRUNCATED_TASK_HISTORY_CONTEXT_SUFFIX: &str = "...[truncated]";
+pub(super) const TRUNCATED_TASK_HISTORY_CONTEXT_SUFFIX: &str = "...[truncated]";
 
 macro_rules! extract_attr {
     ($span:expr, $key:expr) => {
@@ -165,15 +165,40 @@ impl TaskHistoryExporter {
         min_sql_duration_ms.is_none_or(|min| span.execution_duration_ms >= min)
     }
 
-    fn process_output(&self, output: Arc<str>, force_capture: bool) -> Arc<str> {
+    /// The output stored for `task`: a captured plan whole, otherwise as `captured_output` says.
+    /// Under `truncated`, the output of a task outside `captured_context` is cut to
+    /// [`TRUNCATED_TASK_HISTORY_CONTEXT_CHARS`]; `captured_context` shapes the output of the other
+    /// tasks.
+    fn process_output(
+        captured_output: &TaskHistoryCapturedOutput,
+        task: &str,
+        output: Arc<str>,
+        force_capture: bool,
+    ) -> Arc<str> {
         if force_capture {
             return output;
         }
 
-        match self.captured_output {
+        match captured_output {
             TaskHistoryCapturedOutput::None => "".into(),
-            TaskHistoryCapturedOutput::Truncated => output,
+            TaskHistoryCapturedOutput::Truncated if Self::is_context_task(task) => output,
+            TaskHistoryCapturedOutput::Truncated => Self::truncate_context_payload(output),
         }
+    }
+
+    /// The message of the span's first `ERROR` event, cut to
+    /// [`TRUNCATED_TASK_HISTORY_CONTEXT_CHARS`]: an error can quote a value the task computed, so
+    /// a short query could otherwise store an error of any size.
+    fn error_message(events: &[opentelemetry::trace::Event]) -> Option<Arc<str>> {
+        events
+            .iter()
+            .find(|event| {
+                event
+                    .attributes
+                    .iter()
+                    .any(|kv| kv.key.as_str() == "level" && kv.value.as_str() == "ERROR")
+            })
+            .map(|event| Self::truncate_context_payload(event.name.clone().into()))
     }
 
     /// Whether `task`'s `input` and `captured_output` can carry user or model
@@ -414,16 +439,7 @@ impl TaskHistoryExporter {
         let execution_duration_ms = end_time
             .duration_since(start_time)
             .map_or(0.0, |duration| duration.as_secs_f64() * 1000.0);
-        let error_message: Option<Arc<str>> = span
-            .events
-            .iter()
-            .position(|event| {
-                event
-                    .attributes
-                    .iter()
-                    .any(|kv| kv.key.as_str() == "level" && kv.value.as_str() == "ERROR")
-            })
-            .map(|idx| span.events[idx].name.clone().into());
+        let error_message = Self::error_message(&span.events);
         let mut labels: HashMap<Arc<str>, Arc<str>> = span
             .attributes
             .iter()
@@ -463,7 +479,9 @@ impl TaskHistoryExporter {
         }
 
         let captured_output: Option<Arc<str>> = extract_attr!(span, "captured_output")
-            .map(|output| self.process_output(output, plan_capture))
+            .map(|output| {
+                Self::process_output(&self.captured_output, task.as_ref(), output, plan_capture)
+            })
             .map(|output| {
                 Self::process_context_payload(&self.captured_context, task.as_ref(), output)
             });
@@ -614,8 +632,65 @@ mod tests {
         REDACTED_TASK_HISTORY_VALUE, TRUNCATED_TASK_HISTORY_CONTEXT_CHARS,
         TRUNCATED_TASK_HISTORY_CONTEXT_SUFFIX, TaskHistoryExporter,
     };
-    use spicepod::component::runtime::TaskHistoryCapturedContext;
+    use spicepod::component::runtime::{TaskHistoryCapturedContext, TaskHistoryCapturedOutput};
     use std::sync::Arc;
+
+    #[test]
+    fn truncated_output_is_cut_outside_captured_context() {
+        let long: Arc<str> = "x".repeat(2 * TRUNCATED_TASK_HISTORY_CONTEXT_CHARS).into();
+        let output = |task: &str, force_capture: bool| {
+            TaskHistoryExporter::process_output(
+                &TaskHistoryCapturedOutput::Truncated,
+                task,
+                Arc::clone(&long),
+                force_capture,
+            )
+        };
+
+        assert_eq!(
+            output("sql_query", false),
+            Arc::<str>::from(format!(
+                "{}{TRUNCATED_TASK_HISTORY_CONTEXT_SUFFIX}",
+                &long[..TRUNCATED_TASK_HISTORY_CONTEXT_CHARS]
+            ))
+        );
+        assert_eq!(output("sql_query", true), long, "a captured plan is kept");
+        assert_eq!(
+            output("ai_chat", false),
+            long,
+            "`captured_context` shapes the output of a context task"
+        );
+    }
+
+    #[test]
+    fn error_messages_are_cut_to_the_context_length() {
+        use opentelemetry::{KeyValue, trace::Event};
+
+        let error_event = |message: String| {
+            vec![Event::new(
+                message,
+                std::time::SystemTime::UNIX_EPOCH,
+                vec![KeyValue::new("level", "ERROR")],
+                0,
+            )]
+        };
+
+        // An error that quotes a long computed value.
+        let quoted = "x".repeat(10 * TRUNCATED_TASK_HISTORY_CONTEXT_CHARS);
+        assert_eq!(
+            TaskHistoryExporter::error_message(&error_event(format!(
+                "Cannot cast string '{quoted}' to value of Int32 type"
+            ))),
+            Some(Arc::<str>::from(format!(
+                "Cannot cast string '{}{TRUNCATED_TASK_HISTORY_CONTEXT_SUFFIX}",
+                &quoted[..TRUNCATED_TASK_HISTORY_CONTEXT_CHARS - "Cannot cast string '".len()]
+            )))
+        );
+        assert_eq!(
+            TaskHistoryExporter::error_message(&error_event("table not found".to_string())),
+            Some(Arc::<str>::from("table not found"))
+        );
+    }
 
     #[test]
     fn process_context_payload_truncates_context_by_default() {
