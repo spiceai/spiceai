@@ -35906,12 +35906,24 @@ impl CayenneTableProvider {
         !self.pk_deletion_strategy.position_cache().load().is_empty()
     }
 
+    /// The highest delete sequence of the tombstones this table loaded at open,
+    /// while one of them may still be held (see [`super::deletion_yield`]).
+    fn tombstones_from_open_through(&self) -> Option<i64> {
+        self.context.tombstones_from_open_through()
+    }
+
+    /// Rows this table's rewrites removed that its next reclaim counts.
+    #[cfg(test)]
+    fn rows_removed_before_reclaim(&self) -> u64 {
+        self.context.rows_removed_before_reclaim()
+    }
+
     /// Whether the deletion index may still hold a tombstone loaded at open, whose
     /// rows a rewrite before the process started may have removed uncounted (see
     /// [`super::deletion_yield`]). Read before a reclaim takes tombstones out.
     /// Once none is held, none returns, so the walk stops.
     fn holds_tombstones_from_open(&self) -> bool {
-        let Some(through) = self.context.tombstones_from_open_through() else {
+        let Some(through) = self.tombstones_from_open_through() else {
             return false;
         };
         if self
@@ -69546,14 +69558,38 @@ mod tests {
         seqs: &[i64],
         vortex_config: VortexConfig,
     ) -> (CayenneTableProvider, TempDir, Vec<String>) {
+        build_seq_prefix_fixture_on_context(table_name, runtime_env, seqs, vortex_config, None)
+            .await
+    }
+
+    /// Like [`build_seq_prefix_fixture_with_config`], opened on `context` when
+    /// one is given, as sibling partitions share their parent's context.
+    async fn build_seq_prefix_fixture_on_context(
+        table_name: &str,
+        runtime_env: Arc<RuntimeEnv>,
+        seqs: &[i64],
+        vortex_config: VortexConfig,
+        context: Option<Arc<CayenneContext>>,
+    ) -> (CayenneTableProvider, TempDir, Vec<String>) {
         use arrow::datatypes::{DataType, Field, Schema};
-        let (provider, _catalog, tmp) =
-            create_cdc_upsert_table_with_vortex_config(table_name, runtime_env, vortex_config)
-                .await;
         let schema = Arc::new(Schema::new(vec![
             Field::new("id", DataType::Int64, false),
             Field::new("value", DataType::Int64, false),
         ]));
+        let (provider, _catalog, tmp) = create_cdc_table_with_schema_on_context(
+            table_name,
+            runtime_env,
+            Arc::clone(&schema),
+            vec!["id".to_string()],
+            vortex_config,
+            OnConflict::Upsert(
+                datafusion_table_providers::util::column_reference::ColumnReference::new(vec![
+                    "id".to_string(),
+                ]),
+            ),
+            context,
+        )
+        .await;
 
         // Hold the compaction lock across the WHOLE fixture (inserts → pin) so the
         // async write-driven lanes can never corrupt the synthetic state. Each CDC
@@ -69949,6 +69985,244 @@ mod tests {
             .expect("reopen");
         assert_eq!(scan_sorted_ids(&reopened).await, vec![1, 2]);
         assert_eq!(reopened.context.tombstones_from_open_through(), held);
+    }
+
+    /// Sibling partitions share one context but each has its own deletion index,
+    /// so the rows one table's subset merge removed count toward that table's
+    /// next bake, not toward a sibling's bake that runs in between.
+    #[tokio::test]
+    async fn a_sibling_bake_does_not_count_the_rows_another_tables_merge_removed() {
+        let ctx = SessionContext::new();
+        let config = VortexConfig {
+            inline_max_rows: 0,
+            deletion_mode: crate::metadata::DeletionMode::Key,
+            // Arm the protected tier for the explicit subset merge below.
+            compaction_trigger_protected_snapshots: 2,
+            compaction_background_interval_ms: 3_600_000,
+            ..VortexConfig::default()
+        };
+        let (merged, _merged_tmp, _merged_ids) = build_seq_prefix_fixture_with_config(
+            "sibling_yield_merged",
+            ctx.runtime_env(),
+            &[10, 20, 30, 40, 50],
+            config.clone(),
+        )
+        .await;
+        let (sibling, _sibling_tmp, _sibling_ids) = build_seq_prefix_fixture_on_context(
+            "sibling_yield_futile",
+            ctx.runtime_env(),
+            &[10, 20, 30, 40, 50],
+            config,
+            Some(Arc::clone(&merged.context)),
+        )
+        .await;
+        let configured = merged.context.bake_deletion_index_trigger();
+
+        install_int64_deletes(&merged, &[(0, 15)]);
+        assert!(
+            merged
+                .compact_protected_snapshots_subset(2)
+                .await
+                .expect("subset merge should not error"),
+            "the two oldest snapshots must merge"
+        );
+
+        // The sibling's tombstones hide none of its rows.
+        install_int64_deletes(&sibling, &[(1_000, 15), (1_001, 15), (1_002, 15)]);
+        assert!(
+            sibling
+                .bake_seq_prefix_protected_snapshots()
+                .await
+                .expect("bake should not error"),
+            "the sibling's older prefix must bake"
+        );
+        assert_eq!(
+            sibling.context.effective_bake_deletion_index_trigger(),
+            configured * usize::try_from(super::super::deletion_yield::MAX_BACKOFF).expect("small"),
+            "a bake whose tombstones hid no row backs off fully"
+        );
+
+        assert!(
+            merged
+                .bake_seq_prefix_protected_snapshots()
+                .await
+                .expect("bake should not error"),
+            "the merged prefix must bake"
+        );
+        assert_eq!(
+            collect_id_value_pairs(&ctx, &merged, "sibling_yield_merged").await,
+            vec![(1, 10), (2, 20), (3, 30), (4, 40)],
+        );
+        assert_eq!(
+            merged.context.effective_bake_deletion_index_trigger(),
+            configured,
+            "the merge's removed row counts toward its own table's bake"
+        );
+    }
+
+    /// Opening a sibling partition on a table's context leaves that table's
+    /// tombstones from open tracked: each table loaded its own deletion index.
+    #[tokio::test]
+    async fn an_empty_sibling_opened_on_the_context_keeps_a_tables_tombstones_from_open() {
+        let ctx = SessionContext::new();
+        let runtime_env = ctx.runtime_env();
+        let config = VortexConfig {
+            inline_max_rows: 0,
+            deletion_mode: crate::metadata::DeletionMode::Key,
+            compaction_background_interval_ms: 0,
+            ..VortexConfig::default()
+        };
+        let (provider, catalog, _tmp) = create_cdc_upsert_table_with_vortex_config(
+            "yield_open_sibling",
+            Arc::clone(&runtime_env),
+            config.clone(),
+        )
+        .await;
+        let schema = Arc::clone(&provider.table_metadata.schema);
+        insert_batch(
+            &provider,
+            id_value_batch(Arc::clone(&schema), &[1, 2], &[10, 20]),
+        )
+        .await;
+        insert_batch(&provider, id_value_batch(Arc::clone(&schema), &[1], &[11])).await;
+        let held = provider.pk_deletion_snapshot().max_sequence_number();
+        assert!(held.is_some(), "precondition: the upsert left a tombstone");
+        drop(provider);
+
+        let reopened = CayenneTableProviderBuilder::new(catalog, Arc::clone(&runtime_env))
+            .open("yield_open_sibling")
+            .await
+            .expect("reopen");
+        assert_eq!(reopened.tombstones_from_open_through(), held);
+
+        let (sibling, _sibling_catalog, _sibling_tmp) = create_cdc_table_with_schema_on_context(
+            "yield_open_sibling_empty",
+            runtime_env,
+            schema,
+            vec!["id".to_string()],
+            config,
+            OnConflict::Upsert(
+                datafusion_table_providers::util::column_reference::ColumnReference::new(vec![
+                    "id".to_string(),
+                ]),
+            ),
+            Some(Arc::clone(&reopened.context)),
+        )
+        .await;
+        assert_eq!(sibling.tombstones_from_open_through(), None);
+        assert_eq!(
+            reopened.tombstones_from_open_through(),
+            held,
+            "an empty sibling's open must not clear this table's tombstones from open"
+        );
+    }
+
+    /// A subset merge whose output an overwrite discarded removed no row from the
+    /// table, so it carries none to the next reclaim.
+    #[tokio::test]
+    async fn a_subset_merge_discarded_by_an_overwrite_carries_no_rows() {
+        let ctx = SessionContext::new();
+        let (provider, _tmp, _ids) = build_seq_prefix_fixture_with_config(
+            "subset_discarded_yield",
+            ctx.runtime_env(),
+            &[10, 20, 30, 40, 50],
+            VortexConfig {
+                inline_max_rows: 0,
+                deletion_mode: crate::metadata::DeletionMode::Key,
+                // Arm the protected tier for the explicit subset merge below.
+                compaction_trigger_protected_snapshots: 2,
+                compaction_background_interval_ms: 3_600_000,
+                ..VortexConfig::default()
+            },
+        )
+        .await;
+        // The merge's inputs hold the row this tombstone hides.
+        install_int64_deletes(&provider, &[(0, 15)]);
+
+        // An overwrite publishes between the merge's catalog commit and its
+        // in-memory publish, as in
+        // `subset_compaction_discards_output_when_snapshot_replaced_mid_pass`.
+        let overwrite_snapshot_id = uuid::Uuid::now_v7().to_string();
+        std::fs::create_dir_all(provider.snapshot_dir_path_for(&overwrite_snapshot_id))
+            .expect("create empty overwrite snapshot dir");
+        let hook_fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        {
+            let provider_in_hook = provider.clone_for_write();
+            let overwrite_id = overwrite_snapshot_id.clone();
+            let fired = Arc::clone(&hook_fired);
+            *provider.test_pre_publish_hook.lock() = Some(Box::new(move || {
+                Box::pin(async move {
+                    provider_in_hook
+                        .publish_overwrite_snapshot(&overwrite_id, None, &HashMap::new())
+                        .await
+                        .expect("mid-pass overwrite publish");
+                    fired.store(true, Ordering::SeqCst);
+                })
+            }));
+        }
+
+        let merged = provider
+            .compact_protected_snapshots_subset(2)
+            .await
+            .expect("subset pass must not error when the guard fires");
+        assert!(
+            hook_fired.load(Ordering::SeqCst),
+            "the pass must reach the post-commit window"
+        );
+        assert!(!merged, "the overwrite discards the merge");
+        assert_eq!(
+            provider.rows_removed_before_reclaim(),
+            0,
+            "a discarded merge removed no row a reclaim could count"
+        );
+    }
+
+    /// A bake drops tombstones from the in-memory index while their deletion
+    /// vectors stay in the catalog, so a reload of the index brings them back.
+    /// The rows they hid were already removed, so the table tracks them as it
+    /// tracks the tombstones it opened with, and the reclaim that takes them out
+    /// again records no yield.
+    #[tokio::test]
+    async fn a_reload_tracks_the_pruned_tombstones_it_brings_back() {
+        let ctx = SessionContext::new();
+        let (provider, _catalog, _tmp) = create_cdc_upsert_table_with_vortex_config(
+            "yield_reload_tombstones",
+            ctx.runtime_env(),
+            VortexConfig {
+                inline_max_rows: 0,
+                deletion_mode: crate::metadata::DeletionMode::Key,
+                compaction_background_interval_ms: 0,
+                ..VortexConfig::default()
+            },
+        )
+        .await;
+        let schema = Arc::clone(&provider.table_metadata.schema);
+        insert_batch(
+            &provider,
+            id_value_batch(Arc::clone(&schema), &[1, 2], &[10, 20]),
+        )
+        .await;
+        insert_batch(&provider, id_value_batch(schema, &[1], &[11])).await;
+        let held = provider.pk_deletion_snapshot().max_sequence_number();
+        assert!(held.is_some(), "precondition: the upsert left a tombstone");
+        assert_eq!(
+            provider.tombstones_from_open_through(),
+            None,
+            "opened empty"
+        );
+
+        provider.prune_deletion_index_at_or_below(held.expect("checked above"));
+        assert_eq!(provider.pk_deletion_snapshot().delete_len(), 0);
+        provider
+            .refresh_deletion_cache()
+            .await
+            .expect("reload the deletion index");
+        assert_eq!(
+            provider.pk_deletion_snapshot().max_sequence_number(),
+            held,
+            "precondition: the reload brought the pruned tombstone back"
+        );
+        assert_eq!(provider.tombstones_from_open_through(), held);
     }
 
     /// A reclaim on an `auto` table still on position deletes, whose tombstones
@@ -74237,6 +74511,29 @@ mod tests {
         vortex_config: VortexConfig,
         on_conflict: OnConflict,
     ) -> (CayenneTableProvider, Arc<dyn MetadataCatalog>, TempDir) {
+        create_cdc_table_with_schema_on_context(
+            table_name,
+            runtime_env,
+            schema,
+            primary_key,
+            vortex_config,
+            on_conflict,
+            None,
+        )
+        .await
+    }
+
+    /// Like [`create_cdc_table_with_schema`], opened on `context` when one is
+    /// given.
+    async fn create_cdc_table_with_schema_on_context(
+        table_name: &str,
+        runtime_env: Arc<RuntimeEnv>,
+        schema: SchemaRef,
+        primary_key: Vec<String>,
+        vortex_config: VortexConfig,
+        on_conflict: OnConflict,
+        context: Option<Arc<CayenneContext>>,
+    ) -> (CayenneTableProvider, Arc<dyn MetadataCatalog>, TempDir) {
         let temp_dir = tempfile::tempdir().expect("temp dir");
         let metadata_dir = format!("{}/metadata", temp_dir.path().to_str().expect("str path"));
         let data_dir = format!("{}/data", temp_dir.path().to_str().expect("str path"));
@@ -74257,10 +74554,11 @@ mod tests {
             vortex_config,
         };
 
-        let provider = CayenneTableProviderBuilder::new(Arc::clone(&catalog), runtime_env)
-            .create(options)
-            .await
-            .expect("table created");
+        let mut builder = CayenneTableProviderBuilder::new(Arc::clone(&catalog), runtime_env);
+        if let Some(context) = context {
+            builder = builder.with_context(context);
+        }
+        let provider = builder.create(options).await.expect("table created");
         (provider, catalog, temp_dir)
     }
 

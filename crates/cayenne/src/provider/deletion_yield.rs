@@ -158,6 +158,12 @@ impl DeletionIndexYield {
         }
     }
 
+    /// Rows carried to the next reclaim.
+    #[cfg(test)]
+    pub(crate) fn rows_removed_before_reclaim(&self) -> u64 {
+        self.rows_removed_before_reclaim.load(Ordering::Relaxed)
+    }
+
     /// Rows removed per thousand tombstones by the last reclaim that measured any.
     #[must_use]
     pub(crate) fn rows_per_thousand(&self) -> u32 {

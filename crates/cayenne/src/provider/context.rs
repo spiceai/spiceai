@@ -801,6 +801,12 @@ impl CayenneContext {
         self.deletion_index_yield.forget_tombstones_from_open();
     }
 
+    /// Rows carried to the next reclaim.
+    #[cfg(test)]
+    pub(crate) fn rows_removed_before_reclaim(&self) -> u64 {
+        self.deletion_index_yield.rows_removed_before_reclaim()
+    }
+
     /// Apply-back-pressure gate for the seq-prefix bake: `true` when the CDC
     /// apply is at or over capacity, so the background bake — whose merge
     /// (re-encode survivors + publish) competes with the apply for the shared
