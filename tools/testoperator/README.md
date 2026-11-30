@@ -37,6 +37,22 @@ testoperator script --jobs 4 --spiced target/release/spiced test/spicescript
 It exits 0 when every check passes, 1 when a check fails, and 2 when the run can't
 finish (a script that doesn't parse, a source that doesn't start).
 
+## Object store behind S3 latency (`testoperator object-store`)
+
+`testoperator object-store` starts the `rustfs` store a script's `kind: rustfs` source runs, behind the same `latency:` proxy (`--latency s3-standard` delays GET and HEAD by 10-30 ms and every other method by 40-80 ms; `--latency 20ms` delays every response), creates a bucket (`--bucket`, default `benchmarks`), prints the `S3_ENDPOINT`, `S3_KEY`, `S3_SECRET` and `S3_SESSION_TOKEN` exports a spicepod's `${secrets:S3_*}` read (and writes them to `--env-file`), and serves until Ctrl-C, which removes its containers. It lets a benchmark keep `runtime.state` behind S3 Standard's request latency on one Mac. For example, CH-benCH SF1 on three arms, with a PostgreSQL started as `.github/actions/setup-chbench-postgres` does and `CHBENCH_PG_HOST` pointing at it (an address `spiced` can resolve: on OrbStack, the container's IP rather than its `*.orb.local` name):
+
+```bash
+testoperator object-store --latency s3-standard --env-file /tmp/s3.env &  # the S3 arm's store
+htap() { testoperator run htap -s spiced -p "test/spicepods/chbench/accelerated/$1.yaml" \
+  --source-type postgres --query-set chbench --scale-factor 1 --rate 9250 --duration 600 \
+  --ready-wait 600 --metrics-dump "$1-metrics.json" --summary-out "$1-summary.md"; }
+htap 'postgres-cayenne[file]-adaptive'          # flag off (SQLite metastore)
+htap 'postgres-cayenne[file]-adaptive-vnext'    # flag on, state in .spice/data
+(source /tmp/s3.env && GITHUB_RUN_ID=local-1 htap 'postgres-cayenne[file]-adaptive-vnext-s3')
+```
+
+Each run prints tpmC, QPH, each query's latency percentiles, replication lag and freshness, and its gates, and writes them to `--summary-out`; `--metrics-dump` keeps the series, including `spiced`'s `/metrics`.
+
 ## Common Options
 
 - `-p, --spicepod-path <SPICEPOD_PATH>`: Path to the `spicepod.yaml` file.
