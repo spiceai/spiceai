@@ -149,7 +149,7 @@ Internal constants, not head fields and not user settings:
 | S | Staleness bound for a head confirmation | Per dataset, from its freshness need |
 | T_O | Age limit for uncommitted uploads | About a day |
 | Margin | Allowance in the writer's age check for one-second timestamps and skew between the store's servers | Set in step 1 |
-| Evidence horizon | Retention of attempt ids in checkpoint roots, measured as the head's store time | T_O |
+| Evidence horizon | Retention of attempt ids in checkpoint roots, measured on the store time of the batch each checkpoint ends at | T_O |
 
 The budgets must satisfy R ≤ B and H ≥ B + R + M; otherwise the record that makes
 a batch final may not fit beside it. H ≥ B + R is not enough, because the head's
@@ -188,8 +188,9 @@ version and the rest re-read and retry, so a dataset completes about one head
 replacement per round trip.
 
 **Local directories: each durable write does its own full flush.** A local
-directory is the local and on-prem path. Its state survives a process crash or
-kill; whether it survives a power loss is an [open decision](#open-decisions).
+directory is the local and on-prem path, for development, testing and getting
+started. Its state survives a process crash or kill, with no promise for an OS
+crash or a power loss.
 A local create or CAS syncs its
 staged file, links or renames it into place, then syncs the directory, both with
 `sync_all`, which Rust's standard library implements with `F_FULLFSYNC` on
@@ -312,8 +313,11 @@ attempt, while a **new attempt** has a fresh id and may carry re-planned bytes.
   unresolved*: it is never retried, as a database reports a connection dropped
   during `COMMIT`. Nothing is lost: it was never acknowledged, and a CDC position
   commits with its data, so a new owner resumes from the head and the source
-  re-delivers the rest. The horizon is T_O, measured on the head's store time,
-  and checkpoint roots drop older attempt ids, which bounds their size. Any
+  re-delivers the rest. The horizon is T_O, measured on the store time of the
+  batch a checkpoint ends at, and checkpoint roots drop older attempt ids, which
+  bounds their size. That batch is immutable, so a checkpoint's bytes are a
+  function of the log: a writer that stages a checkpoint again, after one that
+  landed without being recorded, finds an equal object. Any
   horizon is safe, because past it resolution reports unresolved, never
   rejected. T_O covers every retry that references an upload, since the age
   check refuses older uploads.
@@ -1194,12 +1198,12 @@ makes statistics part of the data they describe.
 
 | | Today (Cayenne) | Target | Why |
 |---|---|---|---|
-| **Who writes per-file statistics, and when** | A scan, on a cache miss: it reads the footer, and a background task saves a statistics row for the next process | The writer, in the `AddFiles` or `ReplaceFiles` record that adds the file, from the footer it has just written | Readers write nothing (decision 1.10). In an object-native metastore a reader's save would be an object upload and a log commit; with the writer recording statistics, a reader needs only read access and makes no commit that competes with ingest |
-| **What they describe** | The file with the position deletes known at that moment folded in | The file as written, with no deletes applied | A file never changes, so its statistics never go stale. Today a later process reuses a row that misses newer deletes |
-| **Where they live** | A separate statistics row keyed by (table, snapshot, path), apart from the file's manifest row (`cayenne_snapshot_file_statistics`) | Part of the file's entry, inline in the checkpoint pages of live files, so planning reads no footer | Planning needs statistics before it opens any file, and a footer read is one ranged GET per file whose cache does not survive a restart. One record and one lifecycle; with [flat files](#placement-and-the-data-path) the entry keeps its key across compactions, so nothing is recomputed |
-| **How a scan applies position deletes** | From a live in-memory cache, and the saved per-file row already has them folded in | From the scan's own captured snapshot: each file's row count is lowered by its position deletes, its bounds become inexact and its sum is dropped | A compaction that commits between a scan's capture and its plan cannot change that scan's answer |
+| **Who writes per-file statistics, and when** | Object-native metastore: the writer, in the `AddFiles` record that adds the file, from the footer it has just written; a scan writes none. SQLite metastore: a scan, on a cache miss: it reads the footer, and a background task saves a statistics row for the next process | The writer, in the `AddFiles` record that adds the file, from the footer it has just written; a replacement is `RemoveFiles` and `AddFiles`, which carries the new file's | Readers write nothing (decision 1.10). In an object-native metastore a reader's save would be an object upload and a log commit; with the writer recording statistics, a reader needs only read access and makes no commit that competes with ingest |
+| **What they describe** | Object-native metastore: the file as written, with no deletes applied. SQLite metastore: the file with the position deletes known at that moment folded in | The file as written, with no deletes applied | A file never changes, so its statistics never go stale. Today a later process reuses a row that misses newer deletes |
+| **Where they live** | Object-native metastore: part of the file's entry (`FileEntry.stats`), so they ride the checkpoint with it. SQLite metastore: a separate statistics row keyed by (table, snapshot, path), apart from the file's manifest row (`cayenne_snapshot_file_statistics`) | Part of the file's entry, inline in the checkpoint pages of live files, so planning reads no footer | Planning needs statistics before it opens any file, and a footer read is one ranged GET per file whose cache does not survive a restart. One record and one lifecycle; with [flat files](#placement-and-the-data-path) the entry keeps its key across compactions, so nothing is recomputed |
+| **How a scan applies position deletes** | From a live in-memory cache: the object-native metastore's recorded statistics are adjusted for them as a footer read is, and the SQLite metastore's saved row already has them folded in | From the scan's own captured snapshot: each file's row count is lowered by its position deletes, its bounds become inexact and its sum is dropped | A compaction that commits between a scan's capture and its plan cannot change that scan's answer |
 | **How a scan applies key deletes** | Per-file statistics are not changed; the delete filter above the scan marks its output inexact and subtracts an estimate from the table's row count | The same, from the scan's own captured snapshot | A key delete hides rows by key, not by position, so no per-file count can know which rows it hides |
-| **When they leave** | By a prune that keeps only the current snapshot's rows, run after a listing refresh or a partial compaction, separately from the files' removal | Only with the file's entry, in the `ForgetRetired` record that forgets the file; there is no separate statistics action | One rule for a file and everything about it, and no late write can bring back a forgotten file's statistics |
+| **When they leave** | Object-native metastore: with the file's entry; they record the schema they are laid out as, and a scan of another schema reads the footer instead. SQLite metastore: by a prune that keeps only the current snapshot's rows, run after a listing refresh or a partial compaction, separately from the files' removal | Only with the file's entry, in the `ForgetRetired` record that forgets the file; there is no separate statistics action | One rule for a file and everything about it, and no late write can bring back a forgotten file's statistics |
 | **Table statistics** | One row per table (`cayenne_table_statistics`): a statistics blob, the row count, NDV sketches and an exact flag that the writer sets when it saves them; nothing records which state they describe | `SetTableStats{ref, as_of}`; `apply` drops "exact" on any later data-changing record, and each checkpoint stores that; a replaced object is deleted T later, and has a fresh name like every object | Exactness is tied to the commit it describes, so an exact count cannot outlive the data it counted |
 
 **What stays.**
@@ -1453,11 +1457,22 @@ the writer's process.
   fenced or discarded its write, or a deletion vector whose write failed. It
   never becomes visible.
 - The orphan sweep lists the dataset's data path, the only listing of a
-  dataset's data in normal operation. It deletes an object only when no
-  committed manifest row or deletion names it, no write of this process holds
-  it in the writer's record, it is not a retired file waiting out T (the
-  retired set is read before the listing and again before the deletes), and it
-  is older than one hour on the store's clock.
+  dataset's data in normal operation. It judges an object an orphan only when
+  no committed manifest row or deletion names it, no write of this process
+  holds it in the writer's record, it is not a retired file waiting out T (the
+  retired set is read before the listing and again before it acts), and it is
+  older than one hour on the store's clock.
+- **It retires; it does not delete.** The sweep commits one `RetireFiles`
+  record naming its orphans, through the dataset's log, and the retirement
+  sweep deletes them after T like any retired file. The judgment comes from
+  the process's view of the dataset. A writer that another instance has taken
+  over from, and that has not learned it yet, has a view that predates the new
+  writer's commits, so the judgment alone can name a file the new writer
+  committed. The record is what licenses acting on the judgment: its
+  publication is conditional on the lease generation, so that writer is
+  refused, retires nothing, and learns it was fenced. A record that would
+  name a file live at the head leaves it out. No delete of an orphan therefore
+  depends on lease timing or on any machine's clock.
 - **Every key is classified by file.** A data file or deletion vector anywhere
   under the data path is a candidate, flat or under a folder from an earlier
   build. `_lookup_index/` is not, because the lookup index reclaims its own
@@ -1470,11 +1485,14 @@ the writer's process.
   newer than the last head and wait for the next commit's sweep, which delays
   them and leaks nothing. So no clock object and no empty commit are needed.
 - **No writer age check.** Decision 1.10's writer refuses an upload older than
-  T_O so that GC cannot delete it under a later commit. Here only the lease
-  holder sweeps, its record holds every key it has not committed, and the
+  T_O so that GC cannot delete it under a later commit. Here only a sweep
+  whose `RetireFiles` record commits under the current lease retires anything,
+  the lease holder's record holds every key it has not committed, and the
   lease fences every other writer's commit, so no commit can name a file the
-  sweep deletes. The model checks this with the record and the lease alone
-  (`data-files-intent`), and the floor is a backstop.
+  sweep retires. The model checks this with the record and the lease alone
+  (`data-files-intent`; with a fenced writer that keeps sweeping from its stale
+  view, `data-files-retire`, and the control
+  `data-files-retire-orphan-deletes-directly`), and the floor is a backstop.
 - **Unfinished multipart uploads are not aborted.** A listing does not show
   them, they cost storage, and S3 Express directory buckets have no lifecycle
   rule that would remove them; aborting them is tracked in
@@ -1910,8 +1928,7 @@ way, is Milestone 1 ([Garbage collection](#garbage-collection)).
   proposed.
 - **Tests use an in-memory store** for most suites, so their speed does not
   depend on fsync and no durability setting ships. Local directories are
-  tested for process kill and restart; a power-loss test belongs to the
-  flush-tier [open decision](#open-decisions).
+  tested for process kill and restart; power loss is not promised.
 - **Status** lines come from the prototype's own notes, not from runs in this
   document.
 
@@ -2016,8 +2033,8 @@ import, and the remaining sources' positions are step 5.
   commit); `accelerators/accelerator-cayenne/src/change_sink.rs`
   (caching writes).
 - **Exit:** commits per second and CDC freshness at P99 and P99.9 against the
-  per-call baseline, interleaved, on Linux and macOS; a power-loss test on a local
-  directory; a keyless source never duplicating rows across a crash. A local
+  per-call baseline, interleaved, on Linux and macOS; a keyless source never
+  duplicating rows across a crash. A local
   speed comparison with the SQLite metastore runs SQLite at `synchronous = FULL`,
   or states that today's `synchronous = NORMAL` does not survive power loss.
 
@@ -2126,6 +2143,20 @@ committed file sets, CDC, and the data-file lifecycle.
   - *replay after takeover:* PostgreSQL resumes from the committed position;
     SQS redelivers undeleted messages, so the new holder skips files the log
     already records.
+- **PostgreSQL consumer identity and rollback:** an object-native dataset's
+  generated slot is named for the dataset and the identity recorded in its state
+  location. Instances sharing that location share the slot; another location
+  has its own consumer. The SQLite copy retained for rollback keeps its
+  instance-scoped default slot.
+  Acknowledging the object-native copy therefore does not advance the SQLite
+  copy's default slot. An explicitly configured slot keeps its configured name
+  across upgrades: if its acknowledged position exceeds the durable position in
+  the copy being opened, that copy rebuilds from the source before resuming.
+  Separate slots can retain WAL independently while either copy is stopped;
+  the upgrade does not drop the rollback copy's slot.
+  The engine check is `test/spicescript/cayenne-vnext-rollback.yaml`: both slot
+  policies against both release lines, with source row oracles, slot identities
+  and positions, and a rebuild required only for the explicitly shared slot.
 - **Prerequisites:** data placement (step 6). Until then data files are on the
   writer's local disk, so a standby could neither read them nor take over
   (model: `standby-local-files`).
@@ -2215,7 +2246,6 @@ The direction document links here; this is the one list.
 | Log-object reclamation: deleting batches, checkpoints and objects below the checkpoint, and whether sealed rows move from inline records to data files (about 11 MB of log per minute at 2,000 rows/s inline, against 2.2 MB with a 7× slower reopen as files) | Log bytes per minute under CDC ([#16132](https://github.com/spiceai/spiceai/issues/16132)); the deletion is [#15995](https://github.com/spiceai/spiceai/issues/15995) | Step 8 |
 | The retention T for data files and deletion vectors (about an hour, as for log objects, or shorter) | Retained bytes per hour at T on a full-refresh and a CDC workload, against query duration at P99 and P99.9 | Step 7 |
 | The orphan floor with a second process sweeping: whether one hour against the head's store time stays safe when a sweep can run outside the writer's process, or the writer's age check of decision 1.10 returns; and aging a dropped folder on a store time instead of an instance's clock | The data-files model with a second sweeping process; [#16133](https://github.com/spiceai/spiceai/issues/16133) and [#16136](https://github.com/spiceai/spiceai/issues/16136) | Step 7 |
-| Local directories: one durable local store for data and metastore, and its flush tier (today a full flush per write, `F_FULLFSYNC` on macOS; an ordered barrier on macOS is the candidate) | Write P99 and P99.9 at each tier, interleaved, and a power-loss test ([#16134](https://github.com/spiceai/spiceai/issues/16134)) | Step 8 |
 | An S3 Express directory bucket as the destination | Request cost, latency and prefix count on real S3 Express ([#16135](https://github.com/spiceai/spiceai/issues/16135)) | Step 8 |
 | Decision 3.4: shift the buffer or stamp at commit | Shift time at P99 and P99.9 against a retry, on Milestone 1's code | Gate before M3 |
 | Checkpoint delta pages | Step 5's checkpoint bytes per committed metadata byte | Step 5 |

@@ -363,7 +363,9 @@ impl PreparedOverwrite {
                 false,
                 true,
                 0,
-                self.table.reserve_live_rows_delta().published(),
+                self.table
+                    .reserve_live_rows_delta()
+                    .published(self.table.statistics_epoch()),
             );
         }
 
@@ -407,12 +409,9 @@ impl PreparedOverwrite {
 
         self.table.schedule_old_snapshot_cleanup();
 
-        // Invalidate the in-memory optimizer cache so a zero-row overwrite
-        // leaves the cache empty rather than stale; `persist_table_stats`
-        // repopulates it when the accumulator has rows. The catalog row was
-        // already cleared atomically with the snapshot pointer flip.
-        // The accumulator counts every written row, including those the position
-        // deletes hide.
+        // Record the overwrite's statistics; the flip has already cleared the
+        // cached ones. The accumulator counts every written row, including
+        // those the position deletes hide.
         let hidden: u64 = self
             .position_deletions
             .values()
@@ -1121,6 +1120,7 @@ impl CayenneTableProvider {
             fan_out: EncodeFanOut::PerCaller,
             encode_budget: write.write_policy.encode_budget,
             routing: ShardRouting::Key,
+            max_shards: write.write_policy.max_shards,
         };
         let in_flight = if self.context().is_coupled_writer() {
             1
@@ -1272,7 +1272,16 @@ impl FileStatsObserver {
 }
 
 impl vortex_datafusion::VortexWriteObserver for FileStatsObserver {
-    fn file_written(&self, _file_path: &object_store::path::Path, _size: u64) {}
+    fn file_written(
+        &self,
+        file_path: &object_store::path::Path,
+        size: u64,
+        footer: &vortex::file::Footer,
+    ) {
+        if let Some(inner) = &self.inner {
+            inner.file_written(file_path, size, footer);
+        }
+    }
 
     fn batch_written(
         &self,
