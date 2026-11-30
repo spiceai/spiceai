@@ -38,6 +38,15 @@ limitations under the License.
 //! table widens after its files stored keys. Each stored column is checked row by
 //! row against `top_level_value` of the file's own documents, and the served scan
 //! must have read stored values, so a run where no file stored any cannot pass.
+//!
+//! Keys whose values are nearly all of one JSON type also store the answer of the
+//! function reading it (`json_get_str`, `json_get_int`, `json_get_float`,
+//! `json_get_bool`). Each stored answer is checked row by row against the
+//! `datafusion-functions-json` function itself over the file's own documents; a
+//! scan of files storing a key's answer, files storing only its text, and rows
+//! storing neither must answer as the oracle does, also with the rewrite reading
+//! text columns only, and through the cold tier; and the served scan must have
+//! read stored answers.
 
 use crate::common;
 
@@ -50,10 +59,10 @@ use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use arrow::util::display::array_value_to_string;
 use cayenne::LastSmallFileCompactPath;
 use cayenne::json_shred::{
-    CayenneJsonKeyRewrite, JsonKeyColumn, JsonKeyColumnScan, JsonKeyScanTable, hidden_column_name,
-    top_level_value,
+    CayenneJsonKeyRewrite, JsonAnswer, JsonKeyColumn, JsonKeyColumnScan, JsonKeyScanTable,
+    hidden_answer_column_name, hidden_column_name, top_level_value,
 };
-use cayenne::metadata::{CdcDurability, CreateTableOptions, VortexConfig};
+use cayenne::metadata::{CdcDurability, CreateTableOptions, DeletionMode, VortexConfig};
 use cayenne::{CayenneTableProvider, CayenneTableProviderBuilder, MetadataCatalog, SlotAdvancer};
 use common::TestFixture;
 use datafusion::catalog::Session;
@@ -73,6 +82,8 @@ test_with_backends!(json_keys_over_files_and_inline_rows);
 test_with_backends!(json_keys_over_files_and_memory_tier);
 test_with_backends!(json_keys_over_a_table_widened_after_its_files);
 test_with_backends!(json_keys_stored_by_every_write_path);
+test_with_backends!(json_keys_stored_in_cold_tier_files);
+test_with_backends!(json_key_answers_stored_in_some_files_and_not_others);
 
 /// Queries over table `{t}`, each compared across the three ways it is run.
 const QUERIES: &[&str] = &[
@@ -114,6 +125,30 @@ const QUERIES: &[&str] = &[
     // A key some files store and others do not.
     "SELECT json_get_str(attributes, 'k8s.pod.name') AS pod, \
             json_get_float(attributes, 'duration') AS d, count(*) FROM {t} GROUP BY 1, 2",
+    // Each key under the functions whose answers files store, whichever its
+    // values' type: an answer stored for one function serves no other.
+    "SELECT id, json_get_int(attributes, 'url.path'), json_get_float(attributes, 'url.path'), \
+            json_get_bool(attributes, 'url.path'), json_get_str(attributes, 'http.response.status_code'), \
+            json_get_float(attributes, 'http.response.status_code'), \
+            json_get_bool(attributes, 'http.response.status_code') FROM {t}",
+    "SELECT id, json_get_int(attributes, 'duration'), json_get_str(attributes, 'duration'), \
+            json_get_str(attributes, 'flag'), json_get_int(attributes, 'flag'), \
+            json_get_str(attributes, 'k8s.pod.name'), json_get_int(attributes, 'nested'), \
+            json_get_str(attributes, 'arr') FROM {t}",
+    // An answer and the key's text in one query.
+    "SELECT json_get_int(attributes, 'http.response.status_code') AS s, \
+            json_get_json(attributes, 'http.response.status_code') AS j, \
+            json_as_text(attributes, 'http.response.status_code') AS t, count(*) FROM {t} \
+     GROUP BY 1, 2, 3",
+    // Filters on answers.
+    "SELECT id, json_get_str(attributes, 'url.path') FROM {t} \
+     WHERE json_get_int(attributes, 'http.response.status_code') = 404",
+    "SELECT count(*) FROM {t} WHERE json_get_bool(attributes, 'flag') \
+     AND json_get_float(attributes, 'duration') > 1.0",
+    "SELECT json_get_str(attributes, 'url.path') AS p, \
+            min(json_get_int(attributes, 'http.response.status_code')), \
+            max(json_get_float(attributes, 'duration')), count(*) FROM {t} \
+     WHERE json_get_str(attributes, 'url.path') IS NOT NULL GROUP BY 1",
 ];
 
 /// Queries over the JSON column a widened table gained.
@@ -157,13 +192,15 @@ impl Rng {
 
 /// `url.path` values: plain, escaped (decoded by the value functions), and a JSON
 /// `null`, last, which [`Profile::Clean`] leaves out.
-const PATHS: [&str; 7] = [
+const PATHS: [&str; 8] = [
     "\"/a\"",
     "\"/api/v1/items\"",
     "\"/api/v1/items/with/a/value/longer/than/a/view\"",
     "\"/esc\\\"aped\\\\path\"",
     "\"\\/api\\/v1\\/slashes\"",
     "\"\\u00e9t\\u00e9 \\ud83d\\ude00\"",
+    // A string `json_get_int` and `json_get_float` parse.
+    "\"12\"",
     "null",
 ];
 /// Status codes, with the spellings `json_get_int` reads and the ones it does not:
@@ -199,6 +236,27 @@ const DURATIONS: [&str; 9] = [
 ];
 /// Flags: booleans, `null`, and strings `json_get_bool` parses or does not.
 const FLAGS: [&str; 5] = ["true", "false", "null", "\"true\"", "\"no\""];
+
+/// An HTTP status code as most logs spell it: a plain integer, and about one in
+/// twelve times any of [`STATUSES`], so a file's head is nearly all integers and
+/// still holds every spelling `json_get_int` reads differently.
+fn http_status(rng: &mut Rng) -> &'static str {
+    if rng.below(12) == 0 {
+        rng.pick(&STATUSES)
+    } else {
+        rng.pick(&["200", "201", "404", "500", "503"])
+    }
+}
+
+/// A flag as most logs spell it: a boolean, and about one in twelve times any of
+/// [`FLAGS`].
+fn http_flag(rng: &mut Rng) -> &'static str {
+    if rng.below(12) == 0 {
+        rng.pick(&FLAGS)
+    } else {
+        rng.pick(&["true", "false"])
+    }
+}
 
 /// One document: usually an OTLP-like attributes object, sometimes one of the
 /// shapes the functions read differently.
@@ -261,10 +319,15 @@ fn documents(seed: u64, rows: usize) -> Vec<Option<String>> {
 #[derive(Clone, Copy, Debug)]
 enum Profile {
     /// HTTP request attributes: each of `url.path`, `http.response.status_code`,
-    /// `duration`, `flag`, `nested` and `arr` in about two rows of three.
+    /// `duration`, `flag`, `nested` and `arr` in about two rows of three, the
+    /// status codes nearly all integers and the flags nearly all booleans, so the
+    /// files store `json_get_str`, `json_get_int`, `json_get_float` and
+    /// `json_get_bool` answers.
     Http,
     /// Kubernetes attributes: `url.path`, `k8s.pod.name` and
-    /// `http.response.status_code` in every object.
+    /// `http.response.status_code` in every object, the status codes spelled
+    /// every way in [`STATUSES`], too few of them integers for a file to store
+    /// their `json_get_int` answers.
     K8s,
     /// `url.path` first in every row, and nothing else odd: no NULL, no
     /// non-object, so its stored column has no NULL.
@@ -288,9 +351,9 @@ fn logs_document(rng: &mut Rng, profile: Profile) -> Option<String> {
         _ if rng.below(7) == 0 => return document(rng),
         Profile::Http => [
             format!("\"url.path\":{ws}{}", rng.pick(&PATHS)),
-            format!("\"http.response.status_code\":{ws}{}", rng.pick(&STATUSES)),
+            format!("\"http.response.status_code\":{ws}{}", http_status(rng)),
             format!("\"duration\":{ws}{}", rng.pick(&DURATIONS)),
-            format!("\"flag\":{ws}{}", rng.pick(&FLAGS)),
+            format!("\"flag\":{ws}{}", http_flag(rng)),
             format!(
                 "\"nested\":{ws}{{\"a\":{ws}{},\"b\":{ws}\"bee\"}}",
                 rng.below(5)
@@ -373,8 +436,12 @@ fn rows(
 enum Rewrite {
     /// None: the plan as `DataFusion` optimizes it.
     Off,
-    /// The rule, with the Cayenne scan serving the key columns.
+    /// The rule, with the Cayenne scan serving the key and answer columns.
     Served,
+    /// The rule without answer columns, with the Cayenne scan serving the key
+    /// columns: each call with no path left is its value function over the key's
+    /// text column.
+    ServedText,
     /// The rule, with a table that says it serves key columns and then declines
     /// to, so the rewritten scan computes them above a plain scan: what a scan of
     /// an acceleration that is not ready does.
@@ -414,6 +481,11 @@ fn session(rewrite: Rewrite) -> TestResult<SessionContext> {
         Rewrite::Off => {}
         Rewrite::Served => {
             builder = builder.with_optimizer_rule(Arc::new(CayenneJsonKeyRewrite::new()));
+        }
+        Rewrite::ServedText => {
+            builder = builder.with_optimizer_rule(Arc::new(
+                CayenneJsonKeyRewrite::new().without_answer_columns(),
+            ));
         }
         Rewrite::Computed => {
             builder =
@@ -487,7 +559,7 @@ async fn assert_rewrite_changes_no_answer(
     reference.register_table("t", Arc::clone(&table) as Arc<dyn TableProvider>)?;
     reference.register_table("oracle", Arc::new(oracle))?;
     let mut rewritten = Vec::new();
-    for rewrite in [Rewrite::Served, Rewrite::Computed] {
+    for rewrite in [Rewrite::Served, Rewrite::ServedText, Rewrite::Computed] {
         let ctx = session(rewrite)?;
         ctx.register_table("t", Arc::clone(&table) as Arc<dyn TableProvider>)?;
         rewritten.push((rewrite, ctx));
@@ -534,25 +606,32 @@ async fn assert_rewrite_changes_no_answer(
     Ok(())
 }
 
-/// The status-by-path scan reads its two key columns and not the JSON column,
-/// whether the table serves them or they are computed above it; the plan derives
-/// them; and the answer has several non-NULL paths, so the comparison was not
-/// vacuous.
+/// The status-by-path scan reads its two answer columns (or, without answer
+/// columns, its two key columns) and not the JSON column, whether the table serves
+/// them or they are computed above it; the plan derives them; and the answer has
+/// several non-NULL paths, so the comparison was not vacuous.
 async fn assert_status_by_path_reads_keys(table: Arc<CayenneTableProvider>) -> TestResult {
     let sql = STATUS_BY_PATH.replace("{t}", "t");
+    let status_answer =
+        hidden_answer_column_name("attributes", "http.response.status_code", JsonAnswer::Int);
+    let path_answer = hidden_answer_column_name("attributes", "url.path", JsonAnswer::Str);
     let status_key = hidden_column_name("attributes", "http.response.status_code");
     let path_key = hidden_column_name("attributes", "url.path");
-    for rewrite in [Rewrite::Served, Rewrite::Computed] {
+    for rewrite in [Rewrite::Served, Rewrite::ServedText, Rewrite::Computed] {
         let ctx = session(rewrite)?;
         ctx.register_table("t", Arc::clone(&table) as Arc<dyn TableProvider>)?;
         let mut scans = rewritten_scans(&ctx, &sql).await?;
         for scan in &mut scans {
             scan.sort_unstable();
         }
+        let expected = match rewrite {
+            Rewrite::ServedText => vec![status_key.clone(), path_key.clone()],
+            _ => vec![status_answer.clone(), path_answer.clone()],
+        };
         assert_eq!(
             scans,
-            vec![vec![status_key.clone(), path_key.clone()]],
-            "{rewrite:?}: the scan must read the two key columns and nothing else"
+            vec![expected],
+            "{rewrite:?}: the scan must read the two answer (or key) columns and nothing else"
         );
         let physical = ctx.sql(&sql).await?.create_physical_plan().await?;
         let rendered = displayable(physical.as_ref()).indent(true).to_string();
@@ -566,7 +645,8 @@ async fn assert_status_by_path_reads_keys(table: Arc<CayenneTableProvider>) -> T
         );
         // With no path left, the key columns are read by the value functions, not
         // by the JSON functions parsing each value. (A scan that takes the
-        // projection spells a key column as the expression that derives it.)
+        // projection spells a key or answer column as the expression that derives
+        // it; one a file stores replaces it per file.)
         for function in ["json_get_str", "json_get_int"] {
             assert!(
                 rendered.contains(&format!("__cayenne_{function}(__cayenne_json_")),
@@ -806,22 +886,40 @@ async fn json_keys_over_a_table_widened_after_its_files(fixture: TestFixture) ->
     .await
 }
 
-/// The stored key columns of a table's Vortex files, each checked against the
-/// file's own documents.
+/// The stored key and answer columns of a table's Vortex files, each checked
+/// against the file's own documents.
 #[derive(Debug, Default)]
 struct StoredColumns {
     /// Vortex files read.
     files: usize,
     /// Per file that stores key columns: its `(JSON column, key)` pairs.
     storing: BTreeMap<String, BTreeSet<(String, String)>>,
+    /// Per file that stores answer columns: its `(JSON column, key, function)`.
+    answering: BTreeMap<String, BTreeSet<(String, String, JsonAnswer)>>,
     /// Non-NULL stored values compared.
     values: usize,
+    /// Non-NULL stored answers compared, per function.
+    answers: BTreeMap<JsonAnswer, usize>,
 }
 
 impl StoredColumns {
     /// The distinct key sets the files store.
     fn key_sets(&self) -> BTreeSet<&BTreeSet<(String, String)>> {
         self.storing.values().collect()
+    }
+
+    /// Whether `file` stores `function`'s answers for `key` of `column`.
+    fn answers(&self, file: &str, column: &str, key: &str, function: JsonAnswer) -> bool {
+        self.answering.get(file).is_some_and(|answers| {
+            answers.contains(&(column.to_string(), key.to_string(), function))
+        })
+    }
+
+    /// Whether `file` stores the text of `key` of `column`.
+    fn stores(&self, file: &str, column: &str, key: &str) -> bool {
+        self.storing
+            .get(file)
+            .is_some_and(|keys| keys.contains(&(column.to_string(), key.to_string())))
     }
 }
 
@@ -886,22 +984,79 @@ async fn read_vortex_file(path: &Path) -> TestResult<Option<RecordBatch>> {
     )?))
 }
 
-/// The JSON column and key a stored key column's name holds, read with the
-/// grammar `__cayenne_json_key:v<version>:<column length>:<column>:<key>`.
-fn stored_column_parts(name: &str) -> Option<(String, String)> {
+/// The JSON column, key and (for an answer column) function a stored column's
+/// name holds, read with the grammars
+/// `__cayenne_json_key:v<version>:<column length>:<column>:<key>` and
+/// `__cayenne_json_key:v<version>:<function>.v<version>:<column length>:<column>:<key>`.
+fn stored_column_parts(name: &str) -> Option<(String, String, Option<JsonAnswer>)> {
     let rest = name.strip_prefix("__cayenne_json_key:v")?;
     let (_version, rest) = rest.split_once(':')?;
-    let (length, rest) = rest.split_once(':')?;
+    let (segment, rest) = rest.split_once(':')?;
+    let (answer, length, rest) = if segment.bytes().all(|byte| byte.is_ascii_digit()) {
+        (None, segment, rest)
+    } else {
+        let (function, _version) = segment.split_once(".v")?;
+        let answer = JsonAnswer::ALL
+            .into_iter()
+            .find(|answer| answer.function_name() == function)?;
+        let (length, rest) = rest.split_once(':')?;
+        (Some(answer), length, rest)
+    };
     let length: usize = length.parse().ok()?;
     let column = rest.get(..length)?;
     let key = rest.get(length..)?.strip_prefix(':')?;
-    Some((column.to_string(), key.to_string()))
+    Some((column.to_string(), key.to_string(), answer))
+}
+
+/// `function(documents, key)`, the `datafusion-functions-json` function itself.
+fn original_answers(
+    function: JsonAnswer,
+    documents: &arrow::array::ArrayRef,
+    key: &str,
+) -> TestResult<arrow::array::ArrayRef> {
+    use datafusion::common::ScalarValue;
+    use datafusion::common::config::ConfigOptions;
+    use datafusion::logical_expr::{ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs};
+    use datafusion_functions_json::udfs::{
+        json_get_bool_udf, json_get_float_udf, json_get_int_udf, json_get_str_udf,
+    };
+
+    let udf = match function {
+        JsonAnswer::Str => json_get_str_udf(),
+        JsonAnswer::Int => json_get_int_udf(),
+        JsonAnswer::Float => json_get_float_udf(),
+        JsonAnswer::Bool => json_get_bool_udf(),
+    };
+    let key = ScalarValue::Utf8(Some(key.to_string()));
+    let arg_fields: Vec<arrow::datatypes::FieldRef> = vec![
+        Arc::new(Field::new("doc", documents.data_type().clone(), true)),
+        Arc::new(Field::new("key", DataType::Utf8, false)),
+    ];
+    let return_field = udf.return_field_from_args(ReturnFieldArgs {
+        arg_fields: &arg_fields,
+        scalar_arguments: &[None, Some(&key)],
+    })?;
+    Ok(udf
+        .invoke_with_args(ScalarFunctionArgs {
+            args: vec![
+                ColumnarValue::Array(Arc::clone(documents)),
+                ColumnarValue::Scalar(key),
+            ],
+            arg_fields,
+            number_rows: documents.len(),
+            return_field,
+            config_options: Arc::new(ConfigOptions::default()),
+        })?
+        .into_array(documents.len())?)
 }
 
 /// Opens every Vortex file under `dir` and requires each stored key column to
 /// hold, row by row, `top_level_value` of the file's own document under its key
-/// (NULL where it finds none), to be named for the current extraction rules, and
-/// to follow every column the file holds for the table.
+/// (NULL where it finds none), and each stored answer column to hold, row by row,
+/// its function's answer over the file's own document (the
+/// `datafusion-functions-json` function itself), in the function's result type;
+/// each named for the current rules, after every column the file holds for the
+/// table.
 async fn assert_stored_columns_exact(dir: &Path) -> TestResult<StoredColumns> {
     let mut stored = StoredColumns::default();
     for path in vortex_files(dir).await? {
@@ -915,6 +1070,7 @@ async fn assert_stored_columns_exact(dir: &Path) -> TestResult<StoredColumns> {
             .unwrap_or_default();
         let schema = batch.schema();
         let mut keys = BTreeSet::new();
+        let mut answers = BTreeSet::new();
         let mut first_stored = None;
         for (index, field) in schema.fields().iter().enumerate() {
             if !field.name().starts_with("__cayenne_json_key:") {
@@ -926,20 +1082,57 @@ async fn assert_stored_columns_exact(dir: &Path) -> TestResult<StoredColumns> {
                 continue;
             }
             first_stored.get_or_insert(index);
-            let Some((column, key)) = stored_column_parts(field.name()) else {
-                panic!("{file}: '{}' is not a stored key column name", field.name());
+            let Some((column, key, answer)) = stored_column_parts(field.name()) else {
+                panic!("{file}: '{}' is not a stored column name", field.name());
             };
-            assert_eq!(
-                field.name(),
-                &hidden_column_name(&column, &key),
-                "{file}: a stored key column is named for other extraction rules"
-            );
             let documents = arrow::compute::cast(
                 batch
                     .column_by_name(&column)
                     .unwrap_or_else(|| panic!("{file}: no JSON column '{column}'")),
                 &DataType::Utf8,
             )?;
+            if let Some(answer) = answer {
+                assert_eq!(
+                    field.name(),
+                    &hidden_answer_column_name(&column, &key, answer),
+                    "{file}: a stored answer column is named for other rules"
+                );
+                let expected = original_answers(answer, &documents, &key)?;
+                // A file reads strings back in a string type of its choosing.
+                let got = if expected.data_type() == &DataType::Utf8 {
+                    arrow::compute::cast(batch.column(index), &DataType::Utf8)?
+                } else {
+                    Arc::clone(batch.column(index))
+                };
+                assert_eq!(
+                    got.data_type(),
+                    expected.data_type(),
+                    "{file}: {} answers of key '{key}' of '{column}' are stored in another type",
+                    answer.function_name()
+                );
+                if got.as_ref() != expected.as_ref() {
+                    let documents = documents.as_string::<i32>();
+                    let row = (0..got.len())
+                        .find(|&row| got.slice(row, 1).as_ref() != expected.slice(row, 1).as_ref())
+                        .unwrap_or_default();
+                    panic!(
+                        "{file}: row {row}, {} answer of key '{key}' of '{column}' is {:?}, the function answers {:?}, document {:?}",
+                        answer.function_name(),
+                        (!got.is_null(row)).then(|| array_value_to_string(&got, row)),
+                        (!expected.is_null(row)).then(|| array_value_to_string(&expected, row)),
+                        (!documents.is_null(row)).then(|| documents.value(row))
+                    );
+                }
+                *stored.answers.entry(answer).or_default() +=
+                    expected.len() - expected.null_count();
+                answers.insert((column, key, answer));
+                continue;
+            }
+            assert_eq!(
+                field.name(),
+                &hidden_column_name(&column, &key),
+                "{file}: a stored key column is named for other extraction rules"
+            );
             let documents = documents.as_string::<i32>();
             let values = arrow::compute::cast(batch.column(index), &DataType::Utf8)?;
             let values = values.as_string::<i32>();
@@ -958,58 +1151,106 @@ async fn assert_stored_columns_exact(dir: &Path) -> TestResult<StoredColumns> {
             }
             keys.insert((column, key));
         }
+        for (column, key, answer) in &answers {
+            assert!(
+                keys.contains(&(column.clone(), key.clone())),
+                "{file}: stores {} answers of key '{key}' of '{column}' without its text",
+                answer.function_name()
+            );
+        }
         if !keys.is_empty() {
-            stored.storing.insert(file, keys);
+            stored.storing.insert(file.clone(), keys);
+        }
+        if !answers.is_empty() {
+            stored.answering.insert(file, answers);
         }
     }
     Ok(stored)
 }
 
-/// The status-by-path query read stored values only when served: both keys'
-/// from at least one file, and from every file of the table's current snapshot
-/// that stores them.
+/// The status-by-path query read stored columns only when served: from every
+/// file of the table's current snapshot, the answers of `json_get_str` for
+/// `url.path` and of `json_get_int` for `http.response.status_code` where the
+/// file stores them, and the key's text where it stores that and not the answer;
+/// without answer columns, each key's text or (where the plan pushes the value
+/// function into the scan) its answer. Some answer must have been read, so a run
+/// where no file stored one cannot pass.
 async fn assert_served_scan_reads_stored_values(
     table: &Arc<CayenneTableProvider>,
     stored: &StoredColumns,
 ) -> TestResult {
     let sql = STATUS_BY_PATH.replace("{t}", "t");
-    let both = BTreeSet::from([
-        (
-            "attributes".to_string(),
-            "http.response.status_code".to_string(),
-        ),
-        ("attributes".to_string(), "url.path".to_string()),
-    ]);
+    let queried = [
+        ("url.path", JsonAnswer::Str),
+        ("http.response.status_code", JsonAnswer::Int),
+    ];
     let current = table
         .list_snapshot_files_with_sizes(&table.current_snapshot_id())
         .await?;
-    let storing_both = current
-        .iter()
-        .filter(|(name, _)| {
-            let name = Path::new(name)
-                .file_name()
-                .map(|name| name.to_string_lossy().to_string())
-                .unwrap_or_default();
-            stored
-                .storing
-                .get(&name)
-                .is_some_and(|keys| keys.is_superset(&both))
-        })
-        .count();
-    for rewrite in [Rewrite::Off, Rewrite::Computed, Rewrite::Served] {
+    let (mut answers, mut texts, mut texts_only) = (0_u64, 0_u64, 0_u64);
+    for (name, _) in &current {
+        let name = Path::new(name)
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_default();
+        for (key, function) in queried {
+            let text = stored.stores(&name, "attributes", key);
+            texts += u64::from(text);
+            if stored.answers(&name, "attributes", key, function) {
+                answers += 1;
+            } else {
+                texts_only += u64::from(text);
+            }
+        }
+    }
+    // A memory-tier checkpoint's file is in a snapshot other than the current
+    // one, so it is not listed: then the files on disk must store an answer the
+    // query reads, and the scan must read one.
+    if current.is_empty() {
+        let on_disk = stored.answering.keys().any(|file| {
+            queried
+                .iter()
+                .any(|(key, function)| stored.answers(file, "attributes", key, *function))
+        });
+        answers = u64::from(on_disk);
+        texts = u64::from(!stored.storing.is_empty());
+    }
+    assert!(
+        answers > 0,
+        "no file stores the answers the query reads: {current:?}, {stored:?}"
+    );
+    for rewrite in [
+        Rewrite::Off,
+        Rewrite::Computed,
+        Rewrite::ServedText,
+        Rewrite::Served,
+    ] {
         let ctx = session(rewrite)?;
         ctx.register_table("t", Arc::clone(table) as Arc<dyn TableProvider>)?;
-        let before = table.json_key_stored_reads();
+        let (values_before, answers_before) = (
+            table.json_key_stored_reads(),
+            table.json_key_stored_answer_reads(),
+        );
         sorted_rows(&ctx, &sql).await?;
-        let read = table.json_key_stored_reads() - before;
+        let read = (
+            table.json_key_stored_reads() - values_before,
+            table.json_key_stored_answer_reads() - answers_before,
+        );
         match rewrite {
             Rewrite::Served => assert!(
-                read >= 2 * u64::try_from(storing_both.max(1))?,
-                "the served scan read {read} stored key columns, where {storing_both} files of the current snapshot store both keys: {current:?}, {stored:?}"
+                read.1 >= answers && read.0 >= texts_only,
+                "the served scan read (texts, answers) {read:?} where the current snapshot's files store {answers} answers it reads and {texts_only} texts without them: {current:?}, {stored:?}"
+            ),
+            // The value function over a key column, pushed into the scan, is
+            // the answer column's expression: a file storing the answer serves it.
+            Rewrite::ServedText => assert!(
+                read.0 + read.1 >= texts,
+                "the served scan without answer columns read (texts, answers) {read:?} where the current snapshot's files store {texts} texts: {current:?}, {stored:?}"
             ),
             Rewrite::Off | Rewrite::Computed => assert_eq!(
-                read, 0,
-                "{rewrite:?}: a scan that is not served must not read stored values"
+                read,
+                (0, 0),
+                "{rewrite:?}: a scan that is not served must not read stored columns"
             ),
         }
     }
@@ -1116,6 +1357,15 @@ async fn json_keys_stored_by_every_write_path(fixture: TestFixture) -> TestResul
         written.values >= 5000,
         "too few stored values compared: {written:?}"
     );
+    // Every function's answers are stored and compared.
+    for answer in JsonAnswer::ALL {
+        let compared = written.answers.get(&answer).copied().unwrap_or_default();
+        assert!(
+            compared >= 300,
+            "only {compared} stored {} answers compared: {written:?}",
+            answer.function_name()
+        );
+    }
     assert_served_scan_reads_stored_values(&table, &written).await?;
 
     // A compaction rewrites the files, storing the keys its own rows choose: this
@@ -1223,4 +1473,189 @@ async fn json_keys_stored_by_every_write_path(fixture: TestFixture) -> TestResul
         "the file written after the widening must store keys of the new column: {after_widening:?}"
     );
     assert_served_scan_reads_stored_values(&table, &after_widening).await
+}
+
+/// Rows the warm tier promotes to cold-tier files, which store key and answer
+/// columns as every warm write does: the rewrite answers as the oracle does over
+/// them, each stored column is exact, and the served scan reads stored answers
+/// from the cold files.
+async fn json_keys_stored_in_cold_tier_files(fixture: TestFixture) -> TestResult {
+    let schema = base_schema();
+    let cold_dir = fixture.temp_dir.path().join("json_keys_cold_tier");
+    tokio::fs::create_dir_all(&cold_dir).await?;
+    let ctx = SessionContext::new();
+    let table = Arc::new(
+        CayenneTableProvider::create_table(
+            Arc::clone(&fixture.catalog) as Arc<dyn MetadataCatalog>,
+            CreateTableOptions {
+                table_name: "json_keys_cold".to_string(),
+                schema: Arc::clone(&schema),
+                primary_key: vec!["id".to_string()],
+                on_conflict: None,
+                base_path: fixture
+                    .data_path
+                    .join("json_keys_cold")
+                    .to_string_lossy()
+                    .to_string(),
+                partition_column: None,
+                vortex_config: VortexConfig {
+                    // A local cold tier, promoted to on demand.
+                    cold_tier_location: Some(format!("file://{}", cold_dir.to_string_lossy())),
+                    cluster_by: vec!["id".to_string()],
+                    cold_tier_warm_max_files: 1,
+                    cold_target_file_size_mb: 16,
+                    deletion_mode: DeletionMode::Key,
+                    compaction_background_interval_ms: 3_600_000,
+                    ..VortexConfig::default()
+                },
+            },
+            ctx.runtime_env(),
+        )
+        .await?,
+    );
+    let http = rows(
+        &schema,
+        0..1500,
+        &logs_documents(21, 1500, Profile::Http),
+        None,
+    )?;
+    let k8s = rows(
+        &schema,
+        1500..3000,
+        &logs_documents(22, 1500, Profile::K8s),
+        None,
+    )?;
+    common::insert_batch(&table, http.clone()).await?;
+    common::insert_batch(&table, k8s.clone()).await?;
+    table.checkpoint_inlined_data().await?;
+    assert!(
+        table.promote_warm_to_cold().await?,
+        "precondition: the warm files must move to the cold tier"
+    );
+    let cold = fixture
+        .catalog
+        .list_cold_tier_files(table.table_id())
+        .await?;
+    assert_eq!(
+        cold.iter().map(|file| file.row_count).sum::<i64>(),
+        3000,
+        "precondition: every row is in a cold file"
+    );
+
+    assert_rewrite_changes_no_answer(
+        Arc::clone(&table),
+        oracle(&schema, vec![http, k8s])?,
+        QUERIES,
+    )
+    .await?;
+    let stored = assert_stored_columns_exact(&cold_dir).await?;
+    assert!(
+        stored.files >= 1 && !stored.answering.is_empty(),
+        "the cold files must store answer columns: {stored:?}"
+    );
+    // The served status query reads stored answers, and only the cold files hold
+    // rows.
+    let served = session(Rewrite::Served)?;
+    served.register_table("t", Arc::clone(&table) as Arc<dyn TableProvider>)?;
+    let before = table.json_key_stored_answer_reads();
+    sorted_rows(&served, &STATUS_BY_PATH.replace("{t}", "t")).await?;
+    let read = table.json_key_stored_answer_reads() - before;
+    assert!(
+        read >= 1,
+        "the served scan read no stored answer from the cold files: {stored:?}"
+    );
+    Ok(())
+}
+
+/// A file storing the status codes' `json_get_int` answers, a file storing only
+/// their text (its status codes are spelled every way, too few of them integers),
+/// and inline rows storing neither, in one scan: the rewrite answers as the
+/// oracle does, each stored column is exact, and the served scan reads the first
+/// file's answers and the second's text.
+async fn json_key_answers_stored_in_some_files_and_not_others(fixture: TestFixture) -> TestResult {
+    let schema = base_schema();
+    let base_path = fixture.data_path.join("json_key_answers_mixed");
+    let ctx = SessionContext::new();
+    let table = Arc::new(
+        CayenneTableProvider::create_table(
+            Arc::clone(&fixture.catalog) as Arc<dyn MetadataCatalog>,
+            CreateTableOptions {
+                table_name: "json_key_answers_mixed".to_string(),
+                schema: Arc::clone(&schema),
+                primary_key: vec![],
+                on_conflict: None,
+                base_path: base_path.to_string_lossy().to_string(),
+                partition_column: None,
+                vortex_config: VortexConfig {
+                    compaction_background_interval_ms: 3_600_000,
+                    ..VortexConfig::default()
+                },
+            },
+            ctx.runtime_env(),
+        )
+        .await?,
+    );
+    let table_id = fixture
+        .catalog
+        .get_table("json_key_answers_mixed")
+        .await?
+        .table_id;
+    let http = rows(
+        &schema,
+        0..1500,
+        &logs_documents(31, 1500, Profile::Http),
+        None,
+    )?;
+    let k8s = rows(
+        &schema,
+        1500..3000,
+        &logs_documents(32, 1500, Profile::K8s),
+        None,
+    )?;
+    let inline = rows(
+        &schema,
+        3000..3060,
+        &logs_documents(33, 60, Profile::Http),
+        None,
+    )?;
+    common::insert_batch(&table, http.clone()).await?;
+    common::insert_batch(&table, k8s.clone()).await?;
+    common::insert_batch(&table, inline.clone()).await?;
+    assert_eq!(
+        fixture.catalog.get_inlined_data_count(&table_id).await?,
+        60,
+        "precondition: the third write must be inline"
+    );
+
+    assert_status_by_path_reads_keys(Arc::clone(&table)).await?;
+    assert_rewrite_changes_no_answer(
+        Arc::clone(&table),
+        oracle(&schema, vec![http, k8s, inline])?,
+        QUERIES,
+    )
+    .await?;
+    let stored = assert_stored_columns_exact(&base_path).await?;
+    let current: Vec<String> = table
+        .list_snapshot_files_with_sizes(&table.current_snapshot_id())
+        .await?
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
+    let status = "http.response.status_code";
+    let with_int = current
+        .iter()
+        .filter(|file| stored.answers(file, "attributes", status, JsonAnswer::Int))
+        .count();
+    let text_only = current
+        .iter()
+        .filter(|file| {
+            stored.stores(file, "attributes", status)
+                && !stored.answers(file, "attributes", status, JsonAnswer::Int)
+        })
+        .count();
+    assert!(
+        current.len() == 2 && with_int == 1 && text_only == 1,
+        "one file must store the status codes' answers and the other only their text: {current:?}, {stored:?}"
+    );
+    assert_served_scan_reads_stored_values(&table, &stored).await
 }
