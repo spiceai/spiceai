@@ -399,8 +399,9 @@ jobs:
 
   # On trunk, attests the Linux x86_64 spiced archives build-ci-store uploads to the CI object
   # store, so a job can check with `gh attestation verify` that trunk built one, at that commit,
-  # before running it. Only this job holds `attestations: write`, so only it can store one: it runs
-  # on an ephemeral GitHub-hosted runner and checks out and builds nothing. The build jobs run every
+  # before running it. On trunk, only this job holds `attestations: write` (the other job that
+  # does, checksums, runs only for a release build), so only it can store one: it runs on an
+  # ephemeral GitHub-hosted runner and checks out and builds nothing. The build jobs run every
   # dependency's build script, some of them on shared self-hosted hosts, and hold `id-token: write`
   # only for their RustFS credentials. It attests the digests build-ci-store recorded after each
   # upload, so no archive moves between jobs. Downstream repositories that merge this workflow
