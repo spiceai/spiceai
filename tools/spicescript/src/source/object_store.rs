@@ -158,7 +158,7 @@ impl ObjectStore {
                         format!("Failed to put {latency:?} of latency in front of '{name}'")
                     })?;
             }
-            Latency::S3Standard => wait_for_envoy(container.host_port(PROXY_LISTEN)?)
+            Latency::S3Standard => wait_for_envoy(container.host_port(PROXY_LISTEN)?, &proxy)
                 .await
                 .with_context(|| {
                     format!("Failed to put S3 Standard latency in front of '{name}'")
@@ -370,7 +370,7 @@ async fn configure_proxy(api_port: u16, latency: Duration) -> Result<()> {
 }
 
 /// Waits until Envoy relays a request to the store; any answer will do.
-async fn wait_for_envoy(port: u16) -> Result<()> {
+async fn wait_for_envoy(port: u16, proxy: &Container) -> Result<()> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
         .build()?;
@@ -380,6 +380,10 @@ async fn wait_for_envoy(port: u16) -> Result<()> {
             Ok(_) => return Ok(()),
             Err(e) => last = Some(e),
         }
+        if !proxy.is_running().await {
+            let logs = proxy.last_logs(20).await.unwrap_or_default();
+            bail!("Envoy exited; it rejected its config or failed to start:\n{logs}");
+        }
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
     Err(last.map_or_else(
@@ -388,16 +392,17 @@ async fn wait_for_envoy(port: u16) -> Result<()> {
     ))
 }
 
-/// Envoy's config for `latency: s3-standard`: the S3 Standard profile of the
-/// object-native experiments' store proxy (spicehq/e2e-customer-scenarios
-/// #546, `deployments/snapshot-store.yaml`), with the store on the loopback.
+/// Envoy's config for `latency: s3-standard`: S3 Standard's latency by method,
+/// as an object-native store sees it, with the store on the loopback.
 /// `envoy.filters.http.fault` delays each request before it is forwarded: GET
 /// and HEAD by 10-30 ms, every other method (PUT, conditional PUT, multipart
 /// POST, DELETE) by 40-80 ms, each uniform over five steps. Envoy draws one
 /// random value per request for every route it considers, so each step's
 /// `runtime_fraction` is cumulative (20, 40, 60, 80, then the rest): change
 /// the steps together. Route timeouts are off so a large transfer is never cut
-/// at Envoy's 15 s default.
+/// at Envoy's 15 s default. The proxy changes only timing: it adds no
+/// `x-envoy-*` headers, request id or `x-forwarded-proto`, and the upstream
+/// connection is idle for at most 4 s, well before a store would close it.
 fn envoy_config() -> serde_json::Value {
     const FAULT: &str = "envoy.filters.http.fault";
     const FAULT_TYPE: &str = "type.googleapis.com/envoy.extensions.filters.http.fault.v3.HTTPFault";
@@ -418,11 +423,18 @@ fn envoy_config() -> serde_json::Value {
         json!({
             "name": name,
             "match": matcher,
-            "route": { "cluster": "store", "timeout": "0s" },
+            // Only a reset before the request was sent is retried: a request
+            // that may have reached the store, a conditional PUT above all,
+            // is never sent twice.
+            "route": {
+                "cluster": "store",
+                "timeout": "0s",
+                "retry_policy": { "retry_on": "reset-before-request", "num_retries": 2 },
+            },
             "typed_per_filter_config": { FAULT: {
                 "@type": FAULT_TYPE,
                 "delay": {
-                    "fixed_delay": format!("0.{delay_ms:03}s"),
+                    "fixed_delay": format!("{}.{:03}s", delay_ms / 1000, delay_ms % 1000),
                     "percentage": { "numerator": 100, "denominator": "HUNDRED" },
                 },
             } },
@@ -453,16 +465,19 @@ fn envoy_config() -> serde_json::Value {
                         "@type": "type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager",
                         "stat_prefix": "s3",
                         "codec_type": "AUTO",
+                        "generate_request_id": false,
                         "stream_idle_timeout": "600s",
                         "common_http_protocol_options": { "idle_timeout": "3600s" },
                         "route_config": {
                             "name": "s3",
                             "virtual_hosts": [{ "name": "s3", "domains": ["*"], "routes": routes }],
+                            "request_headers_to_remove": ["x-forwarded-proto"],
                         },
                         "http_filters": [
                             { "name": FAULT, "typed_config": { "@type": FAULT_TYPE } },
                             { "name": "envoy.filters.http.router", "typed_config": {
                                 "@type": "type.googleapis.com/envoy.extensions.filters.http.router.v3.Router",
+                                "suppress_envoy_headers": true,
                             } },
                         ],
                     },
@@ -481,7 +496,7 @@ fn envoy_config() -> serde_json::Value {
                 "typed_extension_protocol_options": {
                     "envoy.extensions.upstreams.http.v3.HttpProtocolOptions": {
                         "@type": "type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions",
-                        "common_http_protocol_options": { "idle_timeout": "3600s" },
+                        "common_http_protocol_options": { "idle_timeout": "4s" },
                         "explicit_http_config": { "http_protocol_options": {} },
                     },
                 },
