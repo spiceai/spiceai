@@ -1799,15 +1799,16 @@ impl CayenneCatalog {
             SchemaEvolution::Widening(plan)
                 if options.vortex_config.schema_evolution.allows(&plan) =>
             {
-                // A scale change and leftover stats blobs cannot be committed
-                // separately: the blobs store unscaled integers decoded with
-                // the *current* schema's scale (123.45 at scale 2 becomes
-                // 1.2345 at scale 4). One transaction publishes the schema
-                // and drops table, snapshot-file, and cold-tier stats.
+                // A scale or unit change and leftover stats blobs cannot be
+                // committed separately: the blobs store raw integers decoded
+                // with the *current* schema's scale or unit (123.45 at scale 2
+                // becomes 1.2345 at scale 4; a seconds bound read as
+                // milliseconds). One transaction publishes the schema and
+                // drops table, snapshot-file, and cold-tier stats.
                 self.persist_table_schema(
                     &stored_metadata.table_id,
                     &plan.evolved_schema,
-                    plan.changes_decimal_scale(),
+                    plan.reinterprets_stored_bounds(),
                 )
                 .await?;
                 tracing::info!(

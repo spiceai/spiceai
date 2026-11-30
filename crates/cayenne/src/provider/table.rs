@@ -161,6 +161,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU64, AtomicUsize,
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::OnceCell;
 use tokio::task;
+use vortex_datafusion::FileUpload;
 use vortex_datafusion::VortexFormat;
 use vortex_datafusion::VortexSource;
 use vortex_datafusion::WriteShardConfig;
@@ -3303,6 +3304,10 @@ pub struct CayenneTableProvider {
     /// Highest delete sequence a prune has dropped from the in-memory deletion
     /// index, or 0. See [`Self::protected_merge_delete_fence`].
     pruned_delete_sequence: Arc<AtomicI64>,
+    /// This table's own inputs to its reclaims' yield, which its context's
+    /// shared yield cannot hold for sibling partitions (see
+    /// [`super::deletion_yield`]).
+    reclaim_yield_inputs: Arc<super::deletion_yield::ReclaimYieldInputs>,
     /// Table-scoped warning dedupe for protected snapshot ids that cannot
     /// provide a `UUIDv7` timestamp for age-triggered maintenance.
     protected_snapshot_age_warning_keys: Arc<ParkingMutex<BoundedFifoSet>>,
@@ -7361,7 +7366,7 @@ impl CayenneTableProvider {
             // A queued delta can belong to an accumulator that will be rejected
             // after this schema swap. Its reservation is process-local, so the
             // stale exact count must not survive in the durable aggregate.
-            let drop_table_stats = plan.changes_decimal_scale()
+            let drop_table_stats = plan.reinterprets_stored_bounds()
                 || self.post_write_maintenance.has_unapplied_live_rows_delta();
             if drop_table_stats {
                 self.catalog
@@ -7377,13 +7382,8 @@ impl CayenneTableProvider {
                     .await
                     .map_err(|source| Error::Catalog { source })?;
             }
-            self.table_schema
-                .store(Arc::new(LiveSchema::new(Arc::clone(&plan.evolved_schema))));
             if drop_table_stats {
                 self.cold_manifest.store(Arc::new(None));
-            }
-            if let (Some(state), Some(shapes)) = (&self.lookup_index, index_shapes) {
-                state.adopt_shapes(shapes);
             }
             {
                 // Cached optimizer statistics are column-indexed against the
@@ -7421,10 +7421,8 @@ impl CayenneTableProvider {
                         .is_some_and(|raw| raw.num_rows_exact);
                 }
             }
-            // Per-file statistics were inferred against the old logical schema
-            // width; drop them so the next scan re-infers at the evolved width.
-            self.clear_scan_file_statistics_cache();
-            self.refresh_listing_table_under_held_fence().await?;
+            self.install_schema_under_held_fence(&plan.evolved_schema, index_shapes)
+                .await?;
         }
 
         tracing::info!(
@@ -7434,6 +7432,92 @@ impl CayenneTableProvider {
             plan.describe()
         );
 
+        Ok(())
+    }
+
+    /// Make `schema` this table's live schema: what queries plan against and
+    /// scans produce, and what the secondary index keys and per-file statistics
+    /// are built at. The caller holds `listing_fence` for writing and
+    /// `table_statistics_persistence_lock`, and has persisted `schema` (the
+    /// writer) or read it from the committed state (a replica).
+    async fn install_schema_under_held_fence(
+        &self,
+        schema: &SchemaRef,
+        index_shapes: Option<super::lookup_index::KeyShapes>,
+    ) -> Result<()> {
+        self.table_schema
+            .store(Arc::new(LiveSchema::new(Arc::clone(schema))));
+        if let (Some(state), Some(shapes)) = (&self.lookup_index, index_shapes) {
+            state.adopt_shapes(shapes);
+        }
+        // Per-file statistics were inferred against the old logical schema
+        // width; drop them so the next scan re-infers at the new width.
+        self.clear_scan_file_statistics_cache();
+        self.refresh_listing_table_under_held_fence().await
+    }
+
+    /// On a replica, serve the schema the writer committed. The writer widens
+    /// the stored schema under its own `on_schema_change` policy (added
+    /// columns, widened types, relaxed nullability) and writes data under it;
+    /// a replica that kept the schema it opened with would hide the new
+    /// columns and fail every query that reads a value its narrower type
+    /// cannot hold. A replica commits nothing, so it adopts only a widening of
+    /// its live schema; any other change to the stored schema leaves it
+    /// refusing queries until it reopens the dataset. Called from
+    /// [`Self::confirm_head`], after the reload of the listing.
+    async fn adopt_committed_schema(&self) -> Result<()> {
+        let stored = self
+            .catalog
+            .get_table(&self.table_metadata.table_name)
+            .await
+            .map_err(|source| Error::Catalog { source })?;
+        let current = self.table_schema();
+        if stored.schema.as_ref() == current.as_ref() {
+            return Ok(());
+        }
+        let ctx = EvolutionContext {
+            constraint_columns: &self.table_metadata.primary_key,
+        };
+        let change = match classify(&current, &stored.schema, &ctx) {
+            SchemaEvolution::Identical => return Ok(()),
+            SchemaEvolution::Widening(plan) => plan.describe(),
+            SchemaEvolution::Incompatible { reason } => {
+                return Err(Error::Catalog {
+                    source: crate::catalog::CatalogError::InvalidOperationNoSource {
+                        message: crate::metastore::object_native::replica_schema_unservable_message(
+                            &self.table_metadata.table_name,
+                            &reason,
+                        ),
+                    },
+                });
+            }
+        };
+        let index_shapes = self
+            .lookup_index
+            .as_ref()
+            .map(|state| state.shapes_for(&stored.schema))
+            .transpose()
+            .map_err(|message| Error::InvalidConfiguration {
+                table: self.table_metadata.table_name.clone(),
+                message,
+            })?;
+        {
+            let _fence = self.listing_fence.write().await;
+            let _stats_persistence_guard = self.table_statistics_persistence_lock.lock().await;
+            // The cold manifest and the statistics are read again from the
+            // catalog at the new width by the reload that follows.
+            self.cold_manifest.store(Arc::new(None));
+            self.install_schema_under_held_fence(&stored.schema, index_shapes)
+                .await?;
+        }
+        tracing::info!(
+            target: "spiced::acceleration::cayenne",
+            "{}",
+            crate::metastore::object_native::replica_schema_adopted_message(
+                &self.table_metadata.table_name,
+                &change
+            )
+        );
         Ok(())
     }
 
@@ -12666,6 +12750,10 @@ impl CayenneTableProvider {
             dataset_storage.as_ref(),
         )
         .await?;
+        let reclaim_yield_inputs = Arc::new(super::deletion_yield::ReclaimYieldInputs::default());
+        reclaim_yield_inputs.record_tombstones_loaded(
+            pk_deletion_snapshot_for_strategy(&pk_deletion_strategy).max_sequence_number(),
+        );
         let pk_deletion_mode =
             Self::resolve_pk_deletion_mode(&table_metadata, &context, dataset_storage.is_some());
 
@@ -12679,7 +12767,7 @@ impl CayenneTableProvider {
         // next mem-tier checkpoint delta taints a drifted one. A record that could
         // not be read is not trusted at all.
         let (table_statistics, table_statistics_count_exact) =
-            Self::load_table_statistics(&catalog, &table_metadata).await;
+            Self::load_table_statistics(&catalog, &table_metadata, &table_metadata.schema).await;
         // An empty `pk_column_indices` (no primary key) yields the legacy
         // insert-only behavior. Runtime configuration rejects no-PK MIN/MAX, and
         // direct callers remain bounded by the provider-level retained-index cap.
@@ -12967,6 +13055,7 @@ impl CayenneTableProvider {
             )),
             protected_snapshots: Arc::new(ArcSwap::from_pointee(protected_snapshots)),
             pruned_delete_sequence: Arc::new(AtomicI64::new(0)),
+            reclaim_yield_inputs,
             protected_snapshot_age_warning_keys: Arc::new(ParkingMutex::new(
                 BoundedFifoSet::with_capacity(PROTECTED_SNAPSHOT_AGE_WARNING_KEY_LIMIT),
             )),
@@ -14011,6 +14100,15 @@ impl CayenneTableProvider {
                 Some(config) => Arc::new(self.context.file_format().with_write_shard(config)),
                 None => Arc::clone(self.context.file_format()),
             },
+        };
+        let write_format = if self
+            .dataset_storage
+            .as_ref()
+            .is_some_and(|storage| storage.uploads_small_files_in_one_put())
+        {
+            Arc::new(write_format.with_file_upload(FileUpload::SinglePutWhenSmall))
+        } else {
+            write_format
         };
         let index_observer = self.lookup_index.as_ref().map(|state| {
             // A rewrite replaces files: it indexes every row before it is
@@ -15554,6 +15652,7 @@ impl CayenneTableProvider {
             test_rewrite_post_capture_hook: Arc::clone(&self.test_rewrite_post_capture_hook),
             protected_snapshots: Arc::clone(&self.protected_snapshots),
             pruned_delete_sequence: Arc::clone(&self.pruned_delete_sequence),
+            reclaim_yield_inputs: Arc::clone(&self.reclaim_yield_inputs),
             protected_snapshot_age_warning_keys: Arc::clone(
                 &self.protected_snapshot_age_warning_keys,
             ),
@@ -15773,21 +15872,24 @@ impl CayenneTableProvider {
     /// schema-evolution re-derivation, which likewise refuses to trust a count it
     /// cannot read. Only a genuinely absent record keeps the documented
     /// trusted-exact-once migration behaviour.
+    /// The table's persisted statistics, decoded at the width of `schema`: the
+    /// table's live schema, which a live evolution or a replica adopting the
+    /// writer's change can have widened since the table opened.
     async fn load_table_statistics(
         catalog: &Arc<dyn MetadataCatalog>,
         table_metadata: &TableMetadata,
+        schema: &arrow_schema::Schema,
     ) -> (Option<Statistics>, bool) {
         match Self::read_persisted_table_statistics(catalog, table_metadata).await {
             PersistedTableStatistics::Present(stats) => {
                 let num_rows_exact = stats.num_rows_exact;
-                let df_stats = Self::table_statistics_to_df(&table_metadata.schema, &stats)
-                    .or_else(|| {
-                        tracing::warn!(
-                            "Failed to deserialize table stats for {}",
-                            table_metadata.table_name
-                        );
-                        None
-                    });
+                let df_stats = Self::table_statistics_to_df(schema, &stats).or_else(|| {
+                    tracing::warn!(
+                        "Failed to deserialize table stats for {}",
+                        table_metadata.table_name
+                    );
+                    None
+                });
                 (df_stats, num_rows_exact)
             }
             PersistedTableStatistics::Absent => (None, true),
@@ -24840,6 +24942,7 @@ impl CayenneTableProvider {
                 return Err(Error::DataFusion { source });
             }
         };
+        let with_deletes_for_metrics = Arc::clone(&with_deletes);
         let stream = match datafusion_physical_plan::execute_stream(with_deletes, state.task_ctx())
         {
             Ok(s) => s,
@@ -25072,6 +25175,10 @@ impl CayenneTableProvider {
 
             self.listing_table.store(new_listing_table);
             self.update_current_snapshot_id(&new_snapshot_id);
+            // As for a subset merge of protected snapshots: the tombstones stay, and
+            // the reclaim that takes them out counts the rows they hid here.
+            self.reclaim_yield_inputs
+                .record_rows_removed_before_reclaim(rows_deleted_by(&with_deletes_for_metrics));
             // An append-only table keeps the files this pass left unmerged on the trigger
             // counter, so the next trigger takes them on rather than waiting for as many new
             // files as the trigger asks for; every other table counts afresh.
@@ -27144,11 +27251,14 @@ impl CayenneTableProvider {
                     .statistics
                     .entry(statistics_epoch)
                     .or_default()
-                    .merge(QueuedStatistics {
-                        stats,
-                        live_rows_delta,
-                        live_rows_delta_count: u64::from(live_rows_delta != 0),
-                    });
+                    .merge(
+                        QueuedStatistics {
+                            stats,
+                            live_rows_delta,
+                            live_rows_delta_count: u64::from(live_rows_delta != 0),
+                        },
+                        self.table_schema().as_ref(),
+                    );
             }
             if live_rows_delta == 0 {
                 // This commit's rows left the net live count where it was, so
@@ -30129,6 +30239,8 @@ impl CayenneTableProvider {
         self.run_test_pre_publish_hook().await;
         #[cfg(test)]
         self.run_test_pre_rewrite_commit_hook().await;
+        // Read before the fence: the check can walk the deletion index.
+        let held_tombstones_from_open = self.holds_tombstones_from_open();
         {
             let listing_guard = self.listing_fence.write().await;
             let snapshot_id_now = self.get_current_snapshot_id();
@@ -30277,7 +30389,11 @@ impl CayenneTableProvider {
             }
             let reclaimed =
                 held_before_clear.saturating_sub(self.pk_deletion_snapshot().delete_len());
-            self.record_reclaim_yield(&rewrite_plan, rewrite_position_deletes, reclaimed);
+            self.record_reclaim_yield(
+                &rewrite_plan,
+                rewrite_position_deletes || held_tombstones_from_open,
+                reclaimed,
+            );
 
             // [sound output_ordering attestation] This rewrite consolidated the
             // entire snapshot into a single globally-sorted, non-overlapping run
@@ -32721,6 +32837,7 @@ impl CayenneTableProvider {
         // spread every key across every output file and leave a predicate on the
         // key nothing to prune.
         let range_bounds = self.merge_range_bounds(&input_statistics, &merged_plan, write_shards);
+        let merged_plan_for_metrics = Arc::clone(&merged_plan);
         let stream = datafusion_physical_plan::execute_stream(merged_plan, state.task_ctx())?;
         let plan_build_ms = phase2_start.elapsed().as_millis();
 
@@ -32940,6 +33057,13 @@ impl CayenneTableProvider {
                 Arc::new(new_map)
             });
         }
+        // The merge left its superseded rows out but kept their tombstones, which
+        // may still hide rows in files it did not read: the reclaim that takes them
+        // out of the index counts these rows (see `super::deletion_yield`). Only
+        // once the merge is published: an overwrite that discarded it above removed
+        // the rows and the tombstones together.
+        self.reclaim_yield_inputs
+            .record_rows_removed_before_reclaim(rows_deleted_by(&merged_plan_for_metrics));
 
         // The merged-away inputs are now unreferenced by the catalog: RETIRE
         // them for event-anchored deferred deletion and sweep whatever earlier
@@ -33839,6 +33963,7 @@ impl CayenneTableProvider {
             // A writer recording a tombstone meanwhile only shrinks the difference,
             // which overstates the yield: the error is toward baking as before.
             let held_before_prune = self.pk_deletion_snapshot().delete_len();
+            let held_tombstones_from_open = self.holds_tombstones_from_open();
             // Boxed: the bake is one of the crate's largest futures (see
             // `snapshot_bytes_for_merge_budget`), and the prune's state need not grow it.
             Box::pin(self.prune_deletion_index_after_bake(
@@ -33850,8 +33975,23 @@ impl CayenneTableProvider {
             .await?;
             let reclaimed =
                 held_before_prune.saturating_sub(self.pk_deletion_snapshot().delete_len());
-            self.record_reclaim_yield(&bake_plan, bake_position_deletes, reclaimed);
+            let rows_counted = self.record_reclaim_yield(
+                &bake_plan,
+                bake_position_deletes || held_tombstones_from_open,
+                reclaimed,
+            );
             self.context.record_bake_prune(held_before_prune, reclaimed);
+            tracing::debug!(
+                target: "cayenne::compaction",
+                table = self.table_metadata.table_name.as_str(),
+                held_before_prune,
+                tombstones_reclaimed = reclaimed,
+                rows_removed = rows_deleted_by(&bake_plan),
+                rows_counted = ?rows_counted,
+                yield_per_thousand = self.context.deletion_index_yield_per_thousand(),
+                effective_trigger = self.context.effective_bake_deletion_index_trigger(),
+                "Seq-prefix bake recorded its deletion index yield"
+            );
         } else {
             // The prune was withheld: the bake pruned nothing.
             self.context
@@ -35161,10 +35301,15 @@ impl CayenneTableProvider {
     /// (projected) schema, the branch is returned unwrapped. Correctness still
     /// holds because the post-scan `FilterExec` then survives and filters it;
     /// only the redundant-filter optimization is skipped for that scan.
+    ///
+    /// The predicate is built with the querying session's `execution_props`, so
+    /// scalar functions in it read that session's config options when they run,
+    /// as they do in the post-scan `FilterExec`.
     fn wrap_memory_branch_with_scan_filters(
         &self,
         plan: Arc<dyn ExecutionPlan>,
         filters: &[Expr],
+        execution_props: &ExecutionProps,
     ) -> Arc<dyn ExecutionPlan> {
         if filters.is_empty() {
             return plan;
@@ -35174,7 +35319,6 @@ impl CayenneTableProvider {
         let Ok(df_schema) = DFSchema::try_from(arrow_schema.as_ref().clone()) else {
             return plan;
         };
-        let execution_props = ExecutionProps::new();
 
         let Some(predicate) = conjunction(filters.iter().cloned()) else {
             return plan;
@@ -35183,7 +35327,7 @@ impl CayenneTableProvider {
         match datafusion_physical_expr::create_physical_expr(
             &predicate,
             &df_schema,
-            &execution_props,
+            execution_props,
             &datafusion::logical_expr::physical_planning_context::PhysicalPlanningContext::default(
             ),
         )
@@ -35515,6 +35659,7 @@ impl CayenneTableProvider {
 
         self.pk_deletion_strategy
             .refresh_from(&fresh_strategy, &self.table_metadata.table_name)?;
+        self.record_reloaded_tombstones(&fresh_strategy);
         self.refresh_deletion_memory_accounting();
         self.clear_cached_pk_keyset();
 
@@ -35871,22 +36016,77 @@ impl CayenneTableProvider {
         !self.pk_deletion_strategy.position_cache().load().is_empty()
     }
 
-    /// Record a reclaim's yield (see [`super::deletion_yield`]), unless its scan
-    /// ran with position deletes it could not count, in which case the yield
-    /// measured before it stands.
+    /// The newest delete sequence of the tombstones this table loaded from the
+    /// catalog, at open or by a reload, until the index was found to hold none at
+    /// or below it (see [`super::deletion_yield`]).
+    fn tombstones_from_open_through(&self) -> Option<i64> {
+        self.reclaim_yield_inputs.loaded_tombstones_through()
+    }
+
+    /// Rows this table's rewrites removed that its next reclaim counts.
+    #[cfg(test)]
+    fn rows_removed_before_reclaim(&self) -> u64 {
+        self.reclaim_yield_inputs.rows_removed_before_reclaim()
+    }
+
+    /// Whether the deletion index may still hold a tombstone loaded from the
+    /// catalog, whose rows a rewrite this process did not count may have removed
+    /// (see [`super::deletion_yield`]). Read before a reclaim takes tombstones out.
+    /// The walk stops at the first such tombstone, and once the index holds none,
+    /// the table stops tracking them and later calls do not walk.
+    fn holds_tombstones_from_open(&self) -> bool {
+        let Some(through) = self.tombstones_from_open_through() else {
+            return false;
+        };
+        if self
+            .pk_deletion_snapshot()
+            .holds_delete_at_or_below(through)
+        {
+            return true;
+        }
+        self.reclaim_yield_inputs
+            .forget_loaded_tombstones_through(through);
+        false
+    }
+
+    /// Track the tombstones a reload of the deletion index from the catalog
+    /// brought back. A prune drops tombstones from memory while their deletion
+    /// vectors stay in the catalog until the orphaned-vector sweep, so a reload
+    /// can return any at or below the newest a prune dropped, and the rows they
+    /// hid are already gone.
+    fn record_reloaded_tombstones(&self, reloaded: &PkDeletionStrategyWithCache) {
+        let pruned_through = self.pruned_delete_sequence.load(Ordering::Acquire);
+        if pruned_through <= 0 {
+            // No prune has dropped a tombstone, so none can return.
+            return;
+        }
+        self.reclaim_yield_inputs.record_tombstones_loaded(
+            pk_deletion_snapshot_for_strategy(reloaded)
+                .max_sequence_number()
+                .map(|newest| newest.min(pruned_through)),
+        );
+    }
+
+    /// Record a reclaim's yield (see [`super::deletion_yield`]), unless it cannot
+    /// be measured — its scan ran with position deletes it could not count, or it
+    /// took out tombstones loaded from the catalog — in which case the yield
+    /// measured before it stands. Returns the rows the yield counted, or `None`
+    /// when it recorded none.
     fn record_reclaim_yield(
         &self,
         plan: &Arc<dyn ExecutionPlan>,
-        position_deletes_applied: bool,
+        unmeasurable: bool,
         tombstones_reclaimed: usize,
-    ) {
-        if position_deletes_applied {
-            return;
-        }
-        self.context.record_deletion_index_yield(
+    ) -> Option<u64> {
+        let tombstones_reclaimed = u64::try_from(tombstones_reclaimed).unwrap_or(u64::MAX);
+        let rows_counted = self.reclaim_yield_inputs.rows_for_reclaim(
             rows_deleted_by(plan),
-            u64::try_from(tombstones_reclaimed).unwrap_or(u64::MAX),
-        );
+            tombstones_reclaimed,
+            unmeasurable,
+        )?;
+        self.context
+            .record_deletion_index_yield(rows_counted, tombstones_reclaimed);
+        Some(rows_counted)
     }
 
     /// Drop the position deletes that target files of `snapshot_ids` — snapshots
@@ -36924,7 +37124,14 @@ impl CayenneTableProvider {
             .await
             .map_err(|source| Error::Catalog { source })?;
         if self.loaded_revision.load(Ordering::Acquire) != revision {
+            // A capture must pair the committed schema, listing, deletion view
+            // and inline cache from one reload, including background confirmations.
+            let _structural_guard = self.structural_version.begin_mutation();
+            // Remote commits do not feed this instance's maintained aggregates.
+            // Base-table scans remain authoritative until they are rebuilt.
+            self.mark_maintained_aggregates_stale();
             self.reload_from_catalog().await?;
+            self.adopt_committed_schema().await?;
             self.reload_cached_statistics_and_inline_state().await?;
             self.loaded_revision.store(revision, Ordering::Release);
         }
@@ -36935,7 +37142,8 @@ impl CayenneTableProvider {
     /// catalog after another instance changed them.
     async fn reload_cached_statistics_and_inline_state(&self) -> Result<()> {
         let (statistics, count_exact) =
-            Self::load_table_statistics(&self.catalog, &self.table_metadata).await;
+            Self::load_table_statistics(&self.catalog, &self.table_metadata, &self.table_schema())
+                .await;
         {
             let mut cache = self.table_statistics.write();
             cache.optimizer_inexact = statistics
@@ -36995,6 +37203,7 @@ impl CayenneTableProvider {
 
         self.pk_deletion_strategy
             .refresh_from(&fresh_strategy, &self.table_metadata.table_name)?;
+        self.record_reloaded_tombstones(&fresh_strategy);
         self.clear_cached_pk_keyset();
 
         // Reload protected snapshots from the catalog.
@@ -37405,6 +37614,7 @@ impl CayenneTableProvider {
         let _fence = self.listing_fence.write().await;
         self.pk_deletion_strategy
             .refresh_from(&fresh_strategy, &self.table_metadata.table_name)?;
+        self.record_reloaded_tombstones(&fresh_strategy);
         self.refresh_deletion_memory_accounting();
         self.protected_snapshots
             .store(Arc::new(fresh_protected_snapshots));
@@ -37540,12 +37750,13 @@ impl CayenneTableProvider {
         let _stats_persistence_guard = self.table_statistics_persistence_lock.lock().await;
         let counted_below = self.post_write_maintenance.counted_below_epoch();
         let mut counted = 0_u64;
+        let live_schema = self.table_schema();
         let mut pending = QueuedStatistics::default();
         for (statistics_epoch, queued) in queued {
             if statistics_epoch < counted_below {
                 counted = counted.saturating_add(queued.live_rows_delta_count);
             } else {
-                pending.merge(queued);
+                pending.merge(queued, &live_schema);
             }
         }
         let Some(stats) = pending.stats else {
@@ -39056,8 +39267,11 @@ impl CayenneTableProvider {
         let entry_batches = self.adapt_inlined_batches_to_live_schema(entry_batches)?;
         // Pre-filter stats are a conservative superset: tombstone removal can only
         // shrink row ranges, never widen min/max.
+        let schema = entry_batches
+            .first()
+            .map_or_else(|| self.table_schema(), RecordBatch::schema);
         let statistics = Arc::new(super::file_pruning::statistics_from_record_batches(
-            &self.table_metadata.schema,
+            &schema,
             &entry_batches,
         ));
         let mut filtered_batches = Vec::with_capacity(entry_batches.len());
@@ -40090,6 +40304,9 @@ impl CayenneTableProvider {
                 // A strict query reuses no view built before it arrived, so
                 // only the read of the head and the reload are done ahead of it.
                 let _reload_guard = provider.write_lock.lock().await;
+                // Match the query/rewrite lock order and keep captures out while
+                // the reload awaits I/O under the structural mutation guard.
+                let _build_permit = provider.scan_view_cache.build_lock.lock().await;
                 provider
                     .confirm_head()
                     .await
@@ -40627,7 +40844,13 @@ impl CayenneTableProvider {
         } else {
             None
         };
-        self.pruned_inlined_batches_with_removal(view, removal.as_ref(), None, pruning_predicate)
+        self.pruned_inlined_batches_with_removal(
+            view,
+            removal.as_ref(),
+            None,
+            pruning_predicate,
+            &self.table_schema(),
+        )
     }
 
     /// `pruned_inlined_batches` over a PRECOMPUTED removal map — the scan path
@@ -40645,15 +40868,15 @@ impl CayenneTableProvider {
         removal: Option<&InlinedDeletionMaps>,
         captured: Option<&PkDeletionSnapshot>,
         pruning_predicate: Option<&Arc<dyn PhysicalExpr>>,
+        schema: &SchemaRef,
     ) -> Result<Vec<RecordBatch>> {
         if view.is_empty() {
             return Ok(Vec::new());
         }
 
-        let schema = Arc::clone(&self.table_metadata.schema);
         let may_match = pruning_predicate.map(|predicate| {
             let stats: Vec<&Arc<Statistics>> = view.iter().map(|entry| &entry.statistics).collect();
-            super::file_pruning::statistics_may_match(&stats, &schema, predicate)
+            super::file_pruning::statistics_may_match(&stats, schema, predicate)
         });
 
         let mut batches = Vec::new();
@@ -43903,15 +44126,15 @@ impl CayenneTableProvider {
         pruning_predicate: Option<&Arc<dyn PhysicalExpr>>,
         target_partitions: usize,
         read_schema: &SchemaRef,
+        statistics_schema: &SchemaRef,
     ) -> datafusion_common::Result<Option<Arc<dyn ExecutionPlan>>> {
         if segments.is_empty() {
             return Ok(None);
         }
-        let schema = Arc::clone(&self.table_metadata.schema);
         let may_match = pruning_predicate.map(|predicate| {
             let stats: Vec<&Arc<Statistics>> =
                 segments.iter().map(|segment| &segment.statistics).collect();
-            super::file_pruning::statistics_may_match(&stats, &schema, predicate)
+            super::file_pruning::statistics_may_match(&stats, statistics_schema, predicate)
         });
         let mut visible_batches: Vec<RecordBatch> = Vec::new();
         for (index, segment) in segments.iter().enumerate() {
@@ -48492,6 +48715,39 @@ impl CayenneTableProvider {
     }
 }
 
+/// A scan built after its table took up a wider schema, projected back to the
+/// schema the query was planned against: each planned column by name, cast to
+/// its planned type. A value the planned type cannot hold fails the query
+/// rather than become NULL or wrap.
+fn conform_scan_to_planned_schema(
+    plan: Arc<dyn ExecutionPlan>,
+    planned: &SchemaRef,
+) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
+    let input = plan.schema();
+    let mut exprs: Vec<(Arc<dyn PhysicalExpr>, String)> =
+        Vec::with_capacity(planned.fields().len());
+    for field in planned.fields() {
+        let (index, built) = input.column_with_name(field.name()).ok_or_else(|| {
+            DataFusionError::Plan(format!(
+                "column '{}' of the planned schema is not in the scan",
+                field.name()
+            ))
+        })?;
+        let column: Arc<dyn PhysicalExpr> = Arc::new(Column::new(field.name(), index));
+        let expr = if built.data_type() == field.data_type() {
+            column
+        } else {
+            Arc::new(datafusion_physical_expr::expressions::CastExpr::new(
+                column,
+                field.data_type().clone(),
+                None,
+            ))
+        };
+        exprs.push((expr, field.name().clone()));
+    }
+    Ok(Arc::new(ProjectionExec::try_new(exprs, plan)?))
+}
+
 /// Map a stored Arrow schema's `Utf8` columns to `Utf8View` for the read/query
 /// path. ONLY `Utf8` is mapped:
 /// - `LargeUtf8`/`LargeBinary` already use i64 offsets (no 2 GiB overflow), so
@@ -49201,13 +49457,9 @@ impl CayenneTableProvider {
         }
 
         let mem_tier_pruning_predicate = super::file_pruning::build_listing_pruning_predicate(
-            // Live (possibly widened) schema, NOT the construction-time
-            // `table_metadata.schema`: a query filter on a column added by live
-            // `evolve_schema_live` must resolve against the evolved schema here,
-            // or the pruning-predicate build fails with `FieldNotFound`. (On a
-            // restart `table_metadata.schema` already equals the evolved schema,
-            // so this only bit the live-swap path.)
-            &self.table_schema(),
+            // Predicate columns and column-indexed statistics must use the
+            // same captured schema, including columns added by live evolution.
+            &file_statistics_schema,
             &mem_tier_pruning_filters,
         )?;
         let inlined_batches = self
@@ -49216,6 +49468,7 @@ impl CayenneTableProvider {
                 mem_tier_removal,
                 Some(&captured_deletions),
                 mem_tier_pruning_predicate.as_ref(),
+                &file_statistics_schema,
             )
             .map_err(|e| {
                 datafusion_common::DataFusionError::Execution(format!(
@@ -49474,7 +49727,11 @@ impl CayenneTableProvider {
                 // does not support filter pushdown on its own). The user filters
                 // are evaluated by a real FilterExec, so every returned inline
                 // row matches the predicate — correct under active inline CDC.
-                Some(self.wrap_memory_branch_with_scan_filters(inline_exec, filters))
+                Some(self.wrap_memory_branch_with_scan_filters(
+                    inline_exec,
+                    filters,
+                    state.execution_props(),
+                ))
             }
         };
 
@@ -49497,8 +49754,15 @@ impl CayenneTableProvider {
                 // One partition for a selective scan — see the inline branch.
                 memory_branch_partitions,
                 &read_schema,
+                &file_statistics_schema,
             )?
-            .map(|mem_exec| self.wrap_memory_branch_with_scan_filters(mem_exec, filters));
+            .map(|mem_exec| {
+                self.wrap_memory_branch_with_scan_filters(
+                    mem_exec,
+                    filters,
+                    state.execution_props(),
+                )
+            });
         if lookup_index_explain.is_none() {
             lookup_index_explain = mem_index_resolution.map(|(_, explain)| explain);
         }
@@ -49632,6 +49896,10 @@ impl TableProvider for CayenneTableProvider {
                 .map_err(|error| DataFusionError::External(Box::new(error)))?;
         }
         let (reuse, confirm_head) = self.prepare_scan(state, filters).await?;
+        // The schema this query was planned against. A replica that confirms
+        // the head may take up a wider schema the writer committed before the
+        // scan is built (see `adopt_committed_schema`).
+        let planned_schema = self.read_schema();
         // Obtain the scan-view bundle from the demand cache. See
         // [`Self::scan_view_at_current_input`]. The KDI merge + visible mem-tier
         // segments are computed OFF the query path (in `spawn_blocking`) and
@@ -49649,6 +49917,7 @@ impl TableProvider for CayenneTableProvider {
                 .store(scan_view_instant_as_ns(Instant::now()), Ordering::Relaxed);
         }
         let scan_view = self.scan_view_confirming_head(reuse, confirm_head).await?;
+        let captured_schema = Arc::clone(&scan_view.raw.read_schema);
         #[cfg(test)]
         {
             let hook = self.test_post_scan_view_selection_hook.lock().take();
@@ -49656,15 +49925,24 @@ impl TableProvider for CayenneTableProvider {
                 hook().await;
             }
         }
-        self.plan_scan_from_view(
-            state,
-            projection,
-            filters,
-            limit,
-            scan_view,
-            TombstonePushdown::Apply,
-        )
-        .await
+        let plan = self
+            .plan_scan_from_view(
+                state,
+                projection,
+                filters,
+                limit,
+                scan_view,
+                TombstonePushdown::Apply,
+            )
+            .await?;
+        if captured_schema.as_ref() == planned_schema.as_ref() {
+            return Ok(plan);
+        }
+        let planned = match projection {
+            Some(indices) => Arc::new(planned_schema.project(indices)?),
+            None => planned_schema,
+        };
+        conform_scan_to_planned_schema(plan, &planned)
     }
 
     // Filter-pushdown exactness contract (read before changing the arms below):
@@ -69491,14 +69769,38 @@ mod tests {
         seqs: &[i64],
         vortex_config: VortexConfig,
     ) -> (CayenneTableProvider, TempDir, Vec<String>) {
+        build_seq_prefix_fixture_on_context(table_name, runtime_env, seqs, vortex_config, None)
+            .await
+    }
+
+    /// Like [`build_seq_prefix_fixture_with_config`], opened on `context` when
+    /// one is given, as sibling partitions share their parent's context.
+    async fn build_seq_prefix_fixture_on_context(
+        table_name: &str,
+        runtime_env: Arc<RuntimeEnv>,
+        seqs: &[i64],
+        vortex_config: VortexConfig,
+        context: Option<Arc<CayenneContext>>,
+    ) -> (CayenneTableProvider, TempDir, Vec<String>) {
         use arrow::datatypes::{DataType, Field, Schema};
-        let (provider, _catalog, tmp) =
-            create_cdc_upsert_table_with_vortex_config(table_name, runtime_env, vortex_config)
-                .await;
         let schema = Arc::new(Schema::new(vec![
             Field::new("id", DataType::Int64, false),
             Field::new("value", DataType::Int64, false),
         ]));
+        let (provider, _catalog, tmp) = create_cdc_table_with_schema_on_context(
+            table_name,
+            runtime_env,
+            Arc::clone(&schema),
+            vec!["id".to_string()],
+            vortex_config,
+            OnConflict::Upsert(
+                datafusion_table_providers::util::column_reference::ColumnReference::new(vec![
+                    "id".to_string(),
+                ]),
+            ),
+            context,
+        )
+        .await;
 
         // Hold the compaction lock across the WHOLE fixture (inserts → pin) so the
         // async write-driven lanes can never corrupt the synthetic state. Each CDC
@@ -69764,6 +70066,431 @@ mod tests {
             provider.context.effective_bake_deletion_index_trigger(),
             2 * configured
         );
+    }
+
+    /// A subset merge that already left out the row a tombstone hides keeps the
+    /// tombstone, so the bake that takes it out of the index finds no row left to
+    /// remove. The merge's row counts toward that bake's yield: the tombstone hid
+    /// a real row, and the table keeps its configured trigger.
+    #[tokio::test]
+    async fn a_bake_counts_rows_a_subset_merge_removed_before_it() {
+        let ctx = SessionContext::new();
+        let (provider, _tmp, _ids) = build_seq_prefix_fixture_with_config(
+            "bake_yield_after_subset",
+            ctx.runtime_env(),
+            &[10, 20, 30, 40, 50],
+            VortexConfig {
+                inline_max_rows: 0,
+                deletion_mode: crate::metadata::DeletionMode::Key,
+                // Arm the protected tier for the explicit subset merge below.
+                compaction_trigger_protected_snapshots: 2,
+                compaction_background_interval_ms: 3_600_000,
+                ..VortexConfig::default()
+            },
+        )
+        .await;
+        let configured = provider.context.bake_deletion_index_trigger();
+        install_int64_deletes(&provider, &[(0, 15)]);
+        assert!(
+            provider
+                .compact_protected_snapshots_subset(2)
+                .await
+                .expect("subset merge should not error"),
+            "the two oldest snapshots must merge"
+        );
+        assert_eq!(
+            provider.pk_deletion_snapshot().delete_len(),
+            1,
+            "the subset merge keeps the tombstone"
+        );
+        assert!(
+            provider
+                .bake_seq_prefix_protected_snapshots()
+                .await
+                .expect("bake should not error"),
+            "the merged prefix must bake"
+        );
+        assert_eq!(
+            provider.pk_deletion_snapshot().delete_len(),
+            0,
+            "the bake takes the tombstone out"
+        );
+        assert_eq!(
+            collect_id_value_pairs(&ctx, &provider, "bake_yield_after_subset").await,
+            vec![(1, 10), (2, 20), (3, 30), (4, 40)],
+        );
+        assert_eq!(
+            provider.context.effective_bake_deletion_index_trigger(),
+            configured
+        );
+    }
+
+    /// A bake that takes out tombstones the index held when the table opened
+    /// cannot count the rows a rewrite removed before then, so it records no
+    /// yield. Once it has taken them all out, the table stops tracking them, so
+    /// the next reclaim measures again.
+    #[tokio::test]
+    async fn a_bake_of_tombstones_from_open_keeps_its_trigger() {
+        let ctx = SessionContext::new();
+        let (provider, _tmp, _ids) = build_seq_prefix_fixture(
+            "bake_yield_from_open",
+            ctx.runtime_env(),
+            &[10, 20, 30, 40, 50],
+        )
+        .await;
+        let configured = provider.context.bake_deletion_index_trigger();
+        install_int64_deletes(&provider, &[(1_000, 15), (1_001, 15), (1_002, 15)]);
+        provider
+            .reclaim_yield_inputs
+            .record_tombstones_loaded(Some(15));
+        assert!(
+            provider
+                .bake_seq_prefix_protected_snapshots()
+                .await
+                .expect("bake should not error"),
+            "the older prefix {{0,1}} must bake"
+        );
+        assert_eq!(
+            provider.context.effective_bake_deletion_index_trigger(),
+            configured,
+            "a bake of tombstones from open records no yield"
+        );
+        assert!(
+            !provider.holds_tombstones_from_open(),
+            "the bake took out every tombstone from open"
+        );
+        assert_eq!(provider.tombstones_from_open_through(), None);
+    }
+
+    /// A table reopened over durable tombstones tracks them as tombstones from
+    /// open, up to the highest delete sequence it loaded.
+    #[tokio::test]
+    async fn a_reopened_table_tracks_its_tombstones_from_open() {
+        let ctx = SessionContext::new();
+        let runtime_env = ctx.runtime_env();
+        let config = VortexConfig {
+            inline_max_rows: 0,
+            deletion_mode: crate::metadata::DeletionMode::Key,
+            compaction_background_interval_ms: 0,
+            ..VortexConfig::default()
+        };
+        let (provider, catalog, _tmp) = create_cdc_upsert_table_with_vortex_config(
+            "yield_reopen_tombstones",
+            Arc::clone(&runtime_env),
+            config,
+        )
+        .await;
+        assert_eq!(provider.tombstones_from_open_through(), None);
+        let schema = Arc::clone(&provider.table_metadata.schema);
+        insert_batch(
+            &provider,
+            id_value_batch(Arc::clone(&schema), &[1, 2], &[10, 20]),
+        )
+        .await;
+        insert_batch(&provider, id_value_batch(schema, &[1], &[11])).await;
+        let held = provider.pk_deletion_snapshot().max_sequence_number();
+        assert!(held.is_some(), "precondition: the upsert left a tombstone");
+        drop(provider);
+
+        let reopened = CayenneTableProviderBuilder::new(catalog, runtime_env)
+            .open("yield_reopen_tombstones")
+            .await
+            .expect("reopen");
+        assert_eq!(scan_sorted_ids(&reopened).await, vec![1, 2]);
+        assert_eq!(reopened.tombstones_from_open_through(), held);
+    }
+
+    /// Sibling partitions share one context but each has its own deletion index,
+    /// so the rows one table's subset merge removed count toward that table's
+    /// next bake, not toward a sibling's bake that runs in between.
+    #[tokio::test]
+    async fn a_sibling_bake_does_not_count_the_rows_another_tables_merge_removed() {
+        let ctx = SessionContext::new();
+        let config = VortexConfig {
+            inline_max_rows: 0,
+            deletion_mode: crate::metadata::DeletionMode::Key,
+            // Arm the protected tier for the explicit subset merge below.
+            compaction_trigger_protected_snapshots: 2,
+            compaction_background_interval_ms: 3_600_000,
+            ..VortexConfig::default()
+        };
+        let (merged, _merged_tmp, _merged_ids) = build_seq_prefix_fixture_with_config(
+            "sibling_yield_merged",
+            ctx.runtime_env(),
+            &[10, 20, 30, 40, 50],
+            config.clone(),
+        )
+        .await;
+        let (sibling, _sibling_tmp, _sibling_ids) = build_seq_prefix_fixture_on_context(
+            "sibling_yield_futile",
+            ctx.runtime_env(),
+            &[10, 20, 30, 40, 50],
+            config,
+            Some(Arc::clone(&merged.context)),
+        )
+        .await;
+        let configured = merged.context.bake_deletion_index_trigger();
+
+        install_int64_deletes(&merged, &[(0, 15)]);
+        assert!(
+            merged
+                .compact_protected_snapshots_subset(2)
+                .await
+                .expect("subset merge should not error"),
+            "the two oldest snapshots must merge"
+        );
+
+        // The sibling's tombstones hide none of its rows.
+        install_int64_deletes(&sibling, &[(1_000, 15), (1_001, 15), (1_002, 15)]);
+        assert!(
+            sibling
+                .bake_seq_prefix_protected_snapshots()
+                .await
+                .expect("bake should not error"),
+            "the sibling's older prefix must bake"
+        );
+        assert_eq!(
+            sibling.context.effective_bake_deletion_index_trigger(),
+            configured * usize::try_from(super::super::deletion_yield::MAX_BACKOFF).expect("small"),
+            "a bake whose tombstones hid no row backs off fully"
+        );
+
+        assert!(
+            merged
+                .bake_seq_prefix_protected_snapshots()
+                .await
+                .expect("bake should not error"),
+            "the merged prefix must bake"
+        );
+        assert_eq!(
+            collect_id_value_pairs(&ctx, &merged, "sibling_yield_merged").await,
+            vec![(1, 10), (2, 20), (3, 30), (4, 40)],
+        );
+        assert_eq!(
+            merged.context.effective_bake_deletion_index_trigger(),
+            configured,
+            "the merge's removed row counts toward its own table's bake"
+        );
+    }
+
+    /// Opening a sibling partition on a table's context leaves that table's
+    /// tombstones from open tracked: each table loaded its own deletion index.
+    #[tokio::test]
+    async fn an_empty_sibling_opened_on_the_context_keeps_a_tables_tombstones_from_open() {
+        let ctx = SessionContext::new();
+        let runtime_env = ctx.runtime_env();
+        let config = VortexConfig {
+            inline_max_rows: 0,
+            deletion_mode: crate::metadata::DeletionMode::Key,
+            compaction_background_interval_ms: 0,
+            ..VortexConfig::default()
+        };
+        let (provider, catalog, _tmp) = create_cdc_upsert_table_with_vortex_config(
+            "yield_open_sibling",
+            Arc::clone(&runtime_env),
+            config.clone(),
+        )
+        .await;
+        let schema = Arc::clone(&provider.table_metadata.schema);
+        insert_batch(
+            &provider,
+            id_value_batch(Arc::clone(&schema), &[1, 2], &[10, 20]),
+        )
+        .await;
+        insert_batch(&provider, id_value_batch(Arc::clone(&schema), &[1], &[11])).await;
+        let held = provider.pk_deletion_snapshot().max_sequence_number();
+        assert!(held.is_some(), "precondition: the upsert left a tombstone");
+        drop(provider);
+
+        let reopened = CayenneTableProviderBuilder::new(catalog, Arc::clone(&runtime_env))
+            .open("yield_open_sibling")
+            .await
+            .expect("reopen");
+        assert_eq!(reopened.tombstones_from_open_through(), held);
+
+        let (sibling, _sibling_catalog, _sibling_tmp) = create_cdc_table_with_schema_on_context(
+            "yield_open_sibling_empty",
+            runtime_env,
+            schema,
+            vec!["id".to_string()],
+            config,
+            OnConflict::Upsert(
+                datafusion_table_providers::util::column_reference::ColumnReference::new(vec![
+                    "id".to_string(),
+                ]),
+            ),
+            Some(Arc::clone(&reopened.context)),
+        )
+        .await;
+        assert_eq!(sibling.tombstones_from_open_through(), None);
+        assert_eq!(
+            reopened.tombstones_from_open_through(),
+            held,
+            "an empty sibling's open must not clear this table's tombstones from open"
+        );
+    }
+
+    /// A subset merge whose output an overwrite discarded removed no row from the
+    /// table, so it carries none to the next reclaim.
+    #[tokio::test]
+    async fn a_subset_merge_discarded_by_an_overwrite_carries_no_rows() {
+        let ctx = SessionContext::new();
+        let (provider, _tmp, _ids) = build_seq_prefix_fixture_with_config(
+            "subset_discarded_yield",
+            ctx.runtime_env(),
+            &[10, 20, 30, 40, 50],
+            VortexConfig {
+                inline_max_rows: 0,
+                deletion_mode: crate::metadata::DeletionMode::Key,
+                // Arm the protected tier for the explicit subset merge below.
+                compaction_trigger_protected_snapshots: 2,
+                compaction_background_interval_ms: 3_600_000,
+                ..VortexConfig::default()
+            },
+        )
+        .await;
+        // The merge's inputs hold the row this tombstone hides.
+        install_int64_deletes(&provider, &[(0, 15)]);
+
+        // An overwrite publishes between the merge's catalog commit and its
+        // in-memory publish, as in
+        // `subset_compaction_discards_output_when_snapshot_replaced_mid_pass`.
+        let overwrite_snapshot_id = uuid::Uuid::now_v7().to_string();
+        std::fs::create_dir_all(provider.snapshot_dir_path_for(&overwrite_snapshot_id))
+            .expect("create empty overwrite snapshot dir");
+        let hook_fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        {
+            let provider_in_hook = provider.clone_for_write();
+            let overwrite_id = overwrite_snapshot_id.clone();
+            let fired = Arc::clone(&hook_fired);
+            *provider.test_pre_publish_hook.lock() = Some(Box::new(move || {
+                Box::pin(async move {
+                    provider_in_hook
+                        .publish_overwrite_snapshot(&overwrite_id, None, &HashMap::new())
+                        .await
+                        .expect("mid-pass overwrite publish");
+                    fired.store(true, Ordering::SeqCst);
+                })
+            }));
+        }
+
+        let merged = provider
+            .compact_protected_snapshots_subset(2)
+            .await
+            .expect("subset pass must not error when the guard fires");
+        assert!(
+            hook_fired.load(Ordering::SeqCst),
+            "the pass must reach the post-commit window"
+        );
+        assert!(!merged, "the overwrite discards the merge");
+        assert_eq!(
+            provider.rows_removed_before_reclaim(),
+            0,
+            "a discarded merge removed no row a reclaim could count"
+        );
+    }
+
+    /// A bake drops tombstones from the in-memory index while their deletion
+    /// vectors stay in the catalog, so a reload of the index brings them back.
+    /// The rows they hid were already removed, so the table tracks them as it
+    /// tracks the tombstones it opened with, and the reclaim that takes them out
+    /// again records no yield.
+    #[tokio::test]
+    async fn a_reload_tracks_the_pruned_tombstones_it_brings_back() {
+        let ctx = SessionContext::new();
+        let (provider, _catalog, _tmp) = create_cdc_upsert_table_with_vortex_config(
+            "yield_reload_tombstones",
+            ctx.runtime_env(),
+            VortexConfig {
+                inline_max_rows: 0,
+                deletion_mode: crate::metadata::DeletionMode::Key,
+                compaction_background_interval_ms: 0,
+                ..VortexConfig::default()
+            },
+        )
+        .await;
+        let schema = Arc::clone(&provider.table_metadata.schema);
+        insert_batch(
+            &provider,
+            id_value_batch(Arc::clone(&schema), &[1, 2], &[10, 20]),
+        )
+        .await;
+        insert_batch(&provider, id_value_batch(schema, &[1], &[11])).await;
+        // Settle the maintenance the writes scheduled, so nothing races the reload.
+        drain_post_write_maintenance(&provider).await;
+        let held = provider.pk_deletion_snapshot().max_sequence_number();
+        assert!(held.is_some(), "precondition: the upsert left a tombstone");
+        assert_eq!(
+            provider.tombstones_from_open_through(),
+            None,
+            "opened empty"
+        );
+
+        provider.prune_deletion_index_at_or_below(held.expect("checked above"));
+        assert_eq!(provider.pk_deletion_snapshot().delete_len(), 0);
+        provider
+            .refresh_deletion_cache()
+            .await
+            .expect("reload the deletion index");
+        assert_eq!(
+            provider.pk_deletion_snapshot().max_sequence_number(),
+            held,
+            "precondition: the reload brought the pruned tombstone back"
+        );
+        assert_eq!(provider.tombstones_from_open_through(), held);
+    }
+
+    /// Tombstones loaded at open can leave the index without a prune: an
+    /// overwrite clears them. The table stops tracking them once its index holds
+    /// none, so its next reclaim measures again.
+    #[tokio::test]
+    async fn a_table_stops_tracking_tombstones_from_open_its_index_no_longer_holds() {
+        let ctx = SessionContext::new();
+        let runtime_env = ctx.runtime_env();
+        let (provider, catalog, _tmp) = create_cdc_upsert_table_with_vortex_config(
+            "yield_forget_tombstones",
+            Arc::clone(&runtime_env),
+            VortexConfig {
+                inline_max_rows: 0,
+                deletion_mode: crate::metadata::DeletionMode::Key,
+                compaction_background_interval_ms: 0,
+                ..VortexConfig::default()
+            },
+        )
+        .await;
+        let schema = Arc::clone(&provider.table_metadata.schema);
+        insert_batch(
+            &provider,
+            id_value_batch(Arc::clone(&schema), &[1, 2], &[10, 20]),
+        )
+        .await;
+        insert_batch(&provider, id_value_batch(schema, &[1], &[11])).await;
+        drain_post_write_maintenance(&provider).await;
+        let held = provider.pk_deletion_snapshot().max_sequence_number();
+        assert!(held.is_some(), "precondition: the upsert left a tombstone");
+        drop(provider);
+
+        let reopened = CayenneTableProviderBuilder::new(catalog, runtime_env)
+            .open("yield_forget_tombstones")
+            .await
+            .expect("reopen");
+        assert_eq!(reopened.tombstones_from_open_through(), held);
+        assert!(reopened.holds_tombstones_from_open());
+
+        let overwrite_snapshot_id = uuid::Uuid::now_v7().to_string();
+        std::fs::create_dir_all(reopened.snapshot_dir_path_for(&overwrite_snapshot_id))
+            .expect("create empty overwrite snapshot dir");
+        reopened
+            .publish_overwrite_snapshot(&overwrite_snapshot_id, None, &HashMap::new())
+            .await
+            .expect("publish the overwrite");
+        assert_eq!(
+            reopened.pk_deletion_snapshot().delete_len(),
+            0,
+            "precondition: the overwrite cleared the index"
+        );
+        assert!(!reopened.holds_tombstones_from_open());
+        assert_eq!(reopened.tombstones_from_open_through(), None);
     }
 
     /// A reclaim on an `auto` table still on position deletes, whose tombstones
@@ -74052,6 +74779,29 @@ mod tests {
         vortex_config: VortexConfig,
         on_conflict: OnConflict,
     ) -> (CayenneTableProvider, Arc<dyn MetadataCatalog>, TempDir) {
+        create_cdc_table_with_schema_on_context(
+            table_name,
+            runtime_env,
+            schema,
+            primary_key,
+            vortex_config,
+            on_conflict,
+            None,
+        )
+        .await
+    }
+
+    /// Like [`create_cdc_table_with_schema`], opened on `context` when one is
+    /// given.
+    async fn create_cdc_table_with_schema_on_context(
+        table_name: &str,
+        runtime_env: Arc<RuntimeEnv>,
+        schema: SchemaRef,
+        primary_key: Vec<String>,
+        vortex_config: VortexConfig,
+        on_conflict: OnConflict,
+        context: Option<Arc<CayenneContext>>,
+    ) -> (CayenneTableProvider, Arc<dyn MetadataCatalog>, TempDir) {
         let temp_dir = tempfile::tempdir().expect("temp dir");
         let metadata_dir = format!("{}/metadata", temp_dir.path().to_str().expect("str path"));
         let data_dir = format!("{}/data", temp_dir.path().to_str().expect("str path"));
@@ -74072,10 +74822,11 @@ mod tests {
             vortex_config,
         };
 
-        let provider = CayenneTableProviderBuilder::new(Arc::clone(&catalog), runtime_env)
-            .create(options)
-            .await
-            .expect("table created");
+        let mut builder = CayenneTableProviderBuilder::new(Arc::clone(&catalog), runtime_env);
+        if let Some(context) = context {
+            builder = builder.with_context(context);
+        }
+        let provider = builder.create(options).await.expect("table created");
         (provider, catalog, temp_dir)
     }
 
@@ -86058,6 +86809,167 @@ mod tests {
         assert!(
             collect_id_value_pairs_from_batches(&none_rows).is_empty(),
             "a non-matching predicate must return no inline rows"
+        );
+    }
+
+    datafusion::common::extensions_options! {
+        /// Session config that [`SessionTargetId`] reads when it runs.
+        struct SessionTarget {
+            id: usize, default = 0
+        }
+    }
+
+    impl datafusion::common::config::ConfigExtension for SessionTarget {
+        const PREFIX: &'static str = "cayenne_test_session_target";
+    }
+
+    /// `session_target_id()`: the `id` of the [`SessionTarget`] in the config the
+    /// function runs with, or NULL when that config has none.
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    struct SessionTargetId {
+        signature: datafusion_expr::Signature,
+    }
+
+    impl datafusion_expr::ScalarUDFImpl for SessionTargetId {
+        fn name(&self) -> &'static str {
+            "session_target_id"
+        }
+
+        fn signature(&self) -> &datafusion_expr::Signature {
+            &self.signature
+        }
+
+        fn return_type(
+            &self,
+            _arg_types: &[arrow::datatypes::DataType],
+        ) -> datafusion_common::Result<arrow::datatypes::DataType> {
+            Ok(arrow::datatypes::DataType::Int64)
+        }
+
+        fn invoke_with_args(
+            &self,
+            args: datafusion_expr::ScalarFunctionArgs,
+        ) -> datafusion_common::Result<datafusion_expr::ColumnarValue> {
+            let id = args
+                .config_options
+                .extensions
+                .get::<SessionTarget>()
+                .and_then(|target| i64::try_from(target.id).ok());
+            Ok(datafusion_expr::ColumnarValue::Scalar(
+                datafusion_common::ScalarValue::Int64(id),
+            ))
+        }
+    }
+
+    /// A session whose config holds `SessionTarget { id }`, and the scan filter
+    /// `id = session_target_id()`.
+    fn session_target_ctx_and_filter(id: usize) -> (SessionContext, Expr) {
+        let mut config = datafusion::prelude::SessionConfig::new();
+        config.options_mut().extensions.insert(SessionTarget { id });
+        let udf = datafusion_expr::ScalarUDF::new_from_impl(SessionTargetId {
+            signature: datafusion_expr::Signature::exact(
+                vec![],
+                datafusion_expr::Volatility::Volatile,
+            ),
+        });
+        let filter = datafusion_expr::col("id").eq(udf.call(vec![]));
+        (SessionContext::new_with_config(config), filter)
+    }
+
+    /// Scan `provider` through `ctx` with `filters` pushed into the scan, and
+    /// return the sorted ids.
+    async fn scan_ids_with_filters(
+        provider: &CayenneTableProvider,
+        ctx: &SessionContext,
+        filters: &[Expr],
+    ) -> Vec<i64> {
+        use arrow::array::Int64Array;
+        let plan = provider
+            .scan(&ctx.state(), Some(&vec![0]), filters, None)
+            .await
+            .expect("scan plan");
+        let batches = datafusion::physical_plan::collect(plan, ctx.task_ctx())
+            .await
+            .expect("collect rows");
+        let mut ids = Vec::new();
+        for batch in &batches {
+            let col = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("id column");
+            ids.extend(col.values().iter().copied());
+        }
+        ids.sort_unstable();
+        ids
+    }
+
+    /// A scan filter on the inline branch runs with the querying session's
+    /// config options, so a function in it reads that session's values.
+    #[tokio::test]
+    async fn test_inline_scan_filter_reads_session_config() {
+        let (ctx, filter) = session_target_ctx_and_filter(3);
+        let (provider, _catalog, _tmp) =
+            create_inline_enabled_upsert_table("inline_session_config_filter", ctx.runtime_env())
+                .await;
+        let schema = Arc::clone(&provider.table_metadata.schema);
+        for (id, value) in [(1_i64, 10_i64), (2, 20), (3, 30), (4, 40), (5, 50)] {
+            insert_batch(
+                &provider,
+                id_value_batch(Arc::clone(&schema), &[id], &[value]),
+            )
+            .await;
+        }
+        assert!(
+            provider.cached_inlined_row_count() >= 5,
+            "precondition: all five rows must be live in the inline memtable, got {}",
+            provider.cached_inlined_row_count()
+        );
+
+        assert_eq!(
+            scan_ids_with_filters(&provider, &ctx, &[filter]).await,
+            vec![3],
+            "the inline branch must evaluate session_target_id() with the session's config"
+        );
+    }
+
+    /// A scan filter on the in-memory CDC tier runs with the querying session's
+    /// config options, so a function in it reads that session's values.
+    #[tokio::test]
+    async fn test_mem_tier_scan_filter_reads_session_config() {
+        use arrow::datatypes::{DataType, Field, Schema};
+
+        let (ctx, filter) = session_target_ctx_and_filter(3);
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let vortex_config = VortexConfig {
+            cdc_durability: crate::metadata::CdcDurability::Memory,
+            cdc_mem_tier_min_flush_bytes: 0,
+            ..VortexConfig::default()
+        };
+        let (provider, _temp_dir) = create_cayenne_table_with_config(
+            "mem_tier_session_config_filter",
+            schema,
+            vortex_config,
+            vec!["id".to_string()],
+            ctx.runtime_env(),
+        )
+        .await;
+        let rows = int64_id_batch(&[1, 2, 3, 4, 5]);
+        let bytes = rows.get_array_memory_size() as u64;
+        provider
+            .append_to_mem_tier(vec![rows], &OnConflictDeletions::default(), bytes, 0)
+            .await
+            .expect("append to the RAM tier");
+        assert_eq!(
+            provider.mem_tier.total_rows(),
+            5,
+            "precondition: all five rows must be in the RAM tier"
+        );
+
+        assert_eq!(
+            scan_ids_with_filters(&provider, &ctx, &[filter]).await,
+            vec![3],
+            "the RAM-tier branch must evaluate session_target_id() with the session's config"
         );
     }
 

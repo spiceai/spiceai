@@ -78,6 +78,12 @@ signoff:
 signoff-remote:
 	@./scripts/signoff remote
 
+# Sign-off in your own Amber box: run the checks there on the pushed HEAD, then
+# post the `signoff` status from this machine. See scripts/signoff-amber.
+.PHONY: signoff-amber
+signoff-amber:
+	@./scripts/signoff-amber
+
 .PHONY: test
 test:
 	@cargo test --all --lib
@@ -363,12 +369,11 @@ nextest-packages:
 test-integration:
 	# Test if .env file exists, and login to Spice if not
 	@test -f .env || (`spice login`)
-	# The `adbc::` tests need the SQLite ADBC driver; run them with `dbc install sqlite` and `-E 'test(/^adbc::/)'`, as integration_adbc.yml does.
-	@cargo nextest run -p runtime --test integration --features postgres,mysql,delta_lake,adbc --no-capture -E 'not test(/^adbc::/)'
+	@cargo nextest run -p runtime --test integration --features postgres,mysql,delta_lake,adbc --no-capture
 
 .PHONY: test-integration-without-spiceai-dataset
 test-integration-without-spiceai-dataset:
-	@cargo nextest run -p runtime --test integration --features postgres,mysql,delta_lake,adbc --no-capture -E 'not test(spiceai_integration_test) and not test(/^adbc::/)'
+	@cargo nextest run -p runtime --test integration --features postgres,mysql,delta_lake,adbc --no-capture -E 'not test(spiceai_integration_test)'
 
 .PHONY: test-integration-models
 test-integration-models:

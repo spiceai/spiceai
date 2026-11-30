@@ -38,6 +38,7 @@ mod results;
 mod rqg;
 mod runner;
 mod script;
+mod serve;
 mod slt;
 mod source;
 mod spiced;
@@ -46,6 +47,8 @@ mod tlp;
 mod tpch;
 
 /// The command-line arguments of a run (`testoperator script`).
+pub use serve::{ObjectStoreArgs, serve as serve_object_store};
+
 #[derive(clap::Args)]
 #[expect(
     clippy::struct_excessive_bools,

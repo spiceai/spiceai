@@ -32,10 +32,10 @@ use crate::make_spice_data_sub_directory;
 use search::generation::text_search::index::FullTextDatabaseIndex;
 
 /// Whether registering `dataset` on `connector` will attach a CDC change stream or an append
-/// stream to a full-text index built for it — i.e. whether that index must be constructed with
-/// its deferred-commit window permanently disabled (see `FullTextDatabaseIndex::try_new`'s
-/// `stream_attached` parameter), because it will share a single tantivy writer with a change stream
-/// running outside the sink write lifecycle.
+/// stream to a full-text index built for it — i.e. whether that index must be constructed so that
+/// it does not defer `Append` windows (see `FullTextDatabaseIndex::try_new`'s `stream_attached`
+/// parameter), because it will share a single tantivy writer with a change stream running outside
+/// the sink write lifecycle.
 ///
 /// Mirrors the refresh-mode resolution `DataFusion::create_accelerated_table` performs before
 /// wiring `changes_stream`/`append_stream`, computed here ahead of index construction instead of

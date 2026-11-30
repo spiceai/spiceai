@@ -4031,6 +4031,21 @@ const PARAMETERS: &[ParameterSpec] = &concat_arrays::<
 
 #[async_trait]
 impl DataAccelerator for CayenneAccelerator {
+    async fn stored_data_is_shared(
+        &self,
+        source: &dyn AccelerationSource,
+    ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+        if !source.is_file_accelerated() {
+            return Ok(false);
+        }
+        let catalog = self.catalog_for_source(source).await?;
+        match catalog.get_table(&source.name().to_string()).await {
+            Ok(stored) => Ok(data_in_state_location(catalog.as_ref(), &stored.path)),
+            Err(cayenne::CatalogError::TableNotFound { .. }) => Ok(false),
+            Err(error) => Err(Box::new(error)),
+        }
+    }
+
     async fn writer_role(
         &self,
         source: &dyn AccelerationSource,
@@ -4567,11 +4582,17 @@ impl DataAccelerator for CayenneAccelerator {
             if refuses_datalake_bootstrap(acceleration, source) {
                 return Ok(BootstrapStatus::none());
             }
-            let snapshot_engine = Arc::new(crate::snapshot_engine::CayenneSnapshotEngine::new(
-                catalog,
-                source.name().to_string(),
-                path_buf.clone(),
-            ));
+            let snapshot_engine = Arc::new(
+                self.with_position_sidecar(
+                    crate::snapshot_engine::CayenneSnapshotEngine::new(
+                        catalog,
+                        source.name().to_string(),
+                        path_buf.clone(),
+                    ),
+                    source,
+                )
+                .await,
+            );
 
             Ok(download_snapshot(
                 acceleration,
@@ -5009,14 +5030,13 @@ impl DataAccelerator for CayenneAccelerator {
                 return None;
             }
         };
-        Some(Arc::new(
-            crate::snapshot_engine::CayenneSnapshotEngine::new(
-                catalog,
-                source.name().to_string(),
-                PathBuf::from(dir_path),
-            )
-            .with_serving_providers(Arc::clone(&self.serving_snapshot_providers)),
-        ))
+        let engine = crate::snapshot_engine::CayenneSnapshotEngine::new(
+            catalog,
+            source.name().to_string(),
+            PathBuf::from(dir_path),
+        )
+        .with_serving_providers(Arc::clone(&self.serving_snapshot_providers));
+        Some(Arc::new(self.with_position_sidecar(engine, source).await))
     }
 
     /// Reloads the Cayenne-backed table provider from the snapshot directory
@@ -5298,7 +5318,7 @@ impl DataAccelerator for CayenneAccelerator {
             }
         }
 
-        if plan.changes_decimal_scale() {
+        if plan.reinterprets_stored_bounds() {
             catalog
                 .update_table_schema_dropping_statistics(&table.table_id, &evolved)
                 .await
@@ -5616,6 +5636,30 @@ fn setting_under_vnext_refusal(dataset: &str, setting: UnsupportedSetting) -> St
 }
 
 impl CayenneAccelerator {
+    /// `engine`, carrying the dataset's source positions with its snapshots. When its
+    /// sidecar does not open, the engine neither creates nor restores a snapshot.
+    async fn with_position_sidecar(
+        &self,
+        engine: crate::snapshot_engine::CayenneSnapshotEngine,
+        source: &dyn AccelerationSource,
+    ) -> crate::snapshot_engine::CayenneSnapshotEngine {
+        match self
+            .open_checkpoint_sidecar(source, OpenOption::CreateIfNotExists)
+            .await
+        {
+            Ok(sidecar) => engine.with_sidecar(sidecar),
+            Err(err) => {
+                let message = format!(
+                    "Snapshots of dataset '{}' are not created or restored: Spice cannot open the dataset's source positions in '{}/{METASTORE_DB_FILE}' ({err}). Check that this file is readable and writable. See: https://spiceai.org/docs/components/data-accelerators/cayenne",
+                    source.name(),
+                    self.metadata_dir_for(source.acceleration()),
+                );
+                tracing::warn!("{message}");
+                engine.with_sidecar_error(message)
+            }
+        }
+    }
+
     /// Refuses a file-mode dataset whose own data would be in an object store (an
     /// `s3://` `cayenne_file_path`, S3 Express included, or `cayenne_s3_zone_ids`)
     /// unless `runtime.params.cayenne_vnext` is enabled, where that path stays

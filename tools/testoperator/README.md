@@ -37,6 +37,27 @@ testoperator script --jobs 4 --spiced target/release/spiced test/spicescript
 It exits 0 when every check passes, 1 when a check fails, and 2 when the run can't
 finish (a script that doesn't parse, a source that doesn't start).
 
+## Object store behind S3 latency (`testoperator object-store`)
+
+`testoperator object-store` starts the `rustfs` store a script's `kind: rustfs` source runs, behind the same `latency:` proxy (`--latency s3-standard` delays GET and HEAD by 10-30 ms and every other method by 40-80 ms; `--latency 20ms` delays every response), creates a bucket (`--bucket`, default `benchmarks`), prints the `S3_ENDPOINT`, `S3_KEY`, `S3_SECRET` and `S3_SESSION_TOKEN` exports a spicepod's `${secrets:S3_*}` read (and writes them to `--env-file` once the bucket is ready), and serves until Ctrl-C, which removes its containers. It lets a benchmark keep `runtime.state` behind S3 Standard's request latency on one Mac. For example, CH-benCH SF1 on three arms, with a PostgreSQL started as `.github/actions/setup-chbench-postgres` does and `CHBENCH_PG_HOST` pointing at it (an address `spiced` can resolve: on OrbStack, the container's IP rather than its `*.orb.local` name):
+
+```bash
+rm -f /tmp/s3.env  # so the wait below can't pick up an earlier store's endpoint
+testoperator object-store --latency s3-standard --env-file /tmp/s3.env &  # the S3 arm's store
+store=$!; until [ -s /tmp/s3.env ]; do kill -0 $store || break; sleep 1; done  # written once the bucket is ready
+htap() { testoperator run htap -s spiced -p "test/spicepods/chbench/accelerated/$1.yaml" \
+  --source-type postgres --query-set chbench --scale-factor 1 --rate 9250 --duration 600 \
+  --ready-wait 600 --metrics-dump "$1-metrics.json" --summary-out "$1-summary.md"; }
+source /tmp/s3.env && export GITHUB_RUN_ID=local GITHUB_RUN_ATTEMPT=1
+htap 'postgres-cayenne[file]-adaptive'          # flag off (SQLite metastore)
+htap 'postgres-cayenne[file]-adaptive-vnext'    # flag on, state in .spice/data
+htap 'postgres-cayenne[file]-adaptive-object-native-s3' # flag on, state behind the proxy
+```
+
+The flag-off pod's datalake tier reads the same `S3_*` variables and fails its CDC datasets' startup without them; at SF1 it moves no data there.
+
+Each run prints tpmC, QPH, each query's latency percentiles, replication lag and freshness, and its gates, and writes them to `--summary-out`; `--metrics-dump` keeps the series, including `spiced`'s `/metrics`.
+
 ## Common Options
 
 - `-p, --spicepod-path <SPICEPOD_PATH>`: Path to the `spicepod.yaml` file.
@@ -57,6 +78,9 @@ Run standard benchmarks using the `testoperator run bench [OPTIONS]` command. In
 - `--scenario-query-file <FILE_PATH>`: Path to a YAML file containing custom scenario queries. Required when `--query-set scenario` is specified.
 - `--query-overrides <QUERY_OVERRIDES>`: Optional query overrides. Possible values: `sqlite`, `postgresql`, `mysql`, `spark`, `odbcathena`, `duckdb`.
 - `--scale-factor <SCALE_FACTOR>`: The expected scale factor for the test, used in metrics calculation.
+- `--concurrency <CONCURRENCY>`: The number of clients that run the queries at the same time (default: 1). Each client runs every query, so each query gets `concurrency` times as many samples.
+- `--iterations <N>`: The number of timed runs of each query by each client, after one untimed warmup run (default: 5). Cannot be used with `--duration`.
+- `--duration <SECONDS>`: Run the query set again and again until this time has passed, in place of `--iterations`. This mode has no warmup run, so it takes no result or explain-plan snapshots. Without `--duration`, `bench` runs `--iterations` passes.
 - `--validate`: Compare query results against an oracle. TPC-H / `tpch[parameterized]` at scale factor 1 use the spec answer files. TPC-DS (any scale) and TPC-H at other scale factors compare each query to the same SQL run against unaccelerated clones under a reference schema: when testoperator starts `spiced`, it injects `__test_reference.*` datasets automatically; against an already-running instance, add those clones to the spicepod (`scripts/add_test_reference_datasets.py`) and pass `--reference-schema __test_reference`. ClickBench validates the same way. Scenario query sets validate when expected results are defined in the scenario file. Numeric cells, and numeric `ORDER BY` keys, compare equal when they differ by at most 0.1%, or, when both are written to the same four or more decimal places, by one unit in the last of them and within 1% — where an engine that rounds a decimal result and one that truncates it part ways. Infinities and NaN match only themselves. The scale factor 1 TPC-H, TPC-DS and ClickBench benchmarks in `dispatch/` set `validate_results: true`, except 13 that keep `validate_results: false`. On `tpch/sf1/federated/glue[csv].yaml` and `tpch/sf1/federated/iceberg[hadoop].yaml`, TPC-H Q6 returns a wrong answer: both sources type `l_discount` as a double, and Spice types the literal `0.06 + 0.01` as a `Float64` just below 0.07, so Q6's `BETWEEN` drops the rows at 0.07. The TPC-H tables behind `tpch/sf1/federated/mssql.yaml`, `mssql[catalog].yaml` and `odbc[athena].yaml` hold different text columns than the parquet the answer files were computed from, so no answer file is their oracle. The TPC-H sources that hold `DuckDB` 1.x data — Glue (`glue[catalog]`, `glue[parquet]`), Spice Cloud (`spicecloud`, `spicecloud[catalog]`), `snowflake[catalog]` and `adbc[bigquery]` — cannot match Q2, Q10, Q13 or Q20: `DuckDB` 1.x writes different free-text columns than `dbgen`, whose answers the files hold. The two `ClickBench` arms whose acceleration holds only part of the source — `s3[parquet]-cayenne[file]-partitioned` and `s3[parquet]-cayenne[memory]` — have no oracle either: their `refresh_sql` keeps the rows a runner can hold, while the `__test_reference.*` clone drops acceleration and reads every row. Benchmarks at larger scale factors measure performance and leave `validate_results` unset.
 - `--metrics`: Whether to upload metrics to the Spice OSS benchmarks dashboards. By default, submits to the Production metrics endpoint using the API key specified in the `SPICEAI_BENCHMARK_METRICS_KEY` environment variable. If specified, the metrics delivery endpoint can be overridden with the `SPICEAI_TELEMETRY_ENDPOINT` environment variable.
 - `--disable-caching`: Whether to disable results cache by supplying a `Cache-Control: no-cache` header over the Flight request. Allows disabling results cache separately from spicepod configuration. A benchmark should almost always pass this: `runtime.caching.sql_results` is on by default with a one-second `item_ttl`, and a benchmark runs one warmup query followed by its timed iterations of the same SQL back-to-back, so without it the timed iterations read the cache the warmup filled. The `bench` workflow passes it by default; turn it off only for a spicepod that is benchmarking the cache itself, such as those under `test/spicepods/tpch/sf5/cache`.
@@ -155,9 +179,13 @@ For more examples, see `test/spicepods/http/queries.yaml`.
 
 ### Running Throughput Tests
 
-A throughput test replicates a benchmark test, but runs with multiple concurrent query executors. A throughput test uses the same command options as a benchmark test, with the additional options:
+A throughput test replicates a benchmark test, but runs with multiple concurrent query executors. It first runs a baseline phase with one client, then a measured phase with `--concurrency` clients. A throughput test uses the same command options as a benchmark test, except `--duration`, with these differences:
 
-- `--concurrency <CONCURRENCY>`: The number of concurrent query workers to execute the test.
+- `--concurrency <CONCURRENCY>`: The number of clients in the measured phase (default: 1).
+- `--iterations <N>`: The number of timed runs of each query by each client in the measured phase (default: 2).
+- `--baseline-iterations <N>`: The number of timed runs of each query in the baseline phase (default: 6).
+
+A throughput test has no `--duration`: its throughput metric is computed from a fixed number of runs. Use a load test to run for a time.
 
 A throughput test can specify both `--validate` and `--metrics`, but the effects of these options are ignored. Throughput tests disable snapshotting functionality, and do not support data validation.
 
@@ -181,9 +209,9 @@ testoperator run throughput -p ./benchmarks/file_tpch.yaml -s spiced -d ./.data 
 
 ### Running Load Tests
 
-A load test replicates a throughput test, but instead of running for a set number of query executions (2 by default for throughput tests) load tests run for a specified duration. A load test uses the same command options as a throughput test, with the additional options:
+A load test replicates a throughput test, but instead of running for a set number of query executions (`--iterations`, 2 by default for throughput tests) load tests run for a specified duration. A load test uses the same command options as a throughput test, except `--iterations` and `--baseline-iterations`, with the additional options:
 
-- `--duration <SECONDS>`: The duration of the load test to run in seconds.
+- `--duration <SECONDS>`: The duration of the load test to run in seconds (default: 60).
 - `--run-until-stopped`: Continue the load phase until manually interrupted (Ctrl+C). Warm-up and baseline still use `--duration` to size their runs.
 - `--mark-query-failed-if-exceeds <DURATION>`: Mark queries as failed if they exceed this duration threshold (e.g., "500ms", "2s"). Useful for identifying slow queries that should be treated as failures in metrics.
 
@@ -326,7 +354,7 @@ Where `bodies.jsonl` might look like
 
 ### Running Search Tests
 
-Search tests send each query in the `test_queries` table to the runtime, then calculate NDCG, recall, MRR, and precision at each rank cutoff `k` against the `relevance_data` table. Search tests support the common options.
+Search tests send each query in the `test_queries` table to the runtime, then calculate NDCG, recall, MRR, and precision at each rank cutoff `k` against the `relevance_data` table. Search tests support the common options and `--concurrency` (default: 1), the number of clients that send queries at the same time.
 
 `testoperator run search [OPTIONS] -p <SPICEPOD>`
 
@@ -384,6 +412,7 @@ Where options are:
   ```
 - `--sample-data-enabled`: Whether to use the `sample_data_enabled` HTTP parameter in the `v1/nsql` endpoint. Options: true, false, both. When both, runs `queryset` for both options for `sample_data_enabled`.
 - `--return-sql`: Whether to use the `Accept: application/sql` HTTP header in the `v1/nsql` endpoint. Options: true, false, both. When both, runs `queryset` for both options for `Accept`. 
+- `--concurrency <CONCURRENCY>`: The number of clients that send questions at the same time (default: 1).
 
 ### Running Append Tests
 
@@ -416,6 +445,8 @@ A `bench` test can set `layout` (one) or `layouts` (a list, one run each) to run
 
 A `bench` test can also set `postgres_version`, which runs the bench workflow's local `postgres_tpch` source (TPC-H and TPC-DS at scale factor 1 or 10) on one of the PostgreSQL release lines in `test/source_versions.json`, or `postgres_version: all` for one run on each of them. That file lists the release lines Spice supports and tests for each federated source database: LTS lines only, oldest first, so the newest is the default. Unset, a run uses the workflow's default line. `tpch/sf1/federated/postgres[catalog]-source_versions.yaml` and `tpcds/sf1/federated/postgres-source_versions.yaml` run their benchmark on every listed line each week. A CH-benCH `bench` takes `postgres_version` for its PostgreSQL source too, and an `htap` test takes `source_version`, a line of its spicepod's source (MySQL for a `mysql*` spicepod, otherwise PostgreSQL) or `all`: `dispatch/chbench/sf1-source-versions/` runs the SF1 PostgreSQL and MySQL Cayenne configs on every listed line each week, on runners that start the source in Docker (the in-cluster sources of `spiceai-dev-xlarge-runners` have fixed versions). The integration suite (`.github/workflows/integration.yml`) reads the same file: its `source-versions` job runs the tests that start a PostgreSQL, MySQL or MongoDB container on every listed line but the newest, which the main run covers.
 
+Two scheduled configs run Cayenne with `runtime.params.cayenne_vnext: enabled` and `runtime.state` in an object store, to track correctness and regressions there: `dispatch/tpch/sf1/accelerated/file[parquet]-cayenne[file]-object-native.yaml` (TPC-H SF1, `--validate`) and `dispatch/chbench/sf1/postgres-cayenne[file]-adaptive-object-native-s3.yaml` (CH-benCH SF1 HTAP, with its convergence and analytic gates). Their spicepods keep the state at `s3://benchmarks/cayenne-object-native-state/${env:GITHUB_RUN_ID}-${env:GITHUB_RUN_ATTEMPT}/` and reach the store through `${secrets:S3_ENDPOINT}`, `S3_KEY`, `S3_SECRET` and `S3_SESSION_TOKEN`, which the bench and HTAP workflows set to the in-cluster RustFS, with no added latency. `spiced` reads `runtime.state.location` as written, so testoperator resolves its `${ env:NAME }` references before it starts `spiced` (an unset or empty variable is an error), and each workflow deletes that run's prefix afterwards. To run one locally, start an S3-compatible store with conditional writes that has a `benchmarks` bucket, export the four `S3_*` variables for it (an empty `S3_SESSION_TOKEN` for static keys) and any `GITHUB_RUN_ID` and `GITHUB_RUN_ATTEMPT`, then run the bench or HTAP command as the workflow does, for example `testoperator run bench -s spiced -p 'test/spicepods/tpch/sf1/accelerated/file[parquet]-cayenne[file]-object-native.yaml' -d <dir with the TPC-H parquet files> --query-set tpch --scale-factor 1 --disable-caching=true --validate`.
+
 The release branch the schedule also covers changes only when a fix is cherry-picked onto it, so it dispatches its whole suite once per `spiced` build: a daily run dispatches nothing for it when the build it selects, the newest commit on the branch with a built `spiced`, was already benchmarked by an earlier scheduled run. That record is a workflow artifact kept for 60 days, the repository's artifact-retention limit, so an unchanged build is benchmarked again once that long has passed since its last run. The first scheduled run that finds a build recorded re-runs, once, the failed jobs of every run that build's dispatch created, so a failure that does not reproduce on a second attempt does not stand until the next build. A run that was cancelled is not re-run. Until every first attempt has finished, the build stays unrecorded, and each scheduled run re-runs the first attempts that have failed since.
 
 ### Other Examples
@@ -435,6 +466,8 @@ To run queries on an existing `spiced` instance, ensure your `spiced` instance i
 ```sh
 testoperator run query --query-set tpch --query-overrides duckdb
 ```
+
+`run query` takes the same `--concurrency`, `--iterations` and `--duration` options as `run bench`.
 
 Testoperator will run without explain plan or result snapshotting. Result validation is supported with `--validate`. For TPC-DS (and TPC-H at scale factors other than 1) that requires the running instance to already register a complete reference schema covering every query table — testoperator cannot inject `__test_reference.*` clones into a process it did not start. Add those clones with `scripts/add_test_reference_datasets.py` before starting `spiced`, then pass `--validate` (and `--reference-schema __test_reference` if the spicepod does not already qualify the clones under that schema). Telemetry and metrics emission is not supported.
 

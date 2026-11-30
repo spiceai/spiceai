@@ -237,6 +237,15 @@ fn start_time_query(query: Option<&Query>) -> Query {
     query
 }
 
+/// The warning for a reload that changes the `secrets:` stores. The stores are
+/// loaded once, when spiced starts, so every component keeps resolving its
+/// references through the stores it started with.
+fn reload_secrets_warning(current: &App, new: &App) -> Option<&'static str> {
+    (current.secrets != new.secrets).then_some(
+        "`secrets` changed, but secret stores are loaded when spiced starts: the previous stores stay in effect, also for the components this reload recreates. Restart spiced to apply it.",
+    )
+}
+
 fn warn_on_start_time_only_changes(current: &SpicepodRuntime, new: &SpicepodRuntime) {
     for (section, scope) in start_time_only_changes(current, new) {
         match scope {
@@ -329,6 +338,9 @@ impl Runtime {
             // Most of `runtime.*` sizes or builds something that is already
             // running. Say so rather than silently ignoring the edit.
             warn_on_start_time_only_changes(&current_app.runtime, &new_app.runtime);
+            if let Some(warning) = reload_secrets_warning(current_app, &new_app) {
+                tracing::warn!("{warning}");
+            }
             crate::log_refused_components(&new_app, Some(current_app));
 
             Arc::clone(&self)
@@ -340,14 +352,15 @@ impl Runtime {
             let reloaded_datasets = Arc::clone(&self)
                 .apply_dataset_diff(current_app, &new_app)
                 .await;
-            Arc::clone(&self)
-                .apply_view_diff(current_app, &new_app, &reloaded_datasets)
-                .await;
             // Tools and functions first: a model gets its tools when it loads.
             let changed_tools = self.apply_tool_diff(current_app, &new_app).await;
             crate::datafusion::udf::apply_function_diff(&self, current_app, &new_app).await;
             let changed_function_tools = changed_function_tools(current_app, &new_app);
             let loaded_models = self.apply_model_diff(current_app, &new_app).await;
+            // After functions and models: a view that calls one registers with the new one.
+            Arc::clone(&self)
+                .apply_view_diff(current_app, &new_app, &reloaded_datasets)
+                .await;
             let changed_embeddings =
                 crate::init::embedding::changed_embeddings(current_app, &new_app);
             models_to_reload = Some((
