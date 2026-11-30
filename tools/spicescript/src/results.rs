@@ -105,9 +105,14 @@ pub struct TimingResult {
     /// A load's samples again, by query.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub by_query: Vec<QueryTimingResult>,
-    /// A load's right answers per second.
+    /// A load's right answers per second, or a background's successful
+    /// iterations per second.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub answers_per_s: Option<f64>,
+    /// A background paced by `every:`: its `answers_per_s` is that pace, not
+    /// what the runtime could serve.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub paced_every_ms: Option<f64>,
 }
 
 #[derive(Serialize)]
@@ -240,6 +245,7 @@ impl ScriptResult {
                         })
                         .collect(),
                     answers_per_s: t.samples.per_second,
+                    paced_every_ms: t.samples.paced_every.map(|d| d.as_secs_f64() * 1000.0),
                 })
                 .collect(),
         }
@@ -510,6 +516,7 @@ mod tests {
                 ],
                 by_query: vec![("q1".into(), vec![std::time::Duration::from_micros(1500)])],
                 per_second: Some(12.5),
+                paced_every: Some(std::time::Duration::from_millis(10)),
             },
         });
         let mut results = Results {
@@ -536,7 +543,8 @@ mod tests {
                 "run": "s", "who": "default", "step": 1, "what": "spice-exec: INSERT",
                 "samples_ms": [1.5, 2.0],
                 "by_query": [{ "query": "q1", "samples_ms": [1.5] }],
-                "answers_per_s": 12.5
+                "answers_per_s": 12.5,
+                "paced_every_ms": 10.0
             }])
         );
         assert!(json["scripts"][0].get("repetition").is_none());

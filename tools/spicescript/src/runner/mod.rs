@@ -498,8 +498,11 @@ pub struct Samples {
     pub all: Vec<Duration>,
     /// A load's latencies again, by query, in the load's query order.
     pub by_query: Vec<(String, Vec<Duration>)>,
-    /// A load's right answers per second.
+    /// A load's right answers per second, or a background's successful
+    /// iterations per second.
     pub per_second: Option<f64>,
+    /// A background paced by `every:`, whose rate is that pace, not capacity.
+    pub paced_every: Option<Duration>,
 }
 
 impl From<Vec<Duration>> for Samples {
@@ -614,6 +617,9 @@ struct Background {
     tasks: Vec<tokio::task::JoinHandle<()>>,
     stats: Arc<parking_lot::Mutex<BackgroundStats>>,
     started: Instant,
+    /// `every:`: each loop runs at most once per this long, so its rate is
+    /// set by the script rather than measured.
+    every: Option<Duration>,
 }
 
 #[derive(Default)]

@@ -19,7 +19,7 @@ limitations under the License.
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde_json::Value;
@@ -130,6 +130,7 @@ pub(super) fn start_background(
             tasks,
             stats,
             started: Instant::now(),
+            every: spec.every,
         },
     );
     Ok(())
@@ -201,9 +202,32 @@ pub(super) async fn stop_background(
         unexpected.first().map_or(String::new(), |(t, _)| at(t)),
         unexpected.last().map_or(String::new(), |(t, _)| at(t)),
     );
+    let (shown, per_second) = report(id, &stats, ran, background.every)?;
+    instance.samples = Some(super::Samples {
+        all: stats.latencies.clone(),
+        by_query: Vec::new(),
+        per_second: Some(per_second),
+        paced_every: background.every,
+    });
+    Ok(shown)
+}
+
+/// A stopped background's line and its rate of successful iterations, or why
+/// it measured nothing.
+fn report(
+    id: &str,
+    stats: &BackgroundStats,
+    ran: Duration,
+    every: Option<Duration>,
+) -> Result<(String, f64)> {
     ensure!(
         stats.iterations > 0,
         "background '{id}' never ran an iteration"
+    );
+    ensure!(
+        !stats.latencies.is_empty(),
+        "background '{id}' had no successful iteration: all {} failed with allowed errors, so it measured nothing",
+        stats.iterations
     );
     // The commonest allowed errors, numbers aside, so that what was allowed
     // is seen rather than only counted.
@@ -227,17 +251,60 @@ pub(super) async fn stop_background(
         reason = "a count of iterations is far below 2^52"
     )]
     let per_second = stats.latencies.len() as f64 / ran.as_secs_f64().max(f64::EPSILON);
+    // A paced loop's rate is its pace, not what the runtime could serve.
+    let rate = match every {
+        Some(every) => format!("{per_second:.1}/s, paced at one per {every:?} a loop"),
+        None => format!("{per_second:.1}/s"),
+    };
     let shown = format!(
-        "{} iterations over {:.1}s, {} allowed errors, {latencies} (of {} successful iterations, {per_second:.1}/s){common}",
+        "{} iterations over {:.1}s, {} allowed errors, {latencies} (of {} successful iterations, {rate}){common}",
         stats.iterations,
         ran.as_secs_f64(),
         stats.errors.len(),
         stats.latencies.len(),
     );
-    instance.samples = Some(super::Samples {
-        all: stats.latencies.clone(),
-        by_query: Vec::new(),
-        per_second: Some(per_second),
-    });
-    Ok(shown)
+    Ok((shown, per_second))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::{BackgroundStats, report};
+
+    #[test]
+    fn a_background_that_never_succeeded_measured_nothing_and_fails() {
+        let at = chrono::Utc::now();
+        let failed = BackgroundStats {
+            iterations: 3,
+            latencies: Vec::new(),
+            errors: vec![(at, "503 not ready".into()); 3],
+        };
+        assert_eq!(
+            format!(
+                "{:#}",
+                report("b", &failed, Duration::from_secs(1), None).expect_err("nothing measured")
+            ),
+            "background 'b' had no successful iteration: all 3 failed with allowed errors, so it measured nothing"
+        );
+        let paced = BackgroundStats {
+            iterations: 2,
+            latencies: vec![Duration::from_millis(4), Duration::from_millis(6)],
+            errors: Vec::new(),
+        };
+        let (shown, per_second) = report(
+            "b",
+            &paced,
+            Duration::from_secs(1),
+            Some(Duration::from_millis(500)),
+        )
+        .expect("measured");
+        assert!((per_second - 2.0).abs() < f64::EPSILON, "{per_second}");
+        assert!(
+            shown.ends_with(
+                "max 6.0ms (of 2 successful iterations, 2.0/s, paced at one per 500ms a loop)"
+            ),
+            "{shown}"
+        );
+    }
 }
