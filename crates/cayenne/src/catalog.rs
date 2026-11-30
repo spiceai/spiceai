@@ -276,6 +276,18 @@ pub enum CatalogError {
     ))]
     PkConflictDetectionEnabledOnExistingTable { table_name: String },
 
+    /// The dataset's copy in a shared state location was built from a different
+    /// definition than the one requested (see [`crate::DatasetDefinition`]): opening it
+    /// would serve, and then write, one definition's rows in another's copy.
+    #[snafu(display(
+        "Failed to load dataset '{table_name}' (cayenne): its copy in the state location '{location}' was built from a different definition ({changes}), so this instance neither serves nor writes it rather than mix rows from two definitions in one copy. Revert the change. To replace the copy, restart once with `acceleration.mode: file_create` while no other Spice instance serves the dataset, which rebuilds it from the source for every instance on the location; to keep both copies, give this Spicepod its own `runtime.state.location`. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+    ))]
+    DefinitionChanged {
+        table_name: String,
+        location: String,
+        changes: String,
+    },
+
     /// [`Self::PkConflictDetectionEnabledOnExistingTable`] for a table the caller would
     /// rebuild, but holds until its source can be read
     /// (`SettingsChangeAction::HoldUntilSourceReadable`): the stored rows cannot be
@@ -296,6 +308,27 @@ pub enum CatalogError {
 
 /// Result type for catalog operations.
 pub type CatalogResult<T> = std::result::Result<T, CatalogError>;
+
+/// The durable deletion state a warm-to-datalake promotion keeps; see
+/// [`MetadataCatalog::commit_overwrite_to_cold`].
+#[derive(Debug, Clone, Copy)]
+pub enum ColdTombstoneKeep<'a> {
+    /// Clear all of it: no tombstone can hide a row of any datalake file.
+    Nothing,
+    /// Keep every key-based delete file and insert record whose sequence is
+    /// above this one, and clear the rest.
+    Above(i64),
+    /// Replace every key-based delete file with `delete_files` — the tombstones
+    /// that may still hide a datalake row, rewritten into files of their own —
+    /// and keep the insert records whose sequence is above
+    /// `insert_records_above`.
+    Rewritten {
+        /// The rewritten key-based delete files to register.
+        delete_files: &'a [DeleteFile],
+        /// Insert records at or below this sequence are cleared.
+        insert_records_above: i64,
+    },
+}
 
 /// Snapshot sequence metadata to commit atomically with a related catalog mutation.
 #[derive(Debug, Clone)]
@@ -1510,19 +1543,17 @@ pub trait MetadataCatalog: Send + Sync {
     /// new manifest: the files this promotion wrote plus every existing cold
     /// file it carries forward.
     ///
-    /// `retain_tombstones_above` decides what happens to the deletion state.
-    /// `None` clears all of it, which is correct when no tombstone can hide a
-    /// row of any cold file in `cold_files`. `Some(cutoff)` keeps every
-    /// key-based delete file and every insert record whose sequence is above
-    /// `cutoff` — tombstones that still hide superseded rows of carried-forward
-    /// cold files — and clears the rest, including every position-based delete
-    /// file (those name warm files the overwrite clear retires).
+    /// `keep` decides what happens to the deletion state (see
+    /// [`ColdTombstoneKeep`]): the tombstones that still hide superseded rows of
+    /// carried-forward cold files survive, the rest are cleared. Every
+    /// position-based delete file is cleared regardless — those name warm files
+    /// the overwrite clear retires.
     async fn commit_overwrite_to_cold(
         &self,
         table_id: &str,
         new_snapshot_id: &str,
         cold_files: &[ColdTierFile],
-        retain_tombstones_above: Option<i64>,
+        keep: ColdTombstoneKeep<'_>,
     ) -> CatalogResult<()>;
 
     /// Atomically replace datalake (cold) files: remove the manifest rows of
