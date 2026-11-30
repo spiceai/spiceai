@@ -1657,13 +1657,22 @@ fn encode_batches_to_ipc(batches: &[RecordBatch]) -> Result<Vec<u8>, arrow::erro
 /// The app definition executors receive, and whose secret references they may expand.
 /// It leaves out `runtime.auth` (API keys) and `runtime.tls` (the public endpoints'
 /// private key): an executor builds its endpoint auth and TLS from its own config.
+/// It also leaves out the `params` of each secret store, which hold the credentials
+/// the scheduler uses to reach the store: an executor reads every secret through
+/// the scheduler and needs only the store names.
 fn executor_app_definition(app: &App) -> App {
     let mut app = app.clone();
     app.runtime.auth = None;
     app.runtime.tls = None;
+    for secret in &mut app.secrets {
+        secret.params = None;
+    }
     for spicepod in &mut app.spicepods {
         spicepod.runtime.auth = None;
         spicepod.runtime.tls = None;
+        for secret in &mut spicepod.secrets {
+            secret.params = None;
+        }
     }
     app
 }
@@ -2101,7 +2110,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn get_app_definition_omits_runtime_auth_and_tls_key() {
+    async fn get_app_definition_omits_runtime_auth_tls_key_and_secret_store_params() {
         let dir = tempfile::tempdir().expect("temp dir should be created");
         std::fs::write(
             dir.path().join("spicepod.yaml"),
@@ -2119,6 +2128,11 @@ mod tests {
                  enabled: true\n    \
                  certificate: test-certificate\n    \
                  key: tls-private-test-key\n\
+             secrets:\n  \
+               - from: hashicorp_vault:myapp/config\n    \
+                 name: vault\n    \
+                 params:\n      \
+                   hashicorp_vault_token: vault-store-test-token\n\
              datasets:\n  \
                - from: memory:data\n    \
                  name: orders\n",
@@ -2139,7 +2153,11 @@ mod tests {
             .into_inner()
             .app_json;
 
-        for credential in ["cluster-test-key", "tls-private-test-key"] {
+        for credential in [
+            "cluster-test-key",
+            "tls-private-test-key",
+            "vault-store-test-token",
+        ] {
             assert!(
                 !app_json.contains(credential),
                 "app definition must not carry {credential}: {app_json}"
@@ -2149,6 +2167,18 @@ mod tests {
             serde_json::from_str(&app_json).expect("app definition should deserialize");
         assert_eq!(definition.datasets.len(), 1);
         assert_eq!(definition.datasets[0].name, "orders");
+        let spicepod_stores = definition.spicepods.iter().flat_map(|pod| &pod.secrets);
+        let stores: Vec<_> = definition
+            .secrets
+            .iter()
+            .chain(spicepod_stores)
+            .map(|store| (&*store.name, &*store.from, store.params.is_none()))
+            .collect();
+        assert_eq!(
+            stores,
+            [("vault", "hashicorp_vault:myapp/config", true); 2],
+            "executors build their secret stores from the store names, without params: {app_json}"
+        );
         shutdown.cancel();
     }
 
@@ -2371,6 +2401,55 @@ mod tests {
             .expect_err("a key only runtime.auth references must not expand");
 
         assert_eq!(err.code(), tonic::Code::NotFound);
+        shutdown.cancel();
+    }
+
+    #[tokio::test]
+    async fn expand_secret_denies_key_referenced_only_by_a_secret_store() {
+        let dir = tempfile::tempdir().expect("temp dir should be created");
+        std::fs::write(
+            dir.path().join("spicepod.yaml"),
+            "version: v1\n\
+             kind: Spicepod\n\
+             name: store_app\n\
+             secrets:\n  \
+               - from: hashicorp_vault:myapp/config\n    \
+                 name: vault\n    \
+                 params:\n      \
+                   hashicorp_vault_token: ${ secrets:VAULT_TOKEN }\n\
+             datasets:\n  \
+               - from: memory:data\n    \
+                 name: orders\n    \
+                 params:\n      \
+                   pg_pass: ${ secrets:PG_PASS }\n",
+        )
+        .expect("spicepod should be written");
+        let app = AppBuilder::build_from_path(dir.path())
+            .await
+            .expect("spicepod should load");
+        let secrets = secrets_with(&[("PG_PASS", "correct-horse"), ("VAULT_TOKEN", "store-token")]);
+        let service = make_test_service_with(Some(Arc::new(app)), secrets).await;
+        let (mut client, shutdown) = serve_test_service(service).await;
+
+        let err = client
+            .expand_secret(Request::new(ExpandSecretRequest {
+                executor_id: "executor-1".to_string(),
+                key: "VAULT_TOKEN".to_string(),
+                store: String::new(),
+            }))
+            .await
+            .expect_err("a key only a secret store's params reference must not expand");
+        assert_eq!(err.code(), tonic::Code::NotFound);
+
+        let response = client
+            .expand_secret(Request::new(ExpandSecretRequest {
+                executor_id: "executor-1".to_string(),
+                key: "PG_PASS".to_string(),
+                store: String::new(),
+            }))
+            .await
+            .expect("a key a dataset references still expands");
+        assert_eq!(response.into_inner().value, "correct-horse");
         shutdown.cancel();
     }
 

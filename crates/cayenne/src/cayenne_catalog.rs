@@ -17,7 +17,8 @@ limitations under the License.
 //! Metadata catalog implementation for Cayenne.
 
 use super::catalog::{
-    CatalogError, CatalogResult, MemTierDurableCommit, MetadataCatalog, SnapshotSequenceCommit,
+    CatalogError, CatalogResult, ColdTombstoneKeep, MemTierDurableCommit, MetadataCatalog,
+    SnapshotSequenceCommit,
 };
 use super::metadata::{
     ColdTierFile, CompressionStrategy, CreateTableOptions, DeleteFile, DeletionType,
@@ -1213,8 +1214,8 @@ impl CayenneCatalog {
     /// forward — so the prior manifest rows are cleared first and re-registered
     /// from `cold_files`, which keeps a repeated promotion from double-counting.
     ///
-    /// `retain_tombstones_above` narrows the overwrite clear's deletion-state
-    /// half: see [`MetadataCatalog::commit_overwrite_to_cold`].
+    /// `keep` narrows the overwrite clear's deletion-state half: see
+    /// [`MetadataCatalog::commit_overwrite_to_cold`].
     ///
     /// # Errors
     ///
@@ -1226,8 +1227,19 @@ impl CayenneCatalog {
         table_id: &str,
         new_snapshot_id: &str,
         cold_files: &[ColdTierFile],
-        retain_tombstones_above: Option<i64>,
+        keep: ColdTombstoneKeep<'_>,
     ) -> CatalogResult<()> {
+        let (clear, rewritten_delete_files) = match keep {
+            ColdTombstoneKeep::Nothing => (TombstoneClear::All, &[][..]),
+            ColdTombstoneKeep::Above(cutoff) => (TombstoneClear::AtOrBelow(cutoff), &[][..]),
+            ColdTombstoneKeep::Rewritten {
+                delete_files,
+                insert_records_above,
+            } => (
+                TombstoneClear::DeleteFilesAndInsertRecordsAtOrBelow(insert_records_above),
+                delete_files,
+            ),
+        };
         // The proven overwrite clear FIRST (it also clears the cold manifest —
         // replace-all), then register this graduation's cold files, so cold
         // graduation is exactly an overwrite whose new content lives on the
@@ -1239,8 +1251,8 @@ impl CayenneCatalog {
             table_id,
             new_snapshot_id,
             None,
-            &[],
-            retain_tombstones_above,
+            rewritten_delete_files,
+            clear,
         )
         .await?;
         // One statement per file rather than `execute_many`: each row carries
@@ -1291,15 +1303,14 @@ impl CayenneCatalog {
             new_snapshot_id,
             inlined,
             delete_files,
-            None,
+            TombstoneClear::All,
         )
         .await
     }
 
     /// [`Self::commit_overwrite_in_txn`], with the deletion-state clear narrowed
-    /// by `retain_tombstones_above` (see
-    /// [`MetadataCatalog::commit_overwrite_to_cold`]). `None` is the overwrite's
-    /// wholesale clear.
+    /// by `clear` (see [`MetadataCatalog::commit_overwrite_to_cold`]).
+    /// [`TombstoneClear::All`] is the overwrite's wholesale clear.
     async fn commit_overwrite_clearing_in_txn(
         &self,
         txn: &mut dyn MetastoreTransaction,
@@ -1307,7 +1318,7 @@ impl CayenneCatalog {
         new_snapshot_id: &str,
         inlined: Option<&InlinedData>,
         delete_files: &[crate::metadata::DeleteFile],
-        retain_tombstones_above: Option<i64>,
+        clear: TombstoneClear,
     ) -> CatalogResult<()> {
         for (name, value) in [("table_id", table_id), ("new_snapshot_id", new_snapshot_id)] {
             if uuid::Uuid::parse_str(value).is_err() {
@@ -1335,14 +1346,21 @@ impl CayenneCatalog {
         // and insert record above the cutoff survives. Position-based delete
         // files name warm files this clear retires, so they go regardless.
         // `cutoff` is an i64, interpolated as a bare integer literal.
-        let tombstone_clear = match retain_tombstones_above {
-            None => format!(
+        let tombstone_clear = match clear {
+            TombstoneClear::All => format!(
                 "DELETE FROM cayenne_delete_file WHERE table_id = {table_id_literal}; \
                  DELETE FROM cayenne_insert_record WHERE table_id = {insert_record_table_id_literal}; "
             ),
-            Some(cutoff) => format!(
+            TombstoneClear::AtOrBelow(cutoff) => format!(
                 "DELETE FROM cayenne_delete_file WHERE table_id = {table_id_literal} \
                    AND (source_data_file_path IS NOT NULL OR sequence_number <= {cutoff}); \
+                 DELETE FROM cayenne_insert_record WHERE table_id = {insert_record_table_id_literal} \
+                   AND sequence_number <= {cutoff}; "
+            ),
+            // The kept tombstones arrive rewritten in `delete_files`, inserted
+            // below, so every existing delete file goes.
+            TombstoneClear::DeleteFilesAndInsertRecordsAtOrBelow(cutoff) => format!(
+                "DELETE FROM cayenne_delete_file WHERE table_id = {table_id_literal}; \
                  DELETE FROM cayenne_insert_record WHERE table_id = {insert_record_table_id_literal} \
                    AND sequence_number <= {cutoff}; "
             ),
@@ -1386,8 +1404,9 @@ impl CayenneCatalog {
                 })?;
         }
 
-        // The position deletes that hide the copies later copies superseded, after
-        // the batch above cleared the previous snapshot's.
+        // The position deletes that hide the copies later copies superseded, or
+        // a promotion's rewritten key deletes, after the batch above cleared the
+        // previous snapshot's.
         for chunk in delete_files.chunks(32_000 / 10) {
             let (sql, params) = Self::build_insert_delete_files_chunk_sql(chunk);
             txn.execute(ExecuteParams { sql: &sql, params }).await?;
@@ -1714,7 +1733,12 @@ impl CayenneCatalog {
                     );
                 }
 
-                if configuration_schemas_match(&stored_metadata.schema, &options.schema) {
+                if configuration_schemas_match(&stored_metadata.schema, &options.schema)
+                    || lacks_only_optional_trailing_columns(
+                        &stored_metadata.schema,
+                        &options.schema,
+                    )
+                {
                     return Ok(stored_metadata);
                 }
 
@@ -3812,7 +3836,35 @@ impl MetadataCatalog for CayenneCatalog {
         table_id: &str,
         snapshot_id: &str,
         sequence_number: i64,
+        files: Option<&[SnapshotFile]>,
     ) -> CatalogResult<()> {
+        if let Some(files) = files {
+            let mut tx =
+                self.begin_transaction()
+                    .await
+                    .map_err(|e| CatalogError::InvalidOperation {
+                        message: "Failed to set snapshot sequence".to_string(),
+                        source: Box::new(e),
+                    })?;
+            self.replace_snapshot_files_in_txn(&mut *tx, table_id, snapshot_id, files)
+                .await?;
+            tx.execute(ExecuteParams {
+                sql: SNAPSHOT_SEQUENCE_UPSERT_SQL,
+                params: vec![
+                    MetastoreValue::Text(table_id.to_string()),
+                    MetastoreValue::Text(snapshot_id.to_string()),
+                    MetastoreValue::Integer(sequence_number),
+                ],
+            })
+            .await?;
+            return tx
+                .commit()
+                .await
+                .map_err(|e| CatalogError::InvalidOperation {
+                    message: "Failed to set snapshot sequence".to_string(),
+                    source: Box::new(e),
+                });
+        }
         self.metastore
             .execute_helper(ExecuteParams {
                 sql: SNAPSHOT_SEQUENCE_UPSERT_SQL,
@@ -4080,6 +4132,7 @@ impl MetadataCatalog for CayenneCatalog {
         old_snapshot_ids: &[String],
         new_snapshot_id: &str,
         new_sequence_number: i64,
+        files: Option<&[SnapshotFile]>,
     ) -> CatalogResult<bool> {
         let max_attempts = DEFAULT_CONCURRENT_WRITE_MAX_ATTEMPTS;
         if max_attempts == 0 {
@@ -4095,8 +4148,12 @@ impl MetadataCatalog for CayenneCatalog {
                 }
             })?;
 
-            match self
-                .swap_protected_snapshots_in_txn(
+            let swapped = async {
+                if let Some(files) = files {
+                    self.replace_snapshot_files_in_txn(&mut *tx, table_id, new_snapshot_id, files)
+                        .await?;
+                }
+                self.swap_protected_snapshots_in_txn(
                     &mut *tx,
                     table_id,
                     old_snapshot_ids,
@@ -4104,9 +4161,12 @@ impl MetadataCatalog for CayenneCatalog {
                     new_sequence_number,
                 )
                 .await
-            {
+            }
+            .await;
+            match swapped {
                 // CAS guard failed — an input snapshot is no longer active.
-                // The transaction made no changes; nothing to commit.
+                // Nothing commits: dropping the transaction rolls back any
+                // manifest rows it wrote.
                 Ok(false) => return Ok(false),
                 Ok(true) => match tx.commit().await {
                     Ok(()) => return Ok(true),
@@ -4644,6 +4704,7 @@ impl MetadataCatalog for CayenneCatalog {
                         min_sequence: row.get_i64(5)?,
                         max_sequence: row.get_i64(6)?,
                         digest: row.get_optional_string(7)?,
+                        recorded_statistics: None,
                     })
                 },
             )
@@ -4717,6 +4778,7 @@ impl MetadataCatalog for CayenneCatalog {
                         min_sequence: row.get_i64(5)?,
                         max_sequence: row.get_i64(6)?,
                         digest: row.get_optional_string(7)?,
+                        recorded_statistics: None,
                     })
                 },
             )
@@ -4819,7 +4881,7 @@ impl MetadataCatalog for CayenneCatalog {
         table_id: &str,
         new_snapshot_id: &str,
         cold_files: &[ColdTierFile],
-        retain_tombstones_above: Option<i64>,
+        keep: ColdTombstoneKeep<'_>,
     ) -> CatalogResult<()> {
         // Atomic warm→cold graduation with the same retry-on-conflict shape as
         // commit_compaction/commit_overwrite; the per-attempt work lives in
@@ -4847,7 +4909,7 @@ impl MetadataCatalog for CayenneCatalog {
                     table_id,
                     new_snapshot_id,
                     cold_files,
-                    retain_tombstones_above,
+                    keep,
                 )
                 .await
             {
@@ -6395,6 +6457,18 @@ fn blob_keyed_table_id_value(table_id: &str) -> MetastoreValue {
     )
 }
 
+/// Which deletion state an overwrite-shaped commit clears.
+#[derive(Debug, Clone, Copy)]
+enum TombstoneClear {
+    /// Every delete file and insert record.
+    All,
+    /// Every position-based delete file, and the key-based delete files and
+    /// insert records at or below the sequence.
+    AtOrBelow(i64),
+    /// Every delete file, and the insert records at or below the sequence.
+    DeleteFilesAndInsertRecordsAtOrBelow(i64),
+}
+
 /// SQL `BLOB` literal (`x'<hex>'`) of the `cayenne_insert_record` `table_id`
 /// key for the batch paths that interpolate it (`commit_compaction_in_txn`,
 /// `commit_overwrite_in_txn`) rather than binding a parameter. The bytes are
@@ -6835,7 +6909,7 @@ fn configuration_schemas_match(left: &arrow_schema::Schema, right: &arrow_schema
                 | INFERRED_TABLE_BYTES_METADATA_KEY
         )
     };
-    left.fields() == right.fields()
+    fields_match_ignoring_optional_marker(left.fields(), right.fields())
         && left
             .metadata()
             .iter()
@@ -6844,6 +6918,53 @@ fn configuration_schemas_match(left: &arrow_schema::Schema, right: &arrow_schema
             .metadata()
             .iter()
             .all(|(key, value)| is_statistic(key) || left.metadata().get(key) == Some(value))
+}
+
+/// Whether two field lists are equal once the optional-trailing-column marker
+/// is ignored, so a table created with that marker matches whether or not the
+/// stored schema kept the field's metadata.
+fn fields_match_ignoring_optional_marker(
+    left: &arrow_schema::Fields,
+    right: &arrow_schema::Fields,
+) -> bool {
+    use arrow_tools::metadata_keys::OPTIONAL_TRAILING_COLUMN_METADATA_KEY;
+    let unmarked = |field: &arrow_schema::FieldRef| {
+        let mut metadata = field.metadata().clone();
+        metadata.remove(OPTIONAL_TRAILING_COLUMN_METADATA_KEY);
+        field.as_ref().clone().with_metadata(metadata)
+    };
+    left.len() == right.len()
+        && left
+            .iter()
+            .zip(right.iter())
+            .all(|(left, right)| left == right || unmarked(left) == unmarked(right))
+}
+
+/// Whether `requested` is `stored` with only optional trailing columns added:
+/// nullable fields marked with
+/// [`arrow_tools::metadata_keys::OPTIONAL_TRAILING_COLUMN_METADATA_KEY`],
+/// after every stored field. Such a table is opened with its stored schema and
+/// no schema change is reported; the caller works without those columns.
+fn lacks_only_optional_trailing_columns(
+    stored: &arrow_schema::Schema,
+    requested: &arrow_schema::Schema,
+) -> bool {
+    use arrow_tools::metadata_keys::OPTIONAL_TRAILING_COLUMN_METADATA_KEY;
+    let kept = stored.fields().len();
+    if requested.fields().len() <= kept {
+        return false;
+    }
+    let (head, tail) = requested.fields().split_at(kept);
+    tail.iter().all(|field| {
+        field.is_nullable()
+            && field
+                .metadata()
+                .get(OPTIONAL_TRAILING_COLUMN_METADATA_KEY)
+                .is_some_and(|value| value == "true")
+    }) && configuration_schemas_match(
+        stored,
+        &arrow_schema::Schema::new_with_metadata(head.to_vec(), requested.metadata().clone()),
+    )
 }
 
 /// One setting whose stored value differs from the requested one, named the way an
@@ -7438,6 +7559,7 @@ mod tests {
             min_sequence: 3,
             max_sequence: 4,
             digest: Some("xxh3-128:01".to_string()),
+            recorded_statistics: None,
         };
         let second = SnapshotFile {
             row_count: 10,
@@ -7507,11 +7629,11 @@ mod tests {
         );
 
         catalog
-            .set_snapshot_sequence(&table_id, &snapshot_id, 5)
+            .set_snapshot_sequence(&table_id, &snapshot_id, 5, None)
             .await
             .expect("first sequence upsert");
         catalog
-            .set_snapshot_sequence(&table_id, &snapshot_id, 9)
+            .set_snapshot_sequence(&table_id, &snapshot_id, 9, None)
             .await
             .expect("second sequence upsert");
         assert_eq!(
@@ -7521,6 +7643,51 @@ mod tests {
                 .expect("read sequence"),
             Some(9)
         );
+
+        // Named files commit with the sequence.
+        let file = SnapshotFile {
+            table_id: table_id.clone(),
+            snapshot_id: snapshot_id.clone(),
+            file_path: "b.vortex".to_string(),
+            row_count: 3,
+            file_size_bytes: 30,
+            min_sequence: 11,
+            max_sequence: 11,
+            digest: None,
+            recorded_statistics: None,
+        };
+        catalog
+            .set_snapshot_sequence(
+                &table_id,
+                &snapshot_id,
+                11,
+                Some(std::slice::from_ref(&file)),
+            )
+            .await
+            .expect("sequence with files");
+        assert_eq!(
+            catalog
+                .get_snapshot_sequence(&table_id, &snapshot_id)
+                .await
+                .expect("read sequence"),
+            Some(11)
+        );
+        let named: Vec<(String, i64, i64, i64, i64)> = catalog
+            .get_snapshot_files(&table_id, &snapshot_id)
+            .await
+            .expect("read manifest")
+            .into_iter()
+            .map(|f| {
+                (
+                    f.file_path,
+                    f.row_count,
+                    f.file_size_bytes,
+                    f.min_sequence,
+                    f.max_sequence,
+                )
+            })
+            .collect();
+        assert_eq!(named, vec![("b.vortex".to_string(), 3, 30, 11, 11)]);
     }
 
     /// Both manifest rewrites write the whole manifest in one batch; every row
@@ -7539,6 +7706,7 @@ mod tests {
                 min_sequence: i,
                 max_sequence: i + 1,
                 digest: (i % 2 == 0).then(|| format!("xxh3-128:{i:032x}")),
+                recorded_statistics: None,
             })
             .collect();
 
@@ -7629,7 +7797,7 @@ mod tests {
                 &table_id,
                 &new_snapshot_id,
                 &[with_bloom.clone(), without_bloom.clone()],
-                None,
+                ColdTombstoneKeep::Nothing,
             )
             .await
             .expect("commit cold files");
@@ -7745,7 +7913,7 @@ mod tests {
                 &table_id,
                 &uuid::Uuid::now_v7().to_string(),
                 std::slice::from_ref(&cold),
-                Some(10),
+                ColdTombstoneKeep::Above(10),
             )
             .await
             .expect("commit keeping tombstones above 10");
@@ -7778,12 +7946,61 @@ mod tests {
             "the manifest is registered in the same commit"
         );
 
+        // Rewritten: the commit replaces every delete file with the rewritten
+        // ones, keeping their sequences, and cuts insert records at its own
+        // sequence.
+        let rewritten = DeleteFile {
+            delete_file_id: uuid::Uuid::now_v7().to_string(),
+            table_id: table_id.clone(),
+            source_data_file_path: None,
+            path: "/tmp/cold_retain_rewritten.arrow".to_string(),
+            path_is_relative: false,
+            format: "arrow_ipc".to_string(),
+            delete_count: 1,
+            file_size_bytes: 64,
+            deletion_type: DeletionType::KeyBased,
+            sequence_number: 11,
+            reinsert_sequence: Some(11),
+        };
         catalog
             .commit_overwrite_to_cold(
                 &table_id,
                 &uuid::Uuid::now_v7().to_string(),
                 std::slice::from_ref(&cold),
-                None,
+                ColdTombstoneKeep::Rewritten {
+                    delete_files: std::slice::from_ref(&rewritten),
+                    insert_records_above: 12,
+                },
+            )
+            .await
+            .expect("commit replacing the delete files with rewritten ones");
+        let kept: Vec<(String, i64, Option<i64>)> = catalog
+            .get_table_delete_files(&table_id)
+            .await
+            .expect("list delete files")
+            .into_iter()
+            .map(|f| (f.path, f.sequence_number, f.reinsert_sequence))
+            .collect();
+        assert_eq!(
+            kept,
+            vec![("/tmp/cold_retain_rewritten.arrow".to_string(), 11, Some(11))],
+            "only the rewritten delete file remains, with its sequence and reinsert sequence"
+        );
+        assert!(
+            catalog
+                .get_insert_records(&table_id)
+                .await
+                .expect("list insert records")
+                .is_empty(),
+            "the insert record at the rewritten commit's cutoff is cleared"
+        );
+
+        catalog
+            .commit_overwrite_to_cold(
+                &table_id,
+                &uuid::Uuid::now_v7().to_string(),
+                std::slice::from_ref(&cold),
+                ColdTombstoneKeep::Nothing,
             )
             .await
             .expect("commit clearing every tombstone");
@@ -7866,7 +8083,7 @@ mod tests {
                     cold("s3://b/b.vortex", 2),
                     cold("s3://b/c.vortex", 3),
                 ],
-                None,
+                ColdTombstoneKeep::Nothing,
             )
             .await
             .expect("seed the manifest");
@@ -7969,7 +8186,7 @@ mod tests {
                 &table_id,
                 &uuid::Uuid::now_v7().to_string(),
                 std::slice::from_ref(&cold),
-                None,
+                ColdTombstoneKeep::Nothing,
             )
             .await
             .expect("seed a cold file whose statistics blob is the scale-2 bound");
@@ -10188,15 +10405,15 @@ mod tests {
                 .expect("Failed to create table");
 
             catalog
-                .set_snapshot_sequence(&table_id, &snapshot_1, 10)
+                .set_snapshot_sequence(&table_id, &snapshot_1, 10, None)
                 .await
                 .expect("Failed to set snapshot seq");
             catalog
-                .set_snapshot_sequence(&table_id, &snapshot_2, 20)
+                .set_snapshot_sequence(&table_id, &snapshot_2, 20, None)
                 .await
                 .expect("Failed to set snapshot seq");
             catalog
-                .set_snapshot_sequence(&table_id, &snapshot_3, 30)
+                .set_snapshot_sequence(&table_id, &snapshot_3, 30, None)
                 .await
                 .expect("Failed to set snapshot seq");
 
@@ -10738,6 +10955,7 @@ mod tests {
             min_sequence: 1,
             max_sequence: 1,
             digest: None,
+            recorded_statistics: None,
         };
         catalog
             .replace_snapshot_files(&table_id, &snapshot_id, std::slice::from_ref(&old))
@@ -10817,7 +11035,7 @@ mod tests {
         let protected_snapshot_id = uuid::Uuid::now_v7().to_string();
         let dead_snapshot_id = uuid::Uuid::now_v7().to_string();
         catalog
-            .set_snapshot_sequence(&table_id, &protected_snapshot_id, 7)
+            .set_snapshot_sequence(&table_id, &protected_snapshot_id, 7, None)
             .await
             .expect("register the protected snapshot");
 
@@ -10830,6 +11048,7 @@ mod tests {
             min_sequence: 1,
             max_sequence: 1,
             digest: None,
+            recorded_statistics: None,
         };
         for file in [
             row(&current_snapshot_id, "c0.vortex", 10, 100),
@@ -11040,6 +11259,7 @@ mod tests {
             min_sequence: seq,
             max_sequence: seq,
             digest: None,
+            recorded_statistics: None,
         };
 
         // The per-file stats cache (`cayenne_snapshot_file_statistics`) is the
@@ -11071,13 +11291,19 @@ mod tests {
         // `p_new` is placed on the roster by the swap itself, so it is not seeded here.
         for (snapshot_id, seq) in [(&input_a, 1), (&input_b, 2), (&survivor, 3)] {
             catalog
-                .set_snapshot_sequence(&table_id, snapshot_id, seq)
+                .set_snapshot_sequence(&table_id, snapshot_id, seq, None)
                 .await
                 .expect("seed roster row");
         }
 
         let swapped = catalog
-            .swap_protected_snapshots(&table_id, &[input_a.clone(), input_b.clone()], &p_new, 4)
+            .swap_protected_snapshots(
+                &table_id,
+                &[input_a.clone(), input_b.clone()],
+                &p_new,
+                4,
+                None,
+            )
             .await
             .expect("swap protected snapshots");
         assert!(
@@ -11223,6 +11449,7 @@ mod tests {
             min_sequence: seq,
             max_sequence: seq,
             digest: None,
+            recorded_statistics: None,
         };
 
         let seed_stats = |snapshot_id: &str, path: &str| SnapshotFileStatistics {
@@ -11348,6 +11575,7 @@ mod tests {
             min_sequence: seq,
             max_sequence: seq,
             digest: None,
+            recorded_statistics: None,
         };
         let seed_stats = |snapshot_id: &str, path: &str| SnapshotFileStatistics {
             table_id: table_id.clone(),
@@ -11367,12 +11595,18 @@ mod tests {
             .await
             .expect("seed stats-cache row");
         catalog
-            .set_snapshot_sequence(&table_id, &input_a, 1)
+            .set_snapshot_sequence(&table_id, &input_a, 1, None)
             .await
             .expect("seed roster row");
 
         let swapped = catalog
-            .swap_protected_snapshots(&table_id, &[input_a.clone(), input_b.clone()], &p_new, 4)
+            .swap_protected_snapshots(
+                &table_id,
+                &[input_a.clone(), input_b.clone()],
+                &p_new,
+                4,
+                None,
+            )
             .await
             .expect("swap protected snapshots");
         assert!(
@@ -11711,7 +11945,7 @@ mod tests {
         for (idx, id) in folded.iter().chain(std::iter::once(&late)).enumerate() {
             let seq = i64::try_from(idx).expect("test index fits in i64") + 1;
             catalog
-                .set_snapshot_sequence(&table_id, id, seq)
+                .set_snapshot_sequence(&table_id, id, seq, None)
                 .await
                 .expect("Failed to register protected snapshot");
         }
@@ -13565,6 +13799,7 @@ mod tests {
                 min_sequence: 0,
                 max_sequence: 0,
                 digest: None,
+                recorded_statistics: None,
             });
         }
         catalog
@@ -13746,7 +13981,7 @@ mod tests {
         let table = catalog.get_table("protected").await.expect("get table");
         let protected_id = "protected-snapshot";
         catalog
-            .set_snapshot_sequence(&table.table_id, protected_id, 7)
+            .set_snapshot_sequence(&table.table_id, protected_id, 7, None)
             .await
             .expect("register the protected snapshot");
         catalog
@@ -13762,6 +13997,7 @@ mod tests {
                     min_sequence: 7,
                     max_sequence: 7,
                     digest: None,
+                    recorded_statistics: None,
                 }],
             )
             .await

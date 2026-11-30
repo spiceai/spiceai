@@ -20,10 +20,10 @@ limitations under the License.
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde_json::Value;
 
-use crate::script::{HttpStep, Timing};
+use crate::script::{HttpStep, Tier, Timing};
 
 use super::{Instance, Sources, max_wait, metric_value, namespace, one_line, settled};
 
@@ -145,9 +145,19 @@ pub(super) async fn refresh(
 
 /// Runs the `spice` CLI against the instance's runtime and checks its exit
 /// status and output.
+///
+/// The CLI runs in the instance's directory, as a user runs it in their app's,
+/// so a command that edits `./spicepod.yaml` (`spice dataset configure`) edits
+/// the instance's. `input` is written to its standard input, for the prompts
+/// of an interactive command. A spicepod the command changed becomes the
+/// spicepod of the tier the step reaches (the upstream's or the sidecar's), so
+/// a later `start` or `restart` keeps the change rather than writing the
+/// script's spicepod over it.
 pub(super) async fn spice_cli(
-    instance: &Instance,
+    instance: &mut Instance,
+    tier: Tier,
     args: &[String],
+    input: Option<&str>,
     output_contains: Option<&str>,
     expect_error: bool,
 ) -> Result<String> {
@@ -155,23 +165,65 @@ pub(super) async fn spice_cli(
         .iter()
         .map(|a| instance.sql(a))
         .collect::<Result<Vec<_>>>()?;
+    let input = input.map(|i| instance.sql(i)).transpose()?;
+    // Before the first start the directory holds no spicepod yet; a command
+    // that edits one needs the instance's to be there.
+    let spicepod_path = instance.spiced.dir.join("spicepod.yaml");
+    if !spicepod_path.exists() {
+        std::fs::write(&spicepod_path, saved_spicepod(instance, tier)?)?;
+    }
+    let before = std::fs::read_to_string(&spicepod_path)?;
     // `spice sql` reaches the runtime over Flight, which it addresses
     // separately from HTTP.
     let flight = (args.first().map(String::as_str) == Some("sql"))
         .then(|| ["--endpoint".to_string(), instance.spiced.flight_endpoint()]);
-    let out = tokio::process::Command::new(&instance.spice_cli)
+    let mut child = tokio::process::Command::new(&instance.spice_cli)
         .args(&args)
         .args(["--http-endpoint", &instance.spiced.http_endpoint()])
         .args(flight.iter().flatten())
-        .stdin(std::process::Stdio::null())
-        .output()
-        .await
+        .current_dir(&instance.spiced.dir)
+        .stdin(if input.is_some() {
+            std::process::Stdio::piped()
+        } else {
+            std::process::Stdio::null()
+        })
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
         .with_context(|| {
             format!(
                 "Failed to run {}; pass --spice-cli",
                 instance.spice_cli.display()
             )
         })?;
+    let stdin = child.stdin.take();
+    // Input is written while the output is drained, both inside the timeout: a
+    // command that prints more than a pipe holds before reading all its input
+    // would otherwise never finish either.
+    let feed = async move {
+        use tokio::io::AsyncWriteExt;
+        let (Some(input), Some(mut stdin)) = (input, stdin) else {
+            return Ok(());
+        };
+        match stdin.write_all(input.as_bytes()).await {
+            // A command that exits without reading all its input is judged by
+            // its status and output below, not by the input it left.
+            Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+            // Dropped once written: a prompt the input does not answer reads
+            // end of input rather than waiting for more.
+            other => other,
+        }
+    };
+    let (written, exited) = tokio::time::timeout(
+        Duration::from_secs(120),
+        futures::future::join(feed, child.wait_with_output()),
+    )
+    .await
+    .with_context(|| format!("`spice {}` did not exit within 120s", args.join(" ")))?;
+    written.with_context(|| format!("Failed to write the input of `spice {}`", args.join(" ")))?;
+    let out = exited?;
+    adopt_spicepod(instance, tier, &spicepod_path, &before)?;
     let output = format!(
         "{}{}",
         String::from_utf8_lossy(&out.stdout),
@@ -203,9 +255,62 @@ pub(super) async fn spice_cli(
     Ok(one_line(output.trim(), 100))
 }
 
+/// The spicepod `start` writes for the tier a step reaches: while a step
+/// reaches the sidecar, `instance.spiced` is the sidecar, but the instance's
+/// own spicepod is still the upstream's.
+fn saved_spicepod(instance: &Instance, tier: Tier) -> Result<&str> {
+    Ok(match tier {
+        Tier::Upstream => &instance.spicepod_yaml,
+        Tier::Sidecar => instance
+            .sidecar
+            .as_ref()
+            .map(|sidecar| sidecar.spicepod_yaml.as_str())
+            .context("a sidecar step on an instance without a sidecar")?,
+    })
+}
+
+/// Makes the spicepod on disk the tier's when a `spice` command changed it
+/// from `before`. Compared with what the file held, not with the saved
+/// spicepod, which `start` may have rendered differently.
+fn adopt_spicepod(
+    instance: &mut Instance,
+    tier: Tier,
+    path: &std::path::Path,
+    before: &str,
+) -> Result<()> {
+    let on_disk = std::fs::read_to_string(path)?;
+    if on_disk == before {
+        return Ok(());
+    }
+    // A cluster's executors were started from the spicepod as it was, in
+    // directories of their own: they would get the edit without the files it
+    // references (`datasets/<name>/dataset.yaml`) and without the cluster's
+    // partitioning of new accelerations.
+    ensure!(
+        tier == Tier::Sidecar || instance.executors.is_empty(),
+        "`spice` changed the spicepod of a cluster instance, which its executors cannot \
+         follow; set `defaults.single-node` with the reason so --cluster skips the script"
+    );
+    match tier {
+        Tier::Upstream => {
+            instance.spicepod = yaml::from_str(&on_disk)
+                .with_context(|| format!("the spicepod `spice` wrote is not YAML: {on_disk}"))?;
+            instance.spicepod_yaml = on_disk;
+        }
+        Tier::Sidecar => {
+            instance
+                .sidecar
+                .as_mut()
+                .context("a sidecar step on an instance without a sidecar")?
+                .spicepod_yaml = on_disk;
+        }
+    }
+    Ok(())
+}
+
 /// Sends the step's request, retrying as its timing asks, until the response
-/// carries what the step expects.
-pub(super) async fn http_step(instance: &Instance, step: &HttpStep) -> Result<String> {
+/// carries what the step expects, then keeps the values it captures.
+pub(super) async fn http_step(instance: &mut Instance, step: &HttpStep) -> Result<String> {
     let started = Instant::now();
     let headers = step
         .headers
@@ -218,13 +323,27 @@ pub(super) async fn http_step(instance: &Instance, step: &HttpStep) -> Result<St
         .iter()
         .map(|(k, v)| Ok((k.clone(), instance.sql(v)?)))
         .collect::<Result<Vec<_>>>()?;
-    let path = with_query(&step.path, &query);
-    loop {
+    let path = with_query(&instance.sql(&step.path)?, &query);
+    let instance_ref = &*instance;
+    let outcome = loop {
         let result = async {
-            let (status, got, text) = instance
+            let response = instance_ref
                 .spiced
                 .http(&step.method, &path, &headers, body.as_deref(), &step.key)
-                .await?;
+                .await;
+            if step.refused {
+                return match response {
+                    Err(e) if is_connection_refused(&e) => {
+                        Ok(("connection refused".to_string(), String::new()))
+                    }
+                    Err(e) => Err(e.context("expected the connection to be refused")),
+                    Ok((status, _, text)) => Err(anyhow!(
+                        "spiced answered {status}, expected the connection to be refused: {}",
+                        one_line(&text, 200)
+                    )),
+                };
+            }
+            let (status, got, text) = response?;
             let mut problems = Vec::new();
             if let Some(expected) = step.status
                 && status != expected
@@ -278,14 +397,54 @@ pub(super) async fn http_step(instance: &Instance, step: &HttpStep) -> Result<St
                         .map(|(k, v)| format!("{k}: {v}"))
                 })
                 .collect();
-            Ok(format!("{status} {}", shown.join(", ")))
+            Ok((format!("{status} {}", shown.join(", ")), text))
         }
         .await;
         if let Some(outcome) = settled(step.timing, started, result) {
-            return outcome;
+            break outcome;
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
+    };
+    let (shown, text) = outcome?;
+    capture(instance, &step.capture, &text)?;
+    Ok(shown)
+}
+
+/// Keeps the values of the JSON body `text` that `pointers` names, as
+/// `${captured.<name>}` for later steps.
+fn capture(instance: &mut Instance, pointers: &[(String, String)], text: &str) -> Result<()> {
+    if pointers.is_empty() {
+        return Ok(());
     }
+    let body: Value = serde_json::from_str(text)
+        .with_context(|| format!("`capture` needs a JSON body, got {}", one_line(text, 200)))?;
+    let Value::Object(context) = &mut instance.context else {
+        bail!("the instance's placeholders are not a mapping");
+    };
+    let Value::Object(captured) = context
+        .entry("captured")
+        .or_insert_with(|| Value::Object(serde_json::Map::new()))
+    else {
+        bail!("`captured` is not a mapping");
+    };
+    for (name, pointer) in pointers {
+        let value = body.pointer(pointer).with_context(|| {
+            format!(
+                "`capture` {name}: {pointer} reaches nothing in {}",
+                one_line(text, 200)
+            )
+        })?;
+        captured.insert(name.clone(), value.clone());
+    }
+    Ok(())
+}
+
+/// Whether `error` is a request that no listener accepted.
+fn is_connection_refused(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .filter_map(|cause| cause.downcast_ref::<std::io::Error>())
+        .any(|io| io.kind() == std::io::ErrorKind::ConnectionRefused)
 }
 
 /// `path` with `query` encoded and appended, after any query string `path`

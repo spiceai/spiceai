@@ -136,7 +136,7 @@ async fn plant_full_pre_overwrite_state(
 
     // 3. cayenne_snapshot_sequence row.
     catalog
-        .set_snapshot_sequence(table_id, snapshot_id, 17)
+        .set_snapshot_sequence(table_id, snapshot_id, 17, None)
         .await
         .expect("set_snapshot_sequence");
 
@@ -787,6 +787,7 @@ fn manifest_rows(table_id: &str, snapshot_id: &str, files: &[&str]) -> Vec<Snaps
             min_sequence: n,
             max_sequence: n,
             digest: Some(format!("xxh3-128:{n:032x}")),
+            recorded_statistics: None,
         })
         .collect()
 }

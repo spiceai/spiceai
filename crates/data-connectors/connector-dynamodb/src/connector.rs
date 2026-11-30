@@ -261,6 +261,16 @@ impl DataConnectorFactory for DynamoDBFactory {
     fn parameters(&self) -> &'static [ParameterSpec] {
         PARAMETERS
     }
+
+    fn source_identity(
+        &self,
+        params: &runtime_parameters::Parameters,
+    ) -> Result<Option<Vec<(String, String)>>, String> {
+        Ok(Some(data_connector_api::source_identity_of(
+            params,
+            &["aws_region", "endpoint_url"],
+        )))
+    }
 }
 
 #[async_trait]
@@ -901,6 +911,7 @@ async fn emit_overwrite_then_live(
         checkpoint_batch,
         false, // readiness comes from the live stream, preserving prior behavior
         false, // not a history-unavailable signal: this is the bootstrap checkpoint barrier
+        false,
     );
 
     let live = match changes_stream_from_checkpoint(

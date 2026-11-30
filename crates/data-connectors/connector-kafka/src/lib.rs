@@ -324,6 +324,16 @@ impl DataConnectorFactory for KafkaFactory {
         PARAMETERS
     }
 
+    fn source_identity(
+        &self,
+        params: &runtime_parameters::Parameters,
+    ) -> Result<Option<Vec<(String, String)>>, String> {
+        Ok(Some(data_connector_api::source_identity_of(
+            params,
+            &["bootstrap_servers"],
+        )))
+    }
+
     fn supports_unsupported_type_action(&self) -> bool {
         false
     }
@@ -486,7 +496,7 @@ async fn init_kafka_consumer(
         InvalidConfigurationNoSourceSnafu {
             dataconnector: "kafka",
             message: format!(
-                "Locally accelerated data belongs to a different Kafka topic (was '{}', now '{topic}'). Remove the acceleration file or rename the dataset to proceed.",
+                "Locally accelerated data belongs to a different Kafka topic (was '{}', now '{topic}'). Remove the acceleration file, and the dataset's snapshots when snapshots are enabled, or rename the dataset to proceed.",
                 metadata.topic
             ),
             connector_component: ConnectorComponent::from(dataset),
@@ -499,7 +509,7 @@ async fn init_kafka_consumer(
             InvalidConfigurationNoSourceSnafu {
                 dataconnector: "kafka",
                 message: format!(
-                    "Locally accelerated data belongs to a different Kafka consumer group (was '{}', now '{group_id}'). Remove the acceleration file or rename the dataset to proceed.",
+                    "Locally accelerated data belongs to a different Kafka consumer group (was '{}', now '{group_id}'). Remove the acceleration file, and the dataset's snapshots when snapshots are enabled, or rename the dataset to proceed.",
                     metadata.consumer_group_id
                 ),
                 connector_component: ConnectorComponent::from(dataset),

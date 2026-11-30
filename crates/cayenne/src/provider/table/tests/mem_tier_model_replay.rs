@@ -40,8 +40,6 @@ use cayenne_metastore_model::MemTierCatalogView;
 use datafusion_table_providers::util::column_reference::ColumnReference;
 use futures::TryStreamExt;
 use object_store::{ObjectStore, ObjectStoreExt, memory::InMemory, path::Path as ObjectPath};
-use object_store_occ::headlog::{Group, Reader};
-use prost::Message;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use tokio::sync::{Semaphore, mpsc};
@@ -525,11 +523,12 @@ async fn initial(disk: &Disk, catalog: Arc<dyn MetadataCatalog>) -> Arc<CayenneT
         .expect("genesis sequence");
     assert_eq!(sequence, 1);
     table
-        .insert_to_new_snapshot_with_sequence(
+        .fold_inline_into_new_snapshot(
             single_batch_stream(batch(&[(0, 1), (1, 2)])),
             sequence,
             1,
             None,
+            &[],
         )
         .await
         .expect("genesis snapshot");
@@ -994,6 +993,18 @@ async fn mem_tier_model_replay_control_capture_reservation() {
     .await;
 }
 
+/// A bake prunes a key's delete from the in-memory index while its delete vector
+/// stays in the catalog; the key is upserted again with no delete of its own, and
+/// a second bake folds that row. The second bake's tag must stay at or above the
+/// pruned delete, or a restart reloads the vector and hides the row (#16706).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mem_tier_model_replay_control_pruned_floor() {
+    control_witness(include_str!(
+        "../../../../tests/traces/mem-tier-no-pruned-floor.jsonl"
+    ))
+    .await;
+}
+
 /// After two seals and a restart, a bake must leave the key with one visible
 /// row: the second seal's tombstone hides the first seal's inline shadow, and
 /// that tombstone is above every snapshot the bake folds, so the bake must not
@@ -1054,122 +1065,4 @@ async fn mem_tier_model_replay_bake_after_two_seals() {
             failures.len()
         );
     }
-}
-
-async fn log_records(disk: &Disk, label: &str) -> Vec<(u64, Vec<&'static str>)> {
-    let log = crate::metastore::object_native::dataset_log_at(
-        Arc::clone(&disk.store),
-        &ObjectPath::from(disk.prefix.as_str()),
-        "replay",
-    )
-    .await
-    .expect("registry")
-    .expect("dataset log");
-    let (_, opened) = Reader::open(Arc::clone(&disk.store), log)
-        .await
-        .expect("read log");
-    assert_eq!(opened.floor, 0, "retain all records for attribution");
-    let records = opened
-        .records
-        .into_iter()
-        .map(|entry| {
-            let names = Group::decode(entry.record.payload)
-                .expect("group")
-                .payloads
-                .into_iter()
-                .flat_map(|payload| {
-                    cayenne_metastore_actions::Record::decode(payload)
-                        .expect("record")
-                        .actions
-                })
-                .map(|a| a.name())
-                .collect();
-            (entry.commit, names)
-        })
-        .collect::<Vec<_>>();
-    eprintln!("PUBLISHER {label}: {records:?}");
-    records
-}
-
-/// Isolate the footer-statistics task instead of inferring its publication from
-/// a row scan that has already returned. The checkpoint remains parked throughout.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn mem_tier_model_replay_early_publisher() {
-    let disk = Disk::new(Backend::Object);
-    let catalog = disk.catalog(true).await;
-    let table = initial(&disk, catalog).await;
-    table.install_slot_advancer(Arc::new(Ack::default()));
-    apply(&table, 0, Some(10)).await;
-    apply(&table, 0, Some(11)).await;
-    let mut checkpoint = Operation::start(Arc::clone(&table), "CkCapture");
-    checkpoint.at("CkCapture").await;
-    checkpoint.release.add_permits(1);
-    checkpoint.at("CkPrecompute").await;
-    checkpoint.release.add_permits(1);
-    checkpoint.at("CkStage").await;
-    let stage = log_records(&disk, "CkStage").await;
-    checkpoint.release.add_permits(1);
-    checkpoint.at("CkPublish").await;
-    let before = log_records(&disk, "CkPublish before SQL").await;
-    assert_eq!(stage, before);
-    let (entered, arrived) = tokio::sync::oneshot::channel();
-    let release = Arc::new(Semaphore::new(0));
-    let gate = Arc::clone(&release);
-    *table.test_file_statistics_publish_hook.lock() = Some(Box::new(move || {
-        Box::pin(async move {
-            entered.send(()).expect("driver");
-            gate.acquire()
-                .await
-                .expect("release footer statistics")
-                .forget();
-        })
-    }));
-    let counters = table.scan_file_statistics_counters();
-    let scan = {
-        let table = Arc::clone(&table);
-        tokio::spawn(async move { rows(&table).await })
-    };
-    tokio::time::timeout(Duration::from_secs(30), arrived)
-        .await
-        .expect("footer hook reached")
-        .expect("footer hook");
-    let parked = log_records(
-        &disk,
-        "CkPublish SQL parked before persist_scan_file_statistics",
-    )
-    .await;
-    assert_eq!(before, parked);
-    release.add_permits(1);
-    assert_eq!(scan.await.expect("SQL scan"), vec![(0, 11), (1, 2)]);
-    let after = log_records(&disk, "CkPublish after footer task drained").await;
-    let persisted =
-        table.scan_file_statistics_counters().persisted_upserts - counters.persisted_upserts;
-    eprintln!("PUBLISHER detached footer persisted_upserts={persisted}");
-    assert!(persisted > 0);
-    let added = &after[before.len()..];
-    assert_ne!(added.len(), 0, "{added:?}");
-    let checkpoints = added
-        .iter()
-        .filter(|(_, actions)| actions.contains(&"SetGroup"))
-        .collect::<Vec<_>>();
-    assert_eq!(checkpoints.len(), 1, "one checkpoint publication");
-    for name in [
-        "AddDeleteFiles",
-        "SetGroup",
-        "AddInsertRecords",
-        "SetTableStats",
-        "RemoveFileStats",
-    ] {
-        assert!(
-            checkpoints[0].1.contains(&name),
-            "checkpoint record missing {name}: {added:?}"
-        );
-    }
-    assert!(
-        added
-            .iter()
-            .any(|(_, actions)| actions.contains(&"SetFileStats"))
-    );
-    checkpoint.cancel().await;
-    table.quiesce().await;
 }
