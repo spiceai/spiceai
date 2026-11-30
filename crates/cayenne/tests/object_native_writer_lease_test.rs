@@ -349,31 +349,77 @@ async fn the_first_instance_writes_and_a_second_follows() {
     assert_eq!(b.writes(), Vec::<String>::new(), "a replica writes nothing");
 }
 
-/// A restarted instance, with the same identity, takes over at once rather
-/// than wait out its previous run's lease; the previous run's next write is
-/// refused, and it then follows the new one.
+/// Two live processes of one identity: the first keeps writing, the second
+/// serves as a replica and never takes the lease.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_restarted_instance_takes_over_at_once() {
+async fn two_live_processes_of_one_identity_do_not_both_write() {
     let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-    // A long lease: waiting it out would fail the test.
+    let lease = Duration::from_secs(60);
+    let first = Instance::start(&objects, "a", lease).await;
+    let data_url = first.create().await;
+    first.insert(1, 100).await.expect("the first process writes");
+
+    let second = Instance::start(&objects, "a", lease).await;
+    second.open_table(&data_url).await;
+    assert_eq!(second.count_and_sum().await, expected(1..=100));
+    let refused = second
+        .insert(1_000, 1_000)
+        .await
+        .expect_err("the second process is a replica");
+    assert!(
+        refused
+            .to_string()
+            .contains("accepts no change from this table"),
+        "{refused}"
+    );
+    tokio::time::sleep(LEASE * 2).await;
+    first
+        .insert(101, 200)
+        .await
+        .expect("the first process still writes");
+    assert_eq!(second.count_and_sum().await, expected(1..=200));
+    assert_eq!(
+        second.writes(),
+        Vec::<String>::new(),
+        "the second process of the same identity writes nothing"
+    );
+}
+
+/// A restarted instance, with the same identity, waits out its previous run's
+/// lease, then takes over; the previous run's next write is refused, and it
+/// then follows the new one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restarted_instance_takes_over_after_the_previous_run_lapses() {
+    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let old = Instance::start(&objects, "a", LEASE).await;
+    let data_url = old.create().await;
+    old.insert(1, 100).await.expect("the first run writes");
+
+    drop(old);
+    let new = Instance::start(&objects, "a", LEASE).await;
+    let waited = new.insert_once_writer(&data_url, 101, 200).await;
+    assert!(
+        waited >= LEASE / 2,
+        "took over {waited:?} after the previous run stopped, before its lease could lapse"
+    );
+    assert_eq!(new.count_and_sum().await, expected(1..=200));
+}
+
+/// A restarted instance takes over at once when the previous run released the
+/// lease; waiting it out would fail this test.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restarted_instance_takes_over_at_once_after_a_clean_release() {
+    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let lease = Duration::from_secs(60);
     let old = Instance::start(&objects, "a", lease).await;
     let data_url = old.create().await;
     old.insert(1, 100).await.expect("the first run writes");
+    old.catalog.shutdown().await.expect("release the writer lease");
 
     let new = Instance::start(&objects, "a", lease).await;
     let waited = new.insert_once_writer(&data_url, 101, 200).await;
     assert!(waited < Duration::from_secs(5), "took {waited:?}");
     assert_eq!(new.count_and_sum().await, expected(1..=200));
-
-    old.insert(1_000, 1_000)
-        .await
-        .expect_err("the previous run was fenced");
-    assert_eq!(
-        old.count_and_sum().await,
-        expected(1..=200),
-        "the previous run follows the new one"
-    );
 }
 
 /// A writer that stops renewing (a crash) is replaced once its lease lapses:

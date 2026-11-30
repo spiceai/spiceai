@@ -69,10 +69,15 @@ struct WriterLease {
     store: Arc<dyn object_store::ObjectStore>,
     /// The dataset the lease is for, named in its errors.
     dataset: Arc<str>,
+    /// The state location, as the duplicate-identity error names it.
+    location: Arc<str>,
     /// Set while this instance's Spicepod defines the dataset differently from
     /// its copy: the instance then never takes the lease, so it never becomes
     /// the writer of a copy it does not serve.
     declined: std::sync::atomic::AtomicBool,
+    /// Set once this process has logged that another running process uses its
+    /// identity at this location.
+    logged_duplicate: std::sync::atomic::AtomicBool,
 }
 
 /// What opening the catalog found, for the startup log.
@@ -438,6 +443,10 @@ mod commit_outcome_message_tests {
         assert_eq!(
             took_over_message("orders", "s3://bucket/state"),
             "Dataset 'orders' (cayenne) is now written by this instance, resuming its source from the last commit at 's3://bucket/state'."
+        );
+        assert_eq!(
+            util::instance_id::duplicate_instance_message("spice-0", "s3://bucket/state"),
+            "Another running instance uses SPICE_INSTANCE_ID 'spice-0' at state location 's3://bucket/state'. Give each instance its own SPICE_INSTANCE_ID (for example the pod name)."
         );
         assert!(
             fenced_message("").starts_with("The Cayenne object-native metastore is now written by")

@@ -95,6 +95,11 @@ steps:
   - query: SELECT count(*) AS n, sum(o_total) AS total FROM orders
     eventually: 60s
     only: b
+  # B must not take writing while A is alive, including if they were to share
+  # an identity: spicescript gives each instance its own `SPICE_INSTANCE_ID`.
+  - assert-log:
+      lacks: ["is now written by this instance"]
+    only: b
   - source-query: { src: "SELECT count(*) AS slots FROM pg_replication_slots WHERE database = current_database()" }
     expect: { rows: [['1']] }
     only: a

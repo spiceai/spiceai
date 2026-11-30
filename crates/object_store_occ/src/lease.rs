@@ -251,7 +251,7 @@ pub struct ObservedLease {
 pub enum Plan {
     /// No lease exists: create it.
     Create,
-    /// The lease is held under this holder's identity: renew it.
+    /// The lease is held by this process: renew it.
     Renew {
         version: UpdateVersion,
         record: LeaseRecord,
@@ -274,10 +274,13 @@ pub enum Plan {
 /// lease as observed, given how long it has seen the lease's current version
 /// unchanged.
 ///
-/// A lease held under the holder's identity is renewed whichever process wrote
-/// it: a restarted instance resumes the lease its previous run held. A lease
-/// lapses after the duration its holder wrote into it; an unreadable one is
-/// treated as another instance's, lasting `duration`.
+/// A lease this process holds is renewed. A lease under this identity that
+/// another process wrote is treated as another holder's: this process stands
+/// by until that record has stayed unchanged for the lease duration, then
+/// takes it over. A genuine restart of a killed writer therefore waits out
+/// the previous run, and a clean release (`lease_duration_ms` 0) is taken
+/// over at once. A lease lapses after the duration its holder wrote into it;
+/// an unreadable one is treated as another instance's, lasting `duration`.
 #[must_use]
 pub fn plan(
     observed: Option<&ObservedLease>,
@@ -291,6 +294,7 @@ pub fn plan(
     let record = observed.record.as_ref();
     if let Some(record) = record
         && record.holder_identity == holder.identity()
+        && record.holder_process == holder.process()
     {
         return Plan::Renew {
             version: observed.version.clone(),
@@ -333,8 +337,10 @@ pub enum Role {
 pub enum Acquired {
     /// No lease existed.
     Created,
-    /// The lease was held under this holder's identity; `by_other_process`
-    /// when a process other than this one wrote it last.
+    /// The lease was already held by this process. `by_other_process` is
+    /// always false: a live lease under this identity that another process
+    /// wrote is treated as another holder's ([`Plan::Standby`] /
+    /// [`Plan::TakeOver`]), not a renewal.
     Renewed { by_other_process: bool },
     /// The previous holder let the lease lapse.
     TookOver {
@@ -566,7 +572,7 @@ impl Lease {
                     Expected::Version(version),
                     self.record(record.generation, record.acquire_time_ms, now_ms),
                     Acquired::Renewed {
-                        by_other_process: record.holder_process != self.holder.process(),
+                        by_other_process: false,
                     },
                 ),
                 Plan::TakeOver {
@@ -694,6 +700,16 @@ impl Lease {
             acquire_time_ms,
             renew_time_ms,
         }
+    }
+
+    /// The version this holder last read the lease as, if it has read one.
+    #[must_use]
+    pub fn last_seen_version(&self) -> Option<UpdateVersion> {
+        self.state
+            .lock()
+            .seen
+            .as_ref()
+            .and_then(|seen| seen.version.clone())
     }
 
     /// How long this holder has seen the lease's current version unchanged, as
@@ -832,6 +848,10 @@ mod tests {
         Holder::new(identity, format!("{identity}-process"))
     }
 
+    fn holder_process(identity: &str, process: &str) -> Holder {
+        Holder::new(identity, process)
+    }
+
     fn memory() -> Arc<dyn ObjectStore> {
         Arc::new(InMemory::new())
     }
@@ -906,19 +926,76 @@ mod tests {
     }
 
     #[test]
-    fn a_lease_held_under_our_identity_is_renewed_even_after_a_restart() {
-        // Renewed however long it went unrenewed: no other instance took it over.
+    fn a_lease_this_process_holds_is_renewed() {
         let ours = record("a", 4, Duration::from_secs(30));
         assert_eq!(
             plan(
                 Some(&observed(Some(ours.clone()))),
-                &Holder::new("a", "a-next-run"),
+                &holder("a"),
                 Duration::from_secs(30),
                 Duration::from_hours(3)
             ),
             Plan::Renew {
                 version: version("7"),
                 record: ours,
+            }
+        );
+    }
+
+    #[test]
+    fn a_live_lease_of_our_identity_from_another_process_is_left_to_it() {
+        let theirs = record("a", 1, Duration::from_secs(30));
+        assert_eq!(
+            plan(
+                Some(&observed(Some(theirs))),
+                &holder_process("a", "a-next-run"),
+                Duration::from_secs(30),
+                Duration::from_secs(29)
+            ),
+            Plan::Standby {
+                holder: Some("a".to_string()),
+                lease_duration: Duration::from_secs(30),
+            }
+        );
+    }
+
+    #[test]
+    fn a_restarted_process_takes_over_after_the_previous_run_lapses() {
+        let previous = record("a", 4, Duration::from_secs(30));
+        assert_eq!(
+            plan(
+                Some(&observed(Some(previous))),
+                &holder_process("a", "a-next-run"),
+                Duration::from_secs(30),
+                Duration::from_secs(30)
+            ),
+            Plan::TakeOver {
+                version: version("7"),
+                holder: Some("a".to_string()),
+                unrenewed_for: Duration::from_secs(30),
+                previous_generation: 4,
+            }
+        );
+    }
+
+    #[test]
+    fn a_restarted_process_takes_over_a_released_lease_at_once() {
+        let released = LeaseRecord {
+            lease_duration_ms: 0,
+            ..record("a", 4, Duration::ZERO)
+        };
+        assert_eq!(
+            plan(
+                Some(&observed(Some(released))),
+                &holder_process("a", "a-next-run"),
+                Duration::from_secs(30),
+                Duration::ZERO
+            ),
+            Plan::TakeOver {
+                version: version("7"),
+                holder: Some("a".to_string()),
+                unrenewed_for: Duration::ZERO,
+                previous_generation: 4,
             }
         );
     }
@@ -1208,6 +1285,79 @@ mod tests {
         assert!(clock.lapsed("a", None, Instant::now(), Duration::from_secs(30)));
         clock.retain(|key| key != "a");
         assert!(!clock.lapsed("a", None, Instant::now(), Duration::from_secs(30)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn another_process_of_our_identity_does_not_renew_a_live_lease() {
+        let store = memory();
+        let first = Lease::new(holder_process("a", "p1"), Duration::from_secs(30));
+        let second = Lease::new(holder_process("a", "p2"), Duration::from_secs(30));
+        acquire(&first, &store).await;
+
+        for _ in 0..12 {
+            assert!(
+                matches!(acquire(&second, &store).await, Role::Standby { .. }),
+                "a live lease of our identity from another process is not renewed"
+            );
+            tokio::time::advance(Duration::from_secs(10)).await;
+            acquire(&first, &store).await;
+        }
+        assert!(matches!(
+            acquire(&second, &store).await,
+            Role::Standby { .. }
+        ));
+        assert_eq!(stored(&store).await.generation, 1);
+        assert_eq!(stored(&store).await.holder_process, "p1");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_restarted_process_takes_over_only_after_the_previous_run_lapses() {
+        let store = memory();
+        let first = Lease::new(holder_process("a", "p1"), Duration::from_secs(30));
+        let second = Lease::new(holder_process("a", "p2"), Duration::from_secs(30));
+        acquire(&first, &store).await;
+
+        assert!(matches!(
+            acquire(&second, &store).await,
+            Role::Standby { .. }
+        ));
+        tokio::time::advance(Duration::from_secs(29)).await;
+        assert!(
+            matches!(acquire(&second, &store).await, Role::Standby { .. }),
+            "29s unchanged is not a lapse of a 30s lease, even under the same identity"
+        );
+        tokio::time::advance(Duration::from_secs(1)).await;
+        match acquire(&second, &store).await {
+            Role::Holder {
+                generation: 2,
+                acquired: Acquired::TookOver { holder, .. },
+            } => assert_eq!(holder.as_deref(), Some("a")),
+            other => panic!("expected a takeover under generation 2, got {other:?}"),
+        }
+        assert_eq!(stored(&store).await.holder_process, "p2");
+    }
+
+    #[tokio::test]
+    async fn a_restarted_process_takes_over_a_released_lease_from_the_store_at_once() {
+        let store = memory();
+        let first = Lease::new(holder_process("a", "p1"), Duration::from_secs(30));
+        let second = Lease::new(holder_process("a", "p2"), Duration::from_secs(30));
+        acquire(&first, &store).await;
+        assert!(
+            first
+                .release(store.as_ref(), &path())
+                .await
+                .expect("release")
+        );
+        assert_eq!(stored(&store).await.lease_duration_ms, 0);
+        assert!(matches!(
+            acquire(&second, &store).await,
+            Role::Holder {
+                generation: 2,
+                acquired: Acquired::TookOver { .. }
+            }
+        ));
+        assert_eq!(stored(&store).await.holder_process, "p2");
     }
 
     #[tokio::test]

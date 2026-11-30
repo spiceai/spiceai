@@ -59,6 +59,7 @@ impl WriterLease {
         prefix: &Path,
         settings: super::LeaseSettings,
         dataset: &str,
+        location: Arc<str>,
     ) -> Self {
         let identity: Arc<str> = Arc::from(
             settings
@@ -72,7 +73,9 @@ impl WriterLease {
             path: super::WriteUnit::Dataset.lease_path(prefix),
             store: Arc::clone(store),
             dataset: Arc::from(dataset),
+            location,
             declined: std::sync::atomic::AtomicBool::new(false),
+            logged_duplicate: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -85,6 +88,7 @@ impl WriterLease {
         // call writes has stayed unchanged for the lease's duration since it
         // received it, which is after this call started.
         let started = std::time::Instant::now();
+        let previous_version = self.lease.last_seen_version();
         let role = self
             .lease
             .acquire(
@@ -104,6 +108,22 @@ impl WriterLease {
                     subject(dataset)
                 ))
             })?;
+        if let object_store_occ::lease::Role::Standby { holder, .. } = &role
+            && holder.as_deref() == Some(self.lease.holder().identity())
+            && previous_version.is_some()
+            && previous_version != self.lease.last_seen_version()
+            && !self
+                .logged_duplicate
+                .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            tracing::error!(
+                "{}",
+                util::instance_id::duplicate_instance_message(
+                    self.lease.holder().identity(),
+                    self.location.as_ref(),
+                )
+            );
+        }
         Ok(match role {
             object_store_occ::lease::Role::Holder { acquired, .. } => LeaseRole::Holder {
                 valid_until: started + self.lease.duration(),
@@ -502,8 +522,11 @@ impl Domain {
     ) -> CatalogResult<Self> {
         // Under a writer lease, the lease decides whether this instance opens
         // the log as its writer or as a replica.
+        let location: Arc<str> = anchor.clone().unwrap_or_else(|| Arc::from(prefix.as_ref()));
         let lease = match config.access {
-            Access::Leased(settings) => Some(WriterLease::new(&store, &prefix, settings, dataset)),
+            Access::Leased(settings) => Some(WriterLease::new(
+                &store, &prefix, settings, dataset, location,
+            )),
             Access::Writer | Access::Replica => None,
         };
         let mut config = config;
@@ -1590,6 +1613,7 @@ mod tests {
     use super::{Access, Arc, DatasetStateReader, Domain, NativeCatalogConfig};
     use object_store::{ObjectStore, memory::InMemory, path::Path};
     use parking_lot::Mutex;
+    use std::sync::atomic::Ordering;
 
     const KEY: &str = "cdc-checkpoint";
     const REPLICA_VALUE: &[u8] = b"replica-state";
@@ -1695,6 +1719,134 @@ mod tests {
         assert_eq!(
             value(&replica.read().await.expect("read published writer state")),
             Some(LATEST_VALUE.to_vec())
+        );
+    }
+
+    #[tokio::test]
+    async fn two_processes_of_one_identity_do_not_both_write() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let prefix = Path::from("catalog");
+        let location = Some(Arc::from("s3://bucket/state"));
+        let first = Domain::create_with_config(
+            Arc::clone(&store),
+            prefix.clone(),
+            leased_config("same"),
+            true,
+            location.clone(),
+            "orders",
+        )
+        .await
+        .expect("create writer");
+        let second = Domain::open_with_config(
+            store,
+            prefix,
+            leased_config("same"),
+            true,
+            location,
+            "orders",
+        )
+        .await
+        .expect("open second process");
+        assert!(
+            first.data_writes.allows(),
+            "the first process writes the dataset"
+        );
+        assert!(
+            !second.data_writes.allows(),
+            "the second process of the same identity is a replica"
+        );
+
+        assert!(first.keep_lease().await);
+        assert!(second.keep_lease().await);
+        assert!(first.data_writes.allows());
+        assert!(
+            !second.data_writes.allows(),
+            "renewing does not hand the lease to another process of the same identity"
+        );
+    }
+
+    fn logged_duplicate(domain: &Domain) -> bool {
+        domain
+            .lease
+            .as_ref()
+            .expect("leased")
+            .logged_duplicate
+            .load(Ordering::Acquire)
+    }
+
+    #[tokio::test]
+    async fn a_live_lease_under_our_identity_from_another_process_is_logged() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let prefix = Path::from("catalog");
+        let location = Some(Arc::from("s3://bucket/state"));
+        let first = Domain::create_with_config(
+            Arc::clone(&store),
+            prefix.clone(),
+            leased_config("same"),
+            true,
+            location.clone(),
+            "orders",
+        )
+        .await
+        .expect("create writer");
+        let second = Domain::open_with_config(
+            store,
+            prefix,
+            leased_config("same"),
+            true,
+            location,
+            "orders",
+        )
+        .await
+        .expect("open second process");
+        assert!(
+            !logged_duplicate(&second),
+            "the first observation is also a restart"
+        );
+
+        assert!(first.keep_lease().await);
+        assert!(second.keep_lease().await);
+        assert!(
+            logged_duplicate(&second),
+            "a renewal under our identity from another process is a duplicate"
+        );
+        assert!(
+            !logged_duplicate(&first),
+            "the holder does not log a duplicate of itself"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_restart_that_watches_an_unchanged_lease_does_not_log_a_duplicate() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let prefix = Path::from("catalog");
+        let location = Some(Arc::from("s3://bucket/state"));
+        let first = Domain::create_with_config(
+            Arc::clone(&store),
+            prefix.clone(),
+            leased_config("same"),
+            true,
+            location.clone(),
+            "orders",
+        )
+        .await
+        .expect("create writer");
+        let second = Domain::open_with_config(
+            store,
+            prefix,
+            leased_config("same"),
+            true,
+            location,
+            "orders",
+        )
+        .await
+        .expect("open second process");
+        drop(first);
+
+        assert!(second.keep_lease().await);
+        assert!(
+            !logged_duplicate(&second),
+            "an unchanged lease under our identity is a restart, not a duplicate"
         );
     }
 }
