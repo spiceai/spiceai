@@ -11,7 +11,8 @@ description: >
   default scan view reuse, so the lag is the freshness a reader sees and
   includes up to 1 s of reuse of an earlier view of the table; and with
   `CAYENNE_SCAN_VIEW_FRESHNESS_MS=0`, which captures a new view for every
-  scan, so the lag is the time to apply. The sampler must see every such
+  scan, so the lag is the time to apply. Point lookups run beside the writer,
+  100 a second, on rows it does not change. The sampler must see every such
   change; then the table must equal the source, and again after a restart. A
   measurement, not a gate: it sets no latency bounds.
 
@@ -102,6 +103,17 @@ steps:
       id: lag
       lag: SELECT id, ver, stamp_us FROM orders WHERE stamp_us >= ${since}
       every: 25ms
+  # Point lookups 100 times a second while the writer runs, on the rows it
+  # never changes, each required to find its row as seeded: version 0, stamp
+  # 0, and the amount its key gives it.
+  - background:
+      id: lookups
+      every: 10ms
+      query: >
+        SELECT count(*) AS n, sum(ver) AS v, sum(stamp_us) AS s,
+          sum(CASE WHEN amount = ((id - 1) % 100) * 1.25 THEN 1 ELSE 0 END) AS a
+        FROM orders WHERE id = 280001 + ${round} % 20000
+      expect: { n: '1', v: '0', s: '0', a: '1' }
   # About 6.7 transactions a second of 300 changed rows each: 150 inserts, 135
   # updates and 15 deletes.
   - background:
@@ -118,6 +130,7 @@ steps:
           COMMIT;
   - sleep: 180s
   - stop-background: writer
+  - stop-background: lookups
   - query: SELECT * FROM orders
     eventually: 120s
   # Every inserted or updated row's version was sampled: versions start at 0
