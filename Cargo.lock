@@ -8734,6 +8734,7 @@ dependencies = [
  "bytes",
  "futures",
  "http 1.4.1",
+ "hyper-util",
  "parking_lot",
  "prost 0.14.3",
  "rand 0.10.4",
@@ -10234,12 +10235,14 @@ dependencies = [
  "chrono",
  "futures",
  "hex",
+ "http-egress",
  "moka",
  "nix 0.30.1",
  "object_store 0.13.2",
  "parking_lot",
  "percent-encoding",
  "reqwest 0.13.4",
+ "runtime-object-store",
  "secrecy",
  "serde",
  "serde_json",
@@ -14845,12 +14848,14 @@ dependencies = [
 name = "package"
 version = "2.5.0-unstable"
 dependencies = [
+ "async-trait",
  "bytes",
  "futures",
  "object_store 0.13.2",
  "serde",
  "snafu",
  "spicepod",
+ "tokio",
  "tracing",
  "yaml",
  "zip",
@@ -18002,6 +18007,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "uuid 1.23.2",
 ]
 
 [[package]]

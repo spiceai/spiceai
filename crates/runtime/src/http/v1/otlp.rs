@@ -22,6 +22,7 @@ limitations under the License.
 //! the same API key, mTLS and request size limits as every other HTTP write.
 
 use std::io::Read;
+use std::marker::PhantomData;
 use std::sync::Arc;
 
 use axum::{
@@ -40,7 +41,8 @@ use opentelemetry_proto::tonic::collector::metrics::v1::{
     metrics_service_server::MetricsService,
 };
 use prost::Message;
-use tokio::sync::Semaphore;
+use prost::bytes::Buf;
+use tokio::sync::{Semaphore, SemaphorePermit};
 
 use crate::opentelemetry::Service as MetricsIngestService;
 use crate::opentelemetry_logs::LogsIngestService;
@@ -53,9 +55,13 @@ pub(crate) const LOGS_PATH: &str = "/v1/logs";
 /// An OTLP signal the HTTP receiver accepts, implemented by the service that ingests it.
 pub(crate) trait Signal: Send + Sync + 'static {
     type Request: Message + Default + Send + 'static;
-    type Response: Message;
+    type Response: Message + 'static;
     /// The signal's name in messages, e.g. `metrics`.
     const NAME: &'static str;
+    /// The signal's gRPC service name.
+    const GRPC_SERVICE: &'static str;
+    /// The path of the gRPC service's `Export` method.
+    const GRPC_EXPORT_PATH: &'static str;
 
     /// Decodes an OTLP JSON export of this signal.
     fn decode_json(body: &[u8]) -> Result<Self::Request, String>;
@@ -74,6 +80,10 @@ impl Signal for MetricsIngestService {
     type Request = ExportMetricsServiceRequest;
     type Response = ExportMetricsServiceResponse;
     const NAME: &'static str = "metrics";
+    const GRPC_SERVICE: &'static str =
+        opentelemetry_proto::tonic::collector::metrics::v1::metrics_service_server::SERVICE_NAME;
+    const GRPC_EXPORT_PATH: &'static str =
+        "/opentelemetry.proto.collector.metrics.v1.MetricsService/Export";
 
     fn decode_json(body: &[u8]) -> Result<Self::Request, String> {
         decode_json(body)
@@ -102,6 +112,10 @@ impl Signal for LogsIngestService {
     type Request = ExportLogsServiceRequest;
     type Response = ExportLogsServiceResponse;
     const NAME: &'static str = "logs";
+    const GRPC_SERVICE: &'static str =
+        opentelemetry_proto::tonic::collector::logs::v1::logs_service_server::SERVICE_NAME;
+    const GRPC_EXPORT_PATH: &'static str =
+        "/opentelemetry.proto.collector.logs.v1.LogsService/Export";
 
     fn decode_json(body: &[u8]) -> Result<Self::Request, String> {
         decode_json_as::<
@@ -136,9 +150,9 @@ const JSON_CONTENT_TYPE: &str = "application/json";
 /// authenticated router's limit on the compressed body.
 pub(crate) const MAX_DECOMPRESSED_BODY_BYTES: usize = 128 * 1024 * 1024;
 
-/// Most exports decompressed and decoded at once. Each can inflate to
+/// Most exports decompressed and decoded at once, over HTTP and gRPC. Each can inflate to
 /// [`MAX_DECOMPRESSED_BODY_BYTES`], so this bounds the memory they use together; other exports
-/// wait for a permit.
+/// wait for a permit with only the bytes they sent.
 const MAX_CONCURRENT_DECODES: usize = 4;
 
 static DECODE_PERMITS: Semaphore = Semaphore::const_new(MAX_CONCURRENT_DECODES);
@@ -480,14 +494,69 @@ impl<'de> serde::de::Visitor<'de> for JsonValueCounter<'_> {
     }
 }
 
+/// Cap on the values `prost` reads from one OTLP protobuf body: each key, number, length, and
+/// string or bytes value is one. An empty entry of a repeated message is two values and decodes
+/// to a message of up to a few hundred bytes, so the cap holds what one body decodes to under
+/// about 1 GiB, as [`MAX_JSON_VALUES`] does for JSON. A string attribute is about 10 values and a
+/// packed number is one, so exports above about 13 to 21 MiB of attribute-heavy data, or about 5
+/// to 9 MiB of exponential histogram buckets, are refused and must be sent in smaller batches.
+pub(crate) const MAX_PROTOBUF_VALUES: usize = 4 * 1024 * 1024;
+
+/// Decodes a protobuf body, and fails once `prost` has read more than `max` values from it.
+fn decode_protobuf<T: Message + Default>(body: &[u8], max: usize) -> Result<T, String> {
+    let mut buf = BoundedReads {
+        body,
+        reads_left: max,
+    };
+    let decoded = T::decode(&mut buf);
+    if buf.reads_left == 0 && !buf.body.is_empty() {
+        return Err(format!(
+            "Invalid OTLP protobuf body: the body has more than {max} protobuf values; split the export into smaller requests"
+        ));
+    }
+    decoded.map_err(|e| format!("Invalid OTLP protobuf body: {e}"))
+}
+
+/// A protobuf body that reads as empty once `prost` has read `reads_left` values from it, so
+/// `prost` stops decoding there, wherever its framing has reached.
+struct BoundedReads<'a> {
+    body: &'a [u8],
+    reads_left: usize,
+}
+
+impl Buf for BoundedReads<'_> {
+    fn remaining(&self) -> usize {
+        if self.reads_left == 0 {
+            0
+        } else {
+            self.body.len()
+        }
+    }
+
+    fn chunk(&self) -> &[u8] {
+        if self.reads_left == 0 { &[] } else { self.body }
+    }
+
+    fn advance(&mut self, cnt: usize) {
+        self.reads_left = self.reads_left.saturating_sub(1);
+        self.body.advance(cnt);
+    }
+
+    /// `prost` reads a varint at the end of the body one byte at a time, up to the
+    /// `remaining()` it measured before the first byte, so these reads come from the body even
+    /// after the cap is reached.
+    fn get_u8(&mut self) -> u8 {
+        self.reads_left = self.reads_left.saturating_sub(1);
+        self.body.get_u8()
+    }
+}
+
 pub(crate) fn decode<S: Signal>(
     encoding_kind: Encoding,
     body: &[u8],
 ) -> Result<S::Request, String> {
     match encoding_kind {
-        Encoding::Protobuf => {
-            S::Request::decode(body).map_err(|e| format!("Invalid OTLP protobuf body: {e}"))
-        }
+        Encoding::Protobuf => decode_protobuf(body, MAX_PROTOBUF_VALUES),
         Encoding::Json => S::decode_json(body),
     }
 }
@@ -652,6 +721,204 @@ pub(crate) async fn handle<S: Signal>(service: &S, headers: &HeaderMap, body: By
             status.code(),
             status.message(),
         ),
+    }
+}
+
+/// tonic's limit on a received message when a service sets none.
+const DEFAULT_GRPC_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Bytes of a gRPC frame before its message: the compression flag and the message length.
+const GRPC_FRAME_HEADER_BYTES: usize = 5;
+
+/// Whether `body` is exactly one gRPC frame: a header whose message length covers the rest of the
+/// body. A unary call sends one message, and tonic decompresses every further one it is sent.
+fn is_one_grpc_frame(body: &[u8]) -> bool {
+    let Some(&[_, a, b, c, d]) = body.get(..GRPC_FRAME_HEADER_BYTES) else {
+        return false;
+    };
+    usize::try_from(u32::from_be_bytes([a, b, c, d]))
+        .is_ok_and(|len| body.len().checked_sub(GRPC_FRAME_HEADER_BYTES) == Some(len))
+}
+
+/// The OTLP gRPC receiver of signal `S` on the Flight port. It reads the whole request body and
+/// then waits for a decode permit, under which tonic decompresses the message and
+/// [`GrpcExport`] decodes it, as the HTTP receiver does. A client that is slow to send holds no
+/// permit, and an export that waits holds only the bytes it sent.
+pub(crate) struct GrpcService<S> {
+    inner: Arc<S>,
+    max_decoding_message_size: usize,
+    permits: &'static Semaphore,
+}
+
+impl<S> GrpcService<S> {
+    /// A receiver for `inner`. `None` keeps tonic's default message size limit.
+    pub(crate) fn new(inner: S, max_decoding_message_size: Option<usize>) -> Self {
+        Self {
+            inner: Arc::new(inner),
+            max_decoding_message_size: max_decoding_message_size
+                .unwrap_or(DEFAULT_GRPC_MESSAGE_BYTES),
+            permits: &DECODE_PERMITS,
+        }
+    }
+}
+
+impl<S> Clone for GrpcService<S> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+            max_decoding_message_size: self.max_decoding_message_size,
+            permits: self.permits,
+        }
+    }
+}
+
+impl<S: Signal> tonic::server::NamedService for GrpcService<S> {
+    const NAME: &'static str = S::GRPC_SERVICE;
+}
+
+impl<S, B> tonic::codegen::Service<tonic::codegen::http::Request<B>> for GrpcService<S>
+where
+    S: Signal,
+    B: tonic::codegen::Body + Send + 'static,
+    B::Data: Send,
+    B::Error: Into<tonic::codegen::StdError> + Send + 'static,
+{
+    type Response = tonic::codegen::http::Response<tonic::body::Body>;
+    type Error = std::convert::Infallible;
+    type Future = tonic::codegen::BoxFuture<Self::Response, Self::Error>;
+
+    fn poll_ready(
+        &mut self,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, request: tonic::codegen::http::Request<B>) -> Self::Future {
+        let inner = Arc::clone(&self.inner);
+        let permits = self.permits;
+        let limit = self.max_decoding_message_size;
+        Box::pin(async move {
+            if request.uri().path() != S::GRPC_EXPORT_PATH {
+                return Ok(tonic::Status::unimplemented("").into_http());
+            }
+            let (parts, body) = request.into_parts();
+            let limited = http_body_util::Limited::new(body, limit + GRPC_FRAME_HEADER_BYTES);
+            let body = match http_body_util::BodyExt::collect(limited).await {
+                Ok(body) => body.to_bytes(),
+                Err(e) if e.is::<http_body_util::LengthLimitError>() => {
+                    return Ok(tonic::Status::out_of_range(format!(
+                        "The OTLP {} export is larger than the {limit} byte limit",
+                        S::NAME
+                    ))
+                    .into_http());
+                }
+                Err(e) => return Ok(tonic::Status::from_error(e).into_http()),
+            };
+            if !is_one_grpc_frame(&body) {
+                return Ok(tonic::Status::invalid_argument(format!(
+                    "An OTLP {} export must hold exactly one message",
+                    S::NAME
+                ))
+                .into_http());
+            }
+            let permit = match permits.acquire().await {
+                Ok(permit) => permit,
+                Err(e) => return Ok(tonic::Status::internal(e.to_string()).into_http()),
+            };
+            let export = GrpcExport {
+                inner,
+                permit: Some(permit),
+            };
+            let mut grpc = tonic::server::Grpc::new(GrpcCodec::<S>(PhantomData))
+                .accept_compressed(tonic::codec::CompressionEncoding::Gzip)
+                .max_decoding_message_size(limit);
+            let request =
+                tonic::codegen::http::Request::from_parts(parts, http_body_util::Full::new(body));
+            Ok(grpc.unary(export, request).await)
+        })
+    }
+}
+
+/// The `Export` method of a [`GrpcService`]: decodes the message on the blocking pool under the
+/// decode permit its call took, releases the permit, then ingests the export.
+struct GrpcExport<S> {
+    inner: Arc<S>,
+    permit: Option<SemaphorePermit<'static>>,
+}
+
+impl<S: Signal> tonic::server::UnaryService<Bytes> for GrpcExport<S> {
+    type Response = S::Response;
+    type Future = tonic::codegen::BoxFuture<tonic::Response<S::Response>, tonic::Status>;
+
+    fn call(&mut self, request: tonic::Request<Bytes>) -> Self::Future {
+        let inner = Arc::clone(&self.inner);
+        let permit = self.permit.take();
+        Box::pin(async move {
+            let message = request.into_inner();
+            let request = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                decode::<S>(Encoding::Protobuf, &message)
+            })
+            .await
+            .map_err(|e| {
+                tonic::Status::internal(format!(
+                    "Failed to decode the OTLP {} export: {e}",
+                    S::NAME
+                ))
+            })?
+            .map_err(tonic::Status::invalid_argument)?;
+            inner.export(request).await.map(tonic::Response::new)
+        })
+    }
+}
+
+/// The codec of a [`GrpcService`]: it hands each message's bytes to [`GrpcExport`] and encodes
+/// the protobuf response.
+struct GrpcCodec<S>(PhantomData<fn() -> S>);
+
+impl<S: Signal> tonic::codec::Codec for GrpcCodec<S> {
+    type Encode = S::Response;
+    type Decode = Bytes;
+    type Encoder = GrpcEncoder<S::Response>;
+    type Decoder = GrpcDecoder;
+
+    fn encoder(&mut self) -> Self::Encoder {
+        GrpcEncoder(PhantomData)
+    }
+
+    fn decoder(&mut self) -> Self::Decoder {
+        GrpcDecoder
+    }
+}
+
+struct GrpcEncoder<T>(PhantomData<fn() -> T>);
+
+impl<T: Message> tonic::codec::Encoder for GrpcEncoder<T> {
+    type Item = T;
+    type Error = tonic::Status;
+
+    fn encode(
+        &mut self,
+        item: T,
+        buf: &mut tonic::codec::EncodeBuf<'_>,
+    ) -> Result<(), tonic::Status> {
+        item.encode(buf)
+            .map_err(|e| tonic::Status::internal(e.to_string()))
+    }
+}
+
+struct GrpcDecoder;
+
+impl tonic::codec::Decoder for GrpcDecoder {
+    type Item = Bytes;
+    type Error = tonic::Status;
+
+    fn decode(
+        &mut self,
+        buf: &mut tonic::codec::DecodeBuf<'_>,
+    ) -> Result<Option<Bytes>, tonic::Status> {
+        Ok(Some(buf.copy_to_bytes(buf.remaining())))
     }
 }
 
@@ -920,6 +1187,352 @@ mod tests {
                 "Invalid OTLP JSON body: the body has more than 4 JSON values; split the export into smaller requests"
             ),
             "{error}"
+        );
+    }
+
+    /// `n` empty entries of the export's first field, each of two bytes and two values.
+    fn empty_entries(n: usize) -> Vec<u8> {
+        [0x0a, 0x00].repeat(n)
+    }
+
+    /// `n` empty entries of a field the export does not have, which `prost` reads and drops.
+    fn unknown_entries(n: usize) -> Vec<u8> {
+        [0x12, 0x00].repeat(n)
+    }
+
+    /// One resource entry whose scope field has a length that runs past the end of the resource
+    /// entry, then `n` empty log records. `prost` checks a nested length against the whole body,
+    /// so it reads the records as the scope's content before it finds the resource entry ended.
+    fn records_past_their_parent(n: usize) -> Vec<u8> {
+        let mut scope_length = Vec::new();
+        prost::encoding::encode_varint(2 * u64::try_from(n).expect("fits"), &mut scope_length);
+        let (last, head) = scope_length.split_last().expect("a varint");
+        let mut body = vec![0x0a, u8::try_from(1 + head.len()).expect("short"), 0x12];
+        body.extend(head);
+        body.push(*last);
+        body.extend([0x12, 0x00].repeat(n));
+        body
+    }
+
+    #[test]
+    fn protobuf_values_are_counted_as_prost_reads_them() {
+        let body = empty_entries(3);
+        let request: ExportLogsServiceRequest = decode_protobuf(&body, 6).expect("at the cap");
+        assert_eq!(request.resource_logs.len(), 3);
+        let error =
+            decode_protobuf::<ExportLogsServiceRequest>(&body, 5).expect_err("over the cap");
+        assert_eq!(
+            error,
+            "Invalid OTLP protobuf body: the body has more than 5 protobuf values; split the export into smaller requests"
+        );
+
+        let body = records_past_their_parent(1000);
+        let error =
+            decode_protobuf::<ExportLogsServiceRequest>(&body, 1000).expect_err("over the cap");
+        assert!(error.contains("more than 1000 protobuf values"), "{error}");
+        let error = decode_protobuf::<ExportLogsServiceRequest>(&body, 1_000_000)
+            .expect_err("the resource entry ends early");
+        assert!(error.contains("delimited length exceeded"), "{error}");
+    }
+
+    #[test]
+    fn each_packed_number_is_one_protobuf_value() {
+        use opentelemetry_proto::tonic::metrics::v1::{
+            ExponentialHistogram, ExponentialHistogramDataPoint, Metric, ResourceMetrics,
+            ScopeMetrics, exponential_histogram_data_point::Buckets, metric::Data,
+        };
+        let point = ExponentialHistogramDataPoint {
+            positive: Some(Buckets {
+                offset: 0,
+                bucket_counts: vec![1; 800],
+            }),
+            ..ExponentialHistogramDataPoint::default()
+        };
+        let body = ExportMetricsServiceRequest {
+            resource_metrics: vec![ResourceMetrics {
+                scope_metrics: vec![ScopeMetrics {
+                    metrics: vec![Metric {
+                        data: Some(Data::ExponentialHistogram(ExponentialHistogram {
+                            data_points: vec![point],
+                            ..ExponentialHistogram::default()
+                        })),
+                        ..Metric::default()
+                    }],
+                    ..ScopeMetrics::default()
+                }],
+                ..ResourceMetrics::default()
+            }],
+        }
+        .encode_to_vec();
+
+        let error = decode_protobuf::<ExportMetricsServiceRequest>(&body, 800).expect_err("over");
+        assert!(error.contains("more than 800 protobuf values"), "{error}");
+        let request: ExportMetricsServiceRequest =
+            decode_protobuf(&body, 900).expect("under the cap");
+        assert_eq!(
+            request,
+            ExportMetricsServiceRequest::decode(body.as_slice()).expect("valid")
+        );
+    }
+
+    #[test]
+    fn a_body_that_ends_inside_a_varint_is_invalid_at_any_cap() {
+        // A key, then a length cut short by the end of the body, which `prost` reads one byte
+        // at a time.
+        let body = [0x0a, 0x80, 0x80];
+        for max in 0..5 {
+            let error =
+                decode_protobuf::<ExportLogsServiceRequest>(&body, max).expect_err("invalid");
+            assert!(error.starts_with("Invalid OTLP protobuf body"), "{error}");
+        }
+    }
+
+    #[test]
+    fn protobuf_bodies_over_the_value_cap_are_rejected() {
+        let body = unknown_entries(MAX_PROTOBUF_VALUES / 2 + 1);
+        let error =
+            decode::<LogsIngestService>(Encoding::Protobuf, &body).expect_err("over the cap");
+        assert!(
+            error.starts_with("Invalid OTLP protobuf body: the body has more than"),
+            "{error}"
+        );
+    }
+
+    /// A logs signal that counts the exports it ingests.
+    #[derive(Default)]
+    struct CountedLogs(AtomicUsize);
+
+    impl Signal for CountedLogs {
+        type Request = ExportLogsServiceRequest;
+        type Response = ExportLogsServiceResponse;
+        const NAME: &'static str = "logs";
+        const GRPC_SERVICE: &'static str = LogsIngestService::GRPC_SERVICE;
+        const GRPC_EXPORT_PATH: &'static str = LogsIngestService::GRPC_EXPORT_PATH;
+
+        fn decode_json(_body: &[u8]) -> Result<Self::Request, String> {
+            unreachable!("gRPC only")
+        }
+
+        fn response_json(_response: &Self::Response) -> serde_json::Value {
+            unreachable!("gRPC only")
+        }
+
+        fn export(
+            &self,
+            _request: Self::Request,
+        ) -> impl Future<Output = Result<Self::Response, tonic::Status>> + Send {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            std::future::ready(Ok(ExportLogsServiceResponse::default()))
+        }
+    }
+
+    fn grpc_request<B>(body: B) -> tonic::codegen::http::Request<B> {
+        tonic::codegen::http::Request::builder()
+            .method("POST")
+            .uri(format!("http://localhost{}", CountedLogs::GRPC_EXPORT_PATH))
+            .header(header::CONTENT_TYPE, "application/grpc")
+            .header("te", "trailers")
+            .body(body)
+            .expect("request")
+    }
+
+    /// One uncompressed gRPC frame that holds `message`.
+    fn grpc_frame(message: &[u8]) -> Vec<u8> {
+        let mut frame = vec![0];
+        frame.extend(u32::try_from(message.len()).expect("fits").to_be_bytes());
+        frame.extend(message);
+        frame
+    }
+
+    /// Sends `body` as a gRPC `Export` request and returns the `grpc-status` header of an error
+    /// response.
+    async fn grpc_send<S: Signal>(service: &mut GrpcService<S>, body: Vec<u8>) -> Option<i32> {
+        use tonic::codegen::Service as _;
+        let request = grpc_request(http_body_util::Full::new(Bytes::from(body)));
+        let response = service.call(request).await.expect("infallible");
+        response
+            .headers()
+            .get("grpc-status")
+            .map(|status| status.to_str().expect("ascii").parse().expect("a code"))
+    }
+
+    /// Sends one uncompressed gRPC `Export` message and returns the `grpc-status` header of an
+    /// error response.
+    async fn grpc_export<S: Signal>(service: &mut GrpcService<S>, message: Vec<u8>) -> Option<i32> {
+        grpc_send(service, grpc_frame(&message)).await
+    }
+
+    /// The permits of the [`ProbedLogs`] test's service.
+    static PROBED_PERMITS: Semaphore = Semaphore::const_new(1);
+    /// The free [`PROBED_PERMITS`] while a [`PermitProbe`] decoded, and when it was exported.
+    static FREE_AT_DECODE: AtomicUsize = AtomicUsize::new(usize::MAX);
+    static FREE_AT_EXPORT: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+    /// A request whose decode records the free [`PROBED_PERMITS`].
+    #[derive(Default)]
+    struct PermitProbe;
+
+    impl Message for PermitProbe {
+        fn encode_raw(&self, _buf: &mut impl prost::bytes::BufMut) {}
+
+        fn merge_field(
+            &mut self,
+            tag: u32,
+            wire_type: prost::encoding::WireType,
+            buf: &mut impl Buf,
+            ctx: prost::encoding::DecodeContext,
+        ) -> Result<(), prost::DecodeError> {
+            FREE_AT_DECODE.store(PROBED_PERMITS.available_permits(), Ordering::SeqCst);
+            prost::encoding::skip_field(wire_type, tag, buf, ctx)
+        }
+
+        fn encoded_len(&self) -> usize {
+            0
+        }
+
+        fn clear(&mut self) {}
+    }
+
+    /// A logs signal whose export records the free [`PROBED_PERMITS`].
+    struct ProbedLogs;
+
+    impl Signal for ProbedLogs {
+        type Request = PermitProbe;
+        type Response = ExportLogsServiceResponse;
+        const NAME: &'static str = "logs";
+        const GRPC_SERVICE: &'static str = LogsIngestService::GRPC_SERVICE;
+        const GRPC_EXPORT_PATH: &'static str = LogsIngestService::GRPC_EXPORT_PATH;
+
+        fn decode_json(_body: &[u8]) -> Result<Self::Request, String> {
+            unreachable!("gRPC only")
+        }
+
+        fn response_json(_response: &Self::Response) -> serde_json::Value {
+            unreachable!("gRPC only")
+        }
+
+        fn export(
+            &self,
+            _request: Self::Request,
+        ) -> impl Future<Output = Result<Self::Response, tonic::Status>> + Send {
+            FREE_AT_EXPORT.store(PROBED_PERMITS.available_permits(), Ordering::SeqCst);
+            std::future::ready(Ok(ExportLogsServiceResponse::default()))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_grpc_export_decodes_under_its_permit_and_releases_it_before_ingest() {
+        let mut service = GrpcService::new(ProbedLogs, None);
+        service.permits = &PROBED_PERMITS;
+        assert_eq!(grpc_export(&mut service, empty_entries(1)).await, None);
+        assert_eq!(
+            FREE_AT_DECODE.load(Ordering::SeqCst),
+            0,
+            "decoded under the permit"
+        );
+        assert_eq!(
+            FREE_AT_EXPORT.load(Ordering::SeqCst),
+            1,
+            "released before the export"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_grpc_export_of_more_than_one_message_is_refused() {
+        let mut service = GrpcService::new(CountedLogs::default(), None);
+        let mut body = grpc_frame(&empty_entries(1));
+        body.extend(grpc_frame(&empty_entries(1)));
+        assert_eq!(
+            grpc_send(&mut service, body).await,
+            Some(i32::from(tonic::Code::InvalidArgument))
+        );
+        assert_eq!(service.inner.0.load(Ordering::SeqCst), 0);
+        assert_eq!(grpc_export(&mut service, empty_entries(1)).await, None);
+        assert_eq!(
+            service.inner.0.load(Ordering::SeqCst),
+            1,
+            "one message is ingested"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_grpc_export_holds_no_decode_permit_before_its_message_arrives() {
+        use futures::StreamExt;
+        use tonic::codegen::Service as _;
+        static PERMITS: Semaphore = Semaphore::const_new(1);
+        let mut service = GrpcService::new(CountedLogs::default(), None);
+        service.permits = &PERMITS;
+        // A frame header for ten bytes, then one byte, then nothing.
+        let partial = Bytes::from_static(&[0, 0, 0, 0, 10, 0x0a]);
+        let body = http_body_util::StreamBody::new(
+            futures::stream::iter([Ok::<_, std::convert::Infallible>(http_body::Frame::data(
+                partial,
+            ))])
+            .chain(futures::stream::pending()),
+        );
+        let stalled = tokio::spawn(service.clone().call(grpc_request(body)));
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(PERMITS.available_permits(), 1);
+
+        assert_eq!(grpc_export(&mut service, empty_entries(2)).await, None);
+        assert_eq!(service.inner.0.load(Ordering::SeqCst), 1);
+        assert!(!stalled.is_finished());
+        stalled.abort();
+    }
+
+    #[tokio::test]
+    async fn a_grpc_message_is_decompressed_only_under_a_decode_permit() {
+        use tonic::codegen::Service as _;
+        static PERMITS: Semaphore = Semaphore::const_new(1);
+        let mut service = GrpcService::new(CountedLogs::default(), Some(1024));
+        service.permits = &PERMITS;
+        // A gzip message that inflates past the service's 1 KiB limit.
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        encoder.write_all(&[0; 4096]).expect("gzip");
+        let message = encoder.finish().expect("gzip");
+        let mut frame = vec![1];
+        frame.extend(u32::try_from(message.len()).expect("fits").to_be_bytes());
+        frame.extend(message);
+        let mut request = grpc_request(http_body_util::Full::new(Bytes::from(frame)));
+        request
+            .headers_mut()
+            .insert("grpc-encoding", HeaderValue::from_static("gzip"));
+
+        let held = PERMITS.acquire().await.expect("a permit");
+        let call = tokio::spawn(service.call(request));
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!call.is_finished(), "the message waits for a permit");
+        drop(held);
+        let response = call.await.expect("joins").expect("infallible");
+        assert_eq!(
+            response.headers().get("grpc-status"),
+            Some(&HeaderValue::from(i32::from(
+                tonic::Code::ResourceExhausted
+            )))
+        );
+        assert_eq!(PERMITS.available_permits(), 1);
+        assert_eq!(service.inner.0.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn grpc_exports_over_the_value_cap_are_rejected() {
+        let mut service = GrpcService::new(
+            CountedLogs::default(),
+            Some(crate::opentelemetry_logs::MAX_LOGS_MESSAGE_BYTES),
+        );
+        let status = grpc_export(&mut service, unknown_entries(MAX_PROTOBUF_VALUES / 2 + 1)).await;
+        assert_eq!(status, Some(i32::from(tonic::Code::InvalidArgument)));
+        assert_eq!(service.inner.0.load(Ordering::SeqCst), 0);
+
+        assert_eq!(grpc_export(&mut service, empty_entries(2)).await, None);
+        assert_eq!(
+            service.inner.0.load(Ordering::SeqCst),
+            1,
+            "a small export is ingested"
         );
     }
 
