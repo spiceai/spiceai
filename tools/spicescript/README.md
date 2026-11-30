@@ -349,8 +349,8 @@ Spice's own `${secrets:…}` and `${env:…}` pass through to `spiced`.
 | `mark-metrics: <id>` | Keep a `/metrics` scrape for a later `wait-metric … since:`. |
 | `mark-files: <id>` or `{ id, matching }` | Record the size and contents of every file under the instance's directory (but `spicepod.yaml` and `spiced.log`), or of those whose relative path matches a `matching` pattern, for a later `assert-files: { unchanged-since: <id> }`. Fails when it records nothing. |
 | `wait-metric: { name, labels, above \| below \| increases \| increased-by, since, timeout, drive }` | Wait for a series to meet a condition. `drive` writes new data each round while waiting, for conditions (such as a compaction) that need new data rather than time. |
-| `background: { id, query \| source-exec, concurrency, every, expect }` | Loop a query or a source write until `stop-background: <id>`. `expect: { column: value }` is an invariant every answer must keep. `${round}` counts iterations. |
-| `stop-background: { id, allow }` | Stop it; fails on any error not matching `allow`. Prints the iteration count, the [latency](#latency) of every iteration and the commonest allowed errors. |
+| `background: { id, query \| source-exec \| lag, concurrency, every, expect }` | Loop a query or a source write until `stop-background: <id>`. `expect: { column: value }` is an invariant every answer must keep. `${round}` counts iterations, and `${now_us}` is the host's time in microseconds as each starts, for a writer to stamp rows with. `lag: <sql>` polls Spice every `every` for [change lag](#change-lag). |
+| `stop-background: { id, allow, expect-samples }` | Stop it; fails on any error not matching `allow`. Prints the iteration count, the [latency](#latency) of every iteration and the commonest allowed errors. For a `lag` sampler, `expect-samples: { <source>: <sql> }` is the number of changes it must have sampled. |
 | `load: { queries \| corpus, clients, duration \| count, expect, faults, recover-within, … }` | Queries from many clients at once, every answer checked, with faults applied while they run (see [Load](#load)). |
 | `kill-executor: n`, `start-executors: {}`, `add-executor: {}` | Cluster: kill executor n, restart the stopped ones, or start a spare (`defaults.cluster.spare`). |
 | `corpus: <file.sql>` | One `query` per statement in the file (see Corpora). |
@@ -641,6 +641,38 @@ samples of several runs (`--runs-per-script`, or separate runs) can be pooled
 for a percentile no one run has the samples for. The steps set no bounds: the
 hosts that run them vary too much for a fixed one, so judging a number is left
 to whoever reads it.
+
+### Change lag
+
+A `background` with `lag: <sql>` measures how long each change takes to
+become visible in Spice, on the host's clock alone. A writer stamps every row
+it changes with `${now_us}`; the sampler's query returns the changed rows with
+that stamp as `stamp_us`, and filters on `${since}`, the greatest stamp it has
+seen (at first, the time it started). Each answer row not seen before is one
+change, sampled from its stamp to the answer that first showed it, so a
+change needs columns that tell its versions apart (a version counter). The
+lag is overstated by at most that poll's window, from the previous poll's
+send to this answer, and by the writer's time from its stamp to the commit
+(its iteration latency). A change overwritten or deleted before a poll sees
+it is never sampled, so a deletion is not measured; `expect-samples` on the
+`stop-background` catches any change missed. The sampler polls once more as
+it stops.
+
+```yaml
+  - background: { id: lag, lag: 'SELECT id, ver, stamp_us FROM orders WHERE stamp_us >= ${since}', every: 25ms }
+  - background:
+      id: writer
+      every: 200ms
+      source-exec: { src: 'UPDATE orders SET ver = ver + 1, stamp_us = ${now_us} WHERE id % 300 = ${round} % 300' }
+  - sleep: 180s
+  - stop-background: writer
+  - query: SELECT * FROM orders
+    eventually: 120s
+  - stop-background: { id: lag, expect-samples: { src: SELECT sum(ver) FROM orders } }
+```
+
+The `stop-background` prints the lags' P99, P99.9 and maximum, and the poll
+windows', and writes every lag to `--results`.
 
 ### Source-neutral writes
 

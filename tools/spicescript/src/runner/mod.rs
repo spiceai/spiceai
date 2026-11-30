@@ -593,6 +593,8 @@ struct Background {
     stop: Arc<std::sync::atomic::AtomicBool>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
     stats: Arc<parking_lot::Mutex<BackgroundStats>>,
+    /// What a `lag` sampler has seen.
+    lag: Option<Arc<background::LagSampler>>,
 }
 
 #[derive(Default)]
