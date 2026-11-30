@@ -905,11 +905,13 @@ impl Spiced {
 
     /// Runs a query presenting `key` on a connection of its own.
     /// Writes `rows` (values as text, `null` for NULL) to `dataset` with a
-    /// Flight `DoPut`, each column cast to the dataset's type.
+    /// Flight `DoPut`, each column cast to its type in `columns`, or in the dataset's
+    /// schema when `columns` is `None`.
     pub async fn flight_put(
         &self,
         dataset: &str,
         rows: &[Vec<serde_json::Value>],
+        columns: Option<arrow::datatypes::SchemaRef>,
         key: &Key,
     ) -> Result<()> {
         use arrow::array::{ArrayRef, StringArray};
@@ -919,10 +921,15 @@ impl Spiced {
             Key::Given(k) => Some(k.clone()),
         };
         let mut client = self.connect_flight(key.as_deref()).await?;
-        let schema = client
-            .get_schema(vec![dataset.to_string()])
-            .await
-            .with_context(|| format!("Failed to read the schema of '{dataset}'"))?;
+        let schema = match columns {
+            Some(columns) => columns,
+            None => Arc::new(
+                client
+                    .get_schema(vec![dataset.to_string()])
+                    .await
+                    .with_context(|| format!("Failed to read the schema of '{dataset}'"))?,
+            ),
+        };
         let mut columns: Vec<ArrayRef> = Vec::new();
         for (i, field) in schema.fields().iter().enumerate() {
             let texts: Vec<Option<String>> = rows
@@ -944,7 +951,7 @@ impl Spiced {
                 })?,
             );
         }
-        let batch = RecordBatch::try_new(Arc::new(schema), columns)?;
+        let batch = RecordBatch::try_new(schema, columns)?;
         client.publish(dataset, vec![batch]).await?;
         Ok(())
     }
