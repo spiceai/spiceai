@@ -446,6 +446,19 @@
               }
             }
           },
+          "409": {
+            "description": "The dataset is deferred and no query has initialized it yet: none has referenced it, or its initialization failed. Query the dataset to initialize it, or to see the error that prevents it, then refresh",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MessageResponse"
+                },
+                "example": {
+                  "message": "Dataset eth_recent_blocks is not initialized yet: it is initialized by a query that references it, and no query has initialized it. Query the dataset to initialize it, or to see the error that prevents it, then refresh. See: https://spiceai.org/docs/components/data-accelerators/data-refresh#ready-state"
+                }
+              }
+            }
+          },
           "500": {
             "description": "Internal server error occurred while processing refresh",
             "content": {
@@ -760,7 +773,7 @@
             "description": "Unauthorized. The `/v1/mcp` endpoint requires `runtime.auth` to be configured. Configure an API key provider in your Spicepod and retry with credentials."
           },
           "403": {
-            "description": "Forbidden. The `Host` header value is not in the `runtime.mcp.allowed_hosts` list, or the `Origin` header is not in `runtime.cors.allowed_origins`. Host `[\"*\"]` disables the Host check. Origin `[\"*\"]` expands to localhost defaults — it does not accept every Origin."
+            "description": "Forbidden. The `Host` header names a host the runtime does not answer to (see `runtime.allowed_hosts`), or the `Origin` header is not in `runtime.cors.allowed_origins`. Host `[\"*\"]` disables the Host check. Origin `[\"*\"]` expands to localhost defaults — it does not accept every Origin."
           },
           "404": {
             "description": "Unknown or expired `Mcp-Session-Id`."
@@ -820,7 +833,7 @@
             "description": "Unauthorized. The `/v1/mcp` endpoint requires `runtime.auth` to be configured. Configure an API key provider in your Spicepod and retry with credentials."
           },
           "403": {
-            "description": "Forbidden. The `Host` header value is not in the `runtime.mcp.allowed_hosts` list, or the `Origin` header is not in `runtime.cors.allowed_origins`. Configure `runtime.mcp.allowed_hosts` or `runtime.cors.allowed_origins`. Host `[\"*\"]` disables the Host check. Origin `[\"*\"]` expands to localhost defaults — it does not accept every Origin. A concrete Origin list 403s a mismatched `Origin`."
+            "description": "Forbidden. The `Host` header names a host the runtime does not answer to (see `runtime.allowed_hosts`), or the `Origin` header is not in `runtime.cors.allowed_origins`. Configure `runtime.allowed_hosts` or `runtime.cors.allowed_origins`. Host `[\"*\"]` disables the Host check. Origin `[\"*\"]` expands to localhost defaults — it does not accept every Origin. A concrete Origin list 403s a mismatched `Origin`."
           },
           "404": {
             "description": "Unknown method, or unknown/expired `Mcp-Session-Id` on a legacy-era request."
@@ -853,7 +866,7 @@
             "description": "Unauthorized. The `/v1/mcp` endpoint requires `runtime.auth` to be configured. Configure an API key provider in your Spicepod and retry with credentials."
           },
           "403": {
-            "description": "Forbidden. The `Host` header value is not in the `runtime.mcp.allowed_hosts` list, or the `Origin` header is not in `runtime.cors.allowed_origins`. Host `[\"*\"]` disables the Host check. Origin `[\"*\"]` expands to localhost defaults — it does not accept every Origin."
+            "description": "Forbidden. The `Host` header names a host the runtime does not answer to (see `runtime.allowed_hosts`), or the `Origin` header is not in `runtime.cors.allowed_origins`. Host `[\"*\"]` disables the Host check. Origin `[\"*\"]` expands to localhost defaults — it does not accept every Origin."
           },
           "404": {
             "description": "Unknown or already-terminated `Mcp-Session-Id`."
@@ -1974,7 +1987,7 @@
           "Ready"
         ],
         "summary": "Check Readiness",
-        "description": "Check the runtime status of all the components of the runtime. If the service is ready, it returns an HTTP 200 status with the message \"ready\". If not, it returns a 503 status with the message \"not ready\".\n\nThe behavior for when an accelerated dataset is considered ready is configurable via the `ready_state` parameter. See [Data refresh](https://spiceai.org/docs/components/data-accelerators/data-refresh#ready-state) for more details.\n\nIn distributed (scheduler) mode the readiness response can additionally be gated on executor\navailability via the `min_ready_executors` and `min_ready_executors_percent` query parameters\n(both optional). Both must pass when supplied. Pass `verbose=true` to get a multi-line\ndiagnostic body explaining each gate.\n\n### Readiness Probe\nIn production deployments, the /v1/ready endpoint can be used as a readiness probe for a Spice deployment to ensure traffic is routed to the Spice runtime only after all datasets have finished loading.\n\nExample Kubernetes readiness probe:\n```yaml\nreadinessProbe:\n httpGet:\n   path: /v1/ready\n   port: 8090\n```\n\nTo route traffic to the healthy datasets of a runtime where one dataset failed to load, while\nstill waiting for every dataset to finish its first load:\n```yaml\nreadinessProbe:\n httpGet:\n   path: /v1/ready?allow_unhealthy=true\n   port: 8090\n```\n\nExample with executor gating (scheduler role):\n```yaml\nreadinessProbe:\n httpGet:\n   path: /v1/ready?min_ready_executors=3&min_ready_executors_percent=80\n   port: 8090\n```",
+        "description": "Check the runtime status of all the components of the runtime. If the service is ready, it returns an HTTP 200 status with the message \"ready\". If not, it returns a 503 status with the message \"not ready\".\n\nThe behavior for when an accelerated dataset is considered ready is configurable via the `ready_state` parameter. See [Data refresh](https://spiceai.org/docs/components/data-accelerators/data-refresh#ready-state) for more details.\n\nIn distributed (scheduler) mode the readiness response can additionally be gated on executor\navailability via the `min_ready_executors` and `min_ready_executors_percent` query parameters\n(both optional). Both must pass when supplied. Pass `verbose=true` to get a multi-line\ndiagnostic body explaining each gate.\n\n### Readiness Probe\nIn production deployments, the /v1/ready endpoint can be used as a readiness probe for a Spice deployment to ensure traffic is routed to the Spice runtime only after all datasets have finished loading.\n\nExample Kubernetes readiness probe:\n```yaml\nreadinessProbe:\n httpGet:\n   path: /v1/ready\n   port: 8090\n```\n\nTo route traffic to the healthy datasets of a runtime where one dataset failed to load, while\nstill waiting for every dataset to finish its first attempt (retries after a failure do not\nflip the probe back to not ready):\n```yaml\nreadinessProbe:\n httpGet:\n   path: /v1/ready?allow_unhealthy=true\n   port: 8090\n```\n\nExample with executor gating (scheduler role):\n```yaml\nreadinessProbe:\n httpGet:\n   path: /v1/ready?min_ready_executors=3&min_ready_executors_percent=80\n   port: 8090\n```",
         "operationId": "ready",
         "parameters": [
           {
@@ -2008,7 +2021,7 @@
           {
             "name": "allow_unhealthy",
             "in": "query",
-            "description": "When `true`, a component that failed to load (status `Error`) does not hold readiness back:\nthe runtime reports ready once every other component has loaded, so the healthy datasets\ncan be served while the failed one reports its error. A component still on its first load\nstill blocks, and a runtime whose datasets have all failed stays not ready. Defaults to\n`false`, where every component must have loaded.",
+            "description": "When `true`, a component that failed to load does not hold readiness back: the runtime\nreports ready once every other component has loaded, so the healthy datasets can be served\nwhile the failed one reports its error. A component still on its first load\n(`Initializing`, or `Refreshing` before any failure) still blocks. After a component has\nfailed at least once without ever becoming ready, retry passes through `Refreshing` /\n`Initializing` keep it unhealthy until the first successful load. A runtime whose datasets\nhave all failed, or are retrying after such a failure, stays not ready. Defaults to\n`false`, where every component must have loaded.",
             "required": false,
             "schema": {
               "type": "boolean"
@@ -2369,7 +2382,7 @@
           "SQL"
         ],
         "summary": "SQL Query",
-        "description": "Execute a SQL query and return the results.\n\nThis endpoint allows users to execute SQL queries directly from an HTTP request. The SQL query is sent as plain text in the request body.",
+        "description": "Execute a SQL query and return the results.\n\nThis endpoint allows users to execute SQL queries directly from an HTTP request. Send the SQL as `text/plain`, or as JSON `{\"sql\": \"...\"}` with optional `parameters`.",
         "operationId": "post_sql",
         "parameters": [
           {
@@ -2383,14 +2396,32 @@
           }
         ],
         "requestBody": {
-          "description": "SQL query to execute",
+          "description": "SQL query to execute. For `application/json`, `parameters` is optional: omit it or send `null` when the SQL has no placeholders.",
           "content": {
             "application/json": {
               "schema": {},
-              "example": {
-                "sql": "SELECT :foo + 1 AS the_answer",
-                "parameters": {
-                  "foo": 41
+              "examples": {
+                "Named parameters": {
+                  "value": {
+                    "sql": "SELECT :foo + 1 AS the_answer",
+                    "parameters": {
+                      "foo": 41
+                    }
+                  }
+                },
+                "Positional parameters": {
+                  "value": {
+                    "sql": "SELECT avg(total_amount), avg(tip_amount), count($1), passenger_count FROM my_table GROUP BY passenger_count ORDER BY passenger_count ASC LIMIT $2",
+                    "parameters": [
+                      1,
+                      3
+                    ]
+                  }
+                },
+                "SQL only": {
+                  "value": {
+                    "sql": "SELECT * FROM my_table LIMIT 10"
+                  }
                 }
               }
             },
