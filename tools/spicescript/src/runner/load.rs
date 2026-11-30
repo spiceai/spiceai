@@ -253,17 +253,62 @@ pub(super) async fn run_load(
         return Err(error);
     }
     let sqls: Vec<&str> = shared.queries.iter().map(|q| q.sql.as_str()).collect();
+    let names: Vec<String> = load
+        .queries
+        .iter()
+        .enumerate()
+        .map(|(i, q)| q.name.clone().unwrap_or_else(|| format!("#{}", i + 1)))
+        .collect();
+    let all: Vec<Duration> = samples
+        .iter()
+        .filter(|s| s.outcome == Outcome::Right)
+        .map(|s| s.took)
+        .collect();
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "a count of answers is far below 2^52"
+    )]
+    let per_second = all.len() as f64 / ran.as_secs_f64().max(f64::EPSILON);
+    let by_query = per_query(&names, &samples);
+    let breakdown = per_query_lines(&by_query);
     // The right answers' latencies, the ones its percentiles are over. Faults
     // are lifecycle steps (`FAULT_ACTIONS`), none of which keeps samples, so
     // nothing of theirs is replaced here.
-    instance.samples = Some(
-        samples
-            .iter()
-            .filter(|s| s.outcome == Outcome::Right)
-            .map(|s| s.took)
-            .collect(),
-    );
-    judge(load, &sqls, &samples, &faults, ran)
+    instance.samples = Some(super::Samples {
+        all,
+        by_query,
+        per_second: Some(per_second),
+    });
+    let shown = judge(load, &sqls, &samples, &faults, ran)?;
+    Ok(breakdown
+        .iter()
+        .fold(shown, |out, line| format!("{out}\n        {line}")))
+}
+
+/// Each query's right-answer latencies, by name, in the load's query order.
+fn per_query(names: &[String], samples: &[Sample]) -> Vec<(String, Vec<Duration>)> {
+    let mut by_query: Vec<(String, Vec<Duration>)> =
+        names.iter().map(|n| (n.clone(), Vec::new())).collect();
+    for s in samples.iter().filter(|s| s.outcome == Outcome::Right) {
+        if let Some((_, latencies)) = by_query.get_mut(s.query) {
+            latencies.push(s.took);
+        }
+    }
+    by_query
+}
+
+/// One line per query of a load of several: its answers and latency, under
+/// the same percentile rule as the load's.
+fn per_query_lines(by_query: &[(String, Vec<Duration>)]) -> Vec<String> {
+    if by_query.len() < 2 {
+        return Vec::new();
+    }
+    by_query
+        .iter()
+        .map(|(name, latencies)| {
+            format!("{name}: {}", super::timing::summary(latencies, "answers"))
+        })
+        .collect()
 }
 
 /// Whether a fault runs on this instance: its `only`/`except`, `when` and
@@ -575,6 +620,37 @@ mod tests {
             max_p99: None,
             max_p999: None,
         }
+    }
+
+    #[test]
+    fn each_query_gets_its_own_percentiles_from_its_right_answers_only() {
+        let names = vec!["q1".to_string(), "q2".to_string(), "#3".to_string()];
+        // q1: 1,000 right answers of 1..=1000 ms, plus a wrong and a failed
+        // one that must not count; q2: 10 right answers; #3: none.
+        let mut samples: Vec<Sample> = (1..=1000)
+            .map(|ms| sample(0, ms, ms, Outcome::Right))
+            .collect();
+        samples.push(sample(0, 0, 5000, Outcome::Wrong("x".into())));
+        samples.push(sample(0, 0, 6000, Outcome::Failed("y".into())));
+        samples.extend((1..=10).map(|ms| sample(1, ms, ms * 3, Outcome::Right)));
+        let by_query = per_query(&names, &samples);
+        assert_eq!(
+            by_query
+                .iter()
+                .map(|(n, l)| (n.as_str(), l.len()))
+                .collect::<Vec<_>>(),
+            [("q1", 1000), ("q2", 10), ("#3", 0)]
+        );
+        assert_eq!(
+            per_query_lines(&by_query),
+            [
+                "q1: 1000 answers: p99 990.0ms, p99.9 n/a (needs 10000 answers), max 1000.0ms",
+                "q2: 10 answers: p99 n/a (needs 1000 answers), p99.9 n/a (needs 10000 answers), max 30.0ms",
+                "#3: 0 answers: p99 n/a (needs 1000 answers), p99.9 n/a (needs 10000 answers), max n/a",
+            ]
+        );
+        // A load of one query has no breakdown: its own line says it all.
+        assert_eq!(per_query_lines(&by_query[..1]), Vec::<String>::new());
     }
 
     #[test]

@@ -1,11 +1,12 @@
 name: perf-object-native-queries
 duration: 175s
 description: >
-  Query latency with object-native Cayenne data, against the SQLite
-  metastore with local data: warm point lookups (P99.9) and the TPC-H SF1
-  query set, then the same after a restart, and after a restart that lost the
-  working directory, each with its time to ready and its first query timed
-  alone. Every answer is checked against PostgreSQL. A measurement, not a
+  Query latency and throughput with object-native Cayenne data, against the
+  SQLite metastore with local data: warm point lookups (P99.9) and the TPC-H
+  SF1 query set (P99 of each query), a throughput sweep of 1, 8 and 32
+  clients over both, then lookups and TPC-H again after a restart, and after
+  a restart that lost the working directory, each with its time to ready and
+  its first query timed alone. Every answer is checked against PostgreSQL. A measurement, not a
   gate: it sets no latency bounds.
 
 sources:
@@ -68,10 +69,11 @@ steps:
   - query: SELECT (SELECT count(*) FROM orders) AS orders, (SELECT count(*) FROM lineitem) AS lineitem
     expect: { rows: [['1500000', '6001215']] }
 
-  # Warm: each TPC-H query once, then the loads.
+  # Warm: each TPC-H query once, then the loads. Every load prints its
+  # latency per query too.
   - corpus: ../../../crates/test-framework/src/queries/tpch/q*.sql
   - load: &lookups
-      queries:
+      queries: &lookup-queries
         - SELECT o_orderkey, o_totalprice, o_orderdate FROM orders WHERE o_orderkey = 1
         - SELECT o_orderkey, o_totalprice, o_orderdate FROM orders WHERE o_orderkey = 600001
         - SELECT o_orderkey, o_totalprice, o_orderdate FROM orders WHERE o_orderkey = 1200001
@@ -84,19 +86,31 @@ steps:
         - SELECT o_orderkey, o_totalprice, o_orderdate FROM orders WHERE o_orderkey = 5999975
       clients: 4
       count: 12000
-  # P99 needs 1,000 answers, which TPC-H at SF1 is too slow for here: two
-  # passes give the count and the maximum.
-  - load: &tpch
+  # 1,000 answers of each TPC-H query, for its P99.
+  - load:
       corpus: ../../../crates/test-framework/src/queries/tpch/q*.sql
-      clients: 2
-      count: 44
+      clients: 8
+      count: 22000
 
-  # After a restart: time to ready, the first query alone, then the same.
+  # Throughput: closed loops of 1, 8 and 32 clients for 30 s each, answers
+  # per second and P99 at each, for point lookups and for the TPC-H mix.
+  - load: { queries: *lookup-queries, clients: 1, duration: 30s }
+  - load: { queries: *lookup-queries, clients: 8, duration: 30s }
+  - load: { queries: *lookup-queries, clients: 32, duration: 30s }
+  - load: &tpch-mix { corpus: ../../../crates/test-framework/src/queries/tpch/q*.sql, clients: 1, duration: 30s }
+  - load: { <<: *tpch-mix, clients: 8 }
+  - load: { <<: *tpch-mix, clients: 32 }
+
+  # After a restart: time to ready, the first query alone, then the lookups
+  # and two passes of TPC-H (the count and maximum of each query).
   - restart: {}
   - spice-exec: &first SELECT o_orderkey, o_totalprice FROM orders WHERE o_orderkey = 3000003
     times: 1
   - load: *lookups
-  - load: *tpch
+  - load: &tpch
+      corpus: ../../../crates/test-framework/src/queries/tpch/q*.sql
+      clients: 2
+      count: 44
 
   # After a restart that lost the working directory: flag off loads every
   # table from the source again, flag on serves them from the state location.

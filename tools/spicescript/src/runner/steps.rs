@@ -1135,7 +1135,7 @@ fn timed(instance: &mut Instance, started: Instant, samples: Vec<Duration>, noun
         started.elapsed().as_secs_f64(),
         super::timing::summary(&samples, noun)
     );
-    instance.samples = Some(samples);
+    instance.samples = Some(samples.into());
     shown
 }
 

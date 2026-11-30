@@ -749,6 +749,8 @@ pub struct LoadStep {
 /// One query of a load, with what its answers must be.
 #[derive(Debug, Clone)]
 pub struct LoadQuery {
+    /// What reports call it: its corpus file's name, if it has one.
+    pub name: Option<String>,
     pub sql: String,
     pub oracle_sql: Option<String>,
     pub expect: Option<Expect>,
@@ -1625,6 +1627,15 @@ fn expand_corpus(corpus: &Value, step: &Value, base: &Path) -> Result<Vec<Step>>
 
 /// The text of the corpus `file` names, relative to `base`, and its path.
 fn corpus_text(base: &Path, file: &str) -> Result<(std::path::PathBuf, String)> {
+    corpus_text_and_files(base, file).map(|(path, text, _)| (path, text))
+}
+
+/// [`corpus_text`], with the name (file stem) of each file a directory corpus
+/// read, in its order; empty for a corpus that is one file.
+fn corpus_text_and_files(
+    base: &Path,
+    file: &str,
+) -> Result<(std::path::PathBuf, String, Vec<String>)> {
     let mut path = base.join(file);
     // A directory, or `dir/prefix*suffix`, is a corpus of one statement per
     // matching `.sql` file, in file-name order (as testoperator's query sets
@@ -1637,6 +1648,7 @@ fn corpus_text(base: &Path, file: &str) -> Result<(std::path::PathBuf, String)> 
     if pattern.is_some() {
         path = path.parent().map(Path::to_path_buf).unwrap_or_default();
     }
+    let mut names = Vec::new();
     let text = if path.is_dir() {
         let mut files: Vec<_> = std::fs::read_dir(&path)
             .with_context(|| format!("Failed to list corpus {}", path.display()))?
@@ -1650,6 +1662,14 @@ fn corpus_text(base: &Path, file: &str) -> Result<(std::path::PathBuf, String)> 
             })
             .collect();
         files.sort();
+        names = files
+            .iter()
+            .map(|f| {
+                f.file_stem()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            })
+            .collect();
         let mut text = String::new();
         for file in files {
             let statement = std::fs::read_to_string(&file)?;
@@ -1661,7 +1681,7 @@ fn corpus_text(base: &Path, file: &str) -> Result<(std::path::PathBuf, String)> 
         std::fs::read_to_string(&path)
             .with_context(|| format!("Failed to read corpus {}", path.display()))?
     };
-    Ok((path, text))
+    Ok((path, text, names))
 }
 
 /// Each statement of a corpus's text as the keys of a `query` step: `query`
@@ -2879,6 +2899,9 @@ fn parse_load(arg: Value, base: &Path) -> Result<LoadStep> {
         "`queries` is a list of SQL strings or mappings with `sql`",
     )?;
     let corpus = inner.string("corpus")?;
+    // A directory corpus names each query after its file, when every file
+    // holds one statement.
+    let mut names = Vec::new();
     let entries: Vec<Map<String, Value>> = match (listed, &corpus) {
         (Some(listed), None) => listed
             .into_iter()
@@ -2889,8 +2912,8 @@ fn parse_load(arg: Value, base: &Path) -> Result<LoadStep> {
             })
             .collect::<Result<_>>()?,
         (None, Some(file)) => {
-            let (path, text) = corpus_text(base, file)?;
-            corpus_statements(&text, &path)?
+            let (path, text, files) = corpus_text_and_files(base, file)?;
+            let statements: Vec<Map<String, Value>> = corpus_statements(&text, &path)?
                 .into_iter()
                 .map(|mut statement| {
                     if let Some(sql) = statement.remove("query") {
@@ -2898,14 +2921,22 @@ fn parse_load(arg: Value, base: &Path) -> Result<LoadStep> {
                     }
                     statement
                 })
-                .collect()
+                .collect();
+            if files.len() == statements.len() {
+                names = files;
+            }
+            statements
         }
         _ => bail!("`load` takes one of `queries` or `corpus`"),
     };
     let queries = entries
         .into_iter()
         .enumerate()
-        .map(|(i, entry)| load_query(entry).with_context(|| format!("load query {}", i + 1)))
+        .map(|(i, entry)| {
+            let mut query = load_query(entry).with_context(|| format!("load query {}", i + 1))?;
+            query.name = names.get(i).cloned();
+            Ok(query)
+        })
         .collect::<Result<Vec<_>>>()?;
     ensure!(!queries.is_empty(), "`load` needs at least one query");
     let clients: usize = inner
@@ -2979,6 +3010,7 @@ fn load_query(entry: Map<String, Value>) -> Result<LoadQuery> {
     let mut entry = Opts(entry);
     let sql = entry.string("sql")?.context("a load query needs `sql`")?;
     let query = LoadQuery {
+        name: None,
         sql,
         oracle_sql: entry.string("oracle-sql")?,
         expect: entry.parse("expect", "invalid `expect`")?,

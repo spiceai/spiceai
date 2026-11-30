@@ -134,6 +134,7 @@ pub(super) fn start_background(
             tasks,
             stats,
             lag,
+            started: Instant::now(),
         },
     );
     Ok(())
@@ -342,6 +343,7 @@ pub(super) async fn stop_background(
             format!("the last poll, after the sampler stopped: {e:#}"),
         ));
     }
+    let ran = background.started.elapsed();
     // Taken out, so no guard is held across the awaits below.
     let stats = std::mem::take(&mut *background.stats.lock());
     let unexpected: Vec<&(chrono::DateTime<chrono::Utc>, String)> = stats
@@ -386,9 +388,15 @@ pub(super) async fn stop_background(
         let _ = write!(common, "; {n}× {kind}");
     }
     let latencies = super::timing::percentiles(&stats.latencies, "successful iterations");
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "a count of iterations is far below 2^52"
+    )]
+    let per_second = stats.latencies.len() as f64 / ran.as_secs_f64().max(f64::EPSILON);
     let shown = format!(
-        "{} iterations, {} allowed errors, {latencies} (of {} successful iterations){common}",
+        "{} iterations over {:.1}s, {} allowed errors, {latencies} (of {} successful iterations, {per_second:.1}/s){common}",
         stats.iterations,
+        ran.as_secs_f64(),
         stats.errors.len(),
         stats.latencies.len(),
     );
@@ -396,7 +404,11 @@ pub(super) async fn stop_background(
         instance
             .stopped_background
             .insert(id.to_string(), stats.latencies.clone());
-        instance.samples = Some(stats.latencies);
+        instance.samples = Some(super::Samples {
+            all: stats.latencies,
+            by_query: Vec::new(),
+            per_second: Some(per_second),
+        });
         return Ok(shown);
     };
     let sampled = std::mem::replace(&mut *lag.state.lock(), LagState::new(0));
@@ -435,7 +447,7 @@ pub(super) async fn stop_background(
         super::timing::summary(&sampled.lags, "changed rows"),
         super::timing::percentiles(&sampled.windows, "polls"),
     );
-    instance.samples = Some(sampled.lags);
+    instance.samples = Some(sampled.lags.into());
     Ok(shown)
 }
 

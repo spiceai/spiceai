@@ -596,9 +596,11 @@ instance (`on:` chooses).
 - **Output.** The step reports its queries, right answers per second, and
   the P99 and P99.9 latency of the right answers with their count; a
   percentile needs ten answers beyond it (1,000 for P99, 10,000 for P99.9)
-  and reads `n/a` without them. With faults it adds each fault's time and
-  window, and the right answers and errors of the queries started before,
-  during and after the windows. The three commonest errors follow, numbers
+  and reads `n/a` without them. A load of several queries then prints a line
+  per query, named after its corpus file (`q1`) or by its place (`#3`), with
+  its right answers, P99, P99.9 and maximum under the same rule. With faults
+  it adds each fault's time and window, and the right answers and errors of
+  the queries started before, during and after the windows. The three commonest errors follow, numbers
   masked:
 
 ```text
@@ -635,8 +637,10 @@ so each run can write different rows:
    ok   flag-off               6 spice-exec: INSERT INTO lineitem_w SELECT * FROM lineitem WHERE l_orderkey > (${i} - 1) … (10.3s) 1000 runs: p99 26.1ms, p99.9 n/a (needs 10000 runs), max 35.0ms
 ```
 
-`stop-background` and `load` print the same percentiles. Each of these steps,
-when it passes, also writes every sample to `--results` (`timings`), so the
+`stop-background` and `load` print the same percentiles, with their right
+answers per second. Each of these steps, when it passes, also writes every
+sample to `--results` (`timings`; for a load or a background, also
+`answers_per_s`, and for a load `by_query`), so the
 samples of several runs (`--runs-per-script`, or separate runs) can be pooled
 for a percentile no one run has the samples for. The steps set no bounds: the
 hosts that run them vary too much for a fixed one, so judging a number is left
@@ -652,6 +656,16 @@ expands to the scripts directly in it. Run one arm, keeping every sample:
 target/debug/testoperator script --jobs 1 --variant flag-off \
   --spiced target/release/spiced --results perf-results.json \
   test/spicescript/perf/perf-object-native-append.yaml
+```
+
+Throughput is a sweep of `load` steps over the same queries, each a closed
+loop of `clients` for a fixed `duration`, read off each step's right answers
+per second and P99:
+
+```yaml
+  - load: { queries: *lookups, clients: 1, duration: 30s }
+  - load: { queries: *lookups, clients: 8, duration: 30s }
+  - load: { queries: *lookups, clients: 32, duration: 30s }
 ```
 
 For numbers to quote, run with `--jobs 1` on an otherwise idle machine and
