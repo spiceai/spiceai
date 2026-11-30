@@ -12,7 +12,7 @@ description: >
   includes up to 1 s of reuse of an earlier view of the table; and with
   `CAYENNE_SCAN_VIEW_FRESHNESS_MS=0`, which captures a new view for every
   scan, so the lag is the time to apply. Point lookups (paced at 100 a
-  second) and an analytical query with a join (back to back, one client) run
+  second) and an analytical query with a join (paced at 20 a second) run
   beside the writer, on rows it does not change. The sampler must see every such
   change; then the table must equal the source, and again after a restart. A
   measurement, not a gate: it sets no latency bounds.
@@ -137,10 +137,11 @@ steps:
         FROM orders WHERE id = 280001 + ${round} % 20000
       expect: { n: '1', v: '0', s: '0', a: '1' }
   # An analytical query (a join, a GROUP BY and aggregates) over the same
-  # unchanged rows, back to back from one loop, so its rate is what one
-  # client gets while the writer runs, not a pace.
+  # unchanged rows, paced at 20 a second. Every arm carries the same fixed
+  # query load, so their lags compare; capacity is the queries script's sweep.
   - background:
       id: analytical
+      every: 50ms
       query: *analytical
       expect: { g: '10', n: '20000', w: '110000', cents: '123750000' }
   # About 6.7 transactions a second of 300 changed rows each: 150 inserts, 135
