@@ -13537,7 +13537,25 @@ impl CayenneTableProvider {
                 }
                 config
             });
-        let write_format = match super::delta_encoding::strategy_builder_for_level(encoding_level) {
+        // The JSON key columns each file stores after the written columns, chosen
+        // from the write's first rows before its first file opens. They are
+        // encoded with their own scheme set whatever the level (see
+        // `delta_encoding::with_stored_json_columns`), so the write's strategy
+        // names them.
+        let (stream, stored_json_keys) =
+            self.sample_stored_json_keys(stream, &write_schema).await?;
+        let file_schema = stored_json_keys.as_ref().map_or_else(
+            || Arc::clone(&write_schema),
+            |keys| keys.file_schema(&write_schema),
+        );
+        let write_format = match super::delta_encoding::write_strategy_for(
+            encoding_level,
+            &self.context.config().compression_strategy,
+            stored_json_keys
+                .as_deref()
+                .into_iter()
+                .flat_map(json_shred::StoredJsonKeys::column_names),
+        ) {
             Some(strategy) => self
                 .context
                 .write_format_with_strategy(strategy, shard_config),
@@ -13576,15 +13594,6 @@ impl CayenneTableProvider {
             Some(observer) => Arc::new(write_format.with_write_observer(observer)),
             None => write_format,
         };
-
-        // The JSON key columns each file stores after the written columns, chosen
-        // from the write's first rows before its first file opens.
-        let (stream, stored_json_keys) =
-            self.sample_stored_json_keys(stream, &write_schema).await?;
-        let file_schema = stored_json_keys.as_ref().map_or_else(
-            || Arc::clone(&write_schema),
-            |keys| keys.file_schema(&write_schema),
-        );
 
         // Create a new ListingTable pointing to the snapshot directory
         let snapshot_listing_table = Self::create_listing_table(
@@ -30083,19 +30092,29 @@ impl CayenneTableProvider {
     }
 
     /// Write one stream to a single cold-tier directory as Vortex files (the unit
-    /// reused per row-bounded chunk in [`Self::write_stream_to_cold`]).
+    /// reused per row-bounded chunk in [`Self::write_stream_to_cold`]), rolling
+    /// files at `cold_target_file_size_mb` across `shard`'s encoders.
     async fn insert_stream_into_cold_dir(
         &self,
         session_state: &datafusion::execution::SessionState,
-        write_format: &Arc<VortexFormat>,
+        cold_target_file_size_mb: usize,
+        shard: Option<WriteShardConfig>,
         dir_url: &str,
         stream: SendableRecordBatchStream,
     ) -> Result<()> {
         let table_schema = self.table_schema();
         // As every warm write, a cold file stores its JSON key columns after the
-        // table's (see `write_to_snapshot_with_schema`).
+        // table's, encoded as theirs are (see `write_to_snapshot_with_schema`).
         let (stream, stored_json_keys) =
             self.sample_stored_json_keys(stream, &table_schema).await?;
+        let write_format = self.context.cold_write_format(
+            cold_target_file_size_mb,
+            shard,
+            stored_json_keys
+                .as_deref()
+                .into_iter()
+                .flat_map(json_shred::StoredJsonKeys::column_names),
+        );
         let (file_schema, stream): (SchemaRef, SendableRecordBatchStream) = match stored_json_keys {
             Some(keys) => {
                 let file_schema = keys.file_schema(&table_schema);
@@ -30111,7 +30130,7 @@ impl CayenneTableProvider {
         let listing = Self::create_listing_table(
             dir_url,
             Arc::clone(&file_schema),
-            write_format,
+            &write_format,
             &self.pk_deletion_strategy,
         )?;
         let input: Arc<dyn ExecutionPlan> = Arc::new(StreamingExec::new(file_schema, stream));
@@ -30173,9 +30192,6 @@ impl CayenneTableProvider {
             super::delta_encoding::ShardRouting::Key,
             None,
         );
-        let write_format = self
-            .context
-            .cold_write_format(cold_target_file_size_mb, shard);
 
         // Session context with the COLD object store registered when configured
         // (S3 cold; may be a different bucket/endpoint than the warm store). A
@@ -30222,7 +30238,8 @@ impl CayenneTableProvider {
                 let chunk_start = Instant::now();
                 self.insert_stream_into_cold_dir(
                     session_state.as_ref(),
-                    &write_format,
+                    cold_target_file_size_mb,
+                    shard.clone(),
                     &cold_dir_url,
                     chunk_stream,
                 )
@@ -30244,7 +30261,8 @@ impl CayenneTableProvider {
             );
             self.insert_stream_into_cold_dir(
                 session_state.as_ref(),
-                &write_format,
+                cold_target_file_size_mb,
+                shard,
                 &cold_dir_url,
                 stream,
             )

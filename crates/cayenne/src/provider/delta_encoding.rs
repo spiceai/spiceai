@@ -55,13 +55,23 @@ limitations under the License.
 //! `7` is the explicit opt-out (byte-for-byte the pre-feature behavior).
 //! Maintenance writes ([`WriteClass::Maintenance`]) always use the full default
 //! regardless of the configured level.
+//!
+//! ## Stored JSON key columns
+//!
+//! The key text and answer columns a file stores for a JSON column
+//! (`json_shred::StoredJsonKeys`) are encoded with one fixed scheme set on every
+//! write, delta or maintenance, whatever the level: see
+//! [`with_stored_json_columns`]. Only the table's own columns follow the levels
+//! above.
 
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use vortex::VortexSessionDefault;
 use vortex::array::ArrayId;
+use vortex::dtype::FieldPath;
 use vortex::editions::{ComponentKind, EditionSessionExt};
 use vortex::file::WriteStrategyBuilder;
+use vortex::layout::LayoutStrategy;
 use vortex::utils::aliases::hash_set::HashSet;
 use vortex_btrblocks::schemes::{float, integer, string};
 use vortex_btrblocks::{BtrBlocksCompressorBuilder, Scheme, SchemeExt};
@@ -127,6 +137,87 @@ use crate::metadata::{
     CompressionStrategy, DELTA_ENCODING_FULL_LEVEL, DELTA_ENCODING_MAX_LEVEL, DeltaEncoding,
 };
 
+/// The schemes every stored JSON key and answer column is compressed with.
+///
+/// These columns hold the values of a JSON column's frequent keys: mostly
+/// few-valued strings (paths, pod names, methods, status codes as text) and
+/// small integers, a dozen or more columns per JSON column. A dictionary, or
+/// frame of reference and bit packing, captures most of their size without the
+/// full cascade's search: FSST and `OnPair` symbol training on a sample of every
+/// string column and on every dictionary's values, and a trial of every integer
+/// and float scheme. The set is the same on every write, so an append and a
+/// compaction encode these columns alike.
+///
+/// - Strings: a dictionary when the values repeat; its values, and a column
+///   whose values do not repeat, Zstd-compressed (frames of 8,192 values) when
+///   that is smaller. No FSST or `OnPair`.
+/// - Integers (`json_get_int` answers, a dictionary's codes): a dictionary when
+///   few values repeat, as status codes do, otherwise frame of reference and bit
+///   packing. The writer tries a dictionary for a whole column (its first chunk
+///   decides), never per chunk.
+/// - Floats (`json_get_float` answers): ALP, which turns the decimal numbers a
+///   JSON document spells into integers, then packs those.
+/// - Booleans (`json_get_bool` answers): canonical, a bit per value.
+///
+/// A constant column is a constant whatever the set (the cascade detects it
+/// first). The order keeps [`vortex_btrblocks::ALL_SCHEMES`]'s, which breaks
+/// ties between schemes that compress equally.
+fn stored_json_column_schemes() -> BtrBlocksCompressorBuilder {
+    builder_with_schemes(&[
+        &integer::FoRScheme,
+        &integer::BitPackingScheme,
+        &integer::IntDictScheme,
+        &float::ALPScheme,
+        &string::StringDictScheme,
+        &string::ZstdScheme,
+    ])
+}
+
+/// The layout strategy every stored JSON key and answer column is written with
+/// ([`stored_json_column_schemes`], with the table columns' data block cap).
+/// Built once: a strategy holds no state of its own, so every column of every
+/// write shares it, as a file's columns share the table columns' strategy.
+static STORED_JSON_COLUMN_STRATEGY: LazyLock<Arc<dyn LayoutStrategy>> =
+    LazyLock::new(|| write_strategy(stored_json_column_schemes()).build());
+
+/// `strategy`, writing each of `columns` (the names of a write's stored JSON key
+/// and answer columns, top-level fields of its files) with the stored columns'
+/// own scheme set ([`stored_json_column_schemes`]) and every other column as
+/// `strategy` does.
+///
+/// Every write that stores key columns names them before its first file opens
+/// (`CayenneTableProvider::sample_stored_json_keys`), so the policy is set per
+/// write, by name, through [`WriteStrategyBuilder::with_field_writer`].
+pub(crate) fn with_stored_json_columns<'a>(
+    strategy: WriteStrategyBuilder,
+    columns: impl IntoIterator<Item = &'a str>,
+) -> WriteStrategyBuilder {
+    columns.into_iter().fold(strategy, |strategy, column| {
+        strategy.with_field_writer(
+            FieldPath::from_name(column),
+            Arc::clone(&STORED_JSON_COLUMN_STRATEGY),
+        )
+    })
+}
+
+/// The write strategy for a write at `level` whose files store `stored_columns`
+/// (none for a write without stored JSON key columns), or `None` when the
+/// session's own strategy, the table's full tier, is exactly it.
+#[must_use]
+pub fn write_strategy_for<'a>(
+    level: u8,
+    compression: &CompressionStrategy,
+    stored_columns: impl IntoIterator<Item = &'a str>,
+) -> Option<WriteStrategyBuilder> {
+    let mut stored_columns = stored_columns.into_iter().peekable();
+    let strategy = strategy_builder_for_level(level);
+    if stored_columns.peek().is_none() {
+        return strategy;
+    }
+    let strategy = strategy.unwrap_or_else(|| full_strategy_builder_for(compression));
+    Some(with_stored_json_columns(strategy, stored_columns))
+}
+
 /// Map the table's [`CompressionStrategy`] to the FULL-tier write strategy —
 /// the session-level strategy the base `VortexFormat` carries, used by
 /// maintenance writes and by delta writes that resolve to a full level.
@@ -135,7 +226,8 @@ use crate::metadata::{
 /// [`DATA_BLOCK_MAX_BYTES`] applied. `Zstd` extends the default search with the
 /// Zstd string schemes (which the default deliberately excludes); the cascade then
 /// picks them per column when they win.
-pub(crate) fn full_strategy_builder_for(strategy: &CompressionStrategy) -> WriteStrategyBuilder {
+#[must_use]
+pub fn full_strategy_builder_for(strategy: &CompressionStrategy) -> WriteStrategyBuilder {
     match strategy {
         CompressionStrategy::Btrblocks => write_strategy(BtrBlocksCompressorBuilder::default()),
         CompressionStrategy::Zstd => {
@@ -248,7 +340,7 @@ impl WritePolicy {
 /// Level used for every [`WriteClass::Maintenance`] write: the full default
 /// `BtrBlocks` cascade. Aliases the metadata constant so the config default
 /// and the mapping boundary can't drift apart.
-pub(crate) const FULL_LEVEL: u8 = DELTA_ENCODING_FULL_LEVEL;
+pub const FULL_LEVEL: u8 = DELTA_ENCODING_FULL_LEVEL;
 
 /// Level chosen by `auto` for every delta write: string `Zstd` only. A single
 /// entropy-coding pass over the string residual captures most of the
@@ -262,7 +354,7 @@ pub(crate) const FULL_LEVEL: u8 = DELTA_ENCODING_FULL_LEVEL;
 /// this path; the full cascade is reserved for the durable
 /// [`WriteClass::Maintenance`] artifacts whose encoding quality pays for scan
 /// throughput.
-pub(crate) const AUTO_LIGHT_LEVEL: u8 = 2;
+pub const AUTO_LIGHT_LEVEL: u8 = 2;
 
 /// Resolve the effective encoding level for one snapshot write.
 ///

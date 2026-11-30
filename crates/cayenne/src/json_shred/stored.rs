@@ -362,6 +362,12 @@ impl StoredJsonKeys {
         ))
     }
 
+    /// The names of the stored key and answer columns, in file order: the
+    /// columns [`Self::file_schema`] adds.
+    pub fn column_names(&self) -> impl Iterator<Item = &str> {
+        self.fields.iter().map(|field| field.name().as_str())
+    }
+
     /// The stored key columns' `(JSON column, key)` pairs, in file order.
     #[must_use]
     pub fn keys(&self, write_schema: &Schema) -> Vec<(String, String)> {

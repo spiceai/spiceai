@@ -407,15 +407,25 @@ impl CayenneContext {
 
     /// Build a write-only `VortexFormat` for the cold (datalake) tier whose
     /// file-rolling target is `cold_target_file_size_mb` rather than the warm
-    /// `target_vortex_file_size_mb`.
+    /// `target_vortex_file_size_mb`, and whose files store `stored_columns`, the
+    /// write's JSON key and answer columns (see
+    /// `delta_encoding::with_stored_json_columns`).
     #[must_use]
-    pub(crate) fn cold_write_format(
+    pub(crate) fn cold_write_format<'a>(
         &self,
         cold_target_file_size_mb: usize,
         shard: Option<WriteShardConfig>,
+        stored_columns: impl IntoIterator<Item = &'a str>,
     ) -> Arc<VortexFormat> {
         let session = VortexSession::default().set(
-            super::delta_encoding::full_strategy_builder_for(&self.config.compression_strategy),
+            super::delta_encoding::write_strategy_for(
+                super::delta_encoding::FULL_LEVEL,
+                &self.config.compression_strategy,
+                stored_columns,
+            )
+            .unwrap_or_else(|| {
+                super::delta_encoding::full_strategy_builder_for(&self.config.compression_strategy)
+            }),
         );
         let mut options = Self::vortex_table_options(&self.config);
         options.target_file_size_mb = cold_target_file_size_mb;
@@ -1285,7 +1295,7 @@ mod tests {
 
         // Datalake: the cold format rolls at the cold target size, independent of the warm size;
         // previously this file size was silently 256 (the warm size).
-        let cold = context.cold_write_format(config.cold_target_file_size_mb, None);
+        let cold = context.cold_write_format(config.cold_target_file_size_mb, None, []);
         assert_eq!(
             cold.options().target_file_size_mb,
             1024,
