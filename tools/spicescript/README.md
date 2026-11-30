@@ -665,9 +665,10 @@ target/debug/testoperator script --jobs 1 --variant flag-off \
   test/spicescript/perf/perf-object-native-append.yaml
 ```
 
-The ingest scripts (appends and full refreshes) run point lookups and an
-analytical join beside every write phase and report the latency and rate of
-both.
+The ingest scripts (appends and full refreshes) run point lookups (100 a
+second) and an analytical join (20 a second) beside every write phase and
+report the latency of both. The load is fixed, so every arm carries the same
+one; capacity is what the queries script's sweep measures.
 
 Throughput is a sweep of `load` steps over the same queries, each a closed
 loop of `clients` for a fixed `duration`, read off each step's right answers
