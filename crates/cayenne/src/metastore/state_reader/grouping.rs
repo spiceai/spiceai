@@ -3,17 +3,23 @@
 
 //! Derived grouping indexes; never serialized into the authoritative state.
 
-use cayenne_metastore_actions::{DatasetState, Kind, Record};
-use std::collections::{BTreeMap, BTreeSet};
+use cayenne_metastore_actions::{
+    DatasetState, Kind, Record,
+    state::{SharedMap, SharedSet},
+};
+use std::collections::BTreeSet;
 
+/// Kept in the same persistent collections as the [`DatasetState`] it is
+/// derived from, nested ones included: a copy of the reader shares them, so a
+/// record applied to the copy costs what it changes, not the partition count.
 #[derive(Clone, Default)]
 pub(super) struct GroupingIndex {
-    names: BTreeMap<String, BTreeSet<String>>,
-    table_names: BTreeMap<String, String>,
-    partitions: BTreeMap<String, BTreeMap<String, [String; 2]>>,
+    names: SharedMap<String, SharedSet<String>>,
+    table_names: SharedMap<String, String>,
+    partitions: SharedMap<String, SharedMap<String, [String; 2]>>,
     // Counts retain a candidate when several partitions of a parent name it.
-    parents: BTreeMap<String, BTreeMap<String, usize>>,
-    children: BTreeMap<String, String>,
+    parents: SharedMap<String, SharedMap<String, usize>>,
+    children: SharedMap<String, String>,
 }
 
 impl GroupingIndex {
@@ -32,7 +38,7 @@ impl GroupingIndex {
     }
 
     pub(super) fn table_named(&self, name: &str) -> Option<&String> {
-        self.names.get(name)?.first()
+        self.names.get(name)?.get_min()
     }
 
     /// Update only identities touched by structural actions. A committing
@@ -104,7 +110,7 @@ impl GroupingIndex {
         }
         self.children.remove(id);
         if let Some(partitions) = self.partitions.remove(id) {
-            for candidates in partitions.into_values() {
+            for (_, candidates) in partitions {
                 self.remove_candidates(id, candidates, changed);
             }
         }
@@ -179,7 +185,7 @@ impl GroupingIndex {
                     if let Some(parent) = self
                         .parents
                         .get(&name)
-                        .and_then(|parents| parents.first_key_value())
+                        .and_then(SharedMap::get_min)
                         .map(|(id, _)| id)
                     {
                         self.children.insert(id.clone(), parent.clone());
