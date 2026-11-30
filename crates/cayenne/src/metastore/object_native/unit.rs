@@ -679,6 +679,88 @@ impl UnitLease {
         Ok(matches!(role, Role::Holder { .. }))
     }
 
+    /// Take the own lease of the member log at `prefix` alone, at a
+    /// generation above every member head, for one operation on that dataset
+    /// while another member keeps the unit declined here
+    /// ([`Domain::write_alone`]). Returns the generation, or `None` when the
+    /// unit is not a shared one declined by a member, or another instance
+    /// holds that lease.
+    pub(super) async fn take_alone(&self, prefix: &Path) -> CatalogResult<Option<u64>> {
+        let _held = self.held.lock().await;
+        if !self.shared || !self.declined() {
+            return Ok(None);
+        }
+        let key = prefix.to_string();
+        self.prefixes.lock().insert(key.clone());
+        let path = stored_prefix(&key).join("leases").join("writer.json");
+        let role = self
+            .member_lease(&key)
+            .acquire(
+                self.store.as_ref(),
+                &path,
+                &object_store_occ::ConflictRetry::default(),
+                |previous| self.next_generation(previous, Some(prefix)),
+            )
+            .await
+            .map_err(|error| {
+                invalid(format!(
+                    "{} could not read or write the writer lease of its member at '{key}': {error}",
+                    self.subject()
+                ))
+            })?;
+        match role {
+            Role::Holder {
+                generation,
+                acquired: Acquired::Created | Acquired::TookOver { .. },
+            } => Ok(Some(generation)),
+            // A lease this process renewed keeps its generation, which the
+            // log's head may have passed under the unit's lease: move on to
+            // one above every member head.
+            Role::Holder { .. } => {
+                let advanced = self
+                    .member_lease(&key)
+                    .advance(self.store.as_ref(), &path, |previous| {
+                        self.next_generation(previous, Some(prefix))
+                    })
+                    .await;
+                if advanced.is_err() {
+                    self.release_member_lease(&key).await;
+                }
+                advanced.map_err(|error| {
+                    invalid(format!(
+                        "{} could not write the writer lease of its member at '{key}': {error}",
+                        self.subject()
+                    ))
+                })
+            }
+            Role::Standby { .. } | Role::Unsupported => Ok(None),
+        }
+    }
+
+    /// End [`Self::take_alone`] for the member `domain` at `prefix`: follow
+    /// its log as a replica, and hand the dataset's own lease back. Nothing is released once the unit is no longer declined: its
+    /// renewal took the members over under that same lease meanwhile.
+    pub(super) async fn end_alone(&self, domain: &Domain, prefix: &Path) {
+        let _held = self.held.lock().await;
+        if !self.declined() {
+            return;
+        }
+        domain.hand_over(None).await;
+        self.release_member_lease(prefix.as_ref()).await;
+    }
+
+    /// Hand back the own lease of the member log at `prefix`.
+    async fn release_member_lease(&self, prefix: &str) {
+        let path = stored_prefix(prefix).join("leases").join("writer.json");
+        if let Err(error) = self
+            .member_lease(prefix)
+            .release_to(self.store.as_ref(), &path, None)
+            .await
+        {
+            tracing::debug!("Failed to hand back writer lease {path}: {error}");
+        }
+    }
+
     /// Take the own lease of every member log opened, all or none. When
     /// another instance holds any of them, this process takes none and
     /// releases those it holds, so that instance can write every dataset it

@@ -296,6 +296,9 @@ pub(crate) mod grouping {
     const DATASETS: usize = 2;
     /// Lease releases, bounded so the runs stay finite.
     const RELEASES: u8 = 2;
+    /// Operations on one dataset alone (a drop, or the rebuild after it) by
+    /// a declined instance, bounded so the runs stay finite.
+    const ALONE: u8 = 2;
 
     #[derive(Clone, Debug)]
     pub(crate) struct Protocol {
@@ -313,6 +316,10 @@ pub(crate) mod grouping {
         /// Each dataset's own lease's holder.
         own: [Option<usize>; DATASETS],
         releases: u8,
+        /// Whether instance 0, declined in a `declined` mode, is operating on
+        /// each dataset alone: it writes that dataset's log, not its data.
+        alone: [bool; DATASETS],
+        operations: u8,
     }
 
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -323,6 +330,12 @@ pub(crate) mod grouping {
         Renew(usize, usize),
         /// Instance `.0` gives up every lease it holds.
         Release(usize),
+        /// Declined instance 0 starts an operation on dataset `.0` alone, under
+        /// that dataset's own lease.
+        Alone(usize),
+        /// Instance 0 ends its operation on dataset `.0` and releases the
+        /// dataset's own lease.
+        EndAlone(usize),
     }
 
     impl Protocol {
@@ -345,9 +358,15 @@ pub(crate) mod grouping {
             !self.mode.contains("no-own-lease")
         }
 
+        /// Whether instance 0's copy of a member is refused, so it never
+        /// takes the unit and has no data writes open.
+        fn declined(&self) -> bool {
+            self.mode.contains("declined")
+        }
+
         /// Whether instance `i` has data writes open on dataset `d`.
         pub(crate) fn writes(&self, s: &State, i: usize, d: usize) -> bool {
-            if !Self::opened(s, d) {
+            if !Self::opened(s, d) || (self.declined() && i == 0) {
                 return false;
             }
             if !s.grouped[i] {
@@ -368,7 +387,12 @@ pub(crate) mod grouping {
 
         fn init_states(&self) -> Vec<State> {
             let mut states = vec![];
-            for grouped in [[true, true], [true, false], [false, true]] {
+            let groupings: &[[bool; INSTANCES]] = if self.declined() {
+                &[[true, true], [true, false]]
+            } else {
+                &[[true, true], [true, false], [false, true]]
+            };
+            for &grouped in groupings {
                 for opens in [true, false] {
                     states.push(State {
                         grouped,
@@ -376,6 +400,8 @@ pub(crate) mod grouping {
                         unit: None,
                         own: [None; DATASETS],
                         releases: 0,
+                        alone: [false; DATASETS],
+                        operations: 0,
                     });
                 }
             }
@@ -389,12 +415,19 @@ pub(crate) mod grouping {
                 }
                 a.push(Action::Release(i));
             }
+            if self.declined() {
+                for d in 0..DATASETS {
+                    a.push(Action::Alone(d));
+                    a.push(Action::EndAlone(d));
+                }
+            }
             crate::prune_for_simulation(self, s, a);
         }
 
         fn next_state(&self, s: &State, action: Action) -> Option<State> {
             let mut next = s.clone();
             match action {
+                Action::Renew(i, _) if self.declined() && i == 0 => return None,
                 Action::Renew(i, dataset) => {
                     if s.grouped[i] {
                         // One renewal per unit, not per dataset.
@@ -444,12 +477,37 @@ pub(crate) mod grouping {
                     if next.unit == Some(i) {
                         next.unit = None;
                     }
-                    for holder in &mut next.own {
+                    for (d, holder) in next.own.iter_mut().enumerate() {
                         if *holder == Some(i) {
                             *holder = None;
+                            // A write after the lease is gone is fenced by
+                            // the log's head, which the next holder advances.
+                            next.alone[d] = false;
                         }
                     }
                     next.releases += 1;
+                }
+                Action::Alone(d) => {
+                    if s.alone[d] || s.operations >= ALONE || !Self::opened(s, d) {
+                        return None;
+                    }
+                    if self.own_lease() {
+                        if s.own[d].is_some() {
+                            return None;
+                        }
+                        next.own[d] = Some(0);
+                    }
+                    next.alone[d] = true;
+                    next.operations += 1;
+                }
+                Action::EndAlone(d) => {
+                    if !s.alone[d] {
+                        return None;
+                    }
+                    next.alone[d] = false;
+                    if next.own[d] == Some(0) {
+                        next.own[d] = None;
+                    }
                 }
             }
             (next != *s).then_some(next)
@@ -461,6 +519,8 @@ pub(crate) mod grouping {
                     format!("instance {i} renews (its unit, or dataset {d}'s own lease)")
                 }
                 Action::Release(i) => format!("instance {i} releases every lease it holds"),
+                Action::Alone(d) => format!("instance 0 operates on dataset {d} alone"),
+                Action::EndAlone(d) => format!("instance 0 ends its operation on dataset {d}"),
             }
         }
 
@@ -491,6 +551,8 @@ pub(crate) mod grouping {
                         Event::on(i, format!("renew; writes datasets [{}]", writing(i)))
                     }
                     Action::Release(i) => Event::on(i, "release every lease").tone(Tone::Gone),
+                    Action::Alone(d) => Event::on(0, format!("operate on dataset {d} alone")),
+                    Action::EndAlone(d) => Event::on(0, format!("end operation on dataset {d}")),
                 };
                 events.push(ev.breaking(&crate::explorer::broken(self, &before, &after)));
             }
@@ -527,6 +589,14 @@ pub(crate) mod grouping {
                     |m: &Self, s: &State| {
                         (0..DATASETS)
                             .all(|d| (0..INSTANCES).filter(|&i| m.writes(s, i, d)).count() <= 1)
+                    },
+                ),
+                Property::always(
+                    "a dataset operated on alone has no data writes open elsewhere",
+                    |m: &Self, s: &State| {
+                        (0..DATASETS)
+                            .filter(|&d| s.alone[d])
+                            .all(|d| (1..INSTANCES).all(|i| !m.writes(s, i, d)))
                     },
                 ),
                 // Every path ends (releases are bounded, and a renewal that

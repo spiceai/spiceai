@@ -2887,6 +2887,11 @@ fn additional_runs() -> Vec<Run> {
             "write-units-grouping-partial-own-lease",
             "every dataset that opens is written once the leases settle",
         ),
+        ("write-units-grouping-declined", ""),
+        (
+            "write-units-grouping-declined-no-own-lease",
+            "a dataset operated on alone has no data writes open elsewhere",
+        ),
     ] {
         runs.push(Run {
             name,

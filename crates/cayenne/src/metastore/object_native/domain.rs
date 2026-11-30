@@ -161,6 +161,44 @@ impl Domain {
         }
     }
 
+    /// Write this log alone, under its dataset's own lease, for one operation
+    /// on this dataset (a drop, or the rebuild after it) while another member
+    /// keeps its unit declined here. Its data writes stay closed: the unit's
+    /// consumer is not started for some of its datasets only. Returns whether
+    /// it does; the caller then ends the operation with [`Self::end_alone`].
+    /// `false` when this instance already writes the
+    /// log, the unit is not declined by another member, or another instance
+    /// holds the dataset's lease.
+    /// # Errors
+    /// Returns an error when the lease or the log cannot be read or written.
+    pub(super) async fn write_alone(&self) -> CatalogResult<bool> {
+        let Some(unit) = &self.unit else {
+            return Ok(false);
+        };
+        if self.declined() || self.writer_generation().await.is_some() {
+            return Ok(false);
+        }
+        let prefix = self.inner.take().await.reader.prefix.clone();
+        let Some(generation) = unit.take_alone(&prefix).await? else {
+            return Ok(false);
+        };
+        if let Err(error) = self.take_over_at(generation).await {
+            unit.end_alone(self, &prefix).await;
+            return Err(error);
+        }
+        Ok(true)
+    }
+
+    /// End [`Self::write_alone`]: commit what it wrote, follow the log as a
+    /// replica, and hand the dataset's own lease back.
+    pub(super) async fn end_alone(&self) {
+        let Some(unit) = &self.unit else {
+            return;
+        };
+        let prefix = self.inner.take().await.reader.prefix.clone();
+        unit.end_alone(self, &prefix).await;
+    }
+
     /// Take this log's unit again when its lease is free: this instance's
     /// Spicepod defines the dataset as its copy records it.
     pub(super) fn accept_lease(&self) {

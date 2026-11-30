@@ -552,30 +552,41 @@ impl ObjectNativeCatalog {
         let domain = Arc::new(domain);
         domain.join_unit().await;
         let definition = options.vortex_config.definition.clone();
-        let id = domain.create_table(options).await?;
-        // The dataset's bookkeeping kept while it had no log moves to its log,
-        // which commits before the registry names it: a crash between leaves a
-        // log nothing names and the values where they were.
-        let moved = self.registry.positions_of(&name).await;
-        // The copy records the definition it is built from in the same commit.
-        domain
-            .commit_actions(
-                moved
-                    .iter()
-                    .map(|((source, partition), value)| {
-                        position(source, partition, Some(value.clone()))
-                    })
-                    .chain(definition.as_deref().map(|definition| {
-                        position(
-                            DEFINITION_KEY,
-                            "",
-                            Some(definition.record().encode_to_vec()),
-                        )
-                    }))
-                    .collect(),
-            )
-            .await?;
-        domain.commit_pending().await?;
+        // While another dataset on its consumer is refused its copy here, the
+        // new log is created under its own lease, then followed as a replica.
+        let alone = domain.write_alone().await?;
+        let created = async {
+            let id = domain.create_table(options).await?;
+            // The dataset's bookkeeping kept while it had no log moves to its log,
+            // which commits before the registry names it: a crash between leaves a
+            // log nothing names and the values where they were.
+            let moved = self.registry.positions_of(&name).await;
+            // The copy records the definition it is built from in the same commit.
+            domain
+                .commit_actions(
+                    moved
+                        .iter()
+                        .map(|((source, partition), value)| {
+                            position(source, partition, Some(value.clone()))
+                        })
+                        .chain(definition.as_deref().map(|definition| {
+                            position(
+                                DEFINITION_KEY,
+                                "",
+                                Some(definition.record().encode_to_vec()),
+                            )
+                        }))
+                        .collect(),
+                )
+                .await?;
+            domain.commit_pending().await?;
+            Ok::<_, CatalogError>((id, moved))
+        }
+        .await;
+        if alone {
+            domain.end_alone().await;
+        }
+        let (id, moved) = created?;
         let mut register = vec![position(
             REGISTRY,
             &name,
@@ -697,13 +708,23 @@ impl ObjectNativeCatalog {
             return self.registry.drop_table(name).await;
         };
         domain.reclaim_declined_lease().await;
+        // A drop replaces this dataset's copy alone, under its own lease, even
+        // while another dataset on its consumer keeps the consumer declined.
+        let alone = domain.write_alone().await?;
         let table_ids: Vec<String> = domain
             .tables()
             .await
             .into_iter()
             .map(|(id, _, _)| id)
             .collect();
-        let dropped = domain.drop_table(name).await?;
+        let dropped = domain.drop_table(name).await;
+        if alone {
+            // Followed as a replica before the lease is handed back, so a log
+            // the registry still names after a failed commit below is
+            // written by no instance that holds no lease.
+            domain.end_alone().await;
+        }
+        let dropped = dropped?;
         if own.is_some_and(|own| Arc::ptr_eq(&own, &domain)) {
             // Written before the registry forgets the name, so a log no name
             // refers to either has this marker or was never named.
