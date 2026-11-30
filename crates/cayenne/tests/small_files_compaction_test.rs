@@ -1562,3 +1562,32 @@ async fn full_rewrite_reduces_small_file_fanout(
     );
     Ok(())
 }
+
+// DIAGNOSTIC ONLY (never merged): loop the seed-consolidation test to measure its failure rate.
+macro_rules! diag_seed_loop {
+    ($name:ident) => {
+        #[test]
+        fn $name() -> Result<(), String> {
+            let mut failures = Vec::new();
+            for i in 0..25 {
+                if let Err(e) = common::run_with_backend_blocking(
+                    common::BackendType::for_data_store(),
+                    a_seed_is_consolidated_before_its_fanout_can_be_listed,
+                ) {
+                    eprintln!("DIAG iteration {i} failed: {e}");
+                    failures.push(i);
+                }
+            }
+            eprintln!("DIAG {} failed {} of 25", stringify!($name), failures.len());
+            if failures.is_empty() { Ok(()) } else { Err(format!("{} of 25 failed", failures.len())) }
+        }
+    };
+}
+diag_seed_loop!(diag_seed_loop_0_on_data_store);
+diag_seed_loop!(diag_seed_loop_1_on_data_store);
+diag_seed_loop!(diag_seed_loop_2_on_data_store);
+diag_seed_loop!(diag_seed_loop_3_on_data_store);
+diag_seed_loop!(diag_seed_loop_4_on_data_store);
+diag_seed_loop!(diag_seed_loop_5_on_data_store);
+diag_seed_loop!(diag_seed_loop_6_on_data_store);
+diag_seed_loop!(diag_seed_loop_7_on_data_store);
