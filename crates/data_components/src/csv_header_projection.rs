@@ -68,10 +68,10 @@ const HEADER_PROBE_BYTES: u64 = 64 * 1024;
 /// its file, so a header of `MAX_HEADER_BYTES` bytes or more fails the read.
 const MAX_HEADER_BYTES: usize = 1024 * 1024;
 
-/// Raw bytes of one `GET` that schema inference holds while it looks for the
-/// header. Any supported compression decodes a [`MAX_HEADER_BYTES`] header from
-/// fewer (a bzip2 block holds up to 900 kB), so a body that has not settled by
-/// then does not decode to a header and fails the read.
+/// Raw bytes of one `GET` that schema inference probes for the header. Any
+/// supported compression decodes a [`MAX_HEADER_BYTES`] header from fewer (a
+/// bzip2 block holds up to 900 kB), so a body that has not settled by then does
+/// not decode to a header and fails the read.
 const MAX_HELD_HEADER_BYTES: u64 = 4 * 1024 * 1024;
 
 /// [`CsvFormat`] that maps each file's header names onto the registered schema.
@@ -845,11 +845,13 @@ async fn read_csv_header(
     }
 }
 
-/// The body of one unranged GET, buffered only as far as the header probe has
+/// The body of one unranged GET, held only as far as the header probe has
 /// asked. Dropping it closes the response without reading the rest.
 struct UnrangedPrefix {
     body: BoxStream<'static, object_store::Result<bytes::Bytes>>,
-    buffered: Vec<u8>,
+    /// The chunks read so far, kept as received so a replay copies nothing.
+    chunks: Vec<bytes::Bytes>,
+    held: usize,
     ended: bool,
 }
 
@@ -866,35 +868,44 @@ impl UnrangedPrefix {
     fn new(body: BoxStream<'static, object_store::Result<bytes::Bytes>>) -> Self {
         Self {
             body,
-            buffered: Vec::new(),
+            chunks: Vec::new(),
+            held: 0,
             ended: false,
         }
     }
 
-    /// The whole body: the bytes buffered so far, then the rest of the stream.
+    /// The whole body: the chunks read so far, then the rest of the stream.
     fn into_stream(self) -> BoxStream<'static, object_store::Result<bytes::Bytes>> {
-        let buffered = stream::iter(
-            (!self.buffered.is_empty()).then(|| Ok(bytes::Bytes::from(self.buffered))),
-        );
+        let held = stream::iter(self.chunks.into_iter().map(Ok));
         if self.ended {
-            buffered.boxed()
+            held.boxed()
         } else {
-            buffered.chain(self.body).boxed()
+            held.chain(self.body).boxed()
         }
     }
 
     /// Returns at least the first `end` bytes, or the whole body when it is
     /// shorter, and whether the body has ended.
     async fn read_to(&mut self, end: u64) -> Result<(bytes::Bytes, bool)> {
-        while !self.ended && (self.buffered.len() as u64) < end {
+        while !self.ended && (self.held as u64) < end {
             match self.body.next().await {
-                Some(chunk) => self.buffered.extend_from_slice(
-                    &chunk.map_err(|e| DataFusionError::ObjectStore(Box::new(e)))?,
-                ),
+                Some(chunk) => {
+                    let chunk = chunk.map_err(|e| DataFusionError::ObjectStore(Box::new(e)))?;
+                    self.held += chunk.len();
+                    self.chunks.push(chunk);
+                }
                 None => self.ended = true,
             }
         }
-        Ok((bytes::Bytes::copy_from_slice(&self.buffered), self.ended))
+        Ok((self.held_bytes(), self.ended))
+    }
+
+    /// Every byte read so far, without a copy when it arrived as one chunk.
+    fn held_bytes(&self) -> bytes::Bytes {
+        match self.chunks.as_slice() {
+            [only] => only.clone(),
+            chunks => bytes::Bytes::from(chunks.concat()),
+        }
     }
 }
 
@@ -1078,6 +1089,7 @@ mod tests {
     };
     use datafusion::execution::object_store::ObjectStoreUrl;
     use datafusion::prelude::{SessionConfig, SessionContext};
+    use futures::TryStreamExt;
     use futures::stream::BoxStream;
     use object_store::memory::InMemory;
     use object_store::path::Path as ObjectPath;
@@ -2482,6 +2494,30 @@ mod tests {
             .expect_err("a header that is not UTF-8 fails inference")
             .to_string();
         assert!(message.contains("UTF-8"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn a_body_that_arrives_as_one_chunk_is_probed_and_replayed_without_a_copy() {
+        // Some stores (SFTP, NFS, SMB) return a whole object as one chunk.
+        let chunk = bytes::Bytes::from(csv_with_header_len(64).repeat(128 * 1024));
+        assert!(chunk.len() as u64 > 2 * MAX_HELD_HEADER_BYTES);
+        let mut body = UnrangedPrefix::new(futures::stream::iter([Ok(chunk.clone())]).boxed());
+        let (prefix, ended) = body.read_to(HEADER_PROBE_BYTES).await.expect("read");
+        assert!(!ended, "the body has not been read to its end");
+        assert_eq!(prefix.len(), chunk.len());
+        assert_eq!(
+            prefix.as_ptr(),
+            chunk.as_ptr(),
+            "the prefix is the chunk itself, not a copy"
+        );
+        let replayed: Vec<bytes::Bytes> = body.into_stream().try_collect().await.expect("replay");
+        assert_eq!(replayed.len(), 1);
+        assert_eq!(
+            replayed[0].as_ptr(),
+            chunk.as_ptr(),
+            "the replay is the same chunk"
+        );
+        assert_eq!(replayed[0].len(), chunk.len());
     }
 
     #[tokio::test]
