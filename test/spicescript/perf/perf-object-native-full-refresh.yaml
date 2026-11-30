@@ -1,5 +1,5 @@
 name: perf-object-native-full-refresh
-duration: 286s
+duration: 587s
 description: >
   Full-refresh time with object-native Cayenne data, against the SQLite
   metastore with local data: `lineitem` and `orders` (TPC-H SF1, 7.5M rows)

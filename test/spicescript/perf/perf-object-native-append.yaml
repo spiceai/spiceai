@@ -1,5 +1,5 @@
 name: perf-object-native-append
-duration: 699s
+duration: 711s
 description: >
   Append latency with object-native Cayenne data, against the SQLite
   metastore with local data: 1,000 sequential single-window `INSERT INTO …
