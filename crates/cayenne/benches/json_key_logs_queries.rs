@@ -641,7 +641,10 @@ async fn writes(turns: &mut Turns) {
 
     let (mut flush_wall, mut flush_cpu, mut flush_bytes) = (Vec::new(), Vec::new(), 0_u64);
     let mut table: Option<Arc<CayenneTableProvider>> = None;
+    // A sample's whole turn holds its unmeasured work too, so no process's
+    // appends or file listings run beside another's measured flush.
     for sample in 0..samples {
+        turns.wait();
         if sample % FLUSHES_PER_TABLE == 0 {
             let dir = root.path().join(format!("flush-{sample}"));
             if let Some(previous) = table.take() {
@@ -686,7 +689,6 @@ async fn writes(turns: &mut Turns) {
             .iter()
             .map(|(_, size)| *size)
             .sum::<u64>();
-        turns.wait();
         let (cpu, started) = (process_cpu(), Instant::now());
         let flushed = table
             .checkpoint_inlined_data()
@@ -694,7 +696,6 @@ async fn writes(turns: &mut Turns) {
             .expect("flush the inline rows");
         flush_wall.push(started.elapsed());
         flush_cpu.push(process_cpu().saturating_sub(cpu));
-        turns.pass();
         assert_eq!(
             flushed, FLUSH_ROWS as u64,
             "the flush wrote every inline row"
@@ -707,12 +708,14 @@ async fn writes(turns: &mut Turns) {
             .map(|(_, size)| *size)
             .sum::<u64>();
         flush_bytes += after - before;
+        turns.pass();
     }
     drop(table);
 
     let (mut compact_wall, mut compact_cpu, mut compacted_bytes, mut compacted_files) =
         (Vec::new(), Vec::new(), 0_u64, 0_usize);
     for sample in 0..samples {
+        turns.wait();
         let dir = root.path().join(format!("compact-{sample}"));
         let table = create_table(
             &dir,
@@ -722,13 +725,15 @@ async fn writes(turns: &mut Turns) {
                 inline_max_bytes: 0,
                 inline_max_buffer_bytes: 0,
                 compaction_trigger_files: APPENDS,
+                // Small enough that the appended files fill a tier, so their
+                // compaction runs.
+                target_vortex_file_size_mb: 8,
                 compaction_background_interval_ms: 3_600_000,
                 ..VortexConfig::default()
             },
         )
         .await;
         let batches: Vec<RecordBatch> = (0..APPENDS).map(|_| batch(APPEND_ROWS)).collect();
-        turns.wait();
         let (cpu, started) = (process_cpu(), Instant::now());
         for batch in batches {
             append(&table, vec![batch]).await;
@@ -739,15 +744,19 @@ async fn writes(turns: &mut Turns) {
             .expect("drain maintenance");
         compact_wall.push(started.elapsed());
         compact_cpu.push(process_cpu().saturating_sub(cpu));
-        turns.pass();
         let files = table
             .list_snapshot_files_with_sizes(&table.current_snapshot_id())
             .await
             .expect("files");
+        assert!(
+            files.len() < APPENDS,
+            "the appended files were not compacted: {files:?}"
+        );
         compacted_files += files.len();
         compacted_bytes += files.iter().map(|(_, size)| *size).sum::<u64>();
         drop(table);
         let _ = tokio::fs::remove_dir_all(&dir).await;
+        turns.pass();
     }
     println!("{label}: load after: {}", load_average());
     report(&label, "inline flush wall", &mut flush_wall);

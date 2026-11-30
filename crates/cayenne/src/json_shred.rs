@@ -355,12 +355,6 @@ impl JsonKeyColumn {
         &self.key
     }
 
-    /// The function whose answer this column holds; `None` for the key's text.
-    #[must_use]
-    pub fn answer_of(&self) -> Option<JsonAnswer> {
-        self.answer
-    }
-
     /// The column's name in a scan's output.
     #[must_use]
     pub fn name(&self) -> &str {

@@ -38,7 +38,12 @@ limitations under the License.
 //! booleans `json_get_bool`. Each row's answer is the function's value function
 //! over the row's stored text, so it equals the function over the row's document
 //! whatever the row holds; the type only decides which function a query is
-//! likely to ask, and so whether storing its answer pays.
+//! likely to ask, and so whether storing its answer pays. The key's text stays
+//! stored beside its answer: every other function, a path after the key, and
+//! another of the four functions read the text. A string answer takes about the
+//! bytes of its key's text, and an integer, float or boolean answer is a
+//! primitive column, which an append's light encoding leaves canonical until a
+//! compaction's full encoding packs it.
 
 use std::collections::HashMap;
 use std::ops::Range;
