@@ -383,10 +383,12 @@ impl Node {
     }
 
     async fn sum(&self, table: &str) -> (i64, i64) {
+        // `v + 0` keeps the sum from being answered by the per-file statistics
+        // writers record, so the query reads the data files.
         let batches = self
             .ctx
             .sql(&format!(
-                "SELECT count(*), coalesce(sum(v), 0) FROM {table}"
+                "SELECT count(*), coalesce(sum(v + 0), 0) FROM {table}"
             ))
             .await
             .expect("plan")
