@@ -992,7 +992,7 @@ enables `tiberius`'s `rustls` feature.
 
 | Patch | What breaks if it is lost | Loss | Guard |
 |---|---|---|---|
-| Nothing reserved up front from a declared `MAX` or `XML` value length and at most 1 MiB from a declared `IMAGE`, `TEXT` or `NTEXT` length; the buffer then grows toward the declared length to at most twice the data that has arrived, or 8 elements if that is more (spiceai/tiberius#3) | A SQL Server that declares a value longer than it sends makes `spiced` reserve the declared length before any data arrives; a length the host cannot allocate aborts the process | silent (crash) | **GAP** — the fork's `plp`, `image` and `text` decode tests guard it there. The decoders are private to the crate, so a guard here needs a TDS endpoint that declares more than it sends |
+| Nothing reserved up front from a declared `MAX` or `XML` value length and at most 1 MiB from a declared `IMAGE`, `TEXT` or `NTEXT` length; the buffer then grows toward the declared length to at most twice the data that has arrived, or 8 elements if that is more (spiceai/tiberius#3) | A SQL Server that declares a value longer than it sends makes `spiced` reserve the declared length before any data arrives; a length the host cannot allocate aborts the process. Losing only the growth toward the declared length lets honest `VARBINARY(MAX)` values of any size, and `IMAGE` values over 1 MiB, keep up to twice their size while `spiced` holds them | silent (crash / memory) | **GAP** — the fork's `plp`, `image`, `text` and `column_data` decode tests guard it there. The decoders are private to the crate, so a guard here needs a TDS endpoint that declares more than it sends |
 
 ## Dependency-only forks
 

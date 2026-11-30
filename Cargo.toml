@@ -473,7 +473,7 @@ tiberius = { git = "https://github.com/spiceai/tiberius", rev = "bee2c7f12a2d47c
     "tds73",
     "rustls",
     "chrono",
-] } # refs/pull/3/head (spiceai/tiberius#3; on spiceai as squash 7db4348e)
+] } # branch: refs/pull/3/head (spiceai/tiberius#3; on spiceai as squash 7db4348e on top of 19e3046c, which this pin leaves out)
 tokenizers = "0.21.2"
 tokio = { version = "1", features = [
     "io-std",
