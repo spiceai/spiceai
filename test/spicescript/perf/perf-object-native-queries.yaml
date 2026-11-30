@@ -28,7 +28,7 @@ variants:
   flag-on-s3: object-native-s3-standard
 
 # Acceleration settings from the customer scenarios' object-native configs:
-# `storage_profile: ebs` and the segment and footer caches (Juniper).
+# `storage_profile: ebs` and the segment and footer caches (a MySQL scenario).
 # Results caching, on in those configs, is off here. Left out: the pod's CPU,
 # memory and query limits.
 spicepod:

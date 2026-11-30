@@ -350,7 +350,7 @@ Spice's own `${secrets:…}` and `${env:…}` pass through to `spiced`.
 | `mark-files: <id>` or `{ id, matching }` | Record the size and contents of every file under the instance's directory (but `spicepod.yaml` and `spiced.log`), or of those whose relative path matches a `matching` pattern, for a later `assert-files: { unchanged-since: <id> }`. Fails when it records nothing. |
 | `wait-metric: { name, labels, above \| below \| increases \| increased-by, since, timeout, drive }` | Wait for a series to meet a condition. `drive` writes new data each round while waiting, for conditions (such as a compaction) that need new data rather than time. |
 | `background: { id, query \| source-exec \| lag, concurrency, every, expect }` | Loop a query or a source write until `stop-background: <id>`. `expect: { column: value }` is an invariant every answer must keep. `${round}` counts iterations, and `${now_us}` is the host's time in microseconds as each starts, for a writer to stamp rows with. `lag: <sql>` polls Spice every `every` for [change lag](#change-lag). |
-| `stop-background: { id, allow, expect-samples }` | Stop it; fails on any error not matching `allow`. Prints the iteration count, the [latency](#latency) of every iteration and the commonest allowed errors. For a `lag` sampler, `expect-samples: { <source>: <sql> }` is the number of changes it must have sampled. |
+| `stop-background: { id, allow, expect-samples, writer }` | Stop it; fails on any error not matching `allow`. Prints the iteration count, the [latency](#latency) of every iteration and the commonest allowed errors. For a `lag` sampler, `expect-samples: { <source>: <sql> }` is the number of changes it must have sampled, and `writer: <id>` a background stopped before it whose iteration latencies it prints. |
 | `load: { queries \| corpus, clients, duration \| count, expect, faults, recover-within, … }` | Queries from many clients at once, every answer checked, with faults applied while they run (see [Load](#load)). |
 | `kill-executor: n`, `start-executors: {}`, `add-executor: {}` | Cluster: kill executor n, restart the stopped ones, or start a spare (`defaults.cluster.spare`). |
 | `corpus: <file.sql>` | One `query` per statement in the file (see Corpora). |
@@ -668,27 +668,36 @@ seen (at first, the time it started). Each answer row not seen before is one
 change, sampled from its stamp to the answer that first showed it, so a
 change needs columns that tell its versions apart (a version counter). The
 lag is overstated by at most that poll's window, from the previous poll's
-send to this answer, and by the writer's time from its stamp to the commit
-(its iteration latency). A change overwritten or deleted before a poll sees
-it is never sampled, so a deletion is not measured; `expect-samples` on the
+send to this answer, and by the writer's time from its stamp to the commit,
+at most its iteration (for a `source-exec` on MySQL, the `docker exec` of the
+client too); `writer: <id>` on the sampler's `stop-background` prints that
+writer's iteration latencies beside the lags. Both clocks read one monotonic
+base, so a step of the wall clock does not move a lag. A change overwritten
+or deleted before a poll sees it is never sampled, so a deletion is not
+measured, and a writer should change no key twice within a run, or a lag
+longer than the gap is missed rather than measured; `expect-samples` on the
 `stop-background` catches any change missed. The sampler polls once more as
-it stops.
+it stops. For a Cayenne `refresh_mode: changes` dataset, a scan reuses a
+view of the table up to 1 s old by default, so the lag is the freshness a
+reader sees, up to 1 s of reuse included; `CAYENNE_SCAN_VIEW_FRESHNESS_MS=0`
+in `spiced`'s environment (a variant's `env:`) captures a view for every
+scan, for the time to apply.
 
 ```yaml
   - background: { id: lag, lag: 'SELECT id, ver, stamp_us FROM orders WHERE stamp_us >= ${since}', every: 25ms }
   - background:
       id: writer
       every: 200ms
-      source-exec: { src: 'UPDATE orders SET ver = ver + 1, stamp_us = ${now_us} WHERE id % 300 = ${round} % 300' }
+      source-exec: { src: 'UPDATE orders SET ver = ver + 1, stamp_us = ${now_us} WHERE id > (${round} - 1) * 100 AND id <= ${round} * 100' }
   - sleep: 180s
   - stop-background: writer
   - query: SELECT * FROM orders
     eventually: 120s
-  - stop-background: { id: lag, expect-samples: { src: SELECT sum(ver) FROM orders } }
+  - stop-background: { id: lag, writer: writer, expect-samples: { src: SELECT sum(ver) FROM orders } }
 ```
 
-The `stop-background` prints the lags' P99, P99.9 and maximum, and the poll
-windows', and writes every lag to `--results`.
+The `stop-background` prints the lags' P99, P99.9 and maximum, the poll
+windows' and the writer's, and writes every lag to `--results`.
 
 ### Source-neutral writes
 

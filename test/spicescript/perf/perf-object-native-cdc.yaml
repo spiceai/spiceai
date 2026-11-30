@@ -7,8 +7,12 @@ description: >
   180 s in a MySQL table (inserts, updates of existing keys, deletes),
   replicated over the binlog, while a sampler polls Spice every 25 ms and times
   each inserted or updated row from the host time the writer stamped it with
-  to the first answer that shows it. The sampler must see every such change;
-  then the table must equal the source, and again after a restart. A
+  to the first answer that shows it. Each store arm runs twice: with the
+  default scan view reuse, so the lag is the freshness a reader sees and
+  includes up to 1 s of reuse of an earlier view of the table; and with
+  `CAYENNE_SCAN_VIEW_FRESHNESS_MS=0`, which captures a new view for every
+  scan, so the lag is the time to apply. The sampler must see every such
+  change; then the table must equal the source, and again after a restart. A
   measurement, not a gate: it sets no latency bounds.
 
 sources:
@@ -20,15 +24,38 @@ sources:
 
 # Flag off (Cayenne `mode: file`, SQLite metastore, local data), flag on with
 # a local state location, and flag on with the state location in RustFS
-# behind S3 Standard's latency.
+# behind S3 Standard's latency; each also with a new scan view for every scan
+# (`-every-scan`), whose patches are the shared variants' with the
+# environment added.
 variants:
   flag-off: {}
+  flag-off-every-scan: { env: &every-scan { CAYENNE_SCAN_VIEW_FRESHNESS_MS: '0' } }
   flag-on-local: object-native
+  flag-on-local-every-scan:
+    env: *every-scan
+    spicepod:
+      runtime:
+        params: { cayenne_vnext: enabled }
+        state: { location: 'file://${instance.dir}/state/' }
   flag-on-s3: object-native-s3-standard
+  flag-on-s3-every-scan:
+    env: *every-scan
+    spicepod:
+      runtime:
+        params: { cayenne_vnext: enabled }
+        state:
+          location: s3://${sources.s3-standard-lake.bucket}/state/
+          params:
+            s3_endpoint: ${sources.s3-standard-lake.endpoint}
+            s3_region: us-east-1
+            s3_auth: key
+            s3_key: ${sources.s3-standard-lake.key}
+            s3_secret: ${sources.s3-standard-lake.secret}
+            allow_http: 'true'
 
-# Acceleration settings from the object-native configs of the customer
-# scenarios: `storage_profile: ebs` and the segment and footer caches
-# (Juniper). Results caching, on in those configs, is off here: the sampler
+# Acceleration settings from the object-native config of the MySQL CDC
+# customer scenario: `storage_profile: ebs` and the segment and footer
+# caches. Results caching, on in that config, is off here: the sampler
 # repeats its query.
 spicepod:
   version: v1
@@ -49,15 +76,17 @@ defaults:
   query-timeout: 120s
 
 steps:
-  # 100,000 rows at version 0, stamped 0. Keys 1-54,000 are updated, 60,001
-  # onward deleted, and inserts take keys from 1,000,001.
+  # 300,000 rows at version 0, stamped 0. Keys 1-180,000 are updated, each at
+  # most once, 200,001-230,000 deleted, and inserts take keys from 1,000,001,
+  # so no change overwrites one the sampler has yet to see however long the
+  # lag is, and 280,001-300,000 are never changed.
   - source-exec:
       src: |
         CREATE TABLE digits (d BIGINT);
         INSERT INTO digits VALUES (0), (1), (2), (3), (4), (5), (6), (7), (8), (9);
         CREATE TABLE orders (id BIGINT PRIMARY KEY, ver INT NOT NULL, stamp_us BIGINT NOT NULL, amount DECIMAL(12, 2) NOT NULL, note VARCHAR(64));
-        INSERT INTO orders SELECT a.d + 10 * b.d + 100 * c.d + 1000 * e.d + 10000 * f.d + 1, 0, 0, (a.d + 10 * b.d) * 1.25, CONCAT('seed ', a.d)
-          FROM digits a, digits b, digits c, digits e, digits f;
+        INSERT INTO orders SELECT a.d + 10 * b.d + 100 * c.d + 1000 * e.d + 10000 * f.d + 100000 * g.d + 1, 0, 0, (a.d + 10 * b.d) * 1.25, CONCAT('seed ', a.d)
+          FROM digits a, digits b, digits c, digits e, digits f, digits g WHERE g.d < 3;
   - start: {}
   - query: SELECT * FROM orders
     eventually: 90s
@@ -65,46 +94,42 @@ steps:
   # The sampler: each (id, ver) is a change, and `stamp_us` the host time in
   # microseconds the writer stamped it with. A lag runs to the answer of the
   # first poll that shows the change, so it is overstated by at most that
-  # poll's window (from the previous poll's send to this answer), which the
-  # step prints. It is also overstated by the writer's own time from its
-  # stamp to MySQL's commit (the writer's iteration latency, printed when it
-  # stops). Deletes are not sampled.
+  # poll's window (from the previous poll's send to this answer), and by the
+  # writer's time from its stamp to MySQL's commit, at most its round (the
+  # `docker exec` of the `mysql` client and the transaction). The step prints
+  # both. Deletes are not sampled.
   - background:
       id: lag
       lag: SELECT id, ver, stamp_us FROM orders WHERE stamp_us >= ${since}
       every: 25ms
-  # Five transactions a second of 400 changed rows each: 200 inserts, 180
-  # updates and 20 deletes. Each key in 1-54,000 is updated every 300 rounds
-  # (60 s), so no update overwrites a version before the sampler sees it.
+  # About 6.7 transactions a second of 300 changed rows each: 150 inserts, 135
+  # updates and 15 deletes.
   - background:
       id: writer
-      every: 200ms
+      every: 150ms
       source-exec:
         src: >
           START TRANSACTION;
-          INSERT INTO orders SELECT 1000000 + (${round} - 1) * 200 + a.d + 10 * b.d + 100 * c.d + 1, 1, ${now_us}, ${round} * 0.01, CONCAT('round ', ${round})
-            FROM digits a, digits b, digits c WHERE c.d < 2;
+          INSERT INTO orders SELECT 1000000 + (${round} - 1) * 150 + a.d + 10 * b.d + 100 * c.d + 1, 1, ${now_us}, ${round} * 0.01, CONCAT('round ', ${round})
+            FROM digits a, digits b, digits c WHERE a.d + 10 * b.d + 100 * c.d < 150;
           UPDATE orders SET ver = ver + 1, stamp_us = ${now_us}, amount = amount + 1, note = CONCAT('round ', ${round})
-            WHERE id > (${round} - 1) % 300 * 180 AND id <= (${round} - 1) % 300 * 180 + 180;
-          DELETE FROM orders WHERE id > 60000 + (${round} - 1) * 20 AND id <= 60000 + ${round} * 20;
+            WHERE id > (${round} - 1) * 135 AND id <= ${round} * 135 AND id <= 180000;
+          DELETE FROM orders WHERE id > 200000 + (${round} - 1) * 15 AND id <= 200000 + ${round} * 15 AND id <= 230000;
           COMMIT;
   - sleep: 180s
-  # Spice's own lag gauge, for comparison: now minus the newest applied
-  # binlog commit time, in whole seconds of MySQL's clock.
-  - wait-metric: { name: dataset_mysql_replication_lag_ms, above: -1 }
   - stop-background: writer
   - query: SELECT * FROM orders
     eventually: 120s
   # Every inserted or updated row's version was sampled: versions start at 0
   # for the seeded rows and 1 for inserts, and the deleted rows were never
   # updated.
-  - stop-background: { id: lag, expect-samples: { src: SELECT sum(ver) FROM orders } }
+  - stop-background: { id: lag, writer: writer, expect-samples: { src: SELECT sum(ver) FROM orders } }
   # Non-vacuous: the rows no change reached are all there.
-  - query: SELECT count(*) AS n FROM orders WHERE id > 90000 AND id <= 100000 AND ver = 0
-    expect: { rows: [['10000']] }
+  - query: SELECT count(*) AS n FROM orders WHERE id > 280000 AND id <= 300000 AND ver = 0
+    expect: { rows: [['20000']] }
 
   - restart: {}
   - query: SELECT * FROM orders
     eventually: 60s
-  - query: SELECT count(*) AS n FROM orders WHERE id > 90000 AND id <= 100000 AND ver = 0
-    expect: { rows: [['10000']] }
+  - query: SELECT count(*) AS n FROM orders WHERE id > 280000 AND id <= 300000 AND ver = 0
+    expect: { rows: [['20000']] }

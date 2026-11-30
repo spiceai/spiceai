@@ -158,16 +158,19 @@ async fn post_sql(client: &reqwest::Client, endpoint: &str, sql: &str) -> Result
 /// Where `${since}` goes in a `lag` sampler's query.
 const SINCE: &str = "\u{0}since\u{0}";
 
-/// The host's time in microseconds since the Unix epoch: the clock a writer
+/// The host's time in microseconds since the Unix epoch, read from one
+/// monotonic base (the wall clock once, then `Instant`): the clock a writer
 /// stamps rows with (`${now_us}`) and a `lag` sampler reads, so a lag is
-/// measured on one clock.
+/// measured on one clock that a wall-clock step cannot move.
 fn now_us() -> i64 {
-    micros(SystemTime::now())
-}
-
-fn micros(t: SystemTime) -> i64 {
-    t.duration_since(UNIX_EPOCH)
-        .map_or(0, |d| i64::try_from(d.as_micros()).unwrap_or(i64::MAX))
+    static BASE: std::sync::LazyLock<(i64, Instant)> = std::sync::LazyLock::new(|| {
+        let epoch = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| i64::try_from(d.as_micros()).unwrap_or(i64::MAX));
+        (epoch, Instant::now())
+    });
+    let (epoch, base) = *BASE;
+    epoch.saturating_add(i64::try_from(base.elapsed().as_micros()).unwrap_or(i64::MAX))
 }
 
 /// A `lag` sampler: polls a query for changes that have become visible since
@@ -231,6 +234,9 @@ impl LagState {
     fn ingest(&mut self, body: &str, sent: i64, received: i64) -> Result<()> {
         let rows: Vec<serde_json::Map<String, Value>> = serde_json::from_str(body)
             .with_context(|| format!("not a JSON row array: {}", one_line(body, 200)))?;
+        // The whole answer is checked before any of it is kept, so a refused
+        // answer leaves nothing behind.
+        let mut stamped = Vec::with_capacity(rows.len());
         for row in rows {
             let stamp = match row.get("stamp_us") {
                 Some(Value::Number(n)) => n.as_i64(),
@@ -248,7 +254,10 @@ impl LagState {
                 (0..=MAX_LAG_US).contains(&lag),
                 "`stamp_us` {stamp} is not a host time in microseconds before this poll's answer ({received}); stamp rows with `${{now_us}}`"
             );
-            if self.seen.insert(Value::Object(row).to_string()) {
+            stamped.push((Value::Object(row).to_string(), stamp, lag));
+        }
+        for (row, stamp, lag) in stamped {
+            if self.seen.insert(row) {
                 self.lags.push(Duration::from_micros(lag.unsigned_abs()));
                 self.since = self.since.max(stamp);
             }
@@ -298,8 +307,21 @@ pub(super) async fn stop_background(
     id: &str,
     allow: &[regex::Regex],
     expect_samples: Option<&(String, String)>,
+    writer: Option<&str>,
     sources: &Sources,
 ) -> Result<String> {
+    let lag_only = expect_samples.is_some() || writer.is_some();
+    ensure!(
+        !lag_only || instance.background.get(id).is_none_or(|b| b.lag.is_some()),
+        "`expect-samples` and `writer` apply to a `lag` background, and '{id}' is not one"
+    );
+    let writer = writer
+        .map(|w| {
+            instance.stopped_background.get(w).cloned().with_context(|| {
+                format!("`writer: {w}` names no background stopped before this one")
+            })
+        })
+        .transpose()?;
     let background = instance
         .background
         .remove(id)
@@ -310,14 +332,13 @@ pub(super) async fn stop_background(
     for task in background.tasks {
         task.await.context("background task panicked")?;
     }
-    ensure!(
-        expect_samples.is_none() || background.lag.is_some(),
-        "`expect-samples` applies to a `lag` background"
-    );
-    if let Some(lag) = &background.lag {
-        lag.poll(&reqwest::Client::new())
-            .await
-            .context("the last poll, after the sampler stopped, failed")?;
+    if let Some(lag) = &background.lag
+        && let Err(e) = lag.poll(&reqwest::Client::new()).await
+    {
+        background.stats.lock().errors.push((
+            chrono::Utc::now(),
+            format!("the last poll, after the sampler stopped: {e:#}"),
+        ));
     }
     // Taken out, so no guard is held across the awaits below.
     let stats = std::mem::take(&mut *background.stats.lock());
@@ -369,6 +390,9 @@ pub(super) async fn stop_background(
         stats.errors.len(),
     );
     let Some(lag) = background.lag else {
+        instance
+            .stopped_background
+            .insert(id.to_string(), stats.latencies.clone());
         instance.samples = Some(stats.latencies);
         return Ok(shown);
     };
@@ -397,8 +421,14 @@ pub(super) async fn stop_background(
         );
         complete = format!(", all {expected} {source} made");
     }
+    let stamped = writer.map_or(String::new(), |rounds| {
+        format!(
+            "; writer rounds (a lag is also overstated by at most its round's): {}",
+            super::timing::summary(&rounds, "rounds")
+        )
+    });
     let shown = format!(
-        "{}{complete}; poll windows (a lag is overstated by at most its poll's): {}; {shown}",
+        "{}{complete}; poll windows (a lag is overstated by at most its poll's): {}{stamped}; {shown}",
         super::timing::summary(&sampled.lags, "changed rows"),
         super::timing::percentiles(&sampled.windows, "polls"),
     );
@@ -466,10 +496,14 @@ mod tests {
                 expected
             );
         }
+        // A good row before a bad one is not kept either.
+        let mixed = r#"[{"id":2,"stamp_us":4500},{"id":3}]"#;
+        assert!(state.ingest(mixed, 4_000, 5_000).is_err(), "{mixed}");
+        assert_eq!((state.since, state.seen.len()), (0, 0), "nothing kept");
         // Milliseconds, not microseconds: about 55 years too old.
         let now = now_us();
         let millis = format!(r#"[{{"id":1,"stamp_us":{}}}]"#, now / 1000);
         assert!(state.ingest(&millis, now, now).is_err(), "{millis}");
-        assert!(state.lags.is_empty(), "nothing refused is sampled");
+        assert!(state.lags.is_empty() && state.windows.is_empty(), "nothing refused is sampled");
     }
 }

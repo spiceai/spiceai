@@ -24,8 +24,8 @@ variants:
   flag-on-local: object-native
   flag-on-s3: object-native-s3-standard
 
-# Acceleration settings from Juniper's and Tarragon's object-native configs
-# (full refresh from MySQL): `storage_profile: ebs`,
+# Acceleration settings from the object-native configs of the full-refresh
+# customer scenarios (MySQL sources): `storage_profile: ebs`,
 # `cayenne_write_concurrency: '2'`, the table's key as `primary_key` and sort
 # column, and the segment and footer caches. Results caching, on in those
 # configs, is off here. Left out: the refresh retries and jitter (the

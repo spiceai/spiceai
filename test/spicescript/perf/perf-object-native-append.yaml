@@ -26,9 +26,9 @@ variants:
   flag-on-s3: object-native-s3-standard
 
 # Acceleration settings from the object-native configs of the customer
-# scenarios: `storage_profile: ebs`, the segment and footer caches (Juniper),
-# `cayenne_deletion_mode: key` for the append-refreshed table (Saffron,
-# Fennel). Results caching, on in those configs, is off here. Left out: the
+# scenarios: `storage_profile: ebs`, the segment and footer caches (a MySQL
+# scenario), `cayenne_deletion_mode: key` for the append-refreshed table (the
+# append scenarios). Results caching, on in those configs, is off here. Left out: the
 # refresh retries and jitter (the refreshes here are triggered, not
 # scheduled).
 spicepod:
