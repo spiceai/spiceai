@@ -483,17 +483,23 @@ fn vortex_files_under(dir: &Path) -> Vec<std::path::PathBuf> {
     files
 }
 
-/// The current files of `table`, whose listing names them by their local
-/// object-store paths (absolute paths without the leading `/`).
-async fn current_files(table: &Arc<CayenneTableProvider>) -> Vec<std::path::PathBuf> {
-    table
+/// The current files of `table`, found by name among the `.vortex` files under
+/// `dir`, its directory: how a listing spells a file's path depends on where the
+/// table keeps its data, which differs between builds, but a file's name is
+/// unique.
+async fn current_files(table: &Arc<CayenneTableProvider>, dir: &Path) -> Vec<std::path::PathBuf> {
+    let names: std::collections::BTreeSet<String> = table
         .list_snapshot_files_with_sizes(&table.current_snapshot_id())
         .await
         .expect("files")
         .into_iter()
-        .map(|(path, _)| {
-            let path = path.strip_prefix("file://").unwrap_or(&path);
-            std::path::Path::new("/").join(path.trim_start_matches('/'))
+        .filter_map(|(path, _)| path.rsplit('/').next().map(str::to_string))
+        .collect();
+    vortex_files_under(dir)
+        .into_iter()
+        .filter(|path| {
+            path.file_name()
+                .is_some_and(|name| names.contains(name.to_string_lossy().as_ref()))
         })
         .collect()
 }
@@ -527,12 +533,19 @@ async fn column_encodings(
         std::collections::BTreeMap<String, usize>,
     > = std::collections::BTreeMap::new();
     for path in files {
+        // A report, never a reason to stop the run: the other builds of a ring
+        // would wait for this one's turn forever.
+        let bytes = match tokio::fs::read(path).await {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                println!("encodings: skipped {}: {error}", path.display());
+                continue;
+            }
+        };
         let session = vortex_session::VortexSession::default();
         let file = session
             .open_options()
-            .open_buffer(vortex::buffer::ByteBuffer::from(
-                tokio::fs::read(path).await.expect("read"),
-            ))
+            .open_buffer(vortex::buffer::ByteBuffer::from(bytes))
             .expect("open");
         let names: Vec<String> = file
             .dtype()
@@ -894,7 +907,9 @@ async fn writes(turns: &mut Turns) {
         flush_bytes += after - before;
         if sample == 0 {
             // A new table's first flush: its files are the flush's.
-            report_column_encodings(&label, "inline flush", &current_files(table).await).await;
+            let dir = root.path().join("flush-0");
+            report_column_encodings(&label, "inline flush", &current_files(table, &dir).await)
+                .await;
         }
         turns.pass();
     }
@@ -943,7 +958,7 @@ async fn writes(turns: &mut Turns) {
         compacted_files += files.len();
         compacted_bytes += files.iter().map(|(_, size)| *size).sum::<u64>();
         if sample == 0 {
-            report_column_encodings(&label, "compacted", &current_files(&table).await).await;
+            report_column_encodings(&label, "compacted", &current_files(&table, &dir).await).await;
         }
         drop(table);
         let _ = tokio::fs::remove_dir_all(&dir).await;
