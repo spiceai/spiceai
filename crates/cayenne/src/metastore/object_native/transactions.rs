@@ -18,7 +18,10 @@ limitations under the License.
 
 use super::{
     Domain, invalid,
-    registry::{DROPPED, ObjectNativeCatalog, REGISTRY, TableDeletionHolds, delete_under},
+    registry::{
+        DROPPED, ObjectNativeCatalog, REGISTRY, TableDeletionHolds, delete_under,
+        registered_folders,
+    },
     replay_state,
     slot::HeldReservation,
 };
@@ -592,13 +595,12 @@ impl ObjectNativeCatalog {
         let cutoff =
             store_now - chrono::Duration::from_std(self.config.reclaim_after).map_err(invalid)?;
         let mut removed = 0;
-        let named: HashSet<String> = self
-            .registry
-            .positions_under(REGISTRY)
-            .await
-            .into_iter()
-            .filter_map(|(_, folder)| String::from_utf8(folder).ok())
-            .collect();
+        // An entry that does not decode fails the reclaim: its folders must never
+        // read as folders nothing names.
+        let mut named = HashSet::new();
+        for (dataset, entry) in self.registry.positions_under(REGISTRY).await {
+            named.extend(registered_folders(&dataset, &entry)?);
+        }
         let listed = self
             .store
             .list_with_delimiter(Some(&self.datasets))
@@ -879,8 +881,34 @@ impl ObjectNativeCatalog {
         run_key: &str,
         in_flight: &std::collections::HashSet<String>,
     ) -> CatalogResult<bool> {
+        let run = super::IndexRunFile {
+            index_key,
+            run_name,
+            files,
+            run_key,
+        };
+        Ok(self
+            .retire_index_runs(table_id, &[run], in_flight)
+            .await?
+            .first()
+            .copied()
+            .unwrap_or(false))
+    }
+
+    /// [`Self::retire_index_run`] for every run of `runs`, in one commit, with
+    /// one judgment of which data files are gone. Returns, per run, whether its
+    /// file is retired.
+    /// # Errors
+    /// Returns an error when the commit is not accepted, as when another
+    /// instance has taken writing the table over.
+    pub async fn retire_index_runs(
+        &self,
+        table_id: &str,
+        runs: &[super::IndexRunFile<'_>],
+        in_flight: &std::collections::HashSet<String>,
+    ) -> CatalogResult<Vec<bool>> {
         self.for_table(table_id)
-            .retire_index_run(table_id, index_key, run_name, files, run_key, in_flight)
+            .retire_index_runs(table_id, runs, in_flight)
             .await
     }
 

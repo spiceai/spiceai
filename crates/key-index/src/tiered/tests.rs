@@ -1178,8 +1178,8 @@ mod persist {
 
 /// A run file's first bytes give the files and row count its name is derived
 /// from: read from the whole file, and from every prefix long enough to hold
-/// them, they name the file. A shorter prefix asks for more, and bytes that
-/// are not a run file are refused.
+/// them, they name the file, for this format version or an earlier one. A shorter
+/// prefix asks for more, and bytes that are not a run file are refused.
 #[test]
 fn a_run_files_first_bytes_name_its_files_and_rows() {
     let mut builder = RunBuilder::new(encoder());
@@ -1212,9 +1212,31 @@ fn a_run_files_first_bytes_name_its_files_and_rows() {
             "prefix of {len} bytes"
         );
     }
-    let mut other = bytes;
+    // A run file of an earlier format version, as an earlier release writes,
+    // is described the same way: its start keeps one layout across versions.
+    let mut earlier = bytes.clone();
+    earlier[4..8].copy_from_slice(&(crate::persist::VERSION - 1).to_le_bytes());
+    assert_eq!(
+        IndexRun::describe(&earlier).expect("a run file of an earlier version"),
+        Some(expected.clone()),
+    );
+    assert!(
+        IndexRun::from_bytes(&earlier).is_err(),
+        "but only this version is loaded"
+    );
+    // One of a later version is refused: what its names mean is that release's.
+    let mut later = bytes.clone();
+    later[4..8].copy_from_slice(&(crate::persist::VERSION + 1).to_le_bytes());
+    assert!(IndexRun::describe(&later).is_err(), "a later version");
+    let mut other = bytes.clone();
     other[0] ^= 1;
     assert!(IndexRun::describe(&other).is_err(), "not a run file");
+    let mut other_kind = bytes;
+    other_kind[8] ^= 1;
+    assert!(
+        IndexRun::describe(&other_kind).is_err(),
+        "not a run: another kind of index file"
+    );
     // The name changes with the files and with the row count.
     let renamed = RunDescriptor {
         rows: 6,
