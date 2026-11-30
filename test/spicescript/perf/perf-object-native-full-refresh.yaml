@@ -4,8 +4,8 @@ description: >
   Full-refresh time with object-native Cayenne data, against the
   SQLite metastore with local data: `lineitem` and `orders` (TPC-H SF1, 7.5M
   rows) refreshed in full from MySQL 20 times, ten each, timed per refresh,
-  while point lookups run 100 times a second and their latency is reported.
-  Rows are checked against the source before and after. A measurement, not a
+  while point lookups run 100 times a second and an analytical join runs
+  back to back, each with its latency and rate reported. Rows are checked against the source before and after. A measurement, not a
   gate: it sets no latency bounds.
 
 sources:
@@ -86,6 +86,18 @@ steps:
       every: 10ms
       query: SELECT count(*) AS n FROM orders WHERE o_orderkey = 4000000 + (${round} % 1000) * 32 + 1
       expect: { n: '1' }
+  # An analytical query (a join and aggregations over the urgent orders
+  # among the first 50,000) back to back on one loop, so its rate is what the
+  # runtime serves while refreshing, not a pace. Every refresh loads the same
+  # rows, so its answer, from DuckDB's TPC-H at SF1 and checked against the
+  # source here, holds throughout.
+  - query: SELECT count(*) AS n, CAST(sum(l_extendedprice * 100) AS BIGINT) AS revenue_cents, count(DISTINCT o_custkey) AS customers FROM lineitem JOIN orders ON l_orderkey = o_orderkey WHERE o_orderkey <= 200000 AND o_orderpriority = '1-URGENT'
+    # MySQL casts to `SIGNED`, not `BIGINT`.
+    oracle-sql: SELECT count(*) AS n, CAST(sum(l_extendedprice * 100) AS SIGNED) AS revenue_cents, count(DISTINCT o_custkey) AS customers FROM lineitem JOIN orders ON l_orderkey = o_orderkey WHERE o_orderkey <= 200000 AND o_orderpriority = '1-URGENT'
+  - background:
+      id: analytical
+      query: SELECT count(*) AS n, CAST(sum(l_extendedprice * 100) AS BIGINT) AS revenue_cents, count(DISTINCT o_custkey) AS customers FROM lineitem JOIN orders ON l_orderkey = o_orderkey WHERE o_orderkey <= 200000 AND o_orderpriority = '1-URGENT'
+      expect: { n: '39793', revenue_cents: '152414296464', customers: '9450' }
   - background:
       id: whole
       every: 1s
@@ -97,6 +109,7 @@ steps:
     times: 10
   - stop-background: lookups
   - stop-background: whole
+  - stop-background: analytical
 
   - query: SELECT count(*) AS n, sum(o_totalprice) AS total, sum(o_custkey) AS c FROM orders
   - query: SELECT count(*) AS n, sum(l_quantity) AS q, sum(l_extendedprice) AS p, sum(l_orderkey) AS k FROM lineitem

@@ -5,9 +5,9 @@ description: >
   metastore with local data: 1,000 sequential single-window `INSERT INTO …
   SELECT`s into a `write_mode: acceleration` dataset, timed per statement,
   then 20 append refreshes from a MySQL table that grows by 10,000 rows
-  before each, timed per refresh, each phase with point lookups running
-  beside it. Every row is checked against the source, and again after a
-  restart. A measurement, not a gate: it sets no latency bounds.
+  before each, timed per refresh, each phase with point lookups and an
+  analytical join running beside it. Every row is checked against the
+  source, and again after a restart. A measurement, not a gate: it sets no latency bounds.
 
 sources:
   src: { kind: mysql }
@@ -44,6 +44,11 @@ spicepod:
       params: ${sources.src.params}
       acceleration: { enabled: true, engine: cayenne, mode: file, storage_profile: ebs, refresh_mode: full }
     # Written only through Spice; its source table stays empty.
+    # Read only by the analytical query beside the writes.
+    - from: mysql:orders
+      name: orders
+      params: ${sources.src.params}
+      acceleration: { enabled: true, engine: cayenne, mode: file, storage_profile: ebs, refresh_mode: full }
     - from: mysql:lineitem_w
       name: lineitem_w
       params: ${sources.src.params}
@@ -92,6 +97,18 @@ steps:
   # same, since `lineitem_w`'s rows change under the appends; each must find
   # its row (TPC-H uses the first eight of every 32 order keys, and every
   # order has a first line).
+  # An analytical query (a join and aggregations over the urgent orders
+  # among the first 50,000) runs back to back on one loop beside the lookups,
+  # so its rate is what the runtime serves while writing, not a pace. Its
+  # answer, from DuckDB's TPC-H at SF1, is checked against the source here
+  # and held by every iteration.
+  - query: SELECT count(*) AS n, CAST(sum(l_extendedprice * 100) AS BIGINT) AS revenue_cents, count(DISTINCT o_custkey) AS customers FROM lineitem JOIN orders ON l_orderkey = o_orderkey WHERE o_orderkey <= 200000 AND o_orderpriority = '1-URGENT'
+    # MySQL casts to `SIGNED`, not `BIGINT`.
+    oracle-sql: SELECT count(*) AS n, CAST(sum(l_extendedprice * 100) AS SIGNED) AS revenue_cents, count(DISTINCT o_custkey) AS customers FROM lineitem JOIN orders ON l_orderkey = o_orderkey WHERE o_orderkey <= 200000 AND o_orderpriority = '1-URGENT'
+  - background:
+      id: analytical-during-appends
+      query: &analytical SELECT count(*) AS n, CAST(sum(l_extendedprice * 100) AS BIGINT) AS revenue_cents, count(DISTINCT o_custkey) AS customers FROM lineitem JOIN orders ON l_orderkey = o_orderkey WHERE o_orderkey <= 200000 AND o_orderpriority = '1-URGENT'
+      expect: &analytical-answer { n: '39793', revenue_cents: '152414296464', customers: '9450' }
   - background:
       id: lookups-during-appends
       every: 10ms
@@ -102,6 +119,7 @@ steps:
       WHERE l_orderkey > (${i} - 1) * 6000 AND l_orderkey <= ${i} * 6000
     times: 1000
   - stop-background: lookups-during-appends
+  - stop-background: analytical-during-appends
   - query: SELECT count(*) AS n, sum(l_quantity) AS q, sum(l_orderkey) AS k FROM lineitem_w
     oracle-sql: SELECT count(*) AS n, sum(l_quantity) AS q, sum(l_orderkey) AS k FROM lineitem WHERE l_orderkey <= 6000000
   # Non-vacuous: every line of SF1 was appended.
@@ -112,6 +130,10 @@ steps:
   # lookups 100 times a second on the table they append to, each of a row it
   # had before they began.
   - query: SELECT count(*) AS n, max(id) AS m FROM events
+  - background:
+      id: analytical-during-refreshes
+      query: *analytical
+      expect: *analytical-answer
   - background:
       id: lookups-during-refreshes
       every: 10ms
@@ -126,6 +148,7 @@ steps:
           ${i} * 10000 + a.d + 10 * b.d + 100 * c.d + 1000 * e.d + 1, (a.d + b.d) % 7, a.d * 1.25
           FROM digits a, digits b, digits c, digits e
   - stop-background: lookups-during-refreshes
+  - stop-background: analytical-during-refreshes
   - query: SELECT count(*) AS n, count(DISTINCT id) AS ids, max(id) AS m, sum(amount) AS total, sum(grp) AS g FROM events
   # Non-vacuous: every refresh appended its 10,000 rows.
   - query: SELECT count(*) AS n, max(id) AS m FROM events
