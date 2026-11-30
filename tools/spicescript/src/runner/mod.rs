@@ -508,9 +508,12 @@ struct Instance {
     /// The rendered spicepod, which `patch:` on a start changes.
     spicepod: Value,
     /// The name and port host-network source containers reach `spiced` at,
-    /// when it is a name, which the spicepod the binary under test is served
-    /// lets in (see [`container_host`]).
+    /// when it is a name, which the spicepod a `spiced` with the HTTP `Host`
+    /// policy is served lets in (see [`container_host`]).
     container_host: Option<container_host::ContainerHost>,
+    /// The binaries this instance runs (its target, and the one it starts on)
+    /// that have the HTTP `Host` policy, when `container_host` is set.
+    host_policy_binaries: Vec<PathBuf>,
     /// Where its bridged executors reach this machine (see
     /// [`crate::spiced::ContainerRun::bridge`]); every rendering of the
     /// spicepod names sources there.
@@ -598,8 +601,8 @@ impl Instance {
 
     /// The spicepod `spiced` is given when it starts or its spicepod is
     /// rewritten: the instance's, letting in the name host-network containers
-    /// post to it by. A release (`from:`, `--from`) is given the instance's as
-    /// it is, since the releases before the HTTP `Host` policy refuse a
+    /// post to it by. A `spiced` without the HTTP `Host` policy, such as a
+    /// release before it, is given the instance's as it is: it refuses a
     /// spicepod that sets `runtime.allowed_hosts`.
     fn served_spicepod_yaml(&self) -> Result<std::borrow::Cow<'_, str>> {
         container_host::served(
@@ -610,11 +613,12 @@ impl Instance {
         )
     }
 
-    /// The container host the spicepod is served with: none on a release.
+    /// The container host the spicepod is served with: none for a `spiced`
+    /// without the HTTP `Host` policy.
     fn served_container_host(&self) -> Option<&container_host::ContainerHost> {
         self.container_host
             .as_ref()
-            .filter(|_| self.spiced.binary == self.target_binary)
+            .filter(|_| self.host_policy_binaries.contains(&self.spiced.binary))
     }
 
     /// The `spiced` a step reaches: the one its `on:` names, else the one its
@@ -1208,6 +1212,8 @@ async fn create_instances(
         "host.docker.internal".to_string()
     };
     let mut instances = Vec::new();
+    // Whether each binary has the HTTP `Host` policy, read once per binary.
+    let mut host_policy: BTreeMap<PathBuf, bool> = BTreeMap::new();
     // A shared source's namespace, created by the first instance.
     let mut shared_namespaces: BTreeMap<String, crate::source::Namespace> = BTreeMap::new();
     for target in &options.targets {
@@ -1379,6 +1385,21 @@ async fn create_instances(
                 .or(release_binary)
                 .cloned()
                 .unwrap_or_else(|| target.binary.clone());
+            let mut host_policy_binaries = Vec::new();
+            if container_host.is_some() {
+                for binary in [&first_binary, &target.binary] {
+                    let has = if let Some(has) = host_policy.get(binary) {
+                        *has
+                    } else {
+                        let has = container_host::has_host_policy(binary).await;
+                        host_policy.insert(binary.clone(), has);
+                        has
+                    };
+                    if has && !host_policy_binaries.contains(binary) {
+                        host_policy_binaries.push(binary.clone());
+                    }
+                }
+            }
             let executor_count = script.defaults.cluster.as_ref().map_or(1, |c| c.executors);
             let spare_count = script.defaults.cluster.as_ref().map_or(0, |c| c.spare);
             let cluster_args = if cluster {
@@ -1486,6 +1507,7 @@ async fn create_instances(
                 spicepod_yaml,
                 spicepod,
                 container_host,
+                host_policy_binaries,
                 bridge,
                 namespaces,
                 broken: None,

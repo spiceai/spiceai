@@ -32,8 +32,11 @@ limitations under the License.
 //! `spiced` requires no authentication. Only the served copy carries it, never
 //! the instance's own spicepod: a later patch that configures authentication
 //! serves a spicepod that answers to any host again, as the script wrote it.
+//! And only a `spiced` with that policy is served it: the releases before it
+//! (2.4 and earlier) refuse a spicepod that sets `runtime.allowed_hosts`, and
+//! answer to any `Host` anyway.
 
-use std::borrow::Cow;
+use std::{borrow::Cow, path::Path};
 
 use anyhow::Result;
 use serde_json::{Map, Value, json};
@@ -51,17 +54,54 @@ pub(super) struct ContainerHost {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Joined {
     /// `runtime.allowed_hosts`, which the script set.
-    AllowedHosts,
+    Existing,
     /// `runtime.allowed_hosts`, which the entry started.
-    NewAllowedHosts,
+    Started,
     /// The deprecated `runtime.mcp.allowed_hosts`, set without
     /// `runtime.allowed_hosts`: setting both stops `spiced` from starting.
-    McpAllowedHosts,
+    DeprecatedMcp,
 }
 
 /// The `runtime` keys whose `--set-runtime` override decides the `Host`
 /// policy after `spiced` reads the spicepod.
 const POLICY_KEYS: [&str; 4] = ["auth", "tls", "allowed_hosts", "mcp"];
+
+/// The first `spiced` version with the HTTP `Host` policy and
+/// `runtime.allowed_hosts`, as (major, minor).
+const HOST_POLICY_SINCE: (u64, u64) = (2, 5);
+
+/// Whether `binary` has the HTTP `Host` policy, by its `--version`: a `spiced`
+/// that reports a version before [`HOST_POLICY_SINCE`] does not, and refuses a
+/// spicepod that sets `runtime.allowed_hosts`. A version that cannot be read
+/// counts as having it, as the build under test does.
+pub(super) async fn has_host_policy(binary: &Path) -> bool {
+    match tokio::process::Command::new(binary)
+        .arg("--version")
+        .output()
+        .await
+    {
+        Ok(output) => version_has_host_policy(&String::from_utf8_lossy(&output.stdout)),
+        Err(_) => true,
+    }
+}
+
+/// [`has_host_policy`] for a `--version` line such as
+/// `v2.5.0-unstable+models (16ba45aa3b)` or `v2.4.3+models`.
+fn version_has_host_policy(version: &str) -> bool {
+    let Some(number) = version
+        .split_whitespace()
+        .next()
+        .and_then(|word| word.strip_prefix('v'))
+        .and_then(|word| word.split(['-', '+']).next())
+    else {
+        return true;
+    };
+    let mut parts = number.split('.').map(str::parse::<u64>);
+    match (parts.next(), parts.next()) {
+        (Some(Ok(major)), Some(Ok(minor))) => (major, minor) >= HOST_POLICY_SINCE,
+        _ => true,
+    }
+}
 
 impl ContainerHost {
     /// The name containers reach `spiced` at when it is a name rather than an
@@ -95,15 +135,15 @@ impl ContainerHost {
             .as_object_mut()?;
         let is_set = |value: Option<&Value>| value.is_some_and(|value| !value.is_null());
         let joined = if is_set(runtime.get("allowed_hosts")) {
-            Joined::AllowedHosts
+            Joined::Existing
         } else if is_set(runtime.get("mcp").and_then(|mcp| mcp.get("allowed_hosts"))) {
-            Joined::McpAllowedHosts
+            Joined::DeprecatedMcp
         } else if requires_auth(runtime, spiced_args) {
             // `spiced` answers to any host.
             return None;
         } else {
             runtime.insert("allowed_hosts".into(), json!([]));
-            Joined::NewAllowedHosts
+            Joined::Started
         };
         let Value::Array(hosts) = host_list(runtime, joined)? else {
             return None;
@@ -143,7 +183,7 @@ impl ContainerHost {
             return false;
         };
         hosts.remove(at);
-        if joined == Joined::NewAllowedHosts && hosts.is_empty() {
+        if joined == Joined::Started && hosts.is_empty() {
             runtime.remove("allowed_hosts");
         }
         true
@@ -170,8 +210,8 @@ pub(super) fn served<'a>(
 
 fn host_list(runtime: &mut Map<String, Value>, joined: Joined) -> Option<&mut Value> {
     match joined {
-        Joined::AllowedHosts | Joined::NewAllowedHosts => runtime.get_mut("allowed_hosts"),
-        Joined::McpAllowedHosts => runtime
+        Joined::Existing | Joined::Started => runtime.get_mut("allowed_hosts"),
+        Joined::DeprecatedMcp => runtime
             .get_mut("mcp")
             .and_then(|mcp| mcp.get_mut("allowed_hosts")),
     }
@@ -241,28 +281,28 @@ mod tests {
                 "no authentication and no list: a list of the entry alone",
                 json!({ "version": "v1" }),
                 args(&[]),
-                Some(Joined::NewAllowedHosts),
+                Some(Joined::Started),
                 json!({ "version": "v1", "runtime": { "allowed_hosts": [ENTRY] } }),
             ),
             (
                 "a list: the entry joins it",
                 json!({ "runtime": { "allowed_hosts": ["spice.internal"] } }),
                 args(&[]),
-                Some(Joined::AllowedHosts),
+                Some(Joined::Existing),
                 json!({ "runtime": { "allowed_hosts": ["spice.internal", ENTRY] } }),
             ),
             (
                 "an empty list: the entry joins it",
                 json!({ "runtime": { "allowed_hosts": [] } }),
                 args(&[]),
-                Some(Joined::AllowedHosts),
+                Some(Joined::Existing),
                 json!({ "runtime": { "allowed_hosts": [ENTRY] } }),
             ),
             (
                 "a list that pins the name to another port: only this port joins it",
                 json!({ "runtime": { "allowed_hosts": ["host.docker.internal:9999"] } }),
                 args(&[]),
-                Some(Joined::AllowedHosts),
+                Some(Joined::Existing),
                 json!({ "runtime": { "allowed_hosts": ["host.docker.internal:9999", ENTRY] } }),
             ),
             (
@@ -290,7 +330,7 @@ mod tests {
                 "only the deprecated MCP list: the entry joins it, and no second list starts",
                 json!({ "runtime": { "mcp": { "allowed_hosts": ["spice.internal"] } } }),
                 args(&[]),
-                Some(Joined::McpAllowedHosts),
+                Some(Joined::DeprecatedMcp),
                 json!({ "runtime": { "mcp": { "allowed_hosts": ["spice.internal", ENTRY] } } }),
             ),
             (
@@ -304,14 +344,14 @@ mod tests {
                 "API keys and a list: the entry joins it",
                 json!({ "runtime": { "auth": { "api_key": { "keys": ["k"] } }, "allowed_hosts": ["spice.internal"] } }),
                 args(&[]),
-                Some(Joined::AllowedHosts),
+                Some(Joined::Existing),
                 json!({ "runtime": { "auth": { "api_key": { "keys": ["k"] } }, "allowed_hosts": ["spice.internal", ENTRY] } }),
             ),
             (
                 "API keys disabled: no authentication, so a list of the entry",
                 json!({ "runtime": { "auth": { "api_key": { "enabled": false, "keys": ["k"] } } } }),
                 args(&[]),
-                Some(Joined::NewAllowedHosts),
+                Some(Joined::Started),
                 json!({ "runtime": { "auth": { "api_key": { "enabled": false, "keys": ["k"] } }, "allowed_hosts": [ENTRY] } }),
             ),
             (
@@ -332,14 +372,14 @@ mod tests {
                 "client certificates required with TLS off, which spiced ignores: a list of the entry",
                 json!({ "runtime": { "tls": { "client_auth_mode": "required" } } }),
                 args(&[]),
-                Some(Joined::NewAllowedHosts),
+                Some(Joined::Started),
                 json!({ "runtime": { "tls": { "client_auth_mode": "required" }, "allowed_hosts": [ENTRY] } }),
             ),
             (
                 "an argument that overrides the spicepod's required mode: a list of the entry",
                 json!({ "runtime": { "tls": { "enabled": true, "client_auth_mode": "required" } } }),
                 args(&["--tls-client-auth-mode", "request"]),
-                Some(Joined::NewAllowedHosts),
+                Some(Joined::Started),
                 json!({ "runtime": { "tls": { "enabled": true, "client_auth_mode": "required" }, "allowed_hosts": [ENTRY] } }),
             ),
             (
@@ -353,7 +393,7 @@ mod tests {
                 "a --set-runtime override of something else: a list of the entry",
                 json!({ "version": "v1" }),
                 args(&["--set-runtime=caching.sql_results.enabled=false"]),
-                Some(Joined::NewAllowedHosts),
+                Some(Joined::Started),
                 json!({ "version": "v1", "runtime": { "allowed_hosts": [ENTRY] } }),
             ),
         ];
@@ -402,6 +442,23 @@ mod tests {
             served(&spicepod, "as written", None, &[]).expect("served"),
             "as written"
         );
+    }
+
+    #[test]
+    fn only_versions_from_2_5_have_the_host_policy() {
+        for (version, expected) in [
+            ("v2.5.0-unstable+models (16ba45aa3b)\n", true),
+            ("v2.5.0+models (6c9b6e4a7e)", true),
+            ("v2.6.1", true),
+            ("v3.0.0-rc.1+models", true),
+            ("v2.4.3+models\n", false),
+            ("v2.3.4+models", false),
+            ("v1.11.7", false),
+            ("", true),
+            ("spiced", true),
+        ] {
+            assert_eq!(version_has_host_policy(version), expected, "{version:?}");
+        }
     }
 
     #[test]
