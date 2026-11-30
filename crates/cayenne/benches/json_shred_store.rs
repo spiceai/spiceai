@@ -18,11 +18,15 @@ limitations under the License.
 //!
 //! Over 1M generated OpenTelemetry-like log attribute documents (Utf8, 8,192-row
 //! batches, as a write receives them), reports:
-//!  1. the time to choose the stored keys from a write's head;
-//!  2. the time to extract them, per row and per batch (P50 and P99 over every
-//!     batch of ten passes), single-threaded;
+//!  1. the time to choose the stored keys and answers from a write's head;
+//!  2. the time to compute the stored columns, per row and per batch (P99 and
+//!     P99.9 over every batch of `JSON_SHRED_STORE_PASSES` passes, default 80),
+//!     single-threaded, for the key columns alone and for the key and answer
+//!     columns, the two arms interleaved batch by batch with their order
+//!     alternating;
 //!  3. the stored columns' size against the JSON column's, in memory and as
-//!     Vortex files written with the default strategy.
+//!     Vortex files written with the default strategy, key columns and answer
+//!     columns apart.
 //!
 //! Run with `cargo bench -p cayenne --bench json_shred_store`.
 
@@ -39,7 +43,15 @@ use criterion::{Criterion, Throughput};
 
 const ROWS: usize = 1 << 20;
 const BATCH_ROWS: usize = 8192;
-const PASSES: usize = 10;
+
+/// Passes over every batch per arm (`JSON_SHRED_STORE_PASSES`, default 80: over
+/// 10,000 batches per arm, for a P99.9).
+fn passes() -> usize {
+    std::env::var("JSON_SHRED_STORE_PASSES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(80)
+}
 
 /// A small seeded generator, so every run measures the same documents.
 struct Rng(u64);
@@ -160,68 +172,113 @@ fn report(schema: &SchemaRef, batches: &[RecordBatch]) -> StoredJsonKeys {
     let started = Instant::now();
     let stored = StoredJsonKeys::choose(schema, &candidates, &batches[..1]).expect("keys");
     let choose = started.elapsed();
+    let keys_only = stored.without_answers();
     let file_schema = stored.file_schema(schema);
+    let keys_file_schema = keys_only.file_schema(schema);
     println!(
-        "chose {} keys from {BATCH_ROWS} rows in {choose:?}: {:?}",
+        "chose {} keys and {} answers from {BATCH_ROWS} rows in {choose:?}: {:?}, {:?}",
         stored.keys(schema).len(),
-        stored.keys(schema)
+        stored.answers(schema).len(),
+        stored.keys(schema),
+        stored.answers(schema)
     );
 
-    let mut samples = Vec::with_capacity(PASSES * batches.len());
+    let passes = passes();
+    let mut arms = [
+        ("keys", Vec::with_capacity(passes * batches.len())),
+        ("keys+answers", Vec::with_capacity(passes * batches.len())),
+    ];
     let mut written = Vec::with_capacity(batches.len());
-    for pass in 0..PASSES {
-        for batch in batches {
-            let started = Instant::now();
-            let out = stored.append(batch, &file_schema).expect("append");
-            samples.push(started.elapsed());
-            if pass == 0 {
-                written.push(out);
+    for pass in 0..passes {
+        for (index, batch) in batches.iter().enumerate() {
+            for turn in 0..2 {
+                let arm = (pass + index + turn) % 2;
+                let started = Instant::now();
+                let out = if arm == 0 {
+                    keys_only.append(batch, &keys_file_schema)
+                } else {
+                    stored.append(batch, &file_schema)
+                }
+                .expect("append");
+                arms[arm].1.push(started.elapsed());
+                if pass == 0 && arm == 1 {
+                    written.push(out);
+                } else {
+                    black_box(out);
+                }
             }
         }
     }
-    let total: Duration = samples.iter().sum();
-    samples.sort_unstable();
-    println!(
-        "extract: {:.1} ns/row over {} rows x {PASSES} passes; per {BATCH_ROWS}-row batch P50 {:?}, P99 {:?} ({} samples)",
-        total.as_nanos() as f64 / (ROWS * PASSES) as f64,
-        ROWS,
-        percentile(&samples, 50.0),
-        percentile(&samples, 99.0),
-        samples.len()
-    );
+    for (label, samples) in &mut arms {
+        let total: Duration = samples.iter().sum();
+        samples.sort_unstable();
+        println!(
+            "extract {label:<12}: {:.1} ns/row over {} rows x {passes} passes; per {BATCH_ROWS}-row batch P99 {:?}, P99.9 {:?}, max {:?} ({} samples)",
+            total.as_nanos() as f64 / (ROWS * passes) as f64,
+            ROWS,
+            percentile(samples, 99.0),
+            percentile(samples, 99.9),
+            samples[samples.len() - 1],
+            samples.len()
+        );
+    }
 
-    let json_bytes: usize = written
-        .iter()
-        .map(|batch| batch.column(0).get_array_memory_size())
-        .sum();
-    let stored_bytes: usize = written
-        .iter()
-        .map(|batch| {
-            batch.columns()[1..]
-                .iter()
-                .map(|column| column.get_array_memory_size())
-                .sum::<usize>()
-        })
-        .sum();
-    let json_only: Vec<RecordBatch> = written
-        .iter()
-        .map(|batch| batch.project(&[0]).expect("project"))
-        .collect();
-    let stored_only: Vec<RecordBatch> = written
-        .iter()
-        .map(|batch| {
-            batch
-                .project(&(1..batch.num_columns()).collect::<Vec<_>>())
-                .expect("project")
-        })
-        .collect();
-    let json_file = vortex_bytes(&json_only);
-    let stored_file = vortex_bytes(&stored_only);
-    println!(
-        "size: in memory JSON {json_bytes} B, stored {stored_bytes} B ({:.1}%); as Vortex files JSON {json_file} B, stored {stored_file} B ({:.1}%)",
-        stored_bytes as f64 * 100.0 / json_bytes as f64,
-        stored_file as f64 * 100.0 / json_file as f64,
+    let keys = stored.keys(schema).len();
+    let columns = |from: usize, to: usize| -> Vec<RecordBatch> {
+        written
+            .iter()
+            .map(|batch| {
+                batch
+                    .project(&(from..to).collect::<Vec<_>>())
+                    .expect("project")
+            })
+            .collect()
+    };
+    let memory = |batches: &[RecordBatch]| -> usize {
+        batches
+            .iter()
+            .map(|batch| {
+                batch
+                    .columns()
+                    .iter()
+                    .map(|column| column.get_array_memory_size())
+                    .sum::<usize>()
+            })
+            .sum()
+    };
+    let width = file_schema.fields().len();
+    let json_only = columns(0, 1);
+    let key_columns = columns(1, 1 + keys);
+    let answer_columns = columns(1 + keys, width);
+    let (json_bytes, key_bytes, answer_bytes) = (
+        memory(&json_only),
+        memory(&key_columns),
+        memory(&answer_columns),
     );
+    let json_file = vortex_bytes(&json_only);
+    let key_file = vortex_bytes(&key_columns);
+    let answer_file = vortex_bytes(&answer_columns);
+    let before_file = vortex_bytes(&columns(0, 1 + keys));
+    let after_file = vortex_bytes(&columns(0, width));
+    println!(
+        "size in memory: JSON {json_bytes} B, key columns {key_bytes} B ({:.1}%), answer columns {answer_bytes} B ({:.1}%)",
+        key_bytes as f64 * 100.0 / json_bytes as f64,
+        answer_bytes as f64 * 100.0 / json_bytes as f64,
+    );
+    println!(
+        "size as Vortex files: JSON {json_file} B, key columns {key_file} B ({:.1}%), answer columns {answer_file} B ({:.1}%); JSON with key columns {before_file} B, with key and answer columns {after_file} B (+{:.1}%)",
+        key_file as f64 * 100.0 / json_file as f64,
+        answer_file as f64 * 100.0 / json_file as f64,
+        (after_file as f64 - before_file as f64) * 100.0 / before_file as f64,
+    );
+    for (position, (column, key, answer)) in stored.answers(schema).iter().enumerate() {
+        let one = columns(1 + keys + position, 2 + keys + position);
+        println!(
+            "  {} answers of {column}.{key}: {} B as a Vortex file",
+            answer.function_name(),
+            vortex_bytes(&one)
+        );
+    }
     stored
 }
 

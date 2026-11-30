@@ -23,16 +23,28 @@ limitations under the License.
 //!    with their order alternating. Reports P99 and P99.9 per batch, wall and
 //!    thread-CPU nanoseconds per row, and the sample count; the two arms' arrays
 //!    are compared on every batch of the first pass.
-//! 2. End to end: the status-by-path query over a Cayenne table of logs-like
-//!    attribute documents (`JSON_KEY_E2E_ROWS`, default 4,194,304), whose files
-//!    store the two keys, in a session with the rewrite. The "before" arm adds a
-//!    rule after the rewrite that puts the original function back over each key
-//!    column, the plan the rewrite built before value functions; both arms run
-//!    alternately (`JSON_KEY_E2E_SAMPLES` each, default 1,000) and must return the
-//!    same rows. Reports P99 and P99.9 and the sample count per arm.
+//! 2. End to end: three logs queries over a Cayenne table of logs-like rows
+//!    (`JSON_KEY_E2E_ROWS`, default 4,194,304) with an `attributes` and a
+//!    `resource_attributes` JSON column, whose files store their frequent keys and
+//!    the typed answers of those keys: paths by status code
+//!    (`json_get_str(attributes, 'url.path')`,
+//!    `json_get_int(attributes, 'http.response.status_code')`, grouped), logs per
+//!    pod (`json_get_str(resource_attributes, 'k8s.pod.name')`, grouped) and the
+//!    99th percentile duration (`approx_percentile_cont` over
+//!    `json_get_int(attributes, 'duration_ms')`). The "before" arm rewrites without
+//!    answer columns and puts the original function back over each key column, the
+//!    plan before value functions; the "after" arm reads the stored answers. Both
+//!    arms run alternately, query by query (`JSON_KEY_E2E_SAMPLES` each, default
+//!    10,000), must return the same rows, and only the after arm may read stored
+//!    answers. With `JSON_KEY_E2E_BEFORE=value` the before arm is the value
+//!    functions over the key columns instead, which reads a file's stored answers
+//!    wherever the plan pushes a value function into the scan, so it is not the
+//!    plan of a build without stored answers: `json_key_logs_queries` compares
+//!    against such a build. Reports P99 and P99.9 and the sample count per arm and
+//!    query.
 //!
-//! With `JSON_KEY_AA=1`, both arms of each measurement run the original
-//! functions, to show the noise between two identical arms.
+//! With `JSON_KEY_AA=1`, both arms of each measurement run the "before" plan, to
+//! show the noise between two identical arms.
 //!
 //! Run with `cargo bench -p cayenne --bench json_key_value_functions`.
 
@@ -40,7 +52,8 @@ limitations under the License.
     clippy::expect_used,
     clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
-    clippy::cast_sign_loss
+    clippy::cast_sign_loss,
+    clippy::cast_possible_wrap
 )]
 
 use std::hint::black_box;
@@ -150,7 +163,7 @@ fn cayenne_value_functions() -> Vec<Arc<ScalarUDF>> {
             attributes_batch(&mut Rng(1), 0, 64, &table.schema()),
         )
         .await;
-        let ctx = session(false);
+        let ctx = session(Plan::ValueFunctions);
         ctx.register_table("t", table as Arc<dyn TableProvider>)
             .expect("register");
         let calls: Vec<String> = [
@@ -340,15 +353,33 @@ fn attributes(rng: &mut Rng) -> String {
     doc
 }
 
+const SERVICES: [&str; 8] = [
+    "checkout", "cart", "payments", "catalog", "search", "auth", "shipping", "email",
+];
+
+/// The resource attributes of the service that logged a row: one of 8 services,
+/// 50 pods each, on 20 nodes.
+fn resource_attributes(rng: &mut Rng) -> String {
+    let service = SERVICES[rng.below(8) as usize];
+    format!(
+        r#"{{"service.name":"{service}","service.version":"1.4.{}","k8s.namespace.name":"prod","k8s.pod.name":"{service}-7d9f8c6b5-{:04x}","k8s.node.name":"node-{}","host.arch":"amd64","telemetry.sdk.language":"go"}}"#,
+        rng.below(3),
+        rng.below(50) * 977,
+        rng.below(20),
+    )
+}
+
 fn table_schema() -> SchemaRef {
     Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int64, false),
         Field::new("attributes", DataType::Utf8, true),
+        Field::new("resource_attributes", DataType::Utf8, true),
     ]))
 }
 
 fn attributes_batch(rng: &mut Rng, start: i64, rows: usize, schema: &SchemaRef) -> RecordBatch {
     let docs: Vec<String> = (0..rows).map(|_| attributes(rng)).collect();
+    let resources: Vec<String> = (0..rows).map(|_| resource_attributes(rng)).collect();
     RecordBatch::try_new(
         Arc::clone(schema),
         vec![
@@ -356,6 +387,7 @@ fn attributes_batch(rng: &mut Rng, start: i64, rows: usize, schema: &SchemaRef) 
                 start..start + rows as i64,
             )),
             Arc::new(StringArray::from(docs)),
+            Arc::new(StringArray::from(resources)),
         ],
     )
     .expect("batch")
@@ -465,14 +497,31 @@ impl OptimizerRule for OriginalFunctionsOverKeyColumns {
     }
 }
 
-/// A session with `DataFusion`'s rules, the JSON functions and the rewrite; with
-/// `original_functions`, the rule that undoes the value functions after it.
-fn session(original_functions: bool) -> SessionContext {
+/// The plan an end-to-end arm runs.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Plan {
+    /// The original functions over the key columns.
+    Original,
+    /// The value functions over the key columns.
+    ValueFunctions,
+    /// The answer columns, stored where the files store them.
+    Answers,
+}
+
+/// A session with `DataFusion`'s rules, the JSON functions and the rewrite as
+/// `plan` builds it.
+fn session(plan: Plan) -> SessionContext {
+    let rewrite = match plan {
+        Plan::Answers => CayenneJsonKeyRewrite::new(),
+        Plan::Original | Plan::ValueFunctions => {
+            CayenneJsonKeyRewrite::new().without_answer_columns()
+        }
+    };
     let mut builder = SessionStateBuilder::new()
         .with_config(SessionConfig::new())
         .with_default_features()
-        .with_optimizer_rule(Arc::new(CayenneJsonKeyRewrite::new()));
-    if original_functions {
+        .with_optimizer_rule(Arc::new(rewrite));
+    if plan == Plan::Original {
         builder = builder.with_optimizer_rule(Arc::new(OriginalFunctionsOverKeyColumns));
     }
     let mut state = builder.build();
@@ -480,13 +529,39 @@ fn session(original_functions: bool) -> SessionContext {
     SessionContext::new_with_state(state)
 }
 
-const STATUS_BY_PATH: &str = "SELECT json_get_str(attributes, 'url.path') AS path, \
-     json_get_int(attributes, 'http.response.status_code') AS status, count(*) AS c \
-     FROM t GROUP BY 1, 2";
+/// The three logs queries: name, the SQL timed, and SQL whose rows both arms must
+/// return identically (the timed SQL itself where its answer is exact).
+const QUERIES: [(&str, &str, &str); 3] = [
+    (
+        "status by path",
+        "SELECT json_get_str(attributes, 'url.path') AS path, \
+         json_get_int(attributes, 'http.response.status_code') AS status, count(*) AS c \
+         FROM t GROUP BY 1, 2",
+        "SELECT json_get_str(attributes, 'url.path') AS path, \
+         json_get_int(attributes, 'http.response.status_code') AS status, count(*) AS c \
+         FROM t GROUP BY 1, 2",
+    ),
+    (
+        "logs per pod",
+        "SELECT json_get_str(resource_attributes, 'k8s.pod.name') AS pod, count(*) AS c \
+         FROM t GROUP BY 1",
+        "SELECT json_get_str(resource_attributes, 'k8s.pod.name') AS pod, count(*) AS c \
+         FROM t GROUP BY 1",
+    ),
+    (
+        "p99 duration",
+        "SELECT approx_percentile_cont(0.99) WITHIN GROUP \
+         (ORDER BY json_get_int(attributes, 'duration_ms')) AS p99 FROM t",
+        // The approximation may merge partitions in any order: compare exact
+        // aggregates of the same values instead.
+        "SELECT count(d), sum(d), min(d), max(d) FROM \
+         (SELECT json_get_int(attributes, 'duration_ms') AS d FROM t)",
+    ),
+];
 
-async fn sorted_rows(ctx: &SessionContext) -> Vec<String> {
+async fn sorted_rows(ctx: &SessionContext, sql: &str) -> Vec<String> {
     let batches = ctx
-        .sql(STATUS_BY_PATH)
+        .sql(sql)
         .await
         .expect("plan")
         .collect()
@@ -509,6 +584,14 @@ async fn sorted_rows(ctx: &SessionContext) -> Vec<String> {
     rows
 }
 
+/// The 1-minute load average, as `uptime` reports it.
+fn load_average() -> String {
+    std::process::Command::new("uptime")
+        .output()
+        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
+        .unwrap_or_default()
+}
+
 fn end_to_end() {
     let rows: usize = std::env::var("JSON_KEY_E2E_ROWS")
         .ok()
@@ -517,7 +600,12 @@ fn end_to_end() {
     let samples: usize = std::env::var("JSON_KEY_E2E_SAMPLES")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(1000);
+        .unwrap_or(10_000);
+    let before = match std::env::var("JSON_KEY_E2E_BEFORE").as_deref() {
+        Ok("value") => Plan::ValueFunctions,
+        _ => Plan::Original,
+    };
+    let after = if same_arms() { before } else { Plan::Answers };
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -540,90 +628,95 @@ fn end_to_end() {
         }
         println!("end to end: wrote {rows} rows in {:?}", started.elapsed());
 
-        let mut arms = Vec::new();
-        // The original functions, then the value functions (or the original
-        // functions again, for an A/A run).
-        for original_functions in [true, same_arms()] {
-            let ctx = session(original_functions);
-            ctx.register_table("t", Arc::clone(&table) as Arc<dyn TableProvider>)
-                .expect("register");
-            let physical = ctx
-                .sql(STATUS_BY_PATH)
-                .await
-                .expect("plan")
-                .create_physical_plan()
-                .await
-                .expect("physical plan");
-            let rendered = displayable(physical.as_ref()).indent(true).to_string();
-            // The projection over the key columns; a scan that takes it spells a key
-            // column as the expression deriving it.
-            let projection = rendered
-                .lines()
-                .find(|line| line.contains("json_get_str("))
-                .unwrap_or("")
-                .trim()
-                .to_string();
-            let label = match (original_functions, arms.len()) {
-                (true, 0) => "original",
-                (true, _) => "original'",
-                (false, _) => "value fn",
-            };
-            let value_function = projection.contains("__cayenne_json_get_str(__cayenne_json_");
-            let original = projection
-                .replace("__cayenne_json_get_str(", "")
-                .contains("json_get_str(__cayenne_json_");
-            assert!(
-                if original_functions {
-                    original && !value_function
-                } else {
-                    value_function && !original
-                },
-                "{label}: unexpected projection {projection}\n{rendered}"
-            );
-            let shown = projection
-                .find("projection=[")
-                .and_then(|start| {
-                    projection[start..]
-                        .find("], ")
-                        .map(|end| &projection[start..=start + end])
-                })
-                .unwrap_or(&projection);
-            println!("  {label}: {shown}");
-            arms.push((label, ctx, Vec::with_capacity(samples)));
-        }
-        let reference = sorted_rows(&arms[0].1).await;
-        assert!(reference.len() > 100, "too few groups: {}", reference.len());
-        assert_eq!(
-            sorted_rows(&arms[1].1).await,
-            reference,
-            "the arms return different rows"
-        );
-        for sample in 0..samples {
-            for turn in 0..2 {
-                let arm = (sample + turn) % 2;
-                let (_, ctx, times) = &mut arms[arm];
-                let started = Instant::now();
-                let batches = ctx
-                    .sql(STATUS_BY_PATH)
+        let arms = [(format!("{before:?}"), before), (format!("{after:?}'"), after)];
+        let contexts: Vec<SessionContext> = arms
+            .iter()
+            .map(|(_, plan)| {
+                let ctx = session(*plan);
+                ctx.register_table("t", Arc::clone(&table) as Arc<dyn TableProvider>)
+                    .expect("register");
+                ctx
+            })
+            .collect();
+        for (name, timed, compared) in QUERIES {
+            let mut reference = None;
+            for ((label, plan), ctx) in arms.iter().zip(&contexts) {
+                let physical = ctx
+                    .sql(timed)
                     .await
                     .expect("plan")
-                    .collect()
+                    .create_physical_plan()
                     .await
-                    .expect("run");
-                times.push(started.elapsed());
-                black_box(batches);
+                    .expect("physical plan");
+                let rendered = displayable(physical.as_ref()).indent(true).to_string();
+                // An answer column's name spells its function and its rules' versions.
+                let reads_answers = rendered.contains("json_get_str.v") || rendered.contains("json_get_int.v");
+                assert_eq!(
+                    reads_answers,
+                    *plan == Plan::Answers,
+                    "{name}, {label}: unexpected plan\n{rendered}"
+                );
+                let answers_before = table.json_key_stored_answer_reads();
+                let rows = sorted_rows(ctx, compared).await;
+                let answers_read = table.json_key_stored_answer_reads() - answers_before;
+                // The value functions read stored answers where the plan pushes
+                // them into the scan; the original functions never do.
+                match plan {
+                    Plan::Answers => assert!(answers_read > 0, "{name}, {label}: read no stored answer"),
+                    Plan::Original => assert_eq!(answers_read, 0, "{name}, {label}: read stored answers"),
+                    Plan::ValueFunctions => {}
+                }
+                assert!(!rows.is_empty(), "{name}: no rows");
+                match &reference {
+                    None => reference = Some(rows),
+                    Some(reference) => {
+                        assert_eq!(&rows, reference, "{name}: the arms return different rows");
+                    }
+                }
+                sorted_rows(ctx, timed).await;
+            }
+            println!(
+                "  {name}: {} rows compared",
+                reference.as_ref().map_or(0, Vec::len)
+            );
+        }
+
+        println!("  load before: {}", load_average());
+        let mut times: Vec<Vec<Vec<Duration>>> = QUERIES
+            .iter()
+            .map(|_| vec![Vec::with_capacity(samples); 2])
+            .collect();
+        for sample in 0..samples {
+            for (query, (_, timed, _)) in QUERIES.iter().enumerate() {
+                for turn in 0..2 {
+                    let arm = (sample + turn) % 2;
+                    let started = Instant::now();
+                    let batches = contexts[arm]
+                        .sql(timed)
+                        .await
+                        .expect("plan")
+                        .collect()
+                        .await
+                        .expect("run");
+                    times[query][arm].push(started.elapsed());
+                    black_box(batches);
+                }
             }
         }
-        for (label, _, times) in &mut arms {
-            times.sort_unstable();
-            println!(
-                "  {label:<9} query P99 {:>9.1?} P99.9 {:>9.1?} max {:>9.1?} min {:>9.1?} ({} samples)",
-                percentile(times, 99.0),
-                percentile(times, 99.9),
-                times[times.len() - 1],
-                times[0],
-                times.len()
-            );
+        println!("  load after: {}", load_average());
+        for ((name, _, _), arms_times) in QUERIES.iter().zip(&mut times) {
+            println!("  {name}:");
+            for ((label, _), times) in arms.iter().zip(arms_times.iter_mut()) {
+                times.sort_unstable();
+                println!(
+                    "    {label:<16} query P99 {:>9.2?} P99.9 {:>9.2?} max {:>9.2?} min {:>9.2?} ({} samples)",
+                    percentile(times, 99.0),
+                    percentile(times, 99.9),
+                    times[times.len() - 1],
+                    times[0],
+                    times.len()
+                );
+            }
         }
     });
 }

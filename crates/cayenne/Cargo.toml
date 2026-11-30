@@ -192,6 +192,10 @@ name = "json_key_value_functions"
 
 [[bench]]
 harness = false
+name = "json_key_logs_queries"
+
+[[bench]]
+harness = false
 name = "lookup_index_freshness"
 
 [[bench]]
