@@ -47,8 +47,8 @@ RUN set -eux; \
 # `duckdb:` and `ducklake:` datasets read through the DuckDB library installed
 # on the host, loaded by name at runtime. Keep DUCKDB_VERSION at the newest
 # release test/duckdb_versions.json lists.
-ARG DUCKDB_VERSION=2.0.0
-ARG DUCKDB_SHA256_AMD64=993ad89e7dfca66cd6da994c2cad090c2fc160ddf9f550498a098ab4bb13cfb1
+ARG DUCKDB_VERSION=2.0.1
+ARG DUCKDB_SHA256_AMD64=e25502612fed533a243b61f23a2a574daad030e7e88906222a5f0ab30d06769e
 RUN set -eux; \
     curl -fSLo /tmp/libduckdb.tar.gz "https://github.com/duckdb/duckdb/releases/download/v${DUCKDB_VERSION}/duckdb-shared-libs-linux-amd64.tar.gz"; \
     echo "${DUCKDB_SHA256_AMD64}  /tmp/libduckdb.tar.gz" | sha256sum -c -; \

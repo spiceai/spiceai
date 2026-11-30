@@ -37,6 +37,7 @@ members = [
     "crates/duckdb-oracle",
     "crates/duration-parse",
     "crates/http-body-limit",
+    "crates/http-egress",
     "crates/http-retry",
     "crates/dynamodb-streams",
     "crates/event_stream",
@@ -437,7 +438,7 @@ reqwest = { version = "0.13", features = ["json", "query", "rustls", "gzip", "br
 reqsign-core = "3.0.0"
 rmcp = { version = "3.10.0", default-features = false }
 rayon = "1.11.0"
-roaring = "0.11"
+roaring = "0.11.5"
 rusqlite = { version = "0.40", features = ["bundled-decimal", "chrono"] }
 rust_decimal = "1.42"
 rustls = "0.23"
@@ -605,41 +606,41 @@ lto = "off"
 adbc_core = { git = "https://github.com/spiceai/arrow-adbc.git", rev = "7caad4ccc7050b0721778a426eef38f0f151fef9" } # branch: spiceai-25 (ADBC 25)
 adbc_driver_manager = { git = "https://github.com/spiceai/arrow-adbc.git", rev = "7caad4ccc7050b0721778a426eef38f0f151fef9" }
 adbc_ffi = { git = "https://github.com/spiceai/arrow-adbc.git", rev = "7caad4ccc7050b0721778a426eef38f0f151fef9" }
-datafusion = { git = "https://github.com/spiceai/datafusion.git", rev = "de1c731731d882d1f597a819d50dad440a3cbd29" } # branch: spiceai-55 (DataFusion 55.3.0, SQL semantics fixes for #15538, spiceai/datafusion#275, spiceai/datafusion#277, spiceai/datafusion#280, spiceai/datafusion#281, spiceai/datafusion#282, spiceai/datafusion#276, spiceai/datafusion#285, spiceai/datafusion#283, spiceai/datafusion#287, spiceai/datafusion#286, spiceai/datafusion#288, spiceai/datafusion#274, spiceai/datafusion#295, spiceai/datafusion#296, spiceai/datafusion#300, spiceai/datafusion#301, spiceai/datafusion#297, spiceai/datafusion#303, spiceai/datafusion#308, spiceai/datafusion#309, spiceai/datafusion#310, spiceai/datafusion#311, spiceai/datafusion#312, spiceai/datafusion#306)
-datafusion-catalog = { git = "https://github.com/spiceai/datafusion.git", rev = "de1c731731d882d1f597a819d50dad440a3cbd29" }
-datafusion-catalog-listing = { git = "https://github.com/spiceai/datafusion.git", rev = "de1c731731d882d1f597a819d50dad440a3cbd29" }
-datafusion-common = { git = "https://github.com/spiceai/datafusion.git", rev = "de1c731731d882d1f597a819d50dad440a3cbd29" }
-datafusion-common-runtime = { git = "https://github.com/spiceai/datafusion.git", rev = "de1c731731d882d1f597a819d50dad440a3cbd29" }
-datafusion-datasource = { git = "https://github.com/spiceai/datafusion.git", rev = "de1c731731d882d1f597a819d50dad440a3cbd29" }
-datafusion-datasource-arrow = { git = "https://github.com/spiceai/datafusion.git", rev = "de1c731731d882d1f597a819d50dad440a3cbd29" }
-datafusion-datasource-csv = { git = "https://github.com/spiceai/datafusion.git", rev = "de1c731731d882d1f597a819d50dad440a3cbd29" }
-datafusion-datasource-json = { git = "https://github.com/spiceai/datafusion.git", rev = "de1c731731d882d1f597a819d50dad440a3cbd29" }
-datafusion-datasource-parquet = { git = "https://github.com/spiceai/datafusion.git", rev = "de1c731731d882d1f597a819d50dad440a3cbd29" }
-datafusion-doc = { git = "https://github.com/spiceai/datafusion.git", rev = "de1c731731d882d1f597a819d50dad440a3cbd29" }
-datafusion-execution = { git = "https://github.com/spiceai/datafusion.git", rev = "de1c731731d882d1f597a819d50dad440a3cbd29" }
-datafusion-expr = { git = "https://github.com/spiceai/datafusion.git", rev = "de1c731731d882d1f597a819d50dad440a3cbd29" }
-datafusion-expr-common = { git = "https://github.com/spiceai/datafusion.git", rev = "de1c731731d882d1f597a819d50dad440a3cbd29" }
-datafusion-functions = { git = "https://github.com/spiceai/datafusion.git", rev = "de1c731731d882d1f597a819d50dad440a3cbd29" }
-datafusion-functions-aggregate = { git = "https://github.com/spiceai/datafusion.git", rev = "de1c731731d882d1f597a819d50dad440a3cbd29" }
-datafusion-functions-aggregate-common = { git = "https://github.com/spiceai/datafusion.git", rev = "de1c731731d882d1f597a819d50dad440a3cbd29" }
-datafusion-functions-nested = { git = "https://github.com/spiceai/datafusion.git", rev = "de1c731731d882d1f597a819d50dad440a3cbd29" }
-datafusion-functions-table = { git = "https://github.com/spiceai/datafusion.git", rev = "de1c731731d882d1f597a819d50dad440a3cbd29" }
-datafusion-functions-window = { git = "https://github.com/spiceai/datafusion.git", rev = "de1c731731d882d1f597a819d50dad440a3cbd29" }
-datafusion-functions-window-common = { git = "https://github.com/spiceai/datafusion.git", rev = "de1c731731d882d1f597a819d50dad440a3cbd29" }
-datafusion-macros = { git = "https://github.com/spiceai/datafusion.git", rev = "de1c731731d882d1f597a819d50dad440a3cbd29" }
-datafusion-optimizer = { git = "https://github.com/spiceai/datafusion.git", rev = "de1c731731d882d1f597a819d50dad440a3cbd29" }
-datafusion-physical-expr = { git = "https://github.com/spiceai/datafusion.git", rev = "de1c731731d882d1f597a819d50dad440a3cbd29" }
-datafusion-physical-expr-adapter = { git = "https://github.com/spiceai/datafusion.git", rev = "de1c731731d882d1f597a819d50dad440a3cbd29" }
-datafusion-physical-expr-common = { git = "https://github.com/spiceai/datafusion.git", rev = "de1c731731d882d1f597a819d50dad440a3cbd29" }
-datafusion-physical-optimizer = { git = "https://github.com/spiceai/datafusion.git", rev = "de1c731731d882d1f597a819d50dad440a3cbd29" }
-datafusion-physical-plan = { git = "https://github.com/spiceai/datafusion.git", rev = "de1c731731d882d1f597a819d50dad440a3cbd29" }
-datafusion-proto = { git = "https://github.com/spiceai/datafusion.git", rev = "de1c731731d882d1f597a819d50dad440a3cbd29" }
-datafusion-proto-common = { git = "https://github.com/spiceai/datafusion.git", rev = "de1c731731d882d1f597a819d50dad440a3cbd29" }
-datafusion-pruning = { git = "https://github.com/spiceai/datafusion.git", rev = "de1c731731d882d1f597a819d50dad440a3cbd29" }
-datafusion-session = { git = "https://github.com/spiceai/datafusion.git", rev = "de1c731731d882d1f597a819d50dad440a3cbd29" }
-datafusion-spark = { git = "https://github.com/spiceai/datafusion.git", rev = "de1c731731d882d1f597a819d50dad440a3cbd29" }
-datafusion-sql = { git = "https://github.com/spiceai/datafusion.git", rev = "de1c731731d882d1f597a819d50dad440a3cbd29" }
-datafusion-substrait = { git = "https://github.com/spiceai/datafusion.git", rev = "de1c731731d882d1f597a819d50dad440a3cbd29" }
+datafusion = { git = "https://github.com/spiceai/datafusion.git", rev = "74eeca062c9cb9a48ea7687e042f50299842efff" } # branch: spiceai-55 (DataFusion 55.3.0, SQL semantics fixes for #15538, spiceai/datafusion#275, spiceai/datafusion#277, spiceai/datafusion#280, spiceai/datafusion#281, spiceai/datafusion#282, spiceai/datafusion#276, spiceai/datafusion#285, spiceai/datafusion#283, spiceai/datafusion#287, spiceai/datafusion#286, spiceai/datafusion#288, spiceai/datafusion#274, spiceai/datafusion#295, spiceai/datafusion#296, spiceai/datafusion#300, spiceai/datafusion#301, spiceai/datafusion#297, spiceai/datafusion#303, spiceai/datafusion#308, spiceai/datafusion#309, spiceai/datafusion#310, spiceai/datafusion#311, spiceai/datafusion#312, spiceai/datafusion#306, spiceai/datafusion#320)
+datafusion-catalog = { git = "https://github.com/spiceai/datafusion.git", rev = "74eeca062c9cb9a48ea7687e042f50299842efff" }
+datafusion-catalog-listing = { git = "https://github.com/spiceai/datafusion.git", rev = "74eeca062c9cb9a48ea7687e042f50299842efff" }
+datafusion-common = { git = "https://github.com/spiceai/datafusion.git", rev = "74eeca062c9cb9a48ea7687e042f50299842efff" }
+datafusion-common-runtime = { git = "https://github.com/spiceai/datafusion.git", rev = "74eeca062c9cb9a48ea7687e042f50299842efff" }
+datafusion-datasource = { git = "https://github.com/spiceai/datafusion.git", rev = "74eeca062c9cb9a48ea7687e042f50299842efff" }
+datafusion-datasource-arrow = { git = "https://github.com/spiceai/datafusion.git", rev = "74eeca062c9cb9a48ea7687e042f50299842efff" }
+datafusion-datasource-csv = { git = "https://github.com/spiceai/datafusion.git", rev = "74eeca062c9cb9a48ea7687e042f50299842efff" }
+datafusion-datasource-json = { git = "https://github.com/spiceai/datafusion.git", rev = "74eeca062c9cb9a48ea7687e042f50299842efff" }
+datafusion-datasource-parquet = { git = "https://github.com/spiceai/datafusion.git", rev = "74eeca062c9cb9a48ea7687e042f50299842efff" }
+datafusion-doc = { git = "https://github.com/spiceai/datafusion.git", rev = "74eeca062c9cb9a48ea7687e042f50299842efff" }
+datafusion-execution = { git = "https://github.com/spiceai/datafusion.git", rev = "74eeca062c9cb9a48ea7687e042f50299842efff" }
+datafusion-expr = { git = "https://github.com/spiceai/datafusion.git", rev = "74eeca062c9cb9a48ea7687e042f50299842efff" }
+datafusion-expr-common = { git = "https://github.com/spiceai/datafusion.git", rev = "74eeca062c9cb9a48ea7687e042f50299842efff" }
+datafusion-functions = { git = "https://github.com/spiceai/datafusion.git", rev = "74eeca062c9cb9a48ea7687e042f50299842efff" }
+datafusion-functions-aggregate = { git = "https://github.com/spiceai/datafusion.git", rev = "74eeca062c9cb9a48ea7687e042f50299842efff" }
+datafusion-functions-aggregate-common = { git = "https://github.com/spiceai/datafusion.git", rev = "74eeca062c9cb9a48ea7687e042f50299842efff" }
+datafusion-functions-nested = { git = "https://github.com/spiceai/datafusion.git", rev = "74eeca062c9cb9a48ea7687e042f50299842efff" }
+datafusion-functions-table = { git = "https://github.com/spiceai/datafusion.git", rev = "74eeca062c9cb9a48ea7687e042f50299842efff" }
+datafusion-functions-window = { git = "https://github.com/spiceai/datafusion.git", rev = "74eeca062c9cb9a48ea7687e042f50299842efff" }
+datafusion-functions-window-common = { git = "https://github.com/spiceai/datafusion.git", rev = "74eeca062c9cb9a48ea7687e042f50299842efff" }
+datafusion-macros = { git = "https://github.com/spiceai/datafusion.git", rev = "74eeca062c9cb9a48ea7687e042f50299842efff" }
+datafusion-optimizer = { git = "https://github.com/spiceai/datafusion.git", rev = "74eeca062c9cb9a48ea7687e042f50299842efff" }
+datafusion-physical-expr = { git = "https://github.com/spiceai/datafusion.git", rev = "74eeca062c9cb9a48ea7687e042f50299842efff" }
+datafusion-physical-expr-adapter = { git = "https://github.com/spiceai/datafusion.git", rev = "74eeca062c9cb9a48ea7687e042f50299842efff" }
+datafusion-physical-expr-common = { git = "https://github.com/spiceai/datafusion.git", rev = "74eeca062c9cb9a48ea7687e042f50299842efff" }
+datafusion-physical-optimizer = { git = "https://github.com/spiceai/datafusion.git", rev = "74eeca062c9cb9a48ea7687e042f50299842efff" }
+datafusion-physical-plan = { git = "https://github.com/spiceai/datafusion.git", rev = "74eeca062c9cb9a48ea7687e042f50299842efff" }
+datafusion-proto = { git = "https://github.com/spiceai/datafusion.git", rev = "74eeca062c9cb9a48ea7687e042f50299842efff" }
+datafusion-proto-common = { git = "https://github.com/spiceai/datafusion.git", rev = "74eeca062c9cb9a48ea7687e042f50299842efff" }
+datafusion-pruning = { git = "https://github.com/spiceai/datafusion.git", rev = "74eeca062c9cb9a48ea7687e042f50299842efff" }
+datafusion-session = { git = "https://github.com/spiceai/datafusion.git", rev = "74eeca062c9cb9a48ea7687e042f50299842efff" }
+datafusion-spark = { git = "https://github.com/spiceai/datafusion.git", rev = "74eeca062c9cb9a48ea7687e042f50299842efff" }
+datafusion-sql = { git = "https://github.com/spiceai/datafusion.git", rev = "74eeca062c9cb9a48ea7687e042f50299842efff" }
+datafusion-substrait = { git = "https://github.com/spiceai/datafusion.git", rev = "74eeca062c9cb9a48ea7687e042f50299842efff" }
 
 # Local vendored fork of `mysql-common-derive` (path: vendor/mysql-common-derive)
 # that drops the unmaintained `proc-macro-error2` dependency (RUSTSEC-2026-0173).
@@ -716,22 +717,22 @@ iceberg_test_utils = { git = "https://github.com/spiceai/iceberg-rust.git", rev 
 # a duplicate-key error.
 
 # arrow-rs 59.3.2 with spice patches (spiceai-59.3.2)
-arrow = { git = "https://github.com/spiceai/arrow-rs.git", rev = "510ef234e1444f2c4aaf748d0c905787738afa7a" }        # branch: spiceai-59.3.2 (arrow 59.3.2 + spice patches)
-arrow-arith = { git = "https://github.com/spiceai/arrow-rs.git", rev = "510ef234e1444f2c4aaf748d0c905787738afa7a" }  # branch: spiceai-59.3.2 (arrow 59.3.2 + spice patches)
-arrow-array = { git = "https://github.com/spiceai/arrow-rs.git", rev = "510ef234e1444f2c4aaf748d0c905787738afa7a" }  # branch: spiceai-59.3.2 (arrow 59.3.2 + spice patches)
-arrow-buffer = { git = "https://github.com/spiceai/arrow-rs.git", rev = "510ef234e1444f2c4aaf748d0c905787738afa7a" } # branch: spiceai-59.3.2 (arrow 59.3.2 + spice patches)
-arrow-cast = { git = "https://github.com/spiceai/arrow-rs.git", rev = "510ef234e1444f2c4aaf748d0c905787738afa7a" }   # branch: spiceai-59.3.2 (arrow 59.3.2 + spice patches)
-arrow-csv = { git = "https://github.com/spiceai/arrow-rs.git", rev = "510ef234e1444f2c4aaf748d0c905787738afa7a" }    # branch: spiceai-59.3.2 (arrow 59.3.2 + spice patches)
-arrow-data = { git = "https://github.com/spiceai/arrow-rs.git", rev = "510ef234e1444f2c4aaf748d0c905787738afa7a" }   # branch: spiceai-59.3.2 (arrow 59.3.2 + spice patches)
-arrow-flight = { git = "https://github.com/spiceai/arrow-rs.git", rev = "510ef234e1444f2c4aaf748d0c905787738afa7a" } # branch: spiceai-59.3.2 (arrow 59.3.2 + spice patches)
-arrow-ipc = { git = "https://github.com/spiceai/arrow-rs.git", rev = "510ef234e1444f2c4aaf748d0c905787738afa7a" }    # branch: spiceai-59.3.2 (arrow 59.3.2 + spice patches)
-arrow-json = { git = "https://github.com/spiceai/arrow-rs.git", rev = "510ef234e1444f2c4aaf748d0c905787738afa7a" }   # branch: spiceai-59.3.2 (arrow 59.3.2 + spice patches)
-arrow-ord = { git = "https://github.com/spiceai/arrow-rs.git", rev = "510ef234e1444f2c4aaf748d0c905787738afa7a" }    # branch: spiceai-59.3.2 (arrow 59.3.2 + spice patches)
-arrow-row = { git = "https://github.com/spiceai/arrow-rs.git", rev = "510ef234e1444f2c4aaf748d0c905787738afa7a" }    # branch: spiceai-59.3.2 (arrow 59.3.2 + spice patches)
-arrow-schema = { git = "https://github.com/spiceai/arrow-rs.git", rev = "510ef234e1444f2c4aaf748d0c905787738afa7a" } # branch: spiceai-59.3.2 (arrow 59.3.2 + spice patches)
-arrow-select = { git = "https://github.com/spiceai/arrow-rs.git", rev = "510ef234e1444f2c4aaf748d0c905787738afa7a" } # branch: spiceai-59.3.2 (arrow 59.3.2 + spice patches)
-arrow-string = { git = "https://github.com/spiceai/arrow-rs.git", rev = "510ef234e1444f2c4aaf748d0c905787738afa7a" } # branch: spiceai-59.3.2 (arrow 59.3.2 + spice patches)
-parquet = { git = "https://github.com/spiceai/arrow-rs.git", rev = "510ef234e1444f2c4aaf748d0c905787738afa7a" }      # branch: spiceai-59.3.2 (arrow 59.3.2 + spice patches)
+arrow = { git = "https://github.com/spiceai/arrow-rs.git", rev = "ca5de5e072ffd9e85a7281244bb92aa48506db32" }        # branch: spiceai-59.3.2 (arrow 59.3.2 + spice patches)
+arrow-arith = { git = "https://github.com/spiceai/arrow-rs.git", rev = "ca5de5e072ffd9e85a7281244bb92aa48506db32" }  # branch: spiceai-59.3.2 (arrow 59.3.2 + spice patches)
+arrow-array = { git = "https://github.com/spiceai/arrow-rs.git", rev = "ca5de5e072ffd9e85a7281244bb92aa48506db32" }  # branch: spiceai-59.3.2 (arrow 59.3.2 + spice patches)
+arrow-buffer = { git = "https://github.com/spiceai/arrow-rs.git", rev = "ca5de5e072ffd9e85a7281244bb92aa48506db32" } # branch: spiceai-59.3.2 (arrow 59.3.2 + spice patches)
+arrow-cast = { git = "https://github.com/spiceai/arrow-rs.git", rev = "ca5de5e072ffd9e85a7281244bb92aa48506db32" }   # branch: spiceai-59.3.2 (arrow 59.3.2 + spice patches)
+arrow-csv = { git = "https://github.com/spiceai/arrow-rs.git", rev = "ca5de5e072ffd9e85a7281244bb92aa48506db32" }    # branch: spiceai-59.3.2 (arrow 59.3.2 + spice patches)
+arrow-data = { git = "https://github.com/spiceai/arrow-rs.git", rev = "ca5de5e072ffd9e85a7281244bb92aa48506db32" }   # branch: spiceai-59.3.2 (arrow 59.3.2 + spice patches)
+arrow-flight = { git = "https://github.com/spiceai/arrow-rs.git", rev = "ca5de5e072ffd9e85a7281244bb92aa48506db32" } # branch: spiceai-59.3.2 (arrow 59.3.2 + spice patches)
+arrow-ipc = { git = "https://github.com/spiceai/arrow-rs.git", rev = "ca5de5e072ffd9e85a7281244bb92aa48506db32" }    # branch: spiceai-59.3.2 (arrow 59.3.2 + spice patches)
+arrow-json = { git = "https://github.com/spiceai/arrow-rs.git", rev = "ca5de5e072ffd9e85a7281244bb92aa48506db32" }   # branch: spiceai-59.3.2 (arrow 59.3.2 + spice patches)
+arrow-ord = { git = "https://github.com/spiceai/arrow-rs.git", rev = "ca5de5e072ffd9e85a7281244bb92aa48506db32" }    # branch: spiceai-59.3.2 (arrow 59.3.2 + spice patches)
+arrow-row = { git = "https://github.com/spiceai/arrow-rs.git", rev = "ca5de5e072ffd9e85a7281244bb92aa48506db32" }    # branch: spiceai-59.3.2 (arrow 59.3.2 + spice patches)
+arrow-schema = { git = "https://github.com/spiceai/arrow-rs.git", rev = "ca5de5e072ffd9e85a7281244bb92aa48506db32" } # branch: spiceai-59.3.2 (arrow 59.3.2 + spice patches)
+arrow-select = { git = "https://github.com/spiceai/arrow-rs.git", rev = "ca5de5e072ffd9e85a7281244bb92aa48506db32" } # branch: spiceai-59.3.2 (arrow 59.3.2 + spice patches)
+arrow-string = { git = "https://github.com/spiceai/arrow-rs.git", rev = "ca5de5e072ffd9e85a7281244bb92aa48506db32" } # branch: spiceai-59.3.2 (arrow 59.3.2 + spice patches)
+parquet = { git = "https://github.com/spiceai/arrow-rs.git", rev = "ca5de5e072ffd9e85a7281244bb92aa48506db32" }      # branch: spiceai-59.3.2 (arrow 59.3.2 + spice patches)
 
 vortex = { git = "https://github.com/spiceai/vortex.git", rev = "e9959de8e0e8c39f04f4dcd9adb68b2438bfc697" } # branch: spiceai-55 (vortex 0.93.0)
 vortex-array = { git = "https://github.com/spiceai/vortex.git", rev = "e9959de8e0e8c39f04f4dcd9adb68b2438bfc697" } # branch: spiceai-55 (vortex 0.93.0)
