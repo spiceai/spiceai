@@ -932,6 +932,11 @@ struct StoredColumns {
     values: usize,
     /// Non-NULL stored answers compared, per function.
     answers: BTreeMap<JsonAnswer, usize>,
+    /// Few-valued stored string columns of large enough files found to be
+    /// dictionaries ([`assert_stored_column_encodings`]).
+    dictionaries: usize,
+    /// Integer and float answer columns of large enough files found packed.
+    packed_answers: usize,
 }
 
 impl StoredColumns {
@@ -1014,6 +1019,172 @@ async fn read_vortex_file(path: &Path) -> TestResult<Option<RecordBatch>> {
         &first.schema(),
         &batches,
     )?))
+}
+
+/// Per column of the Vortex file at `path`, the arrays a scan reads, in their
+/// encodings as stored: one per chunk. Empty when the file is gone.
+async fn column_chunks(path: &Path) -> TestResult<BTreeMap<String, Vec<vortex::array::ArrayRef>>> {
+    use futures::StreamExt;
+    use vortex::VortexSessionDefault;
+    use vortex::file::OpenOptionsSessionExt;
+
+    let bytes = match tokio::fs::read(path).await {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(error) => return Err(error.into()),
+    };
+    let session = vortex_session::VortexSession::default();
+    let file = session
+        .open_options()
+        .open_buffer(vortex::buffer::ByteBuffer::from(bytes))?;
+    let names: Vec<String> = file
+        .dtype()
+        .as_struct_fields_opt()
+        .ok_or("a Cayenne file holds a struct")?
+        .names()
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    let stream = file.scan()?.into_array_stream()?;
+    futures::pin_mut!(stream);
+    let mut columns: BTreeMap<String, Vec<vortex::array::ArrayRef>> = BTreeMap::new();
+    while let Some(chunk) = stream.next().await {
+        for (name, array) in chunk?.named_children() {
+            if names.contains(&name) {
+                columns.entry(name).or_default().push(array);
+            }
+        }
+    }
+    Ok(columns)
+}
+
+/// Every encoding in `array`'s tree: its own and its descendants'.
+fn encodings_in(array: &vortex::array::ArrayRef, encodings: &mut BTreeSet<String>) {
+    encodings.insert(array.encoding_id().to_string());
+    for child in array.children() {
+        encodings_in(&child, encodings);
+    }
+}
+
+/// The encodings a stored key or answer column's tree may hold, whatever the
+/// write: its strings dictionary- or Zstd-encoded, its integers (answers, and a
+/// dictionary's codes) dictionary-encoded or frame-of-reference and bit-packed,
+/// its floats ALP-encoded, and canonical or constant arrays where those do not
+/// shrink it. The full cascade's other encodings (FSST, `OnPair`, run-end,
+/// sparse, delta, ...) never appear.
+const STORED_COLUMN_ENCODINGS: &[&str] = &[
+    // A dictionary, whose values a file's chunks share, for strings and integers.
+    "vortex.dict",
+    "vortex.shared",
+    // Strings.
+    "vortex.zstd",
+    // Integers and floats.
+    "fastlanes.for",
+    "fastlanes.bitpacked",
+    "vortex.alp",
+    // Canonical and constant.
+    "vortex.varbinview",
+    "vortex.primitive",
+    "vortex.bool",
+    "vortex.constant",
+];
+
+/// Rows from which a file's stored columns must be encoded as their scheme set
+/// would on any real write: below a bit-packed block (1,024 values) packing and
+/// a dictionary's codes can cost more than they save.
+const ENCODED_MIN_ROWS: usize = 1024;
+
+/// Distinct values at or under which a stored string column of at least
+/// [`ENCODED_MIN_ROWS`] rows must be a dictionary.
+const DICTIONARY_MAX_VALUES: usize = 32;
+
+/// Requires each stored column of the file `file` (its chunks in `chunks`, its
+/// rows in `batch`) to hold only [`STORED_COLUMN_ENCODINGS`], and, in a file of
+/// at least [`ENCODED_MIN_ROWS`] rows, a stored string column of at most
+/// [`DICTIONARY_MAX_VALUES`] distinct values to be a dictionary and a stored
+/// integer or float answer to be packed rather than canonical. Prints each
+/// column's distinct encoding trees; counts the dictionaries and packed answers
+/// in `stored`.
+fn assert_stored_column_encodings(
+    file: &str,
+    chunks: &BTreeMap<String, Vec<vortex::array::ArrayRef>>,
+    batch: &RecordBatch,
+    stored: &mut StoredColumns,
+) -> TestResult {
+    let (mut stored_columns, mut checked) = (0, 0);
+    for (column, arrays) in chunks {
+        let is_stored = column.starts_with("__cayenne_json_key:");
+        let mut trees = BTreeSet::new();
+        let mut encodings = BTreeSet::new();
+        let mut roots = BTreeSet::new();
+        for array in arrays {
+            trees.insert(array.display_tree_encodings_only().to_string());
+            encodings_in(array, &mut encodings);
+            roots.insert(array.encoding_id().to_string());
+        }
+        eprintln!(
+            "{file}: {} column {column}: {} rows, {} chunks, encodings {encodings:?}",
+            if is_stored { "stored" } else { "table" },
+            batch.num_rows(),
+            arrays.len()
+        );
+        for tree in &trees {
+            eprintln!("    {}", tree.trim_end().replace('\n', "\n    "));
+        }
+        if !is_stored {
+            continue;
+        }
+        stored_columns += 1;
+        let other: Vec<&String> = encodings
+            .iter()
+            .filter(|encoding| !STORED_COLUMN_ENCODINGS.contains(&encoding.as_str()))
+            .collect();
+        assert!(
+            other.is_empty(),
+            "{file}: stored column {column} holds encodings outside its scheme set: {other:?}, trees {trees:?}"
+        );
+        if batch.num_rows() < ENCODED_MIN_ROWS || roots.contains("vortex.constant") {
+            continue;
+        }
+        let values = batch
+            .column_by_name(column)
+            .ok_or_else(|| format!("{file}: no column {column}"))?;
+        match values.data_type() {
+            DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8 => {
+                let values = arrow::compute::cast(values, &DataType::Utf8)?;
+                let values = values.as_string::<i32>();
+                let distinct: BTreeSet<&str> = values.iter().flatten().collect();
+                if distinct.len() <= DICTIONARY_MAX_VALUES {
+                    assert!(
+                        roots.iter().all(|root| root == "vortex.dict"),
+                        "{file}: stored column {column} of {} rows holds {} distinct values but is not a dictionary: {trees:?}",
+                        batch.num_rows(),
+                        distinct.len()
+                    );
+                    stored.dictionaries += 1;
+                    checked += 1;
+                }
+            }
+            DataType::Int64 | DataType::UInt64 | DataType::Float64 => {
+                assert!(
+                    !roots.contains("vortex.primitive"),
+                    "{file}: stored answer column {column} of {} rows is canonical, not packed: {trees:?}",
+                    batch.num_rows()
+                );
+                stored.packed_answers += 1;
+                checked += 1;
+            }
+            _ => {}
+        }
+    }
+    // Every file large enough to be held to its encodings stores a few-valued
+    // string or a numeric answer here, so none passes unchecked.
+    assert!(
+        batch.num_rows() < ENCODED_MIN_ROWS || stored_columns == 0 || checked > 0,
+        "{file}: {} rows store {stored_columns} columns, none of them checked for its encoding",
+        batch.num_rows()
+    );
+    Ok(())
 }
 
 /// The JSON column, key and (for an answer column) function a stored column's
@@ -1100,6 +1271,7 @@ async fn assert_stored_columns_exact(dir: &Path) -> TestResult<StoredColumns> {
             .file_name()
             .map(|name| name.to_string_lossy().to_string())
             .unwrap_or_default();
+        assert_stored_column_encodings(&file, &column_chunks(&path).await?, &batch, &mut stored)?;
         let schema = batch.schema();
         let mut keys = BTreeSet::new();
         let mut answers = BTreeSet::new();
@@ -1386,6 +1558,10 @@ async fn json_keys_stored_by_every_write_path(fixture: TestFixture) -> TestResul
         "the overwrite, the append and the flush must each store keys, not all the same: {written:?}"
     );
     assert!(
+        written.dictionaries > 0 && written.packed_answers > 0,
+        "no stored column was held to its encoding: {written:?}"
+    );
+    assert!(
         written.values >= 5000,
         "too few stored values compared: {written:?}"
     );
@@ -1584,6 +1760,10 @@ async fn json_keys_stored_in_cold_tier_files(fixture: TestFixture) -> TestResult
     assert!(
         stored.files >= 1 && !stored.answering.is_empty(),
         "the cold files must store answer columns: {stored:?}"
+    );
+    assert!(
+        stored.dictionaries > 0 && stored.packed_answers > 0,
+        "no stored column of the cold files was held to its encoding: {stored:?}"
     );
     // The served status query reads stored answers, and only the cold files hold
     // rows.
