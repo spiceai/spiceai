@@ -79,12 +79,13 @@ use super::scan_file_statistics::{
 use super::streaming::StreamingExec;
 use crate::bounded_fifo::BoundedFifoSet;
 use crate::catalog::{
-    CatalogError, CatalogResult, MemTierDurableCommit, MetadataCatalog, SnapshotSequenceCommit,
+    CatalogError, CatalogResult, ColdTombstoneKeep, MemTierDurableCommit, MetadataCatalog,
+    SnapshotSequenceCommit,
 };
 use crate::maintained_aggregate::{MaintainedAggregateRegistry, MaintainedAggregateSpec};
 use crate::metadata::{
     CreateTableOptions, InlinedData, InlinedDataStats, InlinedDelete, PkConflictDetection,
-    SnapshotFile, SnapshotFileStatistics, TableMetadata, TableStatistics,
+    RecordedFileStatistics, SnapshotFile, SnapshotFileStatistics, TableMetadata, TableStatistics,
 };
 use crate::provider::scan::{
     CayenneAccelerationExec, SnapshotScanRef, round_robin_repartition_if_needed,
@@ -207,6 +208,106 @@ struct BakeOutput<'a> {
     snapshot_at_capture: &'a str,
     merged_snapshot_id: &'a str,
     input_ids: &'a [String],
+}
+
+/// Whether a seq-prefix bake waits for the process-wide bake slot or skips when
+/// another table's bake holds it (see `compaction::bake_budget`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BakeSlotWait {
+    Wait,
+    Skip,
+}
+
+/// One seq-prefix bake input's files, split by whether the bake's deletion
+/// filter removes a row from them
+/// ([`CayenneTableProvider::bake_partition_input_files`]).
+struct BakeInputFiles {
+    snapshot_id: String,
+    /// The input's deletion threshold, as the bake applies it.
+    threshold: i64,
+    /// The files the filter removes a row from, as the capture their scan reads.
+    rewrite: CapturedSnapshotFiles,
+    /// File names of [`Self::rewrite`].
+    rewrite_names: Vec<String>,
+    /// The files the filter removes no row from, by file name. The bake links
+    /// them into its output instead of re-encoding them.
+    keep_names: Vec<String>,
+}
+
+/// The files of every input of a seq-prefix bake that keeps some of them.
+struct BakeFilePartition {
+    inputs: Vec<BakeInputFiles>,
+    rewritten_bytes: u64,
+    kept_bytes: u64,
+}
+
+impl BakeFilePartition {
+    fn rewritten_files(&self) -> usize {
+        self.inputs
+            .iter()
+            .map(|input| input.rewrite_names.len())
+            .sum()
+    }
+
+    fn kept_files(&self) -> usize {
+        self.inputs.iter().map(|input| input.keep_names.len()).sum()
+    }
+
+    /// The inputs with a file to rewrite, and those files' captures by input.
+    fn rewrite_inputs(&self) -> (Vec<(String, i64)>, HashMap<String, CapturedSnapshotFiles>) {
+        self.inputs
+            .iter()
+            .filter(|input| !input.rewrite_names.is_empty())
+            .map(|input| {
+                (
+                    (input.snapshot_id.clone(), input.threshold),
+                    (input.snapshot_id.clone(), input.rewrite.clone()),
+                )
+            })
+            .unzip()
+    }
+}
+
+/// The first of `kept` that appears twice in it or is already in `written`.
+///
+/// A bake links the files it keeps from several input directories into one
+/// output directory, so two with one name would leave only one of them, and a
+/// kept file named like one the bake wrote would replace it.
+fn first_bake_link_collision<'a>(
+    kept: impl IntoIterator<Item = &'a str>,
+    written: &HashSet<String>,
+) -> Option<&'a str> {
+    let mut seen: HashSet<&str> = HashSet::new();
+    kept.into_iter()
+        .find(|name| written.contains(*name) || !seen.insert(name))
+}
+
+/// Rows `plan` yields.
+async fn count_plan_rows(
+    plan: Arc<dyn ExecutionPlan>,
+    task_ctx: Arc<datafusion::execution::TaskContext>,
+) -> DataFusionResult<u64> {
+    use futures::TryStreamExt as _;
+    let mut stream = datafusion_physical_plan::execute_stream(plan, task_ctx)?;
+    let mut rows: u64 = 0;
+    while let Some(batch) = stream.try_next().await? {
+        rows = rows.saturating_add(u64::try_from(batch.num_rows()).unwrap_or(u64::MAX));
+    }
+    Ok(rows)
+}
+
+/// Test-only view of what the last seq-prefix bake of a table kept, and a
+/// switch to make it rewrite every file.
+#[cfg(test)]
+#[derive(Debug, Default)]
+pub(crate) struct TestBakeFiles {
+    /// Rewrite every input file, as the bake did before it could keep any.
+    pub(crate) rewrite_all: bool,
+    /// `(files rewritten, files kept)` by the last committed bake that split
+    /// its inputs, or `None` when it rewrote every file unsplit.
+    pub(crate) last: Option<(usize, usize)>,
+    /// In place of [`BAKE_LINK_MIN_FILE_BYTES`].
+    pub(crate) link_min_file_bytes: Option<u64>,
 }
 
 /// An on-conflict deletion update with the deletion index it extends to, built
@@ -1272,6 +1373,15 @@ pub(crate) struct CapturedSnapshotFiles {
     dir_generation: u64,
     listing_epoch: u64,
     files: Arc<Vec<PartitionedFile>>,
+    /// The position deletes as they stood when `files` was captured, which a
+    /// scan of these files applies instead of the live cache: a compaction that
+    /// commits after the capture clears that cache while the scan still reads
+    /// these files. Statistics adjusted for them reach the shared caches only
+    /// while they are still the live vectors; the pending-deletes gate on
+    /// exact statistics keeps `COUNT(*)` and the `LIMIT` early stop correct
+    /// when an older adjustment gets there anyway.
+    /// Held past the live cache only by the cached scan view and running scans.
+    positions: Arc<PositionBitmap>,
     /// Whether `files` is the snapshot's whole file set. Only a whole one may
     /// become [`CayenneTableProvider::cached_snapshot_listing`], which every
     /// later scan of the snapshot plans from.
@@ -1284,11 +1394,17 @@ pub(crate) struct CapturedSnapshotFiles {
 
 impl CapturedSnapshotFiles {
     /// The whole file set of a snapshot.
-    fn new(dir_generation: u64, listing_epoch: u64, files: Arc<Vec<PartitionedFile>>) -> Self {
+    fn new(
+        dir_generation: u64,
+        listing_epoch: u64,
+        files: Arc<Vec<PartitionedFile>>,
+        positions: Arc<PositionBitmap>,
+    ) -> Self {
         Self {
             dir_generation,
             listing_epoch,
             files,
+            positions,
             whole_snapshot: true,
             with_statistics: Arc::default(),
         }
@@ -1297,11 +1413,27 @@ impl CapturedSnapshotFiles {
     /// Some of a snapshot's files, such as the ones a compaction picked to
     /// merge: a scan of them reads only them, and no other scan reuses their
     /// listing as the snapshot's.
-    fn subset(dir_generation: u64, listing_epoch: u64, files: Arc<Vec<PartitionedFile>>) -> Self {
+    fn subset(
+        dir_generation: u64,
+        listing_epoch: u64,
+        files: Arc<Vec<PartitionedFile>>,
+        positions: Arc<PositionBitmap>,
+    ) -> Self {
         Self {
             whole_snapshot: false,
-            ..Self::new(dir_generation, listing_epoch, files)
+            ..Self::new(dir_generation, listing_epoch, files, positions)
         }
+    }
+
+    /// `files`, some of this capture's files, as a [`Self::subset`] under this
+    /// capture's generations and position deletes.
+    fn narrowed_to(&self, files: Vec<PartitionedFile>) -> Self {
+        Self::subset(
+            self.dir_generation,
+            self.listing_epoch,
+            Arc::new(files),
+            Arc::clone(&self.positions),
+        )
     }
 }
 
@@ -1917,6 +2049,7 @@ impl RawScanInput {
             maintained_aggregate_epoch: self.maintained_aggregate_epoch,
             mem_tier_versions: self.mem_tier_shards.iter().map(|s| s.version).collect(),
             deletion_index_ptr: self.deletion_snapshot.index_ptr(),
+            position_deletions_ptr: Arc::as_ptr(&self.warm_files.positions).addr(),
             protected_map_ptr: Arc::as_ptr(&self.protected_map).addr(),
             inlined_view_ptr: Arc::as_ptr(&self.inlined_view).addr(),
             lookup_index_ptr: self
@@ -2003,6 +2136,19 @@ struct ColdTierBranch {
     max_sequence_column: Option<usize>,
 }
 
+/// `statistics` of the file `object` adjusted for the rows `format` hides, as
+/// its `infer_stats` adjusts a footer's. A format other than Vortex hides none.
+fn adjust_file_statistics_for_deletions(
+    format: &dyn FileFormat,
+    object: &ObjectMeta,
+    statistics: Statistics,
+) -> Statistics {
+    match format.downcast_ref::<VortexFormat>() {
+        Some(vortex) => vortex.adjust_statistics(object, statistics),
+        None => statistics,
+    }
+}
+
 /// Whether any tombstone in `deletion_snapshot` is newer than some of
 /// `cold_files` — the only case in which the cold branch needs a deletion
 /// filter (see [`ColdTierBranch`]).
@@ -2018,12 +2164,39 @@ fn cold_files_need_deletion_filter(
 /// Which durable tombstones a warm-to-datalake promotion keeps; see
 /// `CayenneTableProvider::cold_tombstone_retention`.
 struct ColdTombstoneRetention {
-    /// Every tombstone and re-insert record above this sequence is kept, the
-    /// rest cleared; `None` clears them all. The kept ones may still hide a
-    /// superseded row of a cold file the promotion carries forward.
+    /// Nothing at or below this sequence is kept; `None` clears every
+    /// tombstone and re-insert record. Without `kept_keys`, everything above it
+    /// is kept: the kept tombstones may still hide a superseded row of a cold
+    /// file the promotion carries forward.
     retain_above: Option<i64>,
+    /// The only key tombstones the promotion keeps, when it can name them; the
+    /// re-insert records above `retain_above` stay as well. `None` keeps every
+    /// tombstone above `retain_above`.
+    kept_keys: Option<KeptKeyTombstones>,
     /// Tombstoned keys the decision ran against (observability only).
     tombstones: usize,
+}
+
+/// The key tombstones that may each still hide a row of a carried datalake
+/// file, which a promotion rewrites into delete files of their own in place of
+/// every existing one.
+struct KeptKeyTombstones {
+    /// Each kept tombstone.
+    keys: Vec<KeptKeyTombstone>,
+    /// The key-based delete files the decision read, which the promotion's
+    /// commit replaces.
+    superseded: Vec<crate::metadata::DeleteFile>,
+}
+
+/// One tombstone a datalake promotion keeps (see [`KeptKeyTombstones`]).
+struct KeptKeyTombstone {
+    /// The key as the delete files store it.
+    key: Box<[u8]>,
+    /// The key's newest delete sequence.
+    delete_sequence: i64,
+    /// The key's newest re-insert sequence, when that is above the retention
+    /// cutoff.
+    reinsert_sequence: Option<i64>,
 }
 
 /// The in-memory deletion index a datalake promotion keeps, built before the
@@ -2049,6 +2222,8 @@ struct ScanViewKey {
     maintained_aggregate_epoch: Option<u64>,
     mem_tier_versions: Vec<u64>,
     deletion_index_ptr: Option<usize>,
+    /// The position deletes the view's files are read with.
+    position_deletions_ptr: usize,
     protected_map_ptr: usize,
     inlined_view_ptr: usize,
     /// A background build publishing for the same snapshot must mint a new
@@ -2649,6 +2824,16 @@ type TestSchemaStatisticsLockProbe = (
 #[cfg(test)]
 type TestPostCaptureHook = Box<dyn FnOnce() -> futures::future::BoxFuture<'static, ()> + Send>;
 
+/// Test-only seams fired by `load_deletion_vectors_all` after it reads the
+/// delete-file rows and before it reads their files, by table id, so a test can
+/// land a commit in the window a deletion-vector load reads the table across.
+/// Keyed by table id because the load has no provider; each is consumed on
+/// first fire.
+#[cfg(test)]
+static TEST_POST_DELETION_ROWS_READ_HOOKS: std::sync::LazyLock<
+    ParkingMutex<HashMap<String, TestPostCaptureHook>>,
+> = std::sync::LazyLock::new(|| ParkingMutex::new(HashMap::new()));
+
 /// Test-only probe of the writer-concurrent full rewrite's capture: the first
 /// sender fires once the rewrite holds `write_lock` to capture, the second once it
 /// has taken its cutoff. See `CayenneTableProvider::test_rewrite_capture_probe`.
@@ -2732,7 +2917,9 @@ pub struct CayenneTableProvider {
     /// loaded (old files read under the old schema stay valid). All schema
     /// readers must go through [`Self::table_schema`] rather than
     /// `table_metadata.schema`, which is frozen at open time.
-    table_schema: Arc<ArcSwap<arrow_schema::Schema>>,
+    table_schema: Arc<ArcSwap<LiveSchema>>,
+    /// [`Self::data_in_object_native_location`], fixed by the table's path.
+    data_in_object_native_location: bool,
     /// Reference to the metadata catalog for file operations
     catalog: Arc<dyn MetadataCatalog>,
     /// Underlying Vortex `ListingTable` that scans all virtual files in the table directory.
@@ -2775,6 +2962,11 @@ pub struct CayenneTableProvider {
     /// serve a short list. A hit skips object-store LIST and per-file
     /// footer/catalog fetches; the query still prunes with its own predicate.
     cached_snapshot_listing: Arc<ArcSwapOption<CachedSnapshotListing>>,
+    /// Triggered seq-prefix bakes skipped in a row because another table's bake
+    /// held the process-wide bake slot (see
+    /// [`Self::bake_seq_prefix_protected_snapshots_on_trigger`]). Shared across
+    /// writer clones.
+    bake_slot_skips: Arc<AtomicUsize>,
     /// Bumped whenever [`Self::cached_snapshot_listing`] is dropped. Distinct
     /// from [`Self::current_dir_generation`]: bumping that generation aborts
     /// compaction. An in-flight LIST samples this at start and skips storing
@@ -2958,6 +3150,14 @@ pub struct CayenneTableProvider {
     /// first fire.
     #[cfg(test)]
     test_pre_bake_prune_publish_hook: Arc<ParkingMutex<Option<TestPrePublishHook>>>,
+    /// Test-only seam fired when a seq-prefix bake's encode first pulls its input,
+    /// so after the write has taken its encode permits and before it encodes a
+    /// row. Lets a test hold a bake mid-encode. Consumed on first fire.
+    #[cfg(test)]
+    test_bake_input_hook: Arc<ParkingMutex<Option<TestPrePublishHook>>>,
+    /// See [`TestBakeFiles`].
+    #[cfg(test)]
+    test_bake_files: Arc<ParkingMutex<TestBakeFiles>>,
     /// Test-only seam fired after a mem-tier checkpoint has built its deletion-index
     /// extension and before it takes the listing fence to publish it. Consumed on
     /// first fire.
@@ -3654,6 +3854,12 @@ pub struct CayenneTableProvider {
     orphan_age_floor_ms: Arc<AtomicU64>,
     /// When the orphan sweep last ran, or the table opened.
     last_orphan_sweep: Arc<ParkingMutex<Instant>>,
+    /// What the orphan sweep read of each unregistered lookup-index run file,
+    /// by its key relative to the table's directory: the object's size and
+    /// modification time when read, and the data files it covers, or `None`
+    /// for one that could not be read as a run. An entry is used only while
+    /// the object is unchanged: a rebuilt run rewrites its file.
+    index_run_covers: Arc<ParkingMutex<HashMap<String, IndexRunCovers>>>,
     /// Held by the orphan sweep while it runs, from when it is scheduled: one
     /// runs at a time, and [`Self::sweep_orphan_files_now`] and
     /// [`Self::drain_in_flight_maintenance`] wait for a scheduled one.
@@ -3716,6 +3922,11 @@ pub struct CayenneTableProvider {
     /// In memory: a restart or a takeover observes every file again, which only
     /// delays its deletion.
     retired_file_timers: Arc<ParkingMutex<HashMap<String, Instant>>>,
+    /// Retired file key → size, for the objects this process's orphan sweep
+    /// retired, so the retirement sweep counts their deletion under the orphan
+    /// sweep's operation. In memory: after a restart they count under the
+    /// retirement sweep's.
+    retired_orphan_sizes: Arc<ParkingMutex<HashMap<String, u64>>>,
     /// Bumped by every retirement into `retired_snapshot_dirs`, so the follow-up
     /// sweep knows to keep going for directories retired while it runs.
     retired_snapshot_generation: Arc<AtomicU64>,
@@ -3742,9 +3953,17 @@ pub struct CayenneTableProvider {
     /// exclusively and skip via `try_write` when it is held: the current-snapshot
     /// rewrite, the seq-prefix bake, the manifest rebuild, cold promotion, and
     /// the reopen drain. Key-delete subset merges take it shared, so small
-    /// merges can run during a long large-tier merge. The write lock
-    /// still serializes inserts independently.
+    /// merges can run during a long large-tier merge. A datalake merge also
+    /// takes it shared: it rewrites only datalake files, so the protected set
+    /// keeps merging while it uploads, and [`Self::cold_merge_lock`] keeps two
+    /// datalake merges apart. The write lock still serializes inserts
+    /// independently.
     compaction_lock: Arc<tokio::sync::RwLock<()>>,
+    /// Serializes datalake merges ([`Self::compact_cold_tier`]) with each
+    /// other. Taken before [`Self::compaction_lock`]. Cold promotion needs no
+    /// share of it: it holds `compaction_lock` exclusively, which already
+    /// excludes a datalake merge holding it shared.
+    cold_merge_lock: Arc<tokio::sync::Mutex<()>>,
     /// Runs claimed by in-flight subset merges, which keeps concurrent merges
     /// on disjoint inputs. See [`ProtectedMergeClaims`].
     protected_merge_claims: Arc<ParkingMutex<ProtectedMergeClaims>>,
@@ -4184,6 +4403,14 @@ struct CayenneTableProviderOpenOptions {
     existed: bool,
 }
 
+/// What the orphan sweep read of an unregistered lookup-index run file.
+#[derive(Clone, Debug)]
+struct IndexRunCovers {
+    size: u64,
+    modified: chrono::DateTime<chrono::Utc>,
+    files: Option<Vec<String>>,
+}
+
 /// What a sweep consults before deleting a snapshot directory: in-flight scan
 /// ref-counts, each directory's last listing time, and the retired-directory
 /// ledger. A reload opens its replacement provider over the replaced provider's
@@ -4195,6 +4422,11 @@ pub struct SnapshotDirPins {
     last_listed: Arc<ParkingMutex<HashMap<String, Instant>>>,
     retired: Arc<ParkingMutex<HashMap<String, Instant>>>,
     retired_files: Arc<ParkingMutex<HashMap<String, Instant>>>,
+    retired_orphans: Arc<ParkingMutex<HashMap<String, u64>>>,
+    /// The files the table's writes have uploaded and no commit names yet,
+    /// shared with a provider opened over these pins: a replaced provider's
+    /// writes may still be in flight, and the new one's sweeps must see them.
+    uncommitted: Arc<super::uncommitted_files::UncommittedFiles>,
 }
 
 impl SnapshotDirPins {
@@ -4205,6 +4437,8 @@ impl SnapshotDirPins {
             && Arc::ptr_eq(&self.last_listed, &other.last_listed)
             && Arc::ptr_eq(&self.retired, &other.retired)
             && Arc::ptr_eq(&self.retired_files, &other.retired_files)
+            && Arc::ptr_eq(&self.retired_orphans, &other.retired_orphans)
+            && Arc::ptr_eq(&self.uncommitted, &other.uncommitted)
     }
 }
 
@@ -4730,6 +4964,25 @@ fn protected_merge_input_budget_for_pool(
 /// [`CayenneTableProvider::bake_keep_recent_snapshots`].
 const BAKE_KEEP_RECENT_SNAPSHOTS: usize = 3;
 
+/// Size below which a seq-prefix bake rewrites an input file even when it
+/// removes no row from it, rather than link it into its output.
+///
+/// A bake's output is one large protected snapshot that the size-tier merge
+/// leaves alone, so a small file linked into it stays a file of its own for as
+/// long as the snapshot lives, and every scan opens it. The full rewrite folded
+/// the settled prefix's small checkpoint files into a few large ones; on the rig
+/// the first bakes of a partial bake linked 104-372 checkpoint files of about
+/// 30-90 KB each into their outputs instead (4-10 MB in all), while the files a
+/// bake writes are about 10 MB. Rewriting the small ones costs little and keeps
+/// the consolidation; a file of a megabyte or more is already worth reading as
+/// it is.
+const BAKE_LINK_MIN_FILE_BYTES: u64 = 1024 * 1024;
+
+/// Triggered seq-prefix bakes a table skips in a row, while other tables hold
+/// the process-wide bake slot, before its next one waits for the slot (see
+/// `CayenneTableProvider::bake_seq_prefix_protected_snapshots_on_trigger`).
+const BAKE_SLOT_SKIPS_BEFORE_WAIT: usize = 3;
+
 /// Default deletion-index size (count of live PK tombstones, `delete_len()`) at
 /// or above which a seq-prefix bake is worth triggering. The bake exists to
 /// shrink this index, so it is gated on the very quantity it reduces: below this
@@ -4791,6 +5044,21 @@ struct SubsetRewriteCarry {
 /// ([`CayenneTableProvider::collect_scan_file_statistics`]): the file and how to
 /// read it, the schema the statistics are computed in, and the cache generation
 /// the collection started in.
+/// The table schema with the [`crate::stats::schema_identity`] that recorded
+/// file statistics laid out as it carry, swapped together.
+#[derive(Debug)]
+pub(crate) struct LiveSchema {
+    pub(crate) schema: SchemaRef,
+    pub(crate) identity: Option<u64>,
+}
+
+impl LiveSchema {
+    fn new(schema: SchemaRef) -> Self {
+        let identity = crate::stats::schema_identity(&schema);
+        Self { schema, identity }
+    }
+}
+
 struct ScanFileStatisticsRequest<'a> {
     state: &'a dyn Session,
     snapshot_id: &'a str,
@@ -6934,7 +7202,7 @@ impl CayenneTableProvider {
     /// always prefer it over `table_metadata.schema`, which is frozen at open.
     #[must_use]
     pub fn table_schema(&self) -> SchemaRef {
-        self.table_schema.load_full()
+        Arc::clone(&self.table_schema.load().schema)
     }
 
     /// The schema advertised to query planning and produced by `scan()`: the
@@ -7109,7 +7377,8 @@ impl CayenneTableProvider {
                     .await
                     .map_err(|source| Error::Catalog { source })?;
             }
-            self.table_schema.store(Arc::clone(&plan.evolved_schema));
+            self.table_schema
+                .store(Arc::new(LiveSchema::new(Arc::clone(&plan.evolved_schema))));
             if drop_table_stats {
                 self.cold_manifest.store(Arc::new(None));
             }
@@ -8872,6 +9141,8 @@ impl CayenneTableProvider {
             last_listed: Arc::clone(&self.snapshot_last_listed),
             retired: Arc::clone(&self.retired_snapshot_dirs),
             retired_files: Arc::clone(&self.retired_file_timers),
+            retired_orphans: Arc::clone(&self.retired_orphan_sizes),
+            uncommitted: Arc::clone(&self.uncommitted_files),
         }
     }
 
@@ -9750,7 +10021,7 @@ impl CayenneTableProvider {
     /// The table path the metastore recorded at creation is the placement record
     /// (see [`crate::metastore_layout::is_object_native_data_path`]).
     pub(crate) fn data_in_object_native_location(&self) -> bool {
-        crate::metastore_layout::is_object_native_data_path(&self.table_metadata.path)
+        self.data_in_object_native_location
     }
 
     /// Whether `id` names a reserved directory of the table rather than a
@@ -9832,15 +10103,20 @@ impl CayenneTableProvider {
             .unwrap_or(0);
         let rows: Vec<SnapshotFile> = files
             .iter()
-            .map(|(file_path, size)| SnapshotFile {
-                table_id: table_id.clone(),
-                snapshot_id: snapshot_id.to_string(),
-                file_path: file_path.clone(),
-                row_count: 0,
-                file_size_bytes: i64::try_from(*size).unwrap_or(i64::MAX),
-                min_sequence: 0,
-                max_sequence,
-                digest: None,
+            .map(|(file_path, size)| {
+                let (row_count, recorded_statistics) =
+                    self.file_statistics_to_record(file_path, None);
+                SnapshotFile {
+                    table_id: table_id.clone(),
+                    snapshot_id: snapshot_id.to_string(),
+                    file_path: file_path.clone(),
+                    row_count,
+                    file_size_bytes: i64::try_from(*size).unwrap_or(i64::MAX),
+                    min_sequence: 0,
+                    max_sequence,
+                    digest: None,
+                    recorded_statistics,
+                }
             })
             .collect();
         self.catalog
@@ -10556,22 +10832,39 @@ impl CayenneTableProvider {
             })
             .collect();
         let mut reclaimed = RetiredDirReclaim::default();
+        // Objects the orphan sweep retired count under its own operation.
+        let mut orphans_reclaimed = RetiredDirReclaim::default();
         let mut failed = 0_u64;
         for batch in due.chunks(crate::dataset_storage::DELETE_BATCH) {
-            let objects: Vec<(ObjectStorePath, u64)> = batch
-                .iter()
-                .map(|key| {
-                    (
-                        Self::retired_file_location(&table_root, key),
-                        sizes.get(key).copied().unwrap_or(0),
-                    )
-                })
-                .collect();
-            let (deleted, outcome) = self
-                .delete_sized_counted(&store, objects, "delete a retired file")
-                .await;
-            reclaimed.files = reclaimed.files.saturating_add(deleted.files);
-            reclaimed.bytes = reclaimed.bytes.saturating_add(deleted.bytes);
+            let mut orphans: Vec<(ObjectStorePath, u64)> = Vec::new();
+            let mut retired: Vec<(ObjectStorePath, u64)> = Vec::new();
+            {
+                let orphan_sizes = self.retired_orphan_sizes.lock();
+                for key in batch {
+                    let location = Self::retired_file_location(&table_root, key);
+                    match orphan_sizes.get(key.as_str()) {
+                        Some(size) => orphans.push((location, *size)),
+                        None => retired.push((location, sizes.get(key).copied().unwrap_or(0))),
+                    }
+                }
+            }
+            let mut outcome = Ok(());
+            if !orphans.is_empty() {
+                let (deleted, result) = self
+                    .delete_sized_counted(&store, orphans, "delete a retired file")
+                    .await;
+                orphans_reclaimed.files = orphans_reclaimed.files.saturating_add(deleted.files);
+                orphans_reclaimed.bytes = orphans_reclaimed.bytes.saturating_add(deleted.bytes);
+                outcome = result;
+            }
+            if !retired.is_empty() {
+                let (deleted, result) = self
+                    .delete_sized_counted(&store, retired, "delete a retired file")
+                    .await;
+                reclaimed.files = reclaimed.files.saturating_add(deleted.files);
+                reclaimed.bytes = reclaimed.bytes.saturating_add(deleted.bytes);
+                outcome = outcome.and(result);
+            }
             if let Err(error) = outcome {
                 failed = failed.saturating_add(1);
                 tracing::warn!(
@@ -10587,6 +10880,11 @@ impl CayenneTableProvider {
                     let mut timers = self.retired_file_timers.lock();
                     for key in batch {
                         timers.remove(key);
+                    }
+                    drop(timers);
+                    let mut orphans = self.retired_orphan_sizes.lock();
+                    for key in batch {
+                        orphans.remove(key);
                     }
                 }
                 // A transaction reserves the table: the files are gone, and a
@@ -10606,7 +10904,11 @@ impl CayenneTableProvider {
         maintenance_metrics::track_maintenance(
             table_name,
             MaintenanceOp::RetiredDirSweep,
-            retired_dir_sweep_outcome(reclaimed.files, 0, failed),
+            retired_dir_sweep_outcome(
+                reclaimed.files.saturating_add(orphans_reclaimed.files),
+                0,
+                failed,
+            ),
         );
         if reclaimed.files > 0 {
             maintenance_metrics::track_reclaimed(
@@ -10614,6 +10916,15 @@ impl CayenneTableProvider {
                 MaintenanceOp::RetiredDirSweep,
                 reclaimed.files,
                 reclaimed.bytes,
+                0,
+            );
+        }
+        if orphans_reclaimed.files > 0 {
+            maintenance_metrics::track_reclaimed(
+                table_name,
+                MaintenanceOp::OrphanFileSweep,
+                orphans_reclaimed.files,
+                orphans_reclaimed.bytes,
                 0,
             );
         }
@@ -10767,9 +11078,21 @@ impl CayenneTableProvider {
         strategy: &PkDeletionStrategyWithCache,
         session_config: &SessionConfig,
     ) -> SnapshotScanOptions {
-        let file_format: Arc<dyn FileFormat> = Arc::new(
-            vortex_format.with_access_plan_provider(Self::position_deletion_plans(strategy)),
-        );
+        Self::snapshot_scan_options(
+            vortex_format,
+            Self::position_deletion_plans(strategy),
+            session_config,
+        )
+    }
+
+    /// [`Self::create_listing_options`] over the access plans in `plans`.
+    fn snapshot_scan_options(
+        vortex_format: &Arc<VortexFormat>,
+        plans: Arc<dyn VortexAccessPlanProvider>,
+        session_config: &SessionConfig,
+    ) -> SnapshotScanOptions {
+        let file_format: Arc<dyn FileFormat> =
+            Arc::new(vortex_format.with_access_plan_provider(plans));
         SnapshotScanOptions {
             listing: ListingOptions::new(file_format),
             target_partitions: session_config.target_partitions(),
@@ -10797,6 +11120,20 @@ impl CayenneTableProvider {
         Arc::new(PositionDeletionAccessPlanProvider::new(Arc::clone(
             strategy.position_cache(),
         )))
+    }
+
+    /// [`Self::position_deletion_plans`] over the vectors captured with
+    /// `captured`'s files.
+    fn scan_position_deletion_plans(
+        &self,
+        captured: Option<&CapturedSnapshotFiles>,
+    ) -> Arc<dyn VortexAccessPlanProvider> {
+        match captured {
+            Some(captured) => Arc::new(PositionDeletionAccessPlanProvider::new(Arc::new(
+                ArcSwap::new(Arc::clone(&captured.positions)),
+            ))),
+            None => Self::position_deletion_plans(&self.pk_deletion_strategy),
+        }
     }
 
     /// The URL of the directory that holds `snapshot_id`'s data files: the
@@ -12204,8 +12541,11 @@ impl CayenneTableProvider {
 
         // The files this table's writers put in its storage and no commit names
         // yet (see `super::uncommitted_files`), shared with its storage for the
-        // deletion vectors written through it.
-        let uncommitted_files: Arc<super::uncommitted_files::UncommittedFiles> = Arc::default();
+        // deletion vectors written through it, and with the provider this one
+        // replaces, whose writes may still be in flight.
+        let uncommitted_files: Arc<super::uncommitted_files::UncommittedFiles> = snapshot_dir_pins
+            .as_ref()
+            .map_or_else(Arc::default, |pins| Arc::clone(&pins.uncommitted));
         // A table whose data path is an object-store URL reads and writes through
         // its own store, under a URL of its own (see `crate::dataset_storage`).
         // A `file://` table given no store (the `cayenne_vnext` flag off) keeps the
@@ -12506,6 +12846,10 @@ impl CayenneTableProvider {
             #[cfg(test)]
             test_pre_bake_prune_publish_hook: Arc::new(ParkingMutex::new(None)),
             #[cfg(test)]
+            test_bake_input_hook: Arc::new(ParkingMutex::new(None)),
+            #[cfg(test)]
+            test_bake_files: Arc::new(ParkingMutex::new(TestBakeFiles::default())),
+            #[cfg(test)]
             test_pre_checkpoint_deletion_publish_hook: Arc::new(ParkingMutex::new(None)),
             #[cfg(test)]
             test_post_catalog_commit_hook: Arc::new(ParkingMutex::new(None)),
@@ -12563,9 +12907,12 @@ impl CayenneTableProvider {
             test_rewrite_capture_probe: Arc::new(ParkingMutex::new(None)),
             #[cfg(test)]
             test_rewrite_post_capture_hook: Arc::new(ParkingMutex::new(None)),
-            table_schema: Arc::new(ArcSwap::new(Arc::<arrow_schema::Schema>::clone(
+            table_schema: Arc::new(ArcSwap::from_pointee(LiveSchema::new(Arc::clone(
                 &table_metadata.schema,
-            ))),
+            )))),
+            data_in_object_native_location: crate::metastore_layout::is_object_native_data_path(
+                &table_metadata.path,
+            ),
             table_metadata,
             catalog,
             listing_table: Arc::new(ArcSwap::new(listing_table)),
@@ -12578,6 +12925,7 @@ impl CayenneTableProvider {
             ),
             scan_file_statistics_flights: Arc::default(),
             cached_snapshot_listing: Arc::new(ArcSwapOption::empty()),
+            bake_slot_skips: Arc::new(AtomicUsize::new(0)),
             listing_cache_epoch: Arc::new(AtomicU64::new(0)),
             table_statistics: Arc::new(RwLock::new(CachedTableStatistics {
                 optimizer_inexact: table_statistics
@@ -12713,12 +13061,14 @@ impl CayenneTableProvider {
                     .unwrap_or(u64::MAX),
             )),
             last_orphan_sweep: Arc::new(ParkingMutex::new(Instant::now())),
+            index_run_covers: Arc::new(ParkingMutex::new(HashMap::new())),
             orphan_sweep_running: Arc::new(tokio::sync::Mutex::new(())),
             inflight_staging_appends: Arc::new(ParkingMutex::new(HashMap::new())),
             staging_deletes_after_commit: Arc::new(ParkingMutex::new(HashSet::new())),
             append_admission: Arc::new(tokio::sync::RwLock::new(())),
             retired_snapshot_dirs: snapshot_dir_pins.retired,
             retired_file_timers: snapshot_dir_pins.retired_files,
+            retired_orphan_sizes: snapshot_dir_pins.retired_orphans,
             snapshot_last_listed: snapshot_dir_pins.last_listed,
             snapshot_scan_refs: snapshot_dir_pins.scan_refs,
             position_compaction_skip_streak: Arc::new(ParkingMutex::new(
@@ -12731,6 +13081,7 @@ impl CayenneTableProvider {
             current_dir_generation: Arc::new(AtomicU64::new(0)),
             last_moved_snapshot_files: Arc::new(ParkingMutex::new(None)),
             compaction_lock: Arc::new(tokio::sync::RwLock::new(())),
+            cold_merge_lock: Arc::new(tokio::sync::Mutex::new(())),
             protected_merge_claims: Arc::new(ParkingMutex::new(ProtectedMergeClaims::default())),
             post_write_compaction_state: Arc::new(AtomicU8::new(COALESCED_TASK_IDLE)),
             maintenance_closed: Arc::new(AtomicBool::new(false)),
@@ -12935,6 +13286,7 @@ impl CayenneTableProvider {
                 self.table_metadata.table_id.clone(),
                 url.prefix().clone(),
                 url.to_string(),
+                Arc::clone(&self.uncommitted_files),
             )
             .await;
             return;
@@ -12973,6 +13325,7 @@ impl CayenneTableProvider {
                 self.table_metadata.table_id.clone(),
                 &url,
                 live,
+                Arc::clone(&self.uncommitted_files),
             )
             .await;
     }
@@ -13478,9 +13831,14 @@ impl CayenneTableProvider {
                 }
             }
 
-            fn file_written(&self, file_path: &object_store::path::Path, size: u64) {
+            fn file_written(
+                &self,
+                file_path: &object_store::path::Path,
+                size: u64,
+                footer: &vortex::file::Footer,
+            ) {
                 for observer in &self.0 {
-                    observer.file_written(file_path, size);
+                    observer.file_written(file_path, size, footer);
                 }
             }
         }
@@ -13490,6 +13848,7 @@ impl CayenneTableProvider {
             fan_out,
             encode_budget,
             routing,
+            max_shards,
         } = policy;
         // A range plan routes on its key column, whatever the policy asked for.
         let routing = if range.is_some() {
@@ -13526,12 +13885,15 @@ impl CayenneTableProvider {
         // shard permits from the process-global budget before sharding the
         // encode, held until the write completes. No-op (ungated) when no budget
         // is installed (unit tests, embedders). See `write_budget`.
-        let shard_count = self.snapshot_shard_count(
-            target_partitions,
-            target_size_bytes,
-            estimated_bytes,
-            fan_out,
-        );
+        let shard_count = self
+            .snapshot_shard_count(
+                target_partitions,
+                target_size_bytes,
+                estimated_bytes,
+                fan_out,
+            )
+            .min(max_shards.unwrap_or(usize::MAX))
+            .max(1);
         // `snapshot_write_concurrency` already clamps the fan-out to
         // `target_partitions`, so there is no second clamp here — one place owns
         // the rule. Permitting for that count is what keeps a
@@ -13553,7 +13915,7 @@ impl CayenneTableProvider {
         // deadlocks the demux against the permit holders (see `write_budget`
         // module docs; spiceai/spiceai#11818).
         let encode_permit_wait_start = Instant::now();
-        let _encode_permits = match encode_budget {
+        let encode_permits = match encode_budget {
             super::delta_encoding::EncodeBudgetUse::Shared => {
                 super::write_budget::acquire_encode_permits(
                     shard_count,
@@ -13569,6 +13931,19 @@ impl CayenneTableProvider {
             "encode_permit_wait",
             encode_permit_wait_start,
         );
+        // A delta write may be granted fewer permits than shards (it takes what is
+        // free rather than wait; see `write_budget::acquire_from`), and encodes no
+        // wider than it paid for. A maintenance write waits for its permits and
+        // keeps the fan-out it sized, as it always has: its permits are clamped to
+        // the maintenance slice, not its shards.
+        let encode_shards = match write_class {
+            super::delta_encoding::WriteClass::Delta => encode_permits
+                .as_ref()
+                .map_or(shard_count, super::write_budget::EncodePermits::granted)
+                .min(shard_count)
+                .max(1),
+            super::delta_encoding::WriteClass::Maintenance => shard_count,
+        };
 
         // Construct snapshot directory URL. An append writing at its final keys
         // writes into the snapshot directory it commits to.
@@ -13623,6 +13998,9 @@ impl CayenneTableProvider {
                     config.range_bounds_estimated =
                         range.bounds_estimated && config.range_bounds.is_some();
                 }
+                // The range bounds beyond the last shard are dropped by the sink,
+                // so a narrower write keeps the ascending prefix of the split.
+                config.write_concurrency = config.write_concurrency.min(encode_shards);
                 config
             });
         let write_format = match super::delta_encoding::strategy_builder_for_level(encoding_level) {
@@ -13652,6 +14030,8 @@ impl CayenneTableProvider {
                 super::uncommitted_files::UncommittedFilesObserver {
                     files: Arc::clone(&self.uncommitted_files),
                     snapshot_id: snapshot_id.to_string(),
+                    session: write_format.session().clone(),
+                    schema: self.table_schema.load_full(),
                 },
             ));
         }
@@ -15055,12 +15435,14 @@ impl CayenneTableProvider {
             table_metadata: self.table_metadata.clone(),
             // Shared so a live schema swap is observed by every writer clone.
             table_schema: Arc::clone(&self.table_schema),
+            data_in_object_native_location: self.data_in_object_native_location,
             catalog: Arc::clone(&self.catalog),
             listing_table: Arc::clone(&self.listing_table),
             listing_fence: Arc::clone(&self.listing_fence),
             scan_file_statistics: Arc::clone(&self.scan_file_statistics),
             scan_file_statistics_flights: Arc::clone(&self.scan_file_statistics_flights),
             cached_snapshot_listing: Arc::clone(&self.cached_snapshot_listing),
+            bake_slot_skips: Arc::clone(&self.bake_slot_skips),
             listing_cache_epoch: Arc::clone(&self.listing_cache_epoch),
             table_statistics: Arc::clone(&self.table_statistics),
             table_statistics_persistence_lock: Arc::clone(&self.table_statistics_persistence_lock),
@@ -15098,6 +15480,10 @@ impl CayenneTableProvider {
             test_pre_publish_hook: Arc::clone(&self.test_pre_publish_hook),
             #[cfg(test)]
             test_pre_bake_prune_publish_hook: Arc::clone(&self.test_pre_bake_prune_publish_hook),
+            #[cfg(test)]
+            test_bake_input_hook: Arc::clone(&self.test_bake_input_hook),
+            #[cfg(test)]
+            test_bake_files: Arc::clone(&self.test_bake_files),
             #[cfg(test)]
             test_pre_checkpoint_deletion_publish_hook: Arc::clone(
                 &self.test_pre_checkpoint_deletion_publish_hook,
@@ -15238,12 +15624,14 @@ impl CayenneTableProvider {
             uncommitted_files: Arc::clone(&self.uncommitted_files),
             orphan_age_floor_ms: Arc::clone(&self.orphan_age_floor_ms),
             last_orphan_sweep: Arc::clone(&self.last_orphan_sweep),
+            index_run_covers: Arc::clone(&self.index_run_covers),
             orphan_sweep_running: Arc::clone(&self.orphan_sweep_running),
             inflight_staging_appends: Arc::clone(&self.inflight_staging_appends),
             staging_deletes_after_commit: Arc::clone(&self.staging_deletes_after_commit),
             append_admission: Arc::clone(&self.append_admission),
             retired_snapshot_dirs: Arc::clone(&self.retired_snapshot_dirs),
             retired_file_timers: Arc::clone(&self.retired_file_timers),
+            retired_orphan_sizes: Arc::clone(&self.retired_orphan_sizes),
             snapshot_last_listed: Arc::clone(&self.snapshot_last_listed),
             snapshot_scan_refs: Arc::clone(&self.snapshot_scan_refs),
             position_compaction_skip_streak: Arc::clone(&self.position_compaction_skip_streak),
@@ -15256,6 +15644,7 @@ impl CayenneTableProvider {
             // Shared so inline (write-driven) and background compaction
             // attempts on the same table coordinate, even across clones.
             compaction_lock: Arc::clone(&self.compaction_lock),
+            cold_merge_lock: Arc::clone(&self.cold_merge_lock),
             protected_merge_claims: Arc::clone(&self.protected_merge_claims),
             post_write_compaction_state: Arc::clone(&self.post_write_compaction_state),
             maintenance_closed: Arc::clone(&self.maintenance_closed),
@@ -16975,9 +17364,10 @@ impl CayenneTableProvider {
     /// a multi-threaded test worker over the default 2 MiB stack. Issue #12436 records
     /// the same budget for neighbouring tests in this family; boxing keeps this rarely
     /// taken I/O arm off the parent frame for one allocation on a background path.
-    async fn snapshot_bytes_for_merge_budget(&self, snapshot_id: &str) -> Option<u64> {
+    /// Returns the bytes and the number of files.
+    async fn snapshot_bytes_for_merge_budget(&self, snapshot_id: &str) -> Option<(u64, usize)> {
         match self.list_snapshot_files_with_sizes(snapshot_id).await {
-            Ok(files) => Some(files.iter().map(|(_, sz)| *sz).sum()),
+            Ok(files) => Some((files.iter().map(|(_, sz)| *sz).sum(), files.len())),
             Err(error) => {
                 tracing::warn!(
                     target: "cayenne::compaction",
@@ -17044,12 +17434,6 @@ impl CayenneTableProvider {
                 message: format!("Position capture: invalid snapshot URL: {err}"),
             }
         })?;
-        let options = Self::create_listing_options(
-            self.context.file_format(),
-            &self.pk_deletion_strategy,
-            state.config(),
-        );
-        let scan_schema = Self::snapshot_scan_schema(&self.table_schema(), &options);
         // Listed under the fence (see `snapshot_file_list`); a file missed here
         // only keeps its key deletes, but the listing would fill the cache entry
         // queries read.
@@ -17059,6 +17443,12 @@ impl CayenneTableProvider {
             .map_err(|err| CatalogError::InvalidOperationNoSource {
                 message: format!("Position capture: failed to list snapshot files: {err}"),
             })?;
+        let options = Self::snapshot_scan_options(
+            self.context.file_format(),
+            self.scan_position_deletion_plans(Some(&captured)),
+            state.config(),
+        );
+        let scan_schema = Self::snapshot_scan_schema(&self.table_schema(), &options);
         let listed = self
             .list_files_for_snapshot_scan(&SnapshotScanListingRequest {
                 state: &state,
@@ -23020,21 +23410,29 @@ impl CayenneTableProvider {
         &self,
         state: &dyn Session,
         inputs: &[(String, i64)],
+        subsets: Option<&HashMap<String, CapturedSnapshotFiles>>,
         target_partitions: usize,
         target_size_bytes: usize,
         estimated_bytes: Option<u64>,
     ) -> Option<OverwriteRangePlan> {
         // As `overwrite_range_plan`.
         const MAX_SAMPLE_ROWS: usize = 65_536;
-        if self.context.has_cluster_by() || self.context.sort_columns_are_authoritative() {
+        if inputs.is_empty()
+            || self.context.has_cluster_by()
+            || self.context.sort_columns_are_authoritative()
+        {
             return None;
         }
-        let shards = self.snapshot_shard_count(
-            target_partitions,
-            target_size_bytes,
-            estimated_bytes,
-            EncodeFanOut::Sized,
-        );
+        // Split for the shards the bake's write will run (see
+        // `write_budget::bake_encode_shard_cap`).
+        let shards = self
+            .snapshot_shard_count(
+                target_partitions,
+                target_size_bytes,
+                estimated_bytes,
+                EncodeFanOut::Sized,
+            )
+            .min(super::write_budget::bake_encode_shard_cap().unwrap_or(usize::MAX));
         if shards < 2 {
             return None;
         }
@@ -23045,7 +23443,7 @@ impl CayenneTableProvider {
             };
             let key_type = schema.field(index).data_type().clone();
             let sample = match self
-                .sample_snapshots_column(state, inputs, index, &key_type, MAX_SAMPLE_ROWS)
+                .sample_snapshots_column(state, inputs, subsets, index, &key_type, MAX_SAMPLE_ROWS)
                 .await
             {
                 Ok(Some(sample)) => sample,
@@ -23080,11 +23478,13 @@ impl CayenneTableProvider {
     }
 
     /// A strided sample of column `index` across the files of the `inputs`
-    /// snapshots; see [`Self::sample_plan_column`].
+    /// snapshots — only the files of an input's capture in `subsets`, when it
+    /// has one; see [`Self::sample_plan_column`].
     async fn sample_snapshots_column(
         &self,
         state: &dyn Session,
         inputs: &[(String, i64)],
+        subsets: Option<&HashMap<String, CapturedSnapshotFiles>>,
         index: usize,
         data_type: &DataType,
         max_rows: usize,
@@ -23092,10 +23492,17 @@ impl CayenneTableProvider {
         let projection = vec![index];
         let mut plans: Vec<Arc<dyn ExecutionPlan>> = Vec::with_capacity(inputs.len());
         for (snapshot_id, _) in inputs {
-            plans.push(
-                self.create_snapshot_scan_plan(state, snapshot_id, Some(&projection), &[], None)
-                    .await?,
-            );
+            let plan = match subsets.and_then(|subsets| subsets.get(snapshot_id)) {
+                Some(files) => {
+                    self.scan_bake_files(state, snapshot_id, Some(&projection), files)
+                        .await?
+                }
+                None => {
+                    self.create_snapshot_scan_plan(state, snapshot_id, Some(&projection), &[], None)
+                        .await?
+                }
+            };
+            plans.push(plan);
         }
         let plan: Arc<dyn ExecutionPlan> = if plans.len() == 1 {
             plans.remove(0)
@@ -24958,6 +25365,7 @@ impl CayenneTableProvider {
                 self.current_dir_generation.load(Ordering::Acquire),
                 self.listing_cache_epoch.load(Ordering::Acquire),
                 Arc::new(files),
+                self.pk_deletion_strategy.position_cache().load_full(),
             ),
             unpicked_rows,
         ))
@@ -25035,6 +25443,13 @@ impl CayenneTableProvider {
                     "Hard-link of compaction file unavailable; copying"
                 );
                 tokio::fs::copy(&source, &destination).await?;
+                // A hard link shares data the source already made durable; a copy
+                // is new data, so it is synced before the caller syncs the
+                // directory and publishes the snapshot that references it.
+                tokio::fs::File::open(&destination)
+                    .await?
+                    .sync_all()
+                    .await?;
             }
         }
         Ok(())
@@ -25299,8 +25714,9 @@ impl CayenneTableProvider {
         let result = self.sweep_orphan_files(floor).await;
         let outcome = match &result {
             Ok(report) if report.skipped.is_some() => None,
-            Ok(report) if report.failed > 0 => Some(MaintenanceOutcome::Failed),
-            Ok(report) if !report.deleted.is_empty() => Some(MaintenanceOutcome::Reclaimed),
+            // Retiring returns no space itself: the retirement sweep deletes the
+            // objects later and counts them under this operation.
+            Ok(report) if !report.retired.is_empty() => Some(MaintenanceOutcome::Applied),
             Ok(_) => Some(MaintenanceOutcome::NoOp),
             Err(_) => Some(MaintenanceOutcome::Failed),
         };
@@ -25315,9 +25731,9 @@ impl CayenneTableProvider {
     }
 
     /// Run the orphan sweep ([`super::orphan_sweep`]) with the age floor
-    /// `floor`: delete what a listing of the table finds that no snapshot names,
-    /// no write of this process holds, and the store dates older than the floor,
-    /// in batched requests.
+    /// `floor`: retire, in one commit, what a listing of the table finds that no
+    /// snapshot names, no write of this process holds, and the store dates older
+    /// than the floor; the retirement sweep deletes it after the retention.
     /// Nothing listed is ever adopted. The caller holds `orphan_sweep_running`.
     ///
     /// # Errors
@@ -25478,60 +25894,197 @@ impl CayenneTableProvider {
                     report.kept_young += 1;
                     continue;
                 }
-                doomed.push((meta.location.clone(), meta.size));
+                // The key the retirement record names it by: a deletion
+                // vector's is relative to the data path, beside the table's
+                // directory; every other object's is relative to the table's.
+                let retired_key = if matches!(placement(key), Placement::Deletion { .. }) {
+                    format!("{table_id}/{key}")
+                } else {
+                    key.to_string()
+                };
+                doomed.push((retired_key, meta.size));
             }
             doomed
         };
-        let sizes: HashMap<ObjectStorePath, u64> = doomed.iter().cloned().collect();
-        let outcome = crate::dataset_storage::delete_in_batches(
-            &store,
-            doomed.into_iter().map(|(location, _)| location).collect(),
-        )
-        .await;
-        report.failed = outcome.failed;
-        if outcome.failed > 0 {
+        report.retired_index_runs = self
+            .retire_unregistered_index_runs(native, &table_id, &table_prefix, &objects)
+            .await?;
+        if doomed.is_empty() {
+            return Ok(report);
+        }
+        // Retire them in one commit instead of deleting them: the retirement
+        // sweep deletes them after the retention, as it does every retired
+        // file. The commit goes through the table's fenced log, so an instance
+        // that another has taken writing over from, and whose view of the
+        // table is therefore stale, retires nothing and deletes nothing.
+        let keys: Vec<String> = doomed.iter().map(|(key, _)| key.clone()).collect();
+        let Some(retired) = native
+            .retire_orphans(&table_id, &keys)
+            .await
+            .map_err(|source| Error::Catalog { source })?
+        else {
+            report.skipped = Some("the table's retired snapshots are not settled");
+            return Ok(report);
+        };
+        if !retired.is_empty() {
+            let sizes: HashMap<&str, u64> = doomed
+                .iter()
+                .map(|(key, size)| (key.as_str(), *size))
+                .collect();
+            let mut orphans = self.retired_orphan_sizes.lock();
+            for key in &retired {
+                orphans.insert(key.clone(), sizes.get(key.as_str()).copied().unwrap_or(0));
+            }
+            drop(orphans);
+            // Their retention starts with the commit that retired them, and the
+            // retirement sweep runs once it has passed, even if the table is
+            // never written again.
+            let now = Instant::now();
+            let mut timers = self.retired_file_timers.lock();
+            for key in &retired {
+                timers.entry(key.clone()).or_insert(now);
+            }
+            drop(timers);
+            self.follow_up_retired_snapshot_dirs(crate::metastore_layout::DATA_FILE_RETENTION);
             tracing::debug!(
                 table = self.table_name(),
-                failed = outcome.failed,
-                error = ?outcome.first_error,
-                "The orphan sweep could not delete some unreferenced objects; the next sweep retries them"
+                retired = retired.len(),
+                "The orphan sweep retired objects no snapshot of the table names; the retirement sweep deletes them after the retention"
             );
         }
-        let reclaimed_bytes = outcome
-            .deleted
-            .iter()
-            .map(|location| sizes.get(location).copied().unwrap_or(0))
-            .fold(0_u64, u64::saturating_add);
-        if !outcome.deleted.is_empty() {
-            maintenance_metrics::track_reclaimed(
-                self.table_name(),
-                MaintenanceOp::OrphanFileSweep,
-                u64::try_from(outcome.deleted.len()).unwrap_or(u64::MAX),
-                reclaimed_bytes,
-                0,
-            );
-        }
-        // An object already gone is reported deleted, and reclaims nothing.
-        report.deleted = outcome
-            .deleted
-            .iter()
-            .chain(&outcome.missing)
-            .map(|location| {
-                crate::object_relative(&table_prefix, location)
-                    .unwrap_or(location.as_ref())
-                    .to_string()
-            })
-            .collect();
-        report.deleted.sort();
-
-        if !report.deleted.is_empty() {
-            tracing::debug!(
-                table = self.table_name(),
-                deleted = report.deleted.len(),
-                "The orphan sweep reclaimed objects no snapshot of the table names"
-            );
-        }
+        report.retired = retired;
         Ok(report)
+    }
+
+    /// Retire the lookup-index run files under the table's directory that no
+    /// run is registered for and that cover a data file that is gone, as the
+    /// lookup index itself does ([`super::lookup_index`]): a run's name is
+    /// derived from the files it covers, so only once one is gone can the name
+    /// never be registered again and its file be deleted. Covers the run files
+    /// no index sync reconsiders: those of a removed index, and of a table no
+    /// longer written. Returns the keys retired.
+    async fn retire_unregistered_index_runs(
+        &self,
+        native: &crate::metastore::object_native::ObjectNativeCatalog,
+        table_id: &str,
+        table_prefix: &ObjectStorePath,
+        objects: &[ObjectMeta],
+    ) -> Result<Vec<String>> {
+        let registered: HashSet<(String, String)> = self
+            .catalog
+            .list_index_runs(table_id)
+            .await?
+            .into_iter()
+            .map(|run| (run.index_key, run.run_name))
+            .collect();
+        let config = self.require_object_store()?;
+        let mut listed: HashSet<String> = HashSet::new();
+        let mut retired = Vec::new();
+        // The unregistered run files described, retired together below.
+        let mut unregistered: Vec<(&str, &str, Vec<String>, &str)> = Vec::new();
+        for meta in objects {
+            let Some(relative) = crate::object_relative(table_prefix, &meta.location) else {
+                continue;
+            };
+            let mut parts = relative.split('/');
+            let (Some(dir), Some(key), Some(name), None) =
+                (parts.next(), parts.next(), parts.next(), parts.next())
+            else {
+                continue;
+            };
+            let is_run = std::path::Path::new(name)
+                .extension()
+                .is_some_and(|extension| extension == "run");
+            if dir != super::constants::LOOKUP_INDEX_DIR_NAME || !is_run {
+                continue;
+            }
+            listed.insert(relative.to_string());
+            if registered.contains(&(key.to_string(), name.to_string())) {
+                continue;
+            }
+            let known = self
+                .index_run_covers
+                .lock()
+                .get(relative)
+                .filter(|known| known.size == meta.size && known.modified == meta.last_modified)
+                .map(|known| known.files.clone());
+            let described = if let Some(described) = known {
+                described
+            } else {
+                // A read that fails now is tried again by the next sweep.
+                let Ok(described) = super::lookup_index::describe_run_file(
+                    config.store.as_ref(),
+                    &meta.location,
+                    name,
+                )
+                .await
+                else {
+                    continue;
+                };
+                self.index_run_covers.lock().insert(
+                    relative.to_string(),
+                    IndexRunCovers {
+                        size: meta.size,
+                        modified: meta.last_modified,
+                        files: described.clone(),
+                    },
+                );
+                described
+            };
+            // A file that cannot be read as a run is left, and not read again.
+            let Some(files) = described else {
+                continue;
+            };
+            unregistered.push((key, name, files, relative));
+        }
+        if !unregistered.is_empty() {
+            let runs: Vec<crate::metastore::object_native::IndexRunFile<'_>> = unregistered
+                .iter()
+                .map(
+                    |(key, name, files, relative)| crate::metastore::object_native::IndexRunFile {
+                        index_key: key,
+                        run_name: name,
+                        files,
+                        run_key: relative,
+                    },
+                )
+                .collect();
+            let held = self.uncommitted_files.held_keys();
+            let outcome = native
+                .retire_index_runs(table_id, &runs, &held)
+                .await
+                .map_err(|source| Error::Catalog { source })?;
+            retired.extend(
+                runs.iter()
+                    .zip(outcome)
+                    .filter(|(_, retired)| *retired)
+                    .map(|(run, _)| run.run_key.to_string()),
+            );
+        }
+        self.index_run_covers
+            .lock()
+            .retain(|key, _| listed.contains(key));
+        // Every retired run file's retention runs from now if it is not
+        // running already, and the retirement sweep is scheduled to delete
+        // them: the index's own retirements included, on a table no later
+        // write reconsiders.
+        if let Some(keys) = self.catalog.retired_files(table_id).await? {
+            let pending: Vec<String> = keys
+                .into_iter()
+                .filter(|key| key.starts_with(super::constants::LOOKUP_INDEX_DIR_NAME))
+                .collect();
+            if !pending.is_empty() {
+                let now = Instant::now();
+                let mut timers = self.retired_file_timers.lock();
+                for key in pending {
+                    timers.entry(key).or_insert(now);
+                }
+                drop(timers);
+                self.follow_up_retired_snapshot_dirs(crate::metastore_layout::DATA_FILE_RETENTION);
+            }
+        }
+        retired.sort();
+        Ok(retired)
     }
 
     /// Run the orphan sweep in the background when it is due: after a commit or
@@ -27891,15 +28444,21 @@ impl CayenneTableProvider {
         // existing ranges could clobber a compaction-authored merged `[min, max]`
         // with the per-file fallback and overstate `min_sequence` (an unsafe
         // reference-in-place input for the seq-prefix bake).
-        let existing: std::collections::HashMap<String, (i64, i64, Option<String>)> = match tag {
-            ManifestSequenceTag::PreserveOrUniform { .. } => self
-                .catalog
+        //
+        // A catalog that records footer statistics with the files reads it for
+        // `Uniform` too: a file the snapshot already names keeps the statistics
+        // its writer recorded.
+        let read_existing = matches!(tag, ManifestSequenceTag::PreserveOrUniform { .. })
+            || self.records_file_statistics();
+        let existing: std::collections::HashMap<String, SnapshotFile> = if read_existing {
+            self.catalog
                 .get_snapshot_files(&table_id, snapshot_id)
                 .await?
                 .into_iter()
-                .map(|f| (f.file_path, (f.min_sequence, f.max_sequence, f.digest)))
-                .collect(),
-            ManifestSequenceTag::Uniform { .. } => std::collections::HashMap::new(),
+                .map(|f| (f.file_path.clone(), f))
+                .collect()
+        } else {
+            std::collections::HashMap::new()
         };
 
         // A per-file integrity digest is computed only when the feature is
@@ -27919,8 +28478,8 @@ impl CayenneTableProvider {
                 // bake-eligible, never wrongly referenced, never resurrecting a
                 // deleted row).
                 ManifestSequenceTag::PreserveOrUniform { min, max } => existing_entry
-                    .map_or((min, max), |(existing_min, existing_max, _)| {
-                        (*existing_min, *existing_max)
+                    .map_or((min, max), |existing| {
+                        (existing.min_sequence, existing.max_sequence)
                     }),
             };
             replacement.push(
@@ -27929,7 +28488,7 @@ impl CayenneTableProvider {
                     file_name,
                     *size,
                     (min_sequence, max_sequence),
-                    existing_entry.and_then(|(_, _, digest)| digest.clone()),
+                    existing_entry,
                 )
                 .await,
             );
@@ -27963,27 +28522,34 @@ impl CayenneTableProvider {
     }
 
     /// The manifest row of `file_name` (`size` bytes) in `snapshot_id`, tagged
-    /// with the commit-sequence range `sequences`.
+    /// with the commit-sequence range `sequences`. `existing` is the snapshot's
+    /// committed row for the file, if it names it already.
     async fn manifest_row(
         &self,
         snapshot_id: &str,
         file_name: &str,
         size: u64,
         (min_sequence, max_sequence): (i64, i64),
-        existing_digest: Option<String>,
+        existing: Option<&SnapshotFile>,
     ) -> SnapshotFile {
         let table_id = self.table_metadata.table_id.clone();
-        // Reuse the per-file footer row count when the scan path already
-        // persisted it for this exact (snapshot, file); the manifest entry is
-        // a hint until the manifest becomes the scan's file source, so a 0
-        // here is correct-but-imprecise, never wrong.
-        let row_count = self
-            .catalog
-            .get_snapshot_file_statistics(&table_id, snapshot_id, file_name)
-            .await
-            .ok()
-            .flatten()
-            .map_or(0, |stats| stats.num_rows);
+        let existing_digest = existing.and_then(|row| row.digest.clone());
+        // Any table but one whose writers record statistics reuses the count
+        // the scan path persisted for this exact (snapshot, file); the manifest
+        // entry is a hint until the manifest becomes the scan's file source, so
+        // a 0 here is correct-but-imprecise, never wrong.
+        let (row_count, recorded_statistics) = if self.records_file_statistics() {
+            self.file_statistics_to_record(file_name, existing)
+        } else {
+            let row_count = self
+                .catalog
+                .get_snapshot_file_statistics(&table_id, snapshot_id, file_name)
+                .await
+                .ok()
+                .flatten()
+                .map_or(0, |stats| stats.num_rows);
+            (row_count, None)
+        };
 
         // Reuse a digest a prior flush already recorded for this immutable
         // file (preserved even when the feature is now off, so toggling off
@@ -28021,7 +28587,36 @@ impl CayenneTableProvider {
             min_sequence,
             max_sequence,
             digest,
+            recorded_statistics,
         }
+    }
+
+    /// Whether this table's writers record each data file's footer statistics
+    /// in the commit that adds it, so its scans read those and persist none:
+    /// only a table in the object-native location reports every file it writes.
+    pub(crate) fn records_file_statistics(&self) -> bool {
+        self.data_in_object_native_location()
+    }
+
+    /// The row count and footer statistics a manifest row of `file_name`
+    /// records: its writer's if this process wrote it, else `existing`'s, so a
+    /// rebuilt manifest keeps what the file's commit recorded.
+    pub(crate) fn file_statistics_to_record(
+        &self,
+        file_name: &str,
+        existing: Option<&SnapshotFile>,
+    ) -> (i64, Option<RecordedFileStatistics>) {
+        let recorded = self
+            .records_file_statistics()
+            .then(|| self.uncommitted_files.statistics(file_name))
+            .flatten()
+            .or_else(|| existing.and_then(|row| row.recorded_statistics.clone()));
+        let rows = recorded
+            .as_ref()
+            .map(|recorded| recorded.rows)
+            .or_else(|| existing.map(|row| row.row_count))
+            .unwrap_or(0);
+        (rows, recorded)
     }
 
     /// The manifest rows of `files`, written at their final keys into
@@ -30567,20 +31162,26 @@ impl CayenneTableProvider {
         result
     }
 
-    /// Decide which durable tombstones a promotion keeps: every tombstone at or
-    /// above the lowest delete sequence that may still hide a row of one of
-    /// `cold_files`, the existing manifest the promotion carries forward (see
-    /// [`super::cold_partition`]). The files the promotion writes hold the warm
-    /// tier's live rows at the promotion's own sequence, which no existing
-    /// tombstone is newer than, so they never need one.
+    /// Decide which durable tombstones a promotion keeps: exactly those that
+    /// may still hide a row of one of `cold_files`, the existing manifest the
+    /// promotion carries forward (see [`super::cold_partition`]). The files the
+    /// promotion writes hold the warm tier's live rows at the promotion's own
+    /// sequence, which no existing tombstone is newer than, so they never need
+    /// one, and neither does any file written later.
     ///
     /// Tombstoned keys come from the DURABLE deletion vectors — the in-memory
     /// key index stores only key hashes, but the DV rows persist the
     /// `RowConverter`-encoded key bytes (Int64-PK tables persist raw
     /// big-endian `i64`). The caller runs after the mem-tier/inline
-    /// checkpoints, so the durable set is complete. A key-based vector whose
-    /// file is missing cannot be read, so its tombstones count as hiding a cold
-    /// row whenever its sequence is newer than some cold file.
+    /// checkpoints, so the durable set is complete.
+    ///
+    /// When every tombstone is readable, the decision names the kept keys
+    /// ([`ColdTombstoneRetention::kept_keys`]), so a tombstone that hides
+    /// nothing is cleared even when an older one must stay. A key-based vector
+    /// whose file is missing cannot be read, so its tombstones count as hiding
+    /// a cold row whenever its sequence is newer than some cold file, and the
+    /// decision falls back to keeping every tombstone above the lowest one that
+    /// may hide a row.
     ///
     /// # Errors
     ///
@@ -30592,8 +31193,8 @@ impl CayenneTableProvider {
         cold_files: &[crate::metadata::ColdTierFile],
     ) -> Result<ColdTombstoneRetention> {
         use super::cold_partition::{
-            decode_int64_tombstone_keys, decode_tombstone_keys, encode_int64_bloom_probes,
-            lowest_cold_relevant_tombstone_sequence,
+            cold_relevant_tombstones, decode_int64_tombstone_keys, decode_tombstone_keys,
+            encode_int64_bloom_probes,
         };
 
         let internal = |message: String| Error::Internal {
@@ -30602,6 +31203,7 @@ impl CayenneTableProvider {
         };
         let keep_none = ColdTombstoneRetention {
             retain_above: None,
+            kept_keys: None,
             tombstones: 0,
         };
 
@@ -30617,7 +31219,12 @@ impl CayenneTableProvider {
         if delete_files.is_empty() {
             return Ok(keep_none);
         }
-        let (_, deleted_row_keys, _, missing) =
+        let superseded: Vec<crate::metadata::DeleteFile> = delete_files
+            .iter()
+            .filter(|file| file.source_data_file_path.is_none())
+            .cloned()
+            .collect();
+        let (_, deleted_row_keys, reinserted_row_keys, missing) =
             super::delete::read_deletion_vectors(delete_files, self.dataset_storage.clone())
                 .await?;
         let unreadable_floor = missing
@@ -30628,7 +31235,7 @@ impl CayenneTableProvider {
         if deleted_row_keys.is_empty() {
             return Ok(ColdTombstoneRetention {
                 retain_above: unreadable_floor.map(|sequence| sequence.saturating_sub(1)),
-                tombstones: 0,
+                ..keep_none
             });
         }
 
@@ -30661,29 +31268,67 @@ impl CayenneTableProvider {
         // are already the converter row encoding the per-file blooms insert;
         // Int64 DV keys are raw BE and must be re-encoded. `None` merely
         // disables the bloom refinement (rectangle-only decision).
-        let bloom_probes: Option<Vec<Box<[u8]>>> = if self.pk_row_converter.is_some() {
-            Some(key_bytes)
+        let int64_probes: Option<Vec<Box<[u8]>>> = if self.pk_row_converter.is_some() {
+            None
         } else {
             self.build_pk_converter(&self.pk_column_indices)
                 .ok()
                 .and_then(|converter| encode_int64_bloom_probes(&converter, &decoded))
         };
+        let bloom_probes: Option<&[Box<[u8]>]> = if self.pk_row_converter.is_some() {
+            Some(&key_bytes)
+        } else {
+            int64_probes.as_deref()
+        };
 
         let tombstones: Vec<(Vec<ScalarValue>, i64)> =
             decoded.into_iter().zip(delete_sequences).collect();
-        let lowest_relevant = lowest_cold_relevant_tombstone_sequence(
+        let relevant = cold_relevant_tombstones(
             cold_files,
             &tombstones,
-            bloom_probes.as_deref(),
+            bloom_probes,
             &self.table_metadata.schema,
             &self.pk_column_indices,
         );
+        let lowest_relevant = tombstones
+            .iter()
+            .zip(&relevant)
+            .filter(|(_, relevant)| **relevant)
+            .map(|((_, sequence), _)| *sequence)
+            .min();
         let lowest_kept = [lowest_relevant, unreadable_floor]
             .into_iter()
             .flatten()
             .min();
+        let retain_above = lowest_kept.map(|sequence| sequence.saturating_sub(1));
+        // An unreadable vector's keys are unknown, so only the sequence floor
+        // can keep them.
+        let kept_keys = match (retain_above, unreadable_floor) {
+            (Some(cutoff), None) => Some(KeptKeyTombstones {
+                keys: key_bytes
+                    .into_iter()
+                    .zip(&tombstones)
+                    .zip(&relevant)
+                    .filter(|(_, relevant)| **relevant)
+                    .map(|((key, (_, delete_sequence)), _)| {
+                        let reinsert_sequence = reinserted_row_keys
+                            .get(&key)
+                            .copied()
+                            .filter(|sequence| *sequence > cutoff);
+                        KeptKeyTombstone {
+                            key,
+                            delete_sequence: *delete_sequence,
+                            reinsert_sequence,
+                        }
+                    })
+                    .collect(),
+                superseded,
+            }),
+            _ => None,
+        };
         Ok(ColdTombstoneRetention {
-            retain_above: lowest_kept.map(|sequence| sequence.saturating_sub(1)),
+            retain_above,
+            kept_keys,
             tombstones: tombstones.len(),
         })
     }
@@ -30841,6 +31486,7 @@ impl CayenneTableProvider {
             target: "cayenne::compaction",
             table = self.table_metadata.table_name.as_str(),
             tombstones = retention.tombstones,
+            kept_tombstones = ?retention.kept_keys.as_ref().map(|kept| kept.keys.len()),
             carried_files = prior_cold_len,
             retain_tombstones_above = ?retention.retain_above,
             "Decided which tombstones the datalake move keeps"
@@ -30910,10 +31556,10 @@ impl CayenneTableProvider {
         // manifest row (verbatim — their objects were never touched),
         // overwrite-clear warm + the prior cold manifest, and flip to a fresh
         // empty warm snapshot, then sync in-memory state. The same commit clears
-        // every tombstone at or below `retention.retain_above` (all of them when
-        // `None`): the warm stream applied each one to the rows it read, and none
-        // can hide a row of a carried file. The tombstones above it stay, durably
-        // and in memory, to keep hiding the superseded rows of carried files.
+        // every tombstone the retention decision does not keep: the warm stream
+        // applied each one to the rows it read, and none can hide a row of a
+        // carried file. The kept ones stay, durably and in memory, to keep hiding
+        // the superseded rows of carried files.
         let written_files = cold_files.len();
         let carried_datalake_files = prior_cold_len;
         // Newly WRITTEN bytes only (carried files cost zero object-store IO) —
@@ -30929,6 +31575,17 @@ impl CayenneTableProvider {
             let dir = self.snapshot_dir_path_for(&new_snapshot_id);
             Self::ensure_snapshot_dir_exists(&dir).await?;
         }
+        // The kept key tombstones, rewritten into delete files of the new
+        // snapshot, which the commit registers in place of every existing one.
+        // A table on a remote path keeps every tombstone above the cutoff
+        // instead: its delete files are object-store keys.
+        let rewritten_delete_files = match retention.kept_keys.as_ref() {
+            Some(kept) if !self.table_metadata.path.starts_with("s3://") => Some(
+                self.write_kept_key_tombstones(&new_snapshot_id, kept)
+                    .await?,
+            ),
+            _ => None,
+        };
         // A cold promotion has TWO visibility publication points: the metastore
         // commit (the cold manifest a scan's capture resolves) and the in-memory
         // snapshot flip (the warm snapshot id it captures). Publishing them at
@@ -30958,9 +31615,23 @@ impl CayenneTableProvider {
         // The kept tombstones, pruned from the live index before the fence so the
         // publish below only stores them. Writers are excluded (`write_lock`), so
         // the index cannot change between this read and the publish.
-        let retained_tombstones = retention
-            .retain_above
-            .map(|cutoff| self.deletion_index_retained_above(cutoff));
+        let retained_tombstones = retention.retain_above.map(|cutoff| {
+            match (
+                retention.kept_keys.as_ref(),
+                rewritten_delete_files.is_some(),
+            ) {
+                (Some(kept), true) => self.deletion_index_retained_keys(cutoff, &kept.keys),
+                _ => self.deletion_index_retained_above(cutoff),
+            }
+        });
+        let keep = match (rewritten_delete_files.as_deref(), retention.retain_above) {
+            (Some(delete_files), Some(cutoff)) => ColdTombstoneKeep::Rewritten {
+                delete_files,
+                insert_records_above: cutoff,
+            },
+            (_, Some(cutoff)) => ColdTombstoneKeep::Above(cutoff),
+            (_, None) => ColdTombstoneKeep::Nothing,
+        };
         // Demote the served exactness BEFORE publishing. The commit below clears the
         // deletion index, so `has_pending_deletions()` — the mask that has been
         // keeping a delete-staled count off the `Exact` path — goes false the moment
@@ -30972,15 +31643,31 @@ impl CayenneTableProvider {
         // resting state anyway.
         self.table_statistics.write().count_exact = false;
         {
-            let _fence = self.listing_fence.write().await;
-            self.catalog
+            let fence = self.listing_fence.write().await;
+            if let Err(error) = self
+                .catalog
                 .commit_overwrite_to_cold(
                     &self.table_metadata.table_id,
                     &new_snapshot_id,
                     &cold_files,
-                    retention.retain_above,
+                    keep,
                 )
-                .await?;
+                .await
+            {
+                drop(fence);
+                if let Some(files) = rewritten_delete_files.as_deref() {
+                    let paths: Vec<std::path::PathBuf> = files
+                        .iter()
+                        .map(|file| std::path::PathBuf::from(&file.path))
+                        .collect();
+                    super::delete::cleanup_uncommitted_delete_paths(
+                        &paths,
+                        self.dataset_storage.as_deref(),
+                    )
+                    .await;
+                }
+                return Err(error.into());
+            }
             // Cold graduation's content is the registered cold files; the overwrite
             // clear drops the warm tier's inline corpus with nothing to replace it,
             // so there are no inline rows to republish.
@@ -30996,6 +31683,12 @@ impl CayenneTableProvider {
             // snapshot. Every subsequent capture then resolves both halves with no
             // metastore read, and no capture can observe one half without the other.
             self.store_cold_manifest(&new_snapshot_id, &self.table_schema(), &cold_files);
+        }
+        // No catalog row names the delete files the rewritten ones replaced.
+        if rewritten_delete_files.is_some()
+            && let Some(kept) = retention.kept_keys
+        {
+            self.remove_dropped_deletion_vector_files(kept.superseded);
         }
 
         // Re-baseline the maintained live row count from the manifest this commit
@@ -31149,9 +31842,11 @@ impl CayenneTableProvider {
     /// cleared, durably and in memory, at or below the newest cold file's
     /// sequence.
     ///
-    /// Locks: `compaction_lock` for the whole pass, which serializes it with
-    /// promotion and warm-tier compaction (both rewrite what the retention
-    /// decision reads); no `write_lock` while reading, encoding, and uploading;
+    /// Locks: `cold_merge_lock`, then `compaction_lock` shared for the whole
+    /// pass, which serializes it with promotion (which rewrites what the
+    /// retention decision reads) and every other pass that holds the lock
+    /// exclusively, while the protected-snapshot subset merge keeps running;
+    /// no `write_lock` while reading, encoding, and uploading;
     /// `write_lock` then `listing_fence` for writing around the swap, and
     /// `write_lock` again around the tombstone clear, so a DELETE — which
     /// captures its datalake sources and scans them inside one `write_lock`
@@ -31178,7 +31873,22 @@ impl CayenneTableProvider {
         let cold_location = vc.cold_tier_location.clone().unwrap_or_default();
         let table_id = self.table_metadata.table_id.clone();
 
-        let _compaction_guard = self.compaction_lock.write().await;
+        // A merge reads and rewrites datalake files only, and can run for a
+        // minute against a remote store, so it holds `compaction_lock` shared:
+        // the protected-snapshot subset merge, which also holds it shared,
+        // keeps folding the small snapshots appends publish meanwhile, while
+        // every pass that holds it exclusively stays out. That includes cold
+        // promotion, the other writer of the datalake manifest, and the bake
+        // and current-snapshot rewrite, which prune tombstones against it.
+        //
+        // The subset merge never prunes a tombstone and never reads the
+        // datalake, and this merge never touches a warm snapshot. The one
+        // shared state is the deletion index: the subset merge rewrites from
+        // the deletion snapshot it captured, so the clear below cannot reach
+        // into a rewrite in flight, and the clear removes only tombstones at or
+        // below the newest datalake file's sequence, which hide no warm row.
+        let _cold_merge_guard = self.cold_merge_lock.lock().await;
+        let _compaction_guard = self.compaction_lock.read().await;
         if !self.maintenance_still_admitted() {
             return Ok(false);
         }
@@ -31199,19 +31909,48 @@ impl CayenneTableProvider {
             .map(|(max_sequence, (bytes, _))| (max_sequence.to_string(), *max_sequence, *bytes))
             .collect();
         // The same per-pass input budget as a protected-snapshot merge, so a tier
-        // of large generations merges a few at a time.
+        // of large generations merges a few at a time. Subset merges can run
+        // alongside this one, so it selects within what they leave and reserves
+        // its input bytes for the whole pass: the table's merges together stay
+        // within one budget, which bounds the encode memory the pool does not
+        // account.
+        let max_pass_bytes = self.protected_merge_input_budget_bytes();
+        let remaining_bytes = self
+            .protected_merge_claims
+            .lock()
+            .view()
+            .remaining_budget(max_pass_bytes);
         let ProtectedMergeSelection::Merge(selected) = select_protected_snapshot_merge_tier(
             &runs,
             COLD_MERGE_MIN_RUNS,
             COLD_MERGE_MAX_WIDTH,
             COLD_TIER_BASE_BYTES,
             COLD_TIER_GROWTH,
-            self.protected_merge_input_budget_bytes(),
+            remaining_bytes,
             None,
         ) else {
             return Ok(false);
         };
         let selected_sequences: HashSet<i64> = selected.iter().map(|(_, seq)| *seq).collect();
+        let selected_bytes = runs
+            .iter()
+            .filter(|(_, max_sequence, _)| selected_sequences.contains(max_sequence))
+            .fold(0u64, |total, (_, _, bytes)| total.saturating_add(*bytes));
+        let Some(_budget_reservation) = ProtectedMergeClaimGuard::try_reserve(
+            &self.protected_merge_claims,
+            selected_bytes,
+            max_pass_bytes,
+        ) else {
+            // A subset merge claimed budget after the view above; a later tick
+            // retries.
+            tracing::trace!(
+                target: "cayenne::compaction",
+                table = self.table_metadata.table_name.as_str(),
+                selected_bytes,
+                "Skipping datalake merge: running protected-snapshot merges hold the pass budget",
+            );
+            return Ok(false);
+        };
         let Some(output_max_sequence) = selected_sequences.iter().copied().max() else {
             return Ok(false);
         };
@@ -32407,11 +33146,52 @@ impl CayenneTableProvider {
 
     /// Exposed (hidden) for property tests that drive the seq-prefix bake directly
     /// (`mutation_property_test`); production only reaches it via
-    /// `run_compaction_trigger`.
+    /// `run_compaction_trigger`, through
+    /// [`Self::bake_seq_prefix_protected_snapshots_on_trigger`].
+    ///
+    /// An explicit bake waits for the process-wide bake slot (see
+    /// `compaction::bake_budget`) rather than skip: a caller that asks for a bake
+    /// gets one, and two callers baking different tables at once — two tests
+    /// running side by side in one process — run one after the other instead of
+    /// one of them seeing `Ok(false)`.
     #[doc(hidden)]
     pub async fn bake_seq_prefix_protected_snapshots(&self) -> Result<bool> {
+        self.bake_seq_prefix_protected_snapshots_accounted(BakeSlotWait::Wait)
+            .await
+    }
+
+    /// The compaction trigger's bake. It skips, returning `Ok(false)`, while
+    /// another table's bake holds the process-wide bake slot, so the background
+    /// pass goes on to its other work and the bake runs on a later tick.
+    ///
+    /// After [`BAKE_SLOT_SKIPS_BEFORE_WAIT`] skips in a row, or with its deletion
+    /// index over its memory ceiling, it waits for the slot instead. Skipping
+    /// alone is not fair: a table whose ticks keep landing while other tables
+    /// bake would skip for as long as they keep baking, and its deletion index —
+    /// which only a bake shrinks — would grow without bound. The slot is a
+    /// semaphore that hands a released permit to its waiters in order, so a
+    /// waiting table bakes next, ahead of any table that merely tries. Waiting
+    /// only after repeated skips keeps the common case — the slot free, or one
+    /// other bake briefly in the way — from parking a background pass, and with
+    /// it the compaction permit it holds, for a whole bake.
+    pub(crate) async fn bake_seq_prefix_protected_snapshots_on_trigger(&self) -> Result<bool> {
+        let wait = if self.deletion_index_over_memory_ceiling()
+            || self.bake_slot_skips.load(Ordering::Relaxed) >= BAKE_SLOT_SKIPS_BEFORE_WAIT
+        {
+            BakeSlotWait::Wait
+        } else {
+            BakeSlotWait::Skip
+        };
+        self.bake_seq_prefix_protected_snapshots_accounted(wait)
+            .await
+    }
+
+    async fn bake_seq_prefix_protected_snapshots_accounted(
+        &self,
+        slot: BakeSlotWait,
+    ) -> Result<bool> {
         let pass_start = std::time::Instant::now();
-        let result = self.bake_seq_prefix_protected_snapshots_tracked().await;
+        let result = self.bake_seq_prefix_protected_snapshots_tracked(slot).await;
 
         // Same accounting the size-tier merge does: count only passes that did
         // real work or attempted one and failed, so the pass count matches the
@@ -32457,7 +33237,30 @@ impl CayenneTableProvider {
         result
     }
 
-    async fn bake_seq_prefix_protected_snapshots_tracked(&self) -> Result<bool> {
+    async fn bake_seq_prefix_protected_snapshots_tracked(
+        &self,
+        slot: BakeSlotWait,
+    ) -> Result<bool> {
+        // One bake at a time in the process (see `compaction::bake_budget`).
+        let budget = super::compaction::bake_budget();
+        let _bake_permit = if slot == BakeSlotWait::Wait {
+            budget.acquire_owned().await.ok()
+        } else if let Ok(permit) = budget.try_acquire_owned() {
+            Some(permit)
+        } else {
+            let skips = self
+                .bake_slot_skips
+                .fetch_add(1, Ordering::Relaxed)
+                .saturating_add(1);
+            tracing::debug!(
+                target: "cayenne::compaction",
+                table = self.table_metadata.table_name.as_str(),
+                skips,
+                "Skipping seq-prefix bake: another table's bake is running"
+            );
+            return Ok(false);
+        };
+        self.bake_slot_skips.store(0, Ordering::Relaxed);
         // Boxed so the whole bake body lives on the heap rather than in the caller's
         // frame. This is one of the largest async fns in the crate, and its future is
         // inlined into every caller's — the compaction trigger, and the property tests
@@ -32607,6 +33410,7 @@ impl CayenneTableProvider {
         // blocked bake pays no listings.
         let max_pass_bytes = self.protected_merge_input_budget_bytes();
         let mut selected_input_bytes: u64 = 0;
+        let mut selected_input_files: usize = 0;
         // Why the prefix stopped short, for the skip log below. A budget stop is
         // expected steady state; a sizing failure is an I/O problem that must not
         // masquerade as one.
@@ -32631,28 +33435,27 @@ impl CayenneTableProvider {
                 stopped_early = Some("above_fence");
                 break;
             }
-            if let Some(budget) = max_pass_bytes {
-                // On-disk bytes, sized as the size-tier path sizes its candidates.
-                // An unknown size must NOT count as 0: the budget is a memory ceiling,
-                // and counting an unsizeable run as free would let an arbitrarily large
-                // one in and defeat the bound. End the prefix instead; the next tick
-                // retries once it can be sized.
-                let Some(candidate_bytes) =
-                    Box::pin(self.snapshot_bytes_for_merge_budget(id)).await
-                else {
-                    stopped_early = Some("sizing_failed");
-                    break;
-                };
-                let next = selected_input_bytes.saturating_add(candidate_bytes);
-                if next > budget {
-                    // Stop here. `cutoff` has only accumulated over already-selected
-                    // snapshots, so T matches the truncated set; the next tick bakes
-                    // the rest.
-                    stopped_early = Some("over_budget");
-                    break;
-                }
-                selected_input_bytes = next;
+            // On-disk bytes, sized as the size-tier path sizes its candidates.
+            // An unknown size must NOT count as 0: the budget is a memory ceiling,
+            // and counting an unsizeable run as free would let an arbitrarily large
+            // one in and defeat the bound. End the prefix instead; the next tick
+            // retries once it can be sized.
+            let Some((candidate_bytes, candidate_files)) =
+                Box::pin(self.snapshot_bytes_for_merge_budget(id)).await
+            else {
+                stopped_early = Some("sizing_failed");
+                break;
+            };
+            let next = selected_input_bytes.saturating_add(candidate_bytes);
+            if max_pass_bytes.is_some_and(|budget| next > budget) {
+                // Stop here. `cutoff` has only accumulated over already-selected
+                // snapshots, so T matches the truncated set; the next tick bakes
+                // the rest.
+                stopped_early = Some("over_budget");
+                break;
             }
+            selected_input_bytes = next;
+            selected_input_files += candidate_files;
             if files.is_empty() {
                 // Empty manifest ⟹ a CDC-published snapshot whose async manifest
                 // population has not landed yet — both compaction paths author the
@@ -32763,28 +33566,62 @@ impl CayenneTableProvider {
         let state = ctx.state();
         let pk_indices = self.pk_column_indices.clone();
 
+        // Split each input's files by whether the deletion filter below removes a
+        // row from them, and re-encode only those that it does. A file it removes
+        // no row from would come out of the rewrite row for row as it went in, so
+        // the bake links it into its output as it is: the output holds the same
+        // rows under the same threshold either way, and the prune below is the
+        // same. `None` rewrites every file.
+        let partition = Box::pin(self.bake_partition_input_files(
+            &state,
+            &selected,
+            &pk_indices,
+            &deletion_snapshot,
+        ))
+        .await;
+
         let mut plans: Vec<Arc<dyn ExecutionPlan>> = Vec::with_capacity(selected.len());
-        for (snapshot_id, threshold) in &selected {
-            let plan = self
-                .create_snapshot_scan_plan(&state, snapshot_id, None, &[], None)
-                .await?;
-            let filtered = self.apply_partial_deletion_filter(
-                plan,
-                &pk_indices,
-                *threshold,
-                &deletion_snapshot,
-            )?;
-            plans.push(filtered);
-        }
-        let merged_plan: Arc<dyn ExecutionPlan> = if plans.len() == 1 {
-            plans.remove(0)
+        if let Some(partition) = &partition {
+            for input in &partition.inputs {
+                if input.rewrite_names.is_empty() {
+                    continue;
+                }
+                let plan = self
+                    .scan_bake_files(&state, &input.snapshot_id, None, &input.rewrite)
+                    .await?;
+                plans.push(self.apply_partial_deletion_filter(
+                    plan,
+                    &pk_indices,
+                    input.threshold,
+                    &deletion_snapshot,
+                )?);
+            }
         } else {
-            UnionExec::try_new(plans)?
+            for (snapshot_id, threshold) in &selected {
+                let plan = self
+                    .create_snapshot_scan_plan(&state, snapshot_id, None, &[], None)
+                    .await?;
+                let filtered = self.apply_partial_deletion_filter(
+                    plan,
+                    &pk_indices,
+                    *threshold,
+                    &deletion_snapshot,
+                )?;
+                plans.push(filtered);
+            }
+        }
+        let merged_plan: Arc<dyn ExecutionPlan> = match plans.len() {
+            // Every file is kept: the bake writes nothing and links them all.
+            0 => Arc::new(EmptyExec::new(self.table_schema())),
+            1 => plans.remove(0),
+            _ => UnionExec::try_new(plans)?,
         };
         // Kept to read its deletion filters' counts once the stream is drained.
         let bake_plan = Arc::clone(&merged_plan);
         let bake_position_deletes = self.holds_position_deletes();
         let stream = datafusion_physical_plan::execute_stream(merged_plan, state.task_ctx())?;
+        #[cfg(test)]
+        let stream = self.gate_bake_input_for_test(stream);
 
         let new_snapshot_id = uuid::Uuid::now_v7().to_string();
         let is_s3 = self.data_in_store();
@@ -32798,28 +33635,27 @@ impl CayenneTableProvider {
         // not apply; size the parallel-encode fan-out from the selected inputs'
         // on-disk bytes exactly as the size-tier path does. `is_position_based()`
         // is false here (gated above), so `keeps_positions_serial` is false.
-        let total_input_bytes = if max_pass_bytes.is_some() {
-            // Summed by the budget-bounded selection above.
-            selected_input_bytes
-        } else {
-            let mut bytes: u64 = 0;
-            for (snapshot_id, _) in &selected {
-                bytes += match self.list_snapshot_files_with_sizes(snapshot_id).await {
-                    Ok(files) => files.iter().map(|(_, sz)| *sz).sum(),
-                    Err(_) => 0,
-                };
-            }
-            bytes
-        };
+        // The bytes it re-encodes: the selection's, or the rewritten files'.
+        let total_input_bytes = partition
+            .as_ref()
+            .map_or(selected_input_bytes, |partition| partition.rewritten_bytes);
         let (target_partitions, estimated_bytes) = subset_merge_write_shape(
             /* keeps_positions_serial */ false,
             state.config().target_partitions(),
             total_input_bytes,
         );
+        let (range_inputs, range_subsets) = partition.as_ref().map_or_else(
+            || (selected.clone(), None),
+            |partition| {
+                let (inputs, subsets) = partition.rewrite_inputs();
+                (inputs, Some(subsets))
+            },
+        );
         // Boxed for the reason `snapshot_bytes_for_merge_budget` is.
         let range_plan = Box::pin(self.bake_range_plan(
             &state,
-            &selected,
+            &range_inputs,
+            range_subsets.as_ref(),
             target_partitions,
             target_size_bytes,
             estimated_bytes,
@@ -32832,7 +33668,10 @@ impl CayenneTableProvider {
                 &new_snapshot_id,
                 target_partitions,
                 estimated_bytes,
-                super::delta_encoding::WritePolicy::MAINTENANCE,
+                super::delta_encoding::WritePolicy {
+                    max_shards: super::write_budget::bake_encode_shard_cap(),
+                    ..super::delta_encoding::WritePolicy::MAINTENANCE
+                },
                 range_plan.as_ref().map(OverwriteRangePlan::partitioning),
             )
             .await;
@@ -32855,7 +33694,17 @@ impl CayenneTableProvider {
             // Page-cache hygiene (see the size-tier compaction path): drop the
             // merged output's just-written pages while it is durable but not yet
             // query-visible, so the bake doesn't evict the hot query working set.
+            // Before the kept files are linked in: their pages are the inputs'.
             self.evict_compaction_output_pages(&new_snapshot_id).await;
+        }
+
+        if let Some(partition) = &partition
+            && let Err(error) =
+                Box::pin(self.link_bake_kept_files(&new_snapshot_id, partition)).await
+        {
+            self.cleanup_failed_compaction_snapshot(&new_snapshot_id)
+                .await;
+            return Err(error);
         }
 
         let old_ids: Vec<String> = selected.iter().map(|(id, _)| id.clone()).collect();
@@ -33002,6 +33851,11 @@ impl CayenneTableProvider {
             let reclaimed =
                 held_before_prune.saturating_sub(self.pk_deletion_snapshot().delete_len());
             self.record_reclaim_yield(&bake_plan, bake_position_deletes, reclaimed);
+            self.context.record_bake_prune(held_before_prune, reclaimed);
+        } else {
+            // The prune was withheld: the bake pruned nothing.
+            self.context
+                .record_bake_prune(self.pk_deletion_snapshot().delete_len(), 0);
         }
 
         if clean_prefix_holds {
@@ -33042,8 +33896,18 @@ impl CayenneTableProvider {
         // Page-cache hygiene for the merged-away INPUTS (Tier 1) — see the
         // size-tier path. After the swap + retire so new scans see the merged
         // output; drops the inputs' clean pages the bake just read. Best-effort.
+        // A kept file's pages are the output's, so only rewritten files go.
         if !is_s3 {
-            self.evict_compaction_input_pages(&old_ids).await;
+            match &partition {
+                Some(partition) => self.evict_bake_rewritten_input_pages(partition).await,
+                None => self.evict_compaction_input_pages(&old_ids).await,
+            }
+        }
+        #[cfg(test)]
+        {
+            self.test_bake_files.lock().last = partition
+                .as_ref()
+                .map(|partition| (partition.rewritten_files(), partition.kept_files()));
         }
 
         // The bake writes as much as any other merge, so it belongs in the same
@@ -33067,12 +33931,40 @@ impl CayenneTableProvider {
                 selected_input_bytes
             }
         };
+        // Bytes the bake wrote: the files it kept are in its output but were
+        // linked, not written.
+        let (files_rewritten, files_kept, bytes_kept) =
+            partition
+                .as_ref()
+                .map_or((selected_input_files, 0, 0), |partition| {
+                    (
+                        partition.rewritten_files(),
+                        partition.kept_files(),
+                        partition.kept_bytes,
+                    )
+                });
+        let written_bytes = merged_output_bytes.saturating_sub(bytes_kept);
         telemetry::cayenne::track_compaction_merged_bytes(
-            merged_output_bytes,
+            written_bytes,
             &[
                 telemetry::KeyValue::new("table", self.table_metadata.table_name.clone()),
                 telemetry::KeyValue::new("kind", "bake"),
             ],
+        );
+        tracing::debug!(
+            target: "cayenne::compaction",
+            table = self.table_metadata.table_name.as_str(),
+            input_snapshots = selected.len(),
+            input_files = selected_input_files,
+            input_bytes = selected_input_bytes,
+            files_rewritten,
+            bytes_rewritten = total_input_bytes,
+            files_kept,
+            bytes_kept,
+            bytes_written = written_bytes,
+            rows_written = total_rows,
+            duration_ms = compaction_start.elapsed().as_millis(),
+            "Seq-prefix bake finished"
         );
 
         // The publication is complete in BOTH the catalog and this provider's
@@ -33082,6 +33974,297 @@ impl CayenneTableProvider {
         self.schedule_orphan_dv_sweep();
 
         Ok(true)
+    }
+
+    /// Split each bake input's files by whether the bake's deletion filter removes
+    /// a row from them (see [`Self::bake_file_holds_deleted_rows`]), or `None`
+    /// when the bake must rewrite every file: no file can be kept, the table keeps
+    /// state keyed by file path that a linked file would lose (a secondary
+    /// index, position deletes), its layout requires the rewrite (cluster or
+    /// authoritative sort columns), or its data is in the object-native location,
+    /// which carries a file into a snapshot only by naming it in the manifest,
+    /// never by the link or copy that keeps a file here
+    /// ([`Self::link_or_copy_snapshot_files`]).
+    ///
+    /// Each input is split over one capture of its directory listing — what its
+    /// scan reads — so its rewritten and kept files are exactly its files. A file
+    /// whose check fails is rewritten.
+    async fn bake_partition_input_files(
+        &self,
+        state: &dyn Session,
+        selected: &[(String, i64)],
+        pk_indices: &[usize],
+        deletion_snapshot: &PkDeletionSnapshot,
+    ) -> Option<BakeFilePartition> {
+        #[cfg(test)]
+        if self.test_bake_files.lock().rewrite_all {
+            return None;
+        }
+        if self.lookup_index.is_some()
+            || self.holds_position_deletes()
+            || self.context.has_cluster_by()
+            || self.context.sort_columns_are_authoritative()
+            || self.data_in_object_native_location()
+            || pk_indices.is_empty()
+        {
+            return None;
+        }
+        #[cfg(test)]
+        let link_min_file_bytes = self
+            .test_bake_files
+            .lock()
+            .link_min_file_bytes
+            .unwrap_or(BAKE_LINK_MIN_FILE_BYTES);
+        #[cfg(not(test))]
+        let link_min_file_bytes = BAKE_LINK_MIN_FILE_BYTES;
+        let mut inputs = Vec::with_capacity(selected.len());
+        let (mut rewritten_bytes, mut kept_bytes) = (0_u64, 0_u64);
+        for (snapshot_id, threshold) in selected {
+            let captured = match self.capture_snapshot_files_under_fence(snapshot_id).await {
+                Ok(captured) => captured,
+                Err(error) => {
+                    tracing::debug!(
+                        target: "cayenne::compaction",
+                        table = self.table_name(),
+                        snapshot_id = snapshot_id.as_str(),
+                        %error,
+                        "Seq-prefix bake rewrites every file: an input could not be listed"
+                    );
+                    return None;
+                }
+            };
+            let mut rewrite: Vec<PartitionedFile> = Vec::new();
+            let (mut rewrite_names, mut keep_names) = (Vec::new(), Vec::new());
+            for file in captured.files.iter() {
+                let name = file.object_meta.location.filename()?.to_string();
+                // A small file is rewritten whatever it holds (see
+                // `BAKE_LINK_MIN_FILE_BYTES`), so it needs no check.
+                let holds = file.object_meta.size < link_min_file_bytes
+                    || match Box::pin(self.bake_file_holds_deleted_rows(
+                        state,
+                        snapshot_id,
+                        &captured,
+                        file,
+                        *threshold,
+                        pk_indices,
+                        deletion_snapshot,
+                    ))
+                    .await
+                    {
+                        Ok(holds) => holds,
+                        Err(error) => {
+                            tracing::debug!(
+                                target: "cayenne::compaction",
+                                table = self.table_name(),
+                                file = name.as_str(),
+                                %error,
+                                "Seq-prefix bake rewrites a file it could not check for deleted rows"
+                            );
+                            true
+                        }
+                    };
+                if holds {
+                    rewritten_bytes = rewritten_bytes.saturating_add(file.object_meta.size);
+                    rewrite.push(file.clone());
+                    rewrite_names.push(name);
+                } else {
+                    kept_bytes = kept_bytes.saturating_add(file.object_meta.size);
+                    keep_names.push(name);
+                }
+            }
+            inputs.push(BakeInputFiles {
+                snapshot_id: snapshot_id.clone(),
+                threshold: *threshold,
+                rewrite: captured.narrowed_to(rewrite),
+                rewrite_names,
+                keep_names,
+            });
+        }
+        let partition = BakeFilePartition {
+            inputs,
+            rewritten_bytes,
+            kept_bytes,
+        };
+        (partition.kept_files() > 0).then_some(partition)
+    }
+
+    /// Whether the bake's deletion filter for an input at `threshold` removes a
+    /// row from `file`: the same filter over the file's key columns alone, with
+    /// the rows it lets through counted against the rows the file holds.
+    #[expect(clippy::too_many_arguments)]
+    async fn bake_file_holds_deleted_rows(
+        &self,
+        state: &dyn Session,
+        snapshot_id: &str,
+        captured: &CapturedSnapshotFiles,
+        file: &PartitionedFile,
+        threshold: i64,
+        pk_indices: &[usize],
+        deletion_snapshot: &PkDeletionSnapshot,
+    ) -> DataFusionResult<bool> {
+        let one_file = captured.narrowed_to(vec![file.clone()]);
+        let projection = pk_indices.to_vec();
+        let scan = self
+            .scan_bake_files(state, snapshot_id, Some(&projection), &one_file)
+            .await?;
+        let schema = self.table_schema();
+        let scan_schema = scan.schema();
+        let pk_in_scan = pk_indices
+            .iter()
+            .map(|&index| scan_schema.index_of(schema.field(index).name()))
+            .collect::<std::result::Result<Vec<usize>, _>>()?;
+        // The rows the file holds: its footer's row count, when exact.
+        let footer_rows = self.bake_file_row_count(state, snapshot_id, file).await?;
+        let filtered =
+            self.apply_partial_deletion_filter(scan, &pk_in_scan, threshold, deletion_snapshot)?;
+        let task_ctx = state.task_ctx();
+        let surviving = count_plan_rows(filtered, Arc::clone(&task_ctx)).await?;
+        let held = match footer_rows {
+            Some(rows) => rows,
+            // Otherwise count them. A scan plan yields its rows once: a second
+            // execution of the plan the filter wraps comes back empty, so they are
+            // counted through a plan of their own.
+            None => {
+                count_plan_rows(
+                    self.scan_bake_files(state, snapshot_id, Some(&projection), &one_file)
+                        .await?,
+                    task_ctx,
+                )
+                .await?
+            }
+        };
+        Ok(surviving != held)
+    }
+
+    /// The rows `file` of `snapshot_id` holds, from its footer statistics — the
+    /// raw physical row count the `COUNT(*)` fold also trusts — or `None` when
+    /// they report no exact count.
+    ///
+    /// Read through the file-statistics cache the scan path fills, not off the
+    /// bake's key scan: that scan collects no statistics, so it reports none.
+    async fn bake_file_row_count(
+        &self,
+        state: &dyn Session,
+        snapshot_id: &str,
+        file: &PartitionedFile,
+    ) -> DataFusionResult<Option<u64>> {
+        let table_url = ListingTableUrl::parse(Self::snapshot_dir_url(
+            &self.table_metadata.path,
+            &self.table_metadata.table_id,
+            snapshot_id,
+        ))?;
+        let store = state.runtime_env().object_store(&table_url)?;
+        let statistics = self
+            .collect_scan_file_statistics(
+                state,
+                snapshot_id,
+                &store,
+                self.context.file_format().as_ref(),
+                file,
+                &self.table_schema(),
+            )
+            .await?;
+        Ok(match statistics.num_rows {
+            DFPrecision::Exact(rows) => Some(u64::try_from(rows).unwrap_or(u64::MAX)),
+            DFPrecision::Inexact(_) | DFPrecision::Absent => None,
+        })
+    }
+
+    /// A scan of `files`, a capture of some of `snapshot_id`'s files, read as
+    /// [`Self::create_snapshot_scan_plan`] reads the whole snapshot.
+    async fn scan_bake_files(
+        &self,
+        state: &dyn Session,
+        snapshot_id: &str,
+        projection: Option<&Vec<usize>>,
+        files: &CapturedSnapshotFiles,
+    ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
+        self.create_snapshot_scan_plan_with_config(
+            state,
+            snapshot_id,
+            projection,
+            &[],
+            None,
+            state.config(),
+            false,
+            None,
+            self.table_schema(),
+            false,
+            Self::SMALL_GROUP_REPARTITION_OPT_OUT_BYTES,
+            Some(files),
+            None,
+            None,
+            None,
+        )
+        .await
+    }
+
+    /// Link (or, on object storage, copy) the files a bake keeps into its output
+    /// snapshot, after the files it wrote, and confirm the output then holds
+    /// exactly both. Refuses — before linking anything — a kept file whose name
+    /// another kept or written file already has.
+    async fn link_bake_kept_files(
+        &self,
+        new_snapshot_id: &str,
+        partition: &BakeFilePartition,
+    ) -> Result<()> {
+        let written: HashSet<String> = self
+            .list_snapshot_files_with_sizes(new_snapshot_id)
+            .await?
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        let kept = partition
+            .inputs
+            .iter()
+            .flat_map(|input| input.keep_names.iter().map(String::as_str));
+        if let Some(name) = first_bake_link_collision(kept, &written) {
+            return InternalSnafu {
+                table: self.table_name().to_string(),
+                message: format!(
+                    "seq-prefix bake would link two files named '{name}' into snapshot                      {new_snapshot_id}; its output is discarded"
+                ),
+            }
+            .fail();
+        }
+        for input in &partition.inputs {
+            let names: Vec<&str> = input.keep_names.iter().map(String::as_str).collect();
+            self.link_or_copy_snapshot_files(&input.snapshot_id, new_snapshot_id, &names)
+                .await?;
+        }
+        if !self.table_metadata.path.starts_with("s3://") {
+            Self::sync_snapshot_dir(&self.snapshot_dir_path_for(new_snapshot_id))
+                .await
+                .map_err(|source| Error::Catalog { source })?;
+        }
+        let listed = self.list_snapshot_files_with_sizes(new_snapshot_id).await?;
+        let expected = written.len() + partition.kept_files();
+        ensure!(
+            listed.len() == expected,
+            InternalSnafu {
+                table: self.table_name().to_string(),
+                message: format!(
+                    "seq-prefix bake output {new_snapshot_id} holds {} files after linking,                      expected {expected}; its output is discarded",
+                    listed.len()
+                ),
+            }
+        );
+        Ok(())
+    }
+
+    /// Drop the page cache of the input files a bake rewrote. Best-effort.
+    async fn evict_bake_rewritten_input_pages(&self, partition: &BakeFilePartition) {
+        let paths: Vec<std::path::PathBuf> = partition
+            .inputs
+            .iter()
+            .flat_map(|input| {
+                let dir = self.snapshot_dir_path_for(&input.snapshot_id);
+                input.rewrite_names.iter().map(move |name| dir.join(name))
+            })
+            .collect();
+        if !paths.is_empty() {
+            super::fadvise_tier::evict_clean_files(paths).await;
+        }
     }
 
     async fn cleanup_failed_compaction_snapshot(&self, new_snapshot_id: &str) {
@@ -33770,6 +34953,29 @@ impl CayenneTableProvider {
             .maintained_aggregate_rearm_ticks
             .fetch_add(1, Ordering::AcqRel);
         if !tick.is_multiple_of(MAINTAINED_AGGREGATE_REARM_TICK_INTERVAL) {
+            return;
+        }
+
+        self.rebuild_stale_maintained_aggregates().await;
+    }
+
+    /// Rebuild a stale maintained-aggregate registry now, once, from the
+    /// table's visible rows.
+    ///
+    /// A write that the registry cannot absorb incrementally, such as a first
+    /// load published as one append, marks it stale. The checkpoint rearm
+    /// would rebuild it, but a table loaded in one append has no mem-tier
+    /// checkpoint to wait for, so the write rebuilds it itself. The rebuild
+    /// shares the rearm's failure budget and logging.
+    pub(crate) async fn rebuild_stale_maintained_aggregates(&self) {
+        if self.maintained_aggregates.is_empty() || !self.maintained_aggregates.is_stale() {
+            return;
+        }
+        if self
+            .maintained_aggregate_rebuild_failures
+            .load(Ordering::Acquire)
+            >= MAINTAINED_AGGREGATE_REBUILD_MAX_FAILURES
+        {
             return;
         }
 
@@ -35002,6 +36208,99 @@ impl CayenneTableProvider {
         }
     }
 
+    /// [`Self::deletion_index_retained_above`], keeping only the entries of
+    /// `keys` (as the delete files store them): the in-memory half of a
+    /// promotion that rewrites its kept tombstones
+    /// ([`KeptKeyTombstones`]). Falls back to the cutoff alone, which keeps a
+    /// superset, if an `Int64` key is malformed.
+    fn deletion_index_retained_keys(
+        &self,
+        cutoff: i64,
+        keys: &[KeptKeyTombstone],
+    ) -> RetainedTombstones {
+        match &self.pk_deletion_strategy {
+            PkDeletionStrategyWithCache::Int64Pk {
+                deletion_snapshot, ..
+            } => {
+                let Some(pks) = keys
+                    .iter()
+                    .map(|kept| {
+                        <[u8; 8]>::try_from(&kept.key[..])
+                            .ok()
+                            .map(i64::from_be_bytes)
+                    })
+                    .collect::<Option<HashSet<i64>>>()
+                else {
+                    return self.deletion_index_retained_above(cutoff);
+                };
+                RetainedTombstones::Int64Pk(
+                    deletion_snapshot
+                        .load()
+                        .tombstones
+                        .prune_deletes_retaining_keys(cutoff, &pks),
+                )
+            }
+            PkDeletionStrategyWithCache::RowConverterBased {
+                deletion_snapshot, ..
+            } => {
+                let keys: Vec<Box<[u8]>> = keys.iter().map(|kept| kept.key.clone()).collect();
+                RetainedTombstones::RowConverterBased(
+                    deletion_snapshot
+                        .load()
+                        .tombstones
+                        .prune_deletes_retaining_keys(cutoff, &keys),
+                )
+            }
+            PkDeletionStrategyWithCache::PositionBased { .. } => RetainedTombstones::PositionBased,
+        }
+    }
+
+    /// Write a promotion's kept key tombstones into delete files of
+    /// `snapshot_id`, one per distinct delete and re-insert sequence pair, so
+    /// reloading them rebuilds each key's newest delete and re-insert exactly.
+    /// The caller registers the returned files, or removes them if its commit
+    /// fails.
+    async fn write_kept_key_tombstones(
+        &self,
+        snapshot_id: &str,
+        kept: &KeptKeyTombstones,
+    ) -> Result<Vec<crate::metadata::DeleteFile>> {
+        let sequences = |kept: &&KeptKeyTombstone| (kept.delete_sequence, kept.reinsert_sequence);
+        let mut sorted: Vec<&KeptKeyTombstone> = kept.keys.iter().collect();
+        sorted.sort_unstable_by_key(sequences);
+        let groups: Vec<&[&KeptKeyTombstone]> = sorted
+            .chunk_by(|a, b| sequences(a) == sequences(b))
+            .collect();
+        let mut table = self.table_metadata.clone();
+        table.current_snapshot_id = snapshot_id.to_string();
+        let reinserts: Vec<Option<i64>> = groups
+            .iter()
+            .map(|group| group[0].reinsert_sequence)
+            .collect();
+        let specs = groups
+            .iter()
+            .map(|group| {
+                DeletionVectorWriteSpec::new_key_based(
+                    group.iter().map(|kept| kept.key.clone()).collect(),
+                )
+                .with_sequence_number(group[0].delete_sequence)
+            })
+            .collect();
+        let written = DeletionVectorWriter::new(&table, self.dataset_storage.as_ref())
+            .write(specs)
+            .await?;
+        // `write` returns one result per non-empty spec, in spec order, and no
+        // group is empty.
+        Ok(written
+            .into_iter()
+            .zip(reinserts)
+            .map(|(result, reinsert_sequence)| crate::metadata::DeleteFile {
+                reinsert_sequence,
+                ..result.delete_file
+            })
+            .collect())
+    }
+
     /// Publish the tombstones a datalake promotion kept, after its publish
     /// cleared the deletion index. The caller holds `listing_fence` for writing,
     /// so a scan sees the new cold manifest only together with these.
@@ -35238,6 +36537,29 @@ impl CayenneTableProvider {
         }
     }
 
+    /// `stream`, firing (and consuming) the test-only bake input hook, if one is
+    /// installed, when the stream is first polled. See
+    /// [`Self::test_bake_input_hook`].
+    #[cfg(test)]
+    fn gate_bake_input_for_test(
+        &self,
+        stream: SendableRecordBatchStream,
+    ) -> SendableRecordBatchStream {
+        use futures::StreamExt as _;
+        let Some(hook) = self.test_bake_input_hook.lock().take() else {
+            return stream;
+        };
+        let schema = stream.schema();
+        let gate = futures::stream::once(hook())
+            .filter_map(|()| futures::future::ready(None::<DataFusionResult<RecordBatch>>));
+        Box::pin(
+            datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(
+                schema,
+                gate.chain(stream),
+            ),
+        )
+    }
+
     /// Fire (and consume) the test-only hook between a checkpoint's deletion-index
     /// extension and its fenced publication, if one is installed. See
     /// [`Self::test_pre_checkpoint_deletion_publish_hook`].
@@ -35391,6 +36713,16 @@ impl CayenneTableProvider {
     #[cfg(test)]
     pub(super) async fn run_test_post_inline_publish_hook(&self) {
         let hook = self.test_post_inline_publish_hook.lock().take();
+        if let Some(hook) = hook {
+            hook().await;
+        }
+    }
+
+    /// Fire (and consume) the test-only hook [`TEST_POST_DELETION_ROWS_READ_HOOKS`]
+    /// holds for `table_id`, if one is installed.
+    #[cfg(test)]
+    async fn run_test_post_deletion_rows_read_hook(table_id: &str) {
+        let hook = TEST_POST_DELETION_ROWS_READ_HOOKS.lock().remove(table_id);
         if let Some(hook) = hook {
             hook().await;
         }
@@ -38408,6 +39740,7 @@ impl CayenneTableProvider {
     ) -> datafusion_common::Result<CapturedSnapshotFiles> {
         let dir_generation = self.current_dir_generation.load(Ordering::Acquire);
         let listing_epoch = self.listing_cache_epoch.load(Ordering::Acquire);
+        let positions = self.pk_deletion_strategy.position_cache().load_full();
         let files = if let Some(cached) = self.cached_snapshot_listing.load_full()
             && cached.snapshot_id == snapshot_id
             && cached.dir_generation == dir_generation
@@ -38423,6 +39756,7 @@ impl CayenneTableProvider {
             dir_generation,
             listing_epoch,
             files,
+            positions,
         ))
     }
 
@@ -38438,6 +39772,7 @@ impl CayenneTableProvider {
         }
         let dir_generation = self.current_dir_generation.load(Ordering::Acquire);
         let listing_epoch = self.listing_cache_epoch.load(Ordering::Acquire);
+        let positions = self.pk_deletion_strategy.position_cache().load_full();
         let ctx = self.create_session_context();
         let state = ctx.state();
         let mut captured = HashMap::with_capacity(protected.len());
@@ -38445,7 +39780,12 @@ impl CayenneTableProvider {
             let files = self.list_snapshot_dir_files(&state, snapshot_id).await?;
             captured.insert(
                 snapshot_id.clone(),
-                CapturedSnapshotFiles::new(dir_generation, listing_epoch, files),
+                CapturedSnapshotFiles::new(
+                    dir_generation,
+                    listing_epoch,
+                    files,
+                    Arc::clone(&positions),
+                ),
             );
         }
         Ok(captured)
@@ -43938,13 +45278,18 @@ impl CayenneTableProvider {
 
     /// Read the files of `delete_files`, delete-file rows just read from the catalog.
     ///
-    /// On a table with no primary key, the file of a position deletion vector is
-    /// removed once the commit that replaced or cleared its row lands, which another
-    /// provider of the same table can do between this load's catalog read and its
-    /// file reads. When a read fails and the table's rows are no longer the ones it
-    /// read, it reads again against the rows the catalog holds now: a replacing
-    /// vector holds every position of the one it replaced. A read that fails
-    /// against rows that are still current returns its error.
+    /// The file of a deletion vector is removed once the commit that replaced or
+    /// cleared its row lands, which a commit of this or another provider of the
+    /// same table can do between this load's catalog read and its file reads: on
+    /// a table with no primary key, a replacing position vector; on a datalake
+    /// table, a promotion that rewrites the key tombstones it keeps into new
+    /// vectors. When a read fails and the table's rows are no longer the ones it
+    /// read, or a key vector's file is missing and its row is no longer current,
+    /// it reads again against the rows the catalog holds now: the replacing
+    /// vectors hold every delete of the ones they replaced that can still hide a
+    /// row. A read that fails against rows that are still current returns its
+    /// error, and a key vector missing while its row is still current is returned
+    /// for the caller to reconcile.
     async fn read_deletion_vectors_of_current_rows(
         catalog: &dyn MetadataCatalog,
         table_id: &str,
@@ -43960,10 +45305,14 @@ impl CayenneTableProvider {
                 .collect();
             let result =
                 super::delete::read_deletion_vectors(delete_files, storage.map(Arc::clone)).await;
-            let error = match result {
-                Ok(read) => return Ok(read),
-                Err(error) => error,
-            };
+            if let Ok(read) = &result
+                && read.3.is_empty()
+            {
+                return result.map_err(|error| CatalogError::InvalidOperation {
+                    message: "Failed to read deletion vectors.".to_string(),
+                    source: Box::new(error),
+                });
+            }
             let current = catalog
                 .get_table_delete_files(table_id)
                 .await
@@ -43971,13 +45320,19 @@ impl CayenneTableProvider {
                     message: "Failed to load deletion vectors from catalog.".to_string(),
                     source: Box::new(e),
                 })?;
-            let rows_moved = current
+            let current_rows: HashSet<&str> = current
                 .iter()
                 .map(|file| file.delete_file_id.as_str())
-                .collect::<HashSet<_>>()
-                != read_rows.iter().map(String::as_str).collect();
+                .collect();
+            let rows_moved = match &result {
+                Ok(read) => read
+                    .3
+                    .iter()
+                    .any(|missing| !current_rows.contains(missing.delete_file_id.as_str())),
+                Err(_) => current_rows != read_rows.iter().map(String::as_str).collect(),
+            };
             if !rows_moved || reads >= MAX_READS {
-                return Err(CatalogError::InvalidOperation {
+                return result.map_err(|error| CatalogError::InvalidOperation {
                     message: "Failed to read deletion vectors.".to_string(),
                     source: Box::new(error),
                 });
@@ -44014,6 +45369,8 @@ impl CayenneTableProvider {
                 message: "Failed to load deletion vectors from catalog.".to_string(),
                 source: Box::new(e),
             })?;
+        #[cfg(test)]
+        Self::run_test_post_deletion_rows_read_hook(table_id).await;
 
         // Load insert records from catalog (only for PK-based strategies)
         let insert_records_bytes = if strategy == PkDeletionStrategy::PositionBased {
@@ -44711,9 +46068,10 @@ impl CayenneTableProvider {
             &self.table_metadata.table_id,
             snapshot_id,
         )?;
-        let mut options = Self::create_listing_options(
+        let position_plans = self.scan_position_deletion_plans(captured_files);
+        let mut options = Self::snapshot_scan_options(
             self.context.file_format(),
-            &self.pk_deletion_strategy,
+            Arc::clone(&position_plans),
             scan_config,
         );
         let scan_schema = Self::snapshot_scan_schema(&base_schema, &options);
@@ -44792,10 +46150,8 @@ impl CayenneTableProvider {
         // never resurrected.
         let mut lookup_plan_provider: Option<Arc<dyn VortexAccessPlanProvider>> = None;
         if let Some(selection) = lookup_selection {
-            let (restricted_files, provider, explain, uncovered) = selection.restrict(
-                partitioned_file_lists,
-                Self::position_deletion_plans(&self.pk_deletion_strategy),
-            );
+            let (restricted_files, provider, explain, uncovered) =
+                selection.restrict(partitioned_file_lists, Arc::clone(&position_plans));
             // Files no run covers were read in full; have them indexed.
             if uncovered {
                 self.shared_handle().request_runtime_lookup_index_build();
@@ -45001,9 +46357,7 @@ impl CayenneTableProvider {
             (None, Some(runtime)) => Arc::new(
                 self.context
                     .file_format()
-                    .with_access_plan_provider(Self::position_deletion_plans(
-                        &self.pk_deletion_strategy,
-                    ))
+                    .with_access_plan_provider(position_plans)
                     .with_runtime_access_plan_provider(runtime),
             ),
             (None, None) => Arc::clone(&options.listing.format),
@@ -45421,6 +46775,7 @@ impl CayenneTableProvider {
                             min_sequence: 0,
                             max_sequence: 0,
                             digest: None,
+                            recorded_statistics: None,
                         });
                     }
                 }
@@ -45486,7 +46841,11 @@ impl CayenneTableProvider {
                 );
                 // Same conversion `pruned_partition_list` uses for the
                 // unpartitioned case (`object_meta.into()`).
-                PartitionedFile::from(object_meta)
+                let mut partitioned = PartitionedFile::from(object_meta);
+                if let Some(recorded) = file.recorded_statistics {
+                    partitioned.extensions.insert(recorded);
+                }
+                partitioned
             })
             .collect()
     }
@@ -45505,7 +46864,10 @@ impl CayenneTableProvider {
         // footer row counts are not live-row counts, however, so pending
         // deletions separately disable LIMIT early-stop and exact aggregates.
         let collect_stats = request.options.collect_stat;
-        let has_pending_deletions = self.has_rows_hidden_from_file_statistics();
+        let has_pending_deletions = self.has_rows_hidden_from_file_statistics()
+            || request
+                .captured_files
+                .is_some_and(|captured| !captured.positions.is_empty());
         let use_stats_for_limit = collect_stats && !has_pending_deletions;
         let dir_generation = request.captured_files.map_or_else(
             || self.current_dir_generation.load(Ordering::Acquire),
@@ -45759,6 +47121,12 @@ impl CayenneTableProvider {
                 .meta_fetch_concurrency,
         );
 
+        let publishes_statistics = request.captured_files.is_none_or(|captured| {
+            Arc::ptr_eq(
+                &captured.positions,
+                &self.pk_deletion_strategy.position_cache().load(),
+            )
+        });
         let file_list: futures::stream::BoxStream<'_, DataFusionResult<PartitionedFile>> =
             if let Some(captured) = request.captured_files {
                 stream::iter(captured.files.iter().cloned().map(Ok)).boxed()
@@ -45769,7 +47137,7 @@ impl CayenneTableProvider {
         let files = file_list
             .map(|part_file| async {
                 let part_file = part_file?;
-                let statistics = if collect_stats {
+                let statistics = if collect_stats && publishes_statistics {
                     self.collect_scan_file_statistics(
                         request.state,
                         request.snapshot_id,
@@ -45779,6 +47147,20 @@ impl CayenneTableProvider {
                         &request.file_statistics_schema,
                     )
                     .await?
+                } else if collect_stats {
+                    Arc::new(
+                        request
+                            .options
+                            .listing
+                            .format
+                            .infer_stats(
+                                request.state,
+                                &store,
+                                Arc::clone(&request.file_statistics_schema),
+                                &part_file.object_meta,
+                            )
+                            .await?,
+                    )
                 } else {
                     Arc::new(Statistics::new_unknown(&request.file_statistics_schema))
                 };
@@ -45796,7 +47178,7 @@ impl CayenneTableProvider {
         #[cfg(test)]
         self.run_test_post_snapshot_list_hook().await;
         let mut current = false;
-        if collect_stats && !truncated {
+        if collect_stats && !truncated && publishes_statistics {
             let gen_after = self.current_dir_generation.load(Ordering::Acquire);
             let epoch_after = self.listing_cache_epoch.load(Ordering::Acquire);
             if gen_after == dir_generation && epoch_after == listing_epoch {
@@ -45943,13 +47325,39 @@ impl CayenneTableProvider {
         // metastore. A misjudged clock only trades a catalog read for a footer
         // read, or the reverse.
         let written_since_open = part_file.object_meta.last_modified >= self.opened_at;
-        // Schema validation and catalog reads share evolution's publication fence.
-        // Footer I/O below remains outside this mutex.
-        let persisted = if written_since_open {
-            None
-        } else {
-            let _guard = self.table_statistics_persistence_lock.lock().await;
-            if table_schema.as_ref() == self.table_schema().as_ref() {
+        // The row is read without `table_statistics_persistence_lock`, whose
+        // holders write statistics through the metastore and would make this scan
+        // wait for their commits. A row is written only while the live schema is
+        // the one it was collected under, and evolution only widens the schema, so
+        // a row read while the live schema equals `table_schema` before and after
+        // the read was collected under `table_schema` or an older, narrower one,
+        // never a newer one; it is decoded against `table_schema`. A schema that
+        // changed during the read never returns to `table_schema`, so the row is
+        // not used. Footer I/O below stays outside the lock.
+        //
+        // Recorded statistics are used only when laid out as this scan's schema:
+        // bounds decode by the scan's column types.
+        let recorded_with_files = self.records_file_statistics();
+        let restored =
+            if written_since_open || table_schema.as_ref() != self.table_schema().as_ref() {
+                None
+            } else if recorded_with_files {
+                part_file
+                    .extensions
+                    .get::<RecordedFileStatistics>()
+                    .filter(|recorded| {
+                        let live = self.table_schema.load();
+                        live.schema.as_ref() == table_schema.as_ref()
+                            && live.identity == Some(recorded.schema)
+                    })
+                    .and_then(|recorded| {
+                        crate::stats::restore_persisted_statistics(
+                            &recorded.blob,
+                            table_schema,
+                            recorded.rows,
+                        )
+                    })
+            } else {
                 self.catalog
                     .get_snapshot_file_statistics(
                         &self.table_metadata.table_id,
@@ -45959,17 +47367,19 @@ impl CayenneTableProvider {
                     .await
                     .ok()
                     .flatten()
-            } else {
-                None
-            }
-        };
-        if let Some(persisted) = persisted
-            && persisted.file_size_bytes == file_size_bytes
-            && let Some(restored) = crate::stats::restore_persisted_statistics(
-                &persisted.statistics_blob,
-                table_schema,
-                persisted.num_rows,
-            )
+                    .filter(|persisted| {
+                        table_schema.as_ref() == self.table_schema().as_ref()
+                            && persisted.file_size_bytes == file_size_bytes
+                    })
+                    .and_then(|persisted| {
+                        crate::stats::restore_persisted_statistics(
+                            &persisted.statistics_blob,
+                            table_schema,
+                            persisted.num_rows,
+                        )
+                    })
+            };
+        if let Some(restored) = restored
             // A blob written before NaN was accounted for has its float bounds
             // ignored; re-inferring from the footer restores them.
             && restored.accounts_for_nan
@@ -45983,7 +47393,18 @@ impl CayenneTableProvider {
             && crate::stats::blob_carries_per_column_byte_sizes(&restored.statistics)
         {
             self.scan_file_statistics_flights.record_persisted_hit();
-            let statistics = restored.statistics;
+            // A writer records its file's statistics with no deletion applied, so
+            // they are adjusted here as a footer read's are; a row a scan
+            // persisted was adjusted when that scan read the footer.
+            let statistics = if recorded_with_files {
+                Arc::new(adjust_file_statistics_for_deletions(
+                    request.format,
+                    &part_file.object_meta,
+                    Arc::unwrap_or_clone(restored.statistics),
+                ))
+            } else {
+                restored.statistics
+            };
             self.publish_scan_file_statistics(request, &statistics);
             return Ok(statistics);
         }
@@ -46001,11 +47422,12 @@ impl CayenneTableProvider {
                 .await?,
         );
 
-        let persist = request
-            .state
-            .config()
-            .get_extension::<ReplacedFilesScan>()
-            .is_none();
+        let persist = !recorded_with_files
+            && request
+                .state
+                .config()
+                .get_extension::<ReplacedFilesScan>()
+                .is_none();
         if persist
             && let Some(blob) =
                 crate::stats::statistics_to_persisted_blob(statistics.as_ref(), table_schema)
@@ -46069,7 +47491,7 @@ impl CayenneTableProvider {
         tokio::spawn(async move {
             let _pending = pending;
             let _guard = lock.lock().await;
-            if collected_under.as_ref() != live_schema.load_full().as_ref()
+            if collected_under.as_ref() != live_schema.load().schema.as_ref()
                 || !flights.is_current(generation)
             {
                 return;
@@ -49644,7 +51066,7 @@ impl super::compaction::CompactionRunner for CayenneTableProvider {
                         "Forcing seq-prefix bake: deletion index over memory ceiling (OOM backstop, overriding apply back-pressure)",
                     );
                 }
-                match self.bake_seq_prefix_protected_snapshots().await {
+                match self.bake_seq_prefix_protected_snapshots_on_trigger().await {
                     // Fall through to the size-tier subset pass below (same tick —
                     // both serialize on `compaction_lock`) so the consolidated output
                     // is leveled and superseded predecessors are reclaimed. Without
@@ -67745,6 +69167,7 @@ mod tests {
                 min_sequence: 0,
                 max_sequence: 0,
                 digest: None,
+                recorded_statistics: None,
             })
             .await
             .expect("seed a sentinel manifest row");
@@ -67923,6 +69346,7 @@ mod tests {
                     min_sequence: seq,
                     max_sequence: seq,
                     digest: None,
+                    recorded_statistics: None,
                 })
                 .await
                 .expect("upsert manifest row");
@@ -67989,6 +69413,7 @@ mod tests {
                     min_sequence: min_seq,
                     max_sequence: max_seq,
                     digest: None,
+                    recorded_statistics: None,
                 })
                 .await
                 .expect("upsert manifest row");
@@ -68167,6 +69592,7 @@ mod tests {
                         min_sequence: seq,
                         max_sequence: seq,
                         digest: None,
+                        recorded_statistics: None,
                     })
                     .await
                     .expect("pin manifest sequence");
@@ -69076,6 +70502,7 @@ mod tests {
                         min_sequence: seq,
                         max_sequence: seq,
                         digest: None,
+                        recorded_statistics: None,
                     })
                     .await
                     .expect("pin manifest sequence");
@@ -70184,6 +71611,7 @@ mod tests {
                         min_sequence: seq,
                         max_sequence: seq,
                         digest: None,
+                        recorded_statistics: None,
                     })
                     .await
                     .expect("re-pin manifest sequence");
@@ -70290,6 +71718,7 @@ mod tests {
                     min_sequence: 5, // <= T=20: the write-range trap
                     max_sequence: 5,
                     digest: None,
+                    recorded_statistics: None,
                 })
                 .await
                 .expect("pin low write-range");
@@ -70866,6 +72295,7 @@ mod tests {
             min_sequence: 1,
             max_sequence: 1,
             digest: None,
+            recorded_statistics: None,
         };
         let all_rows = vec![
             // current snapshot owns one file...
@@ -70915,6 +72345,7 @@ mod tests {
             min_sequence: 1,
             max_sequence: 1,
             digest: None,
+            recorded_statistics: None,
         };
         for row in [
             mk("snapA", "a0.vortex"),
@@ -73114,6 +74545,64 @@ mod tests {
             collect_id_count_sum(&served),
             vec![(1, 1, 10), (2, 1, 20)],
             "staged feed must populate count(*)=1 and sum(value)=value per key"
+        );
+    }
+
+    /// A first load into an empty table publishes as one append without feeding
+    /// the maintained aggregates, which marks them stale. The load rebuilds them
+    /// before it returns, so the registry serves the loaded rows as soon as the
+    /// write is visible, with no later write or checkpoint to rearm it. A CDC
+    /// initial snapshot loads an empty acceleration this way.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_first_load_leaves_maintained_aggregates_serving_its_rows() {
+        let ctx = SessionContext::new();
+        let (provider, _catalog, _tmp) = create_cdc_upsert_table_with_maintained_aggregates(
+            "ma_first_load",
+            ctx.runtime_env(),
+            vec![id_count_sum_spec()],
+        )
+        .await;
+        let schema = Arc::clone(&provider.table_metadata.schema);
+        assert!(
+            provider.takes_first_load() && provider.holds_no_rows().await,
+            "precondition: the append is taken as a first load"
+        );
+
+        let input = MemorySourceConfig::try_new_exec(
+            &[vec![id_value_batch(
+                Arc::clone(&schema),
+                &[1, 2, 3],
+                &[10, 20, 30],
+            )]],
+            Arc::clone(&schema),
+            None,
+        )
+        .expect("memory exec created");
+        let insert = provider
+            .insert_into(&ctx.state(), input, InsertOp::Append)
+            .await
+            .expect("insert plan created");
+        collect(insert, ctx.task_ctx())
+            .await
+            .expect("first load publishes");
+
+        assert_eq!(
+            collect_id_value_pairs(&ctx, &provider, "ma_first_load").await,
+            vec![(1, 10), (2, 20), (3, 30)],
+            "precondition: the table holds the loaded rows"
+        );
+        // No polling: the load returned only after the rebuild installed.
+        let epoch = provider
+            .maintained_aggregate_epoch
+            .load(std::sync::atomic::Ordering::Acquire);
+        let served = provider
+            .maintained_aggregates
+            .batch_for_aggregate(&build_id_count_sum_aggregate_exec(), epoch)
+            .expect("maintained serve must not error")
+            .expect("the registry serves the first load as soon as it returns");
+        assert_eq!(
+            collect_id_count_sum(&served),
+            vec![(1, 1, 10), (2, 1, 20), (3, 1, 30)],
         );
     }
 
@@ -89011,6 +90500,12 @@ mod tests {
 
     mod auto_deletion_mode;
 
+    mod bake_isolation;
+
+    mod bake_partial;
+
+    mod datalake_tombstone_rewrite;
+
     mod first_load_pk_filter;
 
     /// A snapshot reader reclaims the directories a reload leaves unreferenced
@@ -89622,7 +91117,9 @@ mod tests {
     }
 
     mod layered_upsert_state;
+    mod object_native_index_run_reload;
     mod object_native_scan_consistency;
     mod repeated_keys;
+    mod scan_deletes_across_compaction;
     mod update_visibility;
 }
