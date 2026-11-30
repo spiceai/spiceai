@@ -20,16 +20,23 @@
 # the protected branch, with that branch's copy of the workflow. Merge-queue
 # runs analyze code that has not been accepted yet.
 #
-# Results match on `ruleId` plus `partialFingerprints.primaryLocationLineHash`,
-# the key code scanning itself tracks alerts by. The hash covers the flagged
-# line's content and its neighbours, not its number, so moved code still
-# matches. A blocking result with no hash cannot be matched and counts as new.
+# Results match on `ruleId`, `partialFingerprints.primaryLocationLineHash` and
+# the file of the primary location: its `uriBaseId` and its `uri`, normalized
+# the same way on both sides (see normalize_uri). The hash covers the flagged
+# line's content and its neighbours, not its number or its file, so code moved
+# within a file still matches, while identical code in two files hashes the
+# same. The file is part of the key so that a copy of flagged code into another
+# file is new, as code scanning also reports it: it tracks the same code at
+# another path as a separate alert. A file moved with an existing result is
+# therefore new too; the report names the baseline path that has the same rule
+# and hash, so a move can be told from a copy. A blocking result with no hash
+# cannot be matched and counts as new.
 #
 # Every way the comparison can fail to happen fails the gate: no baseline run
 # within the walk, an expired or unreadable artifact, a SARIF that does not
-# parse, a result whose rule the SARIF does not define, a batch analysis whose
-# extraction was incomplete. A batch that was not compared is not a batch that
-# passed.
+# parse, a result whose rule the SARIF does not define, a result with no
+# primary location URI, a batch analysis whose extraction was incomplete. A
+# batch that was not compared is not a batch that passed.
 #
 # An incomplete extraction still reports success: when rust-analyzer cannot
 # load the workspace, macro expansion is skipped and most results silently
@@ -93,6 +100,7 @@ import io
 import json
 import math
 import os
+import posixpath
 import re
 import sys
 import time
@@ -109,6 +117,8 @@ ANALYZE_JOB = "analyze"
 DEFAULT_ARTIFACT = "codeql-sarif-rust"
 DEFAULT_MAX_ANCESTORS = 50
 HIGH_SECURITY_SEVERITY = 7.0
+# How many baseline paths a report names for a result found in another file.
+MAX_PATHS_NAMED = 5
 
 # CodeQL's Rust extraction telemetry, reported in each run's metricResults.
 EXTRACTION_METRIC_RULE = "rust/telemetry/extraction-information"
@@ -157,12 +167,18 @@ class SarifResult:
     level: str
     security_severity: float | None
     uri: str
+    uri_base_id: str | None
     line: int | None
     message: str
 
     @property
-    def key(self) -> tuple[str, str | None]:
-        return (self.rule_id, self.fingerprint)
+    def file(self) -> tuple[str | None, str]:
+        """The primary location's file, as matching compares it."""
+        return (self.uri_base_id, normalize_uri(self.uri))
+
+    @property
+    def key(self) -> tuple[str, str | None, str | None, str]:
+        return (self.rule_id, self.fingerprint, *self.file)
 
     @property
     def blocking(self) -> bool:
@@ -265,17 +281,39 @@ def _security_severity(rule: dict | None, rule_id: str) -> float | None:
     return value
 
 
-def _location(result: dict) -> tuple[str, int | None]:
+def normalize_uri(uri: str) -> str:
+    """One spelling of a SARIF artifact URI, so that both sides of a comparison name a file alike.
+
+    A `file://` URI becomes its path, kept behind `//host` when it names a host
+    other than localhost. The path is percent-decoded, `\\` read as `/`, and
+    `.` segments, `..` segments and repeated slashes collapsed.
+    """
+    host, text = "", uri
+    if text[:7].lower() == "file://":
+        authority, _, path = text[7:].partition("/")
+        if authority.lower() not in ("", "localhost"):
+            host = "//" + authority.lower()
+        text = "/" + path
+    return host + posixpath.normpath(urllib.parse.unquote(text).replace("\\", "/"))
+
+
+def _location(result: dict, rule_id: str, label: str) -> tuple[str, str | None, int | None]:
+    """The primary location's URI, URI base id and start line."""
     locations = result.get("locations")
-    if not isinstance(locations, list) or not locations or not isinstance(locations[0], dict):
-        return "<no location>", None
-    physical = locations[0].get("physicalLocation")
-    if not isinstance(physical, dict):
-        return "<no location>", None
+    first = locations[0] if isinstance(locations, list) and locations and isinstance(locations[0], dict) else {}
+    physical = first.get("physicalLocation") if isinstance(first.get("physicalLocation"), dict) else {}
     artifact = physical.get("artifactLocation") if isinstance(physical.get("artifactLocation"), dict) else {}
+    uri, base_id = artifact.get("uri"), artifact.get("uriBaseId")
+    # The file is part of the matching key, so a result without one could
+    # match nothing reliably. CodeQL writes a URI on every result.
+    if not isinstance(uri, str) or not uri.strip() or not (base_id is None or isinstance(base_id, str)):
+        raise GateError(
+            f"A result of rule '{one_line(rule_id)}' in the {label} SARIF has no usable primary location URI, "
+            "so it cannot be matched with the other analysis and the gate fails closed."
+        )
     region = physical.get("region") if isinstance(physical.get("region"), dict) else {}
     line = region.get("startLine")
-    return str(artifact.get("uri", "<no location>")), line if isinstance(line, int) else None
+    return uri, base_id, line if isinstance(line, int) else None
 
 
 def _macro_resolution(run: dict) -> float | None:
@@ -330,7 +368,7 @@ def parse_sarif(document: object, label: str) -> Sarif:
             fingerprints = result.get("partialFingerprints")
             fingerprint = fingerprints.get("primaryLocationLineHash") if isinstance(fingerprints, dict) else None
             message = result.get("message") if isinstance(result.get("message"), dict) else {}
-            uri, line = _location(result)
+            uri, uri_base_id, line = _location(result, rule_id, label)
             results.append(
                 SarifResult(
                     rule_id=rule_id,
@@ -338,6 +376,7 @@ def parse_sarif(document: object, label: str) -> Sarif:
                     level=_level(result, rule),
                     security_severity=_security_severity(rule, rule_id),
                     uri=uri,
+                    uri_base_id=uri_base_id,
                     line=line,
                     message=str(message.get("text", "")),
                 )
@@ -404,13 +443,26 @@ def sarif_from_archive(data: bytes, label: str) -> Sarif:
 
 
 def new_blocking_results(head: Sarif, base: Sarif) -> list[SarifResult]:
-    """Blocking results of `head` whose rule and fingerprint no result of `base` has."""
+    """Blocking results of `head` whose rule, fingerprint and file no result of `base` has."""
     known = {result.key for result in base.results if result.fingerprint is not None}
     return [
         result
         for result in head.results
         if result.blocking and (result.fingerprint is None or result.key not in known)
     ]
+
+
+def same_hash_elsewhere(result: SarifResult, base: Sarif) -> list[str]:
+    """The baseline URIs of results with this result's rule and fingerprint in another file."""
+    if result.fingerprint is None:
+        return []
+    return sorted(
+        {
+            other.uri
+            for other in base.results
+            if other.rule_id == result.rule_id and other.fingerprint == result.fingerprint and other.file != result.file
+        }
+    )
 
 
 class GitHub:
@@ -822,6 +874,21 @@ def describe(result: SarifResult) -> str:
     return one_line(f"{result.rule_id} at {where} (level {result.level}{severity}): {result.message}")
 
 
+def elsewhere_note(result: SarifResult, base: Sarif) -> str | None:
+    """For a new result whose rule and fingerprint the baseline has in another file, where that is."""
+    paths = same_hash_elsewhere(result, base)
+    if not paths:
+        return None
+    named = ", ".join(paths[:MAX_PATHS_NAMED])
+    more = f" and {len(paths) - MAX_PATHS_NAMED} more" if len(paths) > MAX_PATHS_NAMED else ""
+    # The note starts with fixed text, so the runner reads no command in it.
+    return one_line(
+        f"same rule and line hash in the baseline at {named}{more}. If this batch only moved that file, a "
+        "repository admin can merge the pull request with a bypass; if it copied the code, fix the copy.",
+        limit=1000,
+    )
+
+
 def report(new: list[SarifResult], head: Sarif, base: Sarif, baseline: str, out) -> None:
     blocking_head = sum(result.blocking for result in head.results)
     print(
@@ -847,16 +914,23 @@ def report(new: list[SarifResult], head: Sarif, base: Sarif, baseline: str, out)
     )
     for result in new:
         print(f"  - {describe(result)}", file=out)
+        note = elsewhere_note(result, base)
+        if note:
+            print(f"    {note}", file=out)
 
 
-def write_summary(path: str | None, new: list[SarifResult], baseline: str, notes: list[str]) -> None:
+def write_summary(path: str | None, new: list[SarifResult], base: Sarif, baseline: str, notes: list[str]) -> None:
     if not path:
         return
     lines = ["## CodeQL merge-queue gate", "", f"Baseline: {baseline}", ""]
     lines += [f"- {note}" for note in notes]
     if new:
         lines += ["", f"**{len(new)} new result(s) at the merge-protection thresholds:**", ""]
-        lines += [f"- `{describe(result).replace('`', chr(39))}`" for result in new]
+        for result in new:
+            lines.append(f"- `{describe(result).replace('`', chr(39))}`")
+            note = elsewhere_note(result, base)
+            if note:
+                lines.append(f"  - `{note.replace('`', chr(39))}`")
     else:
         lines += ["", "No new results at the merge-protection thresholds."]
     with open(path, "a", encoding="utf-8") as handle:
@@ -955,7 +1029,7 @@ def run_gate(
 
     new = new_blocking_results(head, base)
     report(new, head, base, baseline, out)
-    write_summary(summary_path, new, baseline, notes)
+    write_summary(summary_path, new, base, baseline, notes)
     return EXIT_BLOCKED if workflow_changed or new else EXIT_PASS
 
 

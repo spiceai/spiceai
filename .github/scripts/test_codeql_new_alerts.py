@@ -20,6 +20,10 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 SCRIPT = Path(__file__).with_name("codeql_new_alerts.py")
+MOVE_NOTE = (
+    "If this batch only moved that file, a repository admin can merge the pull request with a bypass; "
+    "if it copied the code, fix the copy."
+)
 _spec = importlib.util.spec_from_file_location("codeql_new_alerts", SCRIPT)
 gate = importlib.util.module_from_spec(_spec)
 sys.modules["codeql_new_alerts"] = gate
@@ -48,16 +52,24 @@ WARNING, ERROR, HIGH, MEDIUM, CRITICAL = range(len(RULES))
 
 
 def result(
-    rule_index, fingerprint="aaaa:1", uri="crates/runtime/src/lib.rs", line=10, message="flagged", rule_id=None, **extra
+    rule_index,
+    fingerprint="aaaa:1",
+    uri="crates/runtime/src/lib.rs",
+    line=10,
+    message="flagged",
+    rule_id=None,
+    uri_base_id="%SRCROOT%",
+    **extra,
 ):
     rule_id = rule_id or RULES[rule_index]["id"]
+    artifact = {"uri": uri, "index": 0}
+    if uri_base_id is not None:
+        artifact["uriBaseId"] = uri_base_id
     entry = {
         "ruleId": rule_id,
         "rule": {"id": rule_id, "index": rule_index, "toolComponent": {"index": 0}},
         "message": {"text": message},
-        "locations": [
-            {"physicalLocation": {"artifactLocation": {"uri": uri}, "region": {"startLine": line}}}
-        ],
+        "locations": [{"physicalLocation": {"artifactLocation": artifact, "region": {"startLine": line}}}],
     }
     if fingerprint is not None:
         entry["partialFingerprints"] = {
@@ -189,6 +201,52 @@ class CompareCommandTest(unittest.TestCase):
         self.assertEqual(code, gate.EXIT_UNDECIDED)
         self.assertIn("does not report 'Percentage of macro calls with call target'", out)
 
+    def test_snippet_copied_into_a_new_file_fails(self):
+        # Identical code hashes the same in any file, so only the file tells
+        # the copy from the original.
+        original = result(ERROR, "same:1", uri="crates/a/src/lib.rs", line=10)
+        copy = result(ERROR, "same:1", uri="crates/b/src/copy.rs", line=7)
+        code, out = self.compare(sarif(original, copy), sarif(original))
+        self.assertEqual(code, gate.EXIT_BLOCKED, out)
+        self.assertIn("1 new result(s)", out)
+        lines = out.splitlines()
+        bullet = lines.index("  - rust/error-level at crates/b/src/copy.rs:7 (level error): flagged")
+        self.assertEqual(
+            lines[bullet + 1], f"    same rule and line hash in the baseline at crates/a/src/lib.rs. {MOVE_NOTE}"
+        )
+
+    def test_moved_file_with_an_existing_result_fails_and_names_the_old_path(self):
+        base = sarif(result(ERROR, "same:1", uri="crates/old/src/lib.rs", line=10))
+        head = sarif(result(ERROR, "same:1", uri="crates/new/src/lib.rs", line=10))
+        code, out = self.compare(head, base)
+        self.assertEqual(code, gate.EXIT_BLOCKED, out)
+        lines = out.splitlines()
+        bullet = lines.index("  - rust/error-level at crates/new/src/lib.rs:10 (level error): flagged")
+        self.assertEqual(
+            lines[bullet + 1], f"    same rule and line hash in the baseline at crates/old/src/lib.rs. {MOVE_NOTE}"
+        )
+        self.assertEqual(len(lines), bullet + 2)
+
+    def test_new_code_gets_no_baseline_path(self):
+        code, out = self.compare(sarif(result(ERROR, "new0:1")), sarif(result(ERROR, "kept:1", uri="crates/x.rs")))
+        self.assertEqual(code, gate.EXIT_BLOCKED, out)
+        self.assertNotIn("same rule and line hash", out)
+        self.assertTrue(out.splitlines()[-1].startswith("  - rust/error-level at crates/runtime/src/lib.rs:10"))
+
+    def test_result_without_a_primary_location_uri_fails_closed_on_either_side(self):
+        located = result(ERROR, "same:1")
+        unlocated = result(ERROR, "same:1")
+        del unlocated["locations"][0]["physicalLocation"]["artifactLocation"]["uri"]
+        for side, head, base in (("batch", unlocated, located), ("baseline", located, unlocated)):
+            with self.subTest(side=side):
+                code, out = self.compare(sarif(head), sarif(base))
+                self.assertEqual(code, gate.EXIT_UNDECIDED, out)
+                self.assertIn(
+                    f"::error::A result of rule 'rust/error-level' in the {side} SARIF has no usable primary "
+                    "location URI, so it cannot be matched with the other analysis and the gate fails closed.",
+                    out,
+                )
+
     def test_result_whose_rule_is_not_defined_fails_closed(self):
         head = sarif(result(ERROR, "new0:1"), rules=RULES[:1])
         code, out = self.compare(head, sarif())
@@ -236,6 +294,150 @@ class ClassificationTest(unittest.TestCase):
     def test_moved_fingerprint_is_new(self):
         new = self.new(sarif(result(ERROR, "bbbb:1")), sarif(result(ERROR, "aaaa:1")))
         self.assertEqual([r.fingerprint for r in new], ["bbbb:1"])
+
+    def test_unchanged_result_matches(self):
+        base = sarif(result(ERROR, "same:1", uri="crates/a/src/lib.rs", line=10))
+        head = sarif(result(ERROR, "same:1", uri="crates/a/src/lib.rs", line=31))
+        self.assertEqual(self.new(head, base), [])
+
+    def test_same_fingerprint_in_another_file_is_new(self):
+        base = sarif(result(ERROR, "same:1", uri="crates/a/src/lib.rs"))
+        moved = sarif(result(ERROR, "same:1", uri="crates/b/src/lib.rs"))
+        copied = sarif(result(ERROR, "same:1", uri="crates/a/src/lib.rs"), result(ERROR, "same:1", uri="crates/c/src/x.rs"))
+        self.assertEqual([r.uri for r in self.new(moved, base)], ["crates/b/src/lib.rs"])
+        self.assertEqual([r.uri for r in self.new(copied, base)], ["crates/c/src/x.rs"])
+
+    def test_spellings_of_one_file_match(self):
+        cases = [
+            ("crates/runtime/src/lib.rs", "./crates/runtime/src/lib.rs", "%SRCROOT%"),
+            ("crates/runtime/src/lib.rs", "crates//runtime/./src/lib.rs", "%SRCROOT%"),
+            ("crates/runtime/src/lib.rs", "crates/runtime/tests/../src/lib.rs", "%SRCROOT%"),
+            ("crates/runtime/src/lib.rs", "crates/runtime/src/%6Cib.rs", "%SRCROOT%"),
+            ("crates/my crate/src/lib.rs", "crates/my%20crate/src/lib.rs", "%SRCROOT%"),
+            ("/work/repo/crates/a.rs", "file:///work/repo/crates/a.rs", None),
+            ("/work/repo/crates/a.rs", "file://localhost/work/repo/crates/a.rs", None),
+            ("file:///work/repo/crates/a.rs", "FILE:///work/repo/./crates/a%2Ers", None),
+        ]
+        for one, other, base_id in cases:
+            # Both directions: the batch side and the baseline side are normalized alike.
+            for head_uri, base_uri in ((one, other), (other, one)):
+                with self.subTest(head=head_uri, base=base_uri):
+                    head = sarif(result(ERROR, "same:1", uri=head_uri, uri_base_id=base_id))
+                    base = sarif(result(ERROR, "same:1", uri=base_uri, uri_base_id=base_id))
+                    self.assertEqual(self.new(head, base), [])
+
+    def test_different_files_do_not_match(self):
+        cases = [
+            ("crates/a/src/lib.rs", "crates/b/src/lib.rs", "%SRCROOT%", "%SRCROOT%"),
+            ("crates/a/src/lib.rs", "crates/a/src/Lib.rs", "%SRCROOT%", "%SRCROOT%"),
+            ("/work/repo/crates/a.rs", "file://buildhost/work/repo/crates/a.rs", None, None),
+            ("crates/a/src/lib.rs", "crates/a/src/lib.rs", "%SRCROOT%", None),
+            ("crates/a/src/lib.rs", "crates/a/src/lib.rs", "%SRCROOT%", "OTHERROOT"),
+        ]
+        for head_uri, base_uri, head_base_id, base_base_id in cases:
+            with self.subTest(head=(head_base_id, head_uri), base=(base_base_id, base_uri)):
+                head = sarif(result(ERROR, "same:1", uri=head_uri, uri_base_id=head_base_id))
+                base = sarif(result(ERROR, "same:1", uri=base_uri, uri_base_id=base_base_id))
+                self.assertEqual([r.uri for r in self.new(head, base)], [head_uri])
+
+    def test_normalized_uri_spellings(self):
+        self.assertEqual(
+            [
+                gate.normalize_uri(uri)
+                for uri in (
+                    "./crates/a.rs",
+                    "crates//b/../a.rs",
+                    "crates/%61.rs",
+                    "file:///work/a.rs",
+                    "file://LocalHost/work/a.rs",
+                    "file://BuildHost/work/./a.rs",
+                    "crates\\win\\a.rs",
+                )
+            ],
+            [
+                "crates/a.rs",
+                "crates/a.rs",
+                "crates/a.rs",
+                "/work/a.rs",
+                "/work/a.rs",
+                "//buildhost/work/a.rs",
+                "crates/win/a.rs",
+            ],
+        )
+
+    def test_result_without_a_primary_location_uri_fails_closed(self):
+        def without(rule_index, mutate):
+            entry = result(rule_index, "same:1")
+            mutate(entry)
+            return entry
+
+        def artifact(entry):
+            return entry["locations"][0]["physicalLocation"]["artifactLocation"]
+
+        variants = {
+            "no locations": lambda e: e.pop("locations"),
+            "empty locations": lambda e: e.update(locations=[]),
+            "no physical location": lambda e: e["locations"][0].pop("physicalLocation"),
+            "no artifact location": lambda e: e["locations"][0]["physicalLocation"].pop("artifactLocation"),
+            "no uri": lambda e: artifact(e).pop("uri"),
+            "empty uri": lambda e: artifact(e).update(uri=""),
+            "blank uri": lambda e: artifact(e).update(uri="  "),
+            "uri that is not a string": lambda e: artifact(e).update(uri=7),
+            "uri base id that is not a string": lambda e: artifact(e).update(uriBaseId=1),
+        }
+        for rule_index in (ERROR, WARNING):
+            for name, mutate in variants.items():
+                with self.subTest(rule=RULES[rule_index]["id"], variant=name):
+                    with self.assertRaisesRegex(
+                        gate.GateError,
+                        f"^A result of rule '{RULES[rule_index]['id']}' in the batch SARIF has no usable primary location URI",
+                    ):
+                        self.parse(sarif(without(rule_index, mutate)))
+
+    def test_note_names_the_baseline_paths_with_the_same_rule_and_hash(self):
+        base = self.parse(
+            sarif(
+                *[result(ERROR, "same:1", uri=f"crates/c{i}/src/lib.rs") for i in range(7)],
+                result(HIGH, "same:1", uri="crates/other-rule.rs"),
+                result(ERROR, "other:1", uri="crates/other-hash.rs"),
+            )
+        )
+        head = self.parse(sarif(result(ERROR, "same:1", uri="crates/new.rs")))
+        [new] = gate.new_blocking_results(head, base)
+        self.assertEqual(
+            gate.elsewhere_note(new, base),
+            "same rule and line hash in the baseline at crates/c0/src/lib.rs, crates/c1/src/lib.rs, "
+            f"crates/c2/src/lib.rs, crates/c3/src/lib.rs, crates/c4/src/lib.rs and 2 more. {MOVE_NOTE}",
+        )
+        self.assertIsNone(gate.elsewhere_note(head.results[0], self.parse(sarif(result(HIGH, "same:1")))))
+
+    def test_baseline_path_cannot_start_a_workflow_command(self):
+        base = self.parse(sarif(result(ERROR, "same:1", uri="crates/a.rs\n::add-mask::secret ##[error]spoofed")))
+        head = self.parse(sarif(result(ERROR, "same:1", uri="crates/b.rs")))
+        out = io.StringIO()
+        gate.report(gate.new_blocking_results(head, base), head, base, "base", out)
+        lines = out.getvalue().splitlines()
+        self.assertEqual([line for line in lines if line.lstrip().startswith("::")], [lines[1]])
+        self.assertEqual(
+            lines[3],
+            "    same rule and line hash in the baseline at crates/a.rs ::add-mask::secret ## [error]spoofed. "
+            + MOVE_NOTE,
+        )
+
+    def test_step_summary_names_the_baseline_path(self):
+        base = self.parse(sarif(result(ERROR, "same:1", uri="crates/old`s.rs")))
+        head = self.parse(sarif(result(ERROR, "same:1", uri="crates/new.rs")))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "summary.md"
+            gate.write_summary(str(path), gate.new_blocking_results(head, base), base, "base", [])
+            summary = path.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(
+            summary[-2:],
+            [
+                "- `rust/error-level at crates/new.rs:10 (level error): flagged`",
+                f"  - `same rule and line hash in the baseline at crates/old's.rs. {MOVE_NOTE}`",
+            ],
+        )
 
     def test_same_fingerprint_under_another_rule_is_new(self):
         new = self.new(sarif(result(HIGH, "aaaa:1")), sarif(result(ERROR, "aaaa:1")))
