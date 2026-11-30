@@ -176,9 +176,11 @@ wait_ready() {
     if [[ -n "$pid" ]] && ! kill -0 "$pid" 2>/dev/null; then
       die "instance ${inst} pid ${pid} exited before ready; see $(logfile "$inst")"
     fi
-    local code body
-    code="$(curl -sS -o /tmp/ready.body -w '%{http_code}' --max-time 2 "$url" || true)"
-    body="$(tr -d '\r' </tmp/ready.body 2>/dev/null || true)"
+    local code body ready_body
+    ready_body="$(instance_dir "$inst")/ready.body"
+    : >"$ready_body"
+    code="$(curl -sS -o "$ready_body" -w '%{http_code}' --max-time 2 "$url" 2>/dev/null || true)"
+    body="$(tr -d '\r' <"$ready_body" 2>/dev/null || true)"
     last="${code:-000} ${body}"
     if [[ "$code" == "200" && "$body" == "ready" ]]; then
       echo "ready: ${inst} ${url}"
@@ -196,7 +198,10 @@ minio_logfile() { echo "$(minio_dir)/minio.log"; }
 minio_endpointfile() { echo "$(minio_dir)/endpoint"; }
 
 start_minio() {
-  require_cmd docker
+  command -v docker >/dev/null 2>&1 || {
+    echo "minio: docker is not available" >&2
+    return 1
+  }
   mkdir -p "$(minio_dir)"
   local cid
   cid="$(docker run -d --rm \
@@ -289,6 +294,7 @@ datasets:
       mode: file
       refresh_mode: append
       refresh_check_interval: 5s
+      primary_key: id
 YAML
 }
 
@@ -297,13 +303,13 @@ cmd_seed() {
   require_work
   case "$BACKEND" in
     file)
+      mkdir -p "${WORK}/state"
       local state
       state="$(cd "${WORK}/state" && pwd)"
-      mkdir -p "$state"
       write_spicepod "    location: file://${state}/"
       ;;
     s3)
-      start_minio
+      start_minio || return 1
       local endpoint
       endpoint="$(cat "$(minio_endpointfile)")"
       write_spicepod "    location: s3://verify-bucket/state/
@@ -330,10 +336,12 @@ launch_one() {
   mkdir -p "$(instance_dir "$inst")"
   : > "$(logfile "$inst")"
   local pid
+  cp "${WORK}/spicepod.yaml" "$(instance_dir "$inst")/spicepod.yaml"
   pid="$(
-    cd "$WORK" || exit 1
+    cd "$(instance_dir "$inst")" || exit 1
     unset SPICE_INSTANCE_ID
     export HOSTNAME="${HOSTNAME_VALUE}"
+    export SPICE_CONFIG_DIR="$(instance_dir "$inst")"
     if [[ -n "$id_value" ]]; then
       export SPICE_INSTANCE_ID="$id_value"
     fi
@@ -433,11 +441,16 @@ cmd_poll() {
   local dest
   dest="$(cd "$EVIDENCE/$LABEL" && pwd)"
   cp "${WORK}/spicepod.yaml" "$dest/spicepod.yaml"
-  local sha version
-  sha="$(git -C "$(dirname "$SPICED" 2>/dev/null || echo /workspace)" rev-parse HEAD 2>/dev/null || echo unknown)"
-  if [[ -x "${WORK}/a/spiced.binary" ]]; then
-    sha="$(git -C /workspace rev-parse HEAD 2>/dev/null || echo unknown)"
-    version="$("$(cat "${WORK}/a/spiced.binary")" --version 2>/dev/null | head -1 || true)"
+  local sha version bin
+  sha="$(git -C /workspace rev-parse HEAD 2>/dev/null || echo unknown)"
+  version="unknown"
+  bin="$(cat "$(binfile a)" 2>/dev/null || true)"
+  if [[ -n "$bin" && -x "$bin" ]]; then
+    version="$("$bin" --version 2>/dev/null | head -1 || true)"
+    version="${version:-unknown}"
+    if [[ "$version" =~ \(([0-9a-f]+)\) ]]; then
+      sha="${BASH_REMATCH[1]}"
+    fi
   fi
   local http_a http_b
   http_a="$(cat "$(httpfile a)")"
@@ -495,12 +508,25 @@ PY
   a_refresh="${a_refresh:-0}"
   b_refresh="${b_refresh:-0}"
 
-  python3 - "$dest" "$IDS" "$a_writer" "$b_writer" "$a_dup" "$b_dup" "$a_refresh" "$b_refresh" "$sha" "$version" "$SECONDS_N" "$samples" "$STAGGER_N" "$BACKEND" <<'PY' > "$dest/summary.txt"
-import collections, pathlib, sys
-dest = pathlib.Path(sys.argv[1])
-ids, a_writer, b_writer, a_dup, b_dup, a_refresh, b_refresh = sys.argv[2:9]
-sha, version, seconds, samples, stagger, backend = sys.argv[9:]
-a_writer, b_writer, a_dup, b_dup = map(int, (a_writer, b_writer, a_dup, b_dup))
+  JUDGE_DEST="$dest" JUDGE_IDS="$IDS" JUDGE_A_WRITER="$a_writer" JUDGE_B_WRITER="$b_writer" \
+    JUDGE_A_DUP="$a_dup" JUDGE_B_DUP="$b_dup" JUDGE_A_REFRESH="$a_refresh" JUDGE_B_REFRESH="$b_refresh" \
+    JUDGE_SHA="$sha" JUDGE_VERSION="$version" JUDGE_SECONDS="$SECONDS_N" JUDGE_SAMPLES="$samples" \
+    JUDGE_STAGGER="$STAGGER_N" JUDGE_BACKEND="$BACKEND" python3 - <<'PY' > "$dest/summary.txt"
+import os, pathlib
+dest = pathlib.Path(os.environ["JUDGE_DEST"])
+ids = os.environ["JUDGE_IDS"]
+a_writer = int(os.environ["JUDGE_A_WRITER"])
+b_writer = int(os.environ["JUDGE_B_WRITER"])
+a_dup = int(os.environ["JUDGE_A_DUP"])
+b_dup = int(os.environ["JUDGE_B_DUP"])
+a_refresh = os.environ["JUDGE_A_REFRESH"]
+b_refresh = os.environ["JUDGE_B_REFRESH"]
+sha = os.environ["JUDGE_SHA"]
+version = os.environ["JUDGE_VERSION"]
+seconds = os.environ["JUDGE_SECONDS"]
+samples = os.environ["JUDGE_SAMPLES"]
+stagger = os.environ["JUDGE_STAGGER"]
+backend = os.environ["JUDGE_BACKEND"]
 try:
     a_refresh_i, b_refresh_i = int(a_refresh), int(b_refresh)
 except ValueError:
@@ -522,26 +548,33 @@ identities = {row[3] for row in leases}
 
 writers_with_line = int(a_writer > 0) + int(b_writer > 0)
 dups_with_line = int(a_dup > 0) + int(b_dup > 0)
+refreshers = int(a_refresh_i > 0) + int(b_refresh_i > 0)
 reasons = []
+# The first holder of an empty location does not log "now written by this
+# instance" (that line is a takeover). Dual-writer is both logs repeating it.
 if ids == "unset":
-    if writers_with_line != 1:
-        reasons.append(f"expected exactly one writer log, a={a_writer} b={b_writer}")
+    if writers_with_line > 1:
+        reasons.append(f"both instances logged the writer line, a={a_writer} b={b_writer}")
+    if refreshers != 1:
+        reasons.append(f"expected exactly one instance to refresh t, a={a_refresh} b={b_refresh}")
+    replica_dup = a_dup if a_refresh_i <= 0 else b_dup
+    if replica_dup < 1:
+        reasons.append(f"replica missing duplicate-identity error a_dup={a_dup} b_dup={b_dup}")
+    writer_dup = a_dup if a_refresh_i > 0 else b_dup
+    if writer_dup > 0:
+        reasons.append("the writer logged a duplicate-identity error of itself")
     if leases:
         if len(gens) != 1:
             reasons.append(f"generation not stable: {sorted(gens)}")
         if len(holders) != 1:
             reasons.append(f"holder_process not stable: {sorted(holders)}")
-    if dups_with_line < 1:
-        reasons.append(f"missing duplicate-identity error a={a_dup} b={b_dup}")
-    if a_writer > 0 and a_dup > 0:
-        reasons.append("writer a also logged duplicate-identity")
-    if b_writer > 0 and b_dup > 0:
-        reasons.append("writer b also logged duplicate-identity")
 elif ids == "distinct":
-    if writers_with_line != 1:
-        reasons.append(f"expected exactly one writer log, a={a_writer} b={b_writer}")
-    replica_refresh = b_refresh_i if a_writer > 0 else a_refresh_i
-    writer_refresh = a_refresh_i if a_writer > 0 else b_refresh_i
+    if writers_with_line > 1:
+        reasons.append(f"both instances logged the writer line, a={a_writer} b={b_writer}")
+    if refreshers != 1:
+        reasons.append(f"expected exactly one instance to refresh t, a={a_refresh} b={b_refresh}")
+    replica_refresh = b_refresh_i if a_refresh_i > 0 else a_refresh_i
+    writer_refresh = a_refresh_i if a_refresh_i > 0 else b_refresh_i
     if replica_refresh != 0:
         reasons.append(f"replica refresh count {replica_refresh} != 0")
     if writer_refresh < 1:
@@ -598,22 +631,34 @@ cmd_cleanup() {
   stop_minio || true
 }
 
+CLEANUP_WORK=""
+
+cleanup_side() {
+  local dir="${CLEANUP_WORK:-}"
+  [[ -n "$dir" ]] || return 0
+  cmd_cleanup --work "$dir" || true
+}
+
 cmd_run() {
   parse_args "$@"
   [[ -n "$SPICED" && -n "$EVIDENCE" && -n "$LABEL" ]] || die "run needs --spiced --evidence --label"
   SPICED="$(resolve_spiced "$SPICED")"
   mkdir -p "$EVIDENCE"
   EVIDENCE="$(cd "$EVIDENCE" && pwd)"
-  local work
-  work="$(mktemp -d "/tmp/spice-cayenne-writer-identity-${LABEL}-XXXX")"
-  cleanup_side() { WORK="$work" cmd_cleanup --work "$work" || true; }
+  CLEANUP_WORK="$(mktemp -d "/tmp/spice-cayenne-writer-identity-${LABEL}-XXXX")"
   trap cleanup_side EXIT
-  cmd_seed --work "$work" --backend "$BACKEND"
-  cmd_launch_pair --spiced "$SPICED" --work "$work" --ids "$IDS" --stagger "$STAGGER_N"
-  cmd_doctor --work "$work" --spiced "$SPICED"
-  cmd_poll --work "$work" --evidence "$EVIDENCE" --label "$LABEL" --seconds "$SECONDS_N" \
+  if ! cmd_seed --work "$CLEANUP_WORK" --backend "$BACKEND"; then
+    cleanup_side
+    CLEANUP_WORK=""
+    trap - EXIT
+    return 1
+  fi
+  cmd_launch_pair --spiced "$SPICED" --work "$CLEANUP_WORK" --ids "$IDS" --stagger "$STAGGER_N"
+  cmd_doctor --work "$CLEANUP_WORK" --spiced "$SPICED"
+  cmd_poll --work "$CLEANUP_WORK" --evidence "$EVIDENCE" --label "$LABEL" --seconds "$SECONDS_N" \
     --ids "$IDS" --stagger "$STAGGER_N" --backend "$BACKEND" --expect "$EXPECT"
   cleanup_side
+  CLEANUP_WORK=""
   trap - EXIT
 }
 

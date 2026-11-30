@@ -34,7 +34,7 @@ The seeded spicepod has:
 
 - `runtime.params.cayenne_vnext: enabled`
 - `runtime.state.location: file://$WORK_DIR/state/`
-- dataset `t` — local CSV, Cayenne `mode: file`, `refresh_mode: append`, `refresh_check_interval: 5s`
+- dataset `t` — local CSV, Cayenne `mode: file`, `refresh_mode: append`, `primary_key: id`, `refresh_check_interval: 5s`
 
 `--backend s3` writes an `s3://` location against a local S3-compatible endpoint (MinIO). The helper starts MinIO only when `docker` can pull `minio/minio`; otherwise it refuses that backend.
 
@@ -99,21 +99,24 @@ Expected after the same-identity-other-process fix, `--ids unset`:
 
 | check | expected |
 |---|---|
-| `Dataset 't' (cayenne) is now written by this instance` | exactly one instance, at least once |
+| `Dataset 't' (cayenne) is now written by this instance` | not both instances (the first holder of an empty location does not log a takeover) |
+| `acceleration_refresh` for `t` | exactly one instance, at least once; the other 0 |
 | lease `generation` after B is up | a single value (does not increment as they trade) |
 | `holder_process` after B is up | a single value |
-| duplicate-identity error | the other instance logs it; it names `SPICE_INSTANCE_ID` |
+| duplicate-identity error | the replica logs it; it names `SPICE_INSTANCE_ID` |
 | newcomer (`--stagger` 8 or 40) | stands by; does not take the lease while A renews |
+
+Give each process its own `SPICE_CONFIG_DIR` (the helper uses `$WORK/{a,b}`) so the per-directory runtime lock does not refuse the second start. The Spicepod and `runtime.state.location` stay shared.
 
 Expected `--ids distinct`:
 
 | check | expected |
 |---|---|
-| writer of `t` | exactly one instance |
+| writer of `t` | exactly one instance refreshes |
 | `acceleration_refresh` for `t` | the replica has 0; the writer has at least 1 |
 | duplicate-identity error | absent |
 
-Before the fix (`--ids unset` on trunk): both logs repeat the writer line, `holder_process` flips, `generation` stays 1, and nothing logs a duplicate identity.
+Before the fix (`--ids unset` on trunk): both logs repeat the writer line, both refresh, `holder_process` flips, `generation` stays 1, and nothing logs a duplicate identity.
 
 Trunk vs branch:
 
@@ -127,7 +130,7 @@ Trunk vs branch:
 
 `compare` runs two `--ids unset` file:// trials on each binary, one `--ids distinct` file:// trial on each, and one `--ids unset --stagger 40` trial on the branch. An `EXIT` trap installed before launch always runs `cleanup` for that work directory.
 
-`--backend s3` is optional on `run`; `compare` tries one branch S3 trial and records `not run` when MinIO cannot start.
+`--backend s3` is optional on `run`; `compare` tries one branch S3 trial and records `not run` when Docker or MinIO cannot start (it does not abort the file:// trials).
 
 ### 6. Cleanup
 
