@@ -1,5 +1,5 @@
 name: perf-object-native-queries
-duration: 175s
+duration: 1674s
 description: >
   Query latency and throughput with object-native Cayenne data, against the
   SQLite metastore with local data: warm point lookups (P99.9) and the TPC-H
