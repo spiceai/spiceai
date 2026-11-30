@@ -796,6 +796,10 @@ pub enum MetricCondition {
         amount: f64,
         since: Option<String>,
     },
+    /// No series of that name with those labels: one that stopped reporting.
+    /// It also holds for a name that never existed, so check the series was
+    /// there first.
+    Absent,
 }
 
 #[derive(Debug, Clone)]
@@ -2627,6 +2631,9 @@ fn parse_step(index: usize, step: Value, base: &Path) -> Result<Step> {
             if inner.bool("increases")? {
                 conditions.push(MetricCondition::Increases);
             }
+            if inner.bool("absent")? {
+                conditions.push(MetricCondition::Absent);
+            }
             if let Some(v) = inner.take("increased-by") {
                 conditions.push(MetricCondition::IncreasedBy {
                     amount: number(v, "increased-by")?,
@@ -2665,7 +2672,7 @@ fn parse_step(index: usize, step: Value, base: &Path) -> Result<Step> {
             };
             inner.finish()?;
             let [condition] = conditions.try_into().map_err(|_| {
-                anyhow!("`wait-metric` takes exactly one of `above`, `below`, `increases`, `increased-by`")
+                anyhow!("`wait-metric` takes exactly one of `above`, `below`, `increases`, `increased-by`, `absent`")
             })?;
             Action::WaitMetric(MetricWait {
                 name: metric,

@@ -670,17 +670,20 @@ in the destination. Existing datalake locations keep working.
 A dataset that uses a **generated** PostgreSQL logical replication slot (no
 `pg_replication_slot`) names that slot for the acceleration's state location
 once object-native Cayenne is in use. The SQLite copy kept for rollback still
-holds an instance-scoped generated slot. That leftover is inactive after the
-upgrade and retains WAL on the source until it is dropped. Startup inspects it,
-logs a WARN, and publishes
-`dataset_postgres_replication_inactive_rollback_slots` /
-`dataset_postgres_replication_rollback_slot_retained_wal_bytes`. Drop it only
-after the upgrade is committed: `SELECT pg_drop_replication_slot('<name>')`.
-An explicitly configured slot is shared by both copies; rolling back after the
-object-native copy has acknowledged past it forces a full re-read
+holds an instance-scoped generated slot. That slot is inactive after the upgrade
+and retains WAL on the source until it is dropped. When the dataset attaches,
+Spice looks it up, logs a WARN, and publishes
+`dataset_postgres_replication_inactive_slot_retained_wal_bytes`, which follows
+the source's WAL and clears once the slot is dropped, invalidated or consumed.
+Drop it once you will not roll back: `SELECT pg_drop_replication_slot('<name>')`.
+Releasing it automatically after the retention period, so a rollback re-reads
+the source instead, is
+[#16763](https://github.com/spiceai/spiceai/issues/16763). An explicitly
+configured slot is shared by both copies; rolling back after the object-native
+copy has acknowledged past it forces a full re-read
 (`rebuild_cause=acknowledged_past`). Operator guidance is in
-[PostgreSQL logical replication](../features/postgres-replication.md#leftover-slots-after-upgrading-to-object-native-cayenne);
-the startup inspect, WARN, and gauges landed in
+[PostgreSQL logical replication](../features/postgres-replication.md#the-previous-slot-after-an-upgrade);
+the lookup, WARN, and gauge landed in
 [#16917](https://github.com/spiceai/spiceai/pull/16917).
 
 ## Multi-region

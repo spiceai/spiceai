@@ -189,16 +189,17 @@ pub struct ReplicationParams {
     /// minutes. Read from the params of whichever member opened the slot.
     pub unclaimed_reservation_grace: Duration,
 
-    /// Instance-scoped generated slot the `SQLite` rollback copy still holds after
-    /// an upgrade onto a location-scoped (object-native) generated slot. `None`
-    /// when there is no distinct leftover: the dataset names its slot explicitly
-    /// (both copies share that name), the acceleration is not shared through a
-    /// location, or the two generated names collide.
+    /// The generated slot this dataset used before its slot was named for its
+    /// state location, which a rollback to the previous release resumes from.
+    /// `None` when there is no such slot: the dataset names its slot explicitly
+    /// (every copy shares that name), or its acceleration is not shared through
+    /// a state location.
     ///
     /// Internal, not a spicepod parameter. The connector sets it from
-    /// [`super::generated_rollback_slot_name`]. Startup inspects that slot and
-    /// warns when it is inactive so the leftover cannot retain WAL unnoticed.
-    pub rollback_slot_name: Option<String>,
+    /// [`super::previous_slot::previous_slot_name`]. Attaching looks the slot up,
+    /// warns when it is inactive and retains WAL, and reports what it retains
+    /// for as long as it does, so it cannot fill the source's disk unnoticed.
+    pub previous_slot: Option<super::previous_slot::PreviousSlot>,
 }
 
 impl ReplicationParams {
@@ -896,7 +897,7 @@ TXTE85+Or9IUwDI9543jsyCvuQ8=
             pg_output_format: PgOutputFormat::Binary,
             unclaimed_reservation_grace:
                 crate::postgres_replication::shared::DEFAULT_UNCLAIMED_RESERVATION_GRACE,
-            rollback_slot_name: None,
+            previous_slot: None,
         }
     }
 

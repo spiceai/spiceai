@@ -91,7 +91,7 @@ fn shared_params(port: u16) -> ReplicationParams {
         // than waited on; the production default is coarse on purpose.
         watermark_flush_interval: Duration::from_secs(1),
         ready_lag: Duration::from_secs(2),
-        rollback_slot_name: None,
+        previous_slot: None,
     }
 }
 
@@ -427,7 +427,7 @@ fn num_rows(envelope: &ChangeEnvelope) -> usize {
 /// live stream. Lag-based readiness emits zero-row heartbeats on a caught-up
 /// source, so "the next envelope is my change" is no longer valid — real change
 /// batches always carry rows, heartbeats never do.
-async fn next_change_envelope(
+pub(super) async fn next_change_envelope(
     stream: &mut ChangesStream,
     what: &str,
 ) -> Result<ChangeEnvelope, anyhow::Error> {

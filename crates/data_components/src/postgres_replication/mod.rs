@@ -28,9 +28,9 @@ pub mod client;
 pub mod config;
 pub mod metrics;
 pub mod pgoutput;
+pub mod previous_slot;
 pub mod resilience;
 pub mod retention;
-pub mod rollback_slot;
 pub mod schema_evolution;
 pub mod shared;
 pub mod slot;
@@ -46,11 +46,11 @@ use crate::cdc::{AccelerationContents, ChangesStream, StreamError};
 pub use config::{ReplicationParams, SchemaEvolutionPolicy};
 pub use metrics::{Metrics as ReplicationMetrics, MetricsCollector as ReplicationMetricsCollector};
 pub use pgwire_replication::{CaCertificate, PgOutputFormat};
-pub use retention::{SlotRemoval, SlotRetentionPosture};
-pub use rollback_slot::{
-    RollbackSlotLookup, generated_rollback_slot_name, inspect_inactive_rollback_slot,
-    rollback_slot_warning,
+pub use previous_slot::{
+    InactiveSlot, PreviousSlot, PreviousSlotLookup, inactive_slot_warning, lookup_previous_slot,
+    previous_slot_name, unreadable_slot_warning,
 };
+pub use retention::{SlotRemoval, SlotRetentionPosture};
 pub use slot::{SlotInfo, SlotSetupOutcome};
 pub use xid_registry::{EchoKeys, EchoReadGuard, XactStatus, XidEntry, XidRegistry};
 

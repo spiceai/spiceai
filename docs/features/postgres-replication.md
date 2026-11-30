@@ -302,8 +302,7 @@ Spice emits OpenTelemetry observables for every replicated Postgres dataset. Met
 | -------------------------------------------------- | ----- | ----- | -------------------------------------------------------------------------------------------------------------------------------------------- |
 | `dataset_postgres_replication_lag_ms`              | Gauge | ms    | `now() − commit_time(latest ingested txn)`. Primary CDC freshness signal. Alert when this crosses your SLO (e.g. `> 5000`).                  |
 | `dataset_postgres_replication_lag_bytes`           | Gauge | bytes | `server_wal_end_lsn − confirmed_flush_lsn`. Indicates unacknowledged WAL still held by Spice's slot. Track alongside Postgres disk headroom. |
-| `dataset_postgres_replication_inactive_rollback_slots` | Gauge | — | `1` when this dataset left an inactive generated slot from the SQLite rollback copy after an object-native upgrade. Absent when there is no distinct leftover. Labeled `name` and `slot`. |
-| `dataset_postgres_replication_rollback_slot_retained_wal_bytes` | Gauge | bytes | WAL bytes that leftover still retains (`pg_current_wal_lsn() − restart_lsn`). Absent when there is no leftover or the role cannot compute the difference. Labeled `name` and `slot`. |
+| `dataset_postgres_replication_inactive_slot_retained_wal_bytes` | Gauge | bytes | WAL the source retains for the inactive slot this dataset used before its slot was named for its state location (`server_wal_end_lsn − restart_lsn`). Follows the server's WAL end while Spice streams. Absent when there is no such slot, and within a minute of it being dropped, invalidated or consumed again. Labeled `name` (dataset) and `slot`. See [The previous slot after an upgrade](#the-previous-slot-after-an-upgrade). |
 | `dataset_postgres_replication_confirmed_flush_lsn` | Gauge | —     | Most recent LSN Spice has acknowledged. Matches `pg_replication_slots.confirmed_flush_lsn` for the dataset's slot.                           |
 | `dataset_postgres_replication_server_wal_end_lsn`  | Gauge | —     | Latest WAL end LSN reported by the server via keepalive. Diff against `confirmed_flush_lsn` to reproduce `lag_bytes`.                        |
 
@@ -372,8 +371,7 @@ To keep the default metric cardinality reasonable, only operationally critical m
 | `replication_schema_mismatch_errors_total`                      | ✅                 |
 | `replication_recv_errors_total`                                 | ✅                 |
 | `replication_reconnects_total`                                  | ✅                 |
-| `replication_inactive_rollback_slots`                           | ✅                 |
-| `replication_rollback_slot_retained_wal_bytes`                  | ✅                 |
+| `replication_inactive_slot_retained_wal_bytes`                  | ✅                 |
 | `replication_confirmed_flush_lsn`                               | — enable manually |
 | `replication_server_wal_end_lsn`                                | — enable manually |
 | `replication_truncates_total`                                   | — enable manually |
@@ -417,7 +415,7 @@ After removing a Spice replica, drop its slot:
 SELECT pg_drop_replication_slot('spice_users_<old-instance-hash>');
 ```
 
-To find orphaned slots (slots that have been inactive for more than an hour). On PostgreSQL 14+:
+To find orphaned slots (slots that have been inactive for more than an hour). On PostgreSQL 17+:
 
 ```sql
 SELECT slot_name
@@ -428,23 +426,33 @@ SELECT slot_name
    AND (NOW() - inactive_since) > INTERVAL '1 hour';
 ```
 
-On PostgreSQL 13 or older, `pg_replication_slots` has no inactivity timestamp — use `pg_stat_replication` or your monitoring system instead.
+On PostgreSQL 14 to 16, `pg_replication_slots` has no inactivity timestamp (`inactive_since` was added in PostgreSQL 17). List the inactive slots with `NOT active`, and use your monitoring system to tell how long each has been inactive.
 
-### Leftover slots after upgrading to object-native Cayenne
+### The previous slot after an upgrade
 
-When a dataset uses a **generated** slot (no `pg_replication_slot`) and the acceleration moves to a location-scoped object-native Cayenne metastore, the live slot is named for the new location. The SQLite copy kept for rollback still holds an instance-scoped generated slot. That leftover stays **inactive** and retains WAL on the source until it is dropped.
+A dataset with a **generated** slot (no `pg_replication_slot`) whose acceleration is shared through a state location replicates through a slot named for that location. The slot named for the instance, which the previous release used and a rollback to it resumes from, stays on the source. Nothing consumes it, so the source retains WAL for it until you drop it or PostgreSQL invalidates it.
 
-At startup Spice inspects that leftover. If it exists and is inactive, it logs a WARN with the slot name, how long it has been inactive (PostgreSQL 14+, from `inactive_since`), and how many bytes of WAL it retains (`pg_current_wal_lsn() - restart_lsn`) when the role can read them. The gauges `dataset_postgres_replication_inactive_rollback_slots` and `dataset_postgres_replication_rollback_slot_retained_wal_bytes` report the same snapshot, labeled `name` (dataset) and `slot` (leftover slot). If the role cannot read `pg_replication_slots` or execute `pg_current_wal_lsn`, Spice still warns and continues loading the dataset.
+When the dataset starts, Spice looks that slot up. If it is inactive and still retains WAL, Spice logs one WARN that names the slot, the WAL it retains, how long it has been inactive (PostgreSQL 17+, from `inactive_since`), and what ends the retention:
 
-Drop the leftover only after the upgrade is committed and you will **not** roll back to the SQLite copy:
+```
+Dataset 'orders': replication slot `spice_orders_fa4974_f65e2cb2` is inactive and retains 2.9 GiB of WAL on the source (inactive for 6h), and that grows until the slot is dropped. It is the slot this dataset used before its slot was named for its state location, and a rollback to the previous release resumes from it. Once you will not roll back, run `SELECT pg_drop_replication_slot('spice_orders_fa4974_f65e2cb2')`. See: https://spiceai.org/docs/components/data-connectors/postgres
+```
+
+When the server bounds the slot, the WARN says so instead of "until the slot is dropped": `idle_replication_slot_timeout` (PostgreSQL 18+) invalidates it after it has been inactive that long, and `max_slot_wal_keep_size` invalidates it once it retains more than the cap.
+
+`dataset_postgres_replication_inactive_slot_retained_wal_bytes{name, slot}` reports the same quantity for as long as the slot retains WAL. It follows the server's WAL end, which Spice receives with every keepalive, so it grows as the source writes, with no extra query. Spice reads the slot again every minute, and the series disappears once the slot is dropped, invalidated (`wal_status = 'lost'`), or consumed again. An invalidated slot retains no WAL, so it is not reported. The lookup needs no grant beyond what CDC setup already uses (`SELECT` on `pg_replication_slots`, `EXECUTE` on `pg_current_wal_lsn`). If it fails, Spice logs a WARN with the cause, keeps loading the dataset, and tries again every minute.
+
+Drop the slot once you will **not** roll back to the previous release:
 
 ```sql
 SELECT pg_drop_replication_slot('<slot_name>');
 ```
 
-Do **not** drop the slot while `pg_replication_slots.active` is `true` — another consumer still needs it. Do **not** drop it if you still plan to roll the acceleration back to the SQLite copy: that copy resumes from this slot.
+Do **not** drop a slot while `pg_replication_slots.active` is `true`: a consumer still needs it.
 
-**Explicit `pg_replication_slot`:** both copies share that slot. Spice does not treat it as a leftover. Rolling back to the SQLite copy after the object-native copy has acknowledged past it forces a full re-read of the source (`rebuild_cause=acknowledged_past`).
+Spice does not drop this slot itself yet, because a rollback resumes from it. Releasing it automatically after the retention period, after which a rollback re-reads the source instead, is tracked in [#16763](https://github.com/spiceai/spiceai/issues/16763).
+
+**Explicit `pg_replication_slot`:** every copy shares that slot, so nothing is left behind and Spice reports nothing. Rolling back after the upgraded copy has acknowledged past the previous copy's position forces a full re-read of the source (`rebuild_cause=acknowledged_past`).
 
 ### Cap source WAL retained by idle slots
 
@@ -455,7 +463,7 @@ Set `max_slot_wal_keep_size` on the source so an abandoned slot cannot fill the 
 max_slot_wal_keep_size = 4GB
 ```
 
-This is a safety net, not a substitute for dropping a leftover rollback slot once the upgrade is committed.
+This is a safety net, not a substitute for dropping the previous slot once you will not roll back.
 
 ### Rebooting a replica
 
@@ -502,7 +510,7 @@ Dropping or renaming columns in use by Spice will require rebuilding the acceler
 | Error: *`replication slot "..." already exists`* on startup                | Another Spice replica is using the same slot name. Set `pg_replication_slot` uniquely, or ensure `SPICE_INSTANCE_ID` differs between replicas.                          |
 | Error mentioning *permission denied for database* during setup             | The role needs `CREATE` on the database, or you need to pre-create the publication/slot yourself.                                                                       |
 | `pg_replication_slots.active` is `true` but the accelerator isn't updating | Check the Spice logs for schema-mismatch errors. The replication task will still hold the slot even after a failure — restart Spice after fixing the schema to advance. |
-| `wal` on the source disk growing forever                                   | An abandoned slot — drop it with `pg_drop_replication_slot`. After an object-native Cayenne upgrade, check the logs for an inactive SQLite-rollback slot WARN and the `dataset_postgres_replication_rollback_slot_retained_wal_bytes` gauge; drop that leftover only once the upgrade is committed. Set `max_slot_wal_keep_size` so an unnoticed leftover cannot fill the disk. On a shared slot, also check the logs for a "shared replication member detached" WARN: one failed/removed dataset holds the slot's `confirmed_flush_lsn` until spiced restarts. |
+| `wal` on the source disk growing forever                                   | An abandoned slot — drop it with `pg_drop_replication_slot`. After an upgrade, check the logs for a "replication slot … is inactive and retains" WARN and the `dataset_postgres_replication_inactive_slot_retained_wal_bytes` gauge; drop that slot once you will not roll back. Set `max_slot_wal_keep_size` so an unnoticed slot cannot fill the disk. On a shared slot, also check the logs for a "shared replication member detached" WARN: one failed/removed dataset holds the slot's `confirmed_flush_lsn` until spiced restarts. |
 | `UPDATE`s on Arrow-engine dataset don't replace rows                       | Configure a `primary_key` so Arrow can use its hash index for upserts, or switch to `cayenne`, `sqlite`, or `postgres`.                                       |
 | Error: *`received Value::Unchanged (TOASTed column omitted) during Update`* | The table has a large (TOASTed) column that an `UPDATE` didn't modify, and the old tuple isn't available to recover its value. Run `ALTER TABLE ... REPLICA IDENTITY FULL;` on the source — Spice then fills unchanged TOASTed columns from the old tuple on every update.                              |
 | Logged *`TRUNCATE from postgres replication queued for accelerator`*       | Informational. A source `TRUNCATE` is being applied — the accelerated table will be emptied.                                                                            |

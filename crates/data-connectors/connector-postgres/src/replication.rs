@@ -807,25 +807,16 @@ const METRICS: &[MetricSpec] = &[
     )
     .auto_register(),
     MetricSpec::new(
-        "replication_inactive_rollback_slots",
+        "replication_inactive_slot_retained_wal_bytes",
         MetricType::ObservableGaugeU64,
     )
     .description(
-        "1 when this dataset left an inactive generated PostgreSQL replication slot \
-         from the SQLite rollback copy after upgrading to object-native Cayenne. That \
-         leftover retains WAL on the source until it is dropped. Absent when there is \
-         no distinct leftover (explicit `pg_replication_slot`, or the generated names \
-         coincide). Carries a `slot` label naming the leftover.",
-    )
-    .auto_register(),
-    MetricSpec::new(
-        "replication_rollback_slot_retained_wal_bytes",
-        MetricType::ObservableGaugeU64,
-    )
-    .description(
-        "WAL bytes the leftover SQLite-rollback generated slot still retains \
-         (`pg_current_wal_lsn() - restart_lsn`). Absent when there is no leftover or \
-         the role cannot compute the difference. Carries a `slot` label naming the leftover.",
+        "WAL bytes the source retains for an inactive replication slot this dataset \
+         used before its slot was named for its state location (`pg_current_wal_lsn() - \
+         restart_lsn`), which a rollback to the previous release resumes from. Follows \
+         the server's WAL end from every keepalive. Absent when there is no such slot, \
+         or once it is dropped, invalidated or consumed again (re-checked every minute). \
+         Carries a `slot` label naming that slot.",
     )
     .unit("By")
     .auto_register(),
@@ -1045,25 +1036,14 @@ impl MetricsProvider for PostgresMetricsProvider {
                     }
                 })))
             }
-            "replication_inactive_rollback_slots" => {
+            "replication_inactive_slot_retained_wal_bytes" => {
                 Some(ObserveMetricCallback::U64(Box::new(move |instrument| {
-                    if let Some(v) = m.inactive_rollback_slots() {
+                    // Observe only while that slot retains WAL; otherwise the series is
+                    // absent ("not applicable") rather than a constant `0`.
+                    if let Some((slot, bytes)) = m.inactive_slot_retained_wal_bytes() {
                         let mut attrs = attributes.clone();
-                        if let Some(slot) = m.rollback_slot_name() {
-                            attrs.push(KeyValue::new("slot", slot));
-                        }
-                        instrument.observe(v, &attrs);
-                    }
-                })))
-            }
-            "replication_rollback_slot_retained_wal_bytes" => {
-                Some(ObserveMetricCallback::U64(Box::new(move |instrument| {
-                    if let Some(v) = m.rollback_slot_retained_wal_bytes() {
-                        let mut attrs = attributes.clone();
-                        if let Some(slot) = m.rollback_slot_name() {
-                            attrs.push(KeyValue::new("slot", slot));
-                        }
-                        instrument.observe(v, &attrs);
+                        attrs.push(KeyValue::new("slot", slot));
+                        instrument.observe(bytes, &attrs);
                     }
                 })))
             }
@@ -1242,10 +1222,17 @@ fn replication_params_from_connector_params(
             data_components::postgres_replication::shared::DEFAULT_UNCLAIMED_RESERVATION_GRACE,
         watermark_flush_interval:
             data_components::postgres_replication::shared::DEFAULT_WATERMARK_FLUSH_INTERVAL,
-        rollback_slot_name: data_components::postgres_replication::generated_rollback_slot_name(
+        previous_slot: data_components::postgres_replication::previous_slot_name(
             dataset_name,
             shared_location,
             shared,
+        )
+        .map(
+            |slot_name| data_components::postgres_replication::PreviousSlot {
+                slot_name,
+                recheck_interval:
+                    data_components::postgres_replication::previous_slot::DEFAULT_RECHECK_INTERVAL,
+            },
         ),
     })
 }
@@ -1906,7 +1893,7 @@ TXTE85+Or9IUwDI9543jsyCvuQ8=
     }
 
     #[test]
-    fn location_scoped_generated_slot_names_the_instance_scoped_rollback() {
+    fn a_location_scoped_generated_slot_looks_up_this_instances_slot() {
         let parsed = replication_params_from_connector_params(
             &replication_connection_params(None),
             "hits",
@@ -1914,40 +1901,44 @@ TXTE85+Or9IUwDI9543jsyCvuQ8=
         )
         .expect("generated slot must parse");
         let live = config::default_slot_name_on("hits", Some("s3://bucket/spice"));
-        let leftover = config::default_slot_name("hits");
+        let previous = config::default_slot_name("hits");
         assert_eq!(parsed.slot_name, live);
         assert_eq!(
-            parsed.rollback_slot_name.as_deref(),
-            Some(leftover.as_str())
+            parsed.previous_slot,
+            Some(data_components::postgres_replication::PreviousSlot {
+                slot_name: previous.clone(),
+                recheck_interval:
+                    data_components::postgres_replication::previous_slot::DEFAULT_RECHECK_INTERVAL,
+            })
         );
         assert_ne!(
-            parsed.slot_name, leftover,
-            "the object-native slot must not be the SQLite rollback copy's slot"
+            parsed.slot_name, previous,
+            "the slot named for the state location must not be this instance's slot"
         );
         assert!(!parsed.shared);
     }
 
     #[test]
-    fn explicit_slot_has_no_distinct_rollback_name() {
+    fn an_explicit_slot_has_no_previous_slot() {
         let parsed = replication_params_from_connector_params(
             &replication_connection_params(Some("spice_hits_cdc")),
             "hits",
             Some("s3://bucket/spice"),
         )
         .expect("explicit slot must parse");
-        assert_eq!(parsed.rollback_slot_name, None);
+        assert_eq!(parsed.previous_slot, None);
         assert!(parsed.shared);
     }
 
     #[test]
-    fn instance_scoped_generated_slot_has_no_distinct_rollback_name() {
+    fn an_instance_scoped_generated_slot_has_no_previous_slot() {
         let parsed = replication_params_from_connector_params(
             &replication_connection_params(None),
             "hits",
             None,
         )
         .expect("generated slot must parse");
-        assert_eq!(parsed.rollback_slot_name, None);
+        assert_eq!(parsed.previous_slot, None);
         assert_eq!(parsed.slot_name, config::default_slot_name("hits"));
     }
 }

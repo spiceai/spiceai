@@ -1,5 +1,5 @@
 name: cayenne-vnext-rollback
-duration: 72s
+duration: 127s
 description: >
   An upgrade into the object-native Cayenne metastore, a rollback, and an
   upgrade again, with a full acceleration and PostgreSQL and MySQL change
@@ -135,6 +135,21 @@ steps:
     when: { slot: default }
     expect: { rows: [['1']] }
     eventually: 60s
+  # The release's default slot is inactive and retains WAL, so the upgraded
+  # build says so once, with the slot and how to drop it, and reports what it
+  # retains. An explicit slot is shared by both copies, so nothing is left.
+  - assert-log:
+      contains: ['Dataset ''pg_a'': replication slot `spice_pg_a_[0-9a-f]+_[0-9a-f]+` is inactive and retains [0-9.]+ (bytes|KiB|MiB) of WAL on the source.*Once you will not roll back, run `SELECT pg_drop_replication_slot\(''spice_pg_a_[0-9a-f]+_[0-9a-f]+''\)`']
+    when: { slot: default }
+  - assert-log:
+      lacks: 'is inactive and retains'
+    when: { slot: explicit }
+  - wait-metric:
+      name: dataset_postgres_replication_inactive_slot_retained_wal_bytes
+      labels: { name: pg_a }
+      above: 0
+      timeout: 30s
+    when: { slot: default }
 
   # Rolled back: the release on its own copy, which holds the state from
   # before the upgrade, while the sources changed again.
@@ -194,3 +209,31 @@ steps:
     expect: { rows: [['0']] }
   - query: SELECT count(*) - count(DISTINCT id) AS duplicates FROM my_a
     expect: { rows: [['0']] }
+
+  # The release's slot is inactive again. Its gauge follows the source's WAL
+  # without a restart, and stops reporting once the slot is dropped (the
+  # re-check runs every minute).
+  - wait-metric:
+      name: dataset_postgres_replication_inactive_slot_retained_wal_bytes
+      labels: { name: pg_a }
+      above: 0
+      timeout: 30s
+    when: { slot: default }
+  - wait-metric:
+      name: dataset_postgres_replication_inactive_slot_retained_wal_bytes
+      labels: { name: pg_a }
+      increases: true
+      drive: { pg: "UPDATE ta SET v = 'wal ${round}' WHERE id <= 200", every: 2s, rounds: 15 }
+    when: { slot: default }
+  - source-exec: { pg: "SELECT pg_drop_replication_slot(slot_name) FROM acked" }
+    when: { slot: default }
+  - wait-metric:
+      name: dataset_postgres_replication_inactive_slot_retained_wal_bytes
+      labels: { name: pg_a }
+      absent: true
+      timeout: 120s
+    when: { slot: default }
+  - query: SELECT * FROM pg_a
+    expect: { oracle: pg }
+    oracle-sql: SELECT * FROM ta
+    eventually: 60s

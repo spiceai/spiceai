@@ -2497,11 +2497,23 @@ async fn attach_member(
     }
 
     // Slot + publication DDL (idempotent, retried on transient errors).
-    let setup = slot::setup_shared_member(&source.params, &schema_name, &table_name).await?;
+    let setup = slot::setup_shared_member(
+        &source.params,
+        &schema_name,
+        &table_name,
+        params.previous_slot.as_ref(),
+    )
+    .await?;
     apply_slot_setup(source, &setup, &metrics).await;
-    if let Some(lookup) = &setup.rollback_slot {
-        super::rollback_slot::report_rollback_slot_lookup(&dataset_name, lookup, &metrics);
-    }
+    // Held with the member's stream below, so the re-check stops, and the gauge
+    // clears, when the stream is dropped or this attach fails part way.
+    let previous_slot_watch = super::previous_slot::report_and_watch(
+        &dataset_name,
+        &params,
+        setup.previous_slot.clone(),
+        setup.slot.retention_posture,
+        &metrics,
+    );
 
     let rejoining = lock(&source.detached).remove(&member_key);
     // Snapshot when this slot epoch has no usable history for the table:
@@ -2915,7 +2927,11 @@ async fn attach_member(
         >())
     };
 
-    Ok(Box::pin(head.chain(receiver)))
+    let stream: ChangesStream = Box::pin(head.chain(receiver));
+    Ok(match previous_slot_watch {
+        Some(watch) => super::previous_slot::keep_while_streaming(stream, watch),
+        None => stream,
+    })
 }
 
 /// Render the slot lifetime a member needs for
@@ -4862,7 +4878,7 @@ mod tests {
             member_channel_capacity: DEFAULT_MEMBER_CHANNEL_CAPACITY,
             pg_output_format: crate::postgres_replication::PgOutputFormat::Binary,
             ready_lag: crate::cdc::DEFAULT_READY_LAG,
-            rollback_slot_name: None,
+            previous_slot: None,
         }
     }
 
@@ -4895,7 +4911,7 @@ mod tests {
             generated_columns: vec![],
             column_type_oids: HashMap::new(),
             publication_tables: tables.iter().map(|t| key(t)).collect(),
-            rollback_slot: None,
+            previous_slot: None,
         }
     }
 

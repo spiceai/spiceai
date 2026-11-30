@@ -815,12 +815,18 @@ record as the state it covers (decision 1.9):
 **Generated PostgreSQL slots across the SQLite rollback copy.** Default
 (generated) slots are named for the acceleration's state location. The SQLite
 copy kept for rollback used an instance-scoped name, so acknowledging the
-object-native copy does not advance that leftover. It stays inactive and retains
-WAL on the source until it is dropped. Startup inspects it, logs a WARN, and
-exposes retained WAL bytes ([#16917](https://github.com/spiceai/spiceai/pull/16917));
-the drop command and `max_slot_wal_keep_size` guidance are in
-[PostgreSQL logical replication](../features/postgres-replication.md#leftover-slots-after-upgrading-to-object-native-cayenne).
-An explicitly configured `pg_replication_slot` is shared by both copies, so a
+object-native copy does not advance that slot. It stays inactive and retains
+WAL on the source until it is dropped. When the dataset attaches, Spice looks it
+up, logs a WARN, and reports what it retains in
+`dataset_postgres_replication_inactive_slot_retained_wal_bytes`, which follows
+the server's WAL end and clears once a periodic re-check finds the slot dropped,
+invalidated or consumed
+([#16917](https://github.com/spiceai/spiceai/pull/16917)); the drop command and
+`max_slot_wal_keep_size` guidance are in
+[PostgreSQL logical replication](../features/postgres-replication.md#the-previous-slot-after-an-upgrade).
+Releasing the slot after the retention period, so a rollback re-reads the source
+instead, is [#16763](https://github.com/spiceai/spiceai/issues/16763). An
+explicitly configured `pg_replication_slot` is shared by both copies, so a
 rollback after the object-native copy has acknowledged past it rebuilds with
 `rebuild_cause=acknowledged_past`.
 

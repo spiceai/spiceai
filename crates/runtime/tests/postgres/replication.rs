@@ -84,7 +84,7 @@ fn params_for(port: u16, slot_name: &str, publication_name: &str) -> Replication
         watermark_flush_interval:
             data_components::postgres_replication::shared::DEFAULT_WATERMARK_FLUSH_INTERVAL,
         ready_lag: Duration::from_secs(2),
-        rollback_slot_name: None,
+        previous_slot: None,
     }
 }
 
@@ -158,7 +158,7 @@ pub(super) async fn next_envelope(
 /// live stream. Lag-based readiness emits a zero-row heartbeat on a caught-up
 /// source, so a linear "the next envelope is my change" assertion is no longer
 /// valid — real change batches always carry rows, heartbeats never do.
-async fn next_change_envelope(
+pub(super) async fn next_change_envelope(
     stream: &mut ChangesStream,
     context: &str,
 ) -> Result<ChangeEnvelope, anyhow::Error> {

@@ -153,16 +153,11 @@ pub struct MetricsCollector {
     member_attached: AtomicU64,
     member_attached_known: AtomicBool,
 
-    // Leftover SQLite-rollback generated slot after an object-native upgrade.
-    // Observed only when inspect found that slot inactive: an absent series means
-    // "not applicable" (no distinct leftover, or it is still consumed), never a
-    // constant `0`. Retained WAL bytes stay unknown (series absent) when the
-    // role cannot compute `pg_current_wal_lsn() - restart_lsn`.
-    rollback_slot_name: RwLock<Option<String>>,
-    inactive_rollback_slots: AtomicU64,
-    inactive_rollback_slots_known: AtomicBool,
-    rollback_slot_retained_wal_bytes: AtomicU64,
-    rollback_slot_retained_wal_bytes_known: AtomicBool,
+    /// The generated slot this dataset used before its slot was named for its
+    /// state location, while that slot is inactive and retains WAL (see
+    /// [`super::previous_slot`]). `None` means "not applicable", so the gauge
+    /// reports no series rather than a constant `0`.
+    inactive_slot: RwLock<InactiveSlotTracking>,
 
     // Watermark: commit time of the most-recent transaction we've ingested.
     // Used to compute `replication_lag_ms = now - watermark`.
@@ -400,27 +395,72 @@ impl MetricsCollector {
         self.member_attached_known.store(true, Ordering::Release);
     }
 
-    /// Record an inactive leftover generated slot from the `SQLite` rollback copy.
-    /// `retained_wal_bytes` is `None` when the role cannot compute
-    /// `pg_current_wal_lsn() - restart_lsn`; the count still reports.
-    pub fn set_inactive_rollback_slot(&self, slot: String, retained_wal_bytes: Option<u64>) {
-        {
-            let mut guard = self
-                .rollback_slot_name
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            *guard = Some(slot);
-        }
-        self.inactive_rollback_slots.store(1, Ordering::Relaxed);
-        self.inactive_rollback_slots_known
-            .store(true, Ordering::Release);
-        if let Some(bytes) = retained_wal_bytes {
-            self.rollback_slot_retained_wal_bytes
-                .store(bytes, Ordering::Relaxed);
-            self.rollback_slot_retained_wal_bytes_known
-                .store(true, Ordering::Release);
+    /// Start tracking the previous slot for a new attach of this dataset:
+    /// forget what an earlier attach recorded, and return the generation the
+    /// new attach's updates must carry. A re-check left running by an earlier
+    /// attach carries an older generation, so it can neither overwrite nor clear
+    /// what this attach records.
+    pub fn reset_inactive_slot(&self) -> u64 {
+        let mut tracking = self
+            .inactive_slot
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        tracking.generation = tracking.generation.wrapping_add(1);
+        tracking.slot = None;
+        tracking.generation
+    }
+
+    /// Record that the previous slot is inactive and retains WAL from
+    /// `restart_lsn`, as read when the source was at `wal_lsn`.
+    pub fn set_inactive_slot(
+        &self,
+        generation: u64,
+        slot_name: String,
+        restart_lsn: u64,
+        wal_lsn: u64,
+    ) {
+        let mut tracking = self
+            .inactive_slot
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if tracking.generation == generation {
+            tracking.slot = Some(InactiveSlotState {
+                slot_name,
+                restart_lsn,
+                wal_lsn,
+            });
         }
     }
+
+    /// Stop reporting the previous slot: it was dropped, invalidated or
+    /// consumed again, or the dataset stopped streaming.
+    pub fn clear_inactive_slot(&self, generation: u64) {
+        let mut tracking = self
+            .inactive_slot
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if tracking.generation == generation {
+            tracking.slot = None;
+        }
+    }
+}
+
+/// The previous slot's state, fenced by the attach that recorded it.
+#[derive(Debug, Default)]
+struct InactiveSlotTracking {
+    generation: u64,
+    slot: Option<InactiveSlotState>,
+}
+
+#[derive(Debug)]
+struct InactiveSlotState {
+    slot_name: String,
+    /// The oldest WAL position the slot needs. It does not move while nothing
+    /// consumes the slot.
+    restart_lsn: u64,
+    /// The source's WAL position read with the slot, which covers the time
+    /// before the first keepalive arrives and any time without one.
+    wal_lsn: u64,
 }
 
 /// Read-only snapshot interface used by the `MetricsProvider` callbacks.
@@ -650,52 +690,27 @@ impl Metrics {
             .load(Ordering::Relaxed)
     }
 
-    /// The leftover rollback slot's name, when inspect found it inactive.
+    /// The previous slot's name and the WAL bytes it retains, while it is
+    /// inactive and retains WAL; `None` otherwise.
+    ///
+    /// Computed at each read from the newest WAL position Spice has seen, the
+    /// server's WAL end that every keepalive and data message reports, or the
+    /// position read with the slot when that is newer, minus the slot's
+    /// `restart_lsn`. So the value follows the source's WAL growth without a
+    /// query, and costs nothing on the replication path.
     #[must_use]
-    pub fn rollback_slot_name(&self) -> Option<String> {
-        self.collector
-            .rollback_slot_name
+    pub fn inactive_slot_retained_wal_bytes(&self) -> Option<(String, u64)> {
+        let tracking = self
+            .collector
+            .inactive_slot
             .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-    }
-
-    /// `Some(1)` when this dataset left an inactive generated slot from the
-    /// `SQLite` rollback copy, or `None` when there is no leftover to report.
-    #[must_use]
-    pub fn inactive_rollback_slots(&self) -> Option<u64> {
-        if self
-            .collector
-            .inactive_rollback_slots_known
-            .load(Ordering::Acquire)
-        {
-            Some(
-                self.collector
-                    .inactive_rollback_slots
-                    .load(Ordering::Relaxed),
-            )
-        } else {
-            None
-        }
-    }
-
-    /// WAL bytes the leftover rollback slot still retains, or `None` when the
-    /// quantity could not be read (or there is no leftover).
-    #[must_use]
-    pub fn rollback_slot_retained_wal_bytes(&self) -> Option<u64> {
-        if self
-            .collector
-            .rollback_slot_retained_wal_bytes_known
-            .load(Ordering::Acquire)
-        {
-            Some(
-                self.collector
-                    .rollback_slot_retained_wal_bytes
-                    .load(Ordering::Relaxed),
-            )
-        } else {
-            None
-        }
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let slot = tracking.slot.as_ref()?;
+        let wal_lsn = slot.wal_lsn.max(self.server_wal_end_lsn());
+        Some((
+            slot.slot_name.clone(),
+            wal_lsn.saturating_sub(slot.restart_lsn),
+        ))
     }
 }
 
@@ -838,29 +853,46 @@ mod tests {
     }
 
     #[test]
-    fn inactive_rollback_slot_is_absent_until_inspect_finds_one() {
+    fn the_inactive_slot_gauge_follows_the_servers_wal_end() {
         let c = MetricsCollector::new();
         let m = Metrics::new(Arc::clone(&c));
-        assert_eq!(m.inactive_rollback_slots(), None);
-        assert_eq!(m.rollback_slot_retained_wal_bytes(), None);
-        assert_eq!(m.rollback_slot_name(), None);
+        assert_eq!(m.inactive_slot_retained_wal_bytes(), None);
 
-        c.set_inactive_rollback_slot("spice_users_abc_def".into(), Some(4096));
-        assert_eq!(m.inactive_rollback_slots(), Some(1));
-        assert_eq!(m.rollback_slot_retained_wal_bytes(), Some(4096));
+        let generation = c.reset_inactive_slot();
+        c.set_inactive_slot(generation, "spice_users_abc_def".into(), 1_000, 1_520);
         assert_eq!(
-            m.rollback_slot_name().as_deref(),
-            Some("spice_users_abc_def")
+            m.inactive_slot_retained_wal_bytes(),
+            Some(("spice_users_abc_def".to_string(), 520)),
+            "before any keepalive, the position read with the slot"
         );
-
-        let c2 = MetricsCollector::new();
-        c2.set_inactive_rollback_slot("spice_users_abc_def".into(), None);
-        let m2 = Metrics::new(c2);
-        assert_eq!(m2.inactive_rollback_slots(), Some(1));
+        c.set_server_wal_end(1_000_000);
         assert_eq!(
-            m2.rollback_slot_retained_wal_bytes(),
+            m.inactive_slot_retained_wal_bytes(),
+            Some(("spice_users_abc_def".to_string(), 999_000)),
+            "a keepalive moves the gauge without another read of the slot"
+        );
+        c.clear_inactive_slot(generation);
+        assert_eq!(m.inactive_slot_retained_wal_bytes(), None);
+    }
+
+    #[test]
+    fn an_earlier_attachs_recheck_cannot_touch_a_later_attachs_slot() {
+        let c = MetricsCollector::new();
+        let m = Metrics::new(Arc::clone(&c));
+        let earlier = c.reset_inactive_slot();
+        c.set_inactive_slot(earlier, "spice_users_abc_def".into(), 100, 200);
+        let later = c.reset_inactive_slot();
+        assert_eq!(
+            m.inactive_slot_retained_wal_bytes(),
             None,
-            "permission denied on WAL diff must not publish a bytes series"
+            "a new attach starts from nothing"
+        );
+        c.set_inactive_slot(later, "spice_users_abc_def".into(), 100, 300);
+        c.set_inactive_slot(earlier, "spice_users_abc_def".into(), 100, 900);
+        c.clear_inactive_slot(earlier);
+        assert_eq!(
+            m.inactive_slot_retained_wal_bytes(),
+            Some(("spice_users_abc_def".to_string(), 200))
         );
     }
 }

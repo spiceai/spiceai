@@ -211,10 +211,10 @@ pub struct SharedMemberSetup {
     /// us between the two reads is reported as the unfillable gap it is rather
     /// than silently compared against a fabricated position.
     pub slot_restart_lsn: Option<u64>,
-    /// What inspecting the `SQLite` rollback copy's generated slot found, when
-    /// [`super::config::ReplicationParams::rollback_slot_name`] names one. `None`
-    /// when there is no distinct leftover to look up. Inspection never fails setup.
-    pub rollback_slot: Option<super::RollbackSlotLookup>,
+    /// What the catalog says about the joining member's previous slot
+    /// ([`super::config::ReplicationParams::previous_slot`]), when it has one.
+    /// Looking it up never fails setup.
+    pub previous_slot: Option<super::PreviousSlotLookup>,
     /// The source's current WAL insert position (`pg_current_wal_lsn()`), read
     /// in the same setup session and before the slot is ensured. An applied
     /// position a previous process recorded can never legitimately be ahead of
@@ -237,10 +237,15 @@ pub struct SharedMemberSetup {
 /// owned by the member — `created_fresh` describes the slot itself, and the
 /// caller combines it with `table_added` to decide whether this member needs
 /// a snapshot.
+///
+/// `previous_slot` is the joining member's own
+/// [`super::config::ReplicationParams::previous_slot`]: `params` are the
+/// source's, from whichever member opened it.
 pub async fn setup_shared_member(
     params: &ReplicationParams,
     schema_name: &str,
     table_name: &str,
+    previous_slot: Option<&super::PreviousSlot>,
 ) -> Result<SharedMemberSetup> {
     // Outside the retry: see [`ensure_slot`].
     let history = HistoryLatch::new();
@@ -277,8 +282,15 @@ pub async fn setup_shared_member(
                 let current_wal_lsn = current_wal_lsn(&client).await?;
                 let slot = ensure_slot(&client, params, &history).await?;
                 let slot_restart_lsn = read_slot_restart_lsn(&client, &params.slot_name).await?;
-                let rollback_slot = match params.rollback_slot_name.as_deref() {
-                    Some(name) => Some(super::inspect_inactive_rollback_slot(&client, name).await),
+                let previous_slot = match previous_slot {
+                    Some(previous) => Some(
+                        super::lookup_previous_slot(
+                            &client,
+                            &previous.slot_name,
+                            slot.retention_posture.server_version_num,
+                        )
+                        .await,
+                    ),
                     None => None,
                 };
                 Ok(SharedMemberSetup {
@@ -288,7 +300,7 @@ pub async fn setup_shared_member(
                     column_type_oids,
                     publication_tables,
                     slot_restart_lsn,
-                    rollback_slot,
+                    previous_slot,
                     current_wal_lsn,
                 })
             }
@@ -319,7 +331,7 @@ async fn setup_once(
 
 /// Open a regular (non-replication) connection for setup queries, spawning the
 /// connection driver task.
-async fn connect_setup(
+pub(super) async fn connect_setup(
     params: &ReplicationParams,
 ) -> Result<(tokio_postgres::Client, tokio::task::JoinHandle<()>)> {
     let cfg = params.setup_pg_config();
