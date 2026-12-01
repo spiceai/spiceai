@@ -2262,6 +2262,18 @@ impl<T: ListingTableConnector + Display> DataConnector for T {
         }
     }
 
+    async fn object_store_scope(
+        &self,
+        dataset: &DatasetSpec,
+    ) -> DataConnectorResult<Option<crate::ObjectStoreScope>> {
+        let store_url = self.get_object_store_url(dataset, None)?;
+        let (_, listing_suffix) = self.get_file_format_and_extension(dataset).await?;
+        Ok(Some(crate::ObjectStoreScope {
+            store_url,
+            listing_suffix: listing_suffix.as_str().to_string(),
+        }))
+    }
+
     async fn register_object_stores(
         &self,
         dataset: &DatasetSpec,
@@ -4841,6 +4853,83 @@ mod tests {
             .to_string();
         assert!(message.contains("'amount_cents'"), "{message}");
         assert!(message.contains("Dataset 'test'"), "{message}");
+    }
+
+    async fn gzip(plain: &[u8]) -> Vec<u8> {
+        let owned = bytes::Bytes::copy_from_slice(plain);
+        let stream = futures::stream::once(async move { Ok(owned) }).boxed();
+        let mut encoded = FileCompressionType::GZIP
+            .convert_to_compress_stream(stream)
+            .expect("gzip encoder");
+        let mut acc = Vec::new();
+        while let Some(chunk) = encoded.next().await {
+            acc.extend_from_slice(&chunk.expect("compress"));
+        }
+        acc
+    }
+
+    #[tokio::test]
+    async fn create_listing_table_refuses_a_csv_gz_header_longer_than_the_limit() {
+        // The header record and its `\n` must fit in 1 MiB of decoded bytes.
+        const HEADER_LIMIT: usize = 1024 * 1024;
+        let registered = ",event_id,user_id,region,amount_cents,ts";
+        let rows = "\nx,1,10,us,100,t0\nx,2,20,eu,200,t1\n";
+        let mut long = "n".repeat(HEADER_LIMIT - registered.len());
+        long.push_str(registered);
+        long.push_str(rows);
+        let short = format!("n{registered}{rows}");
+
+        let mut params = HashMap::new();
+        params.insert("file_format".to_string(), "csv".to_string());
+        let (connector, _) = setup_connector(String::new(), params);
+        let pool: Arc<dyn MemoryPool> =
+            Arc::new(datafusion::execution::memory_pool::UnboundedMemoryPool::default());
+        let mut dirs = Vec::new();
+        let mut results = Vec::new();
+        for (name, csv) in [("long_header", long), ("short_header", short)] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("events.csv.gz");
+            std::fs::write(&path, gzip(csv.as_bytes()).await).expect("write csv.gz");
+            let table_url = format!("file://{}", path.display());
+            let dataset = DatasetSpec::new(table_url.clone(), TableReference::bare(name));
+            let url = Url::parse(&table_url).expect("url");
+            let (Some(file_format), extension) = connector
+                .get_file_format_and_extension(&dataset)
+                .await
+                .expect("csv format")
+            else {
+                panic!("expected a CSV file format");
+            };
+            assert_eq!(extension, ".csv.gz");
+            results.push(
+                connector
+                    .create_listing_table(&dataset, &url, &extension, file_format, &pool)
+                    .await,
+            );
+            dirs.push(dir);
+        }
+        let mut results = results.into_iter();
+
+        let message = results
+            .next()
+            .expect("long_header result")
+            .expect_err("a header longer than the limit must not load")
+            .to_string();
+        assert!(
+            message.contains(
+                "events.csv.gz': the header record does not end within the first 1048576 decoded bytes"
+            ),
+            "{message}"
+        );
+
+        let provider = results
+            .next()
+            .expect("short_header result")
+            .expect("the other dataset still loads");
+        assert_eq!(
+            csv_listing_sums(provider, false).await,
+            (Some(300), Some(30))
+        );
     }
 
     fn write_events_ndjson(path: &std::path::Path, lines: &[&str]) {
@@ -9301,6 +9390,113 @@ mod tests {
         assert!(
             error.to_string().contains("exceeds the maximum allowed"),
             "the scan failed, but not on the page-size bound: {error}"
+        );
+    }
+
+    /// A Parquet dictionary page whose header declares more values than its body can
+    /// hold is a scan error, raised before the reader sizes the dictionary to that
+    /// count, and an honest dictionary page still reads.
+    ///
+    /// A Spice patch to `decode_page` in the `spiceai/arrow-rs` fork bounds a
+    /// dictionary page's declared value count by what its PLAIN-encoded body can
+    /// hold. Without it, the reader allocates the declared count before decoding a
+    /// value, so a small file whose dictionary pages declare far more values than
+    /// they carry makes every scan of it allocate that much. Driven through a
+    /// `DataFusion` Parquet scan, the reader path a file or object-store dataset takes.
+    #[tokio::test]
+    async fn a_dictionary_page_declaring_more_values_than_its_body_holds_is_an_error() {
+        use datafusion::execution::context::SessionContext;
+        use datafusion::parquet::arrow::ArrowWriter;
+        use datafusion::parquet::basic::Compression;
+        use datafusion::parquet::file::properties::WriterProperties;
+        use datafusion::parquet::file::reader::{FileReader, SerializedFileReader};
+        use datafusion::prelude::ParquetReadOptions;
+
+        const VALUES: [i64; 5] = [10, 20, 10, 30, 20];
+
+        async fn scan(path: &std::path::Path) -> datafusion::error::Result<Vec<RecordBatch>> {
+            SessionContext::new()
+                .read_parquet(
+                    path.to_str().expect("a UTF-8 path"),
+                    ParquetReadOptions::default(),
+                )
+                .await?
+                .collect()
+                .await
+        }
+
+        let schema = Arc::new(arrow::datatypes::Schema::new(vec![
+            arrow::datatypes::Field::new("id", arrow::datatypes::DataType::Int64, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(arrow::array::Int64Array::from(VALUES.to_vec()))],
+        )
+        .expect("builds a batch");
+        let properties = WriterProperties::builder()
+            .set_compression(Compression::UNCOMPRESSED)
+            .set_dictionary_enabled(true)
+            .build();
+        let mut file = Vec::new();
+        let mut writer = ArrowWriter::try_new(&mut file, Arc::clone(&schema), Some(properties))
+            .expect("parquet writer");
+        writer.write(&batch).expect("writes the batch");
+        writer.close().expect("closes the file");
+
+        // The dictionary holds the three distinct values: 24 bytes, room for exactly 3.
+        let reader =
+            SerializedFileReader::new(bytes::Bytes::from(file.clone())).expect("reads the footer");
+        let dictionary_offset = reader
+            .metadata()
+            .row_group(0)
+            .column(0)
+            .dictionary_page_offset()
+            .expect("the column is dictionary-encoded");
+        let dictionary_offset = usize::try_from(dictionary_offset).expect("a file offset");
+
+        // In the compact Thrift page header, the `dictionary_page_header` struct field
+        // opens with `num_values` (field 1, an i32: 0x15) and its zigzag varint, which
+        // is 0x06 for 3. 0x08 declares 4.
+        let num_values_at = file[dictionary_offset..]
+            .windows(3)
+            .position(|bytes| bytes[0] & 0x0F == 0x0C && bytes[1..] == [0x15, 0x06])
+            .map(|at| dictionary_offset + at + 2)
+            .expect("the dictionary page header declares 3 values");
+        let mut over_capacity = file.clone();
+        over_capacity[num_values_at] = 0x08;
+
+        let dir = tempfile::tempdir().expect("creates a temporary directory");
+        let honest_path = dir.path().join("honest.parquet");
+        let over_capacity_path = dir.path().join("over_capacity.parquet");
+        std::fs::write(&honest_path, &file).expect("writes the honest file");
+        std::fs::write(&over_capacity_path, &over_capacity).expect("writes the patched file");
+
+        let batches = scan(&honest_path).await.expect("scans the honest file");
+        let read: Vec<i64> = batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<arrow::array::Int64Array>()
+                    .expect("an Int64 column")
+                    .values()
+                    .to_vec()
+            })
+            .collect();
+        assert_eq!(
+            read, VALUES,
+            "the honest dictionary page has to read back unchanged"
+        );
+
+        let Err(error) = scan(&over_capacity_path).await else {
+            panic!("a dictionary page declaring 4 values in 24 bytes was decoded");
+        };
+        assert!(
+            error.to_string().contains(
+                "Dictionary page declares 4 values but its 24 bytes can hold at most 3 INT64 values"
+            ),
+            "the scan failed, but not on the dictionary bound: {error}"
         );
     }
 

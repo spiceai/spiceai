@@ -116,6 +116,12 @@ jobs:
         if: needs.check_changes.outputs.relevant_changes == 'true'
         uses: $/.github/actions/install-protoc
 
+      # liteparse-pdfium-sys's build script downloads PDFium from a GitHub release without
+      # a retry; this puts the pinned archive where it looks first.
+      - name: Set up PDFium
+        if: needs.check_changes.outputs.relevant_changes == 'true'
+        uses: $/.github/actions/setup-pdfium
+
       - name: Get RustFS credentials
         id: rustfs
         if: needs.check_changes.outputs.relevant_changes == 'true'

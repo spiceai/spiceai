@@ -15,10 +15,7 @@ sources:
   src: { kind: postgres }
 
 # The upstream: PostgreSQL tables accelerated into Cayenne, which --cluster
-# partitions across the executors. It requires no API key: an API-key
-# upstream refuses every query after its 10,000th handshake
-# (known-failing/flight-auth/flight-auth-handshake-limit.yaml), and the load
-# below sends many more.
+# partitions across the executors. It requires no API key.
 # The spicepod as written, and the same with the object-native Cayenne
 # metastore (`runtime.params.cayenne_vnext`), which a cluster's executors
 # write as one log per partition, or for a `changes` dataset one log with one

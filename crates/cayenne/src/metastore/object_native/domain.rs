@@ -158,6 +158,51 @@ impl Domain {
         }
     }
 
+    /// Whether this instance declined the log's writer lease
+    /// ([`Self::decline_lease`]).
+    pub(super) fn declined(&self) -> bool {
+        self.declined.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Stop writing this log's unit, and hand its lease back if this instance
+    /// holds it, reading every member as a replica from then on: this
+    /// instance's Spicepod defines the dataset differently from its copy, so it
+    /// must not write the copy, and the instance whose definition matches takes
+    /// the unit over without waiting for its lease to lapse. A unit is written
+    /// whole or not at all, so the other members of a shared consumer's unit
+    /// are handed back with it.
+    pub(super) async fn decline_lease(&self) {
+        let Some(unit) = &self.unit else {
+            return;
+        };
+        self.declined
+            .store(true, std::sync::atomic::Ordering::Release);
+        unit.decline().await;
+    }
+
+    /// Take back a writer lease this instance declined, now, before a drop: an
+    /// explicit drop (`mode: file_create`) replaces the copy whatever it was
+    /// built from. A lease another instance holds still leaves this one a
+    /// replica, which refuses the drop.
+    pub(super) async fn reclaim_declined_lease(&self) {
+        let Some(unit) = &self.unit else {
+            return;
+        };
+        if self
+            .declined
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
+            unit.keep().await;
+        }
+    }
+
+    /// Take this log's unit again when its lease is free: this instance's
+    /// Spicepod defines the dataset as its copy records it.
+    pub(super) fn accept_lease(&self) {
+        self.declined
+            .store(false, std::sync::atomic::Ordering::Release);
+    }
+
     /// This log's part of a transaction across datasets: commit its buffered
     /// changes, then a `Prepare` holding this participant's actions. Returns the
     /// footprint. The caller holds [`StateSlot::reserve`].
@@ -492,6 +537,7 @@ impl Domain {
             unit,
             name: Arc::from(dataset),
             partition: None,
+            declined: std::sync::atomic::AtomicBool::new(false),
             inner: Arc::new(StateSlot {
                 available: Notify::new(),
                 reserved: std::sync::atomic::AtomicBool::new(false),

@@ -187,6 +187,7 @@ pub(crate) mod sql_validator;
 pub mod tool_udf;
 pub mod udf;
 pub mod udtf;
+pub(crate) mod url_table_datasets;
 
 pub(crate) use runtime_datafusion::resolve_table_reference;
 pub use runtime_datafusion::{
@@ -582,9 +583,6 @@ pub enum Error {
     #[snafu(display("Caching refresh mode only supports 'time_interval' for snapshots_trigger"))]
     UnsupportedSnapshotTriggerForCaching,
 
-    #[snafu(display("Invalid snapshot configuration: Only DuckDB and SQlite support snapshots"))]
-    UnsupportedAccelerationEngineForSnapshots,
-
     #[snafu(display(
         "refresh_mode: snapshot requires snapshot bootstrap to be enabled \
          (set `acceleration.snapshots: enabled` or `bootstrap_only`); \
@@ -662,7 +660,6 @@ impl Error {
                 | Self::UnsupportedStreamBatchesForBatchRefresh
                 | Self::UnsupportedRefreshCompleteForStream
                 | Self::UnsupportedSnapshotTriggerForCaching
-                | Self::UnsupportedAccelerationEngineForSnapshots
                 | Self::SnapshotRefreshModeRequiresSnapshots
                 | Self::SnapshotRefreshModeUnsupportedEngine { .. }
                 | Self::SnapshotRefreshModeReloadUnsupported { .. }
@@ -838,12 +835,9 @@ fn acceleration_rebuilt_message(cause: &str) -> String {
 }
 
 /// Converts a runtime `Engine` to a snapshot `AccelerationEngine`.
-///
-/// Returns `None` for engines that don't support file-based snapshots (e.g. Arrow).
-pub(crate) fn engine_to_acceleration_engine(engine: Engine) -> Option<AccelerationEngine> {
+pub(crate) fn engine_to_acceleration_engine(engine: Engine) -> AccelerationEngine {
     match engine {
-        Engine::Cayenne => Some(AccelerationEngine::Cayenne),
-        _ => None,
+        Engine::Cayenne => AccelerationEngine::Cayenne,
     }
 }
 
@@ -1451,6 +1445,9 @@ struct PlansGeneration(u64);
 
 pub struct DataFusion {
     pub ctx: Arc<SessionContext>,
+    /// Resolves `SELECT … FROM 's3://…'` and the other URL tables, when
+    /// `runtime.params.url_tables` enables them.
+    url_table_factory: Option<Arc<runtime_datafusion::url_table::SpiceUrlTableFactory>>,
     pub(crate) runtime_status: Arc<status::RuntimeStatus>,
     data_writers: RwLock<HashSet<TableReference>>,
     data_update_broadcaster: DataUpdateBroadcaster,
@@ -1649,6 +1646,16 @@ impl std::fmt::Debug for DataFusion {
 }
 
 impl DataFusion {
+    /// Lets object-store URL tables borrow credentials from the datasets `datasets` lists.
+    pub(crate) fn set_url_table_datasets(
+        &self,
+        datasets: Arc<dyn runtime_datafusion::url_table::UrlTableDatasets>,
+    ) {
+        if let Some(factory) = &self.url_table_factory {
+            factory.with_datasets(datasets);
+        }
+    }
+
     #[must_use]
     pub fn builder(
         status: Arc<status::RuntimeStatus>,
@@ -2111,7 +2118,8 @@ impl DataFusion {
             } => {
                 if let Some(accelerated_table) = accelerated_table {
                     tracing::debug!(
-                        "Registering dataset {dataset:?} with preloaded accelerated table"
+                        "Registering dataset {} with preloaded accelerated table",
+                        dataset.name
                     );
                     let (notifier, _permit) = self
                         .install_prepared_acceleration(&dataset, source, *accelerated_table, false)
@@ -4098,14 +4106,15 @@ impl DataFusion {
                     DataFusionError::External(Box::new(EngineInitialization { source }))
                 })?;
                 // `file_create` recreated the acceleration empty during init. The dataset
-                // checkpoint and append cursor describe the table it replaced: left in
-                // place, a full refresh finds the checkpoint and skips the initial load,
-                // and the dataset serves no rows. A snapshot it bootstrapped from carries
-                // its own state, so that is kept. A cluster executor's acceleration that
-                // other executors share is recreated by the engine instead, which empties
-                // it and clears that state in one commit when this executor writes it:
-                // cleared here, apart from the rows, the state would say the rows it
-                // keeps were never loaded, and a reload would load them again.
+                // checkpoint, append cursor and source positions describe the table it
+                // replaced: left in place, a full refresh finds the checkpoint and skips the
+                // initial load, and a CDC source resumes past every row the table lost. A
+                // snapshot it bootstrapped from carries its own state, so that is kept. A
+                // cluster executor's acceleration that other executors share is recreated by
+                // the engine instead, which empties it and clears that state in one commit
+                // when this executor writes it: cleared here, apart from the rows, the state
+                // would say the rows it keeps were never loaded, and a reload would load them
+                // again.
                 if dataset.acceleration.as_ref().is_some_and(|acceleration| {
                     acceleration.mode == crate::component::dataset::acceleration::Mode::FileCreate
                 }) && matches!(status, BootstrapStatus::None)
@@ -4362,7 +4371,7 @@ impl DataFusion {
         source: &Arc<dyn DataConnector>,
         federated_read_table: FederatedTable,
     ) -> Result<AccelerationSetup> {
-        tracing::trace!("Creating accelerated table {dataset:?}");
+        tracing::trace!("Creating accelerated table {}", dataset.name);
 
         // A writable dataset writes through its source (or, for write-back, back to
         // it), so the source must accept writes, unless its writes stay in the
@@ -4906,17 +4915,6 @@ impl DataFusion {
             }
             None => None,
         };
-
-        // Arrow accelerators do not have engine-level write completion retention hooks,
-        // so apply retention_sql from the refresh write path.
-        if let Some(retention_delete_expr) = retention_delete_expr.clone()
-            && matches!(
-                acceleration_settings.engine,
-                Engine::Arrow | Engine::PartitionedArrow
-            )
-        {
-            refresh.write_retention_sql_delete_expr = Some(retention_delete_expr);
-        }
 
         // Create the accelerator write mutex early so it can be shared between the DataConnector, Refresher and the AcceleratedTable.
         let accelerator_write_mutex: Arc<Mutex<()>> = Arc::new(Mutex::new(()));
@@ -5854,9 +5852,8 @@ impl DataFusion {
             // Snapshot before recreating (best-effort)
             if let Ok(layout) =
                 get_acceleration_layout(dataset, &self.accelerator_engine_registry).await
-                && let Some(accel_engine) =
-                    engine_to_acceleration_engine(acceleration_settings.engine)
             {
+                let accel_engine = engine_to_acceleration_engine(acceleration_settings.engine);
                 // The same engine-specific override the normal creation path resolves,
                 // so the archive is in the format that engine's bootstrap consumes —
                 // a Cayenne snapshot without its per-dataset metastore slice becomes
@@ -7131,7 +7128,7 @@ impl DataFusion {
         source: Arc<dyn DataConnector>,
         federated_read_table: FederatedTable,
     ) -> Result<()> {
-        tracing::debug!("Registering federated table {dataset:?}");
+        tracing::debug!("Registering federated table {}", dataset.name);
         let table_exists = self.ctx.table_exist(dataset.name.clone()).unwrap_or(false);
         if table_exists {
             return TableAlreadyExistsSnafu.fail();
@@ -8640,12 +8637,10 @@ async fn build_snapshot_creation_config(
     // that states it — rationale on `archive_would_be_unrestorable`. A copy per
     // publish path is how the periodic path came to publish an archive the
     // pre-recreation path already refused.
-    if engine_to_acceleration_engine(acceleration_settings.engine).is_some_and(|engine| {
-        data_accelerator_api::snapshots::archive_would_be_unrestorable(
-            &engine,
-            snapshot_engine_override.as_ref(),
-        )
-    }) {
+    if data_accelerator_api::snapshots::archive_would_be_unrestorable(
+        &engine_to_acceleration_engine(acceleration_settings.engine),
+        snapshot_engine_override.as_ref(),
+    ) {
         tracing::warn!(
             dataset = %dataset.name,
             "Dataset '{}' will not publish snapshots: its Cayenne metastore catalog is unavailable, so an archive of it would carry no metastore slice and could not be restored. Check that this dataset's `cayenne_metadata_dir` and data directory are readable.",
@@ -8748,11 +8743,6 @@ async fn build_snapshot_creation_config(
 
     let acceleration_engine = match acceleration_settings.engine {
         Engine::Cayenne => AccelerationEngine::Cayenne,
-        _ => {
-            // This code is unreachable since build_snapshot_creation_config is
-            // only called iff acceleration_file_path returned Some(<file_path>)
-            return Err(Error::UnsupportedAccelerationEngineForSnapshots);
-        }
     };
 
     Ok(SnapshotManager::try_new(
@@ -8808,10 +8798,7 @@ async fn build_snapshot_refresh_state(
     }
 
     // 2. engine must be snapshot-capable (file-based with a known layout).
-    let acceleration_engine = engine_to_acceleration_engine(acceleration_settings.engine)
-        .ok_or_else(|| Error::SnapshotRefreshModeUnsupportedEngine {
-            engine: acceleration_settings.engine.to_string(),
-        })?;
+    let acceleration_engine = engine_to_acceleration_engine(acceleration_settings.engine);
 
     // 3. accelerator must support reload_from_snapshot.
     let accelerator = df
@@ -8940,9 +8927,11 @@ mod installation_tests;
 #[cfg(test)]
 mod integer_overflow;
 
-/// Clears `source`'s dataset checkpoint and append cursor after its acceleration was
-/// recreated empty, as [`DataFusion::rebuild_acceleration`] does for a settings
-/// rebuild, so the refresh loads it as on a first start.
+/// Clears `source`'s dataset checkpoint, append cursor and source positions after
+/// its acceleration was recreated empty, so the refresh loads it as on a first start.
+///
+/// It must run before the data connector is built: a connector can read its positions
+/// when it is built, and one built earlier would keep using the positions this removes.
 async fn clear_recreated_acceleration_state(
     source: &dyn AccelerationSource,
     registry: Arc<AcceleratorEngineRegistry>,
@@ -8960,11 +8949,17 @@ async fn clear_recreated_acceleration_state(
     }
     crate::dataaccelerator::spice_sys::append_cursor_store_for(
         source,
-        registry,
+        Arc::clone(&registry),
         OpenOption::OpenExisting,
     )
     .await
     .clear()
+    .await?;
+    crate::dataaccelerator::spice_sys::clear_source_positions(
+        source,
+        registry,
+        OpenOption::OpenExisting,
+    )
     .await?;
     Ok(())
 }
@@ -8991,6 +8986,165 @@ mod tests {
             error.to_string(),
             "Acceleration mode `append` requires `time_column` parameter for source https://api.example.com/rows.csv?api_key=***. Configure `time_column` parameter and try again. For details, visit: https://spiceai.org/docs/reference/spicepod/datasets#time_column"
         );
+    }
+
+    /// `mode: file_create` recreates the table empty, so the positions its connector
+    /// resumed from are gone before the connector is built.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_recreated_acceleration_keeps_no_source_positions() {
+        use runtime_acceleration::{
+            Engine,
+            acceleration::{Acceleration, Mode},
+            sidecar::OpenOption,
+            testing::TestAccelerationSource,
+        };
+        use runtime_checkpoint_api::kafka::{KafkaCheckpoint, KafkaOffset};
+
+        let root = tempfile::tempdir().expect("tempdir");
+        let source = TestAccelerationSource::new("events").with_acceleration(Acceleration {
+            enabled: true,
+            engine: Engine::Cayenne,
+            mode: Mode::FileCreate,
+            params: [
+                (
+                    "cayenne_file_path".to_string(),
+                    root.path().join("data").to_string_lossy().into_owned(),
+                ),
+                (
+                    "cayenne_metadata_dir".to_string(),
+                    root.path().join("metadata").to_string_lossy().into_owned(),
+                ),
+            ]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        });
+        let runtime = RuntimeBuilder::new().build().await;
+        let registry = runtime.accelerator_engine_registry();
+        let accelerator = registry
+            .get_accelerator_engine(Engine::Cayenne)
+            .await
+            .expect("this build links the Cayenne engine");
+        accelerator.init(&source).await.expect("init");
+        // The offsets the connector of the dropped table recorded.
+        let kafka = accelerator
+            .sidecar(&source, OpenOption::CreateIfNotExists)
+            .await
+            .expect("sidecar")
+            .kafka_checkpoint_store()
+            .expect("kafka store");
+        kafka
+            .upsert(&KafkaCheckpoint {
+                consumer_group_id: "group-1".to_string(),
+                topic: "events".to_string(),
+                schema_json: "{}".to_string(),
+                offsets: vec![KafkaOffset {
+                    topic: "events".to_string(),
+                    partition: 0,
+                    offset: 999,
+                }],
+            })
+            .await
+            .expect("kafka checkpoint");
+
+        clear_recreated_acceleration_state(&source, registry)
+            .await
+            .expect("clear");
+
+        assert!(
+            kafka.get().await.expect("kafka get").is_none(),
+            "the Kafka offsets of the dropped table must not reach the new connector"
+        );
+    }
+
+    /// The Cayenne source of the recreate tests, with its data and metastore under `root`.
+    fn file_create_source(
+        root: &std::path::Path,
+    ) -> runtime_acceleration::testing::TestAccelerationSource {
+        use runtime_acceleration::{
+            Engine,
+            acceleration::{Acceleration, Mode},
+            testing::TestAccelerationSource,
+        };
+        TestAccelerationSource::new("events").with_acceleration(Acceleration {
+            enabled: true,
+            engine: Engine::Cayenne,
+            mode: Mode::FileCreate,
+            params: [
+                (
+                    "cayenne_file_path".to_string(),
+                    root.join("data").to_string_lossy().into_owned(),
+                ),
+                (
+                    "cayenne_metadata_dir".to_string(),
+                    root.join("metadata").to_string_lossy().into_owned(),
+                ),
+            ]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        })
+    }
+
+    /// A first start has no metastore, so no positions to clear.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_recreate_without_a_metastore_has_no_source_positions_to_clear() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let source = file_create_source(root.path());
+        let runtime = RuntimeBuilder::new().build().await;
+
+        clear_recreated_acceleration_state(&source, runtime.accelerator_engine_registry())
+            .await
+            .expect("a missing metastore holds no positions");
+    }
+
+    /// A metastore that exists but does not open fails the recreate: the connector would
+    /// otherwise resume from the positions of the table it dropped.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_recreate_fails_when_the_metastore_does_not_open() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let source = file_create_source(root.path());
+        std::fs::create_dir_all(root.path().join("metadata")).expect("metadata dir");
+        std::fs::write(
+            root.path().join("metadata").join("cayenne.db"),
+            b"not a SQLite database",
+        )
+        .expect("an unreadable metastore");
+        let runtime = RuntimeBuilder::new().build().await;
+
+        clear_recreated_acceleration_state(&source, runtime.accelerator_engine_registry())
+            .await
+            .expect_err("positions that cannot be cleared must not reach the new connector");
+    }
+
+    /// A metastore whose existence cannot be checked fails the recreate: it may hold the
+    /// positions of the table that was dropped.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_recreate_fails_when_the_metastore_cannot_be_checked() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().expect("tempdir");
+        let source = file_create_source(root.path());
+        let metadata = root.path().join("metadata");
+        std::fs::create_dir_all(&metadata).expect("metadata dir");
+        std::fs::set_permissions(&metadata, std::fs::Permissions::from_mode(0o000))
+            .expect("make the metadata dir unsearchable");
+        if std::fs::read_dir(&metadata).is_ok() {
+            // Running as root: permissions do not stop the check.
+            std::fs::set_permissions(&metadata, std::fs::Permissions::from_mode(0o755))
+                .expect("restore the metadata dir");
+            return;
+        }
+        let runtime = RuntimeBuilder::new().build().await;
+
+        let result =
+            clear_recreated_acceleration_state(&source, runtime.accelerator_engine_registry())
+                .await;
+        std::fs::set_permissions(&metadata, std::fs::Permissions::from_mode(0o755))
+            .expect("restore the metadata dir");
+
+        result.expect_err("a metastore that cannot be checked is not a missing one");
     }
 
     #[test]

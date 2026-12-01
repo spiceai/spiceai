@@ -149,7 +149,7 @@ Internal constants, not head fields and not user settings:
 | S | Staleness bound for a head confirmation | Per dataset, from its freshness need |
 | T_O | Age limit for uncommitted uploads | About a day |
 | Margin | Allowance in the writer's age check for one-second timestamps and skew between the store's servers | Set in step 1 |
-| Evidence horizon | Retention of attempt ids in checkpoint roots, measured as the head's store time | T_O |
+| Evidence horizon | Retention of attempt ids in checkpoint roots, measured on the store time of the batch each checkpoint ends at | T_O |
 
 The budgets must satisfy R ≤ B and H ≥ B + R + M; otherwise the record that makes
 a batch final may not fit beside it. H ≥ B + R is not enough, because the head's
@@ -313,8 +313,11 @@ attempt, while a **new attempt** has a fresh id and may carry re-planned bytes.
   unresolved*: it is never retried, as a database reports a connection dropped
   during `COMMIT`. Nothing is lost: it was never acknowledged, and a CDC position
   commits with its data, so a new owner resumes from the head and the source
-  re-delivers the rest. The horizon is T_O, measured on the head's store time,
-  and checkpoint roots drop older attempt ids, which bounds their size. Any
+  re-delivers the rest. The horizon is T_O, measured on the store time of the
+  batch a checkpoint ends at, and checkpoint roots drop older attempt ids, which
+  bounds their size. That batch is immutable, so a checkpoint's bytes are a
+  function of the log: a writer that stages a checkpoint again, after one that
+  landed without being recorded, finds an equal object. Any
   horizon is safe, because past it resolution reports unresolved, never
   rejected. T_O covers every retry that references an upload, since the age
   check refuses older uploads.
@@ -1233,12 +1236,12 @@ makes statistics part of the data they describe.
 
 | | Today (Cayenne) | Target | Why |
 |---|---|---|---|
-| **Who writes per-file statistics, and when** | A scan, on a cache miss: it reads the footer, and a background task saves a statistics row for the next process | The writer, in the `AddFiles` or `ReplaceFiles` record that adds the file, from the footer it has just written | Readers write nothing (decision 1.10). In an object-native metastore a reader's save would be an object upload and a log commit; with the writer recording statistics, a reader needs only read access and makes no commit that competes with ingest |
-| **What they describe** | The file with the position deletes known at that moment folded in | The file as written, with no deletes applied | A file never changes, so its statistics never go stale. Today a later process reuses a row that misses newer deletes |
-| **Where they live** | A separate statistics row keyed by (table, snapshot, path), apart from the file's manifest row (`cayenne_snapshot_file_statistics`) | Part of the file's entry, inline in the checkpoint pages of live files, so planning reads no footer | Planning needs statistics before it opens any file, and a footer read is one ranged GET per file whose cache does not survive a restart. One record and one lifecycle; with [flat files](#placement-and-the-data-path) the entry keeps its key across compactions, so nothing is recomputed |
-| **How a scan applies position deletes** | From a live in-memory cache, and the saved per-file row already has them folded in | From the scan's own captured snapshot: each file's row count is lowered by its position deletes, its bounds become inexact and its sum is dropped | A compaction that commits between a scan's capture and its plan cannot change that scan's answer |
+| **Who writes per-file statistics, and when** | Object-native metastore: the writer, in the `AddFiles` record that adds the file, from the footer it has just written; a scan writes none. SQLite metastore: a scan, on a cache miss: it reads the footer, and a background task saves a statistics row for the next process | The writer, in the `AddFiles` record that adds the file, from the footer it has just written; a replacement is `RemoveFiles` and `AddFiles`, which carries the new file's | Readers write nothing (decision 1.10). In an object-native metastore a reader's save would be an object upload and a log commit; with the writer recording statistics, a reader needs only read access and makes no commit that competes with ingest |
+| **What they describe** | Object-native metastore: the file as written, with no deletes applied. SQLite metastore: the file with the position deletes known at that moment folded in | The file as written, with no deletes applied | A file never changes, so its statistics never go stale. Today a later process reuses a row that misses newer deletes |
+| **Where they live** | Object-native metastore: part of the file's entry (`FileEntry.stats`), so they ride the checkpoint with it. SQLite metastore: a separate statistics row keyed by (table, snapshot, path), apart from the file's manifest row (`cayenne_snapshot_file_statistics`) | Part of the file's entry, inline in the checkpoint pages of live files, so planning reads no footer | Planning needs statistics before it opens any file, and a footer read is one ranged GET per file whose cache does not survive a restart. One record and one lifecycle; with [flat files](#placement-and-the-data-path) the entry keeps its key across compactions, so nothing is recomputed |
+| **How a scan applies position deletes** | From a live in-memory cache: the object-native metastore's recorded statistics are adjusted for them as a footer read is, and the SQLite metastore's saved row already has them folded in | From the scan's own captured snapshot: each file's row count is lowered by its position deletes, its bounds become inexact and its sum is dropped | A compaction that commits between a scan's capture and its plan cannot change that scan's answer |
 | **How a scan applies key deletes** | Per-file statistics are not changed; the delete filter above the scan marks its output inexact and subtracts an estimate from the table's row count | The same, from the scan's own captured snapshot | A key delete hides rows by key, not by position, so no per-file count can know which rows it hides |
-| **When they leave** | By a prune that keeps only the current snapshot's rows, run after a listing refresh or a partial compaction, separately from the files' removal | Only with the file's entry, in the `ForgetRetired` record that forgets the file; there is no separate statistics action | One rule for a file and everything about it, and no late write can bring back a forgotten file's statistics |
+| **When they leave** | Object-native metastore: with the file's entry; they record the schema they are laid out as, and a scan of another schema reads the footer instead. SQLite metastore: by a prune that keeps only the current snapshot's rows, run after a listing refresh or a partial compaction, separately from the files' removal | Only with the file's entry, in the `ForgetRetired` record that forgets the file; there is no separate statistics action | One rule for a file and everything about it, and no late write can bring back a forgotten file's statistics |
 | **Table statistics** | One row per table (`cayenne_table_statistics`): a statistics blob, the row count, NDV sketches and an exact flag that the writer sets when it saves them; nothing records which state they describe | `SetTableStats{ref, as_of}`; `apply` drops "exact" on any later data-changing record, and each checkpoint stores that; a replaced object is deleted T later, and has a fresh name like every object | Exactness is tied to the commit it describes, so an exact count cannot outlive the data it counted |
 
 **What stays.**
@@ -2247,6 +2250,20 @@ committed file sets, CDC, and the data-file lifecycle.
   - *replay after takeover:* PostgreSQL resumes from the committed position;
     SQS redelivers undeleted messages, so the new holder skips files the log
     already records.
+- **PostgreSQL consumer identity and rollback:** an object-native dataset's
+  generated slot is named for the dataset and the identity recorded in its state
+  location. Instances sharing that location share the slot; another location
+  has its own consumer. The SQLite copy retained for rollback keeps its
+  instance-scoped default slot.
+  Acknowledging the object-native copy therefore does not advance the SQLite
+  copy's default slot. An explicitly configured slot keeps its configured name
+  across upgrades: if its acknowledged position exceeds the durable position in
+  the copy being opened, that copy rebuilds from the source before resuming.
+  Separate slots can retain WAL independently while either copy is stopped;
+  the upgrade does not drop the rollback copy's slot.
+  The engine check is `test/spicescript/cayenne-vnext-rollback.yaml`: both slot
+  policies against both release lines, with source row oracles, slot identities
+  and positions, and a rebuild required only for the explicitly shared slot.
 - **Prerequisites:** data placement (step 6). Until then data files are on the
   writer's local disk, so a standby could neither read them nor take over
   (model: `standby-local-files`).
