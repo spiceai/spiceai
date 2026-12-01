@@ -1703,3 +1703,166 @@ async fn cluster_file_create_whose_recreate_fails_keeps_rows_and_state_together(
     );
     after.release_writer_leases().await;
 }
+
+/// Keys outside the partition expression have one visible copy after each write.
+#[tokio::test]
+async fn partition_moves_upsert_and_plain_insert() {
+    use datafusion_table_providers::util::column_reference::ColumnReference;
+    use datafusion_table_providers::util::constraints::UpsertOptions;
+    use runtime_acceleration::acceleration::OnConflictBehavior;
+
+    for flag in ["disabled", "enabled"] {
+        for upsert in [false, true] {
+            let base = tempfile::tempdir().expect("directory");
+            let mut source = dataset(base.path(), "orders", flag, Mode::File);
+            let mut acceleration = source.acceleration().expect("acceleration").clone();
+            let key = ColumnReference::new(vec!["id".into()]);
+            acceleration.primary_key = Some(key.clone());
+            if upsert {
+                acceleration
+                    .on_conflict
+                    .insert(key, OnConflictBehavior::Upsert(UpsertOptions::default()));
+            }
+            let plain_base = tempfile::tempdir().expect("plain directory");
+            let mut plain_source = dataset(plain_base.path(), "plain_orders", flag, Mode::File);
+            let mut plain_acceleration = plain_source
+                .acceleration()
+                .expect("plain acceleration")
+                .clone();
+            plain_acceleration
+                .primary_key
+                .clone_from(&acceleration.primary_key);
+            plain_acceleration
+                .on_conflict
+                .clone_from(&acceleration.on_conflict);
+            plain_source.set_acceleration(plain_acceleration);
+            let (plain_accelerator, plain_table) = start(&plain_source).await;
+            load(&plain_accelerator, &plain_source, &plain_table, 1..3).await;
+            acceleration.partition_by = vec![spicepod::partitioning::PartitionedBy {
+                name: "v".into(),
+                expression: "v".into(),
+            }];
+            source.set_acceleration(acceleration);
+            let (accelerator, table) = start(&source).await;
+            load(&accelerator, &source, &table, 1..3).await;
+            let ctx = SessionContext::new();
+            ctx.register_table("orders", Arc::clone(&table))
+                .expect("register");
+            for value in [20, 30, 10] {
+                let batch = RecordBatch::try_new(
+                    schema(),
+                    vec![
+                        Arc::new(Int64Array::from(vec![1])),
+                        Arc::new(Int64Array::from(vec![value])),
+                    ],
+                )
+                .expect("batch");
+                let plain_input =
+                    MemorySourceConfig::try_new_exec(&[vec![batch.clone()]], schema(), None)
+                        .expect("plain input");
+                let plain_plan = plain_table
+                    .insert_into(&ctx.state(), plain_input, InsertOp::Append)
+                    .await
+                    .expect("plain append plan");
+                collect(plain_plan, ctx.task_ctx())
+                    .await
+                    .expect("plain append");
+                let input = MemorySourceConfig::try_new_exec(&[vec![batch]], schema(), None)
+                    .expect("input");
+                let plan = table
+                    .insert_into(&ctx.state(), input, InsertOp::Append)
+                    .await
+                    .expect("append plan");
+                collect(plan, ctx.task_ctx()).await.expect("append");
+                let rows = cluster_rows(&table).await;
+                assert_eq!(
+                    rows,
+                    cluster_rows(&plain_table).await,
+                    "partitioned and plain keyed INSERT agree"
+                );
+                assert_eq!(rows, vec![(1, value), (2, 20)], "{flag}, upsert={upsert}");
+            }
+            if upsert {
+                // Resolve a key across batches before routing its last arrival.
+                let batches = [40, 50].map(|value| {
+                    RecordBatch::try_new(
+                        schema(),
+                        vec![
+                            Arc::new(Int64Array::from(vec![1])),
+                            Arc::new(Int64Array::from(vec![value])),
+                        ],
+                    )
+                    .expect("batch")
+                });
+                let input = MemorySourceConfig::try_new_exec(&[batches.to_vec()], schema(), None)
+                    .expect("input");
+                let plan = table
+                    .insert_into(&ctx.state(), input, InsertOp::Append)
+                    .await
+                    .expect("append plan");
+                collect(plan, ctx.task_ctx())
+                    .await
+                    .expect("append repeated key");
+                assert_eq!(cluster_rows(&table).await, vec![(1, 50), (2, 20)]);
+
+                let reader_table = Arc::clone(&table);
+                let reader = tokio::spawn(async move {
+                    for _ in 0..20 {
+                        let rows = cluster_rows(&reader_table).await;
+                        assert_eq!(
+                            rows.iter().filter(|(id, _)| *id == 1).count(),
+                            1,
+                            "{rows:?}"
+                        );
+                        assert_eq!(rows.len(), 2, "{rows:?}");
+                        tokio::task::yield_now().await;
+                    }
+                });
+                for value in [10, 20, 30, 10] {
+                    ctx.sql(&format!("INSERT INTO orders VALUES (1, {value})"))
+                        .await
+                        .expect("move plan")
+                        .collect()
+                        .await
+                        .expect("move");
+                }
+                reader.await.expect("atomic reader");
+            }
+            // A failed statement must leave both sides of the move untouched.
+            let before = cluster_rows(&table).await;
+            async {
+                ctx.sql("INSERT INTO orders VALUES (1, 40), (NULL, 50)")
+                    .await?
+                    .collect()
+                    .await
+            }
+            .await
+            .expect_err("a NULL primary key fails the whole statement");
+            assert_eq!(cluster_rows(&table).await, before);
+            let parent = spice_table::find_concrete::<
+                runtime_table_partition::provider::PartitionTableProvider,
+            >(table.as_ref(), spice_table::LayerWalk::Write)
+            .expect("partitioned table");
+            for partition in parent.partition_table_providers().await {
+                partition
+                    .downcast_ref::<cayenne::CayenneTableProvider>()
+                    .expect("child")
+                    .force_full_compaction()
+                    .await
+                    .expect("compact child");
+            }
+            assert_eq!(
+                cluster_rows(&table).await,
+                before,
+                "compaction preserves moved keys"
+            );
+            accelerator.release_writer_leases().await;
+            let (_, reopened) = start(&source).await;
+            assert_eq!(
+                cluster_rows(&reopened).await,
+                before,
+                "reopen preserves moved keys"
+            );
+        }
+    }
+}

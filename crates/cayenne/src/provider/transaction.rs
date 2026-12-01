@@ -257,6 +257,25 @@ impl CayenneTransaction {
     /// cross-database participant set; or the underlying catalog / object-store
     /// error if preparing or committing the fused write fails.
     pub async fn commit(&self) -> Result<TransactionCommit> {
+        self.commit_inner(None).await
+    }
+
+    /// Commit a partitioned write while excluding parent scan-view captures.
+    /// The fence remains held through a CDC scope owner's deferred publication.
+    ///
+    /// # Errors
+    /// Returns the same validation and publication errors as [`Self::commit`].
+    pub async fn commit_with_partition_fence(
+        &self,
+        fence: Arc<tokio::sync::RwLock<()>>,
+    ) -> Result<TransactionCommit> {
+        self.commit_inner(Some(fence.write_owned().await)).await
+    }
+
+    async fn commit_inner(
+        &self,
+        publication: Option<tokio::sync::OwnedRwLockWriteGuard<()>>,
+    ) -> Result<TransactionCommit> {
         if self.has_unregistered_read() {
             rollback_staged(self.take_all()).await;
             return Err(Error::Internal {
@@ -442,6 +461,7 @@ impl CayenneTransaction {
             drop(fence_guards);
             drop(visibility_guards);
             drop(write_guards);
+            drop(publication);
         };
         if left_to_scope_owner {
             let state = Arc::new(parking_lot::Mutex::new(Some(publish)));

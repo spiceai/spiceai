@@ -89,6 +89,7 @@ pub struct CayenneStagedUpsert {
     stats: Arc<ColumnStatsAccumulator>,
     row_count: u64,
     superseded: usize,
+    invalidate_pk_cache: bool,
 }
 
 impl std::fmt::Debug for CayenneStagedUpsert {
@@ -117,6 +118,7 @@ impl CayenneStagedUpsert {
             stats: staged.stats,
             row_count: staged.row_count,
             superseded: staged.superseded,
+            invalidate_pk_cache: false,
         }
     }
 
@@ -201,6 +203,7 @@ impl CayenneStagedUpsert {
             stats: self.stats,
             row_count: self.row_count,
             superseded: self.superseded,
+            invalidate_pk_cache: self.invalidate_pk_cache,
             publish,
         })
     }
@@ -297,6 +300,7 @@ pub struct PreparedTxnCommit {
     stats: Arc<ColumnStatsAccumulator>,
     row_count: u64,
     superseded: usize,
+    invalidate_pk_cache: bool,
     /// The deferred on-conflict publish (trunk's `durable_payload` model): its
     /// `durable_payload` carries the delete-vector files, protected-snapshot
     /// sequence, inline tombstone, and deferred flips, applied in the shared
@@ -454,7 +458,7 @@ impl PreparedTxnCommit {
             live_rows_delta,
             published_live_rows_delta,
         );
-        if retention_requested {
+        if retention_requested || self.invalidate_pk_cache {
             self.table.clear_cached_pk_keyset();
         } else {
             self.table
@@ -513,6 +517,95 @@ impl CayenneTableProvider {
             token,
             staged,
         ))
+    }
+
+    /// Resolve repeated keys before routing a statement across partitions.
+    ///
+    /// # Errors
+    /// Returns an error if a primary key cannot be encoded or is null.
+    pub fn resolve_partitioned_keys(
+        &self,
+        batches: Vec<arrow::array::RecordBatch>,
+    ) -> Result<Vec<arrow::array::RecordBatch>> {
+        match self.key_resolver()? {
+            Some(resolver) => resolver.collapse_write(batches),
+            None => Ok(batches),
+        }
+    }
+
+    /// Apply this partition's duplicate-key INSERT policy without publishing rows.
+    /// The coordinator uses private keysets and validates their tokens at commit.
+    ///
+    /// # Errors
+    /// Returns an error if validation or the input stream fails.
+    pub async fn filter_partitioned_insert(
+        &self,
+        data: SendableRecordBatchStream,
+    ) -> Result<Vec<arrow::array::RecordBatch>> {
+        use futures::TryStreamExt;
+        self.prepare_stream_for_insert_offlock(data)
+            .await?
+            .stream
+            .try_collect()
+            .await
+            .map_err(|source| Error::DataFusion { source })
+    }
+
+    /// Stage target rows together with deletions of keys routed to other partitions.
+    /// Neither part is published until the coordinator commits the transaction.
+    ///
+    /// # Errors
+    /// Returns an error if key validation or staging fails.
+    pub async fn begin_staged_partition_upsert_occ(
+        &self,
+        token: TransactionWriteToken,
+        data: SendableRecordBatchStream,
+        foreign: SendableRecordBatchStream,
+        target_partitions: usize,
+    ) -> Result<CayenneStagedUpsert> {
+        use futures::StreamExt;
+        let mut foreign = self.prepare_stream_for_insert_offlock(foreign).await?;
+        let state = foreign.post_validation();
+        while let Some(batch) = foreign.stream.next().await {
+            batch.map_err(|source| Error::DataFusion { source })?;
+        }
+        let mut deletions = state
+            .lock()
+            .take()
+            .unwrap_or_default()
+            .on_conflict_deletions;
+        // Deleting a moved key leaves it in the cached keyset, so only then is
+        // the cache dropped; otherwise it records the target keys as usual.
+        let deletes_foreign_keys = !(deletions.delete_specs.is_empty()
+            && deletions.deleted_pk_i64.is_empty()
+            && deletions.deleted_row_keys.is_empty()
+            && deletions.deleted_inlined_pk_i64.is_empty()
+            && deletions.deleted_inlined_row_keys.is_empty()
+            && deletions.reinserted_over_tombstone == 0);
+        let staged = self.stage_upsert_data(data, target_partitions).await?;
+        let mut staged = CayenneStagedUpsert::new(self.clone_for_write(), token, staged);
+        let target = &mut staged.on_conflict_deletions;
+        for (file, positions) in deletions.delete_specs.drain() {
+            target
+                .delete_specs
+                .entry(file)
+                .or_default()
+                .extend(positions);
+        }
+        target.deleted_pk_i64.append(&mut deletions.deleted_pk_i64);
+        target
+            .deleted_row_keys
+            .append(&mut deletions.deleted_row_keys);
+        target
+            .deleted_inlined_pk_i64
+            .append(&mut deletions.deleted_inlined_pk_i64);
+        target
+            .deleted_inlined_row_keys
+            .append(&mut deletions.deleted_inlined_row_keys);
+        target.reinserted_over_tombstone += deletions.reinserted_over_tombstone;
+        staged.superseded = target.total_superseded();
+        staged.invalidate_pk_cache = deletes_foreign_keys;
+        Ok(staged)
     }
 
     /// Validate the incoming rows for PK conflicts (off-lock: private keyset, no

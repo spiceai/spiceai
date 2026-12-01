@@ -136,6 +136,19 @@ impl std::fmt::Debug for CayennePartitionCreator {
 }
 
 impl CayennePartitionCreator {
+    /// Whether a primary key can occur in more than one partition.
+    #[must_use]
+    pub fn keys_can_move_partitions(&self) -> bool {
+        !self.primary_key.is_empty()
+            && self.partition_by.iter().any(|partition| {
+                partition
+                    .expression
+                    .column_refs()
+                    .iter()
+                    .any(|column| !self.primary_key.contains(&column.name))
+            })
+    }
+
     /// Create a partition creator that runs no interval compaction and is not a
     /// dual-write target. Both engines that open Cayenne tables opt into a
     /// compaction budget with [`Self::with_background_compaction`]; only the
@@ -322,7 +335,12 @@ impl CayennePartitionCreator {
         )
         .with_context(Arc::clone(&self.context))
         .with_retention_filters(self.retention_filters.clone())
-        .with_scan_view_reuse(self.scan_view_reuse)
+        .with_scan_view_reuse(if self.keys_can_move_partitions() {
+            // Independently aged child views could show both sides of a key move.
+            ScanViewReuse::WithinLag(std::time::Duration::ZERO)
+        } else {
+            self.scan_view_reuse
+        })
         .with_secondary_indexes(self.secondary_indexes.clone())
         .with_schema_indexes(&self.schema)
         .with_dataset_name(&self.table_name)

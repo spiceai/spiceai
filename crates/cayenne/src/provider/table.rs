@@ -48660,11 +48660,15 @@ impl CayenneTableProvider {
         let reuse = if follows {
             // No write of this instance invalidates a replica's view: it is
             // reused for the replica's lag, and "as it is now" confirms the head.
-            ScanViewReuse::WithinLag(if current {
-                Duration::ZERO
-            } else {
-                self.replica_view_lag()
-            })
+            ScanViewReuse::WithinLag(
+                if current
+                    || matches!(self.scan_view_reuse, ScanViewReuse::WithinLag(lag) if lag.is_zero())
+                {
+                    Duration::ZERO
+                } else {
+                    self.replica_view_lag()
+                },
+            )
         } else if current {
             ScanViewReuse::UntilInvalidated
         } else {

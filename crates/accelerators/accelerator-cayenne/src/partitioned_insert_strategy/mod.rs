@@ -51,6 +51,7 @@ limitations under the License.
 
 mod append;
 mod insert;
+mod moving_append;
 mod native_append;
 
 #[cfg(test)]
@@ -540,6 +541,22 @@ impl InsertStrategy for CayennePartitionedInsertStrategy {
                     &context.partition_by,
                     Arc::clone(&context.schema),
                 )?;
+                if context
+                    .creator
+                    .as_any()
+                    .downcast_ref::<cayenne::CayennePartitionCreator>()
+                    .is_some_and(cayenne::CayennePartitionCreator::keys_can_move_partitions)
+                {
+                    let sink = Arc::new(moving_append::MovingPartitionAppendSink::new(
+                        Arc::clone(&context.publication_fence),
+                        Arc::clone(&self.coordinator_lock),
+                        Arc::clone(&context.creator),
+                        Arc::clone(&context.partitions),
+                        Arc::clone(&context.schema),
+                        physical_exprs,
+                    ));
+                    return Ok(Arc::new(DataSinkExec::new(input, sink, None)));
+                }
                 let sink: Arc<dyn datafusion_datasource::sink::DataSink> = match &self.commits {
                     PartitionCommits::Sqlite(catalog) => {
                         Arc::new(append::CayennePartitionedAppendSink::new(

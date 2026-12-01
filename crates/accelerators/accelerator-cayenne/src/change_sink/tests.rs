@@ -1052,11 +1052,22 @@ async fn an_object_native_partitioned_cdc_write_commits_its_position_with_its_da
             "lsn 7",
         ),
         (
-            vec![("u", 1, "eu"), ("c", 5, "us"), ("d", 3, "ap")],
+            vec![("u", 1, "us"), ("c", 5, "us"), ("d", 3, "ap")],
             "lsn 8",
         ),
     ];
     for (changes, lsn) in batches {
+        // Warm just the old partition before moving its key, so independently
+        // aged child scan views cannot conceal a duplicate in the full scan.
+        if lsn == "lsn 8" {
+            ctx.read_table(Arc::clone(&table))
+                .expect("read old partition")
+                .filter(col("region").eq(lit("eu")))
+                .expect("old partition filter")
+                .collect()
+                .await
+                .expect("warm old partition");
+        }
         let saver = Arc::clone(&catalog);
         let position: runtime_acceleration::change_sink::PositionWrite = Box::pin(async move {
             saver

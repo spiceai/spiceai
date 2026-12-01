@@ -103,6 +103,8 @@ pub struct PartitionTableProvider {
     /// order its input does, so two such writes running at once could each hold
     /// a partition the other is waiting for.
     write_coordinator: Arc<tokio::sync::Mutex<()>>,
+    /// Protects a scan's child-view capture from cross-partition publication.
+    publication_fence: Arc<RwLock<()>>,
 }
 
 impl PartitionTableProvider {
@@ -117,6 +119,10 @@ impl PartitionTableProvider {
         data_filters: &[Expr],
         limit: Option<usize>,
     ) -> Result<Vec<Arc<dyn ExecutionPlan>>, DataFusionError> {
+        // Staging may itself read this table. Only publication excludes the
+        // capture of a scan's child views, so input scans do not wait on their
+        // own writer. The catalog token also detects remote commits.
+        let _publication = self.publication_fence.read().await;
         let snapshot_error =
             |error: super::creator::Error| DataFusionError::External(Box::new(error));
         for _ in 0..Self::SNAPSHOT_ATTEMPTS {
@@ -302,6 +308,7 @@ impl PartitionTableProvider {
             schema,
             insert_strategy: Arc::new(DefaultInsertStrategy),
             write_coordinator: Arc::new(tokio::sync::Mutex::new(())),
+            publication_fence: Arc::new(RwLock::new(())),
         })
     }
 
@@ -603,6 +610,7 @@ impl TableProvider for PartitionTableProvider {
         insert_op: InsertOp,
     ) -> Result<Arc<dyn ExecutionPlan>, DataFusionError> {
         let ctx = PartitionContext {
+            publication_fence: Arc::clone(&self.publication_fence),
             creator: Arc::clone(&self.creator),
             partition_by: self.partition_by.clone(),
             partitions: Arc::clone(&self.partitions),
