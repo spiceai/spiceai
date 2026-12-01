@@ -1,12 +1,14 @@
 name: acceleration-source-change
-duration: 194s
+duration: 100s
 description: >
   A file acceleration answers from the source its dataset names once the
   Spicepod points the dataset at another source: across a restart, while Spice
   runs, and when the dataset is removed and declared again. Known failing: the
   acceleration's checkpoint marks it loaded, and with no refresh interval no
   refresh runs when the dataset loads again, so the rows the earlier source
-  loaded are served, and the dataset reads Ready.
+  loaded are served, and the dataset reads Ready. With the object-native
+  metastore a changed `from` fails the dataset until a restart into
+  `mode: file_create` rebuilds the copy.
 
 sources:
   src: { kind: postgres }
@@ -45,12 +47,40 @@ steps:
   # The Spicepod points the dataset at another table while Spice is stopped.
   - restart:
       patch: { datasets: { items: { from: 'postgres:public.items_b' } } }
+    except: cayenne-object-native
+  # In the object-native metastore a copy records its definition, and another
+  # `from` is another one (#16826): the dataset fails, naming the change, until
+  # a restart into `mode: file_create` rebuilds the copy from the new source.
+  - restart:
+      ready: false
+      patch: { datasets: { items: { from: 'postgres:public.items_b' } } }
+    only: cayenne-object-native
+  - assert-status: { dataset: items, status: Error, message-contains: "(`from` changed)" }
+    eventually: 60s
+    only: cayenne-object-native
+  - restart:
+      patch: { datasets: { items: { acceleration: { mode: file_create } } } }
+    only: cayenne-object-native
+  - restart:
+      patch: { datasets: { items: { acceleration: { mode: file } } } }
+    only: cayenne-object-native
   - query: SELECT id, name FROM items ORDER BY id
     eventually: 30s
     expect: { rows: [['20', 'y']] }
 
   # The same while Spice runs.
   - edit-spicepod: { datasets: { items: { from: 'postgres:public.items_c' } } }
+  - assert-status: { dataset: items, status: Error, message-contains: "(`from` changed)" }
+    eventually: 60s
+    only: cayenne-object-native
+  - edit-spicepod: { datasets: { items: { acceleration: { mode: file_create } } } }
+    only: cayenne-object-native
+  - query: SELECT id, name FROM items ORDER BY id
+    eventually: 30s
+    expect: { rows: [['30', 'z']] }
+    only: cayenne-object-native
+  - edit-spicepod: { datasets: { items: { acceleration: { mode: file } } } }
+    only: cayenne-object-native
   - query: SELECT id, name FROM items ORDER BY id
     eventually: 30s
     expect: { rows: [['30', 'z']] }
@@ -67,6 +97,17 @@ steps:
             name: items
             params: ${sources.src.params}
             acceleration: { enabled: true, engine: cayenne, mode: file }
+  - assert-status: { dataset: items, status: Error, message-contains: "(`from` changed)" }
+    eventually: 60s
+    only: cayenne-object-native
+  - edit-spicepod: { datasets: { items: { acceleration: { mode: file_create } } } }
+    only: cayenne-object-native
+  - query: SELECT id, name FROM items ORDER BY id
+    eventually: 30s
+    expect: { rows: [['20', 'y']] }
+    only: cayenne-object-native
+  - edit-spicepod: { datasets: { items: { acceleration: { mode: file } } } }
+    only: cayenne-object-native
   - query: SELECT id, name FROM items ORDER BY id
     eventually: 30s
     expect: { rows: [['20', 'y']] }
