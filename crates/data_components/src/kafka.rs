@@ -780,11 +780,27 @@ impl KafkaConsumer {
                     .context(MetadataTopicNotFoundSnafu {
                         topic: topic.clone(),
                     })?;
-                Ok(topic_metadata
+                // A topic the broker does not have comes back as an entry with an
+                // error and no partitions. Assigning nothing would leave sampling
+                // waiting for a message that never arrives, so it is an error.
+                if let Some(error) = topic_metadata.error() {
+                    return Err(Error::UnableToSubscribeToTopic {
+                        topic: topic.clone(),
+                        source: KafkaError::MetadataFetch(error.into()),
+                    });
+                }
+                let partitions: Vec<i32> = topic_metadata
                     .partitions()
                     .iter()
                     .map(MetadataPartition::id)
-                    .collect())
+                    .collect();
+                ensure!(
+                    !partitions.is_empty(),
+                    MetadataTopicNotFoundSnafu {
+                        topic: topic.clone(),
+                    }
+                );
+                Ok(partitions)
             })
             .await
             .context(TaskJoinSnafu)??
