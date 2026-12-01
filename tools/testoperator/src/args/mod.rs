@@ -69,6 +69,11 @@ pub enum Commands {
     /// (see tools/spicescript/README.md). Unix only.
     #[cfg(unix)]
     Script(spicescript::Args),
+    /// Start a script's `rustfs` object store, optionally behind its latency
+    /// proxy, print the `S3_*` variables a spicepod reads to reach it, and
+    /// serve until interrupted. Unix only.
+    #[cfg(unix)]
+    ObjectStore(spicescript::ObjectStoreArgs),
 }
 
 #[derive(Subcommand)]

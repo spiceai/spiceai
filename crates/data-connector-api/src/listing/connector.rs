@@ -1771,7 +1771,7 @@ pub trait ListingTableConnector: DataConnector {
         crate::DataConnectorError::UnableToConnectInternal {
             dataconnector: format!("{self}"),
             connector_component: ConnectorComponent::from(dataset),
-            source: error.into(),
+            source: self.get_params().redact_error_source(error.into()),
         }
     }
 
@@ -3493,6 +3493,11 @@ mod tests {
 
     const TEST_PARAMETERS: &[ParameterSpec] = LISTING_TABLE_PARAMETERS;
 
+    const HTTP_SECRET_PARAMETERS: &[ParameterSpec] = &[
+        ParameterSpec::component("password").secret(),
+        ParameterSpec::component("token").secret(),
+    ];
+
     fn setup_connector(
         path: String,
         params: HashMap<String, String>,
@@ -3510,6 +3515,56 @@ mod tests {
             connector,
             DatasetSpec::new(path, TableReference::bare("test")),
         )
+    }
+
+    #[tokio::test]
+    async fn handle_object_store_error_redacts_http_401_secret() {
+        const TOKEN: &str = "tok-secret-1-CANARY";
+        const PASSWORD: &str = "hunter2-CANARY-PW";
+        let connector = TestConnector {
+            params: Parameters::new(
+                vec![
+                    ("password".to_string(), PASSWORD.to_string().into()),
+                    ("token".to_string(), TOKEN.to_string().into()),
+                ],
+                "http",
+                HTTP_SECRET_PARAMETERS,
+            )
+            .with_secret_sources(HashMap::from([
+                (
+                    "password".to_string(),
+                    "${secrets:HTTP_PASSWORD}".to_string(),
+                ),
+                ("token".to_string(), "${secrets:HTTP_TOKEN}".to_string()),
+            ])),
+        };
+        let dataset = DatasetSpec::new(
+            "https://httpbin.org/status/401",
+            TableReference::bare("http401"),
+        );
+        let body = format!(
+            "Server returned non-2xx status code: 401 Unauthorized: \
+             invalid token {TOKEN} for user (password={PASSWORD})"
+        );
+        let error = object_store::Error::Generic {
+            store: "HTTP",
+            source: body.into(),
+        };
+        let message = connector
+            .handle_object_store_error(&dataset, error)
+            .to_string();
+        assert!(
+            !message.contains(TOKEN),
+            "resolved HTTP token leaked in dataset error: {message}"
+        );
+        assert!(
+            !message.contains(PASSWORD),
+            "resolved HTTP password leaked in dataset error: {message}"
+        );
+        assert!(
+            message.contains("401") || message.contains("Unauthorized"),
+            "redacted error should still name the HTTP failure: {message}"
+        );
     }
 
     #[tokio::test]

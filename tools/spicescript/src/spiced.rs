@@ -1033,6 +1033,7 @@ impl Spiced {
                     serde_json::Value::Number(n) if n.is_i64() => arrow::datatypes::DataType::Int64,
                     serde_json::Value::Number(_) => arrow::datatypes::DataType::Float64,
                     serde_json::Value::Bool(_) => arrow::datatypes::DataType::Boolean,
+                    serde_json::Value::Object(_) => arrow::datatypes::DataType::Binary,
                     serde_json::Value::Null => arrow::datatypes::DataType::Null,
                     _ => arrow::datatypes::DataType::Utf8,
                 };
@@ -1040,7 +1041,30 @@ impl Spiced {
                     Some(arrow::datatypes::DataType::Null) | None => from_value,
                     Some(declared) => declared,
                 };
-                let column: ArrayRef = if text.is_none() {
+                let column: ArrayRef = if let Some(binary) = value.as_object() {
+                    ensure!(
+                        binary.len() == 1,
+                        "a binary parameter has only a `binary` key"
+                    );
+                    let hex = binary
+                        .get("binary")
+                        .and_then(serde_json::Value::as_str)
+                        .context("a binary parameter is {binary: <hex string>}")?;
+                    let bytes = hex::decode(hex).context("invalid hexadecimal binary parameter")?;
+                    let raw: ArrayRef =
+                        Arc::new(arrow::array::BinaryArray::from(vec![bytes.as_slice()]));
+                    ensure!(
+                        matches!(
+                            target,
+                            arrow::datatypes::DataType::Binary
+                                | arrow::datatypes::DataType::LargeBinary
+                                | arrow::datatypes::DataType::BinaryView
+                        ),
+                        "binary parameter {} has incompatible declared type {target}",
+                        i + 1
+                    );
+                    arrow::compute::cast(&raw, &target)?
+                } else if text.is_none() {
                     arrow::array::new_null_array(&target, 1)
                 } else {
                     let raw: ArrayRef = Arc::new(StringArray::from(vec![text]));
