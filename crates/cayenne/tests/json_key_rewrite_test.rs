@@ -1201,18 +1201,29 @@ fn aggregate_group_types(plan: &Arc<dyn ExecutionPlan>) -> TestResult<Vec<Vec<Da
     Ok(found)
 }
 
-/// For each `AggregateExec` of `plan`, outermost first, whether DataFusion gives
-/// its group by the group values that pack each row's key into one integer.
-fn aggregates_pack_group_keys(plan: &Arc<dyn ExecutionPlan>) -> TestResult<Vec<bool>> {
+/// For each `AggregateExec` of `plan`, outermost first, the types of the group
+/// keys its rows carry, and whether DataFusion gives its group by the group
+/// values that pack each row's key into one integer. Both come from the group
+/// schema the aggregate's stream builds its group values for: its group
+/// expressions over its input's schema (a final aggregate's `input_schema()` is
+/// the partial aggregate's input, whose columns are in another order).
+fn aggregate_group_keys(plan: &Arc<dyn ExecutionPlan>) -> TestResult<Vec<(Vec<DataType>, bool)>> {
     let mut found = Vec::new();
     let mut pending = vec![Arc::clone(plan)];
     while let Some(node) = pending.pop() {
         if let Some(aggregate) = node.downcast_ref::<AggregateExec>() {
             let schema = aggregate
                 .group_expr()
-                .group_schema(&aggregate.input_schema())?;
+                .group_schema(aggregate.input().schema().as_ref())?;
             let ordering = GroupOrdering::try_new(aggregate.input_order_mode())?;
-            found.push(packs_group_keys(&schema, &ordering));
+            found.push((
+                schema
+                    .fields()
+                    .iter()
+                    .map(|field| field.data_type().clone())
+                    .collect(),
+                packs_group_keys(&schema, &ordering),
+            ));
         }
         pending.extend(node.children().into_iter().cloned());
     }
@@ -1227,16 +1238,13 @@ async fn assert_packs_group_keys(
     types: &[DataType],
 ) -> TestResult {
     let plan = ctx.sql(sql).await?.create_physical_plan().await?;
-    let groups = aggregate_group_types(&plan)?;
+    let groups = aggregate_group_keys(&plan)?;
     assert!(
-        !groups.is_empty() && groups.iter().all(|group| group.as_slice() == types),
-        "{sql}: every aggregate must group on {types:?}: {groups:?}\n{}",
-        displayable(plan.as_ref()).indent(true)
-    );
-    let packed = aggregates_pack_group_keys(&plan)?;
-    assert!(
-        packed.iter().all(|packs| *packs),
-        "{sql}: every aggregate must pack its group keys into one integer: {packed:?}\n{}",
+        !groups.is_empty()
+            && groups
+                .iter()
+                .all(|(group, packs)| group.as_slice() == types && *packs),
+        "{sql}: every aggregate must group on {types:?} and pack its group keys into one integer: {groups:?}\n{}",
         displayable(plan.as_ref()).indent(true)
     );
     Ok(())
