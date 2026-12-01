@@ -1883,21 +1883,19 @@ async fn a_commit_does_not_wait_for_a_statistics_blob_upload() {
 
     let statistics_blob = b"statistics whose upload is held".to_vec();
     let ndv_sketches = b"ndv sketches uploaded alongside".to_vec();
-    // Hold both blob uploads, so a commit waiting on either one shows.
-    let digests = [
-        blake3::hash(&statistics_blob).to_hex().to_string(),
-        blake3::hash(&ndv_sketches).to_hex().to_string(),
-    ];
-    faults.arm(
-        Op::Put,
-        move |path| {
-            path.as_ref().contains("/objects/blobs/")
-                && digests
-                    .iter()
-                    .any(|digest| path.as_ref().ends_with(digest.as_str()))
-        },
-        Fault::Hold,
-    );
+    // Hold both blob uploads, so a commit waiting on either one shows. A rule
+    // holds one request, so each blob gets its own.
+    for blob in [&statistics_blob, &ndv_sketches] {
+        let digest = blake3::hash(blob).to_hex().to_string();
+        faults.arm(
+            Op::Put,
+            move |path| {
+                path.as_ref().contains("/objects/blobs/")
+                    && path.as_ref().ends_with(digest.as_str())
+            },
+            Fault::Hold,
+        );
+    }
     let update = tokio::spawn({
         let catalog = Arc::clone(&catalog);
         let stats = TableStatistics {
@@ -1909,15 +1907,18 @@ async fn a_commit_does_not_wait_for_a_statistics_blob_upload() {
         };
         async move { catalog.upsert_table_statistics(&stats).await }
     });
+    // `wait_held(after)` returns the lowest held id above `after`, so pass the last one.
     let mut held = Vec::new();
     for _ in 0..2 {
         held.push(
-            tokio::time::timeout(std::time::Duration::from_secs(10), faults.wait_held(None))
-                .await
-                .expect("both blob uploads start"),
+            tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                faults.wait_held(held.last().copied()),
+            )
+            .await
+            .expect("both blob uploads start together, before the commit slot"),
         );
     }
-    held.sort_unstable();
 
     tokio::time::timeout(
         std::time::Duration::from_secs(10),
