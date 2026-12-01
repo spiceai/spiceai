@@ -1,5 +1,5 @@
 name: cluster-scheduler-restart
-duration: 95s
+duration: 278s
 tags: [long]
 description: >
   A cluster scheduler killed and started again at once, on the same
@@ -8,6 +8,8 @@ description: >
 
 sources:
   src: { kind: postgres }
+  # The state location of object-native-s3.
+  lake: { kind: rustfs }
 
 # The spicepod as written, and the same with the object-native Cayenne
 # metastore (`runtime.params.cayenne_vnext`), which a cluster's executors
@@ -16,6 +18,7 @@ sources:
 variants:
   as-written: federated
   object-native: object-native
+  object-native-s3: object-native-s3
 
 spicepod:
   version: v1
@@ -44,7 +47,9 @@ steps:
       contains: ['^state/cayenne/v1/datasets/t-[^/]+/partitions/[0-9a-f-]{36}/head$']
       lacks-content: { '^state/cayenne/.*/leases/writer\.json$': '"holder-identity": "[^"]*[0-9]-[0-9]+"' }
     only: object-native
+  - assert-objects: { source: lake, prefix: state/cayenne/v1/datasets/t-, contains: /partitions/ }
+    only: object-native-s3
   - assert-log: { lacks: ['uses the SQLite Cayenne metastore', 'does not support cluster mode yet'] }
-    only: object-native
+    only: [object-native, object-native-s3]
   - assert-log: { lacks: ['uses the SQLite Cayenne metastore', 'does not support cluster mode yet', 'Fenced'], executors: true }
-    only: object-native
+    only: [object-native, object-native-s3]

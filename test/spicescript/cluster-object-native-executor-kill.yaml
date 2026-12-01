@@ -1,5 +1,5 @@
 name: cluster-object-native-executor-kill
-duration: 453s
+duration: 911s
 tags: [long]
 description: >
   On a cluster of two executors and a spare, with the object-native Cayenne
@@ -15,12 +15,15 @@ description: >
 
 sources:
   src: { kind: postgres }
+  # The state location of object-native-s3.
+  lake: { kind: rustfs }
 
 matrix:
   refresh: [append, changes]
 
 variants:
   object-native: object-native
+  object-native-s3: object-native-s3
 
 spicepod:
   version: v1
@@ -44,6 +47,9 @@ defaults:
   cluster: { executors: 2, spare: 1 }
   cluster-partition-by: { '*': id }
   expect: { oracle: src }
+  # The writer runs for as long as each instance takes, so the variants'
+  # sources end with different rows; each is checked against its own.
+  compare-variants: false
 
 steps:
   # Rows carry an increasing timestamp, so an append refresh asks only for
@@ -64,8 +70,19 @@ steps:
       contains: ['^state/cayenne/v1/datasets/t-[^/]+/partitions/[0-9a-f-]{36}/head$']
       lacks-content: { '^state/cayenne/.*/leases/writer\.json$': '"holder-identity": "[^"]*[0-9]-[0-9]+"' }
     when: { refresh: append }
+    only: object-native
+  - assert-objects: { source: lake, prefix: state/cayenne/v1/datasets/t-, contains: /partitions/ }
+    when: { refresh: append }
+    only: object-native-s3
   - assert-files: { contains: ['^state/cayenne/v1/datasets/t-[^/]+/head$'], lacks: ['^state/cayenne/v1/datasets/t-[^/]+/partitions/'] }
     when: { refresh: changes }
+    only: object-native
+  - assert-objects: { source: lake, prefix: state/cayenne/v1/datasets/t-, contains: /head }
+    when: { refresh: changes }
+    only: object-native-s3
+  - assert-objects: { source: lake, prefix: state/cayenne/v1/datasets/t-, contains: /partitions/, max: 0 }
+    when: { refresh: changes }
+    only: object-native-s3
   - assert-log: { lacks: ['uses the SQLite Cayenne metastore', 'does not support cluster mode yet'] }
   - assert-log: { lacks: ['uses the SQLite Cayenne metastore', 'does not support cluster mode yet', 'Fenced'], executors: true }
   - source-query: { src: "SELECT count(*) AS slots FROM pg_replication_slots WHERE database = current_database()" }

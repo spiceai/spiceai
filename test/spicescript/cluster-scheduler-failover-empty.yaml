@@ -1,5 +1,5 @@
 name: cluster-scheduler-failover-empty
-duration: 102s
+duration: 292s
 tags: [long]
 description: >
   A cluster scheduler killed and started again after its registration has
@@ -8,6 +8,8 @@ description: >
   `/v1/ready?min_ready_executors=1` reports the executor ready.
 sources:
   src: { kind: postgres }
+  # The state location of object-native-s3.
+  lake: { kind: rustfs }
 # The spicepod as written, and the same with the object-native Cayenne
 # metastore (`runtime.params.cayenne_vnext`), which a cluster's executors
 # write as one log per partition, or for a `changes` dataset one log with one
@@ -15,6 +17,7 @@ sources:
 variants:
   as-written: federated
   object-native: object-native
+  object-native-s3: object-native-s3
 
 spicepod:
   version: v1
@@ -47,7 +50,9 @@ steps:
       contains: ['^state/cayenne/v1/datasets/t-[^/]+/partitions/[0-9a-f-]{36}/head$']
       lacks-content: { '^state/cayenne/.*/leases/writer\.json$': '"holder-identity": "[^"]*[0-9]-[0-9]+"' }
     only: object-native
+  - assert-objects: { source: lake, prefix: state/cayenne/v1/datasets/t-, contains: /partitions/ }
+    only: object-native-s3
   - assert-log: { lacks: ['uses the SQLite Cayenne metastore', 'does not support cluster mode yet'] }
-    only: object-native
+    only: [object-native, object-native-s3]
   - assert-log: { lacks: ['uses the SQLite Cayenne metastore', 'does not support cluster mode yet', 'Fenced'], executors: true }
-    only: object-native
+    only: [object-native, object-native-s3]

@@ -1,5 +1,5 @@
 name: cluster-executors
-duration: 92s
+duration: 174s
 tags: [long]
 description: >
   A scheduler with two executors answers queries over PostgreSQL, federated
@@ -11,6 +11,8 @@ description: >
 
 sources:
   src: { kind: postgres }
+  # The state location of cayenne-object-native-s3.
+  lake: { kind: rustfs }
 
 variants:
   federated: {}
@@ -18,6 +20,21 @@ variants:
   # The same with the object-native Cayenne metastore, which the executors
   # write as one log per partition (#16205).
   cayenne-object-native: { spicepod: { runtime: { params: { cayenne_vnext: enabled } } }, datasets: { '*': { acceleration: { enabled: true, engine: cayenne, mode: file, primary_key: id } } } }
+  # The same with the state location in an S3-compatible store (rustfs).
+  cayenne-object-native-s3:
+    spicepod:
+      runtime:
+        params: { cayenne_vnext: enabled }
+        state:
+          location: s3://${sources.lake.bucket}/state/
+          params:
+            s3_endpoint: ${sources.lake.endpoint}
+            s3_region: us-east-1
+            s3_auth: key
+            s3_key: ${sources.lake.key}
+            s3_secret: ${sources.lake.secret}
+            allow_http: 'true'
+    datasets: { '*': { acceleration: { enabled: true, engine: cayenne, mode: file, primary_key: id } } }
 
 spicepod:
   version: v1
@@ -63,8 +80,12 @@ steps:
       contains: ['^state/cayenne/v1/datasets/t-[^/]+/partitions/[0-9a-f-]{36}/head$', '^state/cayenne/v1/datasets/u-[^/]+/partitions/[0-9a-f-]{36}/head$']
       lacks-content: { '^state/cayenne/.*/leases/writer\.json$': '"holder-identity": "[^"]*[0-9]-[0-9]+"' }
     only: cayenne-object-native
+  - assert-objects: { source: lake, prefix: state/cayenne/v1/datasets/t-, contains: /partitions/ }
+    only: cayenne-object-native-s3
+  - assert-objects: { source: lake, prefix: state/cayenne/v1/datasets/u-, contains: /partitions/ }
+    only: cayenne-object-native-s3
   - assert-log: { lacks: ['uses the SQLite Cayenne metastore', 'does not support cluster mode yet', 'Fenced'], executors: true }
-    only: cayenne-object-native
+    only: [cayenne-object-native, cayenne-object-native-s3]
 
   - background:
       id: reader

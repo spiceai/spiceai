@@ -1,5 +1,5 @@
 name: sidecar-cluster
-duration: 119s
+duration: 331s
 tags: [long]
 description: >
   An application sidecar (`spiced --role sidecar`) in front of a Spice
@@ -13,6 +13,8 @@ description: >
 
 sources:
   src: { kind: postgres }
+  # The state location of object-native-s3.
+  lake: { kind: rustfs }
 
 # The upstream: PostgreSQL tables accelerated into Cayenne, which --cluster
 # partitions across the executors. It requires no API key.
@@ -23,6 +25,7 @@ sources:
 variants:
   as-written: federated
   object-native: object-native
+  object-native-s3: object-native-s3
 
 spicepod:
   version: v1
@@ -149,11 +152,17 @@ steps:
     only: object-native
     cluster: true
     on: upstream
+  - assert-objects: { source: lake, prefix: state/cayenne/v1/datasets/orders-, contains: /partitions/ }
+    only: object-native-s3
+    cluster: true
+  - assert-objects: { source: lake, prefix: state/cayenne/v1/datasets/customers-, contains: /partitions/ }
+    only: object-native-s3
+    cluster: true
   - assert-log: { lacks: ['uses the SQLite Cayenne metastore', 'does not support cluster mode yet'] }
-    only: object-native
+    only: [object-native, object-native-s3]
     cluster: true
     on: upstream
   - assert-log: { lacks: ['uses the SQLite Cayenne metastore', 'does not support cluster mode yet', 'Fenced'], executors: true }
-    only: object-native
+    only: [object-native, object-native-s3]
     cluster: true
     on: upstream

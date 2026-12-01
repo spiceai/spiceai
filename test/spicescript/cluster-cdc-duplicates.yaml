@@ -1,5 +1,5 @@
 name: cluster-cdc-duplicates
-duration: 36s
+duration: 57s
 description: >
   On a cluster of two executors, a CDC (`refresh_mode: changes`) Cayenne
   dataset answers each row once, as the source does, before and after
@@ -10,6 +10,8 @@ description: >
   the source: every row once, as the source has it.
 sources:
   src: { kind: postgres }
+  # The state location of object-native-s3.
+  lake: { kind: rustfs }
 
 # The spicepod as written, and the same with the object-native Cayenne
 # metastore (`runtime.params.cayenne_vnext`) enabled. Under the flag a cluster
@@ -21,6 +23,7 @@ sources:
 variants:
   as-written: federated
   object-native: object-native
+  object-native-s3: object-native-s3
 
 spicepod:
   version: v1
@@ -54,17 +57,23 @@ steps:
   - query: SELECT id, bal FROM acct
     eventually: 30s
   - assert-log: { lacks: ['uses the SQLite Cayenne metastore', 'does not support cluster mode yet'] }
-    only: object-native
+    only: [object-native, object-native-s3]
   - assert-log: { lacks: ['uses the SQLite Cayenne metastore', 'does not support cluster mode yet', 'Fenced'], executors: true }
-    only: object-native
+    only: [object-native, object-native-s3]
   # The dataset is one object-native log in the state location, not one per
   # partition, written by one executor and followed by the other.
   - assert-files: { contains: ['^state/cayenne/v1/datasets/acct-[^/]+/head$', '^state/cayenne/v1/datasets/acct-[^/]+/leases/writer\.json$'], lacks: ['^state/cayenne/v1/datasets/acct-[^/]+/partitions/'] }
     only: object-native
+  - assert-objects: { source: lake, prefix: state/cayenne/v1/datasets/acct-, contains: /head }
+    only: object-native-s3
+  - assert-objects: { source: lake, prefix: state/cayenne/v1/datasets/acct-, contains: /leases/writer.json }
+    only: object-native-s3
+  - assert-objects: { source: lake, prefix: state/cayenne/v1/datasets/acct-, contains: /partitions/, max: 0 }
+    only: object-native-s3
   # One slot serves the dataset however many executors serve its partitions.
   - source-query: { src: "SELECT count(*) AS slots FROM pg_replication_slots WHERE database = current_database()" }
     expect: { rows: [['1']] }
-    only: object-native
+    only: [object-native, object-native-s3]
 
   # `mode: file_create` on a restart of the whole cluster. The executor that
   # writes acct's one dataset log empties it and clears its load state (the
@@ -73,40 +82,40 @@ steps:
   # ledger partitions it is first assigned the same way. Changes made while
   # the cluster is down are in the reload, and no row is loaded twice.
   - source-exec: { src: "UPDATE acct SET bal = bal + 1 WHERE id > 90; DELETE FROM acct WHERE id = 50; UPDATE ledger SET amount = -amount WHERE id <= 5; INSERT INTO ledger VALUES (51, 510)" }
-    only: object-native
+    only: [object-native, object-native-s3]
   # A restart restarts the scheduler alone; the executors are stopped first
   # and started again once it serves the new spicepod.
   - kill-executor: 0
-    only: object-native
+    only: [object-native, object-native-s3]
   - kill-executor: 1
-    only: object-native
+    only: [object-native, object-native-s3]
   - restart:
       ready: false
       patch: { datasets: { acct: { acceleration: { mode: file_create } }, ledger: { acceleration: { mode: file_create } } } }
-    only: object-native
+    only: [object-native, object-native-s3]
   - start-executors: {}
-    only: object-native
+    only: [object-native, object-native-s3]
   - query: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM acct
     expect: { rows: [['100', '100']] }
     eventually: 180s
-    only: object-native
+    only: [object-native, object-native-s3]
   - query: SELECT id, bal FROM acct
     eventually: 60s
-    only: object-native
+    only: [object-native, object-native-s3]
   - query: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM ledger
     expect: { rows: [['51', '51']] }
     eventually: 180s
-    only: object-native
+    only: [object-native, object-native-s3]
   - query: SELECT id, amount FROM ledger
     eventually: 60s
-    only: object-native
+    only: [object-native, object-native-s3]
   - assert-log: { count: { 'Dataset .acct. \(cayenne\) was recreated empty for `mode: file_create` by this executor': 1 }, executors: any }
-    only: object-native
+    only: [object-native, object-native-s3]
   - assert-log: { lacks: ['could not apply it', 'Fenced'], executors: true }
-    only: object-native
+    only: [object-native, object-native-s3]
   # Still following the source after the recreate.
   - source-exec: { src: "INSERT INTO acct VALUES (2000, 7)" }
-    only: object-native
+    only: [object-native, object-native-s3]
   - query: SELECT id, bal FROM acct
     eventually: 30s
-    only: object-native
+    only: [object-native, object-native-s3]

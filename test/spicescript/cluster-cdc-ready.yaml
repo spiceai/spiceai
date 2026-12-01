@@ -2,7 +2,7 @@
 # dataset once served correct and current rows while the scheduler reported
 # it Refreshing forever and the runtime never became ready.
 name: cluster-cdc-ready
-duration: 98s
+duration: 147s
 description: >
   On a cluster scheduler with one executor, a Cayenne acceleration kept
   current by PostgreSQL change capture becomes Ready and the runtime ready,
@@ -10,6 +10,8 @@ description: >
 
 sources:
   src: { kind: postgres }
+  # The state location of object-native-s3.
+  lake: { kind: rustfs }
 # The spicepod as written, and the same with the object-native Cayenne
 # metastore (`runtime.params.cayenne_vnext`), which a cluster's executors
 # write as one log per partition, or for a `changes` dataset one log with one
@@ -17,6 +19,7 @@ sources:
 variants:
   as-written: federated
   object-native: object-native
+  object-native-s3: object-native-s3
 
 spicepod:
   version: v1
