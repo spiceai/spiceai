@@ -19,7 +19,7 @@ limitations under the License.
 //! `testoperator run htap` whose spicepod keeps `runtime.state` in S3. It is
 //! the same store and proxy a script starts, so both measure the same delay.
 
-use std::path::PathBuf;
+use std::{io::Write, os::unix::fs::OpenOptionsExt, path::PathBuf};
 
 use anyhow::{Context, Result};
 use serde_json::Value;
@@ -71,7 +71,16 @@ fn publish_with(
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(format!(".{}.tmp", std::process::id()));
     let tmp = PathBuf::from(tmp);
-    let written = std::fs::write(&tmp, lines).and_then(|()| {
+    // Owner-only: the file holds the store's secret. Created exclusively, so
+    // the cleanup below never removes a file this process did not create.
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)
+        .with_context(|| format!("Failed to publish {}", path.display()))?;
+    let written = file.write_all(lines.as_bytes()).and_then(|()| {
+        drop(file);
         before_rename(&tmp);
         std::fs::rename(&tmp, path)
     });
@@ -170,6 +179,18 @@ mod tests {
         })
         .expect("publishes");
         assert_eq!(std::fs::read_to_string(&path).expect("reads"), lines);
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path)
+                .expect("stats")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(
+                mode, 0o600,
+                "the env file holds the store's secret: {mode:o}"
+            );
+        }
 
         let blocked = dir.join("blocked");
         std::fs::create_dir_all(blocked.join("child")).expect("a non-empty directory");
