@@ -1058,9 +1058,10 @@ async fn head_drive_item(
 /// within the object, and the object's size.
 ///
 /// A ranged read sends a `Range` header. On `206` the body is the range given
-/// by `Content-Range`. On `200` the body is the whole object, of
-/// `Content-Length` bytes or `head_size` bytes when the response declares no
-/// length, and only the requested window of it is streamed.
+/// by `Content-Range`, and it is read to its end. On `200` the body is the
+/// whole object, of `Content-Length` bytes or `head_size` bytes when the
+/// response declares no length, and reading stops at the end of the requested
+/// window.
 async fn get_content(
     client: &GraphClient,
     drive: &DriveRef,
@@ -1107,18 +1108,21 @@ async fn get_content(
         )));
     }
 
-    let (returned, total_size) = match range {
-        Some(_) if status == reqwest::StatusCode::PARTIAL_CONTENT => content_range
-            .as_deref()
-            .and_then(parse_content_range)
-            .ok_or_else(|| {
-                generic_err(format!(
-                    "partial content for {item_path} has an invalid Content-Range: {content_range:?}"
-                ))
-            })?,
+    let (returned, total_size, read) = match range {
+        Some(_) if status == reqwest::StatusCode::PARTIAL_CONTENT => {
+            let (returned, total_size) = content_range
+                .as_deref()
+                .and_then(parse_content_range)
+                .ok_or_else(|| {
+                    generic_err(format!(
+                        "partial content for {item_path} has an invalid Content-Range: {content_range:?}"
+                    ))
+                })?;
+            (returned, total_size, ReadBody::ToEnd)
+        }
         _ => {
             let total_size = response.content_length().unwrap_or(head_size);
-            (0..total_size, total_size)
+            (0..total_size, total_size, ReadBody::ToWindowEnd)
         }
     };
 
@@ -1128,17 +1132,27 @@ async fn get_content(
             "content for {item_path} covers bytes {returned:?}, not the requested {wanted:?}"
         )));
     }
-    let stream = body_window(response, returned, wanted.clone(), item_path.clone());
+    let stream = body_window(response, returned, wanted.clone(), read, item_path.clone());
     Ok((stream, wanted, total_size))
+}
+
+/// How much of a response body [`body_window`] reads.
+#[derive(Clone, Copy, Debug)]
+enum ReadBody {
+    /// Read the whole body, so its length is always checked.
+    ToEnd,
+    /// Stop once the window is complete.
+    ToWindowEnd,
 }
 
 /// Stream bytes `window` of the object from a response whose body holds
 /// bytes `body`. The stream fails if the body ends before `body.end` or runs
-/// past it, and stops reading once `window` is complete.
+/// past it, as far as `read` reads it.
 fn body_window(
     response: reqwest::Response,
     body: Range<u64>,
     window: Range<u64>,
+    read: ReadBody,
     item_path: Path,
 ) -> ByteStream {
     let state = (response, body.start, item_path);
@@ -1146,7 +1160,8 @@ fn body_window(
         let (body, window) = (body.clone(), window.clone());
         async move {
             loop {
-                if pos >= window.end && window.end < body.end {
+                let window_done = pos >= window.end && window.end < body.end;
+                if window_done && matches!(read, ReadBody::ToWindowEnd) {
                     return Ok(None);
                 }
                 let chunk = response.chunk().await.map_err(|e| {
@@ -1553,6 +1568,7 @@ mod tests {
                 streamed_response(&[5, 5, 5, 5]),
                 0..20,
                 object_window,
+                ReadBody::ToWindowEnd,
                 Path::from("f"),
             );
             let bytes = collect_window(stream)
@@ -1568,6 +1584,7 @@ mod tests {
             streamed_response(&[4, 6]),
             100..110,
             100..110,
+            ReadBody::ToEnd,
             Path::from("f"),
         );
         let bytes = collect_window(stream)
@@ -1583,11 +1600,19 @@ mod tests {
             (&[5, 6][..], "runs past byte 10"),
             (&[5, 5, 1][..], "runs past byte 10"),
         ] {
-            let stream = body_window(streamed_response(chunks), 0..10, 0..10, Path::from("f"));
-            let err = collect_window(stream)
-                .await
-                .expect_err("a body of the wrong length should fail");
-            assert!(err.to_string().contains(expected), "got: {err}");
+            for read in [ReadBody::ToEnd, ReadBody::ToWindowEnd] {
+                let stream = body_window(
+                    streamed_response(chunks),
+                    0..10,
+                    0..10,
+                    read,
+                    Path::from("f"),
+                );
+                let err = collect_window(stream)
+                    .await
+                    .expect_err("a body of the wrong length should fail");
+                assert!(err.to_string().contains(expected), "{read:?}: {err}");
+            }
         }
     }
 
@@ -1596,7 +1621,13 @@ mod tests {
         let (response, tx) = open_response();
         tx.unbounded_send(Ok(body_bytes(0..10)))
             .expect("the body channel should be open");
-        let stream = body_window(response, 0..100, 2..8, Path::from("f"));
+        let stream = body_window(
+            response,
+            0..100,
+            2..8,
+            ReadBody::ToWindowEnd,
+            Path::from("f"),
+        );
         let bytes = collect_window(stream)
             .await
             .expect("the window should read");
@@ -1605,9 +1636,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn body_window_to_end_checks_the_body_after_the_window() {
+        let read_window = |chunks: &[usize], read| {
+            let stream = body_window(
+                streamed_response(chunks),
+                0..20,
+                0..8,
+                read,
+                Path::from("f"),
+            );
+            collect_window(stream)
+        };
+        for read in [ReadBody::ToEnd, ReadBody::ToWindowEnd] {
+            let bytes = read_window(&[5, 5, 10], read)
+                .await
+                .expect("a whole body should read");
+            assert_eq!(bytes, body_bytes(0..8), "{read:?}");
+        }
+        let bytes = read_window(&[5, 5], ReadBody::ToWindowEnd)
+            .await
+            .expect("the window should read");
+        assert_eq!(bytes, body_bytes(0..8));
+        let err = read_window(&[5, 5], ReadBody::ToEnd)
+            .await
+            .expect_err("a body shorter than declared should fail");
+        assert!(
+            err.to_string().contains("ended at byte 10, before byte 20"),
+            "got: {err}"
+        );
+    }
+
+    #[tokio::test]
     async fn body_window_yields_each_chunk_as_it_arrives() {
         let (response, tx) = open_response();
-        let mut stream = body_window(response, 0..20, 0..20, Path::from("f"));
+        let mut stream = body_window(response, 0..20, 0..20, ReadBody::ToEnd, Path::from("f"));
         for chunk in [0..10, 10..20] {
             tx.unbounded_send(Ok(body_bytes(chunk.clone())))
                 .expect("the body channel should be open");
@@ -2470,6 +2532,12 @@ mod tests {
                     ),
                     (
                         GetRange::Bounded(0..8),
+                        "206 Partial Content",
+                        Some("bytes 0-63/64"),
+                        "ended at byte 8, before byte 64",
+                    ),
+                    (
+                        GetRange::Bounded(0..8),
                         "416 Range Not Satisfiable",
                         Some("bytes */64"),
                         "HTTP 416",
@@ -2488,10 +2556,16 @@ mod tests {
                         }),
                     })
                     .await;
-                    let err = mock_store(&url)
+                    let err = match mock_store(&url)
                         .get_opts(&Path::from("Documents/data.bin"), ranged(range.clone()))
                         .await
-                        .expect_err("an invalid range response should fail");
+                    {
+                        Ok(result) => result
+                            .bytes()
+                            .await
+                            .expect_err("an invalid range response should fail"),
+                        Err(err) => err,
+                    };
                     assert!(
                         err.to_string().contains(expected),
                         "{range} answered {status} {content_range:?}: {err}"
