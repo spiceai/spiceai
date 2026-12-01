@@ -18,19 +18,22 @@ limitations under the License.
 //! as one build of Cayenne runs them: for comparing two builds, run alternately
 //! sample by sample.
 //!
-//! The table holds logs-like rows with a `severity_text` column and an
-//! `attributes` and a `resource_attributes` JSON column. Uses only APIs every
+//! The table holds logs-like rows with a `severity_text` and a `service_name`
+//! column (the service the row's resource attributes name; NULL in 2% of rows)
+//! and an `attributes` and a `resource_attributes` JSON column. Uses only APIs every
 //! build with stored JSON key columns has, so the same file runs against an
 //! older build. Each mode prints the encoding trees of the columns of the files
 //! it writes (the load; a flush; a compaction's output).
 //!
 //! - `JSON_KEY_BENCH=queries` (the default): writes `JSON_KEY_ROWS` rows (default
 //!   4,194,304) in one append (`JSON_KEY_LOAD=overwrite`: one overwrite, which
-//!   encodes as a compaction does), uncompacted, then runs five queries
+//!   encodes as a compaction does), uncompacted, then runs seven queries
 //!   `JSON_KEY_SAMPLES` times each (default 10,000), in a session with
 //!   `CayenneJsonKeyRewrite`: paths by status code, logs per pod, the 99th
-//!   percentile duration, the 99th percentile duration of each service, and,
-//!   reading no JSON column, the count of errors.
+//!   percentile duration, the 99th percentile duration of each service, the
+//!   count of errors, which reads no JSON column, and, grouping on the
+//!   `service_name` column, the logs of each service and the 99th percentile
+//!   duration of each.
 //!   Reports P99, P99.9, max and min of each query's wall time and process CPU
 //!   time (every thread) with the sample count (`JSON_KEY_ONLY` runs only the
 //!   queries whose names start with it), a hash of
@@ -142,16 +145,17 @@ fn attributes(rng: &mut Rng) -> String {
     doc
 }
 
-/// The resource attributes of the service that logged a row: one of 8 services,
-/// 50 pods each, on 20 nodes.
-fn resource_attributes(rng: &mut Rng) -> String {
+/// The resource attributes of the service that logged a row, and that service:
+/// one of 8 services, 50 pods each, on 20 nodes.
+fn resource_attributes(rng: &mut Rng) -> (String, &'static str) {
     let service = SERVICES[rng.below(8) as usize];
-    format!(
+    let attributes = format!(
         r#"{{"service.name":"{service}","service.version":"1.4.{}","k8s.namespace.name":"prod","k8s.pod.name":"{service}-7d9f8c6b5-{:04x}","k8s.node.name":"node-{}","host.arch":"amd64","telemetry.sdk.language":"go"}}"#,
         rng.below(3),
         rng.below(50) * 977,
         rng.below(20),
-    )
+    );
+    (attributes, service)
 }
 
 /// A log record's severity: INFO 80%, WARN 12%, ERROR 6%, DEBUG 2%.
@@ -168,6 +172,7 @@ fn table_schema() -> SchemaRef {
     Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int64, false),
         Field::new("severity_text", DataType::Utf8, true),
+        Field::new("service_name", DataType::Utf8, true),
         Field::new("attributes", DataType::Utf8, true),
         Field::new("resource_attributes", DataType::Utf8, true),
     ]))
@@ -176,7 +181,14 @@ fn table_schema() -> SchemaRef {
 fn logs_batch(rng: &mut Rng, start: i64, rows: usize) -> RecordBatch {
     let severities: Vec<&str> = (0..rows).map(|_| severity(rng)).collect();
     let docs: Vec<String> = (0..rows).map(|_| attributes(rng)).collect();
-    let resources: Vec<String> = (0..rows).map(|_| resource_attributes(rng)).collect();
+    let (resources, services): (Vec<String>, Vec<&str>) =
+        (0..rows).map(|_| resource_attributes(rng)).unzip();
+    // NULL in 2% of rows, chosen by id so the other columns' rows stay as they were.
+    let services: StringArray = services
+        .into_iter()
+        .zip(start..)
+        .map(|(service, id)| (id % 50 != 7).then_some(service))
+        .collect();
     RecordBatch::try_new(
         table_schema(),
         vec![
@@ -184,6 +196,7 @@ fn logs_batch(rng: &mut Rng, start: i64, rows: usize) -> RecordBatch {
                 start..start + rows as i64,
             )),
             Arc::new(StringArray::from(severities)),
+            Arc::new(services),
             Arc::new(StringArray::from(docs)),
             Arc::new(StringArray::from(resources)),
         ],
@@ -622,7 +635,7 @@ async fn report_column_encodings(label: &str, what: &str, files: &[std::path::Pa
 /// The logs queries: name, the SQL timed, and SQL whose rows both builds must
 /// return identically (the timed SQL itself where its answer is exact). The
 /// last reads no JSON column.
-const QUERIES: [(&str, &str, &str); 5] = [
+const QUERIES: [(&str, &str, &str); 7] = [
     (
         "status by path",
         "SELECT json_get_str(attributes, 'url.path') AS path, \
@@ -662,6 +675,20 @@ const QUERIES: [(&str, &str, &str); 5] = [
         "errors",
         "SELECT count(*) AS c FROM t WHERE severity_text = 'ERROR'",
         "SELECT count(*) AS c FROM t WHERE severity_text = 'ERROR'",
+    ),
+    (
+        "top services",
+        "SELECT service_name, count(*) AS c FROM t GROUP BY 1",
+        "SELECT service_name, count(*) AS c FROM t GROUP BY 1",
+    ),
+    (
+        "p99 duration by service name",
+        "SELECT service_name, approx_percentile_cont(0.99) WITHIN GROUP \
+         (ORDER BY json_get_int(attributes, 'duration_ms')) AS p99 \
+         FROM t GROUP BY 1 ORDER BY p99 DESC",
+        "SELECT service_name, count(d), sum(d), min(d), max(d) FROM \
+         (SELECT service_name, json_get_int(attributes, 'duration_ms') AS d FROM t) \
+         GROUP BY 1",
     ),
 ];
 
