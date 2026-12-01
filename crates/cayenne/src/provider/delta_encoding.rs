@@ -44,7 +44,7 @@ limitations under the License.
 //! |---|---|
 //! | 0 | `Uncompressed` only (canonical arrays; zero search, zero transform) |
 //! | 1 | `Sparse` only (near-free detection; constant detection is built into the cascade as of Vortex 0.79) |
-//! | 2 | string `Zstd` only — the `auto` light level (one entropy pass over the string residual; numerics stay canonical until compaction) |
+//! | 2 | string `Zstd` only — the `auto` light level (one entropy pass over the string residual; numerics stay canonical until compaction); a write's top-level string columns take the stored JSON columns' set: a dictionary, its codes bit-packed, where their values repeat, `Zstd` otherwise |
 //! | 3 | rich light: dictionaries + cheap numeric schemes (`For`, `BitPacking`, `ZigZag`, `RunEnd`, `Sequence`) + `Zstd` |
 //! | 4–6 | full default **minus FSST** (skips symbol-table training, keeps the rest) |
 //! | 7–10 | full default `BtrBlocks` cascade (today's behavior; upper levels reserved) |
@@ -181,9 +181,9 @@ static STORED_JSON_COLUMN_STRATEGY: LazyLock<Arc<dyn LayoutStrategy>> =
     LazyLock::new(|| write_strategy(stored_json_column_schemes()).build());
 
 /// `strategy`, writing each of `columns` (the names of a write's stored JSON key
-/// and answer columns, top-level fields of its files) with the stored columns'
-/// own scheme set ([`stored_json_column_schemes`]) and every other column as
-/// `strategy` does.
+/// and answer columns, and of its string columns at the light level; top-level
+/// fields of its files) with the stored columns' own scheme set
+/// ([`stored_json_column_schemes`]) and every other column as `strategy` does.
 ///
 /// Every write that stores key columns names them before its first file opens
 /// (`CayenneTableProvider::sample_stored_json_keys`), so the policy is set per
@@ -209,13 +209,40 @@ pub fn write_strategy_for<'a>(
     compression: &CompressionStrategy,
     stored_columns: impl IntoIterator<Item = &'a str>,
 ) -> Option<WriteStrategyBuilder> {
-    let mut stored_columns = stored_columns.into_iter().peekable();
+    write_strategy_for_columns(level, compression, stored_columns, [])
+}
+
+/// [`write_strategy_for`] for a write whose top-level string columns are
+/// `string_columns`. At [`AUTO_LIGHT_LEVEL`] each of them is written with the
+/// stored columns' scheme set ([`stored_json_column_schemes`]): a dictionary
+/// when its values repeat, its codes bit-packed, and Zstd otherwise. The
+/// level's own set, Zstd alone, would store a column of few values as Zstd
+/// frames of its strings, which a scan expands row by row; as a dictionary the
+/// column is smaller and a scan can hand it over as an Arrow dictionary
+/// (`JsonKeyColumn::table_column_dictionary`). The other levels keep their own
+/// string schemes: below it a level asks for less work than a dictionary, and
+/// above it every level already tries one.
+#[must_use]
+pub fn write_strategy_for_columns<'a>(
+    level: u8,
+    compression: &CompressionStrategy,
+    stored_columns: impl IntoIterator<Item = &'a str>,
+    string_columns: impl IntoIterator<Item = &'a str>,
+) -> Option<WriteStrategyBuilder> {
+    let mut columns = stored_columns
+        .into_iter()
+        .chain(
+            string_columns
+                .into_iter()
+                .filter(|_| level == AUTO_LIGHT_LEVEL),
+        )
+        .peekable();
     let strategy = strategy_builder_for_level(level);
-    if stored_columns.peek().is_none() {
+    if columns.peek().is_none() {
         return strategy;
     }
     let strategy = strategy.unwrap_or_else(|| full_strategy_builder_for(compression));
-    Some(with_stored_json_columns(strategy, stored_columns))
+    Some(with_stored_json_columns(strategy, columns))
 }
 
 /// Map the table's [`CompressionStrategy`] to the FULL-tier write strategy —
@@ -404,7 +431,10 @@ pub(crate) fn strategy_builder_for_level(level: u8) -> Option<WriteStrategyBuild
             &float::NullDominatedSparseScheme,
             &string::NullDominatedSparseScheme,
         ]),
-        // 2 (the `auto` light level): string Zstd only. One entropy-coding
+        // 2 (the `auto` light level): string Zstd only, though a write's
+        // top-level string columns take the stored columns' scheme set, a
+        // dictionary when their values repeat (`write_strategy_for_columns`).
+        // One entropy-coding
         // pass over the string residual captures most of the transient-file
         // byte win at light-path encode cost — measured on the 417k-row
         // round-trip harness (release): zstd-only 103.1 MB vs Sparse+Dict

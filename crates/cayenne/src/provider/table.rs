@@ -13563,13 +13563,26 @@ impl CayenneTableProvider {
             || Arc::clone(&write_schema),
             |keys| keys.file_schema(&write_schema),
         );
-        let write_format = match super::delta_encoding::write_strategy_for(
+        // At the light level the write's string columns are dictionaries where
+        // their values repeat, as a compaction would store them (see
+        // `delta_encoding::write_strategy_for_columns`).
+        let write_format = match super::delta_encoding::write_strategy_for_columns(
             encoding_level,
             &self.context.config().compression_strategy,
             stored_json_keys
                 .as_deref()
                 .into_iter()
                 .flat_map(json_shred::StoredJsonKeys::column_names),
+            write_schema
+                .fields()
+                .iter()
+                .filter(|field| {
+                    matches!(
+                        field.data_type(),
+                        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+                    )
+                })
+                .map(|field| field.name().as_str()),
         ) {
             Some(strategy) => self
                 .context
