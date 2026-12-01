@@ -34,7 +34,9 @@ limitations under the License.
 //!   time (every thread) with the sample count (`JSON_KEY_ONLY` runs only the
 //!   queries whose names start with it), a hash of
 //!   each query's rows (exact aggregates for the percentile, whose approximation
-//!   may merge in any order), and whether the plan reads answer columns.
+//!   may merge in any order), whether the plan reads answer columns, and, planned
+//!   again once the query has run, the types each of its aggregates groups on and
+//!   whether any groups on a dictionary.
 //! - `JSON_KEY_BENCH=writes`: `JSON_KEY_SAMPLES` (default 1,000) inline flushes
 //!   of 32,768 rows, each preceded by the inline appends it flushes, on tables
 //!   renewed every 100 flushes; then as many samples of four appends of 16,384
@@ -205,7 +207,6 @@ async fn create_table(
         .expect("catalog"),
     );
     catalog.init().await.expect("catalog init");
-    let ctx = SessionContext::new();
     Arc::new(
         CayenneTableProvider::create_table(
             catalog as Arc<dyn MetadataCatalog>,
@@ -218,11 +219,20 @@ async fn create_table(
                 partition_column: None,
                 vortex_config,
             },
-            ctx.runtime_env(),
+            shared_runtime_env(),
         )
         .await
         .expect("create table"),
     )
+}
+
+/// The runtime the tables are created with and the query session runs in, as
+/// `spiced` shares one between Cayenne and its queries, so the caches a query
+/// fills (Vortex footers among them) are the table's.
+fn shared_runtime_env() -> Arc<datafusion::execution::runtime_env::RuntimeEnv> {
+    static RUNTIME_ENV: std::sync::LazyLock<Arc<datafusion::execution::runtime_env::RuntimeEnv>> =
+        std::sync::LazyLock::new(|| Arc::new(datafusion::execution::runtime_env::RuntimeEnv::default()));
+    Arc::clone(&RUNTIME_ENV)
 }
 
 async fn append(table: &Arc<CayenneTableProvider>, batches: Vec<RecordBatch>) {
@@ -642,9 +652,35 @@ const QUERIES: [(&str, &str, &str); 4] = [
     ),
 ];
 
+/// The types each aggregate of `plan` groups on, outermost first.
+fn aggregate_group_types(
+    plan: &Arc<dyn datafusion::physical_plan::ExecutionPlan>,
+) -> Vec<Vec<DataType>> {
+    let mut found = Vec::new();
+    let mut pending = vec![Arc::clone(plan)];
+    while let Some(node) = pending.pop() {
+        if let Some(aggregate) =
+            node.downcast_ref::<datafusion::physical_plan::aggregates::AggregateExec>()
+        {
+            let input = aggregate.input_schema();
+            found.push(
+                aggregate
+                    .group_expr()
+                    .expr()
+                    .iter()
+                    .map(|(expr, _)| expr.data_type(&input).expect("group key type"))
+                    .collect(),
+            );
+        }
+        pending.extend(node.children().into_iter().cloned());
+    }
+    found
+}
+
 fn session() -> SessionContext {
     let mut state = SessionStateBuilder::new()
         .with_config(SessionConfig::new())
+        .with_runtime_env(shared_runtime_env())
         .with_default_features()
         .with_optimizer_rule(Arc::new(CayenneJsonKeyRewrite::new()))
         .build();
@@ -771,6 +807,23 @@ async fn queries(turns: &mut Turns) {
             hasher.finish()
         );
         black_box(sorted_rows(&ctx, timed).await);
+        // Planned again now the query has run: a scan view and the files' footers
+        // decide whether a stored string answer comes back as a dictionary.
+        let physical = ctx
+            .sql(timed)
+            .await
+            .expect("plan")
+            .create_physical_plan()
+            .await
+            .expect("physical plan");
+        let groups = aggregate_group_types(&physical);
+        let dictionary = groups
+            .iter()
+            .flatten()
+            .any(|data_type| matches!(data_type, DataType::Dictionary(..)));
+        println!(
+            "{label}: {name}: aggregates group on {groups:?}, grouped on a dictionary: {dictionary}"
+        );
     }
 
     let mut times: Vec<Vec<Duration>> = QUERIES
