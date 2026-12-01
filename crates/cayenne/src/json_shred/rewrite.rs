@@ -510,14 +510,17 @@ impl CayenneJsonKeyRewrite {
             };
             if !of_scan(scan_column)
                 || read_by_filters.contains(scan_column.name.as_str())
-                || dictionaries.iter().any(|(name, _)| *name == scan_column.name)
+                || dictionaries
+                    .iter()
+                    .any(|(name, _)| *name == scan_column.name)
             {
                 continue;
             }
             let Ok(index) = table_schema.index_of(&scan_column.name) else {
                 continue;
             };
-            let Some(key) = JsonKeyColumn::table_column_dictionary(index, table_schema.field(index))
+            let Some(key) =
+                JsonKeyColumn::table_column_dictionary(index, table_schema.field(index))
             else {
                 continue;
             };
@@ -892,10 +895,7 @@ fn grouped_on_dictionaries(aggregate: &Aggregate) -> Option<LogicalPlan> {
             if read_by_functions.contains(grouped) || read_inside_groups.contains(grouped) {
                 continue;
             }
-            let Some(index) = projection
-                .schema
-                .maybe_index_of_column(grouped)
-            else {
+            let Some(index) = projection.schema.maybe_index_of_column(grouped) else {
                 continue;
             };
             if let Some(dictionary) = dictionary_cast(&exprs[index], projection.input.schema()) {
@@ -914,18 +914,20 @@ fn grouped_on_dictionaries(aggregate: &Aggregate) -> Option<LogicalPlan> {
     let group_expr: Vec<Expr> = aggregate
         .group_expr
         .iter()
-        .map(|group| match dictionary_cast(group, aggregate.input.schema()) {
-            Some(dictionary)
-                if !matches!(group, Expr::Column(_))
-                    && dictionary
-                        .column_refs()
-                        .iter()
-                        .all(|column| !read_by_functions.contains(*column)) =>
-            {
-                dictionary
-            }
-            _ => group.clone(),
-        })
+        .map(
+            |group| match dictionary_cast(group, aggregate.input.schema()) {
+                Some(dictionary)
+                    if !matches!(group, Expr::Column(_))
+                        && dictionary
+                            .column_refs()
+                            .iter()
+                            .all(|column| !read_by_functions.contains(*column)) =>
+                {
+                    dictionary
+                }
+                _ => group.clone(),
+            },
+        )
         .collect();
     if Arc::ptr_eq(&input, &aggregate.input) && group_expr == aggregate.group_expr {
         return None;
@@ -961,8 +963,7 @@ fn grouped_on_dictionaries(aggregate: &Aggregate) -> Option<LogicalPlan> {
             }
         })
         .collect();
-    let restored =
-        Projection::try_new(restored, Arc::new(LogicalPlan::Aggregate(grouped))).ok()?;
+    let restored = Projection::try_new(restored, Arc::new(LogicalPlan::Aggregate(grouped))).ok()?;
     let same = restored.schema.fields().len() == aggregate.schema.fields().len()
         && restored.schema.iter().zip(aggregate.schema.iter()).all(
             |((restored_qualifier, restored), (qualifier, field))| {

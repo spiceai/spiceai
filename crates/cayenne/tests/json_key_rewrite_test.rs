@@ -272,7 +272,11 @@ fn plain_schema() -> SchemaRef {
 
 /// Rows `ids` of [`plain_schema`]: services picked from `services`, NULL in about
 /// one row in sixteen; one of four levels; HTTP logs attributes.
-fn plain_rows(ids: std::ops::Range<i64>, seed: u64, services: &[String]) -> TestResult<RecordBatch> {
+fn plain_rows(
+    ids: std::ops::Range<i64>,
+    seed: u64,
+    services: &[String],
+) -> TestResult<RecordBatch> {
     let mut rng = Rng(seed);
     let rows = usize::try_from(ids.end - ids.start)?;
     let service: StringArray = (0..rows)
@@ -334,7 +338,12 @@ async fn plain_group_by_reads_stored_dictionaries(fixture: TestFixture) -> TestR
                 if before.contains(&path) {
                     continue;
                 }
-                for chunk in column_chunks(&path).await?.get(&column).into_iter().flatten() {
+                for chunk in column_chunks(&path)
+                    .await?
+                    .get(&column)
+                    .into_iter()
+                    .flatten()
+                {
                     encodings.insert(chunk.encoding_id().to_string());
                 }
             }
@@ -343,7 +352,11 @@ async fn plain_group_by_reads_stored_dictionaries(fixture: TestFixture) -> TestR
     };
     let owned = |services: &[&str]| services.iter().map(ToString::to_string).collect::<Vec<_>>();
     let table = Arc::new(create("plain_dictionaries").await?);
-    let table_id = fixture.catalog.get_table("plain_dictionaries").await?.table_id;
+    let table_id = fixture
+        .catalog
+        .get_table("plain_dictionaries")
+        .await?
+        .table_id;
     let first = plain_rows(0..3000, 51, &owned(&SERVICES_FIRST))?;
     let second = plain_rows(3000..6000, 52, &owned(&SERVICES_SECOND))?;
     let inline = plain_rows(6000..6060, 53, &owned(&SERVICES_INLINE))?;
@@ -376,7 +389,11 @@ async fn plain_group_by_reads_stored_dictionaries(fixture: TestFixture) -> TestR
     // next one plans from.
     served.sql(per_service).await?.collect().await?;
     // A dictionary of the type the table reads the columns in.
-    let string_type = table.schema().field_with_name("service")?.data_type().clone();
+    let string_type = table
+        .schema()
+        .field_with_name("service")?
+        .data_type()
+        .clone();
     let dictionary = stored_dictionary_type(string_type.clone());
     for sql in [per_service, per_level, both] {
         let plan = served.sql(sql).await?.create_physical_plan().await?;
@@ -413,7 +430,12 @@ async fn plain_group_by_reads_stored_dictionaries(fixture: TestFixture) -> TestR
     let distinct = {
         let base = plain_rows(6060..9060, 56, &owned(&SERVICES_FIRST))?;
         let mut columns = base.columns().to_vec();
-        columns[1] = Arc::new(unique.iter().map(|s| Some(s.as_str())).collect::<StringArray>());
+        columns[1] = Arc::new(
+            unique
+                .iter()
+                .map(|s| Some(s.as_str()))
+                .collect::<StringArray>(),
+        );
         RecordBatch::try_new(Arc::clone(&schema), columns)?
     };
     let before: BTreeSet<PathBuf> = vortex_files(&fixture.data_path.join("plain_dictionaries"))
@@ -476,10 +498,11 @@ async fn plain_group_by_reads_stored_dictionaries(fixture: TestFixture) -> TestR
         columns[1] = Arc::new(services);
         RecordBatch::try_new(Arc::clone(&schema), columns)?
     };
-    let before: BTreeSet<PathBuf> = vortex_files(&fixture.data_path.join("plain_dictionaries_large"))
-        .await?
-        .into_iter()
-        .collect();
+    let before: BTreeSet<PathBuf> =
+        vortex_files(&fixture.data_path.join("plain_dictionaries_large"))
+            .await?
+            .into_iter()
+            .collect();
     common::insert_batch(&large_table, large_rows.clone()).await?;
     let encodings = encodings_of("plain_dictionaries_large", "service", &before).await?;
     assert!(
@@ -515,8 +538,16 @@ async fn plain_group_by_reads_stored_dictionaries(fixture: TestFixture) -> TestR
         for rewrite in REWRITES {
             let ctx = session(rewrite)?;
             ctx.register_table("t", Arc::clone(&empty) as Arc<dyn TableProvider>)?;
-            assert_eq!(sorted_rows(&ctx, &sql).await?, expected, "{rewrite:?}: {sql}");
-            assert_eq!(output_fields(&ctx, &sql).await?, fields, "{rewrite:?}: {sql}");
+            assert_eq!(
+                sorted_rows(&ctx, &sql).await?,
+                expected,
+                "{rewrite:?}: {sql}"
+            );
+            assert_eq!(
+                output_fields(&ctx, &sql).await?,
+                fields,
+                "{rewrite:?}: {sql}"
+            );
         }
     }
     Ok(())
@@ -990,7 +1021,10 @@ async fn rewritten_scans(ctx: &SessionContext, sql: &str) -> TestResult<Vec<Vec<
 }
 
 /// Each output column's name, type and nullability, as `sql` returns them.
-async fn output_fields(ctx: &SessionContext, sql: &str) -> TestResult<Vec<(String, DataType, bool)>> {
+async fn output_fields(
+    ctx: &SessionContext,
+    sql: &str,
+) -> TestResult<Vec<(String, DataType, bool)>> {
     let batches = ctx.sql(sql).await?.collect().await?;
     let plan = ctx.sql(sql).await?.create_physical_plan().await?;
     let schema = plan.schema();
@@ -2408,7 +2442,8 @@ async fn json_key_group_by_reads_stored_dictionaries(fixture: TestFixture) -> Te
     let served = session(Rewrite::Served)?;
     served.register_table("t", Arc::clone(&table) as Arc<dyn TableProvider>)?;
     let status_by_path = STATUS_BY_PATH.replace("{t}", "t");
-    let per_path = "SELECT json_get_str(attributes, 'url.path') AS p, count(*) AS c FROM t GROUP BY 1";
+    let per_path =
+        "SELECT json_get_str(attributes, 'url.path') AS p, count(*) AS c FROM t GROUP BY 1";
     // The first query captures the scan view, and caches the footers, that the
     // next one plans from.
     served.sql(&status_by_path).await?.collect().await?;
@@ -2428,7 +2463,8 @@ async fn json_key_group_by_reads_stored_dictionaries(fixture: TestFixture) -> Te
     // A comparison with a literal compares the dictionary with a dictionary
     // literal, which evaluates on the dictionary's values, not on a cast of
     // every row.
-    let filtered = "SELECT count(*) FROM t WHERE json_get_str(attributes, 'url.path') = '/api/v1/items'";
+    let filtered =
+        "SELECT count(*) FROM t WHERE json_get_str(attributes, 'url.path') = '/api/v1/items'";
     let logical = served.sql(filtered).await?.into_optimized_plan()?;
     let physical = served.sql(filtered).await?.create_physical_plan().await?;
     let rendered = logical.display_indent().to_string();
@@ -2437,7 +2473,8 @@ async fn json_key_group_by_reads_stored_dictionaries(fixture: TestFixture) -> Te
         displayable(physical.as_ref()).indent(true)
     );
     assert!(
-        rendered.contains("= Dictionary(UInt32, Utf8(\"/api/v1/items\"))") && !rendered.contains("CAST("),
+        rendered.contains("= Dictionary(UInt32, Utf8(\"/api/v1/items\"))")
+            && !rendered.contains("CAST("),
         "the comparison must be on the dictionary:\n{rendered}"
     );
     for sql in [status_by_path.as_str(), per_path] {
@@ -2508,8 +2545,16 @@ async fn json_key_group_by_reads_stored_dictionaries(fixture: TestFixture) -> Te
         for rewrite in REWRITES {
             let ctx = session(rewrite)?;
             ctx.register_table("t", Arc::clone(&empty) as Arc<dyn TableProvider>)?;
-            assert_eq!(sorted_rows(&ctx, &sql).await?, expected, "{rewrite:?}: {sql}");
-            assert_eq!(output_fields(&ctx, &sql).await?, fields, "{rewrite:?}: {sql}");
+            assert_eq!(
+                sorted_rows(&ctx, &sql).await?,
+                expected,
+                "{rewrite:?}: {sql}"
+            );
+            assert_eq!(
+                output_fields(&ctx, &sql).await?,
+                fields,
+                "{rewrite:?}: {sql}"
+            );
         }
     }
     Ok(())

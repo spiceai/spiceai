@@ -245,7 +245,9 @@ async fn create_table(
 /// fills (Vortex footers among them) are the table's.
 fn shared_runtime_env() -> Arc<datafusion::execution::runtime_env::RuntimeEnv> {
     static RUNTIME_ENV: std::sync::LazyLock<Arc<datafusion::execution::runtime_env::RuntimeEnv>> =
-        std::sync::LazyLock::new(|| Arc::new(datafusion::execution::runtime_env::RuntimeEnv::default()));
+        std::sync::LazyLock::new(|| {
+            Arc::new(datafusion::execution::runtime_env::RuntimeEnv::default())
+        });
     Arc::clone(&RUNTIME_ENV)
 }
 

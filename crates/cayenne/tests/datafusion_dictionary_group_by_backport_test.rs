@@ -178,9 +178,13 @@ async fn grouping_on_dictionaries_answers_as_grouping_on_their_values() -> TestR
     // Several partitions, so partial aggregates are merged by a final one.
     let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(4));
     let partitions: Vec<Vec<RecordBatch>> = batches.iter().map(|b| vec![b.clone()]).collect();
-    ctx.register_table("t", Arc::new(MemTable::try_new(Arc::clone(&schema), partitions)?))?;
+    ctx.register_table(
+        "t",
+        Arc::new(MemTable::try_new(Arc::clone(&schema), partitions)?),
+    )?;
     let oracle_schema = strings[0].schema();
-    let oracle_partitions: Vec<Vec<RecordBatch>> = strings.iter().map(|b| vec![b.clone()]).collect();
+    let oracle_partitions: Vec<Vec<RecordBatch>> =
+        strings.iter().map(|b| vec![b.clone()]).collect();
     ctx.register_table(
         "oracle",
         Arc::new(MemTable::try_new(oracle_schema, oracle_partitions)?),
@@ -228,7 +232,10 @@ fn strings(array: &ArrayRef) -> TestResult<Vec<Option<String>>> {
         .as_any()
         .downcast_ref::<StringArray>()
         .ok_or("strings")?;
-    Ok(plain.iter().map(|value| value.map(str::to_string)).collect())
+    Ok(plain
+        .iter()
+        .map(|value| value.map(str::to_string))
+        .collect())
 }
 
 /// The group values of a single dictionary key intern each batch's dictionary
@@ -239,7 +246,12 @@ fn strings(array: &ArrayRef) -> TestResult<Vec<Option<String>>> {
 #[test]
 fn a_single_dictionary_group_key_holds_memory_for_its_values_not_its_rows() -> TestResult {
     const ROWS: usize = 65_536;
-    let values = [Some("checkout"), Some("cart"), Some("payments"), Some("auth")];
+    let values = [
+        Some("checkout"),
+        Some("cart"),
+        Some("payments"),
+        Some("auth"),
+    ];
     let keys: Vec<Option<u32>> = (0..ROWS)
         .map(|row| Some(u32::try_from(row % values.len()).expect("fits")))
         .collect();
@@ -291,7 +303,10 @@ fn a_single_dictionary_group_key_numbers_groups_by_their_first_rows() -> TestRes
     assert_eq!(group_values.len(), 4);
 
     // Another dictionary: "d" is new, "a" and NULL are not.
-    let second = view_dictionary(&[Some(1), Some(0), None, Some(2)], &[Some("a"), Some("d"), None])?;
+    let second = view_dictionary(
+        &[Some(1), Some(0), None, Some(2)],
+        &[Some("a"), Some("d"), None],
+    )?;
     group_values.intern(&[second], &mut groups)?;
     assert_eq!(groups, vec![4, 3, 2, 2]);
 
@@ -303,14 +318,22 @@ fn a_single_dictionary_group_key_numbers_groups_by_their_first_rows() -> TestRes
         vec![Some("b".to_string()), Some("c".to_string())]
     );
     // The groups kept are renumbered from zero: NULL, "a", "d".
-    let third = view_dictionary(&[Some(0), Some(1), None, Some(2)], &[Some("d"), Some("a"), Some("e")])?;
+    let third = view_dictionary(
+        &[Some(0), Some(1), None, Some(2)],
+        &[Some("d"), Some("a"), Some("e")],
+    )?;
     group_values.intern(&[third], &mut groups)?;
     assert_eq!(groups, vec![2, 1, 0, 3]);
     let emitted = group_values.emit(EmitTo::All)?;
     assert_eq!(emitted[0].data_type(), schema.field(0).data_type());
     assert_eq!(
         strings(&emitted[0])?,
-        vec![None, Some("a".to_string()), Some("d".to_string()), Some("e".to_string())]
+        vec![
+            None,
+            Some("a".to_string()),
+            Some("d".to_string()),
+            Some("e".to_string())
+        ]
     );
     assert!(group_values.is_empty());
     Ok(())

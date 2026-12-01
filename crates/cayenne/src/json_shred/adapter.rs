@@ -866,7 +866,9 @@ mod tests {
                 Field::new(&answer, DataType::Utf8, true),
             ])),
             vec![
-                Arc::new(Int64Array::from_iter_values(0..i64::try_from(rows).expect("rows"))),
+                Arc::new(Int64Array::from_iter_values(
+                    0..i64::try_from(rows).expect("rows"),
+                )),
                 Arc::new(StringArray::from(vec![Some("{}"); rows])),
                 Arc::new(paths),
             ],
@@ -904,8 +906,9 @@ mod tests {
                 ..VortexTableOptions::default()
             },
         );
-        let projection = file_projection_with_json_keys(&table, &[0], std::slice::from_ref(&key), &[])
-            .expect("projection");
+        let projection =
+            file_projection_with_json_keys(&table, &[0], std::slice::from_ref(&key), &[])
+                .expect("projection");
         let source = format
             .file_source(TableSchema::from(Arc::clone(&table)))
             .try_pushdown_projection(&projection)
@@ -941,8 +944,7 @@ mod tests {
             .as_any()
             .downcast_ref::<DictionaryArray<UInt32Type>>()
             .expect("a dictionary");
-        let used: std::collections::BTreeSet<u32> =
-            dictionary.keys().iter().flatten().collect();
+        let used: std::collections::BTreeSet<u32> = dictionary.keys().iter().flatten().collect();
         assert_eq!(used.len(), 2, "the first rows use two of the paths");
         assert_eq!(
             dictionary.values().len(),
@@ -987,7 +989,9 @@ mod tests {
                 Field::new("service", DataType::Utf8, true),
             ])),
             vec![
-                Arc::new(Int64Array::from_iter_values(0..i64::try_from(rows).expect("rows"))),
+                Arc::new(Int64Array::from_iter_values(
+                    0..i64::try_from(rows).expect("rows"),
+                )),
                 Arc::new(services.clone()),
             ],
         )
@@ -1025,8 +1029,9 @@ mod tests {
                 ..VortexTableOptions::default()
             },
         );
-        let projection = file_projection_with_json_keys(&table, &[0], std::slice::from_ref(&key), &[])
-            .expect("projection");
+        let projection =
+            file_projection_with_json_keys(&table, &[0], std::slice::from_ref(&key), &[])
+                .expect("projection");
         let source = format
             .file_source(TableSchema::from(Arc::clone(&table)))
             .try_pushdown_projection(&projection)
