@@ -29,8 +29,13 @@ pub enum FileUpload {
     SinglePutWhenSmall,
 }
 
-/// The part size of a multipart upload, and the largest file sent as one PUT.
+/// The part size of a multipart upload, and the largest file sent as one PUT;
+/// the same as the multipart mode's (`ObjectStoreWrite`) part size. Unit tests
+/// use a smaller part, so they cross part boundaries without large buffers.
+#[cfg(not(test))]
 pub(super) const PART_SIZE: usize = 16 * 1024 * 1024;
+#[cfg(test)]
+pub(super) const PART_SIZE: usize = 64 * 1024;
 
 /// Parts uploading at once; bounds a writer's buffered bytes to this many parts.
 const MAX_PARTS_IN_FLIGHT: usize = 8;
@@ -103,8 +108,10 @@ impl SinglePutWhenSmallWrite {
                         .store
                         .put_multipart_opts(&self.location, PutMultipartOptions::default())
                         .await?;
+                    let rest = pending.split_off(PART_SIZE);
                     let mut parts = PartUploads::new(upload);
-                    parts.write(&pending).await?;
+                    parts.send(pending).await?;
+                    parts.write(&rest).await?;
                     UploadState::Multipart(parts)
                 } else {
                     UploadState::Buffering(pending)
@@ -159,11 +166,14 @@ impl PartUploads {
 
     async fn write(&mut self, mut bytes: &[u8]) -> io::Result<()> {
         while !bytes.is_empty() {
+            if self.tail.capacity() == 0 {
+                self.tail.reserve_exact(PART_SIZE);
+            }
             let take = bytes.len().min(PART_SIZE - self.tail.len());
             self.tail.extend_from_slice(&bytes[..take]);
             bytes = &bytes[take..];
             if self.tail.len() == PART_SIZE {
-                let part = std::mem::replace(&mut self.tail, Vec::with_capacity(PART_SIZE));
+                let part = std::mem::take(&mut self.tail);
                 self.send(part).await?;
             }
         }
@@ -267,11 +277,6 @@ pub(super) mod recording_store {
     }
 
     impl RecordingStore {
-        /// A store that refuses every single PUT before it is stored.
-        pub(crate) fn refusing_puts() -> Self {
-            Self::refusing_puts_containing("")
-        }
-
         /// A store that refuses, before it is stored, every single PUT whose
         /// path contains `marker`; multipart uploads still succeed.
         pub(crate) fn refusing_puts_containing(marker: &str) -> Self {
@@ -583,7 +588,7 @@ mod tests {
     /// A refused PUT fails the write and leaves no object.
     #[tokio::test]
     async fn a_refused_put_fails_the_write_and_leaves_no_object() {
-        let store = Arc::new(RecordingStore::refusing_puts());
+        let store = Arc::new(RecordingStore::refusing_puts_containing(""));
         let error = write_file(&store, FileUpload::SinglePutWhenSmall, &file_bytes(4096), 2)
             .await
             .expect_err("the refused put fails the write");
