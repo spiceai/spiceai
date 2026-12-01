@@ -182,7 +182,7 @@ pub fn get_api_doc() -> utoipa::openapi::OpenApi {
             .name("Mcp-Session-Id")
             .parameter_in(ParameterIn::Header)
             .description(Some(
-                "Legacy-era only (`2025-11-25` and earlier). Session identifier returned on `initialize` and required on subsequent requests in that session. Ignored for `2026-07-28` requests, which are sessionless.",
+                "Legacy-era only (`2025-11-25` and earlier). Session identifier returned on `initialize` and required on subsequent requests in that session, which must come from the principal that created it. Ignored for `2026-07-28` requests, which are sessionless.",
             ))
             .required(Required::False)
             .build();
@@ -268,7 +268,7 @@ selected via the `Accept` header.",
                     "404",
                     utoipa::openapi::ResponseBuilder::new()
                         .description(
-                            "Unknown method, or unknown/expired `Mcp-Session-Id` on a legacy-era request.",
+                            "Unknown method, or unknown/expired `Mcp-Session-Id` on a legacy-era request. A session that another principal created is unknown to the caller.",
                         )
                         .build(),
                 )
@@ -309,7 +309,7 @@ Configure an API key provider in your Spicepod and retry with credentials.",
                 .description(Some(
                     "Legacy-era only (`2025-11-25` and earlier). Open a long-lived server-to-client SSE stream for an MCP session created via `POST /v1/mcp`. \
 `2026-07-28` clients do not use GET; they POST `subscriptions/listen` instead. \
-The `Mcp-Session-Id` header must identify an existing legacy session.",
+The `Mcp-Session-Id` header must identify an existing legacy session that the caller's principal created.",
                 ))
                 .parameter(session_header.clone())
                 .response(
@@ -321,7 +321,9 @@ The `Mcp-Session-Id` header must identify an existing legacy session.",
                 .response(
                     "404",
                     utoipa::openapi::ResponseBuilder::new()
-                        .description("Unknown or expired `Mcp-Session-Id`.")
+                        .description(
+                            "Unknown or expired `Mcp-Session-Id`, or a session that another principal created.",
+                        )
                         .build(),
                 )
                 .response(
@@ -365,7 +367,9 @@ or the `Origin` header is not in `runtime.cors.allowed_origins`. Host `[\"*\"]` 
                 .response(
                     "404",
                     utoipa::openapi::ResponseBuilder::new()
-                        .description("Unknown or already-terminated `Mcp-Session-Id`.")
+                        .description(
+                            "Unknown or already-terminated `Mcp-Session-Id`, or a session that another principal created.",
+                        )
                         .build(),
                 )
                 .response(
