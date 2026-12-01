@@ -349,11 +349,15 @@ async fn cached_tool_registry_search_tool(
     Arc::clone(tool)
 }
 
+/// The part of [`ToolRegistrySearchCacheKey`] that identifies `tools`: everything a
+/// [`ToolDocument`] records from a tool, so a reload that changes any of it, its access included,
+/// builds a new search tool rather than reusing one that offers tools by the old.
 fn tool_registry_tools_hash(tools: &[Arc<dyn SpiceModelTool>]) -> u64 {
     let mut hasher = DefaultHasher::new();
     tools.len().hash(&mut hasher);
     for tool in tools {
         tool.name().hash(&mut hasher);
+        tool.access().hash(&mut hasher);
         tool.description().hash(&mut hasher);
         tool.parameters()
             .map(|parameters| parameters.to_string())
@@ -1523,6 +1527,88 @@ mod tests {
             .expect_err("reserved registry tool names should be rejected");
 
         assert!(error.to_string().contains("reserved"));
+    }
+
+    /// A tool whose access is set by the test, as a Spicepod's `access` or `read_only_tools`
+    /// sets an MCP tool's.
+    struct AccessTool {
+        access: ::tools::ToolAccess,
+    }
+
+    #[async_trait]
+    impl SpiceModelTool for AccessTool {
+        fn name(&self) -> Cow<'_, str> {
+            Cow::Borrowed("tickets__get_ticket")
+        }
+
+        fn description(&self) -> Option<Cow<'_, str>> {
+            Some(Cow::Borrowed("Read a ticket"))
+        }
+
+        fn parameters(&self) -> Option<Value> {
+            Some(json!({"type": "object"}))
+        }
+
+        fn access(&self) -> ::tools::ToolAccess {
+            self.access
+        }
+
+        async fn run(&self, _arg: &str) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
+            Ok(json!("ticket"))
+        }
+    }
+
+    /// `tool_search` offers each tool by the access its search tool recorded when built, and the
+    /// search tool is cached per runtime and embedding model. A reload that changes only a
+    /// tool's access (`access`, `read_only_tools`) gets a search tool that records the new access,
+    /// in both directions, rather than the one cached for the old.
+    #[tokio::test]
+    async fn the_cached_search_tool_records_a_reloaded_tools_access() {
+        use ::tools::ToolAccess::{ReadOnly, ReadWrite};
+
+        let embedding_model = mock_embed();
+        let mut recorded = Vec::new();
+        // A runtime of its own for each direction, so each starts from an empty cache entry. Both
+        // are kept alive: the cache is keyed by the runtime's address, which a runtime allocated
+        // after another is dropped can reuse.
+        let runtimes = [
+            Arc::new(crate::Runtime::builder().build().await),
+            Arc::new(crate::Runtime::builder().build().await),
+        ];
+        for (rt, reloads) in runtimes
+            .iter()
+            .zip([[ReadWrite, ReadOnly], [ReadOnly, ReadWrite]])
+        {
+            for access in reloads {
+                let tools = Arc::new(vec![
+                    Arc::new(AccessTool { access }) as Arc<dyn SpiceModelTool>
+                ]);
+                let search_tool = cached_tool_registry_search_tool(
+                    rt,
+                    tools,
+                    "embed",
+                    Arc::clone(&embedding_model),
+                )
+                .await;
+                recorded.push((
+                    access,
+                    search_tool
+                        .documents
+                        .iter()
+                        .map(|document| document.access)
+                        .collect::<Vec<_>>(),
+                ));
+            }
+        }
+        assert_eq!(
+            recorded,
+            vec![
+                (ReadWrite, vec![ReadWrite]),
+                (ReadOnly, vec![ReadOnly]),
+                (ReadOnly, vec![ReadOnly]),
+                (ReadWrite, vec![ReadWrite]),
+            ]
+        );
     }
 
     #[tokio::test]

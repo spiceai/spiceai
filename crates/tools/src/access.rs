@@ -39,7 +39,7 @@ use runtime_request_context::{AsyncMarker, RequestContext};
 use snafu::Snafu;
 
 /// What a call to a tool can change, which decides who may make it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ToolAccess {
     /// The tool only reads data the caller could query anyway, or runs each call with the
     /// caller's own access: the `sql` tool runs the query read-only unless the caller may
