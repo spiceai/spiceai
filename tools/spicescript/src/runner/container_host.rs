@@ -210,17 +210,98 @@ pub(super) fn served_with_entry<'a>(
 
 /// Removes the entry from a spicepod a `spice` command rewrote, only when the
 /// file it rewrote actually carried one (`on_disk`, the list the entry was
-/// written into, as tracked when the file was served). Returns whether the
-/// rewritten spicepod still carried it, which is what the file on disk
-/// carries until the next served write: an explicit list the script or the
-/// command set itself is never touched.
+/// written into, as tracked when the file was served) and the command did
+/// not assign a host list itself. Returns whether the rewritten spicepod
+/// still carried the injected entry, which is what the file on disk carries
+/// until the next served write: an explicit list the script or the command
+/// set itself (`--set`, `--file`, or `--stdin`) is never touched.
 pub(super) fn forget_written(
     host: Option<&ContainerHost>,
     on_disk: Option<Joined>,
     spicepod: &mut Value,
+    assigned: bool,
 ) -> bool {
+    if assigned {
+        return false;
+    }
     match (host, on_disk) {
         (Some(host), Some(joined)) => host.forget(spicepod, joined),
+        _ => false,
+    }
+}
+
+/// Whether a `spice` command assigned a host list itself, through `--set`,
+/// `--file`, or `--stdin`, rather than leaving an injected entry it inherited
+/// from the served file.
+pub(super) fn assigned_host_list(args: &[String], stdin: Option<&str>, cwd: &Path) -> bool {
+    let mut i = 0;
+    while i < args.len() {
+        if let Some(value) = flag_value(args, &mut i, "--set") {
+            if set_assigns_host_list(value) {
+                return true;
+            }
+        } else if let Some(path) = flag_value(args, &mut i, "--file") {
+            if file_assigns_host_list(cwd, path) {
+                return true;
+            }
+        } else if args[i] == "--stdin" || args[i] == "--stdin=true" {
+            i += 1;
+            if stdin.is_some_and(body_text_assigns_host_list) {
+                return true;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
+/// The value of `name` or `name=...` at `args[i]`, advancing `i` past it.
+fn flag_value<'a>(args: &'a [String], i: &mut usize, name: &str) -> Option<&'a str> {
+    let arg = &args[*i];
+    if arg == name {
+        let value = args.get(*i + 1).map(String::as_str);
+        *i += 1 + usize::from(value.is_some());
+        value
+    } else if let Some(value) = arg
+        .strip_prefix(name)
+        .and_then(|rest| rest.strip_prefix('='))
+    {
+        *i += 1;
+        Some(value)
+    } else {
+        None
+    }
+}
+
+fn set_assigns_host_list(assignment: &str) -> bool {
+    let (path, value) = assignment.split_once('=').unwrap_or((assignment, ""));
+    let path = path.trim();
+    path == "allowed_hosts"
+        || path.ends_with(".allowed_hosts")
+        || body_text_assigns_host_list(value)
+}
+
+fn file_assigns_host_list(cwd: &Path, path: &str) -> bool {
+    let path = Path::new(path);
+    let path = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        cwd.join(path)
+    };
+    std::fs::read_to_string(path).is_ok_and(|text| body_text_assigns_host_list(&text))
+}
+
+fn body_text_assigns_host_list(text: &str) -> bool {
+    yaml::from_str::<Value>(text).is_ok_and(|value| value_assigns_host_list(&value))
+}
+
+fn value_assigns_host_list(value: &Value) -> bool {
+    match value {
+        Value::Object(map) => map
+            .iter()
+            .any(|(key, child)| key == "allowed_hosts" || value_assigns_host_list(child)),
+        Value::Array(items) => items.iter().any(value_assigns_host_list),
         _ => false,
     }
 }
@@ -478,7 +559,7 @@ mod tests {
                 "allowed_hosts": [ENTRY],
             },
         });
-        assert!(!forget_written(Some(&host()), None, &mut rewritten));
+        assert!(!forget_written(Some(&host()), None, &mut rewritten, false));
         assert_eq!(rewritten["runtime"]["allowed_hosts"], json!([ENTRY]));
     }
 
@@ -499,7 +580,7 @@ mod tests {
             &json!({ "runtime": { "auth": { "api-key": { "keys": ["k"] } } } }),
         );
         let mut adopted = on_disk.clone();
-        let still = forget_written(Some(&host()), joined, &mut adopted);
+        let still = forget_written(Some(&host()), joined, &mut adopted, false);
         assert!(still);
         assert_eq!(adopted["runtime"].get("allowed_hosts"), None);
         let tracked = joined.filter(|_| still);
@@ -507,8 +588,92 @@ mod tests {
         // An unrelated edit rewrites the file, which still holds the entry.
         crate::template::merge_patch(&mut on_disk, &json!({ "runtime": { "results_cache": {} } }));
         let mut adopted = on_disk.clone();
-        assert!(forget_written(Some(&host()), tracked, &mut adopted));
+        assert!(forget_written(Some(&host()), tracked, &mut adopted, false));
         assert_eq!(adopted["runtime"].get("allowed_hosts"), None);
+    }
+
+    /// Served with a started list, then `spice runtime configure` sets the
+    /// same list while enabling API keys: the assignment is the command's, so
+    /// the list stays and a later rewrite no longer drops it.
+    #[test]
+    fn an_explicit_list_set_after_start_is_kept() {
+        let spicepod = json!({ "version": "v1" });
+        let (served_yaml, joined) =
+            served_with_entry(&spicepod, "as written", Some(&host()), &[]).expect("served");
+        assert_eq!(joined, Some(Joined::Started));
+        let mut on_disk: Value = yaml::from_str(&served_yaml).expect("YAML");
+
+        // `spice runtime configure` sets the same list and enables API keys.
+        crate::template::merge_patch(
+            &mut on_disk,
+            &json!({ "runtime": { "auth": { "api-key": { "keys": ["k"] } } } }),
+        );
+        let mut adopted = on_disk.clone();
+        assert!(!forget_written(Some(&host()), joined, &mut adopted, true));
+        assert_eq!(adopted["runtime"]["allowed_hosts"], json!([ENTRY]));
+        // The command assigned the list, so it is no longer tracked as injected.
+        let tracked = joined.filter(|_| false);
+        assert_eq!(tracked, None);
+
+        // An unrelated edit must not drop the explicit list.
+        crate::template::merge_patch(&mut on_disk, &json!({ "runtime": { "results_cache": {} } }));
+        let mut adopted = on_disk.clone();
+        assert!(!forget_written(Some(&host()), tracked, &mut adopted, false));
+        assert_eq!(adopted["runtime"]["allowed_hosts"], json!([ENTRY]));
+    }
+
+    #[test]
+    fn configure_flags_report_an_assigned_host_list() {
+        let dir = std::env::temp_dir();
+        assert!(assigned_host_list(
+            &args(&[
+                "runtime",
+                "configure",
+                "--set",
+                &format!("allowed_hosts=[{ENTRY}]"),
+                "--set",
+                "auth.api-key.keys=[k]",
+            ]),
+            None,
+            &dir,
+        ));
+        assert!(assigned_host_list(
+            &args(&[
+                "runtime",
+                "configure",
+                &format!("--set=mcp.allowed_hosts=[{ENTRY}]")
+            ]),
+            None,
+            &dir,
+        ));
+        assert!(assigned_host_list(
+            &args(&["runtime", "configure", "--stdin"]),
+            Some(&format!(
+                "allowed_hosts: [{ENTRY}]\nauth:\n  api-key:\n    keys: [k]\n"
+            )),
+            &dir,
+        ));
+        let path = dir.join(format!(
+            "spicescript-assigned-hosts-{}.yaml",
+            std::process::id()
+        ));
+        std::fs::write(&path, format!("allowed_hosts: [{ENTRY}]\n")).expect("write");
+        assert!(assigned_host_list(
+            &args(&[
+                "runtime",
+                "configure",
+                "--file",
+                path.to_str().expect("utf-8")
+            ]),
+            None,
+            &dir,
+        ));
+        let _ = std::fs::remove_file(&path);
+        assert!(!assigned_host_list(
+            &args(&["runtime", "configure", "--set", "auth.api-key.keys=[k]"]),
+            None,
+            &dir,
+        ));
     }
 
     #[test]

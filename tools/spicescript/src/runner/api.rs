@@ -182,6 +182,10 @@ pub(super) async fn spice_cli(
         .map(|a| instance.sql(a))
         .collect::<Result<Vec<_>>>()?;
     let input = input.map(|i| instance.sql(i)).transpose()?;
+    // `--set`/`--file`/`--stdin` are the command's inputs; compute this before
+    // `input` is moved into the process.
+    let assigned =
+        container_host::assigned_host_list(&args, input.as_deref(), &instance.spiced.dir);
     // Before the first start the directory holds no spicepod yet; a command
     // that edits one needs the instance's to be there.
     let spicepod_path = instance.spiced.dir.join("spicepod.yaml");
@@ -239,7 +243,7 @@ pub(super) async fn spice_cli(
     .with_context(|| format!("`spice {}` did not exit within 120s", args.join(" ")))?;
     written.with_context(|| format!("Failed to write the input of `spice {}`", args.join(" ")))?;
     let out = exited?;
-    adopt_spicepod(instance, tier, &spicepod_path, &before)?;
+    adopt_spicepod(instance, tier, &spicepod_path, &before, assigned)?;
     let output = format!(
         "{}{}",
         String::from_utf8_lossy(&out.stdout),
@@ -293,6 +297,7 @@ fn adopt_spicepod(
     tier: Tier,
     path: &std::path::Path,
     before: &str,
+    assigned: bool,
 ) -> Result<()> {
     let on_disk = std::fs::read_to_string(path)?;
     if on_disk == before {
@@ -315,11 +320,13 @@ fn adopt_spicepod(
             // the host-network containers' name; the instance's own does not,
             // so that a later patch can serve it without that name again. Only
             // an entry the file really carries is forgotten: a list the script
-            // or the command set itself stays as written.
+            // or the command set itself (`--set`, `--file`, or `--stdin`) stays
+            // as written, and is no longer tracked as injected.
             let forgot = container_host::forget_written(
                 instance.served_container_host(),
                 instance.served_entry,
                 &mut spicepod,
+                assigned,
             );
             // The file keeps the entry the command left in it until the next
             // served write, so a later rewrite forgets it again.
