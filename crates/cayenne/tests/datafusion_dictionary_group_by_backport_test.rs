@@ -32,6 +32,11 @@ limitations under the License.
 //! hold a hash per row of the largest batch, so the third test pins the path by
 //! that memory, and the fourth the group numbering, NULLs and partial emission
 //! the column-wise group values have.
+//!
+//! A key of dictionaries and integer-like primitives packs into one integer
+//! (fork branch `autoresearch/dict-multi-group`); the fifth test pins that path
+//! and its group numbering, NULLs and partial emission. The last guards the
+//! fork's fix to the column-wise group values' partial emission.
 
 use std::sync::Arc;
 
@@ -46,7 +51,9 @@ use datafusion::logical_expr::EmitTo;
 use datafusion::physical_plan::aggregates::group_values::multi_group_by::{
     GroupValuesColumn, supported_schema,
 };
-use datafusion::physical_plan::aggregates::group_values::{GroupValues, new_group_values};
+use datafusion::physical_plan::aggregates::group_values::{
+    GroupValues, new_group_values, packs_group_keys,
+};
 use datafusion::physical_plan::aggregates::order::GroupOrdering;
 use datafusion::prelude::{SessionConfig, SessionContext};
 
@@ -336,5 +343,182 @@ fn a_single_dictionary_group_key_numbers_groups_by_their_first_rows() -> TestRes
         ]
     );
     assert!(group_values.is_empty());
+    Ok(())
+}
+
+fn view_dictionary_and_status_schema() -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        view_dictionary_schema().field(0).clone(),
+        Field::new("s", DataType::Int64, true),
+    ]))
+}
+
+/// A `GROUP BY` of two or more columns, dictionaries or integer-like
+/// primitives with at least one dictionary, packs each row's key into one
+/// integer: it finds a row's group by comparing integers, looking at each
+/// dictionary value once per batch. Without that path the column-wise group
+/// values take these keys and give the same groups at more CPU per row, so the
+/// first assertion pins the path; the rest pin what the packed group values
+/// promise: groups numbered by their first rows across batches with different
+/// dictionaries, one value under two keys one group, a NULL key and a key to a
+/// NULL value one group, partial emission renumbering the groups kept, and the
+/// emitted columns in the schema's types.
+#[test]
+fn dictionary_and_integer_group_keys_pack_into_one_integer() -> TestResult {
+    let dictionary = view_dictionary_schema().field(0).data_type().clone();
+    for (fields, packs) in [
+        (vec![dictionary.clone(), DataType::Int64], true),
+        (vec![DataType::Int64, dictionary.clone()], true),
+        (vec![dictionary.clone(), dictionary.clone()], true),
+        (
+            vec![dictionary.clone(), DataType::Int32, DataType::Int16],
+            true,
+        ),
+        (vec![DataType::Int64, DataType::Int64], false),
+        (vec![dictionary.clone()], false),
+        (vec![dictionary.clone(), DataType::Utf8], false),
+        (vec![dictionary.clone(), DataType::Float64], false),
+    ] {
+        let schema = Schema::new(
+            fields
+                .iter()
+                .enumerate()
+                .map(|(i, data_type)| Field::new(format!("c{i}"), data_type.clone(), true))
+                .collect::<Vec<_>>(),
+        );
+        assert_eq!(
+            packs_group_keys(&schema, &GroupOrdering::None),
+            packs,
+            "{fields:?}"
+        );
+    }
+
+    let schema = view_dictionary_and_status_schema();
+    let mut group_values = new_group_values(Arc::clone(&schema), &GroupOrdering::None)?;
+    let mut groups = Vec::new();
+    // Rows: (b, 200), (a, 200), (NULL key, 404), (b again under another key,
+    // 200), (NULL value, 404), (a, NULL).
+    let first: Vec<ArrayRef> = vec![
+        view_dictionary(
+            &[Some(2), Some(0), None, Some(3), Some(1), Some(0)],
+            &[Some("a"), None, Some("b"), Some("b")],
+        )?,
+        Arc::new(Int64Array::from(vec![
+            Some(200),
+            Some(200),
+            Some(404),
+            Some(200),
+            Some(404),
+            None,
+        ])),
+    ];
+    group_values.intern(&first, &mut groups)?;
+    assert_eq!(groups, vec![0, 1, 2, 0, 2, 3]);
+
+    // Another dictionary: (c, 200) is new.
+    let second: Vec<ArrayRef> = vec![
+        view_dictionary(&[Some(1), Some(0), None], &[Some("c"), Some("a")])?,
+        Arc::new(Int64Array::from(vec![Some(200), Some(200), Some(404)])),
+    ];
+    group_values.intern(&second, &mut groups)?;
+    assert_eq!(groups, vec![1, 4, 2]);
+
+    let emitted = group_values.emit(EmitTo::First(2))?;
+    assert_eq!(emitted[0].data_type(), schema.field(0).data_type());
+    assert_eq!(emitted[1].data_type(), schema.field(1).data_type());
+    assert_eq!(
+        strings(&emitted[0])?,
+        vec![Some("b".to_string()), Some("a".to_string())]
+    );
+    assert_eq!(
+        emitted[1].as_ref(),
+        &Int64Array::from(vec![200, 200]) as &dyn Array
+    );
+    // The groups kept are renumbered from zero: (NULL, 404), (a, NULL), (c, 200).
+    let third: Vec<ArrayRef> = vec![
+        view_dictionary(&[Some(0), None, Some(1)], &[Some("c"), Some("a")])?,
+        Arc::new(Int64Array::from(vec![Some(200), Some(404), None])),
+    ];
+    group_values.intern(&third, &mut groups)?;
+    assert_eq!(groups, vec![2, 0, 1]);
+    let emitted = group_values.emit(EmitTo::All)?;
+    assert_eq!(
+        strings(&emitted[0])?,
+        vec![None, Some("a".to_string()), Some("c".to_string())]
+    );
+    assert_eq!(
+        emitted[1].as_ref(),
+        &Int64Array::from(vec![Some(404), None, Some(200)]) as &dyn Array
+    );
+    assert!(group_values.is_empty());
+    Ok(())
+}
+
+/// After the column-wise group values emit their first groups, every group they
+/// keep stays findable, also groups whose keys share a hash: hashing skips
+/// NULLs, so keys of nullable columns with the same non-NULL values in the same
+/// order, such as (1, NULL, 2) and (1, 2, NULL), do. Without the fork's fix a
+/// kept group could drop out of the hash table, and a later row of it started a
+/// second group of the same key.
+#[test]
+fn kept_groups_stay_findable_after_emitting_the_first_groups() -> TestResult {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("a", DataType::Int64, true),
+        Field::new("b", DataType::Int64, true),
+        Field::new("c", DataType::Int64, true),
+    ]));
+    // Every key of {NULL, 1, 2}³ appears in each batch, in a seeded order.
+    let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+    let mut next = move |n: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        usize::try_from(state % u64::try_from(n).expect("fits")).expect("fits")
+    };
+    let value = |code: usize| (code > 0).then(|| i64::try_from(code).expect("fits"));
+    for round in 0..20 {
+        let mut group_values = new_group_values(Arc::clone(&schema), &GroupOrdering::None)?;
+        // Each kept group's key, by group index.
+        let mut kept: Vec<[Option<i64>; 3]> = Vec::new();
+        for step in 0..6 {
+            let mut keys: Vec<[Option<i64>; 3]> = (0..27)
+                .map(|code| [value(code % 3), value(code / 3 % 3), value(code / 9)])
+                .collect();
+            for i in (1..keys.len()).rev() {
+                keys.swap(i, next(i + 1));
+            }
+            let cols: Vec<ArrayRef> = (0..3)
+                .map(|column| {
+                    Arc::new(Int64Array::from(
+                        keys.iter().map(|key| key[column]).collect::<Vec<_>>(),
+                    )) as ArrayRef
+                })
+                .collect();
+            let mut groups = Vec::new();
+            group_values.intern(&cols, &mut groups)?;
+            for (key, &group) in keys.iter().zip(&groups) {
+                match kept.iter().position(|k| k == key) {
+                    Some(index) => assert_eq!(
+                        group, index,
+                        "round {round} step {step}: the kept group {key:?} must keep its index"
+                    ),
+                    None => assert!(group >= kept.len(), "round {round} step {step}"),
+                }
+            }
+            let mut new: Vec<(usize, [Option<i64>; 3])> = keys
+                .iter()
+                .zip(&groups)
+                .filter(|(_, group)| **group >= kept.len())
+                .map(|(key, group)| (*group, *key))
+                .collect();
+            new.sort_unstable();
+            new.dedup();
+            kept.extend(new.into_iter().map(|(_, key)| key));
+            assert_eq!(group_values.len(), kept.len(), "round {round} step {step}");
+            let n = 1 + next(kept.len() - 1);
+            group_values.emit(EmitTo::First(n))?;
+            kept.drain(..n);
+        }
+    }
     Ok(())
 }

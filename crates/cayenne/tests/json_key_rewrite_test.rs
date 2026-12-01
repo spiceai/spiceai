@@ -90,6 +90,8 @@ use datafusion::execution::session_state::SessionStateBuilder;
 use datafusion::logical_expr::dml::InsertOp;
 use datafusion::logical_expr::{Expr, LogicalPlan};
 use datafusion::physical_plan::aggregates::AggregateExec;
+use datafusion::physical_plan::aggregates::group_values::packs_group_keys;
+use datafusion::physical_plan::aggregates::order::GroupOrdering;
 use datafusion::physical_plan::{ExecutionPlan, displayable};
 use datafusion::prelude::{SessionConfig, SessionContext};
 use datafusion_table_providers::util::column_reference::ColumnReference;
@@ -225,6 +227,7 @@ const PLAIN_QUERIES: &[&str] = &[
     // Two string columns; a string column beside an expression of another column.
     "SELECT service, level, count(*) FROM {t} GROUP BY 1, 2",
     "SELECT service, id % 3 AS m, count(*) FROM {t} GROUP BY 1, 2",
+    "SELECT id % 3 AS m, level, count(*), min(service) FROM {t} GROUP BY 1, 2",
     // Beside a json_get_str answer, and over a json_get_int answer per group.
     "SELECT service, json_get_str(attributes, 'url.path') AS p, count(*) FROM {t} GROUP BY 1, 2",
     "SELECT service, count(d), sum(d), min(d), max(d) FROM \
@@ -414,6 +417,18 @@ async fn plain_group_by_reads_stored_dictionaries(fixture: TestFixture) -> TestR
             displayable(plan.as_ref()).indent(true)
         );
     }
+    // Two dictionaries, and a dictionary beside an integer, in either order:
+    // keys the aggregate packs into one integer.
+    assert_packs_group_keys(&served, both, &[dictionary.clone(), dictionary.clone()]).await?;
+    let by_bucket = "SELECT service, id % 3 AS m, count(*) AS c FROM t GROUP BY 1, 2";
+    assert_packs_group_keys(&served, by_bucket, &[dictionary.clone(), DataType::Int64]).await?;
+    let bucket_first = "SELECT id % 3 AS m, level, count(*) AS c FROM t GROUP BY 1, 2";
+    assert_packs_group_keys(
+        &served,
+        bucket_first,
+        &[DataType::Int64, dictionary.clone()],
+    )
+    .await?;
     let fields = output_fields(&served, both).await?;
     assert_eq!(
         fields,
@@ -1184,6 +1199,47 @@ fn aggregate_group_types(plan: &Arc<dyn ExecutionPlan>) -> TestResult<Vec<Vec<Da
         pending.extend(node.children().into_iter().cloned());
     }
     Ok(found)
+}
+
+/// For each `AggregateExec` of `plan`, outermost first, whether DataFusion gives
+/// its group by the group values that pack each row's key into one integer.
+fn aggregates_pack_group_keys(plan: &Arc<dyn ExecutionPlan>) -> TestResult<Vec<bool>> {
+    let mut found = Vec::new();
+    let mut pending = vec![Arc::clone(plan)];
+    while let Some(node) = pending.pop() {
+        if let Some(aggregate) = node.downcast_ref::<AggregateExec>() {
+            let schema = aggregate
+                .group_expr()
+                .group_schema(&aggregate.input_schema())?;
+            let ordering = GroupOrdering::try_new(aggregate.input_order_mode())?;
+            found.push(packs_group_keys(&schema, &ordering));
+        }
+        pending.extend(node.children().into_iter().cloned());
+    }
+    Ok(found)
+}
+
+/// Requires every aggregate of `sql`'s physical plan to group on `types` and
+/// to pack each row's group key into one integer.
+async fn assert_packs_group_keys(
+    ctx: &SessionContext,
+    sql: &str,
+    types: &[DataType],
+) -> TestResult {
+    let plan = ctx.sql(sql).await?.create_physical_plan().await?;
+    let groups = aggregate_group_types(&plan)?;
+    assert!(
+        !groups.is_empty() && groups.iter().all(|group| group.as_slice() == types),
+        "{sql}: every aggregate must group on {types:?}: {groups:?}\n{}",
+        displayable(plan.as_ref()).indent(true)
+    );
+    let packed = aggregates_pack_group_keys(&plan)?;
+    assert!(
+        packed.iter().all(|packs| *packs),
+        "{sql}: every aggregate must pack its group keys into one integer: {packed:?}\n{}",
+        displayable(plan.as_ref()).indent(true)
+    );
+    Ok(())
 }
 
 /// Whether any aggregate of `sql`'s physical plan groups on a dictionary.
@@ -2574,6 +2630,14 @@ async fn json_key_group_by_reads_stored_dictionaries(fixture: TestFixture) -> Te
             displayable(plan.as_ref()).indent(true)
         );
     }
+    // The status-by-path shape groups on the paths' dictionary and the status
+    // codes, a key the aggregate packs into one integer.
+    assert_packs_group_keys(
+        &served,
+        &status_by_path,
+        &[dictionary.clone(), DataType::Int64],
+    )
+    .await?;
     // A comparison with a literal compares the dictionary with a dictionary
     // literal, which evaluates on the dictionary's values, not on a cast of
     // every row.
