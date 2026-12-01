@@ -359,6 +359,22 @@ impl Container {
             .with_context(|| format!("Failed to write {}", path.display()))
     }
 
+    /// Whether the container is still running; an error when Docker cannot
+    /// say.
+    pub async fn is_running(&self) -> Result<bool> {
+        let info = self
+            .docker
+            .inspect_container(&self.id, None)
+            .await
+            .with_context(|| format!("Failed to inspect container {}", self.id))?;
+        Ok(info.state.and_then(|state| state.running).unwrap_or(false))
+    }
+
+    /// The last `lines` lines of the container's output, as text.
+    pub async fn last_logs(&self, lines: usize) -> Result<String> {
+        Ok(String::from_utf8_lossy(&self.logs(Some(lines)).await?).into_owned())
+    }
+
     /// The container's output, timestamped: all of it, or its last `tail`
     /// lines.
     async fn logs(&self, tail: Option<usize>) -> Result<Vec<u8>> {
