@@ -173,9 +173,9 @@ pub struct JobExecutor {
 /// A job accepted by this scheduler that waits for its caller's running slot.
 struct PendingJob {
     owner: String,
-    /// The submitting request's context, which the job runs under. `None` for a public job
-    /// taken over from a scheduler that stopped.
-    context: Option<Arc<RequestContext>>,
+    /// The context the job runs under: the submitting request's, or, for a job taken over from
+    /// a scheduler that stopped, its owner's rebuilt by [`owner_context`].
+    context: Arc<RequestContext>,
     /// Where the job's record is: a job admitted to wait is held here before its record is
     /// written, so a slot freed meanwhile goes to it in submission order.
     record: PendingRecord,
@@ -219,9 +219,9 @@ const ABANDONED_MESSAGE: &str = "The submission of this query failed after the q
 const UNHELD_GRACE_MS: u64 = 60_000;
 
 impl Runner {
-    /// Starts `job_id` in a task of its own, under `context` when it has one, and releases its
-    /// running slot when it finishes.
-    fn start(&self, job_id: String, owner: String, context: Option<Arc<RequestContext>>) {
+    /// Starts `job_id` in a task of its own, under `context`, and releases its running slot when
+    /// it finishes.
+    fn start(&self, job_id: String, owner: String, context: Arc<RequestContext>) {
         let runner = self.clone();
         let span = tracing::info_span!("job_execution", job_id = %job_id);
         let run = async move {
@@ -252,12 +252,10 @@ impl Runner {
             runner.finished(&owner, &job_id, stored);
         }
         .instrument(span);
-        match context {
-            // Bind the job to the submitting request's context so it runs as the caller's
-            // principal: results-cache namespacing and principal-scoped authz key off it.
-            Some(context) => tokio::spawn(context.scope(run)),
-            None => tokio::spawn(run),
-        };
+        // Bind the job to its caller's context so it runs as the caller: results-cache
+        // namespacing and principal-scoped authz key off it. A job never runs as the runtime's own
+        // work, which may do what a caller cannot.
+        tokio::spawn(context.scope(run));
     }
 
     /// Releases `job_id`'s running slot or queue place on this scheduler, keeps its result in
@@ -285,17 +283,17 @@ impl Runner {
                 }
             };
             async_query_metrics::add_active(ActiveStatus::Pending, -i64::from(job.is_some()));
-            match job {
-                Some(job) => self.start(job_id, job.owner, job.context),
-                // Held here but no longer known to this process: only a public job can run
-                // without its submitting request.
-                None if owner == super::PUBLIC_JOB_OWNER => {
-                    self.start(job_id, owner.to_string(), None);
-                }
-                None => {
-                    self.fail_unrunnable(&job_id);
-                    queue.extend(self.budgets.finish(owner, &job_id, None));
-                }
+            // A job held here but no longer known to this process runs without its submitting
+            // request only when its owner's context can be rebuilt.
+            let runnable = match job {
+                Some(job) => Some((job.owner, job.context)),
+                None => owner_context(owner).map(|context| (owner.to_string(), context)),
+            };
+            if let Some((job_owner, context)) = runnable {
+                self.start(job_id, job_owner, context);
+            } else {
+                self.fail_unrunnable(&job_id);
+                queue.extend(self.budgets.finish(owner, &job_id, None));
             }
         }
     }
@@ -360,19 +358,25 @@ impl std::fmt::Debug for JobExecutor {
     }
 }
 
-/// The request context a job taken over from a lost scheduler runs in: its submitter's, rebuilt
-/// from the job's owner. A job of a caller without credentials (`public`) runs as a client
-/// request without a principal, and a job of the local operator as the local operator, so a
-/// resumed job may do no more than its submitter could: a remote function or a read-write tool
-/// refuses a request without credentials, as it refuses the runtime's own work only when that
-/// work is not a client's. [`JobExecutor::resume`] resumes only those owners' jobs.
-fn resumed_job_context(job: &JobState) -> Arc<RequestContext> {
+/// The request context a job of `owner` runs in once its submitting request is gone, as when it
+/// is taken over, running or queued, from a scheduler that stopped: its submitter's, rebuilt from
+/// the owner. A job of a caller without credentials (`public`) runs as a client request without a
+/// principal, and a job of the local operator as the local operator, so the job may do no more
+/// than its submitter could: a remote function or a read-write tool refuses a request without
+/// credentials, as it refuses the runtime's own work only when that work is not a client's.
+///
+/// `None` for an authenticated principal's job: it records only its submitter's opaque storage
+/// id, not an identity it can be planned and authorized as, so it is failed with a request to
+/// resubmit instead.
+fn owner_context(owner: &str) -> Option<Arc<RequestContext>> {
     let context = RequestContext::builder(Protocol::Http).build();
-    if job.is_owned_by(LOCAL_OPERATOR_ID) {
+    if owner == LOCAL_OPERATOR_ID {
         // A context just built has no principal yet, so this cannot fail.
         let _ = AuthRequestContext::set_auth_principal(&context, Arc::new(LocalPrincipal));
+    } else if owner != super::PUBLIC_JOB_OWNER {
+        return None;
     }
-    Arc::new(context)
+    Some(Arc::new(context))
 }
 
 impl JobExecutor {
@@ -432,7 +436,7 @@ impl JobExecutor {
                 job_id.clone(),
                 PendingJob {
                     owner: owner.clone(),
-                    context: Some(Arc::clone(&context)),
+                    context: Arc::clone(&context),
                     record: PendingRecord::Writing,
                 },
             );
@@ -456,7 +460,7 @@ impl JobExecutor {
         };
 
         match admission {
-            Admission::Run => self.runner.start(job_id, owner, Some(context)),
+            Admission::Run => self.runner.start(job_id, owner, context),
             Admission::Pending => {
                 let promoted = {
                     let mut pending = self.runner.pending.lock();
@@ -473,7 +477,7 @@ impl JobExecutor {
                 };
                 if promoted {
                     async_query_metrics::add_active(ActiveStatus::Pending, -1);
-                    self.runner.start(job_id, owner, Some(context));
+                    self.runner.start(job_id, owner, context);
                 }
             }
         }
@@ -486,9 +490,9 @@ impl JobExecutor {
     /// - a queued job this scheduler holds whose record is no longer queued (cancelled or failed
     ///   elsewhere) gives back its place;
     /// - a queued job accepted by a scheduler that is not live is taken over here, oldest first,
-    ///   when its caller is public and has room in its queue here, and otherwise failed with a
-    ///   request to resubmit, as a running job is; one that finds no room waits for a later
-    ///   sweep;
+    ///   when its caller is public or the local operator and has room in its queue here, and runs
+    ///   as its owner ([`owner_context`]); an authenticated principal's is failed with a request
+    ///   to resubmit, as a running job is; one that finds no room waits for a later sweep;
     /// - a queued job that names this scheduler but that this scheduler does not hold, whose
     ///   submission failed after writing it, is failed once `UNHELD_GRACE_MS` has passed.
     pub async fn recover_queued(
@@ -534,7 +538,7 @@ impl JobExecutor {
         for job in orphaned {
             let job_id = job.job_id.as_str();
             let owner = job.owner_scope().to_string();
-            if owner != super::PUBLIC_JOB_OWNER {
+            let Some(context) = owner_context(&owner) else {
                 tracing::warn!(
                     job_id,
                     "Async query job '{job_id}' was waiting on a scheduler that stopped, and it cannot be run under the identity that submitted it, so it is marked failed; resubmit the query."
@@ -550,7 +554,7 @@ impl JobExecutor {
                     );
                 }
                 continue;
-            }
+            };
             let Some(admission) = self.runner.budgets.take_over_pending(&owner, job_id) else {
                 tracing::debug!(
                     job_id,
@@ -565,13 +569,13 @@ impl JobExecutor {
                         "Taking over a queued async query from a scheduler that stopped"
                     );
                     match admission {
-                        Admission::Run => self.runner.start(job_id.to_string(), owner, None),
+                        Admission::Run => self.runner.start(job_id.to_string(), owner, context),
                         Admission::Pending => {
                             self.runner.pending.lock().insert(
                                 job_id.to_string(),
                                 PendingJob {
                                     owner,
-                                    context: None,
+                                    context,
                                     record: PendingRecord::Written,
                                 },
                             );
@@ -627,7 +631,7 @@ impl JobExecutor {
     /// re-planned.
     pub async fn resume(&self, job: &JobState) {
         let job_id = job.job_id.as_str();
-        if !(job.is_owned_by(super::PUBLIC_JOB_OWNER) || job.is_owned_by(LOCAL_OPERATOR_ID)) {
+        let Some(context) = owner_context(job.owner_scope()) else {
             tracing::warn!(
                 job_id,
                 "Async query job '{job_id}' was running on a scheduler that stopped, and it cannot be resumed under the identity that submitted it, so it is marked failed; resubmit the query."
@@ -648,7 +652,7 @@ impl JobExecutor {
                 ),
             }
             return;
-        }
+        };
 
         // The job counts against this scheduler once taken over, so it is taken over only when
         // its caller has a running slot free here; otherwise a later sweep, here or on another
@@ -705,7 +709,7 @@ impl JobExecutor {
         // The job runs as its owner, rebuilt, as it ran on the scheduler it was taken from: not
         // as the runtime's own work, which may do what a caller cannot.
         tokio::spawn(
-            resumed_job_context(job).scope(
+            context.scope(
                 async move {
                     // A job taken over runs here, so it counts as running here, as a job started
                     // here does.
@@ -2419,6 +2423,86 @@ mod tests {
             "an authenticated caller's queued query is failed"
         );
         assert_eq!(executor.runner.budgets.counts(PUBLIC_JOB_OWNER), (0, 1));
+    }
+
+    /// A queued job taken over from a scheduler that stopped runs as its owner did, as a running
+    /// one does (`a_resumed_job_runs_as_its_owner`): a caller without credentials as a client
+    /// request with no principal, the local operator as itself, and neither as the runtime's own
+    /// work, which may do what a caller cannot. That holds whether it starts at once or, its
+    /// owner's running slot here taken, waits in the queue and starts when the slot is freed.
+    /// The takeover is written by the recovery sweep itself; everything after it runs as the job
+    /// (here it fails, as this test has no scheduler to run it on, and records that it failed).
+    #[tokio::test]
+    async fn a_queued_job_taken_over_runs_as_its_owner() {
+        for ((owner, expected), slot_taken) in [
+            (PUBLIC_JOB_OWNER, "http/none"),
+            (LOCAL_OPERATOR_ID, "http/local"),
+        ]
+        .into_iter()
+        .flat_map(|case| [(case, false), (case, true)])
+        {
+            let inner: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+            let queued = job_written_by(&inner, "node-gone", owner).await;
+            let store = Arc::new(RecordWriters {
+                inner,
+                writers: parking_lot::Mutex::new(Vec::new()),
+            });
+            let recoverer = Arc::new(JobStore::new(
+                Arc::clone(&store) as Arc<dyn object_store::ObjectStore>,
+                "test",
+                "node-b",
+            ));
+            let executor = limited_executor(Arc::clone(&recoverer), ONE_EACH);
+            if slot_taken {
+                assert_eq!(
+                    executor.runner.budgets.admit(owner, "local", 0),
+                    Ok(Admission::Run),
+                    "{owner}: a query of this scheduler's own takes the owner's running slot"
+                );
+            }
+
+            executor
+                .recover_queued(
+                    std::slice::from_ref(&queued),
+                    &std::collections::HashSet::new(),
+                )
+                .await;
+            if slot_taken {
+                let waiting = recoverer.get_job(&queued.job_id).await.expect("exists");
+                assert_eq!(
+                    (waiting.status, waiting.scheduler_node.as_deref()),
+                    (JobStatus::Pending, Some("node-b")),
+                    "{owner}: taken over to wait in the queue here"
+                );
+                assert_eq!(executor.runner.budgets.counts(owner), (1, 1), "{owner}");
+                executor.runner.finished(owner, "local", None);
+            }
+            let state = wait_until_finished(&recoverer, &queued.job_id).await;
+            let case = format!("{owner}, slot taken: {slot_taken}");
+            assert_eq!(state.status, JobStatus::Failed, "{case}: {state:?}");
+            assert!(
+                state.started_at_ms.is_some()
+                    && state
+                        .error
+                        .as_ref()
+                        .is_some_and(|e| e.message != RESUBMIT_MESSAGE),
+                "{case}: the queued job ran rather than being failed for resubmission: {state:?}"
+            );
+            let writers = store.writers.lock().clone();
+            assert_eq!(
+                writers.first().map(String::as_str),
+                Some("internal/none"),
+                "{case}: the takeover is the recovery sweep's own write: {writers:?}"
+            );
+            assert!(
+                writers.len() >= 2,
+                "{case}: the job wrote after its takeover: {writers:?}"
+            );
+            assert!(
+                writers[1..].iter().all(|writer| writer == expected),
+                "{case}: every write after the takeover runs as {expected}: {writers:?}"
+            );
+        }
     }
 
     /// A queued job that names this scheduler but that it does not hold (its submission failed
