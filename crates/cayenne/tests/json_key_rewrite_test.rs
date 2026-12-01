@@ -369,6 +369,12 @@ async fn plain_group_by_reads_stored_dictionaries(fixture: TestFixture) -> TestR
         60,
         "precondition: the third write must be inline"
     );
+    // The JSON documents, whose values seldom repeat, keep the level's Zstd.
+    let documents = encodings_of("plain_dictionaries", "attributes", &BTreeSet::new()).await?;
+    assert!(
+        !documents.is_empty() && !documents.contains("vortex.dict"),
+        "appends at the default level must not store the attributes column as dictionaries: {documents:?}"
+    );
     for column in ["service", "level"] {
         let encodings = encodings_of("plain_dictionaries", column, &BTreeSet::new()).await?;
         assert!(

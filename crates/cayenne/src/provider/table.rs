@@ -13558,14 +13558,19 @@ impl CayenneTableProvider {
         // encoded with their own scheme set whatever the level (see
         // `delta_encoding::with_stored_json_columns`), so the write's strategy
         // names them.
-        let (stream, stored_json_keys) =
-            self.sample_stored_json_keys(stream, &write_schema).await?;
+        let (stream, stored_json_keys, repeating_strings) = self
+            .sample_stored_json_keys(
+                stream,
+                &write_schema,
+                encoding_level == super::delta_encoding::AUTO_LIGHT_LEVEL,
+            )
+            .await?;
         let file_schema = stored_json_keys.as_ref().map_or_else(
             || Arc::clone(&write_schema),
             |keys| keys.file_schema(&write_schema),
         );
-        // At the light level the write's string columns are dictionaries where
-        // their values repeat, as a compaction would store them (see
+        // At the light level the write's string columns of few values are
+        // dictionaries, as a compaction would store them (see
         // `delta_encoding::write_strategy_for_columns`).
         let write_format = match super::delta_encoding::write_strategy_for_columns(
             encoding_level,
@@ -13574,16 +13579,7 @@ impl CayenneTableProvider {
                 .as_deref()
                 .into_iter()
                 .flat_map(json_shred::StoredJsonKeys::column_names),
-            write_schema
-                .fields()
-                .iter()
-                .filter(|field| {
-                    matches!(
-                        field.data_type(),
-                        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
-                    )
-                })
-                .map(|field| field.name().as_str()),
+            repeating_strings.iter().map(String::as_str),
         ) {
             Some(strategy) => self
                 .context
@@ -22917,7 +22913,10 @@ impl CayenneTableProvider {
     /// ([`json_shred::StoredJsonKeys`]), chosen from the head of `data`: its
     /// first batches, up to [`json_shred::STORED_KEYS_SAMPLE_ROWS`] rows. `None`
     /// when the table has no string column, or the head shows no JSON column
-    /// with a key in at least half of its rows.
+    /// with a key in at least half of its rows. With `repeating`, also the
+    /// string columns whose values the head shows repeat
+    /// ([`super::delta_encoding::repeating_string_columns`]), which a write at
+    /// the light level stores as dictionaries; otherwise none.
     ///
     /// The head is read before the write opens its first file, since a file's
     /// schema is fixed from its first byte, and stays charged to the memory pool
@@ -22929,15 +22928,17 @@ impl CayenneTableProvider {
         &self,
         mut data: SendableRecordBatchStream,
         write_schema: &SchemaRef,
+        repeating: bool,
     ) -> DataFusionResult<(
         SendableRecordBatchStream,
         Option<Arc<json_shred::StoredJsonKeys>>,
+        Vec<String>,
     )> {
         use datafusion::execution::memory_pool::MemoryConsumer;
 
         let candidates = json_shred::StoredJsonKeys::candidates(write_schema, &self.table_schema());
         if candidates.is_empty() {
-            return Ok((data, None));
+            return Ok((data, None, Vec::new()));
         }
         let reservation =
             MemoryConsumer::new(format!("cayenne_json_key_sample:{}", self.table_name()))
@@ -22963,12 +22964,20 @@ impl CayenneTableProvider {
         // One walk of each sampled document, off the async runtime.
         let sample: Vec<RecordBatch> = head.iter().chain(refused.as_ref()).cloned().collect();
         let schema = Arc::clone(write_schema);
-        let stored = tokio::task::spawn_blocking(move || {
-            json_shred::StoredJsonKeys::choose(&schema, &candidates, &sample)
+        let (stored, repeating) = tokio::task::spawn_blocking(move || {
+            let repeating = if repeating {
+                super::delta_encoding::repeating_string_columns(&sample)
+            } else {
+                Vec::new()
+            };
+            (
+                json_shred::StoredJsonKeys::choose(&schema, &candidates, &sample),
+                repeating,
+            )
         })
         .await
-        .map_err(|error| DataFusionError::ExecutionJoin(Box::new(error)))?
-        .map(Arc::new);
+        .map_err(|error| DataFusionError::ExecutionJoin(Box::new(error)))?;
+        let stored = stored.map(Arc::new);
         if let Some(stored) = &stored {
             tracing::debug!(
                 table = self.table_name(),
@@ -22981,7 +22990,7 @@ impl CayenneTableProvider {
         let rest = ChargedInputHead::new(head, head_sizes, refused, data, reservation);
         let data: SendableRecordBatchStream =
             Box::pin(RecordBatchStreamAdapter::new(input_schema, rest));
-        Ok((data, stored))
+        Ok((data, stored, repeating))
     }
 
     /// Key-range split points for a mem-tier checkpoint's encode shards, cut
@@ -30135,8 +30144,9 @@ impl CayenneTableProvider {
         let table_schema = self.table_schema();
         // As every warm write, a cold file stores its JSON key columns after the
         // table's, encoded as theirs are (see `write_to_snapshot_with_schema`).
-        let (stream, stored_json_keys) =
-            self.sample_stored_json_keys(stream, &table_schema).await?;
+        let (stream, stored_json_keys, _) = self
+            .sample_stored_json_keys(stream, &table_schema, false)
+            .await?;
         let write_format = self.context.cold_write_format(
             cold_target_file_size_mb,
             shard,
