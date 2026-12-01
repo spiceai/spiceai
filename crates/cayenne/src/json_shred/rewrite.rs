@@ -398,7 +398,10 @@ impl CayenneJsonKeyRewrite {
     /// other projection expression. Such a column is then read only as the
     /// dictionary, never also as itself. The input must keep its exact output
     /// (names, qualifiers, types, nullability, metadata), or the aggregate is
-    /// left alone.
+    /// left alone, as it is when the new plan cannot be built. A table that
+    /// maintains aggregates says its columns are not stored as dictionaries
+    /// (`CayenneTableProvider`'s `stores_dictionary`), so its aggregates keep the
+    /// scan its maintained aggregates are matched against.
     fn reading_group_columns_as_dictionaries(
         &self,
         aggregate: &Aggregate,
@@ -632,7 +635,8 @@ impl CayenneJsonKeyRewrite {
             keys,
             Arc::clone(&self.resolver),
         ));
-        let new_scan = TableScanBuilder::new(
+        // A plan this cannot build is left as it is rather than failing the query.
+        let Ok(new_scan) = TableScanBuilder::new(
             scan.table_name.clone(),
             Arc::new(DefaultTableSource::new(rewritten_table)),
         )
@@ -640,9 +644,15 @@ impl CayenneJsonKeyRewrite {
         .with_filters(scan.filters.clone())
         .with_fetch(scan.fetch)
         .with_statistics_requests(scan.statistics_requests.clone())
-        .build()?;
-        let below = replace_scan(below, LogicalPlan::TableScan(new_scan))?;
-        let input = Projection::try_new(exprs, Arc::new(below))?;
+        .build() else {
+            return Ok(None);
+        };
+        let Ok(below) = replace_scan(below, LogicalPlan::TableScan(new_scan)) else {
+            return Ok(None);
+        };
+        let Ok(input) = Projection::try_new(exprs, Arc::new(below)) else {
+            return Ok(None);
+        };
         // The aggregate must read exactly what it read before.
         if !same_schema(aggregate.input.schema(), &input.schema) {
             return Ok(None);

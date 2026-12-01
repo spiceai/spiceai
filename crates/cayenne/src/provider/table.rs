@@ -49064,6 +49064,13 @@ impl JsonKeyColumnScan for CayenneTableProvider {
     }
 
     fn stores_dictionary(&self, key: &JsonKeyColumn) -> bool {
+        // A table that maintains aggregates answers a GROUP BY from their state
+        // when the aggregate reads its own columns straight from the scan; a
+        // table column read as a dictionary would hide that scan, so such a
+        // table's columns are read as they are.
+        if key.is_table_column() && !self.maintained_aggregates.is_empty() {
+            return false;
+        }
         self.files_store_dictionary(key.stored_column())
     }
 

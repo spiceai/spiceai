@@ -105,6 +105,7 @@ test_with_backends!(json_keys_stored_in_cold_tier_files);
 test_with_backends!(json_key_answers_stored_in_some_files_and_not_others);
 test_with_backends!(json_key_group_by_reads_stored_dictionaries);
 test_with_backends!(plain_group_by_reads_stored_dictionaries);
+test_with_backends!(plain_group_by_keeps_a_maintained_aggregate);
 
 /// Queries over table `{t}`, each compared across the three ways it is run.
 const QUERIES: &[&str] = &[
@@ -550,6 +551,113 @@ async fn plain_group_by_reads_stored_dictionaries(fixture: TestFixture) -> TestR
             );
         }
     }
+    Ok(())
+}
+
+/// A table that maintains an aggregate grouping on one of its string columns
+/// answers that aggregate from its maintained state whether or not its files
+/// store the column as a dictionary: the rule does not read the column as a
+/// dictionary, which would hide the aggregate's scan from the maintained
+/// aggregate rewrite. Its answers are the oracle's.
+async fn plain_group_by_keeps_a_maintained_aggregate(fixture: TestFixture) -> TestResult {
+    use cayenne::maintained_aggregate::{
+        MaintainedAggregateExpr, MaintainedAggregateFunction, MaintainedAggregateSpec,
+    };
+    use cayenne::optimizer_rules::CayenneMaintainedAggregateRewriter;
+
+    let schema = plain_schema();
+    let table = Arc::new(
+        CayenneTableProviderBuilder::new(
+            Arc::clone(&fixture.catalog) as Arc<dyn MetadataCatalog>,
+            shared_runtime_env(),
+        )
+        .with_maintained_aggregates(vec![MaintainedAggregateSpec {
+            group_by: vec!["service".to_string()],
+            aggregates: vec![MaintainedAggregateExpr {
+                function: MaintainedAggregateFunction::Sum,
+                column: Some("id".to_string()),
+            }],
+            filter: None,
+        }])
+        .create(CreateTableOptions {
+            table_name: "plain_maintained".to_string(),
+            schema: Arc::clone(&schema),
+            primary_key: vec!["id".to_string()],
+            on_conflict: Some(OnConflict::Upsert(ColumnReference::new(vec![
+                "id".to_string(),
+            ]))),
+            base_path: fixture
+                .data_path
+                .join("plain_maintained")
+                .to_string_lossy()
+                .to_string(),
+            partition_column: None,
+            vortex_config: VortexConfig {
+                cdc_durability: CdcDurability::Memory,
+                cdc_mem_tier_checkpoint_interval_ms: 0,
+                cdc_mem_tier_max_age_ms: 0,
+                cdc_mem_tier_seal_age_ms: 0,
+                compaction_background_interval_ms: 3_600_000,
+                ..VortexConfig::default()
+            },
+        })
+        .await?,
+    );
+    table.install_slot_advancer(Arc::new(NoopSlotAdvancer));
+    let services: Vec<String> = SERVICES_FIRST.iter().map(ToString::to_string).collect();
+    let first = plain_rows(0..3000, 61, &services)?;
+    let second = plain_rows(3000..6000, 62, &services)?;
+    cdc_apply(&table, first.clone()).await?;
+    cdc_apply(&table, second.clone()).await?;
+    assert!(
+        table.checkpoint_mem_tier().await? > 0,
+        "precondition: the rows must move into files"
+    );
+    let mut encodings = BTreeSet::new();
+    for path in vortex_files(&fixture.data_path.join("plain_maintained")).await? {
+        for chunk in column_chunks(&path)
+            .await?
+            .get("service")
+            .into_iter()
+            .flatten()
+        {
+            encodings.insert(chunk.encoding_id().to_string());
+        }
+    }
+    assert!(
+        encodings.contains("vortex.dict"),
+        "precondition: the files store the services as dictionaries: {encodings:?}"
+    );
+
+    let mut state = SessionStateBuilder::new()
+        .with_config(SessionConfig::new())
+        .with_runtime_env(shared_runtime_env())
+        .with_default_features()
+        .with_optimizer_rule(Arc::new(CayenneJsonKeyRewrite::new()))
+        .with_physical_optimizer_rule(Arc::new(CayenneMaintainedAggregateRewriter::new()))
+        .build();
+    datafusion_functions_json::register_all(&mut state)?;
+    let ctx = SessionContext::new_with_state(state);
+    ctx.register_table("t", Arc::clone(&table) as Arc<dyn TableProvider>)?;
+    let sql = "SELECT service, sum(id) AS s FROM t GROUP BY service";
+    // Cache the footers the rule decides from.
+    ctx.sql(sql).await?.collect().await?;
+    ctx.sql("SELECT level, count(*) FROM t GROUP BY 1")
+        .await?
+        .collect()
+        .await?;
+    let plan = ctx.sql(sql).await?.create_physical_plan().await?;
+    let rendered = displayable(plan.as_ref()).indent(true).to_string();
+    assert!(
+        rendered.contains("MaintainedAggregateExec"),
+        "the maintained aggregate must answer the query:\n{rendered}"
+    );
+    let reference = session(Rewrite::Off)?;
+    reference.register_table("oracle", Arc::new(oracle(&schema, vec![first, second])?))?;
+    assert_eq!(
+        sorted_rows(&ctx, sql).await?,
+        sorted_rows(&reference, &sql.replace(" t ", " oracle ")).await?
+    );
     Ok(())
 }
 
