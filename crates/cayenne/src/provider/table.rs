@@ -86061,6 +86061,167 @@ mod tests {
         );
     }
 
+    datafusion::common::extensions_options! {
+        /// Session config that [`SessionTargetId`] reads when it runs.
+        struct SessionTarget {
+            id: usize, default = 0
+        }
+    }
+
+    impl datafusion::common::config::ConfigExtension for SessionTarget {
+        const PREFIX: &'static str = "cayenne_test_session_target";
+    }
+
+    /// `session_target_id()`: the `id` of the [`SessionTarget`] in the config the
+    /// function runs with, or NULL when that config has none.
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    struct SessionTargetId {
+        signature: datafusion_expr::Signature,
+    }
+
+    impl datafusion_expr::ScalarUDFImpl for SessionTargetId {
+        fn name(&self) -> &'static str {
+            "session_target_id"
+        }
+
+        fn signature(&self) -> &datafusion_expr::Signature {
+            &self.signature
+        }
+
+        fn return_type(
+            &self,
+            _arg_types: &[arrow::datatypes::DataType],
+        ) -> datafusion_common::Result<arrow::datatypes::DataType> {
+            Ok(arrow::datatypes::DataType::Int64)
+        }
+
+        fn invoke_with_args(
+            &self,
+            args: datafusion_expr::ScalarFunctionArgs,
+        ) -> datafusion_common::Result<datafusion_expr::ColumnarValue> {
+            let id = args
+                .config_options
+                .extensions
+                .get::<SessionTarget>()
+                .and_then(|target| i64::try_from(target.id).ok());
+            Ok(datafusion_expr::ColumnarValue::Scalar(
+                datafusion_common::ScalarValue::Int64(id),
+            ))
+        }
+    }
+
+    /// A session whose config holds `SessionTarget { id }`, and the scan filter
+    /// `id = session_target_id()`.
+    fn session_target_ctx_and_filter(id: usize) -> (SessionContext, Expr) {
+        let mut config = datafusion::prelude::SessionConfig::new();
+        config.options_mut().extensions.insert(SessionTarget { id });
+        let udf = datafusion_expr::ScalarUDF::new_from_impl(SessionTargetId {
+            signature: datafusion_expr::Signature::exact(
+                vec![],
+                datafusion_expr::Volatility::Volatile,
+            ),
+        });
+        let filter = datafusion_expr::col("id").eq(udf.call(vec![]));
+        (SessionContext::new_with_config(config), filter)
+    }
+
+    /// Scan `provider` through `ctx` with `filters` pushed into the scan, and
+    /// return the sorted ids.
+    async fn scan_ids_with_filters(
+        provider: &CayenneTableProvider,
+        ctx: &SessionContext,
+        filters: &[Expr],
+    ) -> Vec<i64> {
+        use arrow::array::Int64Array;
+        let plan = provider
+            .scan(&ctx.state(), Some(&vec![0]), filters, None)
+            .await
+            .expect("scan plan");
+        let batches = datafusion::physical_plan::collect(plan, ctx.task_ctx())
+            .await
+            .expect("collect rows");
+        let mut ids = Vec::new();
+        for batch in &batches {
+            let col = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("id column");
+            ids.extend(col.values().iter().copied());
+        }
+        ids.sort_unstable();
+        ids
+    }
+
+    /// A scan filter on the inline branch runs with the querying session's
+    /// config options, so a function in it reads that session's values.
+    #[tokio::test]
+    async fn test_inline_scan_filter_reads_session_config() {
+        let (ctx, filter) = session_target_ctx_and_filter(3);
+        let (provider, _catalog, _tmp) =
+            create_inline_enabled_upsert_table("inline_session_config_filter", ctx.runtime_env())
+                .await;
+        let schema = Arc::clone(&provider.table_metadata.schema);
+        for (id, value) in [(1_i64, 10_i64), (2, 20), (3, 30), (4, 40), (5, 50)] {
+            insert_batch(
+                &provider,
+                id_value_batch(Arc::clone(&schema), &[id], &[value]),
+            )
+            .await;
+        }
+        assert!(
+            provider.cached_inlined_row_count() >= 5,
+            "precondition: all five rows must be live in the inline memtable, got {}",
+            provider.cached_inlined_row_count()
+        );
+
+        assert_eq!(
+            scan_ids_with_filters(&provider, &ctx, &[filter]).await,
+            vec![3],
+            "the inline branch must evaluate session_target_id() with the session's config"
+        );
+    }
+
+    /// A scan filter on the in-memory CDC tier runs with the querying session's
+    /// config options, so a function in it reads that session's values.
+    #[tokio::test]
+    async fn test_mem_tier_scan_filter_reads_session_config() {
+        use arrow::datatypes::{DataType, Field, Schema};
+
+        let (ctx, filter) = session_target_ctx_and_filter(3);
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let vortex_config = VortexConfig {
+            cdc_durability: crate::metadata::CdcDurability::Memory,
+            cdc_mem_tier_min_flush_bytes: 0,
+            ..VortexConfig::default()
+        };
+        let (provider, _temp_dir) = create_cayenne_table_with_config(
+            "mem_tier_session_config_filter",
+            schema,
+            vortex_config,
+            vec!["id".to_string()],
+            ctx.runtime_env(),
+        )
+        .await;
+        let rows = int64_id_batch(&[1, 2, 3, 4, 5]);
+        let bytes = rows.get_array_memory_size() as u64;
+        provider
+            .append_to_mem_tier(vec![rows], &OnConflictDeletions::default(), bytes, 0)
+            .await
+            .expect("append to the RAM tier");
+        assert_eq!(
+            provider.mem_tier.total_rows(),
+            5,
+            "precondition: all five rows must be in the RAM tier"
+        );
+
+        assert_eq!(
+            scan_ids_with_filters(&provider, &ctx, &[filter]).await,
+            vec![3],
+            "the RAM-tier branch must evaluate session_target_id() with the session's config"
+        );
+    }
+
     /// P1-2: `statistics()` must fold the live inline row count into `num_rows`
     /// (as `Inexact`) so the join planner gets a real cardinality, instead of
     /// returning `None`/an undercount, while inline CDC rows are live.
