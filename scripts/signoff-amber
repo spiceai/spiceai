@@ -220,6 +220,16 @@ run() {
   echo "$(cargo nextest --version 2>/dev/null | head -n 1)" | grep -q . \
     || { echo "✗ cargo-nextest is not runnable"; return 1; }
 
+  # Unit tests reach their local servers as `localhost.` (the fully qualified
+  # name). macOS and systemd-resolved answer it with loopback; in the box the
+  # resolver answers NXDOMAIN and glibc's /etc/hosts lookup does not match the
+  # trailing dot, so those tests fail for the box's reasons, not the branch's.
+  if ! getent ahosts localhost. >/dev/null 2>&1; then
+    printf '127.0.0.1 localhost.\n::1 localhost.\n' | sudo -n tee -a /etc/hosts >/dev/null \
+      || { echo "✗ localhost. does not resolve, and sudo could not add it to /etc/hosts"; return 1; }
+  fi
+  getent ahosts localhost. >/dev/null 2>&1 || { echo "✗ localhost. does not resolve in the box"; return 1; }
+
   local -a args=(verify)
   [[ "$skip" != "skip" ]] || args+=(--skip-targeted)
   local has_verdict_file=0
@@ -290,10 +300,13 @@ last_id() {
 # this. Returns 0 once the runner has written its exit file, 1 when the runner
 # ended without one, 2 when the box stayed unreachable.
 follow() {
-  local id="$1" box run_dir local_log pid offset attempt=0 waited=0 state
+  local id="$1" box run_dir local_log stream_err pid offset attempt=0 waited=0 state
+  local cli sig last_sig quiet
   box=$(meta "$id" box); run_dir=$(meta "$id" box_run_dir)
   local_log="$(record_dir "$id")/log"
-  touch "$local_log"
+  # The keepalives land here; the watchdog below reads its size.
+  stream_err="$(record_dir "$id")/stream.err"
+  touch "$local_log" "$stream_err"
   while true; do
     if ! state=$(box_sh "$box" '
         d="$1"
@@ -314,20 +327,43 @@ follow() {
       done|gone)
         # Catch up on whatever was written after the last follow ended.
         amber_human box exec "$box" --timeout 600 -- \
-          tail -c "+$((offset + 1))" "${run_dir}/log" 2>/dev/null | tee -a "$local_log" || true
+          tail -c "+$((offset + 1))" "${run_dir}/log" >>"$local_log" 2>>"$stream_err" || true
         [[ "$state" == "done" ]] && return 0
         info "✗ the run in ${box} ended without finishing (stopped, or the box restarted)"
         return 1 ;;
       running*)
         pid="${state#running }"
         # tail --pid ends when the runner does; the stream may also drop first.
-        # The keepalive goes to stderr, which is discarded here, so the log
-        # stays a byte-for-byte copy of the box's.
-        amber_human box exec "$box" --timeout $((TIMEOUT_MINUTES * 60)) -- bash -c '
+        # The keepalive goes to stderr (stream.err), so the log stays a
+        # byte-for-byte copy of the box's.
+        # amber-cli itself, not the amber_human function: `$!` must be the
+        # client, so the watchdog's kill reaches it rather than a subshell.
+        "$AMBER_CLI" --human box exec "$box" --timeout $((TIMEOUT_MINUTES * 60)) -- bash -c '
             tail -c "+$1" --pid="$2" -F "$3" & t=$!
             while kill -0 "$t" 2>/dev/null; do sleep "$4"; printf "\n" >&2; done
-            wait "$t"' _ "$((offset + 1))" "$pid" "${run_dir}/log" "$KEEPALIVE_SECONDS" 2>/dev/null \
-          | tee -a "$local_log" || true
+            wait "$t"' _ "$((offset + 1))" "$pid" "${run_dir}/log" "$KEEPALIVE_SECONDS" \
+          >>"$local_log" 2>>"$stream_err" &
+        cli=$!
+        # Watchdog: a live stream brings log bytes or a keepalive at least
+        # every KEEPALIVE_SECONDS. The service can drop a stream without the
+        # client noticing (half-open), so when neither has moved for three
+        # keepalives, end the client and reconnect from the local offset.
+        last_sig="" quiet=0
+        while kill -0 "$cli" 2>/dev/null; do
+          sleep 10
+          sig="$(wc -c <"$local_log" | tr -d ' ')/$(wc -c <"$stream_err" | tr -d ' ')"
+          if [[ "$sig" != "$last_sig" ]]; then
+            last_sig="$sig" quiet=0
+          else
+            quiet=$((quiet + 10))
+            if (( quiet >= 3 * KEEPALIVE_SECONDS )); then
+              info "(no output or keepalive from the box for ${quiet}s — reconnecting)"
+              kill "$cli" 2>/dev/null || true
+              break
+            fi
+          fi
+        done
+        wait "$cli" 2>/dev/null || true
         if (( $(wc -c <"$local_log" | tr -d ' ') > offset )); then
           attempt=0
         else
@@ -456,10 +492,18 @@ cmd_attach() {
   [[ -f "$(record_dir "$id")/meta" ]] || fail "no run ${id} recorded on this machine"
   command -v jq >/dev/null || fail "jq not found — install it (brew install jq)"
   load_door
-  trap 'echo; info "Stopped following. The run continues: scripts/signoff-amber attach '"$id"'"; exit 130' INT
+  # Show the run as follow() copies it down: the last lines so far, then new ones.
+  local log display
+  log="$(record_dir "$id")/log"
+  touch "$log"
+  tail -n 20 -f "$log" &
+  display=$!
+  trap 'kill "$display" 2>/dev/null; echo; info "Stopped following. The run continues: scripts/signoff-amber attach '"$id"'"; exit 130' INT
   local rc=0
   follow "$id" || rc=$?
   trap - INT
+  sleep 1
+  kill "$display" 2>/dev/null || true
   # Only a run that finished (wrote its exit file) has a verdict to post. A
   # stopped, timed-out or never-started run posts nothing, whatever a killed
   # child may have left in the verdict file.
