@@ -19,7 +19,7 @@ SELECT regexp_match(region, 'AMERICA') FROM regions;
 -- oracle-sql: SELECT CASE WHEN region IS NULL THEN NULL ELSE len(regexp_extract_all(region, 'AMERICA')) END FROM regions
 -- sends federated: len(regexp_extract_all
 SELECT regexp_count(region, 'AMERICA') FROM regions;
--- oracle-sql: SELECT regexp_replace(region, 'AMERICA', 'AUSTRALIA', 'g') FROM regions
+-- oracle-sql: SELECT regexp_replace(region, 'AMERICA', 'AUSTRALIA') FROM regions
 -- sends federated: regexp_replace(
 SELECT regexp_replace(region, 'AMERICA', 'AUSTRALIA') FROM regions;
 -- oracle-sql: SELECT regexp_replace(region, 'america', 'australia', 'i') FROM regions

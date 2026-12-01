@@ -1,5 +1,5 @@
 name: duckdb-connector
-duration: 13s
+duration: 14s
 description: >
   DuckDB connector predicates, coercions, aggregates, joins, subqueries,
   sorts and windows agree with the independent DuckDB CLI over a fixture
@@ -76,7 +76,7 @@ steps:
         CREATE TABLE u (a BIGINT); INSERT INTO u VALUES (1),(2),(3),(4),(5);
         CREATE TABLE v (a BIGINT); INSERT INTO v VALUES (10),(20),(30);
         CREATE TABLE regions (region VARCHAR);
-        INSERT INTO regions VALUES ('AMERICA'),('SOUTH AMERICA'),('EUROPE'),('asia'),(NULL);
+        INSERT INTO regions VALUES ('AMERICA'),('AMERICA AMERICA'),('SOUTH AMERICA'),('EUROPE'),('asia'),(NULL);
         CREATE TABLE json_test (id INTEGER, data VARCHAR);
         INSERT INTO json_test VALUES
           (1, '{"name":"alice","age":30,"score":95.5,"active":true,"tags":["a","b"]}'),
@@ -86,6 +86,8 @@ steps:
       src: SELECT count(*) FROM diff_items
     expect: { rows: [[16]] }
   - start: {}
+  - query: SELECT data_type FROM information_schema.columns WHERE table_name = 'diff_items' AND column_name = 'score'
+    expect: { rows: [[Float64]] }
   - query: SELECT count(*) FROM diff_items
     expect: { rows: [[16]] }
   - explain: SELECT id FROM diff_items WHERE grp = 2
@@ -115,6 +117,9 @@ steps:
   # array_inner_product returns infinity/NaN, so this uses that explicit
   # contract rather than treating DuckDB's non-finite answers as the oracle.
   - query: SELECT id, inner_product(emb, q) AS ip FROM vecs ORDER BY id
+    sent:
+      - { place: [federated], fragment: array_inner_product, sent: true }
+      - { place: [federated], fragment: isfinite, sent: true }
     expect: { rows: [[1, 32], [2, null], [3, null], [4, null], [5, null], [6, 0]] }
   - explain: SELECT id, inner_product(emb, q) AS ip FROM vecs
     contains: [array_inner_product, isfinite, VirtualExecutionPlan]

@@ -349,6 +349,7 @@ pub(super) async fn answer_attempt(
         &schema,
         expected,
         q.expect_empty,
+        q.comparison,
     )
     .await?
     {

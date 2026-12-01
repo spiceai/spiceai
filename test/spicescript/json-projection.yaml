@@ -33,7 +33,7 @@ steps:
         object.json: |
           {"name":"alice","age":30}
         soda.json: |
-          {"meta":{"view":{"columns":[{"id":-1,"name":"sid","fieldName":":sid","dataTypeName":"meta_data"},{"id":-1,"name":"id","fieldName":":id","dataTypeName":"meta_data"},{"id":-1,"name":"position","fieldName":":position","dataTypeName":"meta_data"},{"id":1,"name":"observation_date","fieldName":"observation_date","dataTypeName":"text"},{"id":2,"name":"ctsthpi","fieldName":"ctsthpi","dataTypeName":"number"}]}},"data":[["row-1","id-1",1,"2024-01-01","100.5"],["row-2","id-2",2,"2024-02-01","101.25"],["row-3","id-3",3,"2024-03-01","99.75"]]}
+          {"meta":{"view":{"columns":[{"id":-1,"name":"sid","fieldName":":sid","dataTypeName":"meta_data"},{"id":-1,"name":"id","fieldName":":id","dataTypeName":"meta_data"},{"id":-1,"name":"position","fieldName":":position","dataTypeName":"meta_data"},{"id":1,"name":"observation_date","fieldName":"observation_date","dataTypeName":"calendar_date"},{"id":2,"name":"ctsthpi","fieldName":"ctsthpi","dataTypeName":"number"}]}},"data":[["row-1","id-1",1,"2024-01-01T00:00:00","100.5"],["row-2","id-2",2,"2024-02-01T00:00:00","101.25"],["row-3","id-3",3,"2024-03-01T00:00:00","99.75"]]}
   - start: {}
   - query: SELECT age FROM arr ORDER BY age NULLS LAST
     expect: { rows: [[20], [30], [null]] }
@@ -46,8 +46,13 @@ steps:
   - query: SELECT id, name, age FROM arr ORDER BY id
     expect: { rows: [[1, alice, 30], [2, 東京, 20], [3, '', null]] }
   - query: SELECT ":sid", ":id", ":position", observation_date, ctsthpi FROM soda ORDER BY observation_date LIMIT 1
-    expect: { rows: [[row-1, id-1, 1, '2024-01-01', '100.5']] }
+    expect: { rows: [[row-1, id-1, 1, '2024-01-01T00:00:00', '100.5']] }
   - query: SELECT * FROM auto_soda ORDER BY observation_date LIMIT 2
-    expect: { rows: [['2024-01-01', '100.5'], ['2024-02-01', '101.25']] }
+    expect: { rows: [['2024-01-01T00:00:00', '100.5'], ['2024-02-01T00:00:00', '101.25']] }
   - query: SELECT ctsthpi FROM auto_soda ORDER BY ctsthpi LIMIT 3
     expect: { rows: [['99.75'], ['100.5'], ['101.25']] }
+  - query: >
+      SELECT table_name, data_type FROM information_schema.columns
+      WHERE table_name IN ('soda', 'auto_soda') AND column_name = 'observation_date'
+      ORDER BY table_name
+    expect: { rows: [[auto_soda, 'Timestamp(s)'], [soda, 'Timestamp(s)']] }

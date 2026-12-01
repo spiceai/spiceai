@@ -1052,6 +1052,14 @@ pub enum KillSignal {
     StopThenKill,
 }
 
+#[derive(Debug, Clone, Copy, Default, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Comparison {
+    #[default]
+    Approximate,
+    Exact,
+}
+
 #[derive(Debug, Clone)]
 pub struct QueryStep {
     /// Compare this query over these transports; omitted keeps the existing path.
@@ -1059,6 +1067,8 @@ pub struct QueryStep {
     /// Names the answer, so a later query can expect `same-as` it.
     pub id: Option<String>,
     pub sql: String,
+    /// Stored values can require exact equality instead of floating tolerance.
+    pub comparison: Comparison,
     /// The SQL to send to the oracle, when its dialect needs a different text.
     pub oracle_sql: Option<String>,
     pub expect: Option<Expect>,
@@ -1709,6 +1719,8 @@ fn corpus_statements(text: &str, path: &Path) -> Result<Vec<Map<String, Value>>>
             let comment = comment.trim();
             if comment == "expect-empty" || comment == "expect-error" {
                 directives.insert(comment.into(), Value::Bool(true));
+            } else if let Some(mode) = comment.strip_prefix("comparison:") {
+                directives.insert("comparison".into(), Value::String(mode.trim().to_string()));
             } else if let Some(oracle) = comment.strip_prefix("oracle-sql:") {
                 directives.insert(
                     "oracle-sql".into(),
@@ -2183,6 +2195,9 @@ fn parse_step(index: usize, step: Value, base: &Path) -> Result<Step> {
                 protocols,
                 id: opts.string("id")?,
                 sql,
+                comparison: opts
+                    .parse("comparison", "comparison must be approximate or exact")?
+                    .unwrap_or_default(),
                 oracle_sql: opts.string("oracle-sql")?,
                 expect: opts.parse("expect", "invalid `expect`")?,
                 timing,

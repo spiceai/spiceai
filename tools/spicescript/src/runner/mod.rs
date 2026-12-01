@@ -2081,8 +2081,15 @@ async fn compare_instances(
         };
         let mut mismatches = String::new();
         for (label, answer) in rest {
-            if let Some(diff) =
-                compare::compare_async(label, &q.sql, answer, base, q.expect_empty).await?
+            if let Some(diff) = compare::compare_mode_async(
+                label,
+                &q.sql,
+                answer,
+                base,
+                q.expect_empty,
+                q.comparison,
+            )
+            .await?
             {
                 let _ = writeln!(mismatches, "{label} vs {base_label}: {diff}");
             }

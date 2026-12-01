@@ -32,6 +32,7 @@ use crate::{docker::Container, generate::Dialect};
 #[derive(serde::Deserialize)]
 struct Column {
     name: String,
+    encoding: String,
 }
 
 pub struct Sqlite {
@@ -110,33 +111,36 @@ impl Source for Sqlite {
     }
 
     async fn query(&self, namespace: &str, sql: &str) -> Result<TextResult> {
-        // SQLite's JSON renderer truncates text at a NUL and emits duplicate
-        // object keys for duplicate aliases. Discover positional columns through
-        // a temporary view, then hex-encode every value before JSON renders it.
-        // TEMP objects do not modify the read-only source database.
+        // SQLite's JSON renderer truncates text at a NUL. A temporary view
+        // supplies the result width and labels, but generated duplicate labels
+        // can differ between connections, so only positional names address cells.
         let sql = sql.trim().trim_end_matches(';');
-        let view = format!("CREATE TEMP VIEW spicescript_oracle AS {sql};");
+        // Keep wrapper names out of the submitted SQL so a source table or
+        // user CTE cannot be shadowed by either temporary wrapper.
+        let lower_sql = sql.to_ascii_lowercase();
+        let mut wrapper = "spicescript_oracle".to_string();
+        while lower_sql.contains(&wrapper) {
+            wrapper.push('_');
+        }
         let metadata = self
-            .run(
-                namespace,
-                &format!("{view} PRAGMA temp.table_info(spicescript_oracle);"),
-                true,
-            )
+            .run(namespace, &format!("CREATE TEMP VIEW {wrapper} AS {sql}; SELECT name, (SELECT encoding FROM pragma_encoding) AS encoding FROM pragma_table_info('{wrapper}') ORDER BY cid;"), true)
             .await?;
-        let columns: Vec<String> = serde_json::from_str::<Vec<Column>>(&metadata)?
-            .into_iter()
-            .map(|c| c.name)
-            .collect();
-        ensure!(!columns.is_empty(), "SQLite oracle query has no columns");
-        let encoded = columns.iter().enumerate().map(|(i, name)| {
-            let name = name.replace('"', "\"\"");
-            // One output column per input avoids SQLite's function-argument
-            // limit, which is smaller than its supported table width.
-            format!("json_array(typeof(\"{name}\"), CASE typeof(\"{name}\") WHEN 'real' THEN hex(printf('%!.17g', \"{name}\")) ELSE hex(\"{name}\") END) AS c{i}")
+        let metadata: Vec<Column> = serde_json::from_str(&metadata)?;
+        ensure!(!metadata.is_empty(), "SQLite oracle query has no columns");
+        let encoding = &metadata[0].encoding;
+        let columns: Vec<String> = metadata.iter().map(|c| c.name.clone()).collect();
+        let names = (0..columns.len())
+            .map(|i| format!("c{i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let encoded = (0..columns.len()).map(|i| {
+            // Numeric JSON strings use the CLI's UTF-8 output encoding. Only
+            // text blobs use the database encoding; BLOB bytes are unchanged.
+            format!("json_array(typeof(c{i}), CASE typeof(c{i}) WHEN 'text' THEN hex(CAST(c{i} AS BLOB)) WHEN 'blob' THEN hex(c{i}) WHEN 'real' THEN printf('%!.17g', c{i}) ELSE CAST(c{i} AS TEXT) END) AS c{i}")
         }).collect::<Vec<_>>().join(", ");
-        // Materialization evaluates volatile expressions once, so typeof()
-        // and hex() describe the same value. Requires SQLite 3.35 or newer.
-        let text = self.run(namespace, &format!("{view} WITH encoded_input AS MATERIALIZED (SELECT * FROM spicescript_oracle) SELECT {encoded} FROM encoded_input;"), true).await?;
+        // Materialization evaluates volatile expressions once. One JSON value
+        // per column avoids imposing SQLite's function-argument limit on width.
+        let text = self.run(namespace, &format!("WITH {wrapper}({names}) AS MATERIALIZED ({sql}) SELECT {encoded} FROM {wrapper};"), true).await?;
         let records: Vec<IndexMap<String, String>> = if text.trim().is_empty() {
             Vec::new()
         } else {
@@ -153,7 +157,7 @@ impl Source for Sqlite {
                     let value = record
                         .get(&format!("c{i}"))
                         .context("SQLite oracle omitted an encoded column")?;
-                    serde_json::from_str::<(String, String)>(value)
+                    serde_json::from_str::<(String, Option<String>)>(value)
                         .context("invalid SQLite encoded cell")
                 })
                 .collect::<Result<Vec<_>>>()?;
@@ -163,13 +167,42 @@ impl Source for Sqlite {
                     if kind == "null" {
                         return Ok(None);
                     }
-                    let bytes = hex::decode(&value).context("invalid SQLite hex value")?;
-                    if kind == "blob" {
-                        return Ok(Some(format!("\\x{value}")));
+                    let value = value.context("SQLite oracle omitted a non-NULL value")?;
+                    match kind.as_str() {
+                        "blob" => Ok(Some(format!("\\x{value}"))),
+                        "integer" | "real" => Ok(Some(value)),
+                        "text" => {
+                            let bytes = hex::decode(&value).context("invalid SQLite hex value")?;
+                            let text = match encoding.as_str() {
+                                "UTF-8" => {
+                                    String::from_utf8(bytes).context("SQLite text is not UTF-8")?
+                                }
+                                "UTF-16le" | "UTF-16be" => {
+                                    ensure!(
+                                        bytes.len().is_multiple_of(2),
+                                        "invalid SQLite UTF-16 byte count"
+                                    );
+                                    let words = bytes
+                                        .as_chunks::<2>()
+                                        .0
+                                        .iter()
+                                        .map(|b| {
+                                            if encoding == "UTF-16le" {
+                                                u16::from_le_bytes([b[0], b[1]])
+                                            } else {
+                                                u16::from_be_bytes([b[0], b[1]])
+                                            }
+                                        })
+                                        .collect::<Vec<_>>();
+                                    String::from_utf16(&words)
+                                        .context("SQLite text is not UTF-16")?
+                                }
+                                _ => bail!("unsupported SQLite encoding {encoding}"),
+                            };
+                            Ok(Some(text))
+                        }
+                        _ => bail!("unsupported SQLite value type {kind}"),
                     }
-                    Ok(Some(
-                        String::from_utf8(bytes).context("SQLite text is not UTF-8")?,
-                    ))
                 })
                 .collect::<Result<Vec<_>>>()?;
             rows.push(row);

@@ -833,6 +833,11 @@ After the run, every instance's final answer to each query is compared with the
 first instance's, so variants and binaries must agree even where a query names
 no oracle.
 
+A query can set `comparison: exact` (or `-- comparison: exact` in a corpus)
+to compare stored floating-point values without numeric tolerance. The default
+`approximate` comparison retains tolerance for computed results. Exact comparison
+still checks SQL ordering and empty-answer rules.
+
 ### JSON responses
 
 `json:` under an `http` step's `expect` holds assertions on the response body

@@ -44,6 +44,7 @@ steps:
         regions.csv: |
           region
           AMERICA
+          AMERICA AMERICA
           SOUTH AMERICA
           EUROPE
           asia
@@ -68,7 +69,7 @@ steps:
     expect: { rows: [[alice], [bob], [charlie]] }
   - source-query:
       duck: SELECT region FROM regions ORDER BY region NULLS LAST
-    expect: { rows: [[AMERICA], [EUROPE], [SOUTH AMERICA], [asia], [null]] }
+    expect: { rows: [[AMERICA], [AMERICA AMERICA], [EUROPE], [SOUTH AMERICA], [asia], [null]] }
   - start: {}
   - query: SELECT id, vendor FROM csv_local ORDER BY id
     expect: { rows: [[1, alpha], [2, beta]] }

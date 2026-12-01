@@ -126,8 +126,10 @@ SELECT id FROM diff_items WHERE isnan(score);
 
 SELECT id FROM diff_items WHERE score IS NULL;
 
+-- comparison: exact
 SELECT id, score FROM diff_items;
 
+-- comparison: exact
 SELECT id, score * 2 FROM diff_items WHERE score BETWEEN -10 AND 10;
 
 SELECT id FROM diff_items WHERE flag;
@@ -185,6 +187,7 @@ SELECT id, grp FROM diff_items ORDER BY grp ASC NULLS FIRST, id LIMIT 5;
 
 SELECT id, grp FROM diff_items ORDER BY grp DESC NULLS LAST, id DESC LIMIT 5;
 
+-- comparison: exact
 SELECT id, price FROM diff_items ORDER BY price DESC NULLS FIRST, id LIMIT 4;
 
 SELECT id, ts FROM diff_items ORDER BY ts ASC NULLS LAST, id LIMIT 6;
