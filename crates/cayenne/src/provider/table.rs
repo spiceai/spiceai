@@ -2427,8 +2427,8 @@ struct MergedDeletions {
     merged: PkDeletionSnapshot,
 }
 
-/// Which stored JSON answer columns every data file of one scan view stores as a
-/// dictionary. Holds the view weakly: an answer describes that view's files, and
+/// Which columns (stored JSON answer columns, and the table's own string columns)
+/// every data file of one scan view stores as a dictionary. Holds the view weakly: an answer describes that view's files, and
 /// a later view is answered afresh. Only answers every file's cached footer gave
 /// are kept, so a footer cached later can still change an unknown to a yes.
 #[derive(Default)]
@@ -2776,8 +2776,9 @@ pub struct CayenneTableProvider {
     /// `clone_for_write` copies. Diagnostic: tests read it to require that the
     /// stored columns were read.
     json_key_stored_reads: Arc<json_shred::StoredReads>,
-    /// Which stored JSON answer columns every file of the latest scan view stores
-    /// as a dictionary, as far as their cached footers have told
+    /// Which columns (stored JSON answer columns, and the table's own string
+    /// columns) every file of the latest scan view stores as a dictionary, as far
+    /// as their cached footers have told
     /// ([`Self::files_store_dictionary`]). Shared by `clone_for_write` copies.
     stored_dictionaries: Arc<ParkingMutex<StoredDictionaries>>,
     /// Unpruned snapshot directory listing (paths + footer stats) for the
@@ -49063,7 +49064,7 @@ impl JsonKeyColumnScan for CayenneTableProvider {
     }
 
     fn stores_dictionary(&self, key: &JsonKeyColumn) -> bool {
-        self.files_store_dictionary(key.name())
+        self.files_store_dictionary(key.stored_column())
     }
 
     async fn scan_with_json_keys(

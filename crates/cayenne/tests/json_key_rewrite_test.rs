@@ -47,6 +47,15 @@ limitations under the License.
 //! dictionary takes: a file's dictionary read as one, a file's other encodings,
 //! texts and documents cast to one, and the inline and in-memory rows.
 //!
+//! A `GROUP BY` of a string column of the table that every file stores as a
+//! dictionary of at most 2,048 values groups on the dictionary the scan returns
+//! for it, in a plan whose output keeps its names and types; a file storing the
+//! column otherwise, or a dictionary of more values, turns that off. Every way
+//! of running the queries over such columns, including returning every grouped
+//! string column as a dictionary whatever the files store, answers as the oracle
+//! does, over files with different dictionaries, the inline rows, NULLs, empty
+//! strings and a table with no rows.
+//!
 //! Keys whose values are nearly all of one JSON type also store the answer of the
 //! function reading it (`json_get_str`, `json_get_int`, `json_get_float`,
 //! `json_get_bool`). Each stored answer is checked row by row against the
@@ -95,6 +104,7 @@ test_with_backends!(json_keys_stored_by_every_write_path);
 test_with_backends!(json_keys_stored_in_cold_tier_files);
 test_with_backends!(json_key_answers_stored_in_some_files_and_not_others);
 test_with_backends!(json_key_group_by_reads_stored_dictionaries);
+test_with_backends!(plain_group_by_reads_stored_dictionaries);
 
 /// Queries over table `{t}`, each compared across the three ways it is run.
 const QUERIES: &[&str] = &[
@@ -201,6 +211,316 @@ const QUERIES: &[&str] = &[
      GROUP BY GROUPING SETS ((json_get_str(attributes, 'url.path')), \
          (json_get_str(attributes, 'url.path'), json_get_int(attributes, 'http.response.status_code')), ())",
 ];
+
+/// Queries over the table `{t}` of [`plain_schema`] grouping on its string
+/// columns `service` (nullable, with empty strings) and `level` (NOT NULL), each
+/// compared across the ways it is run.
+const PLAIN_QUERIES: &[&str] = &[
+    // One string column alone; NULLs and empty strings are distinct groups.
+    "SELECT service, count(*) AS c FROM {t} GROUP BY 1",
+    "SELECT service, count(*), min(id), max(id), sum(id) FROM {t} GROUP BY service",
+    // A NOT NULL column.
+    "SELECT level, count(*) FROM {t} GROUP BY level",
+    // Two string columns; a string column beside an expression of another column.
+    "SELECT service, level, count(*) FROM {t} GROUP BY 1, 2",
+    "SELECT service, id % 3 AS m, count(*) FROM {t} GROUP BY 1, 2",
+    // Beside a json_get_str answer, and over a json_get_int answer per group.
+    "SELECT service, json_get_str(attributes, 'url.path') AS p, count(*) FROM {t} GROUP BY 1, 2",
+    "SELECT service, count(d), sum(d), min(d), max(d) FROM \
+     (SELECT service, json_get_int(attributes, 'http.response.status_code') AS d FROM {t}) \
+     GROUP BY 1",
+    // Filters on another column, and on the grouped column.
+    "SELECT service, count(*) FROM {t} WHERE id % 2 = 0 GROUP BY 1",
+    "SELECT service FROM {t} WHERE level = 'ERROR' GROUP BY service",
+    "SELECT service, count(*) FROM {t} WHERE service <> 'auth' GROUP BY 1",
+    "SELECT service, count(*) FROM {t} WHERE service IS NULL OR level = 'WARN' GROUP BY 1",
+    // An aggregate reading the grouped column, or the other string column.
+    "SELECT service, max(service), min(level) FROM {t} GROUP BY 1",
+    "SELECT service, count(DISTINCT level) FROM {t} GROUP BY 1",
+    // The grouped column in an expression, in HAVING, in ORDER BY with a limit,
+    // under DISTINCT, in a subquery, and through a table alias.
+    "SELECT upper(service) AS u, count(*) FROM {t} GROUP BY 1",
+    "SELECT service, count(*) AS c FROM {t} GROUP BY 1 HAVING service >= 'c' OR count(*) > 400",
+    "SELECT service, count(*) AS c FROM {t} GROUP BY 1 ORDER BY service NULLS FIRST LIMIT 4",
+    "SELECT DISTINCT service FROM {t}",
+    "SELECT DISTINCT service, level FROM {t}",
+    "SELECT count(*), sum(c) FROM (SELECT service, count(*) AS c FROM {t} GROUP BY service) s",
+    "SELECT x.service, count(*) FROM {t} x GROUP BY x.service",
+    // A grouping set keeps grouping on the strings.
+    "SELECT service, level, count(*) FROM {t} \
+     GROUP BY GROUPING SETS ((service), (service, level), ())",
+];
+
+/// The services of the first file's rows.
+const SERVICES_FIRST: [&str; 8] = [
+    "checkout", "cart", "payments", "catalog", "search", "auth", "shipping", "",
+];
+/// The services of the second file's rows: some of the first's, in another
+/// order, and others.
+const SERVICES_SECOND: [&str; 6] = ["auth", "ünïcode", "cart", "email", "", "frontend"];
+/// The services of the inline rows: one no file holds.
+const SERVICES_INLINE: [&str; 3] = ["inline-only", "cart", "email"];
+
+fn plain_schema() -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("service", DataType::Utf8, true),
+        Field::new("level", DataType::Utf8, false),
+        Field::new("attributes", DataType::Utf8, true),
+    ]))
+}
+
+/// Rows `ids` of [`plain_schema`]: services picked from `services`, NULL in about
+/// one row in sixteen; one of four levels; HTTP logs attributes.
+fn plain_rows(ids: std::ops::Range<i64>, seed: u64, services: &[String]) -> TestResult<RecordBatch> {
+    let mut rng = Rng(seed);
+    let rows = usize::try_from(ids.end - ids.start)?;
+    let service: StringArray = (0..rows)
+        .map(|_| (rng.below(16) != 0).then(|| rng.pick(services).clone()))
+        .collect();
+    let level: StringArray = (0..rows)
+        .map(|_| Some(*rng.pick(&["INFO", "WARN", "ERROR", "DEBUG"])))
+        .collect();
+    let docs = logs_documents(seed, rows, Profile::Http);
+    Ok(RecordBatch::try_new(
+        plain_schema(),
+        vec![
+            Arc::new(Int64Array::from_iter_values(ids)),
+            Arc::new(service),
+            Arc::new(level),
+            Arc::new(docs.iter().map(Option::as_deref).collect::<StringArray>()),
+        ],
+    )?)
+}
+
+/// A `GROUP BY` of a string column every file stores as a dictionary of at most
+/// 2,048 values groups on the dictionary the scan returns for it, and answers as
+/// the oracle does in the names and types it has without the rule: over two
+/// appended files with different dictionaries (an append at the default
+/// encoding level stores a string column of few values as one) and the inline
+/// rows. The first plan, made before any scan cached the files' footers, groups
+/// on the strings. A file storing the column without a dictionary beside them,
+/// or a table one of whose files stores it as a dictionary of more values,
+/// groups on the strings again. An empty table answers alike either way.
+async fn plain_group_by_reads_stored_dictionaries(fixture: TestFixture) -> TestResult {
+    let schema = plain_schema();
+    let create = |name: &str| {
+        CayenneTableProvider::create_table(
+            Arc::clone(&fixture.catalog) as Arc<dyn MetadataCatalog>,
+            CreateTableOptions {
+                table_name: name.to_string(),
+                schema: Arc::clone(&schema),
+                primary_key: vec![],
+                on_conflict: None,
+                base_path: fixture.data_path.join(name).to_string_lossy().to_string(),
+                partition_column: None,
+                vortex_config: VortexConfig {
+                    compaction_background_interval_ms: 3_600_000,
+                    ..VortexConfig::default()
+                },
+            },
+            shared_runtime_env(),
+        )
+    };
+    // The encoding of each chunk of `column` in the files under the table
+    // directory `name` that are not in `before`.
+    let encodings_of = |name: &str, column: &str, before: &BTreeSet<PathBuf>| {
+        let dir = fixture.data_path.join(name);
+        let column = column.to_string();
+        let before = before.clone();
+        async move {
+            let mut encodings = BTreeSet::new();
+            for path in vortex_files(&dir).await? {
+                if before.contains(&path) {
+                    continue;
+                }
+                for chunk in column_chunks(&path).await?.get(&column).into_iter().flatten() {
+                    encodings.insert(chunk.encoding_id().to_string());
+                }
+            }
+            TestResult::Ok(encodings)
+        }
+    };
+    let owned = |services: &[&str]| services.iter().map(ToString::to_string).collect::<Vec<_>>();
+    let table = Arc::new(create("plain_dictionaries").await?);
+    let table_id = fixture.catalog.get_table("plain_dictionaries").await?.table_id;
+    let first = plain_rows(0..3000, 51, &owned(&SERVICES_FIRST))?;
+    let second = plain_rows(3000..6000, 52, &owned(&SERVICES_SECOND))?;
+    let inline = plain_rows(6000..6060, 53, &owned(&SERVICES_INLINE))?;
+    common::insert_batch(&table, first.clone()).await?;
+    common::insert_batch(&table, second.clone()).await?;
+    common::insert_batch(&table, inline.clone()).await?;
+    assert_eq!(
+        fixture.catalog.get_inlined_data_count(&table_id).await?,
+        60,
+        "precondition: the third write must be inline"
+    );
+    for column in ["service", "level"] {
+        let encodings = encodings_of("plain_dictionaries", column, &BTreeSet::new()).await?;
+        assert!(
+            encodings.iter().all(|encoding| encoding == "vortex.dict") && !encodings.is_empty(),
+            "appends at the default level must store the {column} column as dictionaries: {encodings:?}"
+        );
+    }
+
+    let served = session(Rewrite::Served)?;
+    served.register_table("t", Arc::clone(&table) as Arc<dyn TableProvider>)?;
+    let per_service = "SELECT service, count(*) AS c FROM t GROUP BY 1";
+    let per_level = "SELECT level, count(*) AS c FROM t GROUP BY 1";
+    let both = "SELECT service, level, count(*) AS c FROM t GROUP BY 1, 2";
+    assert!(
+        !groups_on_a_dictionary(&served, per_service).await?,
+        "before any scan cached the files' footers, the plan groups on the strings"
+    );
+    // The first query captures the scan view, and caches the footers, that the
+    // next one plans from.
+    served.sql(per_service).await?.collect().await?;
+    // A dictionary of the type the table reads the columns in.
+    let string_type = table.schema().field_with_name("service")?.data_type().clone();
+    let dictionary = stored_dictionary_type(string_type.clone());
+    for sql in [per_service, per_level, both] {
+        let plan = served.sql(sql).await?.create_physical_plan().await?;
+        let groups = aggregate_group_types(&plan)?;
+        assert!(
+            !groups.is_empty()
+                && groups
+                    .iter()
+                    .all(|types| types.iter().all(|data_type| *data_type == dictionary)),
+            "{sql}: every aggregate must group on the columns' dictionaries, not on expanded strings: {groups:?}\n{}",
+            displayable(plan.as_ref()).indent(true)
+        );
+    }
+    let fields = output_fields(&served, both).await?;
+    assert_eq!(
+        fields,
+        vec![
+            ("service".to_string(), string_type.clone(), true),
+            ("level".to_string(), string_type, false),
+            ("c".to_string(), DataType::Int64, false),
+        ],
+        "the result keeps the columns' types and nullability"
+    );
+    assert_rewrite_changes_no_answer(
+        Arc::clone(&table),
+        oracle(&schema, vec![first.clone(), second.clone(), inline.clone()])?,
+        PLAIN_QUERIES,
+    )
+    .await?;
+
+    // A file whose services never repeat stores them without a dictionary, beside
+    // the files that store them as dictionaries.
+    let unique: Vec<String> = (0..3000).map(|i| format!("unique-{i:05}")).collect();
+    let distinct = {
+        let base = plain_rows(6060..9060, 56, &owned(&SERVICES_FIRST))?;
+        let mut columns = base.columns().to_vec();
+        columns[1] = Arc::new(unique.iter().map(|s| Some(s.as_str())).collect::<StringArray>());
+        RecordBatch::try_new(Arc::clone(&schema), columns)?
+    };
+    let before: BTreeSet<PathBuf> = vortex_files(&fixture.data_path.join("plain_dictionaries"))
+        .await?
+        .into_iter()
+        .collect();
+    common::insert_batch(&table, distinct.clone()).await?;
+    let encodings = encodings_of("plain_dictionaries", "service", &before).await?;
+    assert!(
+        !encodings.is_empty() && !encodings.contains("vortex.dict"),
+        "precondition: the new file stores the services without a dictionary: {encodings:?}"
+    );
+    served.sql(per_service).await?.collect().await?;
+    assert!(
+        !groups_on_a_dictionary(&served, per_service).await?,
+        "a file storing the services without a dictionary must turn the dictionary off"
+    );
+    assert!(
+        groups_on_a_dictionary(&served, per_level).await?,
+        "the levels every file still stores as dictionaries keep it"
+    );
+    assert_rewrite_changes_no_answer(
+        Arc::clone(&table),
+        oracle(&schema, vec![first.clone(), second, inline, distinct])?,
+        PLAIN_QUERIES,
+    )
+    .await?;
+
+    // A file storing the services as a dictionary of more than 2,048 values: its
+    // first block's few services make the writer choose a dictionary for the
+    // column, and the 2,500 services after it, four rows each, all go into it.
+    let large_table = Arc::new(create("plain_dictionaries_large").await?);
+    common::insert_batch(&large_table, first.clone()).await?;
+    let many: Vec<String> = (0..2500).map(|i| format!("service-{i:04}")).collect();
+    let mut rng = Rng(54);
+    let mut large: Vec<String> = many
+        .iter()
+        .flat_map(|service| std::iter::repeat_n(service.clone(), 4))
+        .collect();
+    for i in (1..large.len()).rev() {
+        let j = rng.below(i + 1);
+        large.swap(i, j);
+    }
+    let large_rows = {
+        let head = 8192;
+        let base = plain_rows(
+            3000..3000 + i64::try_from(head + large.len())?,
+            55,
+            &owned(&SERVICES_FIRST),
+        )?;
+        let services: StringArray = base
+            .column(1)
+            .as_string::<i32>()
+            .iter()
+            .take(head)
+            .map(|service| service.map(str::to_string))
+            .chain(large.iter().map(|service| Some(service.clone())))
+            .collect();
+        let mut columns = base.columns().to_vec();
+        columns[1] = Arc::new(services);
+        RecordBatch::try_new(Arc::clone(&schema), columns)?
+    };
+    let before: BTreeSet<PathBuf> = vortex_files(&fixture.data_path.join("plain_dictionaries_large"))
+        .await?
+        .into_iter()
+        .collect();
+    common::insert_batch(&large_table, large_rows.clone()).await?;
+    let encodings = encodings_of("plain_dictionaries_large", "service", &before).await?;
+    assert!(
+        encodings.iter().all(|encoding| encoding == "vortex.dict") && !encodings.is_empty(),
+        "precondition: the new file stores the services as a dictionary: {encodings:?}"
+    );
+    let served_large = session(Rewrite::Served)?;
+    served_large.register_table("t", Arc::clone(&large_table) as Arc<dyn TableProvider>)?;
+    served_large.sql(per_service).await?.collect().await?;
+    assert!(
+        !groups_on_a_dictionary(&served_large, per_service).await?,
+        "a file storing the services as a dictionary of more than 2,048 values must turn the dictionary off"
+    );
+    assert!(
+        groups_on_a_dictionary(&served_large, per_level).await?,
+        "the levels both files store as small dictionaries keep it"
+    );
+    assert_rewrite_changes_no_answer(
+        large_table,
+        oracle(&schema, vec![first, large_rows])?,
+        PLAIN_QUERIES,
+    )
+    .await?;
+
+    // An empty table: no rows, in the types the query has without the rule.
+    let empty = Arc::new(create("plain_dictionaries_empty").await?);
+    let reference = session(Rewrite::Off)?;
+    reference.register_table("t", Arc::clone(&empty) as Arc<dyn TableProvider>)?;
+    for query in PLAIN_QUERIES {
+        let sql = query.replace("{t}", "t");
+        let expected = sorted_rows(&reference, &sql).await?;
+        let fields = output_fields(&reference, &sql).await?;
+        for rewrite in REWRITES {
+            let ctx = session(rewrite)?;
+            ctx.register_table("t", Arc::clone(&empty) as Arc<dyn TableProvider>)?;
+            assert_eq!(sorted_rows(&ctx, &sql).await?, expected, "{rewrite:?}: {sql}");
+            assert_eq!(output_fields(&ctx, &sql).await?, fields, "{rewrite:?}: {sql}");
+        }
+    }
+    Ok(())
+}
 
 /// Queries over the JSON column a widened table gained.
 const WIDENED_QUERIES: &[&str] = &[

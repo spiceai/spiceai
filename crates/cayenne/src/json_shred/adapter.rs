@@ -952,4 +952,154 @@ mod tests {
         let total: usize = batches.iter().map(RecordBatch::num_rows).sum();
         assert_eq!(total, rows);
     }
+
+    /// A string column of the table a file stores as a dictionary layout is
+    /// returned as that dictionary when the scan reads the column as one
+    /// (`JsonKeyColumn::table_column_dictionary`): the first rows' batch carries
+    /// the layout's whole dictionary, including the value only later rows use,
+    /// which re-encoding that batch's strings would not; and every row, NULLs
+    /// included, reads as the column does.
+    #[tokio::test]
+    async fn a_table_column_stored_as_a_dictionary_is_returned_without_expanding_it() {
+        use super::super::stored_dictionary_type;
+        use arrow::array::{Array, DictionaryArray, StringViewArray};
+        use arrow::datatypes::UInt32Type;
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let rows = 3 * 8192;
+        // Rows of the first block hold "a", "b" and NULL; rows after it only "c".
+        let services: StringArray = (0..rows)
+            .map(|row| {
+                if row >= 8192 {
+                    Some("c")
+                } else if row % 7 == 3 {
+                    None
+                } else if row % 2 == 0 {
+                    Some("a")
+                } else {
+                    Some("b")
+                }
+            })
+            .collect();
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new("service", DataType::Utf8, true),
+            ])),
+            vec![
+                Arc::new(Int64Array::from_iter_values(0..i64::try_from(rows).expect("rows"))),
+                Arc::new(services.clone()),
+            ],
+        )
+        .expect("batch");
+        let path = dir.path().join("dictionary.vortex");
+        let size = write_vortex(&path, &batch).await;
+        let footer = {
+            use vortex::file::OpenOptionsSessionExt;
+            let bytes = tokio::fs::read(&path).await.expect("read");
+            vortex_session::VortexSession::default()
+                .open_options()
+                .open_buffer(vortex::buffer::ByteBuffer::from(bytes))
+                .expect("open")
+                .footer()
+                .clone()
+        };
+        assert!(
+            super::super::stores_dictionary(&footer, "service"),
+            "precondition: the writer stores the services as a dictionary layout"
+        );
+
+        // A Cayenne scan reads string columns as views.
+        let service = Field::new("service", DataType::Utf8View, true);
+        let table = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            service.clone(),
+        ]));
+        let key = JsonKeyColumn::table_column_dictionary(1, &service).expect("a string column");
+        assert_eq!(key.stored_column(), "service");
+        let ctx = SessionContext::new();
+        let format = VortexFormat::new_with_options(
+            vortex_session::VortexSession::default(),
+            VortexTableOptions {
+                projection_pushdown: ProjectionPushdown::On,
+                ..VortexTableOptions::default()
+            },
+        );
+        let projection = file_projection_with_json_keys(&table, &[0], std::slice::from_ref(&key), &[])
+            .expect("projection");
+        let source = format
+            .file_source(TableSchema::from(Arc::clone(&table)))
+            .try_pushdown_projection(&projection)
+            .expect("push the projection")
+            .expect("the source takes expressions");
+        let path = object_store::path::Path::from_filesystem_path(&path).expect("a path");
+        let config = FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), source)
+            .with_expr_adapter(Some(JsonKeyExprAdapterFactory::shared()))
+            .with_file(PartitionedFile::new(path.to_string(), size))
+            .build();
+        let plan = format
+            .create_physical_plan(&ctx.state(), config)
+            .await
+            .expect("plan the scan");
+        assert_eq!(
+            plan.schema().field(1).data_type(),
+            &stored_dictionary_type(DataType::Utf8View)
+        );
+        let batches = collect(plan, ctx.task_ctx()).await.expect("run the scan");
+        let first = batches
+            .iter()
+            .find(|batch| {
+                batch.num_rows() > 0
+                    && batch
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<Int64Array>()
+                        .is_some_and(|ids| ids.value(0) == 0)
+            })
+            .expect("the first rows' batch");
+        let dictionary = first
+            .column(1)
+            .as_any()
+            .downcast_ref::<DictionaryArray<UInt32Type>>()
+            .expect("a dictionary");
+        let values = dictionary
+            .values()
+            .as_any()
+            .downcast_ref::<StringViewArray>()
+            .expect("view values");
+        let all: std::collections::BTreeSet<&str> = values.iter().flatten().collect();
+        assert_eq!(
+            all,
+            ["a", "b", "c"].into_iter().collect(),
+            "the batch carries the file's whole dictionary"
+        );
+
+        // Every row reads as the column: the scan's rows cast back, in id order.
+        let mut read: Vec<(i64, Option<String>)> = Vec::new();
+        for batch in &batches {
+            let ids = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("ids");
+            let plain = arrow::compute::cast(batch.column(1), &DataType::Utf8).expect("cast back");
+            let plain = plain
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .expect("strings");
+            for row in 0..batch.num_rows() {
+                read.push((
+                    ids.value(row),
+                    plain.is_valid(row).then(|| plain.value(row).to_string()),
+                ));
+            }
+        }
+        read.sort();
+        let expected: Vec<(i64, Option<String>)> = services
+            .iter()
+            .zip(0_i64..)
+            .map(|(service, id)| (id, service.map(str::to_string)))
+            .collect();
+        assert_eq!(read, expected);
+    }
 }

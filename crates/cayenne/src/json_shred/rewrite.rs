@@ -361,8 +361,304 @@ impl OptimizerRule for CayenneJsonKeyRewrite {
         }
         plan.transform_up_with_subqueries(|node| self.rewrite_projection(node))?
             .transform_data(|plan| {
-                plan.transform_up_with_subqueries(|node| Ok(group_on_dictionaries(node)))
+                plan.transform_up_with_subqueries(|node| self.group_on_dictionaries(node))
             })
+    }
+}
+
+impl CayenneJsonKeyRewrite {
+    /// `plan` grouping on dictionaries where it can, when `plan` is an aggregate:
+    /// on the string columns of a Cayenne scan that every file stores as a
+    /// dictionary ([`Self::reading_group_columns_as_dictionaries`]), and on the
+    /// answer columns the scan returns as dictionaries ([`group_on_dictionaries`]).
+    fn group_on_dictionaries(&self, plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
+        let LogicalPlan::Aggregate(aggregate) = plan else {
+            return Ok(Transformed::no(plan));
+        };
+        if let Some(reading) = self.reading_group_columns_as_dictionaries(&aggregate)?
+            && let Some(rewritten) = grouped_on_dictionaries(&reading)
+        {
+            return Ok(Transformed::yes(rewritten));
+        }
+        Ok(group_on_dictionaries(LogicalPlan::Aggregate(aggregate)))
+    }
+
+    /// `aggregate` reading each string column of a Cayenne scan that it groups on,
+    /// and that every file the scan reads stores as a dictionary
+    /// ([`JsonKeyColumnScan::stores_dictionary`]), as the scan's dictionary of
+    /// that column ([`JsonKeyColumn::table_column_dictionary`]) cast back to the
+    /// column's type: the input [`grouped_on_dictionaries`] then groups on the
+    /// dictionary. `None` when no group key qualifies.
+    ///
+    /// The scan is directly under the aggregate, or under a projection directly
+    /// under it, through any filters. A group key qualifies when it is a table
+    /// column of the scan (through the projection, the projection's column for it
+    /// is the scan's column itself) that nothing else reads: no aggregate
+    /// function, other group expression, filter, filter pushed into the scan, or
+    /// other projection expression. Such a column is then read only as the
+    /// dictionary, never also as itself. The input must keep its exact output
+    /// (names, qualifiers, types, nullability, metadata), or the aggregate is
+    /// left alone.
+    fn reading_group_columns_as_dictionaries(
+        &self,
+        aggregate: &Aggregate,
+    ) -> Result<Option<Aggregate>> {
+        if self.dictionary_answers == DictionaryAnswers::Never
+            || aggregate
+                .group_expr
+                .iter()
+                .any(|expr| matches!(expr, Expr::GroupingSet(_)))
+        {
+            return Ok(None);
+        }
+        let (projection, below) = match aggregate.input.as_ref() {
+            LogicalPlan::Projection(projection) => (Some(projection), projection.input.as_ref()),
+            input => (None, input),
+        };
+        let Some(scan) = scan_below(below) else {
+            return Ok(None);
+        };
+        let Some(source) = scan.source.downcast_ref::<DefaultTableSource>() else {
+            return Ok(None);
+        };
+        let (table, table_schema, mut keys) =
+            match source.table_provider.downcast_ref::<JsonKeyScanTable>() {
+                Some(rewritten) => (
+                    Arc::clone(&rewritten.inner),
+                    Arc::clone(&rewritten.table_schema),
+                    rewritten.keys.to_vec(),
+                ),
+                None => (
+                    Arc::clone(&source.table_provider),
+                    source.table_provider.schema(),
+                    Vec::new(),
+                ),
+            };
+        let Some(served) =
+            (self.resolver)(table.as_ref()).filter(|served| served.serves_json_keys())
+        else {
+            return Ok(None);
+        };
+
+        let of_scan = |column: &datafusion::common::Column| {
+            column
+                .relation
+                .as_ref()
+                .is_none_or(|relation| *relation == scan.table_name)
+        };
+        let mut filters = Vec::new();
+        let mut node = below;
+        while let LogicalPlan::Filter(filter) = node {
+            filters.push(&filter.predicate);
+            node = filter.input.as_ref();
+        }
+        let read_by_filters: HashSet<&str> = filters
+            .iter()
+            .copied()
+            .chain(&scan.filters)
+            .flat_map(Expr::column_refs)
+            .map(|column| column.name.as_str())
+            .collect();
+        // By name, whatever the qualifier: a column of that name read elsewhere
+        // keeps the group key off the dictionary.
+        let read_by_functions: HashSet<&str> = aggregate
+            .aggr_expr
+            .iter()
+            .flat_map(Expr::column_refs)
+            .map(|column| column.name.as_str())
+            .collect();
+        let read_inside_groups: HashSet<&str> = aggregate
+            .group_expr
+            .iter()
+            .filter(|group| !matches!(group, Expr::Column(_)))
+            .flat_map(Expr::column_refs)
+            .map(|column| column.name.as_str())
+            .collect();
+
+        // The scan column each qualifying group key reads, and its dictionary.
+        let mut dictionaries: Vec<(String, JsonKeyColumn)> = Vec::new();
+        for group in &aggregate.group_expr {
+            let Expr::Column(grouped) = group else {
+                continue;
+            };
+            if read_by_functions.contains(grouped.name.as_str())
+                || read_inside_groups.contains(grouped.name.as_str())
+            {
+                continue;
+            }
+            let scan_column = match projection {
+                Some(projection) => {
+                    let Some(index) = projection.schema.maybe_index_of_column(grouped) else {
+                        continue;
+                    };
+                    let Some(column) = bare_column(&projection.expr[index]) else {
+                        continue;
+                    };
+                    // No other projection expression reads it.
+                    if projection.expr.iter().enumerate().any(|(other, expr)| {
+                        other != index
+                            && expr
+                                .column_refs()
+                                .iter()
+                                .any(|read| read.name == column.name)
+                    }) {
+                        continue;
+                    }
+                    column
+                }
+                None => grouped,
+            };
+            if !of_scan(scan_column)
+                || read_by_filters.contains(scan_column.name.as_str())
+                || dictionaries.iter().any(|(name, _)| *name == scan_column.name)
+            {
+                continue;
+            }
+            let Ok(index) = table_schema.index_of(&scan_column.name) else {
+                continue;
+            };
+            let Some(key) = JsonKeyColumn::table_column_dictionary(index, table_schema.field(index))
+            else {
+                continue;
+            };
+            let stored = match self.dictionary_answers {
+                DictionaryAnswers::Stored => served.stores_dictionary(&key),
+                DictionaryAnswers::Always => true,
+                DictionaryAnswers::Never => false,
+            };
+            if stored && table_schema.field_with_name(key.name()).is_err() {
+                dictionaries.push((scan_column.name.clone(), key));
+            }
+        }
+        if dictionaries.is_empty() {
+            return Ok(None);
+        }
+        for (_, key) in &dictionaries {
+            position_or_push(&mut keys, key.clone());
+        }
+
+        // Each read of a qualifying column, as its dictionary cast back to its type.
+        let as_dictionary = |column: &datafusion::common::Column| -> Option<Expr> {
+            if !of_scan(column) {
+                return None;
+            }
+            let (_, key) = dictionaries.iter().find(|(name, _)| *name == column.name)?;
+            Some(Expr::Cast(Cast::new(
+                Box::new(Expr::Column(datafusion::common::Column::new(
+                    Some(scan.table_name.clone()),
+                    key.name(),
+                ))),
+                key.value_type().clone(),
+            )))
+        };
+        let exprs: Vec<Expr> = match projection {
+            Some(projection) => {
+                let names = NamePreserver::new_for_projection();
+                projection
+                    .expr
+                    .iter()
+                    .map(|expr| {
+                        let saved = names.save(expr);
+                        let rewritten = expr.clone().transform_up(|expr| {
+                            Ok(match &expr {
+                                Expr::Column(column) => as_dictionary(column)
+                                    .map_or(Transformed::no(expr), Transformed::yes),
+                                _ => Transformed::no(expr),
+                            })
+                        })?;
+                        Ok(saved.restore(rewritten.data))
+                    })
+                    .collect::<Result<_>>()?
+            }
+            None => aggregate
+                .input
+                .schema()
+                .iter()
+                .map(|(qualifier, field)| {
+                    let column = datafusion::common::Column::from((qualifier, field.as_ref()));
+                    match as_dictionary(&column) {
+                        Some(cast) => cast.alias_qualified(qualifier.cloned(), field.name()),
+                        None => Expr::Column(column),
+                    }
+                })
+                .collect(),
+        };
+
+        // The scan reads what the new expressions, the filters and the scan's own
+        // filters read: the dictionaries, and no longer the columns they replace.
+        let read: HashSet<&str> = exprs
+            .iter()
+            .chain(filters.iter().copied())
+            .chain(&scan.filters)
+            .flat_map(Expr::column_refs)
+            .map(|column| column.name.as_str())
+            .collect();
+        let table_columns = table_schema.fields().len();
+        let scanned: Vec<usize> = match &scan.projection {
+            Some(projection) => projection.clone(),
+            None => (0..scan.source.schema().fields().len()).collect(),
+        };
+        let mut new_projection: Vec<usize> = scanned
+            .iter()
+            .copied()
+            .filter(|&index| {
+                index < table_columns && read.contains(table_schema.field(index).name().as_str())
+            })
+            .collect();
+        new_projection.extend(
+            keys.iter()
+                .enumerate()
+                .filter(|(_, key)| read.contains(key.name()))
+                .map(|(position, _)| table_columns + position),
+        );
+        let scanned_names: HashSet<&str> = scan
+            .projected_schema
+            .fields()
+            .iter()
+            .map(|field| field.name().as_str())
+            .collect();
+        if read.iter().any(|name| {
+            !scanned_names.contains(name) && !keys.iter().any(|key| key.name() == *name)
+        }) {
+            return Ok(None);
+        }
+
+        let rewritten_table: Arc<dyn TableProvider> = Arc::new(JsonKeyScanTable::new(
+            table,
+            table_schema,
+            keys,
+            Arc::clone(&self.resolver),
+        ));
+        let new_scan = TableScanBuilder::new(
+            scan.table_name.clone(),
+            Arc::new(DefaultTableSource::new(rewritten_table)),
+        )
+        .with_projection(Some(new_projection))
+        .with_filters(scan.filters.clone())
+        .with_fetch(scan.fetch)
+        .with_statistics_requests(scan.statistics_requests.clone())
+        .build()?;
+        let below = replace_scan(below, LogicalPlan::TableScan(new_scan))?;
+        let input = Projection::try_new(exprs, Arc::new(below))?;
+        // The aggregate must read exactly what it read before.
+        if !same_schema(aggregate.input.schema(), &input.schema) {
+            return Ok(None);
+        }
+        Ok(Aggregate::try_new(
+            Arc::new(LogicalPlan::Projection(input)),
+            aggregate.group_expr.clone(),
+            aggregate.aggr_expr.clone(),
+        )
+        .ok())
+    }
+}
+
+/// The column `expr` is, through any aliases.
+fn bare_column(expr: &Expr) -> Option<&datafusion::common::Column> {
+    match expr {
+        Expr::Column(column) => Some(column),
+        Expr::Alias(alias) => bare_column(&alias.expr),
+        _ => None,
     }
 }
 
@@ -399,7 +695,12 @@ fn replace_scan(plan: &LogicalPlan, scan: LogicalPlan) -> Result<LogicalPlan> {
 /// Whether two projections output the same columns: names, types, nullability and
 /// metadata.
 fn same_fields(before: &Projection, after: &Projection) -> bool {
-    let (before, after) = (before.schema.as_ref(), after.schema.as_ref());
+    same_schema(&before.schema, &after.schema)
+}
+
+/// Whether two plans' schemas hold the same columns: qualifiers, names, types,
+/// nullability and metadata.
+fn same_schema(before: &DFSchema, after: &DFSchema) -> bool {
     before.fields().len() == after.fields().len()
         && before.iter().zip(after.iter()).all(
             |((before_qualifier, before_field), (after_qualifier, after_field))| {
@@ -647,7 +948,13 @@ fn grouped_on_dictionaries(aggregate: &Aggregate) -> Option<LogicalPlan> {
             } else {
                 Expr::Cast(Cast::new(Box::new(column), field.data_type().clone()))
             };
-            if new_qualifier == qualifier && new_field.name() == field.name() {
+            // A cast is named after the column it reads: a qualified column's
+            // cast names an unqualified output after both, so it takes the
+            // output's own qualifier and name.
+            let named = read
+                .qualified_name()
+                .eq(&(qualifier.cloned(), field.name().clone()));
+            if named {
                 read
             } else {
                 read.alias_qualified(qualifier.cloned(), field.name())

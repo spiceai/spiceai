@@ -206,6 +206,19 @@ fn for_each_top_level_key(json: &str, mut on_key: impl FnMut(&str)) -> bool {
 /// ([`hidden_answer_column_name`]).
 const JSON_KEY_COLUMN_PREFIX: &str = "__cayenne_json_key";
 
+/// Prefix of the name a scan gives a table column it returns as a dictionary
+/// ([`hidden_dictionary_column_name`]).
+const DICTIONARY_COLUMN_PREFIX: &str = "__cayenne_dictionary";
+
+/// The name a scan gives the string column `column` of its table when it returns
+/// it as a dictionary ([`JsonKeyColumn::table_column_dictionary`]):
+/// `__cayenne_dictionary:<length of the column name>:<column>`. No file stores a
+/// column of this name; a file stores the column under its own.
+#[must_use]
+pub fn hidden_dictionary_column_name(column: &str) -> String {
+    format!("{DICTIONARY_COLUMN_PREFIX}:{}:{column}", column.len())
+}
+
 /// Version of the rules a JSON key column's values follow: [`top_level_value`],
 /// as proven against the `json_get_*` functions of the `datafusion-functions-json`
 /// version Cayenne links. It is part of every key column's name
@@ -278,15 +291,28 @@ pub fn hidden_answer_column_name(json_column: &str, key: &str, answer: JsonAnswe
 /// function's answer for the key, in the function's own result type, or for a
 /// string answer the files store as a dictionary, as a dictionary of that type
 /// ([`Self::as_dictionary`]).
+///
+/// Or a string column of the table itself, returned as a dictionary of its own
+/// type ([`Self::table_column_dictionary`]): a scan hands over the dictionary a
+/// file stores the column in without expanding it, so an aggregate grouping on
+/// the column groups on the dictionary.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct JsonKeyColumn {
-    /// Index of the JSON column in the table's schema.
+    /// Index of the JSON column (or, for a table column's dictionary, of that
+    /// column) in the table's schema.
     source: usize,
-    /// Name of the JSON column, which the scan checks against its own schema.
+    /// Name of the JSON column (or the table column), which the scan checks
+    /// against its own schema.
     source_name: String,
+    /// The top-level key; empty for a table column's dictionary.
     key: String,
-    /// The function whose answer the column holds; `None` for the key's text.
+    /// The function whose answer the column holds; `None` for the key's text and
+    /// for a table column's dictionary.
     answer: Option<JsonAnswer>,
+    /// Whether the column is the table column at `source` returned as a
+    /// dictionary ([`Self::table_column_dictionary`]) rather than a value read
+    /// from a JSON column.
+    table_column: bool,
     name: String,
     /// The column's field in a scan's output.
     field: FieldRef,
@@ -306,7 +332,38 @@ impl JsonKeyColumn {
             source_name: source_name.to_string(),
             key: key.to_string(),
             answer: None,
+            table_column: false,
             field: Arc::new(Field::new(&name, DataType::Utf8View, true)),
+            name,
+        })
+    }
+
+    /// The string column `field` at `source` of the table's schema, returned as a
+    /// dictionary of its own type ([`stored_dictionary_type`]) under
+    /// [`hidden_dictionary_column_name`], with the column's nullability; `None`
+    /// for a column that is not a string column.
+    ///
+    /// A file that stores the column as a dictionary hands its codes and values to
+    /// Arrow without expanding them; every other row is cast to the dictionary.
+    /// Its values are the column's, so a cast back to the column's type gives the
+    /// column's rows.
+    #[must_use]
+    pub(crate) fn table_column_dictionary(source: usize, field: &Field) -> Option<Self> {
+        if !is_json_text_type(field.data_type()) {
+            return None;
+        }
+        let name = hidden_dictionary_column_name(field.name());
+        Some(Self {
+            source,
+            source_name: field.name().clone(),
+            key: String::new(),
+            answer: None,
+            table_column: true,
+            field: Arc::new(Field::new(
+                &name,
+                stored_dictionary_type(field.data_type().clone()),
+                field.is_nullable(),
+            )),
             name,
         })
     }
@@ -336,6 +393,7 @@ impl JsonKeyColumn {
             source_name: source_name.to_string(),
             key: key.to_string(),
             answer: Some(answer),
+            table_column: false,
             field: Arc::new(field),
             name,
         })
@@ -362,7 +420,8 @@ impl JsonKeyColumn {
         })
     }
 
-    /// Whether the column is returned as a dictionary ([`Self::as_dictionary`]).
+    /// Whether the column is returned as a dictionary ([`Self::as_dictionary`],
+    /// [`Self::table_column_dictionary`]).
     #[must_use]
     pub fn is_dictionary(&self) -> bool {
         matches!(self.field.data_type(), DataType::Dictionary(..))
@@ -402,6 +461,25 @@ impl JsonKeyColumn {
         &self.name
     }
 
+    /// The name of the column a data file stores this column's values in: the
+    /// table column itself for a table column's dictionary
+    /// ([`Self::table_column_dictionary`]), otherwise [`Self::name`].
+    #[must_use]
+    pub fn stored_column(&self) -> &str {
+        if self.table_column {
+            &self.source_name
+        } else {
+            &self.name
+        }
+    }
+
+    /// Whether the column is a table column returned as a dictionary
+    /// ([`Self::table_column_dictionary`]).
+    #[must_use]
+    pub fn is_table_column(&self) -> bool {
+        self.table_column
+    }
+
     /// The column's field in a scan's output: `Utf8View` for the key's text, the
     /// function's own result field for an answer, and that field as a dictionary
     /// for an answer returned as one ([`Self::as_dictionary`]).
@@ -410,8 +488,8 @@ impl JsonKeyColumn {
         Arc::clone(&self.field)
     }
 
-    /// Whether `schema` (a table's schema) holds this column's JSON column at its
-    /// index, as a string column.
+    /// Whether `schema` (a table's schema) holds this column's JSON column (or
+    /// table column) at its index, as a string column.
     #[must_use]
     pub(crate) fn matches(&self, schema: &Schema) -> bool {
         schema.fields().get(self.source).is_some_and(|field| {
@@ -428,13 +506,21 @@ impl JsonKeyColumn {
     }
 
     /// This column computed from `json`, an expression over `schema` returning
-    /// the JSON column's documents.
+    /// the JSON column's documents (for a table column's dictionary, the table
+    /// column's values, which are cast to the dictionary).
     pub(crate) fn computed_from(
         &self,
         json: Arc<dyn PhysicalExpr>,
         schema: &Schema,
         config: &Arc<ConfigOptions>,
     ) -> Result<Arc<dyn PhysicalExpr>> {
+        if self.table_column {
+            return Ok(Arc::new(CastExpr::new(
+                json,
+                self.field.data_type().clone(),
+                None,
+            )));
+        }
         let key: Arc<dyn PhysicalExpr> =
             Arc::new(Literal::new(ScalarValue::Utf8(Some(self.key.clone()))));
         let text: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::try_new(
@@ -472,8 +558,12 @@ impl JsonKeyColumn {
         Ok(answer)
     }
 
-    /// This column for the rows of `json`, a JSON column's documents.
+    /// This column for the rows of `json`, a JSON column's documents (for a table
+    /// column's dictionary, the table column's values).
     fn values(&self, json: &dyn Array) -> Result<ArrayRef> {
+        if self.table_column {
+            return Ok(arrow::compute::cast(json, self.field.data_type())?);
+        }
         let text = top_level_values(json, &self.key)?;
         let Some(answer) = self.answer else {
             return Ok(text);
@@ -516,12 +606,14 @@ pub trait JsonKeyColumnScan: Send + Sync {
     /// them from the JSON columns.
     fn serves_json_keys(&self) -> bool;
 
-    /// Whether every data file a scan planned now would read stores `key`'s
-    /// answers as a dictionary, so the scan can return the column as one
-    /// ([`JsonKeyColumn::as_dictionary`]) without expanding it. `false` when that
-    /// is not known now: the scan then returns the function's own type. Either
-    /// answer gives the same rows; it decides only what the scan and the plan
-    /// above it spend.
+    /// Whether every data file a scan planned now would read stores the column
+    /// `key`'s values are read from ([`JsonKeyColumn::stored_column`]: a
+    /// `json_get_str` answer column, or a string column of the table) as a
+    /// dictionary, so the scan can return `key` as one
+    /// ([`JsonKeyColumn::as_dictionary`], [`JsonKeyColumn::table_column_dictionary`])
+    /// without expanding it. `false` when that is not known now: the scan then
+    /// returns the column's own type. Either answer gives the same rows; it
+    /// decides only what the scan and the plan above it spend.
     fn stores_dictionary(&self, key: &JsonKeyColumn) -> bool;
 
     /// Plans a scan whose output is the table columns `projection` selects, in
