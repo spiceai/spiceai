@@ -687,8 +687,8 @@ async fn plain_group_by_keeps_its_column_statistics(fixture: TestFixture) -> Tes
     let grouped_input = |plan: &Arc<dyn ExecutionPlan>| -> TestResult<_> {
         let partial = nodes(plan)
             .into_iter()
-            .filter(|node| node.downcast_ref::<AggregateExec>().is_some())
-            .last()
+            .rev()
+            .find(|node| node.downcast_ref::<AggregateExec>().is_some())
             .ok_or("the plan aggregates")?;
         let aggregate = partial
             .downcast_ref::<AggregateExec>()
@@ -802,11 +802,8 @@ async fn plain_group_by_keeps_its_column_statistics(fixture: TestFixture) -> Tes
             let plan_nodes = nodes(&plan);
             // The rule fired: the plan reads the column's dictionary and groups on it.
             let (scan, index) = grouped_input(&plan)?;
-            let reads_dictionary = |scans: Vec<Vec<String>>| {
-                scans
-                    .iter()
-                    .any(|columns| columns.iter().any(|name| *name == hidden))
-            };
+            let reads_dictionary =
+                |scans: Vec<Vec<String>>| scans.iter().any(|columns| columns.contains(&hidden));
             assert!(
                 reads_dictionary(rewritten_scans(ctx, &grouping).await?)
                     && matches!(
@@ -945,7 +942,7 @@ async fn plain_group_by_keeps_its_column_statistics(fixture: TestFixture) -> Tes
                 rewritten_scans(ctx, &probe)
                     .await?
                     .iter()
-                    .any(|columns| columns.iter().any(|name| *name == hidden)),
+                    .any(|columns| columns.contains(&hidden)),
                 "{rewrite:?} {column}: the join's groups read the dictionary:\n{got_rendered}"
             );
             assert!(
