@@ -297,10 +297,14 @@ fn adopt_spicepod(
     tier: Tier,
     path: &std::path::Path,
     before: &str,
-    assigned: bool,
+    assigned: container_host::Assigned,
 ) -> Result<()> {
     let on_disk = std::fs::read_to_string(path)?;
-    if on_disk == before {
+    let unchanged = on_disk == before;
+    // A command that assigned a host list the file already held (such as the
+    // entry `start` injected) leaves the bytes as they were, but the list is
+    // the command's now and no longer the runner's to drop.
+    if unchanged && !assigned.any() {
         return Ok(());
     }
     // A cluster's executors were started from the spicepod as it was, in
@@ -308,7 +312,7 @@ fn adopt_spicepod(
     // references (`datasets/<name>/dataset.yaml`) and without the cluster's
     // partitioning of new accelerations.
     ensure!(
-        tier == Tier::Sidecar || instance.executors.is_empty(),
+        unchanged || tier == Tier::Sidecar || instance.executors.is_empty(),
         "`spice` changed the spicepod of a cluster instance, which its executors cannot \
          follow; set `defaults.single-node` with the reason so --cluster skips the script"
     );
@@ -337,6 +341,13 @@ fn adopt_spicepod(
                 on_disk
             };
             instance.spicepod = spicepod;
+            if forgot && assigned.any() {
+                // The command assigned the other host list, so the file holds
+                // both, which `spiced` refuses: serve it again with the entry
+                // in the list the command left.
+                let served = instance.served_spicepod_yaml()?;
+                instance.spiced.write_spicepod(&served)?;
+            }
         }
         Tier::Sidecar => {
             instance

@@ -208,61 +208,93 @@ pub(super) fn served_with_entry<'a>(
     Ok((Cow::Borrowed(spicepod_yaml), None))
 }
 
+/// The host lists a `spice` command assigned itself, through `--set`,
+/// `--file`, or `--stdin`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct Assigned {
+    /// `runtime.allowed_hosts`.
+    pub(super) root: bool,
+    /// The deprecated `runtime.mcp.allowed_hosts`.
+    pub(super) mcp: bool,
+}
+
+impl Assigned {
+    /// Whether the command assigned any host list.
+    pub(super) fn any(self) -> bool {
+        self.root || self.mcp
+    }
+
+    /// Whether the command assigned the list an entry `joined`.
+    fn covers(self, joined: Joined) -> bool {
+        match joined {
+            Joined::Existing | Joined::Started => self.root,
+            Joined::DeprecatedMcp => self.mcp,
+        }
+    }
+
+    fn add_path(&mut self, segments: &[&str]) {
+        match segments {
+            [.., parent, "allowed_hosts"] if parent.trim() == "mcp" => self.mcp = true,
+            [.., last] if last.trim() == "allowed_hosts" => self.root = true,
+            _ => {}
+        }
+    }
+}
+
 /// Removes the entry from a spicepod a `spice` command rewrote, only when the
 /// file it rewrote actually carried one (`on_disk`, the list the entry was
 /// written into, as tracked when the file was served) and the command did
-/// not assign a host list itself. Returns whether the rewritten spicepod
-/// still carried the injected entry, which is what the file on disk carries
-/// until the next served write: an explicit list the script or the command
-/// set itself (`--set`, `--file`, or `--stdin`) is never touched.
+/// not assign that list itself. Returns whether the rewritten spicepod still
+/// carried the injected entry, which is what the file on disk carries until
+/// the next served write: a list the script or the command set itself
+/// (`--set`, `--file`, or `--stdin`) is never touched, while the entry is
+/// still taken out of the other list, which `spiced` refuses to run with
+/// both set.
 pub(super) fn forget_written(
     host: Option<&ContainerHost>,
     on_disk: Option<Joined>,
     spicepod: &mut Value,
-    assigned: bool,
+    assigned: Assigned,
 ) -> bool {
-    if assigned {
-        return false;
-    }
     match (host, on_disk) {
-        (Some(host), Some(joined)) => host.forget(spicepod, joined),
+        (Some(host), Some(joined)) if !assigned.covers(joined) => host.forget(spicepod, joined),
         _ => false,
     }
 }
 
-/// Whether a `spice` command assigned a host list itself, through `--set`,
+/// The host lists a `spice` command assigned itself, through `--set`,
 /// `--file`, or `--stdin`, rather than leaving an injected entry it inherited
-/// from the served file.
-pub(super) fn assigned_host_list(args: &[String], stdin: Option<&str>, cwd: &Path) -> bool {
+/// from the served file. Paths are those of the section the command edits
+/// (`runtime` for `spice runtime configure`). A flag without a value is
+/// skipped, for the CLI to reject.
+pub(super) fn assigned_host_list(args: &[String], stdin: Option<&str>, cwd: &Path) -> Assigned {
+    let mut assigned = Assigned::default();
     let mut i = 0;
     while i < args.len() {
         if let Some(value) = flag_value(args, &mut i, "--set") {
-            if set_assigns_host_list(value) {
-                return true;
-            }
+            set_assigns_host_list(value, &mut assigned);
         } else if let Some(path) = flag_value(args, &mut i, "--file") {
-            if file_assigns_host_list(cwd, path) {
-                return true;
-            }
+            file_assigns_host_list(cwd, path, &mut assigned);
         } else if args[i] == "--stdin" || args[i] == "--stdin=true" {
             i += 1;
-            if stdin.is_some_and(body_text_assigns_host_list) {
-                return true;
+            if let Some(stdin) = stdin {
+                body_text_assigns_host_list(stdin, &[], &mut assigned);
             }
         } else {
             i += 1;
         }
     }
-    false
+    assigned
 }
 
-/// The value of `name` or `name=...` at `args[i]`, advancing `i` past it.
+/// The value of `name <value>` or `name=<value>` at `args[i]`, advancing `i`
+/// past it; `i` stays put when `args[i]` is not that flag or has no value.
 fn flag_value<'a>(args: &'a [String], i: &mut usize, name: &str) -> Option<&'a str> {
     let arg = &args[*i];
     if arg == name {
-        let value = args.get(*i + 1).map(String::as_str);
-        *i += 1 + usize::from(value.is_some());
-        value
+        let value = args.get(*i + 1).map(String::as_str)?;
+        *i += 2;
+        Some(value)
     } else if let Some(value) = arg
         .strip_prefix(name)
         .and_then(|rest| rest.strip_prefix('='))
@@ -274,35 +306,47 @@ fn flag_value<'a>(args: &'a [String], i: &mut usize, name: &str) -> Option<&'a s
     }
 }
 
-fn set_assigns_host_list(assignment: &str) -> bool {
+fn set_assigns_host_list(assignment: &str, assigned: &mut Assigned) {
     let (path, value) = assignment.split_once('=').unwrap_or((assignment, ""));
-    let path = path.trim();
-    path == "allowed_hosts"
-        || path.ends_with(".allowed_hosts")
-        || body_text_assigns_host_list(value)
+    let segments: Vec<&str> = path.trim().split('.').collect();
+    assigned.add_path(&segments);
+    body_text_assigns_host_list(value, &segments, assigned);
 }
 
-fn file_assigns_host_list(cwd: &Path, path: &str) -> bool {
+fn file_assigns_host_list(cwd: &Path, path: &str, assigned: &mut Assigned) {
     let path = Path::new(path);
     let path = if path.is_absolute() {
         path.to_path_buf()
     } else {
         cwd.join(path)
     };
-    std::fs::read_to_string(path).is_ok_and(|text| body_text_assigns_host_list(&text))
+    if let Ok(text) = std::fs::read_to_string(path) {
+        body_text_assigns_host_list(&text, &[], assigned);
+    }
 }
 
-fn body_text_assigns_host_list(text: &str) -> bool {
-    yaml::from_str::<Value>(text).is_ok_and(|value| value_assigns_host_list(&value))
+fn body_text_assigns_host_list(text: &str, at: &[&str], assigned: &mut Assigned) {
+    if let Ok(value) = yaml::from_str::<Value>(text) {
+        value_assigns_host_list(&value, at, assigned);
+    }
 }
 
-fn value_assigns_host_list(value: &Value) -> bool {
+fn value_assigns_host_list(value: &Value, at: &[&str], assigned: &mut Assigned) {
     match value {
-        Value::Object(map) => map
-            .iter()
-            .any(|(key, child)| key == "allowed_hosts" || value_assigns_host_list(child)),
-        Value::Array(items) => items.iter().any(value_assigns_host_list),
-        _ => false,
+        Value::Object(map) => {
+            for (key, child) in map {
+                let mut path = at.to_vec();
+                path.push(key.as_str());
+                assigned.add_path(&path);
+                value_assigns_host_list(child, &path, assigned);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                value_assigns_host_list(item, at, assigned);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -559,7 +603,12 @@ mod tests {
                 "allowed_hosts": [ENTRY],
             },
         });
-        assert!(!forget_written(Some(&host()), None, &mut rewritten, false));
+        assert!(!forget_written(
+            Some(&host()),
+            None,
+            &mut rewritten,
+            Assigned::default()
+        ));
         assert_eq!(rewritten["runtime"]["allowed_hosts"], json!([ENTRY]));
     }
 
@@ -580,7 +629,7 @@ mod tests {
             &json!({ "runtime": { "auth": { "api-key": { "keys": ["k"] } } } }),
         );
         let mut adopted = on_disk.clone();
-        let still = forget_written(Some(&host()), joined, &mut adopted, false);
+        let still = forget_written(Some(&host()), joined, &mut adopted, Assigned::default());
         assert!(still);
         assert_eq!(adopted["runtime"].get("allowed_hosts"), None);
         let tracked = joined.filter(|_| still);
@@ -588,7 +637,12 @@ mod tests {
         // An unrelated edit rewrites the file, which still holds the entry.
         crate::template::merge_patch(&mut on_disk, &json!({ "runtime": { "results_cache": {} } }));
         let mut adopted = on_disk.clone();
-        assert!(forget_written(Some(&host()), tracked, &mut adopted, false));
+        assert!(forget_written(
+            Some(&host()),
+            tracked,
+            &mut adopted,
+            Assigned::default()
+        ));
         assert_eq!(adopted["runtime"].get("allowed_hosts"), None);
     }
 
@@ -609,7 +663,15 @@ mod tests {
             &json!({ "runtime": { "auth": { "api-key": { "keys": ["k"] } } } }),
         );
         let mut adopted = on_disk.clone();
-        assert!(!forget_written(Some(&host()), joined, &mut adopted, true));
+        assert!(!forget_written(
+            Some(&host()),
+            joined,
+            &mut adopted,
+            Assigned {
+                root: true,
+                mcp: false
+            }
+        ));
         assert_eq!(adopted["runtime"]["allowed_hosts"], json!([ENTRY]));
         // The command assigned the list, so it is no longer tracked as injected.
         let tracked = joined.filter(|_| false);
@@ -618,62 +680,204 @@ mod tests {
         // An unrelated edit must not drop the explicit list.
         crate::template::merge_patch(&mut on_disk, &json!({ "runtime": { "results_cache": {} } }));
         let mut adopted = on_disk.clone();
-        assert!(!forget_written(Some(&host()), tracked, &mut adopted, false));
+        assert!(!forget_written(
+            Some(&host()),
+            tracked,
+            &mut adopted,
+            Assigned::default()
+        ));
         assert_eq!(adopted["runtime"]["allowed_hosts"], json!([ENTRY]));
     }
 
+    const ROOT: Assigned = Assigned {
+        root: true,
+        mcp: false,
+    };
+    const MCP: Assigned = Assigned {
+        root: false,
+        mcp: true,
+    };
+
     #[test]
-    fn configure_flags_report_an_assigned_host_list() {
+    fn configure_flags_report_the_host_list_assigned() {
         let dir = std::env::temp_dir();
-        assert!(assigned_host_list(
+        assert_eq!(
+            assigned_host_list(
+                &args(&[
+                    "runtime",
+                    "configure",
+                    "--set",
+                    &format!("allowed_hosts=[{ENTRY}]"),
+                    "--set",
+                    "auth.api-key.keys=[k]",
+                ]),
+                None,
+                &dir,
+            ),
+            ROOT
+        );
+        assert_eq!(
+            assigned_host_list(
+                &args(&[
+                    "runtime",
+                    "configure",
+                    &format!("--set=mcp.allowed_hosts=[{ENTRY}]")
+                ]),
+                None,
+                &dir,
+            ),
+            MCP
+        );
+        assert_eq!(
+            assigned_host_list(
+                &args(&["runtime", "configure", "--set", "mcp={allowed_hosts: [a]}"]),
+                None,
+                &dir,
+            ),
+            MCP
+        );
+        assert_eq!(
+            assigned_host_list(
+                &args(&["runtime", "configure", "--stdin"]),
+                Some(&format!(
+                    "allowed_hosts: [{ENTRY}]\nauth:\n  api-key:\n    keys: [k]\n"
+                )),
+                &dir,
+            ),
+            ROOT
+        );
+        let path = dir.join(format!(
+            "spicescript-assigned-hosts-{}.yaml",
+            std::process::id()
+        ));
+        std::fs::write(&path, "mcp:\n  allowed_hosts: [a]\n").expect("write");
+        assert_eq!(
+            assigned_host_list(
+                &args(&[
+                    "runtime",
+                    "configure",
+                    "--file",
+                    path.to_str().expect("utf-8")
+                ]),
+                None,
+                &dir,
+            ),
+            MCP
+        );
+        let _ = std::fs::remove_file(&path);
+        assert!(
+            !assigned_host_list(
+                &args(&["runtime", "configure", "--set", "auth.api-key.keys=[k]"]),
+                None,
+                &dir,
+            )
+            .any()
+        );
+    }
+
+    /// Served with a started list, then `spice runtime configure --set
+    /// allowed_hosts=[<entry>]` repeats it, leaving the file's bytes as they
+    /// were: the list is adopted as the command's, so a later edit that
+    /// enables API keys still serves it rather than dropping it.
+    #[test]
+    fn repeating_the_injected_list_makes_it_explicit() {
+        let spicepod = json!({ "version": "v1" });
+        let (served_yaml, joined) =
+            served_with_entry(&spicepod, "as written", Some(&host()), &[]).expect("served");
+        assert_eq!(joined, Some(Joined::Started));
+        let assigned = assigned_host_list(
             &args(&[
                 "runtime",
                 "configure",
                 "--set",
                 &format!("allowed_hosts=[{ENTRY}]"),
+            ]),
+            None,
+            &std::env::temp_dir(),
+        );
+        // `adopt_spicepod` adopts an unchanged file when a list was assigned.
+        assert!(assigned.any());
+        let mut adopted: Value = yaml::from_str(&served_yaml).expect("YAML");
+        let forgot = forget_written(Some(&host()), joined, &mut adopted, assigned);
+        assert!(!forgot);
+        let tracked = joined.filter(|_| forgot);
+        assert_eq!(tracked, None);
+        assert_eq!(adopted["runtime"]["allowed_hosts"], json!([ENTRY]));
+
+        // A later patch enables API keys; the explicit list is still served.
+        crate::template::merge_patch(
+            &mut adopted,
+            &json!({ "runtime": { "auth": { "api-key": { "keys": ["k"] } } } }),
+        );
+        let adopted_yaml = yaml::to_string(&adopted).expect("YAML");
+        let (served, joined) =
+            served_with_entry(&adopted, &adopted_yaml, Some(&host()), &[]).expect("served");
+        assert_eq!(joined, None);
+        let served: Value = yaml::from_str(&served).expect("YAML");
+        assert_eq!(served["runtime"]["allowed_hosts"], json!([ENTRY]));
+    }
+
+    /// A trailing `--set` or `--file` has no value: it assigns nothing and is
+    /// left for the CLI to reject, rather than panicking the runner.
+    #[test]
+    fn a_trailing_flag_without_a_value_assigns_nothing() {
+        let dir = std::env::temp_dir();
+        for flag in ["--set", "--file"] {
+            assert_eq!(
+                assigned_host_list(&args(&["runtime", "configure", flag]), None, &dir),
+                Assigned::default(),
+                "{flag}"
+            );
+            assert_eq!(
+                assigned_host_list(
+                    &args(&["runtime", "configure", "--set", "allowed_hosts=[a]", flag]),
+                    None,
+                    &dir,
+                ),
+                ROOT,
+                "{flag}"
+            );
+        }
+    }
+
+    /// Served with a started `runtime.allowed_hosts`, then `spice runtime
+    /// configure --set mcp.allowed_hosts=[example.com]`: the command assigned
+    /// only the deprecated list, so the injected root list is taken out and
+    /// `spiced` is not left with both lists set.
+    #[test]
+    fn assigning_the_other_list_drops_the_injected_one() {
+        let spicepod = json!({ "version": "v1" });
+        let (served_yaml, joined) =
+            served_with_entry(&spicepod, "as written", Some(&host()), &[]).expect("served");
+        assert_eq!(joined, Some(Joined::Started));
+        let mut on_disk: Value = yaml::from_str(&served_yaml).expect("YAML");
+        crate::template::merge_patch(
+            &mut on_disk,
+            &json!({ "runtime": { "mcp": { "allowed_hosts": ["example.com"] } } }),
+        );
+        let assigned = assigned_host_list(
+            &args(&[
+                "runtime",
+                "configure",
                 "--set",
-                "auth.api-key.keys=[k]",
+                "mcp.allowed_hosts=[example.com]",
             ]),
             None,
-            &dir,
+            &std::env::temp_dir(),
+        );
+        assert_eq!(assigned, MCP);
+        let mut adopted = on_disk;
+        assert!(forget_written(
+            Some(&host()),
+            joined,
+            &mut adopted,
+            assigned
         ));
-        assert!(assigned_host_list(
-            &args(&[
-                "runtime",
-                "configure",
-                &format!("--set=mcp.allowed_hosts=[{ENTRY}]")
-            ]),
-            None,
-            &dir,
-        ));
-        assert!(assigned_host_list(
-            &args(&["runtime", "configure", "--stdin"]),
-            Some(&format!(
-                "allowed_hosts: [{ENTRY}]\nauth:\n  api-key:\n    keys: [k]\n"
-            )),
-            &dir,
-        ));
-        let path = dir.join(format!(
-            "spicescript-assigned-hosts-{}.yaml",
-            std::process::id()
-        ));
-        std::fs::write(&path, format!("allowed_hosts: [{ENTRY}]\n")).expect("write");
-        assert!(assigned_host_list(
-            &args(&[
-                "runtime",
-                "configure",
-                "--file",
-                path.to_str().expect("utf-8")
-            ]),
-            None,
-            &dir,
-        ));
-        let _ = std::fs::remove_file(&path);
-        assert!(!assigned_host_list(
-            &args(&["runtime", "configure", "--set", "auth.api-key.keys=[k]"]),
-            None,
-            &dir,
-        ));
+        assert_eq!(adopted["runtime"].get("allowed_hosts"), None);
+        assert_eq!(
+            adopted["runtime"]["mcp"]["allowed_hosts"],
+            json!(["example.com"])
+        );
     }
 
     #[test]
