@@ -1,0 +1,90 @@
+name: cluster-not-in-subquery
+duration: 11s
+description: >
+  On a cluster, `NOT IN (subquery)` over nullable columns runs as a
+  distributed `/v1/queries` job without a null-aware anti join. Ballista runs
+  a null-aware join in one task and refuses to plan it once its build side is
+  over `ballista.optimizer.broadcast_join_threshold_bytes`, as TPC-H q16 is at
+  SF100. The distributed plan holds a plain anti join instead, and every answer
+  matches DuckDB's and Flight's: a NULL among the subquery's values selects no
+  row, an empty subquery selects every row with NULL probes included, and
+  otherwise a NULL probe is not selected.
+
+sources:
+  lake: { kind: files }
+  duck: { kind: duckdb }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: cluster-not-in-subquery
+  datasets:
+    - from: 'file://${sources.lake.path}/probes/'
+      name: probes
+      params: { file_format: parquet }
+    - from: 'file://${sources.lake.path}/vals/'
+      name: vals
+      params: { file_format: parquet }
+
+defaults:
+  cluster: { executors: 2 }
+  also-async: true
+  expect: { oracle: duck }
+
+steps:
+  - generate:
+      lake:
+        table: probes
+        rows: 20000
+        seed: 16
+        files: 4
+        format: parquet
+        columns:
+          - { name: id, sequence: 1 }
+          - { name: grp, choice: [a, b, c, d] }
+          - { name: k, int: [1, 2000], nulls: 0.05 }
+    mirror: duck
+  - generate:
+      lake:
+        table: vals
+        rows: 400
+        seed: 17
+        format: parquet
+        columns:
+          - { name: v, int: [1, 2000], nulls: 0.02 }
+          - { name: tag, choice: [x, y] }
+    mirror: duck
+  - start: {}
+
+  # The fixtures hold what the cases need: NULL probes, and NULLs among the values.
+  - query: SELECT count(*) > count(k) AS has_null_probes FROM probes
+    expect: { rows: [['true']] }
+  - query: SELECT count(*) > count(v) AS has_null_values FROM vals
+    expect: { rows: [['true']] }
+
+  # No NULL among the values: probes matching a value and NULL probes are not selected.
+  - query: SELECT count(*) AS n, sum(id) AS s FROM probes WHERE k NOT IN (SELECT v FROM vals WHERE v IS NOT NULL)
+  # A NULL among the values: no row is selected.
+  - query: SELECT count(*) AS n FROM probes WHERE k NOT IN (SELECT v FROM vals)
+  # An empty subquery: every row is selected, NULL probes included.
+  - query: SELECT count(*) AS n, sum(id) AS s FROM probes WHERE k NOT IN (SELECT v FROM vals WHERE v < 0)
+  # The TPC-H q16 shape: a grouped distinct count over the rows the predicate keeps.
+  - query: |
+      SELECT grp, count(DISTINCT k) AS keys, count(*) AS n
+      FROM probes
+      WHERE id % 7 <> 0 AND k NOT IN (SELECT v FROM vals WHERE tag = 'x' AND v IS NOT NULL)
+      GROUP BY grp
+      ORDER BY grp
+
+  # The distributed job plans a plain anti join, not a null-aware one.
+  - http: { method: POST, path: /v1/queries, headers: { content-type: application/json }, body: '{"sql": "EXPLAIN SELECT count(*) AS n FROM probes WHERE k NOT IN (SELECT v FROM vals)"}' }
+    expect: { status: 202 }
+    capture: { explain: /query_id }
+  - http: { method: GET, path: '/v1/queries/${captured.explain}' }
+    expect:
+      status: 200
+      body-matches: [distributed_plan, LeftAnti]
+      body-lacks: [null_aware]
+      json:
+        - { pointer: /status, equals: SUCCEEDED }
+    eventually: 60s
