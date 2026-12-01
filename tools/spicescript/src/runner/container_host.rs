@@ -192,20 +192,37 @@ impl ContainerHost {
 
 /// The spicepod a `spiced` is given: `spicepod_yaml`, unless `host` is set and
 /// the `Host` policy would refuse it, in which case `spicepod` with
-/// [`ContainerHost::allow`] applied.
-pub(super) fn served<'a>(
+/// [`ContainerHost::allow`] applied; and the host list the entry joined, if added.
+pub(super) fn served_with_entry<'a>(
     spicepod: &Value,
     spicepod_yaml: &'a str,
     host: Option<&ContainerHost>,
     spiced_args: &[String],
-) -> Result<Cow<'a, str>> {
+) -> Result<(Cow<'a, str>, Option<Joined>)> {
     if let Some(host) = host {
         let mut served = spicepod.clone();
-        if host.allow(&mut served, spiced_args).is_some() {
-            return Ok(Cow::Owned(yaml::to_string(&served)?));
+        if let Some(joined) = host.allow(&mut served, spiced_args) {
+            return Ok((Cow::Owned(yaml::to_string(&served)?), Some(joined)));
         }
     }
-    Ok(Cow::Borrowed(spicepod_yaml))
+    Ok((Cow::Borrowed(spicepod_yaml), None))
+}
+
+/// Removes the entry from a spicepod a `spice` command rewrote, only when the
+/// file it rewrote actually carried one (`on_disk`, the list the entry was
+/// written into, as tracked when the file was served). Returns whether the
+/// rewritten spicepod still carried it, which is what the file on disk
+/// carries until the next served write: an explicit list the script or the
+/// command set itself is never touched.
+pub(super) fn forget_written(
+    host: Option<&ContainerHost>,
+    on_disk: Option<Joined>,
+    spicepod: &mut Value,
+) -> bool {
+    match (host, on_disk) {
+        (Some(host), Some(joined)) => host.forget(spicepod, joined),
+        _ => false,
+    }
 }
 
 fn host_list(runtime: &mut Map<String, Value>, joined: Joined) -> Option<&mut Value> {
@@ -421,7 +438,9 @@ mod tests {
     #[test]
     fn only_the_served_spicepod_carries_the_container_host() {
         let spicepod = json!({ "version": "v1" });
-        let served_yaml = served(&spicepod, "as written", Some(&host()), &[]).expect("served");
+        let served_yaml = served_with_entry(&spicepod, "as written", Some(&host()), &[])
+            .expect("served")
+            .0;
         let served_spicepod: Value = yaml::from_str(&served_yaml).expect("YAML");
         assert_eq!(
             served_spicepod,
@@ -435,13 +454,61 @@ mod tests {
             &json!({ "runtime": { "auth": { "api-key": { "keys": ["k"] } } } }),
         );
         assert_eq!(
-            served(&patched, "as written", Some(&host()), &[]).expect("served"),
+            served_with_entry(&patched, "as written", Some(&host()), &[])
+                .expect("served")
+                .0,
             "as written"
         );
         assert_eq!(
-            served(&spicepod, "as written", None, &[]).expect("served"),
+            served_with_entry(&spicepod, "as written", None, &[])
+                .expect("served")
+                .0,
             "as written"
         );
+    }
+
+    /// A `spice` command that runs before any served write sets its own list
+    /// with the entry in it: nothing was injected, so the list stays.
+    #[test]
+    fn an_explicit_list_written_before_any_served_file_is_kept() {
+        let mut rewritten = json!({
+            "version": "v1",
+            "runtime": {
+                "auth": { "api-key": { "keys": ["k"] } },
+                "allowed_hosts": [ENTRY],
+            },
+        });
+        assert!(!forget_written(Some(&host()), None, &mut rewritten));
+        assert_eq!(rewritten["runtime"]["allowed_hosts"], json!([ENTRY]));
+    }
+
+    /// Served with a started list, then rewritten twice by `spice` (first
+    /// enabling API keys, then an unrelated edit): both rewrites still carry
+    /// the injected entry on disk, and both drop it from the instance's own.
+    #[test]
+    fn consecutive_rewrites_of_a_served_file_drop_the_injected_entry() {
+        let spicepod = json!({ "version": "v1" });
+        let (served_yaml, joined) =
+            served_with_entry(&spicepod, "as written", Some(&host()), &[]).expect("served");
+        assert_eq!(joined, Some(Joined::Started));
+        let mut on_disk: Value = yaml::from_str(&served_yaml).expect("YAML");
+
+        // `spice` enables API keys on the served file.
+        crate::template::merge_patch(
+            &mut on_disk,
+            &json!({ "runtime": { "auth": { "api-key": { "keys": ["k"] } } } }),
+        );
+        let mut adopted = on_disk.clone();
+        let still = forget_written(Some(&host()), joined, &mut adopted);
+        assert!(still);
+        assert_eq!(adopted["runtime"].get("allowed_hosts"), None);
+        let tracked = joined.filter(|_| still);
+
+        // An unrelated edit rewrites the file, which still holds the entry.
+        crate::template::merge_patch(&mut on_disk, &json!({ "runtime": { "results_cache": {} } }));
+        let mut adopted = on_disk.clone();
+        assert!(forget_written(Some(&host()), tracked, &mut adopted));
+        assert_eq!(adopted["runtime"].get("allowed_hosts"), None);
     }
 
     #[test]

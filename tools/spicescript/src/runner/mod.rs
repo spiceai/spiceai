@@ -549,6 +549,10 @@ struct Instance {
     /// when it is a name, which the spicepod a `spiced` with the HTTP `Host`
     /// policy is served lets in (see [`container_host`]).
     container_host: Option<container_host::ContainerHost>,
+    /// The host list the spicepod file on disk carries `container_host`'s
+    /// entry in, because the runner wrote it served; none before the first
+    /// served write and once a `spice` rewrite dropped it.
+    served_entry: Option<container_host::Joined>,
     /// The binaries this instance runs (its target, and the one it starts on)
     /// that have the HTTP `Host` policy, when `container_host` is set.
     host_policy_binaries: Vec<PathBuf>,
@@ -654,13 +658,19 @@ impl Instance {
     /// post to it by. A `spiced` without the HTTP `Host` policy, such as a
     /// release before it, is given the instance's as it is: it refuses a
     /// spicepod that sets `runtime.allowed_hosts`.
-    fn served_spicepod_yaml(&self) -> Result<std::borrow::Cow<'_, str>> {
-        container_host::served(
+    /// Records which host list, if any, the written file carries the entry in,
+    /// so that a `spice` command's rewrite of it forgets only an entry that is
+    /// really there.
+    fn served_spicepod_yaml(&mut self) -> Result<String> {
+        let (yaml, joined) = container_host::served_with_entry(
             &self.spicepod,
             &self.spicepod_yaml,
             self.served_container_host(),
             self.spiced.extra_args(),
-        )
+        )?;
+        let yaml = yaml.into_owned();
+        self.served_entry = joined;
+        Ok(yaml)
     }
 
     /// The container host the spicepod is served with: none for a `spiced`
@@ -1558,6 +1568,7 @@ async fn create_instances(
                 spicepod_yaml,
                 spicepod,
                 container_host,
+                served_entry: None,
                 host_policy_binaries,
                 bridge,
                 namespaces,

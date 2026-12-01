@@ -25,7 +25,9 @@ use serde_json::Value;
 
 use crate::script::{HttpStep, Tier, Timing};
 
-use super::{Instance, Sources, max_wait, metric_value, namespace, one_line, settled};
+use super::{
+    Instance, Sources, container_host, max_wait, metric_value, namespace, one_line, settled,
+};
 
 /// Triggers a refresh and waits for it to finish. The endpoint only starts a
 /// refresh, so the outcome is read from the dataset's status: a new
@@ -311,12 +313,17 @@ fn adopt_spicepod(
                 .with_context(|| format!("the spicepod `spice` wrote is not YAML: {on_disk}"))?;
             // `spice` rewrote the spicepod `spiced` was served, which may let in
             // the host-network containers' name; the instance's own does not,
-            // so that a later patch can serve it without that name again.
-            let forgot = instance.served_container_host().is_some_and(|host| {
-                let mut served = instance.spicepod.clone();
-                host.allow(&mut served, instance.spiced.extra_args())
-                    .is_some_and(|joined| host.forget(&mut spicepod, joined))
-            });
+            // so that a later patch can serve it without that name again. Only
+            // an entry the file really carries is forgotten: a list the script
+            // or the command set itself stays as written.
+            let forgot = container_host::forget_written(
+                instance.served_container_host(),
+                instance.served_entry,
+                &mut spicepod,
+            );
+            // The file keeps the entry the command left in it until the next
+            // served write, so a later rewrite forgets it again.
+            instance.served_entry = instance.served_entry.filter(|_| forgot);
             instance.spicepod_yaml = if forgot {
                 yaml::to_string(&spicepod)?
             } else {
