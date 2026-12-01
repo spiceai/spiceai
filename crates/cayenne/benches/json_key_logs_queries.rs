@@ -26,10 +26,11 @@ limitations under the License.
 //!
 //! - `JSON_KEY_BENCH=queries` (the default): writes `JSON_KEY_ROWS` rows (default
 //!   4,194,304) in one append (`JSON_KEY_LOAD=overwrite`: one overwrite, which
-//!   encodes as a compaction does), uncompacted, then runs four queries
+//!   encodes as a compaction does), uncompacted, then runs five queries
 //!   `JSON_KEY_SAMPLES` times each (default 10,000), in a session with
 //!   `CayenneJsonKeyRewrite`: paths by status code, logs per pod, the 99th
-//!   percentile duration, and, reading no JSON column, the count of errors.
+//!   percentile duration, the 99th percentile duration of each service, and,
+//!   reading no JSON column, the count of errors.
 //!   Reports P99, P99.9, max and min of each query's wall time and process CPU
 //!   time (every thread) with the sample count (`JSON_KEY_ONLY` runs only the
 //!   queries whose names start with it), a hash of
@@ -621,7 +622,7 @@ async fn report_column_encodings(label: &str, what: &str, files: &[std::path::Pa
 /// The logs queries: name, the SQL timed, and SQL whose rows both builds must
 /// return identically (the timed SQL itself where its answer is exact). The
 /// last reads no JSON column.
-const QUERIES: [(&str, &str, &str); 4] = [
+const QUERIES: [(&str, &str, &str); 5] = [
     (
         "status by path",
         "SELECT json_get_str(attributes, 'url.path') AS path, \
@@ -644,6 +645,18 @@ const QUERIES: [(&str, &str, &str); 4] = [
          (ORDER BY json_get_int(attributes, 'duration_ms')) AS p99 FROM t",
         "SELECT count(d), sum(d), min(d), max(d) FROM \
          (SELECT json_get_int(attributes, 'duration_ms') AS d FROM t)",
+    ),
+    (
+        // Per group, the percentile's accumulator takes each batch's rows of
+        // the group as a slice.
+        "p99 duration by service",
+        "SELECT json_get_str(resource_attributes, 'service.name') AS service, \
+         approx_percentile_cont(0.99) WITHIN GROUP \
+         (ORDER BY json_get_int(attributes, 'duration_ms')) AS p99 \
+         FROM t GROUP BY 1 ORDER BY p99 DESC",
+        "SELECT service, count(d), sum(d), min(d), max(d) FROM \
+         (SELECT json_get_str(resource_attributes, 'service.name') AS service, \
+         json_get_int(attributes, 'duration_ms') AS d FROM t) GROUP BY 1",
     ),
     (
         "errors",
