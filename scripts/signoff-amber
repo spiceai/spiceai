@@ -56,8 +56,14 @@ readonly REMOTE="${SIGNOFF_REMOTE:-origin}"
 readonly STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/spiceai-signoff-amber"
 # The run records in the box, relative to the box user's home (the checkout is ~/spiceai-signoff).
 readonly BOX_STATE=".spiceai-signoff"
-# How often the log follow may reconnect before giving up (the run keeps going).
+# Reconnects in a row that bring no new output before the follow gives up (the
+# run keeps going). A reconnect that brings output resets the count, so a long
+# run is never cut off by it.
 readonly MAX_RECONNECTS=20
+# Amber closes an exec stream that has sent nothing for 120 s, and kills the
+# command with it. The follow writes a newline to stderr this often, which the
+# Mac discards, so a quiet build (one long crate) does not end the stream.
+readonly KEEPALIVE_SECONDS=30
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
@@ -264,7 +270,8 @@ last_id() {
 
 # Copy the box log to the local record from where the local copy ends, until
 # the runner exits. Reconnects when the stream drops; the run never depends on
-# this. Returns 0 once the runner has written its exit file.
+# this. Returns 0 once the runner has written its exit file, 1 when the runner
+# ended without one, 2 when the box stayed unreachable.
 follow() {
   local id="$1" box run_dir local_log pid offset attempt=0 waited=0 state
   box=$(meta "$id" box); run_dir=$(meta "$id" box_run_dir)
@@ -297,12 +304,20 @@ follow() {
       running*)
         pid="${state#running }"
         # tail --pid ends when the runner does; the stream may also drop first.
-        amber_human box exec "$box" --timeout $((TIMEOUT_MINUTES * 60)) -- \
-          tail -c "+$((offset + 1))" --pid="$pid" -F "${run_dir}/log" 2>/dev/null \
+        # The keepalive goes to stderr, which is discarded here, so the log
+        # stays a byte-for-byte copy of the box's.
+        amber_human box exec "$box" --timeout $((TIMEOUT_MINUTES * 60)) -- bash -c '
+            tail -c "+$1" --pid="$2" -F "$3" & t=$!
+            while kill -0 "$t" 2>/dev/null; do sleep "$4"; printf "\n" >&2; done
+            wait "$t"' _ "$((offset + 1))" "$pid" "${run_dir}/log" "$KEEPALIVE_SECONDS" 2>/dev/null \
           | tee -a "$local_log" || true
-        attempt=$((attempt + 1))
+        if (( $(wc -c <"$local_log" | tr -d ' ') > offset )); then
+          attempt=0
+        else
+          attempt=$((attempt + 1))
+        fi
         if (( attempt > MAX_RECONNECTS )); then
-          info "Lost the stream ${MAX_RECONNECTS} times; the run continues in the box."
+          info "Lost the stream ${MAX_RECONNECTS} times in a row with no new output; the run continues in the box."
           info "Follow it again with: scripts/signoff-amber attach ${id}"
           return 2
         fi ;;
