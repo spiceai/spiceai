@@ -79,6 +79,16 @@ mod flight_prepared_statements {
                         )?,
                     ),
                     ("SELECT 1 + $1 AS x", int_param()?),
+                    (
+                        "SELECT $1 AS x",
+                        create_param_batch(
+                            vec![("$1", arrow::datatypes::DataType::Date64, true)],
+                            vec![
+                                Arc::new(arrow::array::Date64Array::from(vec![1_768_498_200_000]))
+                                    as ArrayRef,
+                            ],
+                        )?,
+                    ),
                 ];
 
                 for (sql, params) in cases {
@@ -537,6 +547,62 @@ mod flight_prepared_statements {
         let results: Vec<RecordBatch> = stream.try_collect().await?;
 
         Ok(results)
+    }
+
+    /// A bound `Date64` parameter keeps its time of day: as a `DATE` it would be
+    /// truncated to midnight, which misses the same instant and equals midnight
+    /// of that day. A `Date64` at midnight still matches a `DATE` column.
+    #[tokio::test]
+    async fn test_date64_parameter_keeps_time_of_day() -> Result<(), anyhow::Error> {
+        let _tracing = init_tracing(Some("integration=debug,info"));
+
+        test_request_context()
+            .scope(async {
+                use arrow::array::Date64Array;
+                use arrow::datatypes::DataType;
+
+                let (channel, _df) = start_spice_test_app(None, None, None).await?;
+                let mut client = FlightSqlServiceClient::new(channel);
+
+                // 2026-01-15T17:30:00Z
+                let instant_ms = 1_768_498_200_000_i64;
+                let midnight_ms = 1_768_435_200_000_i64;
+                let date64 = |ms: i64| {
+                    create_param_batch(
+                        vec![("$1", DataType::Date64, false)],
+                        vec![Arc::new(Date64Array::from(vec![ms])) as ArrayRef],
+                    )
+                };
+                let cases = [
+                    (
+                        "WITH t(c) AS (SELECT arrow_cast(1768498200000, 'Date64')) \
+                         SELECT count(*) AS n FROM t WHERE c = $1",
+                        date64(instant_ms)?,
+                    ),
+                    (
+                        "WITH t(c) AS (SELECT arrow_cast(1768435200000, 'Date64')) \
+                         SELECT count(*) AS n FROM t WHERE c <> $1",
+                        date64(instant_ms)?,
+                    ),
+                    (
+                        "WITH t(c) AS (SELECT CAST('2026-01-15' AS DATE)) \
+                         SELECT count(*) AS n FROM t WHERE c = $1",
+                        date64(midnight_ms)?,
+                    ),
+                ];
+
+                for (sql, params) in cases {
+                    let results = execute_parameterized_query(&mut client, sql, params).await?;
+                    let n = results
+                        .first()
+                        .and_then(|batch| batch.column(0).as_any().downcast_ref::<Int64Array>())
+                        .map(|n| n.value(0));
+                    assert_eq!(n, Some(1), "{sql}");
+                }
+
+                Ok(())
+            })
+            .await
     }
 
     async fn execute_parameterized_query(

@@ -70,6 +70,11 @@ use telemetry::timing::TimedStream;
 /// Long-term fix: Update `DataFusion`'s optimizer to recognize that `CAST(Utf8 AS Utf8View)`
 /// is safe to push down. This would be the proper upstream fix, but until then we avoid
 /// the CAST for string types entirely.
+///
+/// `Date64` is also omitted. A CAST sets the type the parameter is compared in, and
+/// `DATE` is `Date32`, so a `Date64` would lose its time of day. Without the CAST,
+/// `DataFusion` takes the type from the column the parameter is compared with, or from
+/// the bound value.
 fn arrow_type_to_sql_type(dt: &arrow::datatypes::DataType) -> Option<&'static str> {
     use arrow::datatypes::DataType;
     match dt {
@@ -86,7 +91,7 @@ fn arrow_type_to_sql_type(dt: &arrow::datatypes::DataType) -> Option<&'static st
         // String types intentionally omitted - CASTs break filter pushdown optimization
         // DataType::Utf8 | DataType::LargeUtf8 => Some("VARCHAR"),
         DataType::Boolean => Some("BOOLEAN"),
-        DataType::Date32 | DataType::Date64 => Some("DATE"),
+        DataType::Date32 => Some("DATE"),
         DataType::Timestamp(_, _) => Some("TIMESTAMP"),
         _ => None,
     }
@@ -1969,13 +1974,15 @@ mod tests {
     /// Tests mixed parameter types - strings should NOT get CAST, others should.
     #[test]
     fn test_rewrite_sql_mixed_types() {
-        let sql = r"SELECT * FROM users WHERE name = $1 AND age > $2 AND score < $3";
+        let sql = r"SELECT * FROM users WHERE name = $1 AND age > $2 AND score < $3 AND born = $4 AND logged = $5";
 
-        // Mixed types: string (no CAST), int (CAST), float (CAST)
+        // Mixed types: string (no CAST), int (CAST), float (CAST), Date32 (CAST), Date64 (no CAST)
         let schema = Arc::new(Schema::new(vec![
             Field::new("$1", DataType::Utf8, true),
             Field::new("$2", DataType::Int32, true),
             Field::new("$3", DataType::Float64, true),
+            Field::new("$4", DataType::Date32, true),
+            Field::new("$5", DataType::Date64, true),
         ]));
 
         let rewritten = rewrite_sql_with_type_casts(sql, &schema);
@@ -2000,6 +2007,15 @@ mod tests {
         assert!(
             rewritten.contains("CAST($3 AS DOUBLE)"),
             "Float64 parameter $3 should be wrapped in CAST AS DOUBLE: {rewritten}"
+        );
+
+        assert!(
+            rewritten.contains("CAST($4 AS DATE)"),
+            "Date32 parameter $4 should be wrapped in CAST AS DATE: {rewritten}"
+        );
+        assert!(
+            !rewritten.contains("CAST($5 AS"),
+            "Date64 parameter $5 should NOT be wrapped in CAST: {rewritten}"
         );
     }
 
