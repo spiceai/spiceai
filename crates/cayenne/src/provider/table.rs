@@ -35161,10 +35161,15 @@ impl CayenneTableProvider {
     /// (projected) schema, the branch is returned unwrapped. Correctness still
     /// holds because the post-scan `FilterExec` then survives and filters it;
     /// only the redundant-filter optimization is skipped for that scan.
+    ///
+    /// The predicate is built with the querying session's `execution_props`, so
+    /// scalar functions in it read that session's config options when they run,
+    /// as they do in the post-scan `FilterExec`.
     fn wrap_memory_branch_with_scan_filters(
         &self,
         plan: Arc<dyn ExecutionPlan>,
         filters: &[Expr],
+        execution_props: &ExecutionProps,
     ) -> Arc<dyn ExecutionPlan> {
         if filters.is_empty() {
             return plan;
@@ -35174,7 +35179,6 @@ impl CayenneTableProvider {
         let Ok(df_schema) = DFSchema::try_from(arrow_schema.as_ref().clone()) else {
             return plan;
         };
-        let execution_props = ExecutionProps::new();
 
         let Some(predicate) = conjunction(filters.iter().cloned()) else {
             return plan;
@@ -35183,7 +35187,7 @@ impl CayenneTableProvider {
         match datafusion_physical_expr::create_physical_expr(
             &predicate,
             &df_schema,
-            &execution_props,
+            execution_props,
             &datafusion::logical_expr::physical_planning_context::PhysicalPlanningContext::default(
             ),
         )
@@ -49474,7 +49478,11 @@ impl CayenneTableProvider {
                 // does not support filter pushdown on its own). The user filters
                 // are evaluated by a real FilterExec, so every returned inline
                 // row matches the predicate — correct under active inline CDC.
-                Some(self.wrap_memory_branch_with_scan_filters(inline_exec, filters))
+                Some(self.wrap_memory_branch_with_scan_filters(
+                    inline_exec,
+                    filters,
+                    state.execution_props(),
+                ))
             }
         };
 
@@ -49498,7 +49506,13 @@ impl CayenneTableProvider {
                 memory_branch_partitions,
                 &read_schema,
             )?
-            .map(|mem_exec| self.wrap_memory_branch_with_scan_filters(mem_exec, filters));
+            .map(|mem_exec| {
+                self.wrap_memory_branch_with_scan_filters(
+                    mem_exec,
+                    filters,
+                    state.execution_props(),
+                )
+            });
         if lookup_index_explain.is_none() {
             lookup_index_explain = mem_index_resolution.map(|(_, explain)| explain);
         }
