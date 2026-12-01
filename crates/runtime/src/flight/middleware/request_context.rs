@@ -45,8 +45,13 @@ pub struct RequestContextLayer {
     app: Arc<RwLock<Option<Arc<App>>>>,
     df: Arc<DataFusion>,
     secrets: Arc<RwLock<secrets::Secrets>>,
-    job_executor: Option<Arc<JobExecutor>>,
+    job_executor: Option<JobExecutorHandle>,
 }
+
+/// Shared slot the scheduler fills with its [`JobExecutor`] once cluster
+/// startup finishes. The slot is read on every request, never copied at
+/// server build, because the Flight server starts before the slot is filled.
+pub type JobExecutorHandle = Arc<RwLock<Option<Arc<JobExecutor>>>>;
 
 impl RequestContextLayer {
     #[must_use]
@@ -63,9 +68,14 @@ impl RequestContextLayer {
         }
     }
 
-    /// Sets the job executor for async query operations (cluster mode only).
+    /// Sets the shared job executor slot for async query operations (cluster
+    /// scheduler only; pass `None` outside cluster mode).
+    ///
+    /// The slot is resolved per request so an executor installed after the
+    /// Flight server started is visible to every later request, as it is to
+    /// the HTTP `/v1/queries` handlers.
     #[must_use]
-    pub fn with_job_executor(mut self, executor: Option<Arc<JobExecutor>>) -> Self {
+    pub fn with_job_executor(mut self, executor: Option<JobExecutorHandle>) -> Self {
         self.job_executor = executor;
         self
     }
@@ -80,7 +90,7 @@ impl<S> Layer<S> for RequestContextLayer {
             app: Arc::clone(&self.app),
             df: Arc::clone(&self.df),
             secrets: Arc::clone(&self.secrets),
-            job_executor: self.job_executor.clone(),
+            job_executor: self.job_executor.as_ref().map(Arc::clone),
         }
     }
 }
@@ -91,7 +101,7 @@ pub struct RequestContextMiddleware<S> {
     app: Arc<RwLock<Option<Arc<App>>>>,
     df: Arc<DataFusion>,
     secrets: Arc<RwLock<secrets::Secrets>>,
-    job_executor: Option<Arc<JobExecutor>>,
+    job_executor: Option<JobExecutorHandle>,
 }
 
 impl<S, ReqBody, ResBody> Service<http::Request<ReqBody>> for RequestContextMiddleware<S>
@@ -117,7 +127,7 @@ where
         let app_lock = Arc::clone(&self.app);
         let df = Arc::clone(&self.df);
         let secrets = Arc::clone(&self.secrets);
-        let job_executor = self.job_executor.clone();
+        let job_executor = self.job_executor.as_ref().map(Arc::clone);
 
         Box::pin(async move {
             // Read the app the runtime is currently serving, so a spicepod
@@ -132,8 +142,15 @@ where
                 .with_extension(AppContextExtension::new(app))
                 .with_extension(SecretsContextExtension::new(secrets));
 
-            // Add job executor extension if available (cluster mode)
-            if let Some(executor) = job_executor {
+            // Add the job executor extension if the scheduler has installed one
+            // (cluster mode). Read per request: the slot is empty when the Flight
+            // server starts and is filled later by scheduler startup. The guard is
+            // released before any further `.await`.
+            let executor = match job_executor {
+                Some(slot) => slot.read().await.as_ref().map(Arc::clone),
+                None => None,
+            };
+            if let Some(executor) = executor {
                 builder = builder.with_extension(JobExecutorContextExtension::new(executor));
             }
 
@@ -435,5 +452,153 @@ mod tests {
             );
             assert_eq!(observed[1], http_context.cache_control(), "{configured:?}");
         }
+    }
+
+    /// Terminal service that invokes the four Flight async-query actions with a
+    /// body no handler can parse, and records the status code each returns. An
+    /// `Unavailable` code means the handler found no job executor in the
+    /// request context; `InvalidArgument` means it resolved one and went on to
+    /// reject the body.
+    #[derive(Clone)]
+    struct CallAsyncActions {
+        codes: Arc<Mutex<Vec<[tonic::Code; 4]>>>,
+    }
+
+    impl Service<http::Request<Body>> for CallAsyncActions {
+        type Response = http::Response<Body>;
+        type Error = std::convert::Infallible;
+        type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+
+        fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, _req: http::Request<Body>) -> Self::Future {
+            let codes = Arc::clone(&self.codes);
+            Box::pin(async move {
+                use crate::flight::async_actions::{
+                    handle_cancel_async_query, handle_get_async_query_result,
+                    handle_get_async_query_status, handle_submit_async_query,
+                };
+                let body = b"not json";
+                let observed = [
+                    handle_submit_async_query(body)
+                        .await
+                        .expect_err("body is invalid")
+                        .code(),
+                    handle_get_async_query_status(body)
+                        .await
+                        .expect_err("body is invalid")
+                        .code(),
+                    handle_get_async_query_result(body)
+                        .await
+                        .expect_err("body is invalid")
+                        .code(),
+                    handle_cancel_async_query(body)
+                        .await
+                        .expect_err("body is invalid")
+                        .code(),
+                ];
+                codes
+                    .lock()
+                    .expect("codes mutex is not poisoned")
+                    .push(observed);
+                Ok(http::Response::new(Body::empty()))
+            })
+        }
+    }
+
+    async fn async_actions_service(
+        job_executor: Option<JobExecutorHandle>,
+    ) -> (
+        RequestContextMiddleware<CallAsyncActions>,
+        Arc<Mutex<Vec<[tonic::Code; 4]>>>,
+    ) {
+        let df = Arc::new(
+            DataFusionBuilder::new(
+                RuntimeStatus::new(),
+                Arc::new(AcceleratorEngineRegistry::new()),
+                Handle::current(),
+            )
+            .build(),
+        );
+        let codes = Arc::new(Mutex::new(Vec::new()));
+        let service = RequestContextLayer::new(
+            Arc::new(RwLock::new(None)),
+            df,
+            Arc::new(RwLock::new(secrets::Secrets::new())),
+        )
+        .with_job_executor(job_executor)
+        .layer(CallAsyncActions {
+            codes: Arc::clone(&codes),
+        });
+        (service, codes)
+    }
+
+    async fn call_async_actions(service: &mut RequestContextMiddleware<CallAsyncActions>) {
+        let request = http::Request::builder()
+            .uri("/arrow.flight.protocol.FlightService/DoAction")
+            .body(Body::empty())
+            .expect("request builds");
+        service
+            .call(request)
+            .await
+            .expect("the middleware forwards to the async action caller");
+    }
+
+    fn test_job_executor() -> Arc<JobExecutor> {
+        let store: Arc<dyn object_store::ObjectStore> =
+            Arc::new(object_store::memory::InMemory::new());
+        let df = DataFusionBuilder::new(
+            RuntimeStatus::new(),
+            Arc::new(AcceleratorEngineRegistry::new()),
+            Handle::current(),
+        )
+        .build();
+        Arc::new(JobExecutor::new(
+            Arc::new(crate::jobs::JobStore::new(store, "", "test-node")),
+            Arc::new(df),
+        ))
+    }
+
+    /// The Flight server starts before the scheduler installs its job executor.
+    /// Requests that arrive once the scheduler is up must see the executor, as
+    /// HTTP `/v1/queries` does, rather than the empty slot the server started with.
+    #[tokio::test]
+    async fn flight_async_actions_see_job_executor_installed_after_server_start() {
+        let slot: JobExecutorHandle = Arc::new(RwLock::new(None));
+        let (mut service, codes) = async_actions_service(Some(Arc::clone(&slot))).await;
+
+        // Before the scheduler finishes starting: no executor yet.
+        call_async_actions(&mut service).await;
+
+        // Scheduler startup installs the executor into the shared slot.
+        *slot.write().await = Some(test_job_executor());
+
+        call_async_actions(&mut service).await;
+        call_async_actions(&mut service).await;
+
+        let codes = codes.lock().expect("codes mutex is not poisoned").clone();
+        assert_eq!(
+            codes,
+            vec![
+                [tonic::Code::Unavailable; 4],
+                [tonic::Code::InvalidArgument; 4],
+                [tonic::Code::InvalidArgument; 4],
+            ]
+        );
+    }
+
+    /// A runtime that is not a cluster scheduler has no job executor slot, so
+    /// every async action still reports that async queries are unavailable.
+    #[tokio::test]
+    async fn flight_async_actions_are_unavailable_without_a_job_executor() {
+        let (mut service, codes) = async_actions_service(None).await;
+
+        call_async_actions(&mut service).await;
+        call_async_actions(&mut service).await;
+
+        let codes = codes.lock().expect("codes mutex is not poisoned").clone();
+        assert_eq!(codes, vec![[tonic::Code::Unavailable; 4]; 2]);
     }
 }
