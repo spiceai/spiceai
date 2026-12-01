@@ -655,9 +655,14 @@ impl UnitLease {
             }
         };
         *self.holder.lock() = Some(self.identity().to_string());
-        if !self.take_member_leases().await? {
-            // Another instance writes a member under that dataset's own lease.
-            return Ok(OpenAs::Replica { holder: None });
+        if let Some((member, holder)) = self.take_member_leases().await? {
+            // The observed holder writes this member, not necessarily the
+            // other datasets whose consumer this instance groups with it.
+            return Ok(OpenAs::Replica {
+                holder: holder
+                    .filter(|_| prefix.as_ref() == member.as_str())
+                    .map(Arc::from),
+            });
         }
         Ok(OpenAs::Writer {
             generation,
@@ -676,12 +681,12 @@ impl UnitLease {
     }
 
     /// Create, renew or take over the own lease of the member log at
-    /// `prefix`. Returns whether this process holds it: `false` when another
-    /// instance does, which writes that dataset without sharing this unit's
-    /// consumer. Always `true` for a dataset's own unit, whose lease it is.
-    async fn take_member_lease(&self, prefix: &str) -> CatalogResult<bool> {
+    /// `prefix`. Returns `None` when this process holds it, or `Some` with
+    /// the other holder's identity when it must stand by. The identity is
+    /// unknown when the lease names none or conditional writes are unsupported.
+    async fn take_member_lease(&self, prefix: &str) -> CatalogResult<Option<Option<String>>> {
         if !self.shared {
-            return Ok(true);
+            return Ok(None);
         }
         let path = stored_prefix(prefix).join("leases").join("writer.json");
         let role = self
@@ -703,7 +708,11 @@ impl UnitLease {
                     self.subject()
                 ))
             })?;
-        Ok(matches!(role, Role::Holder { .. }))
+        Ok(match role {
+            Role::Holder { .. } => None,
+            Role::Standby { holder, .. } => Some(holder),
+            Role::Unsupported => Some(None),
+        })
     }
 
     /// Take the own lease of the member log at `prefix` alone, at a
@@ -791,11 +800,12 @@ impl UnitLease {
     /// Take the own lease of every member log opened, all or none. When
     /// another instance holds any of them, this process takes none and
     /// releases those it holds, so that instance can write every dataset it
-    /// writes on its own rather than wait for this one. Returns whether this
-    /// process holds all of them.
-    async fn take_member_leases(&self) -> CatalogResult<bool> {
+    /// writes on its own rather than wait for this one. Returns `None` when
+    /// this process holds them all, or the blocking member's prefix and the
+    /// holder its lease names (when known).
+    async fn take_member_leases(&self) -> CatalogResult<Option<(String, Option<String>)>> {
         if !self.shared {
-            return Ok(true);
+            return Ok(None);
         }
         let prefixes: Vec<String> = self.prefixes.lock().iter().cloned().collect();
         // Read every lease before taking any, so an instance writing one of
@@ -812,19 +822,19 @@ impl UnitLease {
                         self.subject()
                     ))
                 })?;
-            if elsewhere.is_some() {
+            if let Some(holder) = elsewhere {
                 self.release_member_leases(None).await;
-                return Ok(false);
+                return Ok(Some((prefix.clone(), holder)));
             }
         }
         for prefix in &prefixes {
-            if !self.take_member_lease(prefix).await? {
+            if let Some(holder) = self.take_member_lease(prefix).await? {
                 // Taken by another instance since the read.
                 self.release_member_leases(None).await;
-                return Ok(false);
+                return Ok(Some((prefix.clone(), holder)));
             }
         }
-        Ok(true)
+        Ok(None)
     }
 
     /// Release, or hand to `to`, every member's own lease this process wrote.
@@ -1054,7 +1064,7 @@ impl UnitLease {
             } => {
                 *self.holder.lock() = Some(self.identity().to_string());
                 match self.take_member_leases().await {
-                    Ok(true) => {
+                    Ok(None) => {
                         if self.member_held_elsewhere.swap(false, Ordering::AcqRel) {
                             tracing::info!(
                                 "{} now holds the writer lease of each of its datasets, so this instance takes them over",
@@ -1062,14 +1072,18 @@ impl UnitLease {
                             );
                         }
                     }
-                    Ok(false) => {
+                    Ok(Some((prefix, holder))) => {
                         // Another instance writes a member under that
                         // dataset's own lease: it does not share this unit's
                         // consumer. This instance writes none of the unit
                         // until that lease is released or lapses.
                         self.close_writes();
                         for member in self.members() {
-                            member.step_down(None).await;
+                            let observed =
+                                member.inner.take().await.reader.prefix.as_ref() == prefix;
+                            member
+                                .step_down(holder.as_deref().filter(|_| observed))
+                                .await;
                         }
                         held.generation = generation;
                         drop(held);
@@ -1091,9 +1105,8 @@ impl UnitLease {
                     // Every member is written here: name this instance their
                     // writer again, in case a decline that was taken back
                     // before it handed anything over stopped naming it.
-                    let own: Arc<str> = Arc::from(self.identity());
                     for member in self.members() {
-                        member.name_writer(Some(Arc::clone(&own)));
+                        member.name_unit_writer();
                     }
                     // A unit that still lacks members keeps its writes closed,
                     // and still answers handoff requests.
@@ -1193,7 +1206,7 @@ impl UnitLease {
 
     /// Whether a member's copy was refused this instance
     /// ([`Domain::decline_lease`]): it then writes no member of the unit.
-    fn declined(&self) -> bool {
+    pub(super) fn declined(&self) -> bool {
         self.members().iter().any(|member| member.declined())
     }
 
@@ -1535,6 +1548,111 @@ mod tests {
                     .expect("the only writer commits");
                 let _ = (own, shared);
             }
+        }
+
+        /// A renewal paused after its decline check cannot restore this
+        /// instance's writer identity, either while renewing existing members
+        /// or taking their heads over.
+        #[tokio::test]
+        async fn a_decline_during_unit_takeover_never_restores_its_writer_name() {
+            use object_store_sim::{
+                Op,
+                fault::{Fault, FaultStore},
+            };
+
+            let mut observed = Vec::new();
+            for take_over in [false, true] {
+                let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+                let requests = Arc::new(FaultStore::new(objects));
+                let store: Arc<dyn ObjectStore> = Arc::clone(&requests) as Arc<dyn ObjectStore>;
+                let units = units(
+                    &store,
+                    "w",
+                    WriteUnits::default().with_consumer("s", &["a"]),
+                );
+                let a = open(&store, &units, "w", "a", true).await;
+                let writer = a
+                    .writer_identity()
+                    .expect("a leased log reports its writer");
+                assert_eq!(writer.borrow().as_deref(), Some("w"));
+                if take_over {
+                    a.step_down(None).await;
+                    assert_eq!(a.writer_generation().await, None);
+                }
+                requests.arm(
+                    Op::Cas,
+                    |path| path.as_ref() == "a/leases/writer.json",
+                    Fault::Hold,
+                );
+                let renewal = keep(&a);
+                tokio::pin!(renewal);
+                let held = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    tokio::select! {
+                        biased;
+                        () = &mut renewal => panic!("renewal did not reach the member lease"),
+                        held = requests.wait_held(None) => held,
+                    }
+                })
+                .await
+                .expect("renewal reaches the member lease");
+                a.decline_lease().await;
+                assert_eq!(writer.borrow().as_deref(), None);
+                requests
+                    .deliver(held)
+                    .await
+                    .expect("the member lease renewal lands");
+                requests
+                    .respond(held)
+                    .expect("the renewal receives its answer");
+                // Poll without yielding to the queued decline cleanup: the
+                // renewal itself must leave the writer identity cleared.
+                assert!(futures::poll!(&mut renewal).is_ready(), "renewal completes");
+                observed.push((take_over, writer.borrow().clone()));
+            }
+            assert_eq!(observed, vec![(false, None), (true, None)]);
+        }
+
+        /// A shared consumer standing by for a dataset's own writer reports
+        /// that writer on opening and after repeated renewals.
+        #[tokio::test]
+        async fn mixed_grouping_preserves_the_member_writer_identity() {
+            let mut observed = Vec::new();
+            for renewals in [0, 4] {
+                let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+                let own = units(&store, "own", WriteUnits::default());
+                let shared = units(
+                    &store,
+                    "shared",
+                    WriteUnits::default().with_consumer("s", &["a", "b"]),
+                );
+                let a = open(&store, &own, "own", "a", true).await;
+                let b = open(&store, &shared, "shared", "a", false).await;
+                let other = open(&store, &shared, "shared", "b", true).await;
+                for _ in 0..renewals {
+                    keep(&a).await;
+                    keep(&b).await;
+                }
+                assert_eq!(
+                    (a.data_writes.allows(), b.data_writes.allows()),
+                    (true, false),
+                );
+                observed.push((
+                    renewals,
+                    b.writer_identity().expect("leased log").borrow().clone(),
+                    other
+                        .writer_identity()
+                        .expect("leased log")
+                        .borrow()
+                        .clone(),
+                ));
+            }
+            assert_eq!(
+                observed,
+                vec![
+                    (0, Some(Arc::from("own")), None),
+                    (4, Some(Arc::from("own")), None)
+                ],
+            );
         }
 
         /// An instance that writes one dataset of a shared consumer on its own

@@ -70,9 +70,7 @@ impl Domain {
         let was_writer = matches!(inner.head, Head::Writer(_)) && inner.stop.is_none();
         self.data_writes.set(false);
         inner.become_writer(Some(generation)).await?;
-        if let Some(unit) = &self.unit {
-            self.name_writer(Some(Arc::from(unit.identity())));
-        }
+        self.name_unit_writer();
         Ok(!was_writer)
     }
 
@@ -82,6 +80,24 @@ impl Domain {
         self.writer.send_if_modified(|current| {
             let changed = *current != writer;
             *current = writer;
+            changed
+        });
+    }
+
+    /// Name this instance for a unit renewal or takeover only while the unit
+    /// is accepted here. The check shares the watch value's lock with decline's
+    /// removal of this identity, so a renewal cannot restore it after decline.
+    pub(super) fn name_unit_writer(&self) {
+        let Some(unit) = &self.unit else {
+            return;
+        };
+        self.writer.send_if_modified(|current| {
+            if unit.declined() {
+                return false;
+            }
+            let own = Some(Arc::from(unit.identity()));
+            let changed = *current != own;
+            *current = own;
             changed
         });
     }
@@ -228,6 +244,9 @@ impl Domain {
             unit.end_alone(self, &prefix).await;
             return Err(error);
         }
+        // This operation writes this member alone even while another member
+        // keeps the shared unit declined.
+        self.name_writer(Some(Arc::from(unit.identity())));
         Ok(true)
     }
 
