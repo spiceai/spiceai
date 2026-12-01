@@ -5,7 +5,9 @@ description: >
   PostgreSQL CDC into Cayenne from a declaratively partitioned table: the
   dataset names the parent and follows inserts, updates and deletes made in
   its partitions, a row moving between partitions, and a partition attached
-  later.
+  later, including a row whose key and partition change together. Each row is
+  held once, as at the source, also after a restart and after spiced is
+  killed.
 sources:
   src: { kind: postgres }
 # The spicepod as written, the same with the prototype object-native Cayenne
@@ -57,6 +59,28 @@ steps:
   - source-exec: { src: "CREATE TABLE m_ap PARTITION OF m FOR VALUES IN ('ap'); INSERT INTO m VALUES ('ap', 5000, 5)" }
   - query: SELECT * FROM m
     eventually: 30s
+  # The partition column changes with the rest of the key: a new key in
+  # another partition.
+  - source-exec: { src: "UPDATE m SET region = 'eu', id = 3003 WHERE id = 3" }
+  - query: SELECT * FROM m
+    eventually: 30s
+  - query: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM m
+
+  # The same rows after a restart, after spiced is killed, and for moves
+  # captured after the kill.
+  - restart: {}
+  - query: SELECT * FROM m
+    eventually: 30s
+  - query: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM m
+  - kill-spiced: {}
+  - start: {}
+  - query: SELECT * FROM m
+    eventually: 30s
+  - query: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM m
+  - source-exec: { src: "UPDATE m SET region = 'us' WHERE id = 4" }
+  - query: SELECT * FROM m
+    eventually: 30s
+  - query: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM m
 
   # Object-native partitions: killed, and its directory lost, the instance
   # opens the dataset from the location and resumes change capture from the
