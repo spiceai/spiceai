@@ -34,7 +34,7 @@ use datafusion::{
     prelude::SessionContext,
 };
 use datafusion_datasource::{memory::MemorySourceConfig, source::DataSourceExec};
-use runtime_datafusion::{SPICE_DEFAULT_CATALOG, SPICE_RUNTIME_SCHEMA};
+use runtime_datafusion::SPICE_RUNTIME_SCHEMA;
 
 /// Table names in the `spice.runtime` schema.
 pub const UDFS_TABLE: &str = "udfs";
@@ -268,6 +268,30 @@ impl TableProvider for BuildInfoTable {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn udfs_table_schema_has_expected_columns() {
+        let table = UdfsTable::new();
+        let names = table
+            .schema()
+            .fields()
+            .iter()
+            .map(|f| f.name().as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(names, vec!["name", "input_types"]);
+    }
+
+    #[test]
+    fn udtfs_table_schema_has_expected_columns() {
+        let table = UdtfsTable::new();
+        let names = table
+            .schema()
+            .fields()
+            .iter()
+            .map(|f| f.name().as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(names, vec!["name"]);
+    }
 
     #[test]
     fn build_info_table_schema_has_expected_columns() {
