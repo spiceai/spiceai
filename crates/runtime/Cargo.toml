@@ -53,6 +53,8 @@ chunking = { path = "../chunking" }
 clap.workspace = true
 csv = "1.3.0"
 dashmap = "6.1.0"
+duckdb = { workspace = true }
+rusqlite = { workspace = true }
 data-accelerator-api = { path = "../data-accelerator-api" }
 data-connector-api = { path = "../data-connector-api" }
 data-http-rate-control = { path = "../data-http-rate-control" }

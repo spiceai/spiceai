@@ -23,4 +23,21 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         println!("cargo:rustc-link-arg=-Wl,-exported_symbol,__mh_execute_header");
     }
+
+    // The VCS SHA this runtime was built from, reported by `spice.runtime.build`.
+    // `spiced`'s own build script sets the same variables for the binary, but the
+    // runtime is a library and is not built with those set.
+    let sha = git(&["rev-parse", "HEAD"]).unwrap_or_else(|| "unknown".to_string());
+    println!("cargo:rustc-env=GIT_COMMIT_SHA={sha}");
+}
+
+/// Output of `git` with these arguments, or `None` outside a git checkout.
+fn git(args: &[&str]) -> Option<String> {
+    std::process::Command::new("git")
+        .args(args)
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
+        .filter(|out| !out.is_empty())
 }

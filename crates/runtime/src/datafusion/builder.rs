@@ -1303,6 +1303,8 @@ impl DataFusionBuilder {
         }
         ctx.register_catalog(SPICE_DEFAULT_CATALOG, Arc::new(catalog));
 
+        crate::metadata_tables::register_metadata_tables(&ctx);
+
         // Enable URL-based table resolution (e.g., SELECT * FROM 's3://bucket/data.parquet')
         // This is opt-in via `runtime.params.url_tables=enabled`
         let mut url_tables = None;

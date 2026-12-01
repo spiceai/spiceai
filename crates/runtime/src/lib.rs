@@ -128,6 +128,7 @@ mod init;
 #[doc(hidden)]
 pub use init::snapshot_source::SnapshotRestoreHold;
 pub mod internal_table;
+mod metadata_tables;
 pub mod jobs;
 mod management;
 mod metrics_server;
