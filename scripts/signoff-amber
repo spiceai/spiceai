@@ -173,8 +173,10 @@ run() {
   # releases it without cleanup.
   exec 9>>"$state/lease"
   if ! flock -n 9; then
-    echo "Waiting for the sign-off lease, held by: $(cat "$state/lease.holder" 2>/dev/null || echo unknown)"
-    [[ "${SIGNOFF_AMBER_NO_WAIT:-}" != "1" ]] || { echo "✗ the box is busy (--no-wait)"; return 75; }
+    local holder
+    holder=$(cat "$state/lease.holder" 2>/dev/null || echo unknown)
+    [[ "${SIGNOFF_AMBER_NO_WAIT:-}" != "1" ]] || { echo "✗ the box is busy (--no-wait), held by: ${holder}"; return 75; }
+    echo "Waiting for the sign-off lease, held by: ${holder}"
     flock 9
   fi
   printf 'run %s: %s @ %s since %s\n' "$id" "$branch" "${sha:0:12}" "$(date -u +%FT%TZ)" >"$state/lease.holder"
@@ -203,14 +205,26 @@ run() {
     args+=(--verdict-file "$run_dir/verdict")
   fi
   local start=$SECONDS rc
-  scripts/signoff "${args[@]}"
-  rc=$?
+  # verify.out is complete once this pipeline returns, unlike the outer log.
+  scripts/signoff "${args[@]}" 2>&1 | tee "$run_dir/verify.out"
+  rc=${PIPESTATUS[0]}
   if (( ! has_verdict_file )); then
     # A branch based before `verify --verdict-file` existed: take the verdict
     # from the exit status. Anything but a clean pass or a signal is a failure,
     # which is the safe direction to be wrong in.
-    local elapsed=$(( SECONDS - start )) verdict=failure desc=""
-    if (( rc == 0 )); then verdict=success desc="lint+test passed"
+    local elapsed=$(( SECONDS - start )) verdict=failure desc="" line
+    if (( rc == 0 )); then
+      # The summary is the script's own ("no Rust changes (lint/test skipped)"
+      # is not "lint+test passed"). No such line, no success.
+      line=$(grep -E "^✓ Verified ${sha:0:12} — .* in [0-9]+s \(no status posted\)$" "$run_dir/verify.out" | tail -n 1)
+      if [[ -n "$line" ]]; then
+        verdict=success
+        desc="${line#*— }"; desc="${desc% in *}"
+        elapsed="${line##* in }"; elapsed="${elapsed%%s *}"
+      else
+        verdict=incomplete
+        echo "✗ verify exited 0 but printed no verdict line for ${sha:0:12} — not attesting"
+      fi
     elif (( rc >= 128 )); then verdict=incomplete
     else desc="Sign-off checks failed after ${elapsed}s (triggered by ${SIGNOFF_ACTOR:-unknown})"; fi
     printf 'sha=%s\nverdict=%s\nelapsed=%s\ndescription=%s\nmessage=\n' \
