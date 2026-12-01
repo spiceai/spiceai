@@ -1800,6 +1800,16 @@ mod tests {
             /// Send this many content bytes, then wait for
             /// [`DriveMockLog::resume`] before sending the rest.
             pause_after: Option<usize>,
+            /// Answer every content request with this reply instead.
+            reply: Option<MockReply>,
+        }
+
+        /// A fixed content response: status line, optional `Content-Range`,
+        /// and the first `body_len` bytes of the content.
+        struct MockReply {
+            status: &'static str,
+            content_range: Option<&'static str>,
+            body_len: usize,
         }
 
         #[derive(Default)]
@@ -1921,6 +1931,15 @@ mod tests {
                                     "200 OK",
                                     "Content-Type: application/json\r\n".to_string(),
                                     item.item_json.as_bytes(),
+                                )
+                            } else if let Some(reply) = &item.reply {
+                                (
+                                    reply.status,
+                                    reply
+                                        .content_range
+                                        .map(|v| format!("Content-Range: {v}\r\n"))
+                                        .unwrap_or_default(),
+                                    &item.content[..reply.body_len],
                                 )
                             } else if let Some(spec) =
                                 header_value(&head, "range").filter(|_| item.honour_range)
@@ -2243,6 +2262,7 @@ mod tests {
                     honour_range: true,
                     declare_length: true,
                     pause_after: None,
+                    reply: None,
                 })
                 .await;
                 let result = mock_store(&url)
@@ -2288,6 +2308,7 @@ mod tests {
                     honour_range: false,
                     declare_length: true,
                     pause_after: None,
+                    reply: None,
                 })
                 .await;
                 let store = mock_store(&url);
@@ -2326,6 +2347,7 @@ mod tests {
                     honour_range: true,
                     declare_length: true,
                     pause_after: Some(1024),
+                    reply: None,
                 })
                 .await;
                 let store = mock_store(&url);
@@ -2376,6 +2398,7 @@ mod tests {
                     honour_range: true,
                     declare_length: false,
                     pause_after: None,
+                    reply: None,
                 })
                 .await;
                 let result = mock_store(&url)
@@ -2398,6 +2421,7 @@ mod tests {
                     honour_range: true,
                     declare_length: true,
                     pause_after: None,
+                    reply: None,
                 })
                 .await;
                 let result = mock_store(&url)
@@ -2413,6 +2437,66 @@ mod tests {
                 assert_eq!(bytes.as_ref(), b"");
                 let requests = log.content_requests();
                 assert_eq!(header_value(&requests[0], "range"), Some("bytes=100-"));
+            });
+        }
+
+        #[test]
+        fn invalid_range_responses_fail() {
+            run_async(async {
+                for (range, status, content_range, expected) in [
+                    (
+                        GetRange::Bounded(0..8),
+                        "206 Partial Content",
+                        None,
+                        "invalid Content-Range",
+                    ),
+                    (
+                        GetRange::Bounded(0..8),
+                        "206 Partial Content",
+                        Some("bytes 0-x/64"),
+                        "invalid Content-Range: Some(\"bytes 0-x/64\")",
+                    ),
+                    (
+                        GetRange::Bounded(16..24),
+                        "206 Partial Content",
+                        Some("bytes 0-7/64"),
+                        "not the requested 16..24",
+                    ),
+                    (
+                        GetRange::Bounded(0..8),
+                        "206 Partial Content",
+                        Some("bytes 4-11/64"),
+                        "not the requested 0..8",
+                    ),
+                    (
+                        GetRange::Bounded(0..8),
+                        "416 Range Not Satisfiable",
+                        Some("bytes */64"),
+                        "HTTP 416",
+                    ),
+                ] {
+                    let (url, _log) = start_drive_mock(MockDriveItem {
+                        item_json: item_json(Some(64)),
+                        content: pattern(64),
+                        honour_range: true,
+                        declare_length: true,
+                        pause_after: None,
+                        reply: Some(MockReply {
+                            status,
+                            content_range,
+                            body_len: 8,
+                        }),
+                    })
+                    .await;
+                    let err = mock_store(&url)
+                        .get_opts(&Path::from("Documents/data.bin"), ranged(range.clone()))
+                        .await
+                        .expect_err("an invalid range response should fail");
+                    assert!(
+                        err.to_string().contains(expected),
+                        "{range} answered {status} {content_range:?}: {err}"
+                    );
+                }
             });
         }
 
@@ -2451,6 +2535,7 @@ mod tests {
                     honour_range: true,
                     declare_length: true,
                     pause_after: None,
+                    reply: None,
                 })
                 .await;
                 let ctx = SessionContext::new();
