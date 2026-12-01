@@ -34,32 +34,19 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow, bail};
 use arrow::array::RecordBatch;
 use flight_client::FlightClient;
-use serde_json::Value;
 
 use crate::compare;
+use crate::compare::Expected;
 use crate::script::{Expect, LoadEnd, LoadStep, Script, Step, Tier};
-use crate::source::TextResult;
 use crate::spiced::{FlightTarget, answer_with_schema};
 
+use super::timing::{needed_for, percentile};
 use super::{Instance, Sources, applies, namespace, note_broken, one_line, when_matches};
 
 /// How long a client waits after an error before its next query, as a
 /// retrying application would. Without it a client of a `spiced` that fails
 /// fast spins, and its errors crowd out the answers being measured.
 const RETRY_PAUSE: Duration = Duration::from_millis(100);
-
-/// Answers needed beyond a percentile for it to be reported: P99 needs
-/// 1,000 answers, P99.9 10,000.
-const BEYOND_PERCENTILE: usize = 10;
-
-/// What a query's answers are compared with, before it is typed.
-enum Expected {
-    /// The oracle's text answer.
-    Oracle(TextResult),
-    Rows(Vec<Vec<Value>>),
-    /// An earlier answer of the same instance (`same-as`).
-    SameAs(Vec<RecordBatch>),
-}
 
 /// One query of a running load.
 struct Query {
@@ -75,15 +62,9 @@ impl Query {
     /// `None` when `actual` is the expected answer, else what differs.
     fn mismatch(&self, label: &str, actual: &[RecordBatch]) -> Option<String> {
         let schema = actual.first().map(RecordBatch::schema)?;
-        let typed = self.typed.get_or_init(|| {
-            match &self.expected {
-                Expected::Oracle(text) => compare::type_oracle(text, &schema),
-                Expected::Rows(rows) => compare::literal_rows(rows, &schema),
-                Expected::SameAs(batches) => arrow::compute::concat_batches(&schema, batches)
-                    .context("the answer's schema changed since the earlier query"),
-            }
-            .map_err(|e| format!("{e:#}"))
-        });
+        let typed = self
+            .typed
+            .get_or_init(|| self.expected.typed(&schema).map_err(|e| format!("{e:#}")));
         let expected = match typed {
             Ok(expected) => expected,
             Err(e) => return Some(e.clone()),
@@ -213,8 +194,14 @@ pub(super) async fn run_load(
             typed: OnceLock::new(),
         });
     }
+    // Every client connects before the load starts, so no sample and no part
+    // of the load's time is connecting.
+    let target = instance.spiced_on(tier).flight_target();
+    let connections = futures::future::try_join_all((0..load.clients).map(|_| target.connect()))
+        .await
+        .context("a load client could not connect before the load started")?;
     let shared = Arc::new(Shared {
-        target: instance.spiced_on(tier).flight_target(),
+        target,
         queries: queries.into(),
         label: instance.label.clone(),
         start: Instant::now(),
@@ -226,8 +213,9 @@ pub(super) async fn run_load(
         issued: AtomicU64::new(0),
         halt: AtomicBool::new(false),
     });
-    let clients: Vec<_> = (0..load.clients)
-        .map(|_| tokio::spawn(client(Arc::clone(&shared))))
+    let clients: Vec<_> = connections
+        .into_iter()
+        .map(|connection| tokio::spawn(client(Arc::clone(&shared), connection)))
         .collect();
 
     // The faults run on the instance as the steps around the load see it,
@@ -267,12 +255,71 @@ pub(super) async fn run_load(
     for handle in clients {
         samples.extend(handle.await.context("a load client panicked")?);
     }
+    // The load's window: from its start, with every client connected, until
+    // its last answer, the queries in flight at the end included. Its rate
+    // is over this window.
     let ran = shared.start.elapsed();
     if let Some(error) = fault_error {
         return Err(error);
     }
     let sqls: Vec<&str> = shared.queries.iter().map(|q| q.sql.as_str()).collect();
-    judge(load, &sqls, &samples, &faults, ran)
+    let names: Vec<String> = load
+        .queries
+        .iter()
+        .enumerate()
+        .map(|(i, q)| q.name.clone().unwrap_or_else(|| format!("#{}", i + 1)))
+        .collect();
+    let all: Vec<Duration> = samples
+        .iter()
+        .filter(|s| s.outcome == Outcome::Right)
+        .map(|s| s.took)
+        .collect();
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "a count of answers is far below 2^52"
+    )]
+    let per_second = all.len() as f64 / ran.as_secs_f64().max(f64::EPSILON);
+    let by_query = per_query(&names, &samples);
+    let breakdown = per_query_lines(&by_query);
+    // The right answers' latencies, the ones its percentiles are over. Faults
+    // are lifecycle steps (`FAULT_ACTIONS`), none of which keeps samples, so
+    // nothing of theirs is replaced here.
+    instance.samples = Some(super::Samples {
+        all,
+        by_query,
+        per_second: Some(per_second),
+        paced_every: None,
+    });
+    let shown = judge(load, &sqls, &samples, &faults, ran)?;
+    Ok(breakdown
+        .iter()
+        .fold(shown, |out, line| format!("{out}\n        {line}")))
+}
+
+/// Each query's right-answer latencies, by name, in the load's query order.
+fn per_query(names: &[String], samples: &[Sample]) -> Vec<(String, Vec<Duration>)> {
+    let mut by_query: Vec<(String, Vec<Duration>)> =
+        names.iter().map(|n| (n.clone(), Vec::new())).collect();
+    for s in samples.iter().filter(|s| s.outcome == Outcome::Right) {
+        if let Some((_, latencies)) = by_query.get_mut(s.query) {
+            latencies.push(s.took);
+        }
+    }
+    by_query
+}
+
+/// One line per query of a load of several: its answers and latency, under
+/// the same percentile rule as the load's.
+fn per_query_lines(by_query: &[(String, Vec<Duration>)]) -> Vec<String> {
+    if by_query.len() < 2 {
+        return Vec::new();
+    }
+    by_query
+        .iter()
+        .map(|(name, latencies)| {
+            format!("{name}: {}", super::timing::summary(latencies, "answers"))
+        })
+        .collect()
 }
 
 /// Whether a fault runs on this instance: its `only`/`except`, `when` and
@@ -288,14 +335,15 @@ fn fault_applies(step: &Step, instance: &Instance) -> bool {
         && step.cluster.is_none_or(|c| c == clustered)
 }
 
-/// One client: queries until the load ends, on a connection of its own. The
+/// One client: queries until the load ends, on the connection it was given
+/// (opened before the load started). The
 /// connection is kept across errors, as an application's would be: its
 /// channel connects again by itself after the server goes away, while
 /// opening a new one per error would run the host out of ports under a
 /// long outage.
-async fn client(shared: Arc<Shared>) -> Vec<Sample> {
+async fn client(shared: Arc<Shared>, connection: FlightClient) -> Vec<Sample> {
     let mut samples = Vec::new();
-    let mut connection: Option<FlightClient> = None;
+    let mut connection = Some(connection);
     let mut reported_wrong = false;
     let count = u64::try_from(shared.queries.len()).unwrap_or(u64::MAX);
     while !shared.halt.load(Ordering::Relaxed) {
@@ -350,27 +398,8 @@ async fn client(shared: Arc<Shared>) -> Vec<Sample> {
     samples
 }
 
-/// The latency below which `per_mille`/1000 of `sorted` fall (nearest rank),
-/// when there are at least [`BEYOND_PERCENTILE`] samples beyond it.
-fn percentile(sorted: &[Duration], per_mille: usize) -> Option<Duration> {
-    let beyond = sorted.len() * (1000 - per_mille) / 1000;
-    if beyond < BEYOND_PERCENTILE {
-        return None;
-    }
-    let rank = (sorted.len() * per_mille).div_ceil(1000);
-    sorted.get(rank.saturating_sub(1)).copied()
-}
-
-/// The answers a percentile needs.
-fn needed_for(per_mille: usize) -> usize {
-    BEYOND_PERCENTILE * 1000 / (1000 - per_mille)
-}
-
 fn shown(latency: Option<Duration>, per_mille: usize) -> String {
-    match latency {
-        Some(d) => format!("{:.1}ms", d.as_secs_f64() * 1000.0),
-        None => format!("n/a (needs {} answers)", needed_for(per_mille)),
-    }
+    super::timing::shown(latency, per_mille, "answers")
 }
 
 /// Judges a finished load: every answer right, every error within a fault's
@@ -606,18 +635,34 @@ mod tests {
     }
 
     #[test]
-    fn percentiles_need_ten_samples_beyond_them() {
-        let sorted: Vec<Duration> = (1..=1000).map(Duration::from_millis).collect();
-        assert_eq!(percentile(&sorted, 990), Some(Duration::from_millis(990)));
-        assert_eq!(percentile(&sorted, 999), None, "1 sample beyond p99.9");
+    fn each_query_gets_its_own_percentiles_from_its_right_answers_only() {
+        let names = vec!["q1".to_string(), "q2".to_string(), "#3".to_string()];
+        // q1: 1,000 right answers of 1..=1000 ms, plus a wrong and a failed
+        // one that must not count; q2: 10 right answers; #3: none.
+        let mut samples: Vec<Sample> = (1..=1000)
+            .map(|ms| sample(0, ms, ms, Outcome::Right))
+            .collect();
+        samples.push(sample(0, 0, 5000, Outcome::Wrong("x".into())));
+        samples.push(sample(0, 0, 6000, Outcome::Failed("y".into())));
+        samples.extend((1..=10).map(|ms| sample(1, ms, ms * 3, Outcome::Right)));
+        let by_query = per_query(&names, &samples);
         assert_eq!(
-            percentile(&sorted[..999], 990),
-            None,
-            "9 samples beyond p99"
+            by_query
+                .iter()
+                .map(|(n, l)| (n.as_str(), l.len()))
+                .collect::<Vec<_>>(),
+            [("q1", 1000), ("q2", 10), ("#3", 0)]
         );
-        let many: Vec<Duration> = (1..=10_000).map(Duration::from_millis).collect();
-        assert_eq!(percentile(&many, 999), Some(Duration::from_millis(9990)));
-        assert_eq!((needed_for(990), needed_for(999)), (1000, 10_000));
+        assert_eq!(
+            per_query_lines(&by_query),
+            [
+                "q1: 1000 answers: p99 990.0ms, p99.9 n/a (needs 10000 answers), max 1000.0ms",
+                "q2: 10 answers: p99 n/a (needs 1000 answers), p99.9 n/a (needs 10000 answers), max 30.0ms",
+                "#3: 0 answers: p99 n/a (needs 1000 answers), p99.9 n/a (needs 10000 answers), max n/a",
+            ]
+        );
+        // A load of one query has no breakdown: its own line says it all.
+        assert_eq!(per_query_lines(&by_query[..1]), Vec::<String>::new());
     }
 
     #[test]

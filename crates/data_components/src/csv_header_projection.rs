@@ -24,7 +24,7 @@ limitations under the License.
 //! column is `NULL` instead of another field's values.
 
 use std::fmt::{self, Formatter};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use arrow::array::{ArrayRef, RecordBatch, RecordBatchOptions, new_null_array};
 use arrow::compute::cast;
@@ -55,14 +55,24 @@ use futures::stream::BoxStream;
 use futures::{StreamExt, stream};
 use object_store::path::Path as ObjectStorePath;
 use object_store::{
-    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
-    ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutResult,
+    CopyOptions, GetOptions, GetResult, GetResultPayload, ListResult, MultipartUpload, ObjectMeta,
+    ObjectStore, ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutResult,
 };
 
 /// Initial object prefix read when parsing the header. The probe grows from
-/// byte 0 until a quote-aware header record is available, or the whole object
-/// has been read.
+/// byte 0 until a quote-aware header record is available, the decoded prefix
+/// reaches [`MAX_HEADER_BYTES`], or the whole object has been read.
 const HEADER_PROBE_BYTES: u64 = 64 * 1024;
+
+/// A header record must end within this many decoded bytes from the start of
+/// its file, so a header of `MAX_HEADER_BYTES` bytes or more fails the read.
+const MAX_HEADER_BYTES: usize = 1024 * 1024;
+
+/// Raw bytes of one `GET` that schema inference probes for the header. Any
+/// supported compression decodes a [`MAX_HEADER_BYTES`] header from fewer (a
+/// bzip2 block holds up to 900 kB), so a body that has not settled by then does
+/// not decode to a header and fails the read.
+const MAX_HELD_HEADER_BYTES: u64 = 4 * 1024 * 1024;
 
 /// [`CsvFormat`] that maps each file's header names onto the registered schema.
 #[derive(Debug)]
@@ -115,7 +125,26 @@ impl FileFormat for HeaderProjectedCsvFormat {
         store: &Arc<dyn ObjectStore>,
         objects: &[ObjectMeta],
     ) -> Result<SchemaRef> {
-        self.inner.infer_schema(state, store, objects).await
+        // `CsvFormat` decodes the header record with no length limit, so every
+        // object it reads goes through the bounded probe on that same `GET`.
+        let options = self.inner.options();
+        let checked = Arc::new(HeaderCheckedStore {
+            inner: Arc::clone(store),
+            options: options.clone(),
+            compression: options.compression.into(),
+            refused: OnceLock::new(),
+        });
+        self.inner
+            .infer_schema(
+                state,
+                &(Arc::clone(&checked) as Arc<dyn ObjectStore>),
+                objects,
+            )
+            .await
+            .map_err(|e| match checked.refused.get() {
+                Some(message) => DataFusionError::Execution(message.clone()),
+                None => e,
+            })
     }
 
     async fn infer_stats(
@@ -383,8 +412,16 @@ impl FileOpener for HeaderMappedOpener {
             // there is no ETag. Stores that list neither stay unwrapped.
             let store = pin_store_to_listed_generation(store, &partitioned_file.object_meta);
             let header =
-                read_csv_header(&store, &partitioned_file.object_meta, &options, compression)
-                    .await?;
+                match read_csv_header(&store, &partitioned_file.object_meta, &options, compression)
+                    .await?
+                {
+                    CsvHeader::Names(names) => names,
+                    CsvHeader::TooLong => {
+                        return Err(header_too_long_error(
+                            &partitioned_file.object_meta.location,
+                        ));
+                    }
+                };
             let physical = Arc::new(physical_schema(&header, &registered, &file_indices));
             let target = projected_registered_schema(&registered, &file_indices)?;
 
@@ -533,6 +570,150 @@ fn pin_precondition_error(err: object_store::Error) -> object_store::Error {
     }
 }
 
+/// The store [`HeaderProjectedCsvFormat::infer_schema`] hands to `CsvFormat`.
+/// A whole-object `GET` is held only until the bounded header probe settles on
+/// its first bytes, then those bytes and the rest of the body go to the
+/// caller, so `CsvFormat` reads exactly the bytes the probe checked. A header
+/// longer than [`MAX_HEADER_BYTES`], or a body whose first
+/// [`MAX_HELD_HEADER_BYTES`] do not decode to a header, fails the `GET`; the
+/// first such error is kept in `refused`.
+#[derive(Debug)]
+struct HeaderCheckedStore {
+    inner: Arc<dyn ObjectStore>,
+    options: CsvOptions,
+    compression: FileCompressionType,
+    refused: OnceLock<String>,
+}
+
+impl std::fmt::Display for HeaderCheckedStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "HeaderCheckedStore")
+    }
+}
+
+#[async_trait]
+impl ObjectStore for HeaderCheckedStore {
+    fn list(
+        &self,
+        prefix: Option<&ObjectStorePath>,
+    ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+
+    async fn put_opts(
+        &self,
+        location: &ObjectStorePath,
+        payload: PutPayload,
+        opts: PutOptions,
+    ) -> object_store::Result<PutResult> {
+        self.inner.put_opts(location, payload, opts).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &ObjectStorePath,
+        opts: PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn MultipartUpload>> {
+        self.inner.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(
+        &self,
+        location: &ObjectStorePath,
+        options: GetOptions,
+    ) -> object_store::Result<GetResult> {
+        // Only a whole-object read starts at the header.
+        if options.head || options.range.is_some() {
+            return self.inner.get_opts(location, options).await;
+        }
+        let result = self.inner.get_opts(location, options).await?;
+        let meta = result.meta.clone();
+        let range = result.range.clone();
+        let attributes = result.attributes.clone();
+        let mut body = UnrangedPrefix::new(result.into_stream());
+        let refusal = match probe_body(&mut body, &self.options, self.compression).await {
+            Ok(BodyHeader::TooLong) => header_too_long_message(location),
+            Ok(BodyHeader::Undecodable) => header_undecodable_message(location),
+            Ok(BodyHeader::Pass) => {
+                return Ok(GetResult {
+                    payload: GetResultPayload::Stream(body.into_stream()),
+                    meta,
+                    range,
+                    attributes,
+                });
+            }
+            Err(DataFusionError::ObjectStore(e)) => return Err(*e),
+            Err(e) => {
+                return Err(object_store::Error::Generic {
+                    store: "HeaderCheckedStore",
+                    source: Box::new(e),
+                });
+            }
+        };
+        // A second refusal in the same inference keeps the first one.
+        let _ = self.refused.set(refusal.clone());
+        Err(object_store::Error::Generic {
+            store: "HeaderCheckedStore",
+            source: Box::new(DataFusionError::Execution(refusal)),
+        })
+    }
+
+    fn delete_stream(
+        &self,
+        locations: BoxStream<'static, object_store::Result<ObjectStorePath>>,
+    ) -> BoxStream<'static, object_store::Result<ObjectStorePath>> {
+        self.inner.delete_stream(locations)
+    }
+
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&ObjectStorePath>,
+    ) -> object_store::Result<ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &ObjectStorePath,
+        to: &ObjectStorePath,
+        options: CopyOptions,
+    ) -> object_store::Result<()> {
+        self.inner.copy_opts(from, to, options).await
+    }
+}
+
+/// What the inference probe settles on for one body.
+enum BodyHeader {
+    /// The header fits, or the body's reader reports what is wrong with it:
+    /// the body ended without a decodable header, or the header does not parse.
+    Pass,
+    TooLong,
+    /// The first [`MAX_HELD_HEADER_BYTES`] do not decode to a header record.
+    Undecodable,
+}
+
+/// Reads `body` only until the bounded header probe settles on its first
+/// bytes. Errors are those of reading `body`.
+async fn probe_body(
+    body: &mut UnrangedPrefix,
+    options: &CsvOptions,
+    compression: FileCompressionType,
+) -> Result<BodyHeader> {
+    let mut end = HEADER_PROBE_BYTES;
+    loop {
+        let (prefix, ended) = body.read_to(end).await?;
+        let held = prefix.len() as u64;
+        match header_from_prefix(prefix, options, compression, ended).await {
+            Ok(Some(CsvHeader::TooLong)) => return Ok(BodyHeader::TooLong),
+            Ok(None) if !ended && held >= MAX_HELD_HEADER_BYTES => {
+                return Ok(BodyHeader::Undecodable);
+            }
+            Ok(None) if !ended => end = end.saturating_mul(2),
+            Ok(Some(CsvHeader::Names(_)) | None) | Err(_) => return Ok(BodyHeader::Pass),
+        }
+    }
+}
+
 fn physical_schema(header: &[String], registered: &Schema, file_indices: &[usize]) -> Schema {
     Schema::new(
         header
@@ -588,12 +769,35 @@ fn project_record_batch(batch: &RecordBatch, target: &SchemaRef) -> Result<Recor
     .map_err(DataFusionError::from)
 }
 
+/// A file's header names, or [`CsvHeader::TooLong`] when its header record
+/// does not end within [`MAX_HEADER_BYTES`] decoded bytes.
+enum CsvHeader {
+    Names(Vec<String>),
+    TooLong,
+}
+
+fn header_too_long_message(location: &ObjectStorePath) -> String {
+    format!(
+        "Failed to read the header of CSV file '{location}': the header record does not end within the first {MAX_HEADER_BYTES} decoded bytes, the header size limit. Check that the file's delimiter, quote, and escape characters match the dataset's parameters."
+    )
+}
+
+fn header_too_long_error(location: &ObjectStorePath) -> DataFusionError {
+    DataFusionError::Execution(header_too_long_message(location))
+}
+
+fn header_undecodable_message(location: &ObjectStorePath) -> String {
+    format!(
+        "Failed to read the header of CSV file '{location}': its first {MAX_HELD_HEADER_BYTES} bytes do not decode to a header record. Check that the file is compressed as its extension or the dataset's compression parameter says."
+    )
+}
+
 async fn read_csv_header(
     store: &Arc<dyn ObjectStore>,
     meta: &ObjectMeta,
     options: &CsvOptions,
     compression: FileCompressionType,
-) -> Result<Vec<String>> {
+) -> Result<CsvHeader> {
     // A 64 KiB prefix is enough for an ordinary header, but it is not a
     // complete object: a UTF-8 character or a bzip2 block can straddle that
     // cut. Grow from byte 0 until a quote-aware header record is available,
@@ -601,7 +805,7 @@ async fn read_csv_header(
     // Listing skips size==0 objects; a truncate between list and open must
     // not issue `get_range(0..0)`, which object_store rejects.
     if meta.size == 0 {
-        return Ok(Vec::new());
+        return Ok(CsvHeader::Names(Vec::new()));
     }
     let mut unranged: Option<UnrangedPrefix> = None;
     let mut end = meta.size.min(HEADER_PROBE_BYTES);
@@ -624,17 +828,16 @@ async fn read_csv_header(
             },
         };
         let whole_object = body_ended || end >= meta.size;
-        match header_from_prefix(prefix, options, compression, whole_object).await {
-            Ok(Some(names)) => return Ok(names),
-            Ok(None) if whole_object => return Ok(Vec::new()),
-            Err(e) if whole_object => return Err(e),
-            Ok(None) | Err(_) => {
+        match header_from_prefix(prefix, options, compression, whole_object).await? {
+            Some(header) => return Ok(header),
+            None if whole_object => return Ok(CsvHeader::Names(Vec::new())),
+            None => {
                 let next = end
                     .saturating_mul(2)
                     .max(end.saturating_add(1))
                     .min(meta.size);
                 if next == end {
-                    return Ok(Vec::new());
+                    return Ok(CsvHeader::Names(Vec::new()));
                 }
                 end = next;
             }
@@ -642,11 +845,13 @@ async fn read_csv_header(
     }
 }
 
-/// The body of one unranged GET, buffered only as far as the header probe has
+/// The body of one unranged GET, held only as far as the header probe has
 /// asked. Dropping it closes the response without reading the rest.
 struct UnrangedPrefix {
     body: BoxStream<'static, object_store::Result<bytes::Bytes>>,
-    buffered: Vec<u8>,
+    /// The chunks read so far, kept as received so a replay copies nothing.
+    chunks: Vec<bytes::Bytes>,
+    held: usize,
     ended: bool,
 }
 
@@ -657,55 +862,89 @@ impl UnrangedPrefix {
             .await
             .map_err(|e| DataFusionError::ObjectStore(Box::new(e)))?
             .into_stream();
-        Ok(Self {
+        Ok(Self::new(body))
+    }
+
+    fn new(body: BoxStream<'static, object_store::Result<bytes::Bytes>>) -> Self {
+        Self {
             body,
-            buffered: Vec::new(),
+            chunks: Vec::new(),
+            held: 0,
             ended: false,
-        })
+        }
+    }
+
+    /// The whole body: the chunks read so far, then the rest of the stream.
+    fn into_stream(self) -> BoxStream<'static, object_store::Result<bytes::Bytes>> {
+        let held = stream::iter(self.chunks.into_iter().map(Ok));
+        if self.ended {
+            held.boxed()
+        } else {
+            held.chain(self.body).boxed()
+        }
     }
 
     /// Returns at least the first `end` bytes, or the whole body when it is
     /// shorter, and whether the body has ended.
     async fn read_to(&mut self, end: u64) -> Result<(bytes::Bytes, bool)> {
-        while !self.ended && (self.buffered.len() as u64) < end {
+        while !self.ended && (self.held as u64) < end {
             match self.body.next().await {
-                Some(chunk) => self.buffered.extend_from_slice(
-                    &chunk.map_err(|e| DataFusionError::ObjectStore(Box::new(e)))?,
-                ),
+                Some(chunk) => {
+                    let chunk = chunk.map_err(|e| DataFusionError::ObjectStore(Box::new(e)))?;
+                    self.held += chunk.len();
+                    self.chunks.push(chunk);
+                }
                 None => self.ended = true,
             }
         }
-        Ok((bytes::Bytes::copy_from_slice(&self.buffered), self.ended))
+        Ok((self.held_bytes(), self.ended))
+    }
+
+    /// Every byte read so far, without a copy when it arrived as one chunk.
+    fn held_bytes(&self) -> bytes::Bytes {
+        match self.chunks.as_slice() {
+            [only] => only.clone(),
+            chunks => bytes::Bytes::from(chunks.concat()),
+        }
     }
 }
 
-/// A prefix that decoded far enough to parse, that needs more bytes, or that
-/// failed in a way only a complete object can settle.
+/// The header a prefix settles, or `None` when a longer prefix is needed. A
+/// header that does not parse is an error only once its record is complete or
+/// the whole object is read, when more bytes cannot change it.
 async fn header_from_prefix(
     prefix: bytes::Bytes,
     options: &CsvOptions,
     compression: FileCompressionType,
     whole_object: bool,
-) -> Result<Option<Vec<String>>> {
+) -> Result<Option<CsvHeader>> {
     let Some(decoded) = decode_prefix(prefix, compression, options).await? else {
         return Ok(None);
     };
-    if !whole_object
-        && !header_record_complete(
-            &decoded,
-            options.delimiter,
-            options.quote,
-            options.escape,
-            options.comment,
-        )
-    {
-        return Ok(None);
+    // A longer prefix decodes to the same first `MAX_HEADER_BYTES` bytes.
+    let at_limit = decoded.len() >= MAX_HEADER_BYTES;
+    let header = &decoded[..decoded.len().min(MAX_HEADER_BYTES)];
+    if !header_record_complete(
+        header,
+        options.delimiter,
+        options.quote,
+        options.escape,
+        options.comment,
+    ) {
+        if at_limit {
+            return Ok(Some(CsvHeader::TooLong));
+        }
+        if !whole_object {
+            return Ok(None);
+        }
     }
-    parse_header_names(&decoded, options).map(Some)
+    parse_header_names(header, options).map(|names| Some(CsvHeader::Names(names)))
 }
 
-/// Decompresses `prefix`. `None` means the prefix is not a complete compressed
-/// stream (grow and retry). An uncompressed prefix is always `Some`.
+/// Decompresses `prefix`, stopping once the header record is complete or
+/// [`MAX_HEADER_BYTES`] bytes are decoded, so the result is at most one
+/// decoder chunk past that bound. `None` means the prefix is not a complete
+/// compressed stream (grow and retry). An uncompressed prefix is always `Some`.
 async fn decode_prefix(
     prefix: bytes::Bytes,
     compression: FileCompressionType,
@@ -722,13 +961,15 @@ async fn decode_prefix(
     loop {
         if let Some(Ok(chunk)) = decoded.next().await {
             acc.extend_from_slice(&chunk);
-            if header_record_complete(
-                &acc,
-                options.delimiter,
-                options.quote,
-                options.escape,
-                options.comment,
-            ) {
+            if acc.len() >= MAX_HEADER_BYTES
+                || header_record_complete(
+                    &acc,
+                    options.delimiter,
+                    options.quote,
+                    options.escape,
+                    options.comment,
+                )
+            {
                 break;
             }
         } else if acc.is_empty() {
@@ -763,7 +1004,10 @@ fn header_record_complete(
     while i < bytes.len() {
         let b = bytes[i];
         if in_quotes {
+            // An escape equal to the quote is a doubled quote, handled below,
+            // as the CSV reader treats it.
             if let Some(esc) = escape
+                && esc != quote
                 && b == esc
                 && i + 1 < bytes.len()
             {
@@ -845,6 +1089,7 @@ mod tests {
     };
     use datafusion::execution::object_store::ObjectStoreUrl;
     use datafusion::prelude::{SessionConfig, SessionContext};
+    use futures::TryStreamExt;
     use futures::stream::BoxStream;
     use object_store::memory::InMemory;
     use object_store::path::Path as ObjectPath;
@@ -1295,12 +1540,15 @@ mod tests {
         assert_eq!(sums, (Some(300), Some(30)));
     }
 
-    async fn compress_bzip2(plain: &[u8]) -> Vec<u8> {
+    async fn compress(compression: FileCompressionType, plain: &[u8]) -> Vec<u8> {
+        if !compression.is_compressed() {
+            return plain.to_vec();
+        }
         let owned = bytes::Bytes::copy_from_slice(plain);
         let stream = futures::stream::once(async move { Ok(owned) }).boxed();
-        let mut encoded = FileCompressionType::BZIP2
+        let mut encoded = compression
             .convert_to_compress_stream(stream)
-            .expect("bzip2 encoder");
+            .expect("encoder");
         let mut acc = Vec::new();
         while let Some(chunk) = encoded.next().await {
             acc.extend_from_slice(&chunk.expect("compress"));
@@ -1323,7 +1571,7 @@ mod tests {
             )
             .expect("write row");
         }
-        let compressed = compress_bzip2(csv.as_bytes()).await;
+        let compressed = compress(FileCompressionType::BZIP2, csv.as_bytes()).await;
         assert!(
             compressed.len() as u64 > HEADER_PROBE_BYTES,
             "the compressed file must be larger than the first probe"
@@ -1530,23 +1778,36 @@ mod tests {
     #[derive(Debug)]
     struct CaptureGetOptions {
         inner: InMemory,
-        last: Mutex<Option<GetOptions>>,
+        calls: Mutex<Vec<(ObjectPath, GetOptions)>>,
     }
 
     impl CaptureGetOptions {
         fn new() -> Self {
             Self {
                 inner: InMemory::new(),
-                last: Mutex::new(None),
+                calls: Mutex::new(Vec::new()),
             }
         }
 
         fn last_options(&self) -> GetOptions {
-            self.last
+            self.calls
                 .lock()
                 .expect("capture mutex")
-                .clone()
+                .last()
+                .map(|(_, options)| options.clone())
                 .expect("get_opts must have been called")
+        }
+
+        /// The range of each body `GET` of `location`, in order; `None` is a
+        /// whole-object read.
+        fn body_reads(&self, location: &ObjectPath) -> Vec<Option<object_store::GetRange>> {
+            self.calls
+                .lock()
+                .expect("capture mutex")
+                .iter()
+                .filter(|(path, options)| path == location && !options.head)
+                .map(|(_, options)| options.range.clone())
+                .collect()
         }
     }
 
@@ -1587,7 +1848,10 @@ mod tests {
             location: &ObjectPath,
             options: GetOptions,
         ) -> object_store::Result<GetResult> {
-            *self.last.lock().expect("capture mutex") = Some(options.clone());
+            self.calls
+                .lock()
+                .expect("capture mutex")
+                .push((location.clone(), options.clone()));
             self.inner.get_opts(location, options).await
         }
 
@@ -1816,6 +2080,618 @@ mod tests {
             store.refused_ranges.load(Ordering::SeqCst),
             1,
             "only the first header probe tries a range; the rest of the probe reads the unranged body"
+        );
+    }
+
+    const REGISTERED_HEADER: [&str; 5] = ["event_id", "user_id", "region", "amount_cents", "ts"];
+
+    /// A CSV whose header record is `len` bytes before its `\n`: one long name,
+    /// then the registered columns.
+    fn csv_with_header_len(len: usize) -> String {
+        let registered = format!(",{}", REGISTERED_HEADER.join(","));
+        let mut text = "n".repeat(len - registered.len());
+        text.push_str(&registered);
+        text.push_str("\nx,1,10,us,100,t0\nx,2,20,eu,200,t1\n");
+        text
+    }
+
+    async fn stored(name: &str, body: Vec<u8>) -> (Arc<CaptureGetOptions>, ObjectMeta) {
+        let store = Arc::new(CaptureGetOptions::new());
+        let location = ObjectPath::from(name);
+        store.put(&location, body.into()).await.expect("store csv");
+        let meta = store.head(&location).await.expect("head");
+        (store, meta)
+    }
+
+    #[tokio::test]
+    async fn header_probe_refuses_a_header_record_longer_than_the_limit() {
+        let options = CsvOptions::default();
+        for compression in [FileCompressionType::UNCOMPRESSED, FileCompressionType::GZIP] {
+            for (len, fits) in [(MAX_HEADER_BYTES - 1, true), (MAX_HEADER_BYTES, false)] {
+                let body = compress(compression, csv_with_header_len(len).as_bytes()).await;
+                let (store, meta) = stored("base.csv", body).await;
+                let store = store as Arc<dyn ObjectStore>;
+                let header = read_csv_header(&store, &meta, &options, compression)
+                    .await
+                    .expect("probe");
+                match (fits, header) {
+                    (true, CsvHeader::Names(names)) => {
+                        assert_eq!(names.len(), 6, "{compression:?}");
+                        assert_eq!(names[1..], REGISTERED_HEADER, "{compression:?}");
+                    }
+                    (false, CsvHeader::TooLong) => {}
+                    (true, CsvHeader::TooLong) => {
+                        panic!("{compression:?}: a {len}-byte header record fits the limit")
+                    }
+                    (false, CsvHeader::Names(_)) => {
+                        panic!("{compression:?}: a {len}-byte header record must be refused")
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn refusing_a_long_header_stops_reading_and_decoding_at_the_limit() {
+        // `FileCompressionType::convert_stream` decodes through a
+        // `ReaderStream`, which yields chunks of at most 4 KiB.
+        const DECODER_CHUNK: usize = 4096;
+        let plain = csv_with_header_len(MAX_HEADER_BYTES + 4 * DECODER_CHUNK);
+        let options = CsvOptions::default();
+
+        let (store, meta) = stored("base.csv", plain.clone().into_bytes()).await;
+        let header = read_csv_header(
+            &(Arc::clone(&store) as Arc<dyn ObjectStore>),
+            &meta,
+            &options,
+            FileCompressionType::UNCOMPRESSED,
+        )
+        .await
+        .expect("probe");
+        assert!(matches!(header, CsvHeader::TooLong));
+        assert_eq!(
+            store.last_options().range,
+            Some(object_store::GetRange::Bounded(0..MAX_HEADER_BYTES as u64)),
+            "an uncompressed probe reads no further than the limit"
+        );
+
+        let compressed = compress(FileCompressionType::GZIP, plain.as_bytes()).await;
+        let decoded = decode_prefix(
+            bytes::Bytes::from(compressed),
+            FileCompressionType::GZIP,
+            &options,
+        )
+        .await
+        .expect("decode")
+        .expect("gzip decodes");
+        assert!(
+            (MAX_HEADER_BYTES..MAX_HEADER_BYTES + DECODER_CHUNK).contains(&decoded.len()),
+            "decoding stops within one chunk past the limit, not at the end of the header: {}",
+            decoded.len()
+        );
+    }
+
+    #[tokio::test]
+    async fn infer_schema_refuses_a_long_header_on_the_get_csv_format_reads() {
+        let ctx = SessionContext::new();
+        for compression in [FileCompressionType::UNCOMPRESSED, FileCompressionType::GZIP] {
+            let format = HeaderProjectedCsvFormat::wrap(Arc::new(
+                CsvFormat::default()
+                    .with_has_header(true)
+                    .with_file_compression_type(compression),
+            ));
+            for (len, fits) in [(MAX_HEADER_BYTES - 1, true), (MAX_HEADER_BYTES, false)] {
+                let body = compress(compression, csv_with_header_len(len).as_bytes()).await;
+                let (store, meta) = stored("data/base.csv", body).await;
+                let result = format
+                    .infer_schema(
+                        &ctx.state(),
+                        &(Arc::clone(&store) as Arc<dyn ObjectStore>),
+                        std::slice::from_ref(&meta),
+                    )
+                    .await;
+                if fits {
+                    let schema = result.expect("a header within the limit infers");
+                    let names: Vec<_> = schema.fields().iter().map(|f| f.name().as_str()).collect();
+                    assert_eq!(names[1..], REGISTERED_HEADER, "{compression:?}");
+                    assert_eq!(schema.field(2).data_type(), &DataType::Int64);
+                } else {
+                    let message = result
+                        .expect_err("a header longer than the limit must be refused")
+                        .to_string();
+                    assert_eq!(
+                        message,
+                        format!(
+                            "Execution error: Failed to read the header of CSV file 'data/base.csv': the header record does not end within the first {MAX_HEADER_BYTES} decoded bytes, the header size limit. Check that the file's delimiter, quote, and escape characters match the dataset's parameters."
+                        ),
+                        "{compression:?}"
+                    );
+                }
+                assert_eq!(
+                    store.body_reads(&meta.location),
+                    [None],
+                    "{compression:?}: the header is checked on the one read `CsvFormat` makes"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn infer_schema_reads_the_objects_csv_format_reads_once_each() {
+        let store = Arc::new(CaptureGetOptions::new());
+        let mut objects = Vec::new();
+        for name in ["a.csv", "b.csv", "c.csv"] {
+            let location = ObjectPath::from(name);
+            store
+                .put(&location, csv_with_header_len(64).into_bytes().into())
+                .await
+                .expect("store csv");
+            objects.push(store.head(&location).await.expect("head"));
+        }
+        let ctx = SessionContext::new();
+        // Two rows per file: a two-record budget stops after the first file.
+        for (max_records, read) in [(2, [1, 0, 0]), (1000, [1, 1, 1])] {
+            let before: Vec<usize> = objects
+                .iter()
+                .map(|object| store.body_reads(&object.location).len())
+                .collect();
+            HeaderProjectedCsvFormat::wrap(Arc::new(
+                CsvFormat::default()
+                    .with_has_header(true)
+                    .with_schema_infer_max_rec(max_records),
+            ))
+            .infer_schema(
+                &ctx.state(),
+                &(Arc::clone(&store) as Arc<dyn ObjectStore>),
+                &objects,
+            )
+            .await
+            .expect("infer");
+            for ((object, before), read) in objects.iter().zip(before).zip(read) {
+                let reads = store.body_reads(&object.location);
+                assert_eq!(
+                    reads.len() - before,
+                    read,
+                    "{} with a {max_records}-record budget",
+                    object.location
+                );
+                assert!(reads.iter().all(Option::is_none), "{reads:?}");
+            }
+        }
+    }
+
+    /// Serves each whole-object `GET` of an [`InMemory`] object in `chunk`-byte
+    /// pieces, as a network body arrives, and counts the bytes its reader pulls.
+    #[derive(Debug)]
+    struct ChunkedBody {
+        inner: InMemory,
+        chunk: usize,
+        pulled: Arc<AtomicUsize>,
+    }
+
+    impl ChunkedBody {
+        async fn with(body: Vec<u8>, chunk: usize) -> (Arc<Self>, ObjectPath) {
+            let store = Arc::new(Self {
+                inner: InMemory::new(),
+                chunk,
+                pulled: Arc::new(AtomicUsize::new(0)),
+            });
+            let location = ObjectPath::from("base.csv");
+            store.put(&location, body.into()).await.expect("store csv");
+            (store, location)
+        }
+
+        fn checked(store: &Arc<Self>, compression: FileCompressionType) -> HeaderCheckedStore {
+            HeaderCheckedStore {
+                inner: Arc::clone(store) as Arc<dyn ObjectStore>,
+                options: CsvOptions::default(),
+                compression,
+                refused: OnceLock::new(),
+            }
+        }
+    }
+
+    impl std::fmt::Display for ChunkedBody {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "ChunkedBody")
+        }
+    }
+
+    #[async_trait]
+    impl ObjectStore for ChunkedBody {
+        fn list(
+            &self,
+            prefix: Option<&ObjectPath>,
+        ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+            self.inner.list(prefix)
+        }
+
+        async fn put_opts(
+            &self,
+            location: &ObjectPath,
+            payload: PutPayload,
+            opts: PutOptions,
+        ) -> object_store::Result<PutResult> {
+            self.inner.put_opts(location, payload, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &ObjectPath,
+            opts: PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+
+        async fn get_opts(
+            &self,
+            location: &ObjectPath,
+            options: GetOptions,
+        ) -> object_store::Result<GetResult> {
+            if options.head {
+                return self.inner.get_opts(location, options).await;
+            }
+            let result = self.inner.get_opts(location, options).await?;
+            let meta = result.meta.clone();
+            let range = result.range.clone();
+            let attributes = result.attributes.clone();
+            let body = result.bytes().await?;
+            let pieces: Vec<bytes::Bytes> = body
+                .chunks(self.chunk)
+                .map(bytes::Bytes::copy_from_slice)
+                .collect();
+            let pulled = Arc::clone(&self.pulled);
+            let stream = futures::stream::iter(pieces)
+                .map(move |piece| {
+                    pulled.fetch_add(piece.len(), Ordering::SeqCst);
+                    Ok(piece)
+                })
+                .boxed();
+            Ok(GetResult {
+                payload: object_store::GetResultPayload::Stream(stream),
+                meta,
+                range,
+                attributes,
+            })
+        }
+
+        fn delete_stream(
+            &self,
+            locations: BoxStream<'static, object_store::Result<ObjectPath>>,
+        ) -> BoxStream<'static, object_store::Result<ObjectPath>> {
+            self.inner.delete_stream(locations)
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&ObjectPath>,
+        ) -> object_store::Result<ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &ObjectPath,
+            to: &ObjectPath,
+            options: CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+    }
+
+    #[tokio::test]
+    async fn header_checked_store_replays_the_whole_body_after_the_header() {
+        // Uncompressed, a 200 KiB header record makes the probe read past its
+        // first 64 KiB. Random rows keep the gzip body longer than that too, so
+        // both replays chain the unread rest of the body.
+        let mut plain = csv_with_header_len(200 * 1024);
+        let mut rng = 0x1234_5678_u64;
+        while plain.len() < 600 * 1024 {
+            rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            writeln!(plain, "x,3,30,ap,300,{rng:016x}").expect("write row");
+        }
+        for compression in [FileCompressionType::UNCOMPRESSED, FileCompressionType::GZIP] {
+            let body = compress(compression, plain.as_bytes()).await;
+            assert!(
+                body.len() as u64 > 2 * HEADER_PROBE_BYTES,
+                "{compression:?}"
+            );
+            let (store, location) = ChunkedBody::with(body.clone(), 8 * 1024).await;
+            let checked = ChunkedBody::checked(&store, compression);
+            let replayed = checked
+                .get(&location)
+                .await
+                .expect("a header within the limit is served")
+                .bytes()
+                .await
+                .expect("body");
+            assert!(
+                replayed == body,
+                "{compression:?}: the body must be replayed whole"
+            );
+            assert!(checked.refused.get().is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn header_checked_store_stops_pulling_a_long_header_at_the_limit() {
+        const CHUNK: usize = 8 * 1024;
+        let (store, location) = ChunkedBody::with(
+            csv_with_header_len(MAX_HEADER_BYTES + 4 * CHUNK).into_bytes(),
+            CHUNK,
+        )
+        .await;
+        let checked = ChunkedBody::checked(&store, FileCompressionType::UNCOMPRESSED);
+        checked
+            .get(&location)
+            .await
+            .expect_err("a header longer than the limit fails the read");
+        assert_eq!(
+            checked.refused.get(),
+            Some(&header_too_long_message(&location))
+        );
+        let pulled = store.pulled.load(Ordering::SeqCst);
+        assert!(
+            pulled < MAX_HEADER_BYTES + CHUNK,
+            "the probe stops within one chunk past the limit: {pulled}"
+        );
+    }
+
+    #[tokio::test]
+    async fn header_checked_store_refuses_a_body_that_does_not_decode() {
+        const CHUNK: usize = 64 * 1024;
+        let held = usize::try_from(MAX_HELD_HEADER_BYTES).expect("fits usize");
+        // Plain text read as gzip, a little longer than the probe holds.
+        let mut plain = csv_with_header_len(64);
+        while plain.len() < held + 2 * CHUNK {
+            plain.push_str("x,3,30,ap,300,t2\n");
+        }
+        let (store, location) = ChunkedBody::with(plain.into_bytes(), CHUNK).await;
+        let checked = ChunkedBody::checked(&store, FileCompressionType::GZIP);
+        checked
+            .get(&location)
+            .await
+            .expect_err("a body that does not decode fails the read");
+        assert_eq!(
+            checked.refused.get(),
+            Some(&header_undecodable_message(&location))
+        );
+        let pulled = store.pulled.load(Ordering::SeqCst);
+        assert!(
+            pulled < held + CHUNK,
+            "the probe stops within one chunk past what it holds: {pulled}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_complete_header_that_does_not_parse_is_left_to_csv_format() {
+        const CHUNK: usize = 8 * 1024;
+        // A Latin-1 header: a complete record that is not UTF-8.
+        let mut plain = b"caf\xe9,amount_cents\n".to_vec();
+        while plain.len() < 4 * usize::try_from(HEADER_PROBE_BYTES).expect("fits usize") {
+            plain.extend_from_slice(b"x,1\n");
+        }
+        let (store, location) = ChunkedBody::with(plain, CHUNK).await;
+        let checked = ChunkedBody::checked(&store, FileCompressionType::UNCOMPRESSED);
+        checked
+            .get(&location)
+            .await
+            .expect("the body goes to its reader, which reports the header");
+        let pulled = store.pulled.load(Ordering::SeqCst) as u64;
+        assert!(
+            pulled < HEADER_PROBE_BYTES + CHUNK as u64,
+            "the probe settles on the first prefix that holds the record: {pulled}"
+        );
+
+        let meta = store.head(&location).await.expect("head");
+        let message = header_format()
+            .infer_schema(
+                &SessionContext::new().state(),
+                &(Arc::clone(&store) as Arc<dyn ObjectStore>),
+                std::slice::from_ref(&meta),
+            )
+            .await
+            .expect_err("a header that is not UTF-8 fails inference")
+            .to_string();
+        assert!(message.contains("UTF-8"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn a_body_that_arrives_as_one_chunk_is_probed_and_replayed_without_a_copy() {
+        // Some stores (SFTP, NFS, SMB) return a whole object as one chunk.
+        let chunk = bytes::Bytes::from(csv_with_header_len(64).repeat(128 * 1024));
+        assert!(chunk.len() as u64 > 2 * MAX_HELD_HEADER_BYTES);
+        let mut body = UnrangedPrefix::new(futures::stream::iter([Ok(chunk.clone())]).boxed());
+        let (prefix, ended) = body.read_to(HEADER_PROBE_BYTES).await.expect("read");
+        assert!(!ended, "the body has not been read to its end");
+        assert_eq!(prefix.len(), chunk.len());
+        assert_eq!(
+            prefix.as_ptr(),
+            chunk.as_ptr(),
+            "the prefix is the chunk itself, not a copy"
+        );
+        let replayed: Vec<bytes::Bytes> = body.into_stream().try_collect().await.expect("replay");
+        assert_eq!(replayed.len(), 1);
+        assert_eq!(
+            replayed[0].as_ptr(),
+            chunk.as_ptr(),
+            "the replay is the same chunk"
+        );
+        assert_eq!(replayed[0].len(), chunk.len());
+    }
+
+    #[tokio::test]
+    async fn a_quoted_header_whose_escape_is_the_quote_is_read() {
+        assert!(header_record_complete(
+            b"\"event_id\",\"user_id\"\n1,10\n",
+            b',',
+            b'"',
+            Some(b'"'),
+            None
+        ));
+        // Larger than the limit, so a header end the probe misses would be refused.
+        let quoted: Vec<String> = REGISTERED_HEADER
+            .iter()
+            .map(|n| format!("\"{n}\""))
+            .collect();
+        let mut csv = format!("\"say \"\"hi\"\"\",{}\n", quoted.join(","));
+        while csv.len() <= MAX_HEADER_BYTES {
+            csv.push_str("x,1,10,us,100,t0\n");
+        }
+        let options = CsvOptions {
+            escape: Some(b'"'),
+            ..CsvOptions::default()
+        };
+        let (store, meta) = stored("base.csv", csv.into_bytes()).await;
+        let header = read_csv_header(
+            &(store as Arc<dyn ObjectStore>),
+            &meta,
+            &options,
+            FileCompressionType::UNCOMPRESSED,
+        )
+        .await
+        .expect("probe");
+        let CsvHeader::Names(names) = header else {
+            panic!("a short quoted header must not be refused");
+        };
+        assert_eq!(names[0], "say \"hi\"");
+        assert_eq!(names[1..], REGISTERED_HEADER);
+    }
+
+    const WIDE_COLUMNS: usize = 2_000;
+    const WIDE_ROWS: usize = 3;
+
+    /// 2,000 header names; the second one spans two lines.
+    fn wide_names() -> Vec<String> {
+        (0..WIDE_COLUMNS)
+            .map(|i| match i {
+                1 => "notes\nfree text".to_string(),
+                _ => format!("measurement_{i:04}"),
+            })
+            .collect()
+    }
+
+    /// A gzip CSV with `names` as its header, quoting the names `quote` selects,
+    /// and `WIDE_ROWS` rows whose values are `row * WIDE_COLUMNS + column`.
+    async fn wide_gzip_csv(names: &[String], quote: impl Fn(&str) -> bool) -> Vec<u8> {
+        let mut csv = names
+            .iter()
+            .map(|name| {
+                if quote(name) {
+                    format!("\"{name}\"")
+                } else {
+                    name.clone()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        csv.push('\n');
+        for row in 0..WIDE_ROWS {
+            let values: Vec<String> = (0..WIDE_COLUMNS)
+                .map(|c| (row * WIDE_COLUMNS + c).to_string())
+                .collect();
+            csv.push_str(&values.join(","));
+            csv.push('\n');
+        }
+        compress(FileCompressionType::GZIP, csv.as_bytes()).await
+    }
+
+    fn gzip_csv_format() -> Arc<dyn FileFormat> {
+        HeaderProjectedCsvFormat::wrap(Arc::new(
+            CsvFormat::default()
+                .with_has_header(true)
+                .with_file_compression_type(FileCompressionType::GZIP),
+        ))
+    }
+
+    #[tokio::test]
+    async fn wide_gzip_header_with_a_multiline_quoted_name_is_probed_and_read() {
+        let names = wide_names();
+        let body = wide_gzip_csv(&names, |_| true).await;
+
+        let (store, meta) = stored("wide.csv.gz", body.clone()).await;
+        let header = read_csv_header(
+            &(store as Arc<dyn ObjectStore>),
+            &meta,
+            &CsvOptions::default(),
+            FileCompressionType::GZIP,
+        )
+        .await
+        .expect("probe");
+        let CsvHeader::Names(probed) = header else {
+            panic!("a 2,000-column header fits the limit");
+        };
+        assert_eq!(probed, names);
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("wide.csv.gz"), body).expect("write gzip csv");
+        let url = ListingTableUrl::parse(format!("file://{}/", dir.path().display())).expect("url");
+        let schema = Arc::new(Schema::new(
+            names
+                .iter()
+                .map(|name| Field::new(name, DataType::Int64, true))
+                .collect::<Vec<_>>(),
+        ));
+        let config = ListingTableConfig::new(url)
+            .with_listing_options(
+                ListingOptions::new(gzip_csv_format()).with_file_extension(".csv.gz"),
+            )
+            .with_schema(schema);
+        let ctx = SessionContext::new();
+        ctx.register_table(
+            "wide",
+            Arc::new(ListingTable::try_new(config).expect("listing table")),
+        )
+        .expect("register");
+        let batches = ctx
+            .sql("SELECT * FROM wide")
+            .await
+            .expect("plan")
+            .collect()
+            .await
+            .expect("scan");
+        let batch = arrow::compute::concat_batches(&batches[0].schema(), &batches).expect("concat");
+        assert_eq!(batch.num_rows(), WIDE_ROWS);
+        for column in [0, 1, WIDE_COLUMNS - 1] {
+            let values = batch
+                .column(column)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("Int64 column");
+            let expected: Vec<i64> = (0..WIDE_ROWS)
+                .map(|row| i64::try_from(row * WIDE_COLUMNS + column).expect("fits i64"))
+                .collect();
+            assert_eq!(
+                values.values().to_vec(),
+                expected,
+                "column {}",
+                names[column]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn infer_schema_reads_a_wide_gzip_header() {
+        let names = wide_names();
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("wide.csv.gz"),
+            wide_gzip_csv(&names, |name| name.contains('\n')).await,
+        )
+        .expect("write gzip csv");
+        let url = ListingTableUrl::parse(format!("file://{}/", dir.path().display())).expect("url");
+        let schema = ListingOptions::new(gzip_csv_format())
+            .with_file_extension(".csv.gz")
+            .infer_schema(&SessionContext::new().state(), &url)
+            .await
+            .expect("a 2,000-column header infers");
+        let inferred: Vec<_> = schema.fields().iter().map(|f| f.name().clone()).collect();
+        assert_eq!(inferred, names);
+        assert!(
+            schema
+                .fields()
+                .iter()
+                .all(|field| field.data_type() == &DataType::Int64)
         );
     }
 }

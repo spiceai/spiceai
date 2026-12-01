@@ -102,7 +102,7 @@ this run's other combinations have reserved does not count toward that.
 | `--work-dir DIR` | Where instances keep their spicepods, data and `spiced.log` (default `target/spicescript`). |
 | `--cell-width CHARS` | The widest a value is drawn in a mismatch report's tables (default 40): a longer one keeps its start and end around `…`. The report's first line still names the first mismatched value in full. `0` draws every value whole, for when you need the whole of a large value. |
 | `--log-capture DIR` | Leave each script with a failure's logs in `DIR/<script>/` (see **Logs and cleanup** below). CI uploads it from a failed shard as `spicescript-logs-<n>`. |
-| `--results PATH` | Write every script's outcome to this JSON file, passes included: its file, `outcome` (`passed`, or `failed` when anything failed other than as the ledger expects), run time, checks passed, every failed check with its `ledger` status (`expected`, `changed`, `new`, or `recorded` under `--record-failures`), the ledger entries that no longer fail, and the problems and notes the run prints. The file is rewritten as each script finishes, so an interrupted run leaves the scripts it finished; `complete` is set once the run reaches the end. CI uploads it from every shard as `spicescript-results-<n>`. |
+| `--results PATH` | Write every script's outcome to this JSON file, passes included: its file, `outcome` (`passed`, or `failed` when anything failed other than as the ledger expects), run time, checks passed, every failed check with its `ledger` status (`expected`, `changed`, `new`, or `recorded` under `--record-failures`), the ledger entries that no longer fail, the problems and notes the run prints, and under `timings` every timed step that passed (`times:` steps, `stop-background`, `load`) with each latency it measured (`samples_ms`, in order), so separate runs can be pooled for a percentile one run has too few samples for. The file is rewritten as each script finishes, so an interrupted run leaves the scripts it finished; `complete` is set once the run reaches the end. CI uploads it from every shard as `spicescript-results-<n>`. |
 | `--keep` | Leave source containers running after the run, for debugging. |
 | `--spice-cli PATH` | The `spice` CLI that `spice` steps run. |
 | `--record-failures` | Rewrite each run script's entries in its directory's `recordings/expected-failures.json` with the failures this run saw (see [Expected failures](#expected-failures)). |
@@ -211,13 +211,20 @@ as changing the script.
 | `kafka` | Redpanda (`v26.1.6`), with a topic prefix per instance. Tables are `<namespace>_<table>`, created with three partitions on first write. Connector params include bootstrap servers and PLAINTEXT security. |
 | `mongodb` | MongoDB (`9.0`) single-node replica set, with a database per instance. Connector params include its connection string. |
 | `dynamodb` | LocalStack (`4.9`), with a table-name prefix per instance. Tables are `<namespace>_<table>`, created on first write with a numeric or string HASH key and `NEW_AND_OLD_IMAGES` streams. Connector params include endpoint, region and test credentials. |
-| `rustfs` | An S3-compatible store with conditional writes, with a bucket per instance, managed with the `aws` CLI. `${sources.<name>.params}` holds the `s3_*` parameters. `.bucket`, `.endpoint`, `.key` and `.secret` serve other uses, such as a Cayenne data tier or a state location. `.shared_bucket` is one bucket every instance shares, for two variants that act as replicas over one state location. `latency: 20ms` puts a toxiproxy in front of the store that delays every response by that long; `.endpoint` and `.params` then go through it, while the harness's own requests (`assert-objects`) go to the store directly. |
+| `rustfs` | An S3-compatible store with conditional writes, with a bucket per instance, managed with the `aws` CLI. `${sources.<name>.params}` holds the `s3_*` parameters. `.bucket`, `.endpoint`, `.key` and `.secret` serve other uses, such as a Cayenne data tier or a state location. `.shared_bucket` is one bucket every instance shares, for two variants that act as replicas over one state location. `latency: 20ms` puts a toxiproxy in front of the store that delays every response by that long; `.endpoint` and `.params` then go through it, while the harness's own requests (`assert-objects`) go to the store directly. `latency: s3-standard` puts an Envoy there instead that delays each request as S3 Standard does: GET and HEAD by 10-30 ms, every other method (PUT, conditional PUT, POST, DELETE) by 40-80 ms. Every delay is inside those ranges, with no tail, so the profile models typical S3 latency, not its worst case. |
 | `files` | A directory per instance (`${sources.<name>.path}`) holding generated Parquet or CSV part files. |
 | `iceberg` | An Iceberg REST catalog over rustfs. `source-exec` and oracle queries run through the `duckdb` CLI attached to the catalog, so a script writes Iceberg with plain SQL and checks Spice against DuckDB reading the same tables. |
 | `duckdb` | A DuckDB file per instance, written before `start` or while Spice is stopped. `${sources.<name>.params}` holds `duckdb_open`; `.path` is the file path and `.adbc_params` holds the DuckDB ADBC parameters. CLI and library are one DuckDB release (see **DuckDB releases**). |
 | `ducklake` | A DuckLake lake with its catalog in PostgreSQL, written with the CLI of one DuckDB release (see **DuckDB releases**). `version` is that release; the catalog runs the default PostgreSQL image. |
 | `docker` | Any image: `image`, `ports`, `env` (`${port.N}` is the host port of container port N), `command`, and `ready` (a shell command that succeeds once the container is ready). `source-exec` runs a shell command inside it and `source-query` returns the lines it prints. `host-network: true` lets the container reach `spiced` and the other sources on the host: on Linux it shares the host's network, elsewhere Docker routes to the host, and `${sources.<name>.host_from_container}` is the host's address from inside the container either way. Useful for services such as Debezium Server. |
 | `mock-http` | An HTTP server whose routes the script sets with `source-exec`: `path`, and optionally `method`, `query`, `headers-match`, `status`, `headers`, `body`, `delay-ms`, `times`, `repeat` (the body is `body` that many times over, with any `{i}` in it replaced by each copy's index, so the copies differ as real records do) and `encoding: gzip` or `encoding: zstd` (the body is sent compressed, gzip at its best level or zstd at level 3, with `Content-Encoding`, for a response small on the wire that decodes to many times its size); `reset` removes them all. `source-query` reads what it received: `count <path>`, `log <path>`, `header <path> <name>`. `${sources.<name>.url}` is the instance's base URL; `.port` and `.prefix` build one that names the server another way (`http://localhost:${sources.api.port}${sources.api.prefix}`). |
+
+`partitionable: true` on a `mysql` source puts only `spiced`'s connector path through an in-process TCP proxy; harness traffic remains direct.
+During a partition, the proxy holds bytes in both directions, delays new upstream connections, and loses a source close.
+After healing, a client that writes on a connection the source closed gets a TCP RST; a client that does not write stays connected and silent.
+The proxy terminates the client TCP connection, so it answers keepalive probes and keepalive cannot detect the lost source close.
+It does not model TCP retransmission or backpressure; it holds up to 1 MiB per direction, then stops reading that side until healing.
+`stall-source` stops relaying on every open connection for the rest of the run, like a relay that keeps the source side alive but stops delivering; new connections relay normally. `throttle-source` caps the rate of bytes from the source to `spiced`.
 
 **A source shared by every instance.** `shared: true` on a source gives every
 instance of a run the same namespace (database) instead of one each, for
@@ -312,24 +319,26 @@ Spice's own `${secrets:…}` and `${env:…}` pass through to `spiced`.
 | `start: {}` | Start `spiced` and wait for `/v1/ready` and the Flight port (`ready-timeout:` to change the wait). Fails early if a dataset stays in `Error` while not ready. `{ ready: false }` waits only for HTTP, for datasets expected to fail. `{ wait: false }` waits for nothing, for a `spiced` expected not to serve yet; a later `wait-ready` waits for it. `patch:` (shaped like a variant) changes the spicepod for this and every later start. `exits: <pattern>` expects `spiced` to refuse to start instead: it must exit with a failure, without answering `/health`, and its log must match the pattern; the steps after it run with `spiced` stopped. |
 | `stop: {}` | SIGTERM, then SIGKILL after 45 s; fails if the shutdown wasn't clean. |
 | `kill-spiced: {}` | SIGKILL; `{ signal: STOP-then-KILL }` freezes it first. |
-| `restart: {}` | Stop (or `{ kill: KILL }`) and start again; takes `start`'s options. |
+| `restart: {}` | Stop (or `{ kill: KILL }`) and start again; takes `start`'s options. Prints how long after the start it was ready. |
 | `upgrade: {}` | Like `restart`, but starts the binary under test (see [Upgrades](#upgrades)). |
 | `downgrade: {}` | Like `restart`, but starts the binary the instance started on, the release `from:` or `--from` names: a rollback after an `upgrade`. |
 | `wait-ready: { timeout }` | Wait for `/v1/ready`. |
 | `edit-spicepod: <patch>` | Rewrite the running instance's spicepod (for `--pods-watcher-enabled`). |
 | `start-source`, `stop-source`, `pause-source`, `unpause-source: <name>` | Control a source container; it keeps its host port across a stop. |
+| `partition-source`, `heal-source: <name>` | Partition or restore a `partitionable` source's connector path; see the MySQL source description above. |
+| `stall-source: <name>`, `throttle-source: { <name>: <bytes per second> }`, `unthrottle-source: <name>` | Stall the open connections, or cap or uncap the bandwidth, of a `partitionable` source's connector path. |
 | `source-exec: { <name>: <sql, list, or { file }> }` | Run statements on a source, in this instance's database. On an object store (`rustfs`), one command per line in the instance's bucket: `delete-first <prefix> <contains>` and `truncate-first <prefix> <contains>` delete, or keep the first half of, the first key in key order under the prefix that contains the text; `copy <from-prefix> <to-prefix>` copies every object under a prefix, and `delete-prefix <prefix>` deletes them. |
 | `write: { <source>: <sql or list> }` | Execute PostgreSQL DML on the required `mirror: <postgres source>` and apply its row images to the target. `key: <column>` defaults to `id`. |
 | `source-query: { <name>: <sql> }` | Ask a source directly and check `expect: { rows }`. |
 | `generate: { <source>: <table spec> }` | Create a table of seeded generated rows (see below); `mirror: <source>` loads the same rows into a database. |
 | `dbgen: { scale, into: [<source>…] }` | Load TPC-H, generated with the `duckdb` CLI and cached. |
 | `query: <sql>` | Run SQL over Flight and check the answer (see Checking answers). |
-| `spice-exec: <sql>` | Run a statement through `/v1/sql` (accepts `BEGIN; …; COMMIT;`); `expect-error`. |
+| `spice-exec: <sql>` | Run a statement through `/v1/sql` (accepts `BEGIN; …; COMMIT;`); `expect-error`. `times: n` runs it n times in a row, `${i}` in it the run's number from 1, and prints the [latency](#latency). |
 | `flight-put: { dataset, rows \| from-source }` | Write rows with Flight `DoPut`; `times: n` repeats it. |
-| `flight-exec: <sql>` | Flight SQL `ExecuteUpdate`; `count: n` affected rows. |
-| `http: { path, method, query, headers, body, api-key }` | One request; `query:` maps URL parameters, which are encoded and appended to `path`. `expect: { status, headers, lacks-headers, body-contains, body-matches, body-lacks, json }`; `json` checks the body as JSON (see [JSON responses](#json-responses)). `expect: { refused: true }` requires that nothing accepts the connection. |
+| `flight-exec: <sql>` | Flight SQL `ExecuteUpdate`; `count: n` affected rows. `times: n` as for `spice-exec`, with `count` checked on each run. |
+| `http: { path, method, query, headers, body, api-key }` | One request; `query:` maps URL parameters, which are encoded and appended to `path`. `expect: { status, headers, lacks-headers, body-contains, body-matches, body-lacks, json }`; `json` checks the body as JSON (see [JSON responses](#json-responses)). `expect: { refused: true }` requires that nothing accepts the connection. `capture: { <name>: <JSON Pointer> }` keeps one value of the JSON body, once the expectations hold, for later steps to use as `${captured.<name>}` in a path, query, header or body: `capture: { id: /queries/0/query_id }`, then `path: '/v1/queries/${captured.id}/cancel'`. |
 | `spice: [args…]` | Run the `spice` CLI against the instance, in the instance's directory (so `spice dataset configure` edits its `spicepod.yaml`); `input` is written to its standard input, for an interactive command's prompts; `output-contains`, `expect-error`. A spicepod the command changes becomes that of the tier the step reaches (the upstream's, or the sidecar's on `on: sidecar`), so a later `start` or `restart` keeps the change. |
-| `refresh: <dataset>` | Trigger a refresh and wait for it to finish; `expect-error`; `wait: false` only triggers it. |
+| `refresh: <dataset>` | Trigger a refresh and wait for it to finish; `expect-error`; `wait: false` only triggers it. `times: n` refreshes n times in a row and prints the [latency](#latency) of each, from the trigger until it is seen finished (polled every 10 ms); `drive: { <source>: <sql> }` beside it runs a statement on the source before each, untimed, `${i}` in it the refresh's number, so each refresh has new rows to load. |
 | `explain: <sql>` | `EXPLAIN` (`analyze: true`), requiring `contains:` fragments or the absence of `omits:` ones. |
 | `assert-status: { dataset, status, message-contains, ready, has, lacks }` | Check a dataset's status from `/v1/datasets`. |
 | `assert-log: { contains, lacks, count, clean, allow }` | Check the instance's `spiced.log` with regular expressions; `count: { <pattern>: N \| '>=N' }`. |
@@ -340,8 +349,8 @@ Spice's own `${secrets:…}` and `${env:…}` pass through to `spiced`.
 | `mark-metrics: <id>` | Keep a `/metrics` scrape for a later `wait-metric … since:`. |
 | `mark-files: <id>` or `{ id, matching }` | Record the size and contents of every file under the instance's directory (but `spicepod.yaml` and `spiced.log`), or of those whose relative path matches a `matching` pattern, for a later `assert-files: { unchanged-since: <id> }`. Fails when it records nothing. |
 | `wait-metric: { name, labels, above \| below \| increases \| increased-by \| absent, since, timeout, drive }` | Wait for a series to meet a condition. `absent: true` waits for no series with that name and labels, for one that stops reporting; it also holds for a name that never existed, so wait for the series to be there first. `drive` writes new data each round while waiting, for conditions (such as a compaction) that need new data rather than time. |
-| `background: { id, query \| source-exec, concurrency, every, expect }` | Loop a query or a source write until `stop-background: <id>`. `expect: { column: value }` is an invariant every answer must keep. `${round}` counts iterations. |
-| `stop-background: { id, allow }` | Stop it; fails on any error not matching `allow`. Prints the iteration count, the P99 latency and the commonest allowed errors. |
+| `background: { id, query \| source-exec \| lag, concurrency, every, expect }` | Loop a query or a source write until `stop-background: <id>`. `expect: { column: value }` is an invariant every answer must keep. `${round}` counts iterations, and `${now_us}` is the host's time in microseconds as each starts, for a writer to stamp rows with. `lag: <sql>` polls Spice every `every` for [change lag](#change-lag). |
+| `stop-background: { id, allow, expect-samples, writer }` | Stop it; fails on any error not matching `allow`. Prints the iteration count, the [latency](#latency) of every iteration and the commonest allowed errors. For a `lag` sampler, `expect-samples: { <source>: <sql> }` is the number of changes it must have sampled, and `writer: <id>` a background stopped before it whose iteration latencies it prints. |
 | `load: { queries \| corpus, clients, duration \| count, expect, faults, recover-within, … }` | Queries from many clients at once, every answer checked, with faults applied while they run (see [Load](#load)). |
 | `kill-executor: n`, `start-executors: {}`, `add-executor: {}` | Cluster: kill executor n, restart the stopped ones, or start a spare (`defaults.cluster.spare`). |
 | `corpus: <file.sql>` | One `query` per statement in the file (see Corpora). |
@@ -587,9 +596,11 @@ instance (`on:` chooses).
 - **Output.** The step reports its queries, right answers per second, and
   the P99 and P99.9 latency of the right answers with their count; a
   percentile needs ten answers beyond it (1,000 for P99, 10,000 for P99.9)
-  and reads `n/a` without them. With faults it adds each fault's time and
-  window, and the right answers and errors of the queries started before,
-  during and after the windows. The three commonest errors follow, numbers
+  and reads `n/a` without them. A load of several queries then prints a line
+  per query, named after its corpus file (`q1`) or by its place (`#3`), with
+  its right answers, P99, P99.9 and maximum under the same rule. With faults
+  it adds each fault's time and window, and the right answers and errors of
+  the queries started before, during and after the windows. The three commonest errors follow, numbers
   masked:
 
 ```text
@@ -604,6 +615,115 @@ instance (`on:` chooses).
 
 - **Bounds** (`min-qps`, `max-p99`, `max-p999`) fail the step when missed;
   one whose percentile has too few answers fails rather than passes.
+
+### Latency
+
+A `spice-exec`, `flight-exec` or `refresh` step with `times: n` runs n times
+in a row, each run waiting for the one before, and prints their count, P99,
+P99.9 and maximum, under the same rule as a load: a percentile needs ten
+samples beyond it and reads `n/a` without them. Every run must succeed, so
+`times` does not combine with `expect-error`; the first failure fails the
+step and names its run. `${i}` in the statement is the run's number, from 1,
+so each run can write different rows:
+
+```yaml
+  - spice-exec: >
+      INSERT INTO lineitem_w SELECT * FROM lineitem
+      WHERE l_orderkey > (${i} - 1) * 6000 AND l_orderkey <= ${i} * 6000
+    times: 1000
+```
+
+```text
+   ok   flag-off               6 spice-exec: INSERT INTO lineitem_w SELECT * FROM lineitem WHERE l_orderkey > (${i} - 1) … (10.3s) 1000 runs: p99 26.1ms, p99.9 n/a (needs 10000 runs), max 35.0ms
+```
+
+`stop-background` and `load` print the same percentiles, with their right
+answers per second. A load's rate is over its window: from its start, with
+every client already connected, until its last answer, the queries in flight
+when it ends included. A background's is over the time from its start to its
+`stop-background`; with `every:` its loops are paced, so its rate is that pace
+(the line says `paced at one per …`), not what the runtime could serve. A
+`stop-background` whose loops never succeeded fails: it measured nothing.
+Each of these steps, when it passes, also writes every
+sample to `--results` (`timings`; for a load or a background, also
+`answers_per_s`, for a load `by_query`, and for a paced background
+`paced_every_ms`), so the
+samples of several runs (`--runs-per-script`, or separate runs) can be pooled
+for a percentile no one run has the samples for. The steps set no bounds: the
+hosts that run them vary too much for a fixed one, so judging a number is left
+to whoever reads it.
+
+**Performance scripts** live in
+[`test/spicescript/perf/`](../../test/spicescript/perf/), one per workload,
+each with its arms as variants. No CI job runs them: CI passes
+`test/spicescript` and `test/spicescript/known-failing`, and a directory
+expands to the scripts directly in it. Run one arm, keeping every sample:
+
+```bash
+target/debug/testoperator script --jobs 1 --variant flag-off \
+  --spiced target/release/spiced --results perf-results.json \
+  test/spicescript/perf/perf-object-native-append.yaml
+```
+
+The ingest scripts (appends and full refreshes) run point lookups (100 a
+second) and an analytical join (20 a second) beside every write phase and
+report the latency of both. The load is fixed, so every arm carries the same
+one; capacity is what the queries script's sweep measures.
+
+Throughput is a sweep of `load` steps over the same queries, each a closed
+loop of `clients` for a fixed `duration`, read off each step's right answers
+per second and P99:
+
+```yaml
+  - load: { queries: *lookups, clients: 1, duration: 30s }
+  - load: { queries: *lookups, clients: 8, duration: 30s }
+  - load: { queries: *lookups, clients: 32, duration: 30s }
+```
+
+For numbers to quote, run with `--jobs 1` on an otherwise idle machine and
+interleave the arms; pool the `--results` samples of several runs for a
+percentile one run has too few samples for.
+
+### Change lag
+
+A `background` with `lag: <sql>` measures how long each change takes to
+become visible in Spice, on the host's clock alone. A writer stamps every row
+it changes with `${now_us}`; the sampler's query returns the changed rows with
+that stamp as `stamp_us`, and filters on `${since}`, the greatest stamp it has
+seen (at first, the time it started). Each answer row not seen before is one
+change, sampled from its stamp to the answer that first showed it, so a
+change needs columns that tell its versions apart (a version counter). The
+lag is overstated by at most that poll's window, from the previous poll's
+send to this answer, and by the writer's time from its stamp to the commit,
+at most its iteration (for a `source-exec` on MySQL, the `docker exec` of the
+client too); `writer: <id>` on the sampler's `stop-background` prints that
+writer's iteration latencies beside the lags. Both clocks read one monotonic
+base, so a step of the wall clock does not move a lag. A change overwritten
+or deleted before a poll sees it is never sampled, so a deletion is not
+measured, and a writer should change no key twice within a run, or a lag
+longer than the gap is missed rather than measured; `expect-samples` on the
+`stop-background` catches any change missed. The sampler polls once more as
+it stops. For a Cayenne `refresh_mode: changes` dataset, a scan reuses a
+view of the table up to 1 s old by default, so the lag is the freshness a
+reader sees, up to 1 s of reuse included; `CAYENNE_SCAN_VIEW_FRESHNESS_MS=0`
+in `spiced`'s environment (a variant's `env:`) captures a view for every
+scan, for the time to apply.
+
+```yaml
+  - background: { id: lag, lag: 'SELECT id, ver, stamp_us FROM orders WHERE stamp_us >= ${since}', every: 25ms }
+  - background:
+      id: writer
+      every: 200ms
+      source-exec: { src: 'UPDATE orders SET ver = ver + 1, stamp_us = ${now_us} WHERE id > (${round} - 1) * 100 AND id <= ${round} * 100' }
+  - sleep: 180s
+  - stop-background: writer
+  - query: SELECT * FROM orders
+    eventually: 120s
+  - stop-background: { id: lag, writer: writer, expect-samples: { src: SELECT sum(ver) FROM orders } }
+```
+
+The `stop-background` prints the lags' P99, P99.9 and maximum, the poll
+windows' and the writer's, and writes every lag to `--results`.
 
 ### Source-neutral writes
 
@@ -868,6 +988,7 @@ fails anywhere.
 | `runner/checks.rs` | Status, log, file and metric assertions. |
 | `runner/background.rs` | Background loops and their invariants. |
 | `runner/load.rs` | Load steps: concurrent clients, every answer checked, faults and their windows, throughput and latency. |
+| `runner/timing.rs` | Latency percentiles and their summary line, for every step that reports them. |
 | `runner/api.rs` | Refreshes, the `spice` CLI, HTTP steps, source queries. |
 | `json_assert.rs` | JSON Pointer predicates for the `http` step's `expect: { json }`. |
 | `runner/generators.rs` | TLP, random queries, sqllogictest. |

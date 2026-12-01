@@ -67,6 +67,7 @@ pub use ddl::CayenneDdlHandler;
 pub(crate) mod bounded_fifo;
 pub mod cte_materialization;
 pub mod dataset_storage;
+pub mod definition;
 pub mod logical_optimizer;
 pub mod maintained_aggregate;
 pub mod metadata;
@@ -125,7 +126,7 @@ pub mod stats;
 pub mod stats_aggregate;
 
 pub use catalog::MetadataCatalog;
-pub use catalog::{CatalogError, CatalogResult};
+pub use catalog::{CatalogError, CatalogResult, ColdTombstoneKeep};
 pub use catalog_provider::{
     CayenneCatalogProvider, CayenneCatalogProviderConfig, CayenneSchemaProvider,
 };
@@ -134,11 +135,14 @@ pub use cte_materialization::{
     CTE_SCAN_NODE_NAME, CayenneCteMaterialization, CayenneCteMaterializationPlanner,
     MATERIALIZED_CTE_NODE_NAME,
 };
+pub use definition::DatasetDefinition;
 pub use metadata::{
     CdcDurability, DataFile, DeleteFile, InlinedData, InlinedDataStats, InlinedDelete,
     ObjectStoreConfig, PartitionMetadata, StorageClass, TableMetadata, TableStatistics,
 };
-pub use metastore::sqlite::{SqliteAutoVacuum, SqliteMetastoreConfig, set_sqlite_metastore_config};
+pub use metastore::sqlite::{
+    SqliteAutoVacuum, SqliteMetastoreConfig, set_sqlite_metastore_config, sqlite_metastore_config,
+};
 #[cfg(feature = "partition-table-provider")]
 pub use partition_creator::{CayennePartitionCreator, partition_column_labels};
 pub use provider::RebuildableWrite;
