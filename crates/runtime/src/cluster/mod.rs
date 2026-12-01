@@ -1330,13 +1330,16 @@ pub(crate) async fn initialize_cluster_scheduler_future(
 
     if let Some(config) = app.runtime.resolved_scheduler() {
         if rt.partition_store().is_some() {
-            // Validate all accelerated datasets/views have partition keys
-            // for distributed partition assignment.
-            partition::validate_partition_keys(&app).map_err(|e| {
-                crate::Error::FailedToStartClusterScheduler {
-                    source: Box::new(e),
-                }
-            })?;
+            // Only accelerations with `partition_by` are partition-sharded across
+            // executors. Accelerations without it are served locally on the scheduler,
+            // so they are not a startup error.
+            let local = partition::locally_accelerated_components(&app);
+            if !local.is_empty() {
+                tracing::info!(
+                    components = ?local,
+                    "Accelerated components without `partition_by` are served locally on the scheduler (not distributed to executors; async queries reject them)"
+                );
+            }
 
             // Seed partition metadata for all accelerated tables. Requires the
             // PartitionService to have been wired onto `DataFusion` during

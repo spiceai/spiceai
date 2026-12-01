@@ -37,8 +37,8 @@ use tonic::transport::Channel;
 use super::Result;
 use crate::{
     cluster::partition::{
-        MissingPartitionKeysSnafu, PartitionAllocationRequestSnafu,
-        PartitionExpressionDeserializationSnafu, service::PartitionService,
+        PartitionAllocationRequestSnafu, PartitionExpressionDeserializationSnafu,
+        service::PartitionService,
     },
     datafusion::DataFusion,
 };
@@ -84,36 +84,30 @@ pub async fn initialize_partition_metadata(
     Ok(())
 }
 
-/// Verify that all accelerated datasets and views have at least one `partition_by`
-/// key configured, which is required for cluster partition assignment.
-pub fn validate_partition_keys(app: &App) -> Result<()> {
-    for ds in &app.datasets {
-        if ds
-            .acceleration
-            .as_ref()
-            .is_some_and(|acc| acc.partition_by.is_empty())
-        {
-            return MissingPartitionKeysSnafu {
-                component_type: "dataset",
-                name: ds.name.clone(),
-            }
-            .fail();
-        }
-    }
-    for view in &app.views {
-        if view
-            .acceleration
-            .as_ref()
-            .is_some_and(|acc| acc.partition_by.is_empty())
-        {
-            return MissingPartitionKeysSnafu {
-                component_type: "view",
-                name: view.name.clone(),
-            }
-            .fail();
-        }
-    }
-    Ok(())
+/// Names of enabled accelerated datasets and views that have no `partition_by` keys.
+///
+/// Only accelerations with `partition_by` are partition-sharded across executors
+/// (see [`accelerated_tables`]). An enabled acceleration without it is local to the
+/// scheduler: it is served over `/v1/sql` and Flight SQL and is rejected by the
+/// async queries API. A disabled acceleration is not an acceleration at all.
+/// Neither is an error, so scheduler startup does not gate on them.
+#[must_use]
+pub fn locally_accelerated_components(app: &App) -> Vec<String> {
+    let datasets = app
+        .datasets
+        .iter()
+        .filter(|ds| is_local_acceleration(ds.acceleration.as_ref()))
+        .map(|ds| ds.name.clone());
+    let views = app
+        .views
+        .iter()
+        .filter(|view| is_local_acceleration(view.acceleration.as_ref()))
+        .map(|view| view.name.clone());
+    datasets.chain(views).collect()
+}
+
+fn is_local_acceleration(acc: Option<&spicepod::acceleration::Acceleration>) -> bool {
+    acc.is_some_and(|acc| acc.enabled && acc.partition_by.is_empty())
 }
 
 /// Returns the first accelerated, partitioned table from `app` that isn't
@@ -210,4 +204,92 @@ pub async fn executor_request_initial_partitions(
     }
 
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use app::AppBuilder;
+    use spicepod::{
+        acceleration::Acceleration,
+        component::{dataset::Dataset, view::View},
+    };
+
+    use super::*;
+
+    fn partitioned() -> Acceleration {
+        Acceleration {
+            enabled: true,
+            partition_by: vec![PartitionedBy {
+                name: "expr0".to_string(),
+                expression: "bucket(4, id)".to_string(),
+            }],
+            ..Acceleration::default()
+        }
+    }
+
+    fn unpartitioned(enabled: bool) -> Acceleration {
+        Acceleration {
+            enabled,
+            ..Acceleration::default()
+        }
+    }
+
+    fn dataset(name: &str, acc: Option<Acceleration>) -> Dataset {
+        let mut ds = Dataset::new("memory:data", name);
+        ds.acceleration = acc;
+        ds
+    }
+
+    #[test]
+    fn scheduler_start_accepts_unpartitioned_accelerated_dataset() {
+        let app = AppBuilder::new("t")
+            .with_dataset(dataset("orders", Some(unpartitioned(true))))
+            .with_dataset(dataset("orders_fed", None))
+            .build();
+        assert_eq!(locally_accelerated_components(&app), vec!["orders"]);
+        assert!(accelerated_tables(&Arc::new(app)).is_empty());
+    }
+
+    #[test]
+    fn scheduler_start_accepts_unpartitioned_accelerated_view() {
+        let app = AppBuilder::new("t")
+            .with_view(View::new("v".to_string()).with_acceleration(unpartitioned(true)))
+            .build();
+        assert_eq!(locally_accelerated_components(&app), vec!["v"]);
+    }
+
+    #[test]
+    fn scheduler_start_ignores_disabled_acceleration() {
+        let app = AppBuilder::new("t")
+            .with_dataset(dataset("orders", Some(unpartitioned(false))))
+            .with_view(View::new("v".to_string()).with_acceleration(unpartitioned(false)))
+            .build();
+        assert!(locally_accelerated_components(&app).is_empty());
+        assert!(accelerated_tables(&Arc::new(app)).is_empty());
+    }
+
+    #[test]
+    fn only_enabled_partitioned_acceleration_is_distributed() {
+        let app = Arc::new(
+            AppBuilder::new("t")
+                .with_dataset(dataset("sharded", Some(partitioned())))
+                .with_dataset(dataset("local", Some(unpartitioned(true))))
+                .with_dataset(dataset("off", Some(unpartitioned(false))))
+                .with_dataset(dataset("plain", None))
+                .with_view(View::new("sharded_view".to_string()).with_acceleration(partitioned()))
+                .with_view(
+                    View::new("local_view".to_string()).with_acceleration(unpartitioned(true)),
+                )
+                .build(),
+        );
+        let mut local = locally_accelerated_components(&app);
+        local.sort();
+        assert_eq!(local, vec!["local", "local_view"]);
+        let mut names: Vec<String> = accelerated_tables(&app)
+            .keys()
+            .map(ToString::to_string)
+            .collect();
+        names.sort();
+        assert_eq!(names, vec!["sharded", "sharded_view"]);
+    }
 }
