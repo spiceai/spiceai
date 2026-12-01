@@ -67,6 +67,8 @@ const INLINE_PUT_THRESHOLD: usize = 4 * 1024 * 1024 - 4096;
 
 const STORE_TAG: &str = "SharepointObjectStore";
 
+type ByteStream = BoxStream<'static, ObjectStoreResult<Bytes>>;
+
 /// Controls what happens on write when a file with the same path exists.
 /// Maps to SharePoint's `@microsoft.graph.conflictBehavior` header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -116,9 +118,6 @@ impl FromStr for ConflictBehavior {
 /// the runtime on a pathological `COPY TO`.
 const DEFAULT_MAX_PUT_BYTES: usize = 1024 * 1024 * 1024;
 
-/// Hard cap on the response body a single `get` buffers in memory. Default: 2 GiB.
-const DEFAULT_MAX_GET_BYTES: u64 = 2 * 1024 * 1024 * 1024;
-
 /// Configuration applied to all operations against a [`SharepointObjectStore`].
 #[derive(Debug, Clone, Copy)]
 pub struct SharepointObjectStoreConfig {
@@ -127,9 +126,6 @@ pub struct SharepointObjectStoreConfig {
     /// instead of silently buffering them all in memory. Defaults to
     /// [`DEFAULT_MAX_PUT_BYTES`] (1 GiB).
     pub max_put_bytes: usize,
-    /// Reject a `get` whose response body exceeds this many bytes. Defaults to
-    /// [`DEFAULT_MAX_GET_BYTES`] (2 GiB).
-    pub max_get_bytes: u64,
 }
 
 impl Default for SharepointObjectStoreConfig {
@@ -137,7 +133,6 @@ impl Default for SharepointObjectStoreConfig {
         Self {
             conflict_behavior: ConflictBehavior::default(),
             max_put_bytes: DEFAULT_MAX_PUT_BYTES,
-            max_get_bytes: DEFAULT_MAX_GET_BYTES,
         }
     }
 }
@@ -407,29 +402,23 @@ impl ObjectStore for SharepointObjectStore {
             });
         }
 
-        let max_get_bytes = self.config.max_get_bytes;
-        if options.range.is_none() && meta.size > max_get_bytes {
-            return Err(get_too_large(location, max_get_bytes));
-        }
-
-        // `get_content` returns the object size from the fetched response, so
-        // `range` / `meta.size` agree with the returned data even when the
-        // Graph `head` response reported a stale or missing `size`.
-        let (bytes, range, total_size) = with_original_location(
+        // `get_content` takes the object size from the content response when
+        // it carries one, so `range` / `meta.size` agree with the returned
+        // data even when the Graph `head` response reported a stale `size`.
+        let (stream, range, total_size) = with_original_location(
             get_content(
                 &self.client,
                 &drive,
                 &in_drive,
                 options.range.as_ref(),
-                max_get_bytes,
+                meta.size,
             )
             .await,
             location,
         )?;
 
-        let stream = futures::stream::once(async move { Ok(bytes) });
         Ok(GetResult {
-            payload: GetResultPayload::Stream(Box::pin(stream)),
+            payload: GetResultPayload::Stream(stream),
             attributes: Attributes::default(),
             range,
             meta: ObjectMeta {
@@ -1065,21 +1054,20 @@ async fn head_drive_item(
     Ok(meta)
 }
 
-/// Fetch an item's content, returning the bytes, their range within the
-/// object, and the object's size.
+/// Fetch an item's content as a stream, returning the stream, its range
+/// within the object, and the object's size.
 ///
-/// A ranged read sends a `Range` header. On `206` the body is the returned
-/// range and the size comes from `Content-Range`. On `200` (a server that
-/// ignores `Range`) the size is the body length and only the requested window
-/// is copied out, so the full body is dropped. No body above `max_get_bytes`
-/// is buffered.
+/// A ranged read sends a `Range` header. On `206` the body is the range given
+/// by `Content-Range`. On `200` the body is the whole object, of
+/// `Content-Length` bytes or `head_size` bytes when the response declares no
+/// length, and only the requested window of it is streamed.
 async fn get_content(
     client: &GraphClient,
     drive: &DriveRef,
     item_path: &Path,
     range: Option<&GetRange>,
-    max_get_bytes: u64,
-) -> ObjectStoreResult<(Bytes, Range<u64>, u64)> {
+    head_size: u64,
+) -> ObjectStoreResult<(ByteStream, Range<u64>, u64)> {
     let graph_path = SharepointObjectStore::graph_path(item_path);
     let mut request = match drive_chain(client, drive) {
         DriveChain::ById(c) => c.item_by_path(&graph_path).get_items_content(),
@@ -1101,7 +1089,7 @@ async fn get_content(
         && status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE
         && let Some((empty, total)) = range_past_end(r, content_range.as_deref())
     {
-        return Ok((Bytes::new(), empty, total));
+        return Ok((futures::stream::empty().boxed(), empty, total));
     }
     if status == reqwest::StatusCode::NOT_FOUND {
         return Err(object_store::Error::NotFound {
@@ -1119,88 +1107,86 @@ async fn get_content(
         )));
     }
 
-    let (body, returned, total_size) = match range {
-        Some(_) if status == reqwest::StatusCode::PARTIAL_CONTENT => {
-            let (returned, total_size) = content_range
-                .as_deref()
-                .and_then(parse_content_range)
-                .ok_or_else(|| {
-                    generic_err(format!(
-                        "partial content for {item_path} has an invalid Content-Range: {content_range:?}"
-                    ))
-                })?;
-            let len = returned.end - returned.start;
-            if len > max_get_bytes {
-                return Err(get_too_large(item_path, max_get_bytes));
-            }
-            let body = read_body_bounded(response, len)
-                .await?
-                .filter(|b| u64::try_from(b.len()).is_ok_and(|n| n == len))
-                .ok_or_else(|| {
-                    generic_err(format!(
-                        "partial content for {item_path} does not match Content-Range {content_range:?}"
-                    ))
-                })?;
-            (body, returned, total_size)
-        }
+    let (returned, total_size) = match range {
+        Some(_) if status == reqwest::StatusCode::PARTIAL_CONTENT => content_range
+            .as_deref()
+            .and_then(parse_content_range)
+            .ok_or_else(|| {
+                generic_err(format!(
+                    "partial content for {item_path} has an invalid Content-Range: {content_range:?}"
+                ))
+            })?,
         _ => {
-            let body = read_body_bounded(response, max_get_bytes)
-                .await?
-                .ok_or_else(|| get_too_large(item_path, max_get_bytes))?;
-            let total_size = u64::try_from(body.len()).unwrap_or(u64::MAX);
-            (body, 0..total_size, total_size)
+            let total_size = response.content_length().unwrap_or(head_size);
+            (0..total_size, total_size)
         }
     };
 
     let wanted = range.map_or(0..total_size, |r| resolve_range(r, total_size));
-    if wanted == returned {
-        return Ok((body, wanted, total_size));
+    if wanted.start < returned.start || wanted.end > returned.end {
+        return Err(generic_err(format!(
+            "content for {item_path} covers bytes {returned:?}, not the requested {wanted:?}"
+        )));
     }
-    let window = (wanted.start >= returned.start && wanted.end <= returned.end)
-        .then(|| {
-            let start = usize::try_from(wanted.start - returned.start).ok()?;
-            let end = usize::try_from(wanted.end - returned.start).ok()?;
-            body.get(start..end).map(Bytes::copy_from_slice)
-        })
-        .flatten()
-        .ok_or_else(|| {
-            generic_err(format!(
-                "content for {item_path} covers bytes {returned:?}, not the requested {wanted:?}"
-            ))
-        })?;
-    Ok((window, wanted, total_size))
+    let stream = body_window(response, returned, wanted.clone(), item_path.clone());
+    Ok((stream, wanted, total_size))
 }
 
-/// Read a response body in chunks. Returns `None` once the body exceeds
-/// `limit` bytes.
-async fn read_body_bounded(
-    mut response: reqwest::Response,
-    limit: u64,
-) -> ObjectStoreResult<Option<Bytes>> {
-    let declared = response.content_length();
-    if declared.is_some_and(|n| n > limit) {
-        return Ok(None);
-    }
-    let mut body = Vec::with_capacity(declared.and_then(|n| usize::try_from(n).ok()).unwrap_or(0));
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|e| object_store::Error::Generic {
-            store: STORE_TAG,
-            source: Box::new(e),
-        })?
-    {
-        if body
-            .len()
-            .checked_add(chunk.len())
-            .and_then(|n| u64::try_from(n).ok())
-            .is_none_or(|n| n > limit)
-        {
-            return Ok(None);
+/// Stream bytes `window` of the object from a response whose body holds
+/// bytes `body`. The stream fails if the body ends before `body.end` or runs
+/// past it, and stops reading once `window` is complete.
+fn body_window(
+    response: reqwest::Response,
+    body: Range<u64>,
+    window: Range<u64>,
+    item_path: Path,
+) -> ByteStream {
+    let state = (response, body.start, item_path);
+    futures::stream::try_unfold(state, move |(mut response, mut pos, item_path)| {
+        let (body, window) = (body.clone(), window.clone());
+        async move {
+            loop {
+                if pos >= window.end && window.end < body.end {
+                    return Ok(None);
+                }
+                let chunk = response.chunk().await.map_err(|e| {
+                    generic_err(format!(
+                        "reading content of {item_path} failed: {}",
+                        e.without_url()
+                    ))
+                })?;
+                let Some(chunk) = chunk else {
+                    if pos < body.end {
+                        return Err(generic_err(format!(
+                            "content of {item_path} ended at byte {pos}, before byte {}",
+                            body.end
+                        )));
+                    }
+                    return Ok(None);
+                };
+                let start = pos;
+                pos = u64::try_from(chunk.len())
+                    .ok()
+                    .and_then(|n| start.checked_add(n))
+                    .filter(|end| *end <= body.end)
+                    .ok_or_else(|| {
+                        generic_err(format!(
+                            "content of {item_path} runs past byte {}",
+                            body.end
+                        ))
+                    })?;
+                let offset = |at: u64| {
+                    usize::try_from(at.saturating_sub(start))
+                        .map_or(chunk.len(), |n| n.min(chunk.len()))
+                };
+                let (from, to) = (offset(window.start), offset(window.end));
+                if from < to {
+                    return Ok(Some((chunk.slice(from..to), (response, pos, item_path))));
+                }
+            }
         }
-        body.extend_from_slice(&chunk);
-    }
-    Ok(Some(Bytes::from(body)))
+    })
+    .boxed()
 }
 
 /// Parse a `Content-Range: bytes {first}-{last}/{size}` value into the
@@ -1231,12 +1217,6 @@ fn range_past_end(range: &GetRange, content_range: Option<&str>) -> Option<(Rang
 /// True when `range` selects no bytes, which a `Range` header cannot express.
 fn is_empty_range(range: &GetRange) -> bool {
     range.is_valid().is_err() || matches!(range, GetRange::Suffix(0))
-}
-
-fn get_too_large(location: &Path, max_get_bytes: u64) -> object_store::Error {
-    generic_err(format!(
-        "SharePoint read of {location} rejected: content exceeds max_get_bytes={max_get_bytes} (raise sharepoint_max_get_bytes to read larger files)"
-    ))
 }
 
 fn generic_err(message: String) -> object_store::Error {
@@ -1516,17 +1496,28 @@ mod tests {
         assert!(!is_empty_range(&GetRange::Suffix(8)));
     }
 
-    /// A response whose body reports its exact length, so
-    /// `content_length()` returns it.
-    fn response_with_body(len: usize) -> reqwest::Response {
-        reqwest::Response::from(http::Response::new(vec![7u8; len]))
+    type BodySender = futures::channel::mpsc::UnboundedSender<Result<Vec<u8>, std::io::Error>>;
+
+    /// Bytes `range` of a body whose byte `i` is `i % 251`.
+    fn body_bytes(range: Range<usize>) -> Vec<u8> {
+        (0..=250u8)
+            .cycle()
+            .skip(range.start)
+            .take(range.len())
+            .collect()
     }
 
     /// A response with no declared length, delivered in chunks of the given
     /// sizes.
     fn streamed_response(chunk_lens: &[usize]) -> reqwest::Response {
-        let chunks: Vec<Result<Vec<u8>, std::io::Error>> =
-            chunk_lens.iter().map(|&len| Ok(vec![7u8; len])).collect();
+        let mut at = 0;
+        let chunks: Vec<Result<Vec<u8>, std::io::Error>> = chunk_lens
+            .iter()
+            .map(|&len| {
+                at += len;
+                Ok(body_bytes(at - len..at))
+            })
+            .collect();
         let response = reqwest::Response::from(http::Response::new(reqwest::Body::wrap_stream(
             futures::stream::iter(chunks),
         )));
@@ -1534,25 +1525,101 @@ mod tests {
         response
     }
 
+    /// A response whose body chunks are sent through the returned sender and
+    /// which ends when the sender is dropped.
+    fn open_response() -> (reqwest::Response, BodySender) {
+        let (tx, rx) = futures::channel::mpsc::unbounded();
+        let response = reqwest::Response::from(http::Response::new(reqwest::Body::wrap_stream(rx)));
+        (response, tx)
+    }
+
+    async fn collect_window(stream: ByteStream) -> ObjectStoreResult<Vec<u8>> {
+        use futures::TryStreamExt;
+        let read = stream.try_fold(Vec::new(), |mut all, chunk| async move {
+            all.extend_from_slice(&chunk);
+            Ok(all)
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), read)
+            .await
+            .expect("the window should complete without waiting for more body")
+    }
+
     #[tokio::test]
-    async fn read_body_bounded_accepts_a_body_at_the_limit() {
-        for response in [response_with_body(1024), streamed_response(&[512, 512])] {
-            let body = read_body_bounded(response, 1024)
+    async fn body_window_returns_exactly_the_window_of_a_multi_chunk_body() {
+        for window in [0..20, 7..13, 3..17, 10..15, 15..20, 0..4] {
+            let object_window = u64::try_from(window.start).expect("offset should fit in u64")
+                ..u64::try_from(window.end).expect("offset should fit in u64");
+            let stream = body_window(
+                streamed_response(&[5, 5, 5, 5]),
+                0..20,
+                object_window,
+                Path::from("f"),
+            );
+            let bytes = collect_window(stream)
                 .await
-                .expect("reading the body should succeed")
-                .expect("a body at the limit should be accepted");
-            assert_eq!(body.len(), 1024);
+                .expect("the window should read");
+            assert_eq!(bytes, body_bytes(window.clone()), "window {window:?}");
         }
     }
 
     #[tokio::test]
-    async fn read_body_bounded_rejects_a_body_over_the_limit() {
-        for response in [response_with_body(1025), streamed_response(&[512, 513])] {
-            let body = read_body_bounded(response, 1024)
+    async fn body_window_counts_a_partial_body_from_its_first_byte() {
+        let stream = body_window(
+            streamed_response(&[4, 6]),
+            100..110,
+            100..110,
+            Path::from("f"),
+        );
+        let bytes = collect_window(stream)
+            .await
+            .expect("the partial body should read");
+        assert_eq!(bytes, body_bytes(0..10));
+    }
+
+    #[tokio::test]
+    async fn body_window_rejects_a_body_of_the_wrong_length() {
+        for (chunks, expected) in [
+            (&[5, 4][..], "ended at byte 9, before byte 10"),
+            (&[5, 6][..], "runs past byte 10"),
+            (&[5, 5, 1][..], "runs past byte 10"),
+        ] {
+            let stream = body_window(streamed_response(chunks), 0..10, 0..10, Path::from("f"));
+            let err = collect_window(stream)
                 .await
-                .expect("reading the body should succeed");
-            assert!(body.is_none(), "a body over the limit should be rejected");
+                .expect_err("a body of the wrong length should fail");
+            assert!(err.to_string().contains(expected), "got: {err}");
         }
+    }
+
+    #[tokio::test]
+    async fn body_window_stops_reading_at_the_end_of_the_window() {
+        let (response, tx) = open_response();
+        tx.unbounded_send(Ok(body_bytes(0..10)))
+            .expect("the body channel should be open");
+        let stream = body_window(response, 0..100, 2..8, Path::from("f"));
+        let bytes = collect_window(stream)
+            .await
+            .expect("the window should read");
+        assert_eq!(bytes, body_bytes(2..8));
+        drop(tx);
+    }
+
+    #[tokio::test]
+    async fn body_window_yields_each_chunk_as_it_arrives() {
+        let (response, tx) = open_response();
+        let mut stream = body_window(response, 0..20, 0..20, Path::from("f"));
+        for chunk in [0..10, 10..20] {
+            tx.unbounded_send(Ok(body_bytes(chunk.clone())))
+                .expect("the body channel should be open");
+            let next = tokio::time::timeout(std::time::Duration::from_secs(5), stream.next())
+                .await
+                .expect("a chunk should be yielded before the body ends")
+                .expect("the stream should not end early")
+                .expect("the chunk should read");
+            assert_eq!(next.as_ref(), body_bytes(chunk).as_slice());
+        }
+        drop(tx);
+        assert!(stream.next().await.is_none());
     }
 
     // ---- End-to-end object-store tests against a mocked Graph endpoint. ----
@@ -1730,6 +1797,9 @@ mod tests {
             /// Send `Content-Length` on content responses; otherwise the body
             /// ends when the connection closes.
             declare_length: bool,
+            /// Send this many content bytes, then wait for
+            /// [`DriveMockLog::resume`] before sending the rest.
+            pause_after: Option<usize>,
         }
 
         #[derive(Default)]
@@ -1740,6 +1810,8 @@ mod tests {
             /// Request heads of download requests, in arrival order.
             content_requests: std::sync::Mutex<Vec<String>>,
             content_bytes_sent: AtomicUsize,
+            /// Lets a paused content response finish.
+            resume: tokio::sync::Notify,
         }
 
         impl DriveMockLog {
@@ -1885,12 +1957,22 @@ mod tests {
                                     .expect("mock log lock should not be poisoned")
                                     .push(head.clone());
                             }
+                            let pause = item
+                                .pause_after
+                                .filter(|_| is_content)
+                                .map(|n| n.min(body.len()));
+                            let (now, later) = body.split_at(pause.unwrap_or(body.len()));
                             let mut resp = format!(
                                 "HTTP/1.1 {status}\r\n{extra}{length}Connection: close\r\n\r\n"
                             )
                             .into_bytes();
-                            resp.extend_from_slice(body);
+                            resp.extend_from_slice(now);
                             let _ = stream.write_all(&resp).await;
+                            if pause.is_some() {
+                                let _ = stream.flush().await;
+                                log.resume.notified().await;
+                            }
+                            let _ = stream.write_all(later).await;
                             let _ = stream.shutdown().await;
                         });
                     }
@@ -2160,12 +2242,10 @@ mod tests {
                     content,
                     honour_range: true,
                     declare_length: true,
+                    pause_after: None,
                 })
                 .await;
-                // The item is larger than `max_get_bytes`; a ranged read of it
-                // must still succeed.
-                let store = bounded_store(&url);
-                let result = store
+                let result = mock_store(&url)
                     .get_opts(
                         &Path::from("Documents/data.bin"),
                         ranged(GetRange::Suffix(8)),
@@ -2199,7 +2279,7 @@ mod tests {
         }
 
         #[test]
-        fn range_ignored_by_server_returns_an_owned_window() {
+        fn range_ignored_by_server_returns_exactly_the_window() {
             run_async(async {
                 let content = pattern(ITEM_LEN);
                 let (url, log) = start_drive_mock(MockDriveItem {
@@ -2207,121 +2287,132 @@ mod tests {
                     content: content.clone(),
                     honour_range: false,
                     declare_length: true,
+                    pause_after: None,
                 })
                 .await;
                 let store = mock_store(&url);
                 let location = Path::from("Documents/data.bin");
 
-                let window = store
-                    .get_opts(&location, ranged(GetRange::Bounded(16..24)))
-                    .await
-                    .expect("bounded read should succeed")
-                    .bytes()
-                    .await
-                    .expect("bounded bytes should collect");
-                assert_eq!(window.as_ref(), &content[16..24]);
-                let owned = window
-                    .try_into_mut()
-                    .expect("the window should be the only reference to its buffer");
-                assert!(
-                    owned.capacity() < 4096,
-                    "an 8-byte window keeps a {}-byte buffer alive",
-                    owned.capacity()
-                );
-
-                let suffix = store
-                    .get_opts(&location, ranged(GetRange::Suffix(8)))
-                    .await
-                    .expect("suffix read should succeed");
-                assert_eq!(suffix.range, ITEM_LEN - 8..ITEM_LEN);
-                let suffix = suffix.bytes().await.expect("suffix bytes should collect");
-                assert_eq!(suffix.as_ref(), &content[content.len() - 8..]);
+                for (range, expected) in [
+                    (GetRange::Bounded(16..24), 16..24),
+                    (GetRange::Bounded(100_000..3_000_000), 100_000..3_000_000),
+                    (GetRange::Suffix(8), ITEM_LEN - 8..ITEM_LEN),
+                ] {
+                    let result = store
+                        .get_opts(&location, ranged(range.clone()))
+                        .await
+                        .expect("ranged read should succeed");
+                    assert_eq!(result.range, expected, "{range}");
+                    assert_eq!(result.meta.size, ITEM_LEN);
+                    let bytes = result.bytes().await.expect("window should collect");
+                    let window = usize::try_from(expected.start).expect("offset fits in usize")
+                        ..usize::try_from(expected.end).expect("offset fits in usize");
+                    assert!(bytes.as_ref() == &content[window], "{range}: wrong bytes");
+                }
 
                 let requests = log.content_requests();
                 assert_eq!(header_value(&requests[0], "range"), Some("bytes=16-23"));
-                assert_eq!(header_value(&requests[1], "range"), Some("bytes=-8"));
+                assert_eq!(header_value(&requests[2], "range"), Some("bytes=-8"));
             });
         }
 
-        const MAX_GET: u64 = 64 * 1024;
-
-        fn bounded_store(url: &str) -> SharepointObjectStore {
-            mock_store_with(
-                url,
-                SharepointObjectStoreConfig {
-                    max_get_bytes: MAX_GET,
-                    ..SharepointObjectStoreConfig::default()
-                },
-            )
-        }
-
-        fn assert_max_get_error(err: &object_store::Error) {
-            assert!(
-                err.to_string().contains("max_get_bytes=65536"),
-                "expected a max_get_bytes error, got: {err}"
-            );
-        }
-
         #[test]
-        fn unranged_get_over_max_get_bytes_fails_before_fetching() {
+        fn unranged_get_yields_content_before_the_body_is_sent() {
             run_async(async {
+                let content = pattern(ITEM_LEN);
                 let (url, log) = start_drive_mock(MockDriveItem {
-                    item_json: item_json(Some(MAX_GET + 1)),
-                    content: pattern(MAX_GET + 1),
+                    item_json: item_json(Some(ITEM_LEN)),
+                    content: content.clone(),
                     honour_range: true,
                     declare_length: true,
+                    pause_after: Some(1024),
                 })
                 .await;
-                let err = bounded_store(&url)
-                    .get_opts(&Path::from("Documents/data.bin"), GetOptions::default())
+                let store = mock_store(&url);
+                let wait = std::time::Duration::from_secs(5);
+                let result = tokio::time::timeout(
+                    wait,
+                    store.get_opts(&Path::from("Documents/data.bin"), GetOptions::default()),
+                )
+                .await
+                .expect("get should return while the server holds the body")
+                .expect("get should succeed");
+                assert_eq!(result.range, 0..ITEM_LEN);
+                assert_eq!(result.meta.size, ITEM_LEN);
+                let GetResultPayload::Stream(mut stream) = result.payload else {
+                    panic!("expected stream payload");
+                };
+                let first = tokio::time::timeout(wait, stream.next())
                     .await
-                    .expect_err("a read over max_get_bytes should fail");
-                assert_max_get_error(&err);
-                assert_eq!(
-                    log.content_redirects(),
-                    Vec::<String>::new(),
-                    "content should not be requested when HEAD reports a size over the limit"
+                    .expect("the first chunk should arrive while the server holds the body")
+                    .expect("the stream should not be empty")
+                    .expect("the first chunk should read");
+                assert!(
+                    (1..=1024).contains(&first.len()),
+                    "the first chunk should come from the 1 KiB sent before the pause, got {} bytes",
+                    first.len()
                 );
-                assert_eq!(log.content_requests(), Vec::<String>::new());
+                assert_eq!(first.as_ref(), &content[..first.len()]);
+
+                log.resume.notify_one();
+                let mut read = first.to_vec();
+                while let Some(chunk) = stream.next().await {
+                    read.extend_from_slice(&chunk.expect("chunk should read"));
+                }
+                assert!(
+                    read == content,
+                    "the streamed body differs from the content"
+                );
             });
         }
 
         #[test]
-        fn unranged_get_over_max_get_bytes_fails_while_streaming() {
+        fn unranged_get_without_content_length_reads_the_head_size() {
             run_async(async {
+                let content = pattern(ITEM_LEN);
                 let (url, _log) = start_drive_mock(MockDriveItem {
-                    item_json: item_json(None),
-                    content: pattern(MAX_GET + 1),
-                    honour_range: true,
-                    declare_length: false,
-                })
-                .await;
-                let err = bounded_store(&url)
-                    .get_opts(&Path::from("Documents/data.bin"), GetOptions::default())
-                    .await
-                    .expect_err("a read over max_get_bytes should fail");
-                assert_max_get_error(&err);
-            });
-        }
-
-        #[test]
-        fn unranged_get_at_max_get_bytes_succeeds() {
-            run_async(async {
-                let content = pattern(MAX_GET);
-                let (url, _log) = start_drive_mock(MockDriveItem {
-                    item_json: item_json(Some(MAX_GET)),
+                    item_json: item_json(Some(ITEM_LEN)),
                     content: content.clone(),
                     honour_range: true,
                     declare_length: false,
+                    pause_after: None,
                 })
                 .await;
-                let result = bounded_store(&url)
+                let result = mock_store(&url)
                     .get_opts(&Path::from("Documents/data.bin"), GetOptions::default())
                     .await
-                    .expect("a read at max_get_bytes should succeed");
-                assert_eq!(result.meta.size, MAX_GET);
+                    .expect("get should succeed");
+                assert_eq!(result.range, 0..ITEM_LEN);
+                assert_eq!(result.meta.size, ITEM_LEN);
                 let bytes = result.bytes().await.expect("bytes should collect");
-                assert_eq!(bytes.as_ref(), content.as_slice());
+                assert!(bytes.as_ref() == content.as_slice(), "wrong bytes");
+            });
+        }
+
+        #[test]
+        fn read_past_the_end_returns_no_bytes() {
+            run_async(async {
+                let (url, log) = start_drive_mock(MockDriveItem {
+                    item_json: item_json(Some(64)),
+                    content: pattern(64),
+                    honour_range: true,
+                    declare_length: true,
+                    pause_after: None,
+                })
+                .await;
+                let result = mock_store(&url)
+                    .get_opts(
+                        &Path::from("Documents/data.bin"),
+                        ranged(GetRange::Offset(100)),
+                    )
+                    .await
+                    .expect("a read past the end should succeed");
+                assert_eq!(result.range, 64..64);
+                assert_eq!(result.meta.size, 64);
+                let bytes = result.bytes().await.expect("bytes should collect");
+                assert_eq!(bytes.as_ref(), b"");
+                let requests = log.content_requests();
+                assert_eq!(header_value(&requests[0], "range"), Some("bytes=100-"));
             });
         }
 
@@ -2359,6 +2450,7 @@ mod tests {
                     content: parquet,
                     honour_range: true,
                     declare_length: true,
+                    pause_after: None,
                 })
                 .await;
                 let ctx = SessionContext::new();
