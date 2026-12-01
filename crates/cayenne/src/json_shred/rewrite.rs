@@ -41,19 +41,20 @@ use std::collections::HashSet;
 use std::fmt;
 use std::sync::Arc;
 
-use arrow::datatypes::{Schema, SchemaRef};
+use arrow::datatypes::{DataType, Schema, SchemaRef};
 use async_trait::async_trait;
 use datafusion::catalog::{ScanArgs, ScanResult, Session};
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::{
-    ColumnStatistics, Constraints, Result, ScalarValue, Statistics, TableReference,
+    ColumnStatistics, Constraints, DFSchema, Result, ScalarValue, Statistics, TableReference,
     internal_datafusion_err, internal_err,
 };
 use datafusion::datasource::{DefaultTableSource, TableProvider, TableType};
-use datafusion::logical_expr::expr::ScalarFunction;
+use datafusion::logical_expr::expr::{Cast, ScalarFunction};
 use datafusion::logical_expr::expr_rewriter::NamePreserver;
 use datafusion::logical_expr::{
-    Expr, Filter, LogicalPlan, Projection, TableProviderFilterPushDown, TableScan, TableScanBuilder,
+    Aggregate, Expr, Filter, LogicalPlan, Projection, TableProviderFilterPushDown, TableScan,
+    TableScanBuilder,
 };
 use datafusion::optimizer::{ApplyOrder, OptimizerConfig, OptimizerRule};
 use datafusion::physical_expr::expressions::Column;
@@ -94,6 +95,21 @@ pub struct CayenneJsonKeyRewrite {
     resolver: JsonKeyScanResolver,
     /// Whether a call whose answer a file can store becomes an answer column.
     answer_columns: bool,
+    /// Which string answer columns the scan returns as dictionaries.
+    dictionary_answers: DictionaryAnswers,
+}
+
+/// Which `json_get_str` answer columns a rewritten scan returns as dictionaries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DictionaryAnswers {
+    /// Those every file the table reads stores as one
+    /// ([`JsonKeyColumnScan::stores_dictionary`]).
+    Stored,
+    /// Every one, whatever the files store: every row not read from a dictionary
+    /// is cast to one. For tests and benchmarks.
+    Always,
+    /// None. For tests and benchmarks.
+    Never,
 }
 
 impl Default for CayenneJsonKeyRewrite {
@@ -125,6 +141,7 @@ impl CayenneJsonKeyRewrite {
         Self {
             resolver,
             answer_columns: true,
+            dictionary_answers: DictionaryAnswers::Stored,
         }
     }
 
@@ -138,6 +155,30 @@ impl CayenneJsonKeyRewrite {
     pub fn without_answer_columns(self) -> Self {
         Self {
             answer_columns: false,
+            ..self
+        }
+    }
+
+    /// The rule returning every `json_get_str` answer column as a dictionary,
+    /// whatever the files store: rows a file does not store as one are cast to
+    /// it. It answers the same; tests use it to reach every path a dictionary
+    /// takes through the scan.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn always_dictionary_answers(self) -> Self {
+        Self {
+            dictionary_answers: DictionaryAnswers::Always,
+            ..self
+        }
+    }
+
+    /// The rule returning no answer column as a dictionary. It answers the same;
+    /// benchmarks compare the two plans.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn never_dictionary_answers(self) -> Self {
+        Self {
+            dictionary_answers: DictionaryAnswers::Never,
             ..self
         }
     }
@@ -173,10 +214,17 @@ impl CayenneJsonKeyRewrite {
                     Vec::new(),
                 ),
             };
-        if !(self.resolver)(table.as_ref()).is_some_and(JsonKeyColumnScan::serves_json_keys) {
+        let Some(served) =
+            (self.resolver)(table.as_ref()).filter(|served| served.serves_json_keys())
+        else {
             return Ok(None);
-        }
+        };
 
+        let dictionary = |key: &JsonKeyColumn| match self.dictionary_answers {
+            DictionaryAnswers::Stored => served.stores_dictionary(key),
+            DictionaryAnswers::Always => true,
+            DictionaryAnswers::Never => false,
+        };
         let names = NamePreserver::new_for_projection();
         let mut rewrote = false;
         let mut exprs = Vec::with_capacity(projection.expr.len());
@@ -189,7 +237,8 @@ impl CayenneJsonKeyRewrite {
                         &scan.table_name,
                         &table_schema,
                         &mut keys,
-                        self.answer_columns,
+                        self.answer_columns
+                            .then_some(&dictionary as &dyn Fn(&JsonKeyColumn) -> bool),
                     ) {
                         Some(call) => Transformed::yes(call),
                         None => Transformed::no(expr),
@@ -310,7 +359,10 @@ impl OptimizerRule for CayenneJsonKeyRewrite {
         })? {
             return Ok(Transformed::no(plan));
         }
-        plan.transform_up_with_subqueries(|node| self.rewrite_projection(node))
+        plan.transform_up_with_subqueries(|node| self.rewrite_projection(node))?
+            .transform_data(|plan| {
+                plan.transform_up_with_subqueries(|node| Ok(group_on_dictionaries(node)))
+            })
     }
 }
 
@@ -359,13 +411,15 @@ fn same_fields(before: &Projection, after: &Projection) -> bool {
 /// `expr` reading `scan_name`'s key column instead of its JSON column, registering
 /// the key column in `keys`, when `expr` is a call the rule rewrites. With
 /// `answer_columns`, a call with no path left whose answer a file can store reads
-/// the scan's answer column for it instead.
+/// the scan's answer column for it instead: a dictionary of the function's type,
+/// cast back to it, when `answer_columns` says the scan returns that column as
+/// one.
 fn key_column_call(
     expr: &Expr,
     scan_name: &TableReference,
     table_schema: &Schema,
     keys: &mut Vec<JsonKeyColumn>,
-    answer_columns: bool,
+    answer_columns: Option<&dyn Fn(&JsonKeyColumn) -> bool>,
 ) -> Option<Expr> {
     let Expr::ScalarFunction(call) = expr else {
         return None;
@@ -395,17 +449,39 @@ fn key_column_call(
         return None;
     }
     // The answer itself, when a file can store it: a column of the scan, typed as
-    // the function's result.
-    if answer_columns
+    // the function's result, or as a dictionary of it cast back to the result.
+    if let Some(dictionary) = answer_columns
         && rest.is_empty()
         && let Some(answer) = JsonAnswer::of(call.func.as_ref())
     {
         let answer_column = JsonKeyColumn::answer(source, &column.name, key, answer)?;
-        let position = position_or_push(keys, answer_column);
-        return Some(Expr::Column(datafusion::common::Column::new(
+        // A column the scan already has keeps the type it was given, so one name
+        // never has two types.
+        let existing = keys
+            .iter()
+            .position(|existing| existing.name() == answer_column.name());
+        let position = if let Some(position) = existing {
+            position
+        } else {
+            let answer_column = match answer_column.as_dictionary() {
+                Some(as_dictionary) if dictionary(&as_dictionary) => as_dictionary,
+                _ => answer_column,
+            };
+            keys.push(answer_column);
+            keys.len() - 1
+        };
+        let key = &keys[position];
+        let read = Expr::Column(datafusion::common::Column::new(
             Some(scan_name.clone()),
-            keys[position].name(),
-        )));
+            key.name(),
+        ));
+        if key.is_dictionary() {
+            return Some(Expr::Cast(Cast::new(
+                Box::new(read),
+                key.value_type().clone(),
+            )));
+        }
+        return Some(read);
     }
     // The function over the key column: its value function when no path is left.
     let function = if rest.is_empty() {
@@ -424,6 +500,192 @@ fn key_column_call(
     Some(Expr::ScalarFunction(ScalarFunction::new_udf(
         function, args,
     )))
+}
+
+/// `plan` grouping on dictionary answer columns themselves where it groups on
+/// their cast to the function's type, when `plan` is such an aggregate.
+///
+/// An answer column a scan returns as a dictionary is read as
+/// `CAST(<column> AS <type>)` (see [`key_column_call`]), so a `GROUP BY` of the
+/// function groups on that cast, which expands the dictionary into a value per
+/// row and compares every value. The cast of a dictionary to its value type is
+/// injective, so grouping on the dictionary itself (by value, as `DataFusion`
+/// groups dictionaries) makes the same groups, and casting each group's value
+/// above the aggregate gives the same rows in the same types. The aggregate's
+/// output is restored exactly — names, qualifiers, types — or `plan` is left
+/// alone.
+///
+/// The cast is the group expression itself, or a column of the projection
+/// directly under the aggregate that is that cast. A grouping set, and a group
+/// key an aggregate function also reads, are left as they are.
+fn group_on_dictionaries(plan: LogicalPlan) -> Transformed<LogicalPlan> {
+    let LogicalPlan::Aggregate(aggregate) = plan else {
+        return Transformed::no(plan);
+    };
+    match grouped_on_dictionaries(&aggregate) {
+        Some(rewritten) => Transformed::yes(rewritten),
+        None => Transformed::no(LogicalPlan::Aggregate(aggregate)),
+    }
+}
+
+/// [`group_on_dictionaries`]: the rewritten plan, or `None` to leave it.
+fn grouped_on_dictionaries(aggregate: &Aggregate) -> Option<LogicalPlan> {
+    if aggregate
+        .group_expr
+        .iter()
+        .any(|expr| matches!(expr, Expr::GroupingSet(_)))
+    {
+        return None;
+    }
+    let dictionaries = dictionary_answer_columns(&aggregate.input);
+    if dictionaries.is_empty() {
+        return None;
+    }
+    // A group key an aggregate function also reads keeps its type for it.
+    let read_by_functions: HashSet<datafusion::common::Column> = aggregate
+        .aggr_expr
+        .iter()
+        .flat_map(Expr::column_refs)
+        .cloned()
+        .collect();
+    // `expr` (over `schema`) when it casts one of those dictionaries to its own
+    // value type, which is injective: the dictionary column itself.
+    let dictionary_cast = |expr: &Expr, schema: &DFSchema| -> Option<Expr> {
+        let Expr::Cast(Cast { expr, field }) = expr.clone().unalias() else {
+            return None;
+        };
+        let Expr::Column(column) = expr.as_ref() else {
+            return None;
+        };
+        let (_, source) = schema.qualified_field_from_column(column).ok()?;
+        let DataType::Dictionary(_, values) = source.data_type() else {
+            return None;
+        };
+        (field.metadata().is_empty()
+            && values.as_ref() == field.data_type()
+            && dictionaries
+                .iter()
+                .any(|key| key.name() == column.name && key.value_type() == field.data_type()))
+        .then(|| Expr::Column(column.clone()))
+    };
+    // A projection column some group expression reads other than as itself keeps
+    // its type for that expression.
+    let read_inside_groups: HashSet<datafusion::common::Column> = aggregate
+        .group_expr
+        .iter()
+        .filter(|group| !matches!(group, Expr::Column(_)))
+        .flat_map(Expr::column_refs)
+        .cloned()
+        .collect();
+
+    // The projection under the aggregate, with each grouped cast column read as the
+    // dictionary itself.
+    let mut input = Arc::clone(&aggregate.input);
+    if let LogicalPlan::Projection(projection) = aggregate.input.as_ref() {
+        let mut exprs = projection.expr.clone();
+        let mut changed = false;
+        for group in &aggregate.group_expr {
+            let Expr::Column(grouped) = group else {
+                continue;
+            };
+            if read_by_functions.contains(grouped) || read_inside_groups.contains(grouped) {
+                continue;
+            }
+            let Some(index) = projection
+                .schema
+                .maybe_index_of_column(grouped)
+            else {
+                continue;
+            };
+            if let Some(dictionary) = dictionary_cast(&exprs[index], projection.input.schema()) {
+                let (qualifier, field) = projection.schema.qualified_field(index);
+                exprs[index] = dictionary.alias_qualified(qualifier.cloned(), field.name());
+                changed = true;
+            }
+        }
+        if changed {
+            input = Arc::new(LogicalPlan::Projection(
+                Projection::try_new(exprs, Arc::clone(&projection.input)).ok()?,
+            ));
+        }
+    }
+    // Group expressions that are the cast themselves group on the dictionary.
+    let group_expr: Vec<Expr> = aggregate
+        .group_expr
+        .iter()
+        .map(|group| match dictionary_cast(group, aggregate.input.schema()) {
+            Some(dictionary)
+                if !matches!(group, Expr::Column(_))
+                    && dictionary
+                        .column_refs()
+                        .iter()
+                        .all(|column| !read_by_functions.contains(*column)) =>
+            {
+                dictionary
+            }
+            _ => group.clone(),
+        })
+        .collect();
+    if Arc::ptr_eq(&input, &aggregate.input) && group_expr == aggregate.group_expr {
+        return None;
+    }
+    let grouped = Aggregate::try_new(input, group_expr, aggregate.aggr_expr.clone()).ok()?;
+
+    // Above it, each output in its original name and type: a group key that is now
+    // a dictionary is cast back to the type it had.
+    let restored: Vec<Expr> = aggregate
+        .schema
+        .iter()
+        .zip(grouped.schema.iter())
+        .map(|((qualifier, field), (new_qualifier, new_field))| {
+            let column = Expr::Column(datafusion::common::Column::from((
+                new_qualifier,
+                new_field.as_ref(),
+            )));
+            let read = if new_field.data_type() == field.data_type() {
+                column
+            } else {
+                Expr::Cast(Cast::new(Box::new(column), field.data_type().clone()))
+            };
+            if new_qualifier == qualifier && new_field.name() == field.name() {
+                read
+            } else {
+                read.alias_qualified(qualifier.cloned(), field.name())
+            }
+        })
+        .collect();
+    let restored =
+        Projection::try_new(restored, Arc::new(LogicalPlan::Aggregate(grouped))).ok()?;
+    let same = restored.schema.fields().len() == aggregate.schema.fields().len()
+        && restored.schema.iter().zip(aggregate.schema.iter()).all(
+            |((restored_qualifier, restored), (qualifier, field))| {
+                restored_qualifier == qualifier && restored == field
+            },
+        );
+    same.then_some(LogicalPlan::Projection(restored))
+}
+
+/// The answer columns `plan` reads as dictionaries: those of the rewritten scan
+/// under it, through projections and filters.
+fn dictionary_answer_columns(plan: &LogicalPlan) -> Vec<JsonKeyColumn> {
+    match plan {
+        LogicalPlan::Projection(projection) => dictionary_answer_columns(&projection.input),
+        LogicalPlan::Filter(filter) => dictionary_answer_columns(&filter.input),
+        LogicalPlan::TableScan(scan) => scan
+            .source
+            .downcast_ref::<DefaultTableSource>()
+            .and_then(|source| source.table_provider.downcast_ref::<JsonKeyScanTable>())
+            .map(|table| {
+                table
+                    .keys
+                    .iter()
+                    .filter(|key| key.is_dictionary())
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    }
 }
 
 /// A path element the rewrite carries over unchanged: a non-NULL string or integer

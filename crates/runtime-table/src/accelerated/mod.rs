@@ -2592,6 +2592,11 @@ impl JsonKeyColumnScan for AcceleratedTable {
         self.json_key_accelerator().is_some()
     }
 
+    fn stores_dictionary(&self, key: &JsonKeyColumn) -> bool {
+        self.json_key_accelerator()
+            .is_some_and(|accelerator| accelerator.stores_dictionary(key))
+    }
+
     async fn scan_with_json_keys(
         &self,
         state: &dyn Session,

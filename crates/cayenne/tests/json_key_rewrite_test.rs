@@ -39,6 +39,14 @@ limitations under the License.
 //! row against `top_level_value` of the file's own documents, and the served scan
 //! must have read stored values, so a run where no file stored any cannot pass.
 //!
+//! A `json_get_str` answer every file stores as a dictionary is returned by the
+//! scan as one, and a `GROUP BY` of it groups on the dictionary: the aggregate
+//! must see the dictionary type, and every query's result must keep the names
+//! and types it has without the rule. A session that returns every string
+//! answer as a dictionary, whatever the files store, reaches every path a
+//! dictionary takes: a file's dictionary read as one, a file's other encodings,
+//! texts and documents cast to one, and the inline and in-memory rows.
+//!
 //! Keys whose values are nearly all of one JSON type also store the answer of the
 //! function reading it (`json_get_str`, `json_get_int`, `json_get_float`,
 //! `json_get_bool`). Each stored answer is checked row by row against the
@@ -52,7 +60,7 @@ use crate::common;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use arrow::array::{Array, AsArray, Int64Array, RecordBatch, StringArray};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
@@ -60,7 +68,7 @@ use arrow::util::display::array_value_to_string;
 use cayenne::LastSmallFileCompactPath;
 use cayenne::json_shred::{
     CayenneJsonKeyRewrite, JsonAnswer, JsonKeyColumn, JsonKeyColumnScan, JsonKeyScanTable,
-    hidden_answer_column_name, hidden_column_name, top_level_value,
+    hidden_answer_column_name, hidden_column_name, stored_dictionary_type, top_level_value,
 };
 use cayenne::metadata::{CdcDurability, CreateTableOptions, DeletionMode, VortexConfig};
 use cayenne::{CayenneTableProvider, CayenneTableProviderBuilder, MetadataCatalog, SlotAdvancer};
@@ -68,9 +76,11 @@ use common::TestFixture;
 use datafusion::catalog::Session;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::datasource::{DefaultTableSource, MemTable, TableProvider};
+use datafusion::execution::runtime_env::RuntimeEnv;
 use datafusion::execution::session_state::SessionStateBuilder;
 use datafusion::logical_expr::dml::InsertOp;
 use datafusion::logical_expr::{Expr, LogicalPlan};
+use datafusion::physical_plan::aggregates::AggregateExec;
 use datafusion::physical_plan::{ExecutionPlan, displayable};
 use datafusion::prelude::{SessionConfig, SessionContext};
 use datafusion_table_providers::util::column_reference::ColumnReference;
@@ -84,6 +94,7 @@ test_with_backends!(json_keys_over_a_table_widened_after_its_files);
 test_with_backends!(json_keys_stored_by_every_write_path);
 test_with_backends!(json_keys_stored_in_cold_tier_files);
 test_with_backends!(json_key_answers_stored_in_some_files_and_not_others);
+test_with_backends!(json_key_group_by_reads_stored_dictionaries);
 
 /// Queries over table `{t}`, each compared across the three ways it is run.
 const QUERIES: &[&str] = &[
@@ -149,6 +160,46 @@ const QUERIES: &[&str] = &[
             min(json_get_int(attributes, 'http.response.status_code')), \
             max(json_get_float(attributes, 'duration')), count(*) FROM {t} \
      WHERE json_get_str(attributes, 'url.path') IS NOT NULL GROUP BY 1",
+    // Grouping on a string answer alone, beside a column the files do not store,
+    // and beside an expression of a table column; NULL paths form a group.
+    "SELECT json_get_str(attributes, 'url.path') AS p, count(*) FROM {t} GROUP BY 1",
+    "SELECT json_get_str(attributes, 'url.path') AS p, id % 3 AS m, count(*), sum(ts) FROM {t} \
+     GROUP BY 1, 2",
+    "SELECT json_get_str(attributes, 'url.path'), count(*) FROM {t} \
+     GROUP BY json_get_str(attributes, 'url.path')",
+    // Aggregates other than count over the groups, and the grouped answer read by
+    // an aggregate as well as grouped on.
+    // (Groups of a few rows each, which `approx_percentile_cont` answers exactly
+    // whatever order its partial states merge in.)
+    "SELECT json_get_str(attributes, 'url.path') AS p, id % 64 AS m, min(id), max(ts), \
+            approx_distinct(id), approx_percentile_cont(0.5) WITHIN GROUP (ORDER BY ts) \
+     FROM {t} GROUP BY 1, 2",
+    "SELECT json_get_str(attributes, 'url.path') AS p, max(json_get_str(attributes, 'url.path')), \
+            count(DISTINCT json_get_str(attributes, 'url.path')) FROM {t} GROUP BY 1",
+    "SELECT json_get_int(attributes, 'http.response.status_code') AS s, \
+            min(json_get_str(attributes, 'url.path')), max(json_get_str(attributes, 'url.path')), \
+            count(DISTINCT json_get_str(attributes, 'url.path')) FROM {t} GROUP BY 1",
+    // The grouped answer in an expression, in HAVING, in ORDER BY with a limit,
+    // and under DISTINCT.
+    "SELECT upper(json_get_str(attributes, 'url.path')) AS u, count(*) FROM {t} GROUP BY 1",
+    "SELECT json_get_str(attributes, 'url.path') AS p, count(*) AS c FROM {t} GROUP BY 1 \
+     HAVING json_get_str(attributes, 'url.path') >= '/api' OR count(*) > 3",
+    "SELECT json_get_str(attributes, 'url.path') AS p, count(*) AS c FROM {t} GROUP BY 1 \
+     ORDER BY p NULLS FIRST LIMIT 3",
+    "SELECT DISTINCT json_get_str(attributes, 'url.path') FROM {t}",
+    "SELECT DISTINCT json_get_str(attributes, 'url.path'), \
+            json_get_int(attributes, 'http.response.status_code') FROM {t}",
+    // Comparisons with a literal, equality and range, and an IN list.
+    "SELECT id FROM {t} WHERE json_get_str(attributes, 'url.path') = '/api/v1/items'",
+    "SELECT count(*) FROM {t} WHERE json_get_str(attributes, 'url.path') <> '/api/v1/items'",
+    "SELECT id FROM {t} WHERE json_get_str(attributes, 'url.path') IN ('/k', '/dup', '/a')",
+    "SELECT json_get_str(attributes, 'url.path') AS p, count(*) FROM {t} \
+     WHERE json_get_str(attributes, 'url.path') > '/b' GROUP BY 1",
+    // A grouping set keeps grouping on the expanded strings.
+    "SELECT json_get_str(attributes, 'url.path') AS p, \
+            json_get_int(attributes, 'http.response.status_code') AS s, count(*) FROM {t} \
+     GROUP BY GROUPING SETS ((json_get_str(attributes, 'url.path')), \
+         (json_get_str(attributes, 'url.path'), json_get_int(attributes, 'http.response.status_code')), ())",
 ];
 
 /// Queries over the JSON column a widened table gained.
@@ -478,7 +529,22 @@ enum Rewrite {
     /// to, so the rewritten scan computes them above a plain scan: what a scan of
     /// an acceleration that is not ready does.
     Computed,
+    /// [`Self::Served`] with every `json_get_str` answer column returned as a
+    /// dictionary, whatever the files store.
+    ServedDictionary,
+    /// [`Self::Computed`] with every `json_get_str` answer column returned as a
+    /// dictionary.
+    ComputedDictionary,
 }
+
+/// Every rewrite a query is compared across.
+const REWRITES: [Rewrite; 5] = [
+    Rewrite::Served,
+    Rewrite::ServedText,
+    Rewrite::Computed,
+    Rewrite::ServedDictionary,
+    Rewrite::ComputedDictionary,
+];
 
 /// A table that claims key columns and never plans them.
 struct DeclinesKeys;
@@ -487,6 +553,10 @@ struct DeclinesKeys;
 impl JsonKeyColumnScan for DeclinesKeys {
     fn serves_json_keys(&self) -> bool {
         true
+    }
+
+    fn stores_dictionary(&self, _key: &JsonKeyColumn) -> bool {
+        false
     }
 
     async fn scan_with_json_keys(
@@ -503,11 +573,22 @@ impl JsonKeyColumnScan for DeclinesKeys {
 
 static DECLINES_KEYS: DeclinesKeys = DeclinesKeys;
 
+/// The runtime every table here is created with and every session queries it
+/// with, as `spiced` shares one between Cayenne and its queries: the Vortex
+/// footers a scan caches are the ones the rule reads to decide whether a stored
+/// answer comes back as a dictionary.
+fn shared_runtime_env() -> Arc<RuntimeEnv> {
+    static RUNTIME_ENV: LazyLock<Arc<RuntimeEnv>> =
+        LazyLock::new(|| Arc::new(RuntimeEnv::default()));
+    Arc::clone(&RUNTIME_ENV)
+}
+
 /// A session with `DataFusion`'s rules and the JSON functions, plus the rewrite
 /// (after the default rules, where the runtime runs it).
 fn session(rewrite: Rewrite) -> TestResult<SessionContext> {
     let mut builder = SessionStateBuilder::new()
         .with_config(SessionConfig::new())
+        .with_runtime_env(shared_runtime_env())
         .with_default_features();
     match rewrite {
         Rewrite::Off => {}
@@ -519,15 +600,23 @@ fn session(rewrite: Rewrite) -> TestResult<SessionContext> {
                 CayenneJsonKeyRewrite::new().without_answer_columns(),
             ));
         }
-        Rewrite::Computed => {
-            builder =
-                builder.with_optimizer_rule(Arc::new(CayenneJsonKeyRewrite::new_with_resolver(
-                    Arc::new(|provider: &dyn TableProvider| {
-                        provider
-                            .is::<CayenneTableProvider>()
-                            .then_some(&DECLINES_KEYS as &dyn JsonKeyColumnScan)
-                    }),
-                )));
+        Rewrite::Computed | Rewrite::ComputedDictionary => {
+            let rule = CayenneJsonKeyRewrite::new_with_resolver(Arc::new(
+                |provider: &dyn TableProvider| {
+                    provider
+                        .is::<CayenneTableProvider>()
+                        .then_some(&DECLINES_KEYS as &dyn JsonKeyColumnScan)
+                },
+            ));
+            builder = builder.with_optimizer_rule(Arc::new(match rewrite {
+                Rewrite::ComputedDictionary => rule.always_dictionary_answers(),
+                _ => rule,
+            }));
+        }
+        Rewrite::ServedDictionary => {
+            builder = builder.with_optimizer_rule(Arc::new(
+                CayenneJsonKeyRewrite::new().always_dictionary_answers(),
+            ));
         }
     }
     let mut state = builder.build();
@@ -580,8 +669,67 @@ async fn rewritten_scans(ctx: &SessionContext, sql: &str) -> TestResult<Vec<Vec<
     Ok(scans)
 }
 
-/// Runs every query over `table` three ways and requires one answer, then requires
-/// that the rewrite fired where it should and only there.
+/// Each output column's name, type and nullability, as `sql` returns them.
+async fn output_fields(ctx: &SessionContext, sql: &str) -> TestResult<Vec<(String, DataType, bool)>> {
+    let batches = ctx.sql(sql).await?.collect().await?;
+    let plan = ctx.sql(sql).await?.create_physical_plan().await?;
+    let schema = plan.schema();
+    for batch in &batches {
+        for (column, field) in batch.columns().iter().zip(schema.fields()) {
+            assert_eq!(
+                column.data_type(),
+                field.data_type(),
+                "{sql}: a batch's column {} is not of its plan's type",
+                field.name()
+            );
+        }
+    }
+    Ok(schema
+        .fields()
+        .iter()
+        .map(|field| {
+            (
+                field.name().clone(),
+                field.data_type().clone(),
+                field.is_nullable(),
+            )
+        })
+        .collect())
+}
+
+/// The types each `AggregateExec` of `plan` groups on, outermost first.
+fn aggregate_group_types(plan: &Arc<dyn ExecutionPlan>) -> TestResult<Vec<Vec<DataType>>> {
+    let mut found = Vec::new();
+    let mut pending = vec![Arc::clone(plan)];
+    while let Some(node) = pending.pop() {
+        if let Some(aggregate) = node.downcast_ref::<AggregateExec>() {
+            let input = aggregate.input_schema();
+            found.push(
+                aggregate
+                    .group_expr()
+                    .expr()
+                    .iter()
+                    .map(|(expr, _)| expr.data_type(&input))
+                    .collect::<Result<Vec<_>, _>>()?,
+            );
+        }
+        pending.extend(node.children().into_iter().cloned());
+    }
+    Ok(found)
+}
+
+/// Whether any aggregate of `sql`'s physical plan groups on a dictionary.
+async fn groups_on_a_dictionary(ctx: &SessionContext, sql: &str) -> TestResult<bool> {
+    let plan = ctx.sql(sql).await?.create_physical_plan().await?;
+    Ok(aggregate_group_types(&plan)?
+        .iter()
+        .flatten()
+        .any(|data_type| matches!(data_type, DataType::Dictionary(..))))
+}
+
+/// Runs every query over `table` every way and requires one answer, in the
+/// names and types the query has without the rule, then requires that the
+/// rewrite fired where it should and only there.
 async fn assert_rewrite_changes_no_answer(
     table: Arc<CayenneTableProvider>,
     oracle: MemTable,
@@ -591,7 +739,7 @@ async fn assert_rewrite_changes_no_answer(
     reference.register_table("t", Arc::clone(&table) as Arc<dyn TableProvider>)?;
     reference.register_table("oracle", Arc::new(oracle))?;
     let mut rewritten = Vec::new();
-    for rewrite in [Rewrite::Served, Rewrite::ServedText, Rewrite::Computed] {
+    for rewrite in REWRITES {
         let ctx = session(rewrite)?;
         ctx.register_table("t", Arc::clone(&table) as Arc<dyn TableProvider>)?;
         rewritten.push((rewrite, ctx));
@@ -610,6 +758,7 @@ async fn assert_rewrite_changes_no_answer(
                 .collect::<Vec<_>>()
         };
         let unrewritten = sorted_rows(&reference, &sql).await?;
+        let fields = output_fields(&reference, &sql).await?;
         if unrewritten != expected {
             wrong.push(format!(
                 "{sql}\n  without rewrite: {} rows, e.g. {:?}; oracle: {} rows",
@@ -626,6 +775,12 @@ async fn assert_rewrite_changes_no_answer(
                     got.len(),
                     differing(&got),
                     expected.len()
+                ));
+            }
+            let got_fields = output_fields(ctx, &sql).await?;
+            if got_fields != fields {
+                wrong.push(format!(
+                    "{sql}\n  {rewrite:?}: output {got_fields:?}; without the rule {fields:?}"
                 ));
             }
         }
@@ -744,7 +899,6 @@ fn oracle(schema: &SchemaRef, batches: Vec<RecordBatch>) -> TestResult<MemTable>
 /// Rows in a Vortex file (a write above the inline limit) and in the inline corpus.
 async fn json_keys_over_files_and_inline_rows(fixture: TestFixture) -> TestResult {
     let schema = base_schema();
-    let ctx = SessionContext::new();
     let table = Arc::new(
         CayenneTableProvider::create_table(
             Arc::clone(&fixture.catalog) as Arc<dyn MetadataCatalog>,
@@ -757,7 +911,7 @@ async fn json_keys_over_files_and_inline_rows(fixture: TestFixture) -> TestResul
                 partition_column: None,
                 vortex_config: VortexConfig::default(),
             },
-            ctx.runtime_env(),
+            shared_runtime_env(),
         )
         .await?,
     );
@@ -791,11 +945,10 @@ async fn json_keys_over_files_and_inline_rows(fixture: TestFixture) -> TestResul
 /// file rows they replace.
 async fn json_keys_over_files_and_memory_tier(fixture: TestFixture) -> TestResult {
     let schema = base_schema();
-    let ctx = SessionContext::new();
     let table = Arc::new(
         CayenneTableProviderBuilder::new(
             Arc::clone(&fixture.catalog) as Arc<dyn MetadataCatalog>,
-            ctx.runtime_env(),
+            shared_runtime_env(),
         )
         .create(CreateTableOptions {
             table_name: "json_keys_memory".to_string(),
@@ -868,7 +1021,6 @@ async fn cdc_apply(table: &Arc<CayenneTableProvider>, batch: RecordBatch) -> Tes
 async fn json_keys_over_a_table_widened_after_its_files(fixture: TestFixture) -> TestResult {
     let schema = base_schema();
     let widened = widened_schema();
-    let ctx = SessionContext::new();
     let table = Arc::new(
         CayenneTableProvider::create_table(
             Arc::clone(&fixture.catalog) as Arc<dyn MetadataCatalog>,
@@ -881,7 +1033,7 @@ async fn json_keys_over_a_table_widened_after_its_files(fixture: TestFixture) ->
                 partition_column: None,
                 vortex_config: VortexConfig::default(),
             },
-            ctx.runtime_env(),
+            shared_runtime_env(),
         )
         .await?,
     );
@@ -1428,6 +1580,8 @@ async fn assert_served_scan_reads_stored_values(
         Rewrite::Computed,
         Rewrite::ServedText,
         Rewrite::Served,
+        Rewrite::ServedDictionary,
+        Rewrite::ComputedDictionary,
     ] {
         let ctx = session(rewrite)?;
         ctx.register_table("t", Arc::clone(table) as Arc<dyn TableProvider>)?;
@@ -1441,7 +1595,7 @@ async fn assert_served_scan_reads_stored_values(
             table.json_key_stored_answer_reads() - answers_before,
         );
         match rewrite {
-            Rewrite::Served => assert!(
+            Rewrite::Served | Rewrite::ServedDictionary => assert!(
                 read.1 >= answers && read.0 >= texts_only,
                 "the served scan read (texts, answers) {read:?} where the current snapshot's files store {answers} answers it reads and {texts_only} texts without them: {current:?}, {stored:?}"
             ),
@@ -1451,7 +1605,7 @@ async fn assert_served_scan_reads_stored_values(
                 read.0 + read.1 >= texts,
                 "the served scan without answer columns read (texts, answers) {read:?} where the current snapshot's files store {texts} texts: {current:?}, {stored:?}"
             ),
-            Rewrite::Off | Rewrite::Computed => assert_eq!(
+            Rewrite::Off | Rewrite::Computed | Rewrite::ComputedDictionary => assert_eq!(
                 read,
                 (0, 0),
                 "{rewrite:?}: a scan that is not served must not read stored columns"
@@ -1471,7 +1625,6 @@ async fn json_keys_stored_by_every_write_path(fixture: TestFixture) -> TestResul
     let schema = base_schema();
     let widened = widened_schema();
     let base_path = fixture.data_path.join("json_keys_writes");
-    let ctx = SessionContext::new();
     let table = Arc::new(
         CayenneTableProvider::create_table(
             Arc::clone(&fixture.catalog) as Arc<dyn MetadataCatalog>,
@@ -1490,7 +1643,7 @@ async fn json_keys_stored_by_every_write_path(fixture: TestFixture) -> TestResul
                     ..VortexConfig::default()
                 },
             },
-            ctx.runtime_env(),
+            shared_runtime_env(),
         )
         .await?,
     );
@@ -1545,13 +1698,8 @@ async fn json_keys_stored_by_every_write_path(fixture: TestFixture) -> TestResul
     table.drain_in_flight_maintenance().await?;
     let mut all_rows = vec![overwrite, append, inline_http, inline_k8s];
 
-    assert_status_by_path_reads_keys(Arc::clone(&table)).await?;
-    assert_rewrite_changes_no_answer(
-        Arc::clone(&table),
-        oracle(&schema, all_rows.clone())?,
-        QUERIES,
-    )
-    .await?;
+    // The files are read before the queries run, which give maintenance time to
+    // collect the replaced snapshots' files.
     let written = assert_stored_columns_exact(&base_path).await?;
     assert!(
         written.storing.len() >= 3 && written.key_sets().len() >= 2,
@@ -1575,6 +1723,13 @@ async fn json_keys_stored_by_every_write_path(fixture: TestFixture) -> TestResul
         );
     }
     assert_served_scan_reads_stored_values(&table, &written).await?;
+    assert_status_by_path_reads_keys(Arc::clone(&table)).await?;
+    assert_rewrite_changes_no_answer(
+        Arc::clone(&table),
+        oracle(&schema, all_rows.clone())?,
+        QUERIES,
+    )
+    .await?;
 
     // A compaction rewrites the files, storing the keys its own rows choose: this
     // one, or one a write already scheduled, whose end is awaited.
@@ -1665,13 +1820,8 @@ async fn json_keys_stored_by_every_write_path(fixture: TestFixture) -> TestResul
         )?);
     }
     widened_rows.push(new_rows);
-    let queries: Vec<&str> = QUERIES.iter().chain(WIDENED_QUERIES).copied().collect();
-    assert_rewrite_changes_no_answer(
-        Arc::clone(&table),
-        oracle(&widened, widened_rows)?,
-        &queries,
-    )
-    .await?;
+    // Read before the queries run, which give a compaction time to merge the new
+    // file with the others.
     let after_widening = assert_stored_columns_exact(&base_path).await?;
     assert!(
         after_widening
@@ -1680,7 +1830,14 @@ async fn json_keys_stored_by_every_write_path(fixture: TestFixture) -> TestResul
             .any(|keys| keys.iter().any(|(column, _)| column == "extra")),
         "the file written after the widening must store keys of the new column: {after_widening:?}"
     );
-    assert_served_scan_reads_stored_values(&table, &after_widening).await
+    assert_served_scan_reads_stored_values(&table, &after_widening).await?;
+    let queries: Vec<&str> = QUERIES.iter().chain(WIDENED_QUERIES).copied().collect();
+    assert_rewrite_changes_no_answer(
+        Arc::clone(&table),
+        oracle(&widened, widened_rows)?,
+        &queries,
+    )
+    .await
 }
 
 /// Rows the warm tier promotes to cold-tier files, which store key and answer
@@ -1691,7 +1848,6 @@ async fn json_keys_stored_in_cold_tier_files(fixture: TestFixture) -> TestResult
     let schema = base_schema();
     let cold_dir = fixture.temp_dir.path().join("json_keys_cold_tier");
     tokio::fs::create_dir_all(&cold_dir).await?;
-    let ctx = SessionContext::new();
     let table = Arc::new(
         CayenneTableProvider::create_table(
             Arc::clone(&fixture.catalog) as Arc<dyn MetadataCatalog>,
@@ -1717,7 +1873,7 @@ async fn json_keys_stored_in_cold_tier_files(fixture: TestFixture) -> TestResult
                     ..VortexConfig::default()
                 },
             },
-            ctx.runtime_env(),
+            shared_runtime_env(),
         )
         .await?,
     );
@@ -1787,7 +1943,6 @@ async fn json_keys_stored_in_cold_tier_files(fixture: TestFixture) -> TestResult
 async fn json_key_answers_stored_in_some_files_and_not_others(fixture: TestFixture) -> TestResult {
     let schema = base_schema();
     let base_path = fixture.data_path.join("json_key_answers_mixed");
-    let ctx = SessionContext::new();
     let table = Arc::new(
         CayenneTableProvider::create_table(
             Arc::clone(&fixture.catalog) as Arc<dyn MetadataCatalog>,
@@ -1803,7 +1958,7 @@ async fn json_key_answers_stored_in_some_files_and_not_others(fixture: TestFixtu
                     ..VortexConfig::default()
                 },
             },
-            ctx.runtime_env(),
+            shared_runtime_env(),
         )
         .await?,
     );
@@ -1870,4 +2025,172 @@ async fn json_key_answers_stored_in_some_files_and_not_others(fixture: TestFixtu
         "one file must store the status codes' answers and the other only their text: {current:?}, {stored:?}"
     );
     assert_served_scan_reads_stored_values(&table, &stored).await
+}
+
+/// A `GROUP BY` of a `json_get_str` answer that every file stores as a dictionary
+/// groups on the dictionary the scan returns, reading the files' stored answers,
+/// and answers as the oracle does in the names and types it has without the
+/// rule. Once one file stores the column without a dictionary, the scan returns
+/// the function's own type again. An empty table answers alike either way.
+async fn json_key_group_by_reads_stored_dictionaries(fixture: TestFixture) -> TestResult {
+    let schema = base_schema();
+    let create = |name: &str| {
+        CayenneTableProvider::create_table(
+            Arc::clone(&fixture.catalog) as Arc<dyn MetadataCatalog>,
+            CreateTableOptions {
+                table_name: name.to_string(),
+                schema: Arc::clone(&schema),
+                primary_key: vec![],
+                on_conflict: None,
+                base_path: fixture.data_path.join(name).to_string_lossy().to_string(),
+                partition_column: None,
+                vortex_config: VortexConfig {
+                    compaction_background_interval_ms: 3_600_000,
+                    ..VortexConfig::default()
+                },
+            },
+            shared_runtime_env(),
+        )
+    };
+    let table = Arc::new(create("json_key_dictionaries").await?);
+    let table_id = fixture
+        .catalog
+        .get_table("json_key_dictionaries")
+        .await?
+        .table_id;
+    let http = rows(
+        &schema,
+        0..1500,
+        &logs_documents(41, 1500, Profile::Http),
+        None,
+    )?;
+    let k8s = rows(
+        &schema,
+        1500..3000,
+        &logs_documents(42, 1500, Profile::K8s),
+        None,
+    )?;
+    let inline = rows(
+        &schema,
+        3000..3060,
+        &logs_documents(43, 60, Profile::Http),
+        None,
+    )?;
+    common::insert_batch(&table, http.clone()).await?;
+    common::insert_batch(&table, k8s.clone()).await?;
+    common::insert_batch(&table, inline.clone()).await?;
+    assert_eq!(
+        fixture.catalog.get_inlined_data_count(&table_id).await?,
+        60,
+        "precondition: the third write must be inline"
+    );
+
+    let served = session(Rewrite::Served)?;
+    served.register_table("t", Arc::clone(&table) as Arc<dyn TableProvider>)?;
+    let status_by_path = STATUS_BY_PATH.replace("{t}", "t");
+    let per_path = "SELECT json_get_str(attributes, 'url.path') AS p, count(*) AS c FROM t GROUP BY 1";
+    // The first query captures the scan view, and caches the footers, that the
+    // next one plans from.
+    served.sql(&status_by_path).await?.collect().await?;
+    let dictionary = stored_dictionary_type(DataType::Utf8);
+    for sql in [status_by_path.as_str(), per_path] {
+        let plan = served.sql(sql).await?.create_physical_plan().await?;
+        let groups = aggregate_group_types(&plan)?;
+        assert!(
+            !groups.is_empty()
+                && groups
+                    .iter()
+                    .all(|types| types.first() == Some(&dictionary)),
+            "{sql}: every aggregate must group on the paths' dictionary, not on expanded strings: {groups:?}\n{}",
+            displayable(plan.as_ref()).indent(true)
+        );
+    }
+    // A comparison with a literal compares the dictionary with a dictionary
+    // literal, which evaluates on the dictionary's values, not on a cast of
+    // every row.
+    let filtered = "SELECT count(*) FROM t WHERE json_get_str(attributes, 'url.path') = '/api/v1/items'";
+    let logical = served.sql(filtered).await?.into_optimized_plan()?;
+    let physical = served.sql(filtered).await?.create_physical_plan().await?;
+    let rendered = logical.display_indent().to_string();
+    eprintln!(
+        "{filtered}\n{rendered}\n{}",
+        displayable(physical.as_ref()).indent(true)
+    );
+    assert!(
+        rendered.contains("= Dictionary(UInt32, Utf8(\"/api/v1/items\"))") && !rendered.contains("CAST("),
+        "the comparison must be on the dictionary:\n{rendered}"
+    );
+    for sql in [status_by_path.as_str(), per_path] {
+        let logical = served.sql(sql).await?.into_optimized_plan()?;
+        let physical = served.sql(sql).await?.create_physical_plan().await?;
+        eprintln!(
+            "{sql}\n{}\n{}",
+            logical.display_indent(),
+            displayable(physical.as_ref()).indent(true)
+        );
+    }
+
+    let answers_before = table.json_key_stored_answer_reads();
+    let fields = output_fields(&served, &status_by_path).await?;
+    assert!(
+        table.json_key_stored_answer_reads() > answers_before,
+        "the grouped scan must read the files' stored answers"
+    );
+    assert_eq!(
+        fields
+            .iter()
+            .map(|(name, data_type, _)| (name.as_str(), data_type.clone()))
+            .collect::<Vec<_>>(),
+        vec![
+            ("p", DataType::Utf8),
+            ("s", DataType::Int64),
+            ("c", DataType::Int64)
+        ],
+        "the result keeps json_get_str's type"
+    );
+    assert_rewrite_changes_no_answer(
+        Arc::clone(&table),
+        oracle(&schema, vec![http.clone(), k8s.clone(), inline.clone()])?,
+        QUERIES,
+    )
+    .await?;
+
+    // A write whose paths never repeat stores them without a dictionary.
+    let unique: Vec<Option<String>> = (3060..4560)
+        .map(|id| {
+            Some(format!(
+                r#"{{"url.path": "/unique/{id}", "http.response.status_code": 200}}"#
+            ))
+        })
+        .collect();
+    let distinct = rows(&schema, 3060..4560, &unique, None)?;
+    common::insert_batch(&table, distinct.clone()).await?;
+    served.sql(&status_by_path).await?.collect().await?;
+    assert!(
+        !groups_on_a_dictionary(&served, &status_by_path).await?,
+        "a file storing the paths without a dictionary must turn the dictionary off"
+    );
+    assert_rewrite_changes_no_answer(
+        table,
+        oracle(&schema, vec![http, k8s, inline, distinct])?,
+        QUERIES,
+    )
+    .await?;
+
+    // An empty table: no rows, in the types the query has without the rule.
+    let empty = Arc::new(create("json_key_dictionaries_empty").await?);
+    let reference = session(Rewrite::Off)?;
+    reference.register_table("t", Arc::clone(&empty) as Arc<dyn TableProvider>)?;
+    for query in QUERIES {
+        let sql = query.replace("{t}", "t");
+        let expected = sorted_rows(&reference, &sql).await?;
+        let fields = output_fields(&reference, &sql).await?;
+        for rewrite in REWRITES {
+            let ctx = session(rewrite)?;
+            ctx.register_table("t", Arc::clone(&empty) as Arc<dyn TableProvider>)?;
+            assert_eq!(sorted_rows(&ctx, &sql).await?, expected, "{rewrite:?}: {sql}");
+            assert_eq!(output_fields(&ctx, &sql).await?, fields, "{rewrite:?}: {sql}");
+        }
+    }
+    Ok(())
 }

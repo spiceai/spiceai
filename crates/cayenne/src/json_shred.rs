@@ -51,6 +51,7 @@ limitations under the License.
 //! result.
 
 mod adapter;
+mod dictionary;
 mod rewrite;
 mod stored;
 mod value;
@@ -73,12 +74,13 @@ use datafusion::logical_expr::{
     Volatility,
 };
 use datafusion::physical_expr::ScalarFunctionExpr;
-use datafusion::physical_expr::expressions::{Column, Literal};
+use datafusion::physical_expr::expressions::{CastExpr, Column, Literal};
 use datafusion::physical_expr::projection::{ProjectionExpr, ProjectionExprs};
 use datafusion::physical_plan::{ExecutionPlan, PhysicalExpr};
 use jiter::{Jiter, Peek};
 
 pub(crate) use adapter::{JsonKeyExprAdapterFactory, StoredReads};
+pub(crate) use dictionary::stores_dictionary;
 pub use rewrite::{CayenneJsonKeyRewrite, JsonKeyScanResolver, JsonKeyScanTable};
 #[doc(hidden)]
 pub use stored::StoredJsonKeys;
@@ -273,7 +275,9 @@ pub fn hidden_answer_column_name(json_column: &str, key: &str, answer: JsonAnswe
 /// A column a Cayenne scan derives from one of its table's JSON columns: per row,
 /// the text of the value under one top-level key ([`top_level_value`]), as
 /// `Utf8View`, NULL where the key is not found; or, with an [`JsonAnswer`], that
-/// function's answer for the key, in the function's own result type.
+/// function's answer for the key, in the function's own result type, or for a
+/// string answer the files store as a dictionary, as a dictionary of that type
+/// ([`Self::as_dictionary`]).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct JsonKeyColumn {
     /// Index of the JSON column in the table's schema.
@@ -337,6 +341,43 @@ impl JsonKeyColumn {
         })
     }
 
+    /// This answer column returned as a dictionary of its function's result type
+    /// ([`stored_dictionary_type`]), for a `json_get_str` answer; `None` for any
+    /// other column. A scan returns a file's stored dictionary as one without
+    /// expanding it, and every other row cast to it.
+    #[must_use]
+    pub(crate) fn as_dictionary(&self) -> Option<Self> {
+        if self.answer != Some(JsonAnswer::Str) || self.is_dictionary() {
+            return None;
+        }
+        let values = self.field.data_type().clone();
+        let field = self
+            .field
+            .as_ref()
+            .clone()
+            .with_data_type(stored_dictionary_type(values));
+        Some(Self {
+            field: Arc::new(field),
+            ..self.clone()
+        })
+    }
+
+    /// Whether the column is returned as a dictionary ([`Self::as_dictionary`]).
+    #[must_use]
+    pub fn is_dictionary(&self) -> bool {
+        matches!(self.field.data_type(), DataType::Dictionary(..))
+    }
+
+    /// The type of the column's values: its field's type, or the value type of a
+    /// dictionary ([`Self::as_dictionary`]), which is the function's result type.
+    #[must_use]
+    pub fn value_type(&self) -> &DataType {
+        match self.field.data_type() {
+            DataType::Dictionary(_, values) => values,
+            data_type => data_type,
+        }
+    }
+
     /// Index of the JSON column in the table's schema.
     #[must_use]
     pub fn source(&self) -> usize {
@@ -362,7 +403,8 @@ impl JsonKeyColumn {
     }
 
     /// The column's field in a scan's output: `Utf8View` for the key's text, the
-    /// function's own result field for an answer.
+    /// function's own result field for an answer, and that field as a dictionary
+    /// for an answer returned as one ([`Self::as_dictionary`]).
     #[must_use]
     pub fn field(&self) -> FieldRef {
         Arc::clone(&self.field)
@@ -410,14 +452,22 @@ impl JsonKeyColumn {
             schema,
             Arc::clone(config),
         )?);
-        // A scan declares the column with this column's field.
+        // A scan declares the column with this column's field: the function's
+        // result, or a dictionary of it, which the answer is cast to.
         let computed = answer.data_type(schema)?;
-        if computed != *self.field.data_type() {
+        if computed != *self.value_type() {
             return exec_err!(
                 "Cannot compute JSON key column '{}': its function returns {computed}, not {}",
                 self.name,
-                self.field.data_type()
+                self.value_type()
             );
+        }
+        if self.is_dictionary() {
+            return Ok(Arc::new(CastExpr::new(
+                answer,
+                self.field.data_type().clone(),
+                None,
+            )));
         }
         Ok(answer)
     }
@@ -425,11 +475,27 @@ impl JsonKeyColumn {
     /// This column for the rows of `json`, a JSON column's documents.
     fn values(&self, json: &dyn Array) -> Result<ArrayRef> {
         let text = top_level_values(json, &self.key)?;
-        match self.answer {
-            None => Ok(text),
-            Some(answer) => answer.evaluate(&text),
+        let Some(answer) = self.answer else {
+            return Ok(text);
+        };
+        let answers = answer.evaluate(&text)?;
+        if answers.data_type() == self.field.data_type() {
+            return Ok(answers);
         }
+        Ok(arrow::compute::cast(&answers, self.field.data_type())?)
     }
+}
+
+/// The type a scan returns a string answer column in when the files it reads
+/// store the answers as a dictionary: a dictionary of `values`, the function's
+/// result type, with `UInt32` keys. Vortex stores a dictionary's codes as `u8` or
+/// `u16`, which widen to these without a copy of any value; the keys are wider
+/// than the codes because an aggregate grouping on the column holds every
+/// distinct value of every file it reads in one dictionary, more than `u16` keys
+/// can index.
+#[must_use]
+pub fn stored_dictionary_type(values: DataType) -> DataType {
+    DataType::Dictionary(Box::new(DataType::UInt32), Box::new(values))
 }
 
 /// Whether a column of `data_type` can hold the JSON documents
@@ -449,6 +515,14 @@ pub trait JsonKeyColumnScan: Send + Sync {
     /// would not, a rewrite to key columns only adds work: the caller computes
     /// them from the JSON columns.
     fn serves_json_keys(&self) -> bool;
+
+    /// Whether every data file a scan planned now would read stores `key`'s
+    /// answers as a dictionary, so the scan can return the column as one
+    /// ([`JsonKeyColumn::as_dictionary`]) without expanding it. `false` when that
+    /// is not known now: the scan then returns the function's own type. Either
+    /// answer gives the same rows; it decides only what the scan and the plan
+    /// above it spend.
+    fn stores_dictionary(&self, key: &JsonKeyColumn) -> bool;
 
     /// Plans a scan whose output is the table columns `projection` selects, in
     /// that order, then one column per entry of `keys`, named and typed as

@@ -2427,6 +2427,16 @@ struct MergedDeletions {
     merged: PkDeletionSnapshot,
 }
 
+/// Which stored JSON answer columns every data file of one scan view stores as a
+/// dictionary. Holds the view weakly: an answer describes that view's files, and
+/// a later view is answered afresh. Only answers every file's cached footer gave
+/// are kept, so a footer cached later can still change an unknown to a yes.
+#[derive(Default)]
+struct StoredDictionaries {
+    view: std::sync::Weak<ScanView>,
+    columns: HashMap<String, bool>,
+}
+
 /// Unpruned snapshot-directory listing with per-file footer statistics.
 ///
 /// A PK point lookup still has to LIST the snapshot and fetch stats for every
@@ -2766,6 +2776,10 @@ pub struct CayenneTableProvider {
     /// `clone_for_write` copies. Diagnostic: tests read it to require that the
     /// stored columns were read.
     json_key_stored_reads: Arc<json_shred::StoredReads>,
+    /// Which stored JSON answer columns every file of the latest scan view stores
+    /// as a dictionary, as far as their cached footers have told
+    /// ([`Self::files_store_dictionary`]). Shared by `clone_for_write` copies.
+    stored_dictionaries: Arc<ParkingMutex<StoredDictionaries>>,
     /// Unpruned snapshot directory listing (paths + footer stats) for the
     /// current file set. Keyed by snapshot id, [`Self::current_dir_generation`],
     /// and [`Self::listing_cache_epoch`] so a publish that adds files cannot
@@ -12506,6 +12520,7 @@ impl CayenneTableProvider {
             ),
             scan_file_statistics_flights: Arc::default(),
             json_key_stored_reads: Arc::default(),
+            stored_dictionaries: Arc::default(),
             cached_snapshot_listing: Arc::new(ArcSwapOption::empty()),
             listing_cache_epoch: Arc::new(AtomicU64::new(0)),
             table_statistics: Arc::new(RwLock::new(CachedTableStatistics {
@@ -15006,6 +15021,7 @@ impl CayenneTableProvider {
             scan_file_statistics: Arc::clone(&self.scan_file_statistics),
             scan_file_statistics_flights: Arc::clone(&self.scan_file_statistics_flights),
             json_key_stored_reads: Arc::clone(&self.json_key_stored_reads),
+            stored_dictionaries: Arc::clone(&self.stored_dictionaries),
             cached_snapshot_listing: Arc::clone(&self.cached_snapshot_listing),
             listing_cache_epoch: Arc::clone(&self.listing_cache_epoch),
             table_statistics: Arc::clone(&self.table_statistics),
@@ -48933,10 +48949,108 @@ impl CayenneTableProvider {
     }
 }
 
+impl CayenneTableProvider {
+    /// Whether every data file the latest scan view reads — its current snapshot's,
+    /// its protected snapshots' and its cold-tier files — stores `column` as a
+    /// dictionary ([`json_shred::stores_dictionary`]), read from their cached Vortex
+    /// footers. `false` without a view, when the view has no data file, and when
+    /// any file's footer is not cached: such an unknown is not remembered, so a
+    /// later call answers once the footers are cached.
+    ///
+    /// The logical optimizer asks this while it plans, before the scan captures its
+    /// own view, so it may describe an older file set than the scan reads. That
+    /// decides only whether the scan returns the column as a dictionary; every row
+    /// a file does not store as one is cast to it.
+    fn files_store_dictionary(&self, column: &str) -> bool {
+        let Some(completed) = self.scan_view_cache.latest_complete.load_full() else {
+            return false;
+        };
+        let view = &completed.view;
+        {
+            let memo = self.stored_dictionaries.lock();
+            if std::ptr::eq(memo.view.as_ptr(), Arc::as_ptr(view))
+                && let Some(&stores) = memo.columns.get(column)
+            {
+                return stores;
+            }
+        }
+        let cache = self
+            .context
+            .runtime_env()
+            .cache_manager
+            .get_file_metadata_cache();
+        let stores_dictionary = |meta: &ObjectMeta| -> Option<bool> {
+            let entry = cache.get(&meta.location)?;
+            if !entry.is_valid_for(meta) {
+                return None;
+            }
+            let footer = entry
+                .file_metadata
+                .as_any()
+                .downcast_ref::<vortex_datafusion::CachedVortexMetadata>()?
+                .footer();
+            Some(json_shred::stores_dictionary(footer, column))
+        };
+        let raw = &view.raw;
+        let mut files = 0usize;
+        let warm = raw.warm_files.files.iter().chain(
+            raw.protected_files
+                .values()
+                .flat_map(|captured| captured.files.iter()),
+        );
+        let mut every = true;
+        for file in warm {
+            files += 1;
+            match stores_dictionary(&file.object_meta) {
+                Some(true) => {}
+                Some(false) => {
+                    every = false;
+                    break;
+                }
+                None => return false,
+            }
+        }
+        if every && let Some(cold) = &raw.cold_files {
+            for file in cold.iter().filter(|file| file.file_size_bytes > 0) {
+                files += 1;
+                let Ok(url) = ListingTableUrl::parse(&file.file_url) else {
+                    return false;
+                };
+                let meta = vortex_datafusion::synthetic_object_meta(
+                    url.prefix().clone(),
+                    u64::try_from(file.file_size_bytes).unwrap_or(0),
+                );
+                match stores_dictionary(&meta) {
+                    Some(true) => {}
+                    Some(false) => {
+                        every = false;
+                        break;
+                    }
+                    None => return false,
+                }
+            }
+        }
+        let stores = every && files > 0;
+        let mut memo = self.stored_dictionaries.lock();
+        if !std::ptr::eq(memo.view.as_ptr(), Arc::as_ptr(view)) {
+            *memo = StoredDictionaries {
+                view: Arc::downgrade(view),
+                columns: HashMap::new(),
+            };
+        }
+        memo.columns.insert(column.to_string(), stores);
+        stores
+    }
+}
+
 #[async_trait]
 impl JsonKeyColumnScan for CayenneTableProvider {
     fn serves_json_keys(&self) -> bool {
         true
+    }
+
+    fn stores_dictionary(&self, key: &JsonKeyColumn) -> bool {
+        self.files_store_dictionary(key.name())
     }
 
     async fn scan_with_json_keys(

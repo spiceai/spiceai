@@ -51,7 +51,10 @@ pub(crate) struct StoredReads {
 /// - every `<value function>(__cayenne_json_top_level_value(<column>, '<key>'))`
 ///   whose function's answer a file can store ([`super::JsonAnswer`]) with the
 ///   column the file stores those answers in, when it has one of the
-///   expression's type;
+///   expression's type; and such a call cast to a dictionary of its string type
+///   (an answer column the scan returns as a dictionary) with that column cast
+///   to the dictionary, which a scan reads from a dictionary-encoded column
+///   without expanding it;
 /// - every remaining `__cayenne_json_top_level_value(<column>, '<key>')` with the
 ///   column the file stores those values in, when it has one.
 ///
@@ -130,7 +133,8 @@ impl PhysicalExprAdapter for JsonKeyExprAdapter {
                 // A stored answer replaces the whole call; without one, the key
                 // column under it may still be stored.
                 Ok(self
-                    .stored_answers(&expr)
+                    .stored_dictionary_answers(&expr)
+                    .or_else(|| self.stored_answers(&expr))
                     .or_else(|| self.stored_values(&expr))
                     .map_or(Transformed::no(expr), |stored| {
                         Transformed::new(stored, true, TreeNodeRecursion::Jump)
@@ -161,11 +165,42 @@ impl JsonKeyExprAdapter {
         })
     }
 
-    /// The file's stored answers for `expr`, when `expr` computes an answer column
-    /// (an answer's value function over a computed key column) and the file stores
-    /// that function's answers for that key in the type `expr` returns, or in
-    /// another string type when `expr` returns a string.
-    fn stored_answers(&self, expr: &Arc<dyn PhysicalExpr>) -> Option<Arc<dyn PhysicalExpr>> {
+    /// The file's stored answers for `expr`, cast to a dictionary, when `expr` is
+    /// an answer column's computation cast to a dictionary of a string type and
+    /// the file stores that function's answers for that key as a string. A scan
+    /// that takes the cast reads a dictionary-encoded column straight into the
+    /// dictionary.
+    fn stored_dictionary_answers(
+        &self,
+        expr: &Arc<dyn PhysicalExpr>,
+    ) -> Option<Arc<dyn PhysicalExpr>> {
+        let cast = expr.downcast_ref::<CastExpr>()?;
+        let DataType::Dictionary(_, values) = cast.cast_type() else {
+            return None;
+        };
+        if !is_json_text_type(values) {
+            return None;
+        }
+        let (stored, data_type, expected) = self.stored_answer_column(cast.expr())?;
+        if !is_json_text_type(&data_type) || **values != expected {
+            return None;
+        }
+        self.count(|reads| &reads.answers);
+        Some(Arc::new(CastExpr::new(
+            stored,
+            cast.cast_type().clone(),
+            None,
+        )))
+    }
+
+    /// The file's column storing the answers `expr` computes, with its type and
+    /// the type `expr` returns, when `expr` computes an answer column (an answer's
+    /// value function over a computed key column) and the file stores that
+    /// function's answers for that key.
+    fn stored_answer_column(
+        &self,
+        expr: &Arc<dyn PhysicalExpr>,
+    ) -> Option<(Arc<dyn PhysicalExpr>, DataType, DataType)> {
         let call = ScalarFunctionExpr::try_downcast_func::<JsonValueFunction>(expr.as_ref())?;
         let answer = call
             .fun()
@@ -178,7 +213,16 @@ impl JsonKeyExprAdapter {
         let (json, key) = top_level_value_call(text)?;
         let name = hidden_answer_column_name(json, key, answer);
         let (stored, data_type) = self.stored_column(&name)?;
-        let expected = call.return_type();
+        Some((stored, data_type, call.return_type().clone()))
+    }
+
+    /// The file's stored answers for `expr`, when `expr` computes an answer column
+    /// (an answer's value function over a computed key column) and the file stores
+    /// that function's answers for that key in the type `expr` returns, or in
+    /// another string type when `expr` returns a string.
+    fn stored_answers(&self, expr: &Arc<dyn PhysicalExpr>) -> Option<Arc<dyn PhysicalExpr>> {
+        let (stored, data_type, expected) = self.stored_answer_column(expr)?;
+        let expected = &expected;
         let read = if data_type == *expected {
             stored
         } else if is_json_text_type(&data_type) && is_json_text_type(expected) {
@@ -742,6 +786,21 @@ mod tests {
         assert_eq!(data_type, DataType::Utf8, "json_get_str's result type");
         assert_eq!(reads.answers.load(Ordering::Relaxed), 1);
 
+        // Returned as a dictionary: the same answers, every file's rows in the
+        // dictionary type, and the file storing them read for them.
+        let dictionary_key = str_key.as_dictionary().expect("a string answer");
+        for pushdown in [ProjectionPushdown::Off, ProjectionPushdown::On] {
+            let (rows, data_type, reads) =
+                scan_key(dir.path(), &written, &table, &dictionary_key, pushdown).await;
+            assert_eq!(rows, expected, "{pushdown:?}: json_get_str as a dictionary");
+            assert_eq!(
+                data_type,
+                super::super::stored_dictionary_type(DataType::Utf8),
+                "{pushdown:?}"
+            );
+            assert_eq!(reads.answers.load(Ordering::Relaxed), 1, "{pushdown:?}");
+        }
+
         // A table column named like the answer column is the table's data.
         let named_like_answer = Arc::new(Schema::new(vec![
             Field::new("id", DataType::Int64, false),
@@ -773,5 +832,124 @@ mod tests {
         computed_everywhere.sort();
         assert_eq!(rows, computed_everywhere);
         assert_eq!(reads.answers.load(Ordering::Relaxed), 0);
+    }
+
+    /// A string answer a file stores as a dictionary layout is returned as that
+    /// dictionary, not expanded and dictionary-encoded again: the first rows'
+    /// batch carries the layout's whole dictionary, including the value only
+    /// later rows use, which re-encoding that batch's strings would not.
+    #[tokio::test]
+    async fn a_stored_dictionary_is_returned_without_expanding_it() {
+        use super::super::{JsonAnswer, hidden_answer_column_name, stored_dictionary_type};
+        use arrow::array::DictionaryArray;
+        use arrow::datatypes::UInt32Type;
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let rows = 3 * 8192;
+        let answer = hidden_answer_column_name("attributes", "url.path", JsonAnswer::Str);
+        // Rows of the first block hold "/a" and "/b"; rows after it only "/c".
+        let paths: StringArray = (0..rows)
+            .map(|row| {
+                Some(if row >= 8192 {
+                    "/c"
+                } else if row % 2 == 0 {
+                    "/a"
+                } else {
+                    "/b"
+                })
+            })
+            .collect();
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new("attributes", DataType::Utf8, true),
+                Field::new(&answer, DataType::Utf8, true),
+            ])),
+            vec![
+                Arc::new(Int64Array::from_iter_values(0..i64::try_from(rows).expect("rows"))),
+                Arc::new(StringArray::from(vec![Some("{}"); rows])),
+                Arc::new(paths),
+            ],
+        )
+        .expect("batch");
+        let path = dir.path().join("dictionary.vortex");
+        let size = write_vortex(&path, &batch).await;
+        let footer_stores = {
+            use vortex::file::OpenOptionsSessionExt;
+            let bytes = tokio::fs::read(&path).await.expect("read");
+            vortex_session::VortexSession::default()
+                .open_options()
+                .open_buffer(vortex::buffer::ByteBuffer::from(bytes))
+                .expect("open")
+                .footer()
+                .clone()
+        };
+        assert!(
+            super::super::stores_dictionary(&footer_stores, &answer),
+            "precondition: the writer stores the paths as a dictionary layout"
+        );
+
+        let table = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("attributes", DataType::Utf8View, true),
+        ]));
+        let key = JsonKeyColumn::answer(1, "attributes", "url.path", JsonAnswer::Str)
+            .and_then(|key| key.as_dictionary())
+            .expect("a dictionary answer");
+        let ctx = SessionContext::new();
+        let format = VortexFormat::new_with_options(
+            vortex_session::VortexSession::default(),
+            VortexTableOptions {
+                projection_pushdown: ProjectionPushdown::On,
+                ..VortexTableOptions::default()
+            },
+        );
+        let projection = file_projection_with_json_keys(&table, &[0], std::slice::from_ref(&key), &[])
+            .expect("projection");
+        let source = format
+            .file_source(TableSchema::from(Arc::clone(&table)))
+            .try_pushdown_projection(&projection)
+            .expect("push the projection")
+            .expect("the source takes expressions");
+        let path = object_store::path::Path::from_filesystem_path(&path).expect("a path");
+        let config = FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), source)
+            .with_expr_adapter(Some(JsonKeyExprAdapterFactory::shared()))
+            .with_file(PartitionedFile::new(path.to_string(), size))
+            .build();
+        let plan = format
+            .create_physical_plan(&ctx.state(), config)
+            .await
+            .expect("plan the scan");
+        assert_eq!(
+            plan.schema().field(1).data_type(),
+            &stored_dictionary_type(DataType::Utf8)
+        );
+        let batches = collect(plan, ctx.task_ctx()).await.expect("run the scan");
+        let first = batches
+            .iter()
+            .find(|batch| {
+                batch.num_rows() > 0
+                    && batch
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<Int64Array>()
+                        .is_some_and(|ids| ids.value(0) == 0)
+            })
+            .expect("the first rows' batch");
+        let dictionary = first
+            .column(1)
+            .as_any()
+            .downcast_ref::<DictionaryArray<UInt32Type>>()
+            .expect("a dictionary");
+        let used: std::collections::BTreeSet<u32> =
+            dictionary.keys().iter().flatten().collect();
+        assert_eq!(used.len(), 2, "the first rows use two of the paths");
+        assert_eq!(
+            dictionary.values().len(),
+            3,
+            "the batch carries the file's whole dictionary"
+        );
+        let total: usize = batches.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(total, rows);
     }
 }

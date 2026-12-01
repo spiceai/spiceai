@@ -5,6 +5,7 @@
 mod access_plan;
 mod cache;
 mod write_observer;
+pub use cache::CachedVortexMetadata;
 pub use cache::synthetic_object_meta;
 mod deferred_projection;
 mod format;
