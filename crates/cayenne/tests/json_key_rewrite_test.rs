@@ -105,6 +105,7 @@ test_with_backends!(json_keys_stored_in_cold_tier_files);
 test_with_backends!(json_key_answers_stored_in_some_files_and_not_others);
 test_with_backends!(json_key_group_by_reads_stored_dictionaries);
 test_with_backends!(plain_group_by_reads_stored_dictionaries);
+test_with_backends!(plain_group_by_keeps_its_column_statistics);
 test_with_backends!(plain_group_by_keeps_a_maintained_aggregate);
 
 /// Queries over table `{t}`, each compared across the three ways it is run.
@@ -557,6 +558,413 @@ async fn plain_group_by_reads_stored_dictionaries(fixture: TestFixture) -> TestR
             );
         }
     }
+    Ok(())
+}
+
+/// A `GROUP BY` of a string column the scan returns as the files' dictionary
+/// plans as it does without the rule. The dictionary column has the column's
+/// statistics, table-wide and in every partition: its NULL and distinct counts,
+/// and its bounds as dictionary values. So the aggregate above it estimates its
+/// few groups rather than its input's rows, as it does without the rule; the
+/// cast back to the column's type keeps the statistics a join above it reads;
+/// and a join of the groups with a table of a thousand rows collects the groups
+/// into one hash table, as it does without the rule, rather than partitioning
+/// both sides and building from the other table. Both a column with NULLs, which
+/// form a group of their own, and one without are grouped on, by a scan that
+/// returns the files' dictionaries and by one that computes the dictionary above
+/// a plain scan. The answers are the oracle's.
+async fn plain_group_by_keeps_its_column_statistics(fixture: TestFixture) -> TestResult {
+    use datafusion::common::ColumnStatistics;
+    use datafusion::common::stats::Precision;
+    use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
+    use datafusion::physical_plan::{StatisticsArgs, StatisticsContext};
+
+    let schema = plain_schema();
+    let create = |name: &str| {
+        CayenneTableProvider::create_table(
+            Arc::clone(&fixture.catalog) as Arc<dyn MetadataCatalog>,
+            CreateTableOptions {
+                table_name: name.to_string(),
+                schema: Arc::clone(&schema),
+                primary_key: vec![],
+                on_conflict: None,
+                base_path: fixture.data_path.join(name).to_string_lossy().to_string(),
+                partition_column: None,
+                vortex_config: VortexConfig {
+                    compaction_background_interval_ms: 3_600_000,
+                    ..VortexConfig::default()
+                },
+            },
+            shared_runtime_env(),
+        )
+    };
+    let owned = |services: &[&str]| services.iter().map(ToString::to_string).collect::<Vec<_>>();
+    let grouped = Arc::new(create("grouped_statistics").await?);
+    let first = plain_rows(0..3000, 61, &owned(&SERVICES_FIRST))?;
+    let second = plain_rows(3000..6000, 62, &owned(&SERVICES_SECOND))?;
+    common::insert_batch(&grouped, first.clone()).await?;
+    common::insert_batch(&grouped, second.clone()).await?;
+    let joined = Arc::new(create("joined_statistics").await?);
+    let other = plain_rows(0..1000, 63, &owned(&SERVICES_SECOND))?;
+    common::insert_batch(&joined, other.clone()).await?;
+    // A write's statistics are maintained after it: let them settle, so that
+    // every plan below reads the same ones.
+    grouped.drain_in_flight_maintenance().await?;
+    joined.drain_in_flight_maintenance().await?;
+    for column in ["service", "level"] {
+        let mut encodings = BTreeSet::new();
+        for path in vortex_files(&fixture.data_path.join("grouped_statistics")).await? {
+            for chunk in column_chunks(&path)
+                .await?
+                .get(column)
+                .into_iter()
+                .flatten()
+            {
+                encodings.insert(chunk.encoding_id().to_string());
+            }
+        }
+        assert!(
+            !encodings.is_empty() && encodings.iter().all(|encoding| encoding == "vortex.dict"),
+            "precondition: the files store the {column} column as dictionaries: {encodings:?}"
+        );
+    }
+
+    // Joins collect a side into one hash table only below 100 rows (or 1 KiB):
+    // a few groups, but not the thousand rows of the other table.
+    let config = || {
+        SessionConfig::new()
+            .set_usize(
+                "datafusion.optimizer.hash_join_single_partition_threshold",
+                1024,
+            )
+            .set_usize(
+                "datafusion.optimizer.hash_join_single_partition_threshold_rows",
+                100,
+            )
+    };
+    let reference = session_with_config(Rewrite::Off, config())?;
+    let mut rewritten = Vec::new();
+    for rewrite in [Rewrite::Served, Rewrite::ComputedDictionary] {
+        rewritten.push((rewrite, session_with_config(rewrite, config())?));
+    }
+    for ctx in std::iter::once(&reference).chain(rewritten.iter().map(|(_, ctx)| ctx)) {
+        ctx.register_table("t", Arc::clone(&grouped) as Arc<dyn TableProvider>)?;
+        ctx.register_table("o", Arc::clone(&joined) as Arc<dyn TableProvider>)?;
+    }
+    let oracle_ctx = session(Rewrite::Off)?;
+    oracle_ctx.register_table(
+        "t",
+        Arc::new(oracle(&schema, vec![first.clone(), second.clone()])?),
+    )?;
+    oracle_ctx.register_table("o", Arc::new(oracle(&schema, vec![other])?))?;
+    // The first query caches the footers the served rule plans from.
+    for (_, ctx) in &rewritten {
+        ctx.sql("SELECT service, level, count(*) FROM t GROUP BY 1, 2")
+            .await?
+            .collect()
+            .await?;
+    }
+
+    // Each node of `plan`, outermost first.
+    let nodes = |plan: &Arc<dyn ExecutionPlan>| {
+        let mut found = Vec::new();
+        let mut pending = vec![Arc::clone(plan)];
+        while let Some(node) = pending.pop() {
+            pending.extend(node.children().into_iter().rev().cloned());
+            found.push(node);
+        }
+        found
+    };
+    // The statistics of `plan`'s output, in all its partitions or one.
+    let statistics = |plan: &Arc<dyn ExecutionPlan>, partition: Option<usize>| {
+        StatisticsContext::new().compute(
+            plan.as_ref(),
+            &StatisticsArgs::new().with_partition(partition),
+        )
+    };
+    // The input of `plan`'s first aggregate step, and the column of it the step
+    // groups on.
+    let grouped_input = |plan: &Arc<dyn ExecutionPlan>| -> TestResult<_> {
+        let partial = nodes(plan)
+            .into_iter()
+            .filter(|node| node.downcast_ref::<AggregateExec>().is_some())
+            .last()
+            .ok_or("the plan aggregates")?;
+        let aggregate = partial
+            .downcast_ref::<AggregateExec>()
+            .ok_or("an aggregate")?;
+        let [(group, _)] = aggregate.group_expr().expr() else {
+            return Err("the aggregate groups on one column".into());
+        };
+        let group = group
+            .downcast_ref::<datafusion::physical_expr::expressions::Column>()
+            .ok_or("the aggregate groups on a column of its input")?;
+        TestResult::Ok((Arc::clone(aggregate.input()), group.index()))
+    };
+    // `plan` with each node's statistics.
+    let render = |plan: &Arc<dyn ExecutionPlan>| {
+        displayable(plan.as_ref())
+            .set_show_statistics(true)
+            .indent(true)
+            .to_string()
+    };
+    // The statistics of a string column's values as a dictionary of `dictionary`:
+    // the same NULL and distinct counts, the bounds as dictionary values, the
+    // size in bytes as an estimate, and no sum.
+    let packed = |stats: &ColumnStatistics, dictionary: &DataType| ColumnStatistics {
+        null_count: stats.null_count,
+        distinct_count: stats.distinct_count,
+        min_value: stats
+            .min_value
+            .cast_to(dictionary)
+            .unwrap_or(Precision::Absent),
+        max_value: stats
+            .max_value
+            .cast_to(dictionary)
+            .unwrap_or(Precision::Absent),
+        sum_value: Precision::Absent,
+        byte_size: stats.byte_size.to_inexact(),
+    };
+
+    for column in ["service", "level"] {
+        let hidden = cayenne::json_shred::hidden_dictionary_column_name(column);
+        // The groups: each value, and NULL when there is one.
+        let mut values = BTreeSet::new();
+        let mut nulls = false;
+        for batch in [&first, &second] {
+            let array = batch.column(schema.index_of(column)?).as_string::<i32>();
+            for value in array {
+                match value {
+                    Some(value) => {
+                        values.insert(value.to_string());
+                    }
+                    None => nulls = true,
+                }
+            }
+        }
+        let groups = values.len() + usize::from(nulls);
+        assert_eq!(
+            nulls,
+            column == "service",
+            "precondition: only the services hold NULLs"
+        );
+
+        let grouping = format!("SELECT {column}, count(*) AS c FROM t GROUP BY {column}");
+        let reference_plan = reference
+            .sql(&grouping)
+            .await?
+            .create_physical_plan()
+            .await?;
+        let reference_nodes = nodes(&reference_plan);
+        let (reference_scan, reference_column) = grouped_input(&reference_plan)?;
+        let reference_scan = &reference_scan;
+        assert_eq!(
+            reference_scan.name(),
+            "CayenneAccelerationExec",
+            "{column}: without the rule, the aggregate reads the scan:\n{}",
+            render(&reference_plan)
+        );
+        let reference_stats = statistics(reference_scan, None)?;
+        let source = &reference_stats.column_statistics[reference_column];
+        // The plan without the rule has the statistics the aggregate's estimate
+        // takes; without them the comparisons below would compare nothing.
+        assert_eq!(
+            source.distinct_count,
+            Precision::Inexact(values.len()),
+            "{column}: the scan without the rule knows the column's distinct values"
+        );
+        assert!(
+            source.null_count.get_value().is_some()
+                && source.min_value.get_value().is_some()
+                && source.max_value.get_value().is_some(),
+            "{column}: the scan without the rule knows the column's NULLs and bounds: {source:?}"
+        );
+        let reference_aggregate = reference_nodes
+            .iter()
+            .find(|node| node.downcast_ref::<AggregateExec>().is_some())
+            .ok_or("the plan without the rule aggregates")?;
+        let reference_aggregate = statistics(reference_aggregate, None)?;
+        // (Its final step, whose input no longer counts NULLs, leaves the NULL
+        // group out.)
+        assert!(
+            matches!(
+                reference_aggregate.num_rows,
+                Precision::Inexact(rows) if (values.len()..=groups).contains(&rows)
+            ),
+            "{column}: without the rule, the aggregate estimates its {groups} groups, not its input's rows: {:?}\n{}",
+            reference_aggregate.num_rows,
+            render(&reference_plan)
+        );
+
+        for (rewrite, ctx) in &rewritten {
+            let plan = ctx.sql(&grouping).await?.create_physical_plan().await?;
+            let rendered = render(&plan);
+            let plan_nodes = nodes(&plan);
+            // The rule fired: the plan reads the column's dictionary and groups on it.
+            let (scan, index) = grouped_input(&plan)?;
+            let reads_dictionary = |scans: Vec<Vec<String>>| {
+                scans
+                    .iter()
+                    .any(|columns| columns.iter().any(|name| *name == hidden))
+            };
+            assert!(
+                reads_dictionary(rewritten_scans(ctx, &grouping).await?)
+                    && matches!(
+                        scan.schema().field(index).data_type(),
+                        DataType::Dictionary(..)
+                    ),
+                "{rewrite:?} {column}: the aggregate reads the column's dictionary:\n{rendered}"
+            );
+            assert!(
+                aggregate_group_types(&plan)?
+                    .iter()
+                    .flatten()
+                    .any(|data_type| matches!(data_type, DataType::Dictionary(..))),
+                "{rewrite:?} {column}: the aggregate groups on the dictionary:\n{rendered}"
+            );
+            let dictionary = scan.schema().field(index).data_type().clone();
+
+            // Table-wide and in each partition, the dictionary has the column's
+            // statistics. (These files' partitions carry no column statistics of
+            // their own, so each partition's are unknown with the rule and without
+            // it; the table-wide ones are known, as checked above.)
+            let partitions = scan.properties().output_partitioning().partition_count();
+            assert_eq!(
+                partitions,
+                reference_scan
+                    .properties()
+                    .output_partitioning()
+                    .partition_count(),
+                "{rewrite:?} {column}: both scans read the same partitions"
+            );
+            for partition in std::iter::once(None).chain((0..partitions).map(Some)) {
+                let expected = packed(
+                    &statistics(reference_scan, partition)?.column_statistics[reference_column],
+                    &dictionary,
+                );
+                let got = statistics(&scan, partition)?.column_statistics[index].clone();
+                assert_eq!(
+                    got, expected,
+                    "{rewrite:?} {column}: the dictionary's statistics in partition {partition:?} must be the column's\n{rendered}"
+                );
+            }
+
+            // The rewritten scan's table reports the same, as the table's own
+            // statistics of the column.
+            let optimized = ctx.sql(&grouping).await?.into_optimized_plan()?;
+            let mut providers = Vec::new();
+            optimized.apply_with_subqueries(|node| {
+                if let LogicalPlan::TableScan(scan) = node
+                    && let Some(source) = scan.source.downcast_ref::<DefaultTableSource>()
+                    && source.table_provider.is::<JsonKeyScanTable>()
+                {
+                    providers.push(Arc::clone(&source.table_provider));
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })?;
+            let [provider] = providers.as_slice() else {
+                return Err(format!("{rewrite:?} {column}: one rewritten scan").into());
+            };
+            let table_stats = grouped.statistics().ok_or("the table reports statistics")?;
+            let provider_stats = provider
+                .statistics()
+                .ok_or("the rewritten scan's table reports statistics")?;
+            assert_eq!(
+                provider_stats.column_statistics[provider.schema().index_of(&hidden)?],
+                packed(
+                    &table_stats.column_statistics[grouped.schema().index_of(column)?],
+                    &dictionary
+                ),
+                "{rewrite:?} {column}: the rewritten scan's table reports the column's statistics for its dictionary"
+            );
+            assert!(
+                table_stats.column_statistics[grouped.schema().index_of(column)?]
+                    .null_count
+                    .get_value()
+                    .is_some(),
+                "{rewrite:?} {column}: the table knows the column's NULLs"
+            );
+
+            // So the aggregate estimates its groups.
+            let aggregate = plan_nodes
+                .iter()
+                .find(|node| node.downcast_ref::<AggregateExec>().is_some())
+                .ok_or("the plan aggregates")?;
+            let aggregate = statistics(aggregate, None)?;
+            assert_eq!(
+                aggregate.num_rows, reference_aggregate.num_rows,
+                "{rewrite:?} {column}: the aggregate over the dictionary estimates its groups as it does without the rule\n{rendered}"
+            );
+        }
+
+        // A join of the groups with the other table.
+        let probe = format!(
+            "SELECT s.{column}, s.c, count(*) AS n \
+             FROM (SELECT {column}, count(*) AS c FROM t GROUP BY {column}) s \
+             JOIN o ON o.{column} = s.{column} GROUP BY s.{column}, s.c"
+        );
+        let expected = sorted_rows(&oracle_ctx, &probe).await?;
+        assert!(!expected.is_empty(), "{probe}: the oracle returned no rows");
+        // The hash join: its mode, whether it builds from the groups, and its
+        // statistics.
+        let join_of = |plan: &Arc<dyn ExecutionPlan>| -> TestResult<_> {
+            let rendered = render(plan);
+            let join = nodes(plan)
+                .into_iter()
+                .find(|node| node.downcast_ref::<HashJoinExec>().is_some())
+                .ok_or_else(|| format!("{probe}: no hash join:\n{rendered}"))?;
+            let hash_join = join.downcast_ref::<HashJoinExec>().ok_or("a hash join")?;
+            let builds_from_groups = nodes(hash_join.left())
+                .iter()
+                .any(|node| node.downcast_ref::<AggregateExec>().is_some());
+            let stats = statistics(&join, None)?;
+            Ok((
+                *hash_join.partition_mode(),
+                builds_from_groups,
+                stats.num_rows,
+                stats.column_statistics.clone(),
+                rendered,
+            ))
+        };
+        let reference_plan = reference.sql(&probe).await?.create_physical_plan().await?;
+        let (mode, builds_from_groups, rows, columns, rendered) = join_of(&reference_plan)?;
+        assert!(
+            mode == PartitionMode::CollectLeft && builds_from_groups,
+            "{column}: without the rule, the join collects the groups:\n{rendered}"
+        );
+        assert_eq!(
+            sorted_rows(&reference, &probe).await?,
+            expected,
+            "{probe}: without the rule"
+        );
+        for (rewrite, ctx) in &rewritten {
+            let plan = ctx.sql(&probe).await?.create_physical_plan().await?;
+            let (got_mode, got_builds_from_groups, got_rows, got_columns, got_rendered) =
+                join_of(&plan)?;
+            assert!(
+                rewritten_scans(ctx, &probe)
+                    .await?
+                    .iter()
+                    .any(|columns| columns.iter().any(|name| *name == hidden)),
+                "{rewrite:?} {column}: the join's groups read the dictionary:\n{got_rendered}"
+            );
+            assert!(
+                got_mode == PartitionMode::CollectLeft && got_builds_from_groups,
+                "{rewrite:?} {column}: the join collects the groups, as it does without the rule (mode {got_mode:?}):\n{got_rendered}\nwithout the rule:\n{rendered}"
+            );
+            assert_eq!(
+                (got_rows, &got_columns),
+                (rows, &columns),
+                "{rewrite:?} {column}: the join's estimate and its columns' statistics are those without the rule:\n{got_rendered}\nwithout the rule:\n{rendered}"
+            );
+            assert_eq!(
+                sorted_rows(ctx, &probe).await?,
+                expected,
+                "{rewrite:?}: {probe}"
+            );
+        }
+    }
+
     Ok(())
 }
 
@@ -1051,8 +1459,13 @@ fn shared_runtime_env() -> Arc<RuntimeEnv> {
 /// A session with `DataFusion`'s rules and the JSON functions, plus the rewrite
 /// (after the default rules, where the runtime runs it).
 fn session(rewrite: Rewrite) -> TestResult<SessionContext> {
+    session_with_config(rewrite, SessionConfig::new())
+}
+
+/// [`session`] with `config`.
+fn session_with_config(rewrite: Rewrite, config: SessionConfig) -> TestResult<SessionContext> {
     let mut builder = SessionStateBuilder::new()
-        .with_config(SessionConfig::new())
+        .with_config(config)
         .with_runtime_env(shared_runtime_env())
         .with_default_features();
     match rewrite {

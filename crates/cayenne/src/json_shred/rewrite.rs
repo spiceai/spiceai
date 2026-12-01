@@ -1325,9 +1325,22 @@ impl TableProvider for JsonKeyScanTable {
         statistics
             .column_statistics
             .resize(table_columns, ColumnStatistics::new_unknown());
-        statistics
-            .column_statistics
-            .extend(self.keys.iter().map(|_| ColumnStatistics::new_unknown()));
+        // A table column returned as a dictionary holds the column's values, so
+        // it has the column's statistics; a JSON key's values have none.
+        let keys: Vec<ColumnStatistics> = self
+            .keys
+            .iter()
+            .map(|key| {
+                statistics
+                    .column_statistics
+                    .get(key.source())
+                    .filter(|_| key.is_table_column())
+                    .map_or_else(ColumnStatistics::new_unknown, |column| {
+                        super::dictionary_column_statistics(column, key.field().data_type())
+                    })
+            })
+            .collect();
+        statistics.column_statistics.extend(keys);
         Some(statistics)
     }
 }

@@ -68,7 +68,10 @@ use arrow::datatypes::{DataType, Field, FieldRef, Schema, SchemaRef};
 use async_trait::async_trait;
 use datafusion::catalog::Session;
 use datafusion::common::config::ConfigOptions;
-use datafusion::common::{Result, ScalarValue, exec_err, internal_datafusion_err, plan_err};
+use datafusion::common::stats::Precision;
+use datafusion::common::{
+    ColumnStatistics, Result, ScalarValue, exec_err, internal_datafusion_err, plan_err,
+};
 use datafusion::logical_expr::{
     ColumnarValue, Expr, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TypeSignature,
     Volatility,
@@ -217,6 +220,51 @@ const DICTIONARY_COLUMN_PREFIX: &str = "__cayenne_dictionary";
 #[must_use]
 pub fn hidden_dictionary_column_name(column: &str) -> String {
     format!("{DICTIONARY_COLUMN_PREFIX}:{}:{column}", column.len())
+}
+
+/// The table column whose dictionary `name` is
+/// ([`hidden_dictionary_column_name`]), or `None` for any other name.
+#[must_use]
+pub fn dictionary_column_source(name: &str) -> Option<&str> {
+    let rest = name
+        .strip_prefix(DICTIONARY_COLUMN_PREFIX)?
+        .strip_prefix(':')?;
+    let (length, column) = rest.split_once(':')?;
+    (length.parse::<usize>().ok()? == column.len()).then_some(column)
+}
+
+/// The statistics of a column's values returned as a dictionary of
+/// `dictionary_type` whose values are of the column's type, from `stats`, the
+/// column's own. Packing values into a dictionary changes none of them, so the
+/// dictionary has the column's NULL and distinct counts, at the same precision,
+/// its bounds as dictionary values (absent where a bound does not cast to one),
+/// and the column's size in bytes as an estimate of its own. Its sum is left
+/// absent, since a dictionary's values do not add as numbers. These are the
+/// statistics `DataFusion` gives the cast that packs the column into the
+/// dictionary.
+#[must_use]
+pub(crate) fn dictionary_column_statistics(
+    stats: &ColumnStatistics,
+    dictionary_type: &DataType,
+) -> ColumnStatistics {
+    let bound = |bound: &Precision<ScalarValue>| {
+        bound
+            .cast_to(dictionary_type)
+            .ok()
+            .filter(|cast| {
+                cast.get_value()
+                    .is_none_or(|value| value.data_type() == *dictionary_type)
+            })
+            .unwrap_or(Precision::Absent)
+    };
+    ColumnStatistics {
+        null_count: stats.null_count,
+        distinct_count: stats.distinct_count,
+        min_value: bound(&stats.min_value),
+        max_value: bound(&stats.max_value),
+        sum_value: Precision::Absent,
+        byte_size: stats.byte_size.to_inexact(),
+    }
 }
 
 /// Version of the rules a JSON key column's values follow: [`top_level_value`],
