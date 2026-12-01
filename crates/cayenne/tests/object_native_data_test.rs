@@ -1341,6 +1341,81 @@ async fn a_small_write_in_a_local_location_uploads_data_files_in_multipart() {
     );
 }
 
+/// A dataset on an object store outside the object-native location (an S3
+/// Express dataset with the SQLite metastore) keeps multipart uploads.
+#[tokio::test]
+async fn a_small_write_outside_the_location_uploads_data_files_in_multipart() {
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    let sqlite = Arc::new(
+        cayenne::CayenneCatalog::new(format!(
+            "sqlite://{}",
+            dir.path().join("catalog.db").to_string_lossy()
+        ))
+        .expect("SQLite catalog"),
+    );
+    sqlite.init().await.expect("init the SQLite catalog");
+    let catalog: Arc<dyn MetadataCatalog> = sqlite;
+    let counting = Arc::new(CountingStore::new());
+    let faults = Arc::new(FaultStore::new(
+        Arc::clone(&counting) as Arc<dyn ObjectStore>
+    ));
+    let data_prefix = "express/data".to_string();
+    let data_url = format!("s3://bucket--use1-az4--x-s3/{data_prefix}");
+    let ctx = SessionContext::new();
+    // The shared builder helper refuses this pairing for tests; the runtime builds
+    // S3 Express datasets this way.
+    let table = Arc::new(
+        CayenneTableProviderBuilder::new(catalog, ctx.runtime_env())
+            .with_object_store(ObjectStoreConfig {
+                url: url::Url::parse(&data_url).expect("data url"),
+                store: Arc::clone(&faults) as Arc<dyn ObjectStore>,
+            })
+            .create(CreateTableOptions {
+                table_name: "express_puts".to_string(),
+                schema: schema(),
+                primary_key: vec![],
+                on_conflict: None,
+                base_path: data_url.clone(),
+                partition_column: None,
+                vortex_config: vortex_config(),
+            })
+            .await
+            .expect("create the table"),
+    );
+    ctx.register_table("express_puts", Arc::clone(&table) as Arc<dyn TableProvider>)
+        .expect("register");
+    let before = faults.log().len();
+    run(
+        &ctx,
+        "INSERT INTO express_puts SELECT value AS id, value * 10 AS v FROM generate_series(1, 1000)",
+    )
+    .await;
+    assert_eq!(
+        count_and_sum(&ctx, "express_puts").await,
+        (1000, expected_sum(1, 1000))
+    );
+
+    let mut data_writes: Vec<(Op, String)> = faults.log()[before..]
+        .iter()
+        .filter(|request| request.path.as_ref().ends_with(".vortex"))
+        .filter(|request| {
+            matches!(
+                request.op,
+                Op::Put | Op::MultipartBegin | Op::MultipartComplete
+            )
+        })
+        .map(|request| (request.op, request.path.to_string()))
+        .collect();
+    assert_ne!(data_writes, Vec::new(), "the write uploaded data files");
+    data_writes.retain(|(op, _)| *op != Op::MultipartBegin);
+    assert!(
+        data_writes
+            .iter()
+            .all(|(op, path)| *op == Op::MultipartComplete && path.starts_with(&data_prefix)),
+        "each data file completed a multipart upload under {data_prefix}: {data_writes:?}"
+    );
+}
+
 /// Whether `key` is a deletion vector (`….arrow`).
 fn is_deletion_vector(key: &str) -> bool {
     std::path::Path::new(key)
