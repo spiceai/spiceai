@@ -1202,7 +1202,7 @@ fn aggregate_group_types(plan: &Arc<dyn ExecutionPlan>) -> TestResult<Vec<Vec<Da
 }
 
 /// For each `AggregateExec` of `plan`, outermost first, the types of the group
-/// keys its rows carry, and whether DataFusion gives its group by the group
+/// keys its rows carry, and whether `DataFusion` gives its group by the group
 /// values that pack each row's key into one integer. Both come from the group
 /// schema the aggregate's stream builds its group values for: its group
 /// expressions over its input's schema (a final aggregate's `input_schema()` is

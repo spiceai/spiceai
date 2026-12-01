@@ -377,7 +377,7 @@ fn dictionary_and_integer_group_keys_pack_into_one_integer() -> TestResult {
         (vec![DataType::Int64, DataType::Int64], false),
         (vec![dictionary.clone()], false),
         (vec![dictionary.clone(), DataType::Utf8], false),
-        (vec![dictionary.clone(), DataType::Float64], false),
+        (vec![dictionary, DataType::Float64], false),
     ] {
         let schema = Schema::new(
             fields
