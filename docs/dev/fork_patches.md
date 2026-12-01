@@ -116,7 +116,7 @@ own section below — a count here would be one more thing to keep true by hand.
 | [candle-layer-norm](#candle-and-its-kernel-crates) | `dfdbfbb953ceeb0366e5e3b69f2933204309d3dd` | `main` |
 | [candle-rotary](#candle-and-its-kernel-crates) | `e12f91a6c8beec5373ccec91a5ccad80619cf065` | `main` |
 | [clickhouse-rs](#clickhouse-rs) | `d93e350575d4be2f56f37d513bfbfc672d128528` | `async-await` |
-| [datafusion](#datafusion) | `c6ef86d6b6231fc755553c34ece3df8a4bc9244c` | `autoresearch/dict-multi-group` (TEMPORARY: `autoresearch/dict-group-values`, `autoresearch/tdigest-radix-sort`, `autoresearch/dict-single-group` and `autoresearch/dict-multi-group` into `spiceai-55`) |
+| [datafusion](#datafusion) | `ccec6e400562bbbeba5e624106baca4978d5366f` | `autoresearch/dict-multi-group` (TEMPORARY: `autoresearch/dict-group-values`, `autoresearch/tdigest-radix-sort`, `autoresearch/dict-single-group` and `autoresearch/dict-multi-group` into `spiceai-55`) |
 | [datafusion-ballista](#datafusion-ballista) | `6e7a8775a6deb99c2ebf924f1ff5b3111d38e615` | `spiceai-55` |
 | [datafusion-federation](#datafusion-federation-and-datafusion-table-providers) | `c5f1094e4f5aa7bc0cb5d3bf0f7753a33e5fc39d` | `spiceai-55` |
 | [datafusion-table-providers](#datafusion-federation-and-datafusion-table-providers) | `b0464de933ba5e0cf5e8847f5b4341b75908667f` | `spiceai-55` |
@@ -257,9 +257,10 @@ of `arrow` and `datafusion-common`, to `functions-aggregate-common`'s manifest. 
 `autoresearch/dict-single-group` ports the single dictionary `GROUP BY` of apache/datafusion#27272 (open
 upstream; one commit carrying both of its commits' SHAs, adapted to this branch's `GroupValues` trait, row
 below); it changes no manifest. On top of that, the branch `autoresearch/dict-multi-group` packs a
-`GROUP BY` of dictionaries and integer-like columns into one integer key, has the single dictionary group
-values match their cache's kind once per batch rather than per row, and fixes the column-wise group
-values' partial emission (rows below); it changes no manifest, and the pin is its last commit.
+`GROUP BY` of dictionaries and integer-like columns into one integer key (whose dictionary value ids
+intern a dictionary a batch uses whole without copying it), has the single dictionary group values match
+their cache's kind once per batch rather than per row, and fixes the column-wise group values' partial
+emission (rows below); it changes no manifest, and the pin is its last commit.
 Outside the six files #298 resolved by hand, every Spice patch's diff against `55.3.0` is line for line
 its diff against `55.2.0`. Of those six, #251 keeps its empty-file rule beside upstream's null-partition
 statistics (apache/datafusion#26310), and #277's ordered *partial* path is replaced by upstream's
