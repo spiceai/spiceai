@@ -102,18 +102,21 @@ impl SinglePutWhenSmallWrite {
         // cannot store or complete a partial file.
         self.state = match std::mem::replace(&mut self.state, UploadState::Finished) {
             UploadState::Buffering(mut pending) => {
-                pending.extend_from_slice(buffer.as_slice());
-                if pending.len() > PART_SIZE {
+                let bytes = buffer.as_slice();
+                if pending.len() + bytes.len() > PART_SIZE {
                     let upload = self
                         .store
                         .put_multipart_opts(&self.location, PutMultipartOptions::default())
                         .await?;
-                    let rest = pending.split_off(PART_SIZE);
-                    let mut parts = PartUploads::new(upload);
+                    // Buffer at most one part; the rest goes to the parts directly.
+                    let (first, rest) = bytes.split_at(PART_SIZE - pending.len());
+                    pending.extend_from_slice(first);
+                    let mut parts = PartUploads::new(upload, self.location.clone());
                     parts.send(pending).await?;
-                    parts.write(&rest).await?;
+                    parts.write(rest).await?;
                     UploadState::Multipart(parts)
                 } else {
+                    pending.extend_from_slice(bytes);
                     UploadState::Buffering(pending)
                 }
             }
@@ -150,15 +153,17 @@ impl SinglePutWhenSmallWrite {
 /// completes nor aborts; the store's incomplete-upload expiry reclaims those parts.
 struct PartUploads {
     upload: Box<dyn MultipartUpload>,
+    location: Path,
     in_flight: JoinSet<object_store::Result<()>>,
     /// Bytes not yet sent, less than one part.
     tail: Vec<u8>,
 }
 
 impl PartUploads {
-    fn new(upload: Box<dyn MultipartUpload>) -> Self {
+    fn new(upload: Box<dyn MultipartUpload>, location: Path) -> Self {
         Self {
             upload,
+            location,
             in_flight: JoinSet::new(),
             tail: Vec::new(),
         }
@@ -221,7 +226,10 @@ impl PartUploads {
     async fn abort(&mut self, error: io::Error) -> io::Error {
         self.in_flight.shutdown().await;
         if let Err(abort) = self.upload.abort().await {
-            tracing::debug!("Failed to abort a multipart upload after a failed part: {abort}");
+            tracing::debug!(
+                "Failed to abort the multipart upload of '{}' after its upload failed ({error}): {abort}",
+                self.location
+            );
         }
         error
     }

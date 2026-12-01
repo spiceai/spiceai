@@ -262,13 +262,15 @@ fn vortex_config() -> VortexConfig {
 }
 
 async fn open_catalog(store: &Arc<dyn ObjectStore>) -> ObjectNativeCatalog {
-    let catalog = ObjectNativeCatalog::open_or_create_at(
-        Arc::clone(store),
-        Path::from(CATALOG),
-        "s3://bucket/state/cayenne/v1",
-    )
-    .await
-    .expect("open the object-native catalog");
+    open_catalog_at(store, "s3://bucket/state/cayenne/v1").await
+}
+
+/// [`open_catalog`] at `location`, the state location's URL.
+async fn open_catalog_at(store: &Arc<dyn ObjectStore>, location: &str) -> ObjectNativeCatalog {
+    let catalog =
+        ObjectNativeCatalog::open_or_create_at(Arc::clone(store), Path::from(CATALOG), location)
+            .await
+            .expect("open the object-native catalog");
     catalog.init().await.expect("init");
     catalog
 }
@@ -325,19 +327,36 @@ async fn create_keyed_with_config(
     Arc<CayenneTableProvider>,
     SessionContext,
 ) {
+    create_in(name, primary_key, on_conflict, vortex_config, "s3://bucket").await
+}
+
+/// [`create_keyed_with_config`] in the state location under `root`
+/// (`s3://bucket`, or `file://` for a local directory).
+async fn create_in(
+    name: &str,
+    primary_key: &[&str],
+    on_conflict: Option<OnConflict>,
+    vortex_config: VortexConfig,
+    root: &str,
+) -> (
+    Setup,
+    Arc<dyn MetadataCatalog>,
+    Arc<CayenneTableProvider>,
+    SessionContext,
+) {
     let counting = Arc::new(CountingStore::new());
     let faults = Arc::new(FaultStore::new(
         Arc::clone(&counting) as Arc<dyn ObjectStore>
     ));
     let store: Arc<dyn ObjectStore> = Arc::clone(&faults) as Arc<dyn ObjectStore>;
-    let catalog = open_catalog(&store).await;
+    let catalog = open_catalog_at(&store, &format!("{root}/state/cayenne/v1")).await;
     let folder = new_dataset_folder(name);
     let data_prefix = format!("{}/{folder}/data", catalog.datasets_prefix());
     let setup = Setup {
         counting,
         store,
         faults,
-        data_url: format!("s3://bucket/{data_prefix}"),
+        data_url: format!("{root}/{data_prefix}"),
         data_prefix,
     };
     let catalog: Arc<dyn MetadataCatalog> = Arc::new(catalog);
@@ -1275,6 +1294,50 @@ async fn a_small_write_uploads_each_data_file_in_one_put() {
         not_put,
         Vec::<&String>::new(),
         "every stored data file is one of the PUTs: {put_paths:?}"
+    );
+}
+
+/// A dataset in a local (`file://`) state location keeps multipart uploads:
+/// the single PUT saves a network round trip, which a local directory doesn't pay.
+#[tokio::test]
+async fn a_small_write_in_a_local_location_uploads_data_files_in_multipart() {
+    let (setup, _catalog, _table, ctx) =
+        create_in("local_puts", &[], None, vortex_config(), "file://").await;
+    let before = setup.faults.log().len();
+    run(
+        &ctx,
+        "INSERT INTO local_puts SELECT value AS id, value * 10 AS v FROM generate_series(1, 1000)",
+    )
+    .await;
+    assert_eq!(
+        count_and_sum(&ctx, "local_puts").await,
+        (1000, expected_sum(1, 1000))
+    );
+
+    let stored = objects_under(&setup, &setup.data_prefix, ".vortex").await;
+    assert_ne!(stored, Vec::<String>::new(), "the write stored data files");
+    let log = setup.faults.log();
+    let mut completed: Vec<String> = Vec::new();
+    for request in &log[before..] {
+        let path = request.path.as_ref();
+        if !(path.starts_with(&setup.data_prefix) && path.ends_with(".vortex")) {
+            continue;
+        }
+        assert_ne!(
+            request.op,
+            Op::Put,
+            "a local data file is not one PUT: {path}"
+        );
+        if request.op == Op::MultipartComplete {
+            completed.push(path.to_string());
+        }
+    }
+    completed.sort();
+    let mut stored = stored;
+    stored.sort();
+    assert_eq!(
+        completed, stored,
+        "every stored data file completed a multipart upload"
     );
 }
 
