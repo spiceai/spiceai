@@ -23,6 +23,8 @@ use std::time::{Duration, SystemTime};
 use tokio::sync::RwLock;
 use tokio::time::Instant;
 
+use crate::resilient_http::MAX_HTTP_BACKOFF;
+
 const RETRY_AFTER_MS_HEADER: &str = "retry-after-ms";
 const X_RETRY_AFTER_MS_HEADER: &str = "x-retry-after-ms";
 const RATE_LIMIT_REMAINING_HEADER: &str = "ratelimit-remaining";
@@ -174,6 +176,9 @@ pub fn retry_after_time(headers: &HeaderMap, now: SystemTime) -> Option<SystemTi
     retry_after_duration(headers, now).and_then(|duration| now.checked_add(duration))
 }
 
+/// The cooldown a response's headers ask for, at most `MAX_HTTP_BACKOFF`: an
+/// origin that sends a Unix time where a number of seconds belongs, or an
+/// oversized value, holds its requests for at most that long.
 #[must_use]
 pub fn retry_after_duration(headers: &HeaderMap, now: SystemTime) -> Option<Duration> {
     let retry_after = retry_after_millis_duration(headers).or_else(|| {
@@ -187,6 +192,7 @@ pub fn retry_after_duration(headers: &HeaderMap, now: SystemTime) -> Option<Dura
         .into_iter()
         .flatten()
         .max()
+        .map(|duration| duration.min(MAX_HTTP_BACKOFF))
 }
 
 #[must_use]
@@ -463,6 +469,51 @@ mod tests {
             .expect("elapsed rate limit should be cleared");
 
         assert!(start.elapsed() < Duration::from_millis(1));
+    }
+
+    #[test]
+    fn test_retry_after_duration_is_at_most_the_backoff_cap() {
+        let mut headers = HeaderMap::new();
+        headers.insert(RATE_LIMIT_REMAINING_HEADER, HeaderValue::from_static("0"));
+        headers.insert(
+            RATE_LIMIT_RESET_HEADER,
+            HeaderValue::from_static("1700000000"),
+        );
+        assert_eq!(
+            retry_after_duration(&headers, SystemTime::now()),
+            Some(MAX_HTTP_BACKOFF)
+        );
+
+        let mut headers = HeaderMap::new();
+        headers.insert(RETRY_AFTER, HeaderValue::from_static("99999999"));
+        assert_eq!(
+            retry_after_duration(&headers, SystemTime::now()),
+            Some(MAX_HTTP_BACKOFF)
+        );
+    }
+
+    /// A reset sent as a Unix time where a number of seconds belongs asks for a
+    /// decades-long wait; requests wait at most `MAX_HTTP_BACKOFF`.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn test_http_rate_limiter_waits_at_most_the_backoff_cap() {
+        let rate_limiter = HttpRateLimiter::new();
+        let mut headers = HeaderMap::new();
+        headers.insert(RATE_LIMIT_REMAINING_HEADER, HeaderValue::from_static("0"));
+        headers.insert(
+            RATE_LIMIT_RESET_HEADER,
+            HeaderValue::from_static("1700000000"),
+        );
+        rate_limiter.update_from_headers(&headers).await;
+
+        let cap_ms = u64::try_from(MAX_HTTP_BACKOFF.as_millis()).expect("the cap fits in u64");
+        assert!(rate_limiter.metrics().retry_after_remaining_ms() <= cap_ms);
+
+        let start = tokio::time::Instant::now();
+        rate_limiter
+            .check_rate_limit()
+            .await
+            .expect("rate limit check should succeed");
+        assert_eq!(start.elapsed(), MAX_HTTP_BACKOFF);
     }
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]

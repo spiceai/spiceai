@@ -1744,8 +1744,9 @@ impl Query {
                 // Acquired AFTER the results-cache check above (a cache hit
                 // returned early is never gated) and held — via the cancellation
                 // guard attached to the result stream below — until the stream is
-                // fully drained, so the permit spans the real execution lifetime
-                // (the lazy Flight drain and the managed-runtime driver included).
+                // fully drained or the query is cancelled, so the permit spans the
+                // real execution lifetime (the lazy Flight drain and the
+                // managed-runtime driver included).
                 // No-op when `query_admission_semaphore` is unset (unbounded).
                 //
                 // Only plans that actually EXECUTE a (potentially heavy) query are
@@ -2056,7 +2057,8 @@ impl Query {
                     // lifetime, not merely until `run` returns (Flight drains
                     // the stream lazily; the managed runtime drives it on a
                     // separate task), and the timeout timer is disarmed at the
-                    // same moment.
+                    // same moment. A cancelled query releases them at once, also
+                    // while nothing polls its stream.
                     (active_query_guard, admission_permit, timeout_timer_guard),
                 );
 
@@ -2804,13 +2806,23 @@ where
     I: Send + 'static,
     G: Send + 'static,
 {
+    /// The query's stream and guard. A watcher task empties the slot as soon as
+    /// the query is cancelled, so a cancelled query stops and releases its plan,
+    /// the memory the plan holds, its admission permit and its registry entry
+    /// also while nothing polls this stream: a consumer that stops reading, such
+    /// as a client that keeps its connection open or a driver task blocked on a
+    /// full channel, does not keep them. Output this stream already returned
+    /// stays with the consumer until it is read or dropped.
+    type Slot<S, G> = Arc<parking_lot::Mutex<Option<(S, G)>>>;
+
     struct State<S, G> {
-        stream: Option<S>,
+        slot: Slot<S, G>,
         token: tokio_util::sync::CancellationToken,
         query_id: Arc<str>,
         timeout: QueryTimeoutState,
-        guard: Option<G>,
         emitted_cancel: bool,
+        /// Dropped with the state, which ends the watcher.
+        _watching: tokio::sync::oneshot::Sender<()>,
     }
 
     impl<S, G> State<S, G> {
@@ -2818,8 +2830,8 @@ where
         /// resources first.
         fn cancelled<I>(mut self) -> (Result<I, DataFusionError>, Self) {
             self.emitted_cancel = true;
-            self.stream.take();
-            self.guard.take();
+            let query = self.slot.lock().take();
+            drop(query);
             let error = DataFusionError::External(Box::new(
                 self.timeout.cancellation_error(&self.query_id),
             ));
@@ -2827,13 +2839,29 @@ where
         }
     }
 
+    let slot: Slot<S, G> = Arc::new(parking_lot::Mutex::new(Some((stream, guard))));
+    let (watching, unwatched) = tokio::sync::oneshot::channel::<()>();
+    let watched = Arc::downgrade(&slot);
+    let watch_token = cancellation_token.clone();
+    tokio::spawn(async move {
+        tokio::select! {
+            () = watch_token.cancelled() => {
+                if let Some(slot) = watched.upgrade() {
+                    let query = slot.lock().take();
+                    drop(query);
+                }
+            }
+            _ = unwatched => {}
+        }
+    });
+
     let state = State {
-        stream: Some(stream),
+        slot,
         token: cancellation_token,
         query_id,
         timeout: timeout_state,
-        guard: Some(guard),
         emitted_cancel: false,
+        _watching: watching,
     };
 
     let wrapped = futures::stream::unfold(state, |mut state| async move {
@@ -2845,12 +2873,18 @@ where
             return Some(state.cancelled());
         }
         let token = state.token.clone();
-        let mut stream = state.stream.take()?;
+        // An empty slot means the watcher has already released a cancelled query.
+        let Some((mut stream, guard)) = state.slot.lock().take() else {
+            return Some(state.cancelled());
+        };
         tokio::select! {
             biased;
-            () = token.cancelled() => Some(state.cancelled()),
+            () = token.cancelled() => {
+                drop((stream, guard));
+                Some(state.cancelled())
+            }
             next = stream.next() => {
-                state.stream = Some(stream);
+                *state.slot.lock() = Some((stream, guard));
                 state.timeout.cancel_if_expired(&state.token);
                 if state.token.is_cancelled() {
                     Some(state.cancelled())
@@ -4944,6 +4978,83 @@ mod tests {
             Error::QueryTimedOut { timeout, .. } => assert_eq!(timeout, "500ms"),
             other => panic!("expected QueryTimedOut, got: {other:?}"),
         }
+    }
+
+    /// [query admission] A query whose result stream nobody reads (a client that
+    /// stopped reading but keeps its connection open) is released when its
+    /// `runtime.query.timeout` fires: it leaves the active-query registry and
+    /// gives its admission permit back, so the next query is admitted although
+    /// the timed-out stream is never polled or dropped.
+    #[tokio::test(start_paused = true)]
+    async fn an_unread_query_is_released_when_it_times_out() {
+        use ::cache::result::query::QueryResultSource;
+        use std::time::Duration;
+        let df = Arc::new(
+            DataFusionBuilder::new(
+                RuntimeStatus::new(),
+                Arc::new(AcceleratorEngineRegistry::new()),
+                Handle::current(),
+            )
+            .max_concurrent_queries(Some(1))
+            .build(),
+        );
+
+        // A takes the only permit; its result stream is held and never polled.
+        let query_a_id = uuid::Uuid::new_v4();
+        let df_a = Arc::clone(&df);
+        let query_a = Arc::new(
+            RequestContext::builder(Protocol::Http)
+                .with_query_timeout(Some(Duration::from_millis(500)))
+                .build(),
+        )
+        .scope(async move {
+            QueryBuilder::new("SELECT 42 AS value", df_a)
+                .query_id(query_a_id)
+                .build()
+                .run()
+                .await
+        })
+        .await
+        .expect("query A should run");
+
+        let df_b = Arc::clone(&df);
+        tokio::time::timeout(Duration::from_secs(10), async move {
+            QueryBuilder::new("SELECT 43 AS value", df_b)
+                .build()
+                .run()
+                .await
+                .map(|_query| ())
+        })
+        .await
+        .expect("query B must be admitted once A times out, although A's stream is never read")
+        .expect("query B should run");
+        assert!(
+            df.query_cancel_registry()
+                .list_all()
+                .iter()
+                .all(|info| info.query_id != query_a_id),
+            "the timed-out query A must leave the active-query registry"
+        );
+
+        // Read later, A's stream reports its timeout, then ends.
+        let QueryResultSource::Stream {
+            data: mut a_data, ..
+        } = query_a.into_source()
+        else {
+            panic!("query A must not be a results-cache hit");
+        };
+        let error = a_data
+            .next()
+            .await
+            .expect("the timed-out stream must report its timeout")
+            .expect_err("the timed-out stream must not return rows");
+        assert!(
+            error
+                .to_string()
+                .contains("exceeded the configured timeout"),
+            "expected the timeout error, got {error}"
+        );
+        assert!(a_data.next().await.is_none());
     }
 
     /// A table whose `scan` never returns, like a source that stops answering
