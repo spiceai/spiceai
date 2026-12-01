@@ -150,7 +150,8 @@ impl SinglePutWhenSmallWrite {
 /// A multipart upload that sends whole parts as its bytes arrive, at most
 /// [`MAX_PARTS_IN_FLIGHT`] at once, and aborts on any failure so no parts are
 /// left on the store. Dropped unfinished (a cancelled write), it neither
-/// completes nor aborts; the store's incomplete-upload expiry reclaims those parts.
+/// completes nor aborts: S3 keeps those parts until an explicit abort or an
+/// `AbortIncompleteMultipartUpload` lifecycle rule on the bucket removes them.
 struct PartUploads {
     upload: Box<dyn MultipartUpload>,
     location: Path,
