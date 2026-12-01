@@ -119,6 +119,10 @@ pub struct LeaseSettings {
     /// The instance identity the lease names; `None` for this process's
     /// [`util::instance_id::instance_id`]. Tests give each instance its own.
     pub identity: Option<&'static str>,
+    /// The process the lease names; `None` for this process's
+    /// [`util::instance_id::process_id`]. Tests that simulate two OS processes
+    /// of one identity give each its own.
+    pub process: Option<&'static str>,
 }
 
 impl Default for LeaseSettings {
@@ -126,6 +130,7 @@ impl Default for LeaseSettings {
         Self {
             duration: std::time::Duration::from_secs(30),
             identity: None,
+            process: None,
         }
     }
 }

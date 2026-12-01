@@ -41,6 +41,11 @@ const TABLE: &str = "orders";
 /// Short, so a lapse takes well under a second.
 const LEASE: Duration = Duration::from_millis(600);
 
+/// One OS process: a fresh process id, even when two instances share an identity.
+fn unique_process() -> &'static str {
+    Box::leak(uuid::Uuid::now_v7().to_string().into_boxed_str())
+}
+
 fn schema() -> Arc<Schema> {
     Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int64, false),
@@ -79,6 +84,7 @@ impl Instance {
                 access: Access::Leased(LeaseSettings {
                     duration: lease,
                     identity: Some(identity),
+                    process: Some(unique_process()),
                 }),
                 ..NativeCatalogConfig::default()
             },

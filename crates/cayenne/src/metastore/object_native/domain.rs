@@ -66,8 +66,13 @@ impl WriterLease {
                 .identity
                 .unwrap_or_else(util::instance_id::instance_id),
         );
-        let holder =
-            object_store_occ::lease::Holder::new(identity, uuid::Uuid::now_v7().to_string());
+        // Once per OS process, matching snapshot writer leases: a sequential
+        // reopen in this process renews a live lease this process still holds.
+        let process = settings.process.map_or_else(
+            || util::instance_id::process_id().to_string(),
+            str::to_string,
+        );
+        let holder = object_store_occ::lease::Holder::new(identity, process);
         Self {
             lease: object_store_occ::lease::Lease::new(holder, settings.duration),
             path: super::WriteUnit::Dataset.lease_path(prefix),
@@ -1620,10 +1625,18 @@ mod tests {
     const LATEST_VALUE: &[u8] = b"log-latest";
 
     fn leased_config(identity: &'static str) -> NativeCatalogConfig {
+        leased_config_for(identity, None)
+    }
+
+    fn leased_config_for(
+        identity: &'static str,
+        process: Option<&'static str>,
+    ) -> NativeCatalogConfig {
         NativeCatalogConfig {
             access: Access::Leased(LeaseSettings {
                 duration: std::time::Duration::from_secs(60),
                 identity: Some(identity),
+                process,
             }),
             ..NativeCatalogConfig::default()
         }
@@ -1730,7 +1743,7 @@ mod tests {
         let first = Domain::create_with_config(
             Arc::clone(&store),
             prefix.clone(),
-            leased_config("same"),
+            leased_config_for("same", Some("p1")),
             true,
             location.clone(),
             "orders",
@@ -1740,7 +1753,7 @@ mod tests {
         let second = Domain::open_with_config(
             store,
             prefix,
-            leased_config("same"),
+            leased_config_for("same", Some("p2")),
             true,
             location,
             "orders",
@@ -1782,7 +1795,7 @@ mod tests {
         let first = Domain::create_with_config(
             Arc::clone(&store),
             prefix.clone(),
-            leased_config("same"),
+            leased_config_for("same", Some("p1")),
             true,
             location.clone(),
             "orders",
@@ -1792,7 +1805,7 @@ mod tests {
         let second = Domain::open_with_config(
             store,
             prefix,
-            leased_config("same"),
+            leased_config_for("same", Some("p2")),
             true,
             location,
             "orders",
@@ -1824,6 +1837,40 @@ mod tests {
         let first = Domain::create_with_config(
             Arc::clone(&store),
             prefix.clone(),
+            leased_config_for("same", Some("p1")),
+            true,
+            location.clone(),
+            "orders",
+        )
+        .await
+        .expect("create writer");
+        let second = Domain::open_with_config(
+            store,
+            prefix,
+            leased_config_for("same", Some("p2")),
+            true,
+            location,
+            "orders",
+        )
+        .await
+        .expect("open second process");
+        drop(first);
+
+        assert!(second.keep_lease().await);
+        assert!(
+            !logged_duplicate(&second),
+            "an unchanged lease under our identity is a restart, not a duplicate"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_second_lease_in_this_process_renews_the_live_one() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let prefix = Path::from("catalog");
+        let location = Some(Arc::from("s3://bucket/state"));
+        let first = Domain::create_with_config(
+            Arc::clone(&store),
+            prefix.clone(),
             leased_config("same"),
             true,
             location.clone(),
@@ -1840,13 +1887,10 @@ mod tests {
             "orders",
         )
         .await
-        .expect("open second process");
-        drop(first);
-
-        assert!(second.keep_lease().await);
+        .expect("reopen in this process");
         assert!(
-            !logged_duplicate(&second),
-            "an unchanged lease under our identity is a restart, not a duplicate"
+            first.data_writes.allows() && second.data_writes.allows(),
+            "the same process renews its live lease"
         );
     }
 }
