@@ -1,6 +1,6 @@
 tests:
   htap:
-    spicepod_path: accelerated/postgres-cayenne[file]-adaptive-vnext-s3.yaml
+    spicepod_path: accelerated/postgres-cayenne[file]-adaptive-object-native-s3.yaml
     runner_type: spiceai-dev-large-runners
     scale_factor: 1
     duration: 1800

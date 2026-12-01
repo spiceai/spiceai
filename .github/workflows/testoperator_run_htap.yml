@@ -586,7 +586,7 @@ jobs:
       # exactly this run's objects, never those of a run still in flight; the
       # hand-tuned `-cold` configs use fixed `cayenne-cold-sf*` prefixes, dropped after their own
       # runs. The `-vnext-s3` configs keep their `runtime.state` under
-      # `s3://benchmarks/cayenne-vnext-state/<run id>-<attempt>/` (testoperator resolves both), dropped
+      # `s3://benchmarks/cayenne-object-native-state/<run id>-<attempt>/` (testoperator resolves both), dropped
       # the same way. `mc` + the `spice-minio` alias come from the Install MinIO step above. Runs on
       # failure/cancel too so a crashed run leaves no orphans.
       - name: Clean up Cayenne datalake-tier and state S3 objects
@@ -600,8 +600,8 @@ jobs:
           if grep -q 'cayenne_datalake_location' "${SPICEPOD}" 2>/dev/null; then
             prefixes+=("cayenne-datalake/${GITHUB_RUN_ID}")
           fi
-          if grep -qF "location: s3://benchmarks/cayenne-vnext-state/\${env:GITHUB_RUN_ID}-\${env:GITHUB_RUN_ATTEMPT}/" "${SPICEPOD}" 2>/dev/null; then
-            prefixes+=("cayenne-vnext-state/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}")
+          if grep -qF "location: s3://benchmarks/cayenne-object-native-state/\${env:GITHUB_RUN_ID}-\${env:GITHUB_RUN_ATTEMPT}/" "${SPICEPOD}" 2>/dev/null; then
+            prefixes+=("cayenne-object-native-state/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}")
           fi
           case "${SPICEPOD}" in
             *-cold*) prefixes+=(cayenne-cold-sf1000 cayenne-cold-sf10) ;;

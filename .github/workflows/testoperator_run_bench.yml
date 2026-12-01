@@ -764,7 +764,7 @@ jobs:
           CHBENCH_PG_HOST: 127.0.0.1
 
       # The `-vnext` configs keep their `runtime.state` under
-      # `s3://benchmarks/cayenne-vnext-state/<run id>-<attempt>/` (testoperator resolves both) in the
+      # `s3://benchmarks/cayenne-object-native-state/<run id>-<attempt>/` (testoperator resolves both) in the
       # shared `benchmarks` bucket, so this drops exactly this run's objects, never those of a run
       # still in flight. `mc` + the `spice-minio` alias come from the Install MinIO step above. A
       # cleanup miss never fails the run. Runs on failure/cancel too so a crashed run leaves no
@@ -776,7 +776,7 @@ jobs:
         run: |
           # An empty id would widen the recursive delete to every run's objects.
           : "${GITHUB_RUN_ID:?}" "${GITHUB_RUN_ATTEMPT:?}"
-          if ! grep -qF "location: s3://benchmarks/cayenne-vnext-state/\${env:GITHUB_RUN_ID}-\${env:GITHUB_RUN_ATTEMPT}/" "${SPICEPOD}" 2>/dev/null; then
+          if ! grep -qF "location: s3://benchmarks/cayenne-object-native-state/\${env:GITHUB_RUN_ID}-\${env:GITHUB_RUN_ATTEMPT}/" "${SPICEPOD}" 2>/dev/null; then
             echo "No S3 state in ${SPICEPOD:-<unset>}; nothing to clean."
             exit 0
           fi
@@ -784,7 +784,7 @@ jobs:
             echo "mc client not found; skipping state S3 cleanup."
             exit 0
           fi
-          target="spice-minio/benchmarks/cayenne-vnext-state/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}/"
+          target="spice-minio/benchmarks/cayenne-object-native-state/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}/"
           summary=$(mc du "${target}" 2>/dev/null || true)
           echo "Cleaning ${target} — ${summary:-empty}"
           mc rm --recursive --force "${target}" >/dev/null 2>&1 || true

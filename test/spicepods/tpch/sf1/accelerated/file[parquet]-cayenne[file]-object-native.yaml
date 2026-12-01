@@ -1,6 +1,6 @@
 version: v1
 kind: Spicepod
-name: file[parquet]-cayenne[file]-vnext
+name: file[parquet]-cayenne[file]-object-native
 
 # file[parquet]-cayenne[file] with `runtime.params.cayenne_vnext: enabled` and `runtime.state` on
 # S3, so Cayenne's data files and object-native metastore live there. It tracks correctness
@@ -11,7 +11,7 @@ runtime:
   params:
     cayenne_vnext: enabled
   state:
-    location: s3://benchmarks/cayenne-vnext-state/${env:GITHUB_RUN_ID}-${env:GITHUB_RUN_ATTEMPT}/
+    location: s3://benchmarks/cayenne-object-native-state/${env:GITHUB_RUN_ID}-${env:GITHUB_RUN_ATTEMPT}/
     params:
       s3_endpoint: ${secrets:S3_ENDPOINT}
       s3_region: us-east-1
