@@ -2864,7 +2864,7 @@ where
         _watching: watching,
     };
 
-    let wrapped = futures::stream::unfold(state, |mut state| async move {
+    let wrapped = futures::stream::unfold(state, |state| async move {
         if state.emitted_cancel {
             return None;
         }

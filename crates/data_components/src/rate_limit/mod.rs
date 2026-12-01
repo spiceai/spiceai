@@ -178,7 +178,9 @@ pub fn retry_after_time(headers: &HeaderMap, now: SystemTime) -> Option<SystemTi
 
 /// The cooldown a response's headers ask for, at most `MAX_HTTP_BACKOFF`: an
 /// origin that sends a Unix time where a number of seconds belongs, or an
-/// oversized value, holds its requests for at most that long.
+/// oversized value, holds its requests for at most that long. A real quota
+/// window longer than the cap is not waited out: requests go out when the cap
+/// ends and fail once their retries are spent if the origin still refuses them.
 #[must_use]
 pub fn retry_after_duration(headers: &HeaderMap, now: SystemTime) -> Option<Duration> {
     let retry_after = retry_after_millis_duration(headers).or_else(|| {
