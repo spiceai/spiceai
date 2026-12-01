@@ -76,6 +76,8 @@
 # Remote alternative to local `make signoff` (both dispatch GitHub Actions):
 #   make signoff-remote
 #   gh workflow run signoff.yml -f branch=<branch>
+# Or run the checks in your own Amber box and attest from this machine:
+#   make signoff-amber            (scripts/signoff-amber)
 
 set -euo pipefail
 
@@ -2356,11 +2358,15 @@ cmd_signoff() {
 # HEAD need not be pushed: scripts/signoff-batch runs this on a local merge of
 # several PRs, and then attests each PR head itself.
 cmd_verify() {
+  local verdict_file=""
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --skip-targeted)
         export SIGNOFF_SKIP_TARGETED_LINT=1 SIGNOFF_SKIP_TARGETED_TESTS=1
         shift ;;
+      --verdict-file)
+        [[ $# -ge 2 && -n "$2" ]] || fail "--verdict-file needs a path"
+        verdict_file="$2"; shift 2 ;;
       -h|--help)      cmd_help; exit 0 ;;
       *)              fail "unknown option: $1 (see: scripts/signoff --help)" ;;
     esac
@@ -2368,9 +2374,16 @@ cmd_verify() {
   is_remote_run && fail "verify posts no status, so it has no place in a remote sign-off run"
 
   detect_vcs
-  local revision sha start elapsed check_status=0
+  local revision sha start elapsed check_status=0 user
   revision=$(current_revision true)
   sha=$(revision_sha "$revision") || fail "could not resolve ${revision}"
+  # Written before the checks start, so a run that dies without reaching a
+  # verdict leaves `incomplete` behind rather than no file, or a file from an
+  # earlier run at the same path.
+  [[ -z "$verdict_file" ]] || write_verdict "$verdict_file" "$sha" incomplete 0 "" ""
+  # Who the failure description names. SIGNOFF_ACTOR lets a caller that runs
+  # verify on someone's behalf (scripts/signoff-amber) attribute it to them.
+  user="${SIGNOFF_ACTOR:-$(local_user_name || true)}"
   SIGNOFF_CHECK_SUMMARY="lint+test passed"
   start=$(date +%s)
   # Same status capture as cmd_signoff: no `if`/`||`, so set -e stays on inside.
@@ -2380,10 +2393,127 @@ cmd_verify() {
   set -e
   elapsed=$(( $(date +%s) - start ))
   if [[ "$check_status" -ne 0 || -n "$SIGNOFF_SIGNALLED" ]]; then
-    describe_check_failure "$check_status" "$elapsed" "$(local_user_name || true)"
+    describe_check_failure "$check_status" "$elapsed" "$user"
+    if [[ -n "$verdict_file" ]]; then
+      # An empty status description is describe_check_failure's way of saying
+      # the checks reached no verdict (a signal), so that stays `incomplete`.
+      if [[ -n "$SIGNOFF_FAILURE_STATUS_DESC" ]]; then
+        write_verdict "$verdict_file" "$sha" failure "$elapsed" "$SIGNOFF_FAILURE_STATUS_DESC" "$SIGNOFF_FAILURE_MESSAGE"
+      else
+        write_verdict "$verdict_file" "$sha" incomplete "$elapsed" "" "$SIGNOFF_FAILURE_MESSAGE"
+      fi
+    fi
     fail "${SIGNOFF_FAILURE_MESSAGE} (no status posted)"
   fi
+  [[ -z "$verdict_file" ]] || write_verdict "$verdict_file" "$sha" success "$elapsed" "$SIGNOFF_CHECK_SUMMARY" ""
   echo "${OK} Verified ${sha:0:12} — ${SIGNOFF_CHECK_SUMMARY} in ${elapsed}s (no status posted)"
+}
+
+# The verdict of a `verify` run, for `attest` to post from another machine.
+# One `key=value` per line; values are single-line by construction (newlines are
+# replaced), and the file is replaced atomically so a reader never sees half.
+#   sha=<40 hex>  verdict=success|failure|incomplete  elapsed=<seconds>
+#   description=<success: the check summary; failure: the status description>
+#   message=<the failure message, for the terminal>
+write_verdict() {
+  local file="$1" sha="$2" verdict="$3" elapsed="$4" description="$5" message="$6"
+  local tmp="${file}.tmp.$$"
+  {
+    printf 'sha=%s\n' "$sha"
+    printf 'verdict=%s\n' "$verdict"
+    printf 'elapsed=%s\n' "$elapsed"
+    printf 'description=%s\n' "${description//$'\n'/ }"
+    printf 'message=%s\n' "${message//$'\n'/ }"
+  } >"$tmp" && mv -f "$tmp" "$file" \
+    || info "warning: could not write the verdict file ${file}"
+}
+
+# Read one key from a verdict file. Fails when the key is absent.
+read_verdict_key() {
+  local file="$1" key="$2" line
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    if [[ "$line" == "${key}="* ]]; then
+      printf '%s' "${line#"${key}="}"
+      return 0
+    fi
+  done <"$file"
+  return 1
+}
+
+# Post the verdict a `verify --verdict-file` run wrote, on the commit it names.
+# For checks that ran somewhere other than this machine (scripts/signoff-amber):
+# the checks and the attestation are split, so the attestation names where the
+# checks ran (`--via`), and is posted with this machine's `gh` login.
+#
+#   success     → signoff=success, then refresh Attestation (as cmd_signoff)
+#   failure     → signoff=failure, then force-refresh Attestation (as cmd_signoff)
+#   incomplete  → nothing posted: the checks reached no verdict
+#
+# The commit is the verdict's, not HEAD: the checks can run for hours while the
+# checkout here moves on.
+cmd_attest() {
+  local file="" via="" note=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --via)
+        [[ $# -ge 2 && -n "$2" ]] || fail "--via needs a value"
+        via="$2"; shift 2 ;;
+      --note)
+        [[ $# -ge 2 ]] || fail "--note needs a value"
+        note="$2"; shift 2 ;;
+      -h|--help) cmd_help; exit 0 ;;
+      -*) fail "unknown option: $1 (see: scripts/signoff --help)" ;;
+      *)
+        [[ -z "$file" ]] || fail "attest takes one verdict file"
+        file="$1"; shift ;;
+    esac
+  done
+  [[ -n "$file" ]] || fail "usage: scripts/signoff attest VERDICT_FILE --via WHERE [--note TEXT]"
+  [[ -n "$via" ]] || fail "attest needs --via WHERE: the status must say where the checks ran"
+  [[ "$via" =~ ^[A-Za-z0-9._-]{1,32}$ ]] || fail "invalid --via value: '${via}'"
+  [[ -f "$file" ]] || fail "verdict file not found: ${file}"
+
+  local sha verdict elapsed description message
+  sha=$(read_verdict_key "$file" sha) || fail "verdict file ${file} has no sha"
+  verdict=$(read_verdict_key "$file" verdict) || fail "verdict file ${file} has no verdict"
+  elapsed=$(read_verdict_key "$file" elapsed) || fail "verdict file ${file} has no elapsed"
+  description=$(read_verdict_key "$file" description || true)
+  message=$(read_verdict_key "$file" message || true)
+  [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || fail "verdict file ${file} names an invalid commit: '${sha}'"
+  [[ "$elapsed" =~ ^[0-9]+$ ]] || fail "verdict file ${file} has an invalid elapsed: '${elapsed}'"
+
+  require_tools
+  local repo user
+  repo=$(repo_slug)
+  user="${SIGNOFF_ACTOR:-}"
+  if [[ -z "$user" ]]; then
+    user=$(gh api user --jq .login 2>/dev/null || true)
+    [[ "$user" =~ ^[A-Za-z0-9-]{1,39}$ ]] || user="$(local_user_name 2>/dev/null || true)"
+  fi
+  [[ -n "$user" ]] || user="unknown"
+
+  case "$verdict" in
+    success)
+      [[ -n "$description" ]] || description="lint+test passed"
+      local status_desc="Signed off by ${user} via ${via} — ${description} in ${elapsed}s"
+      [[ -z "$note" ]] || status_desc+=" — ${note}"
+      post_commit_status "$repo" "$sha" success "$status_desc" \
+        || fail "failed to post the sign-off status (do you have write access to ${repo}?)"
+      echo "${OK} Signed off on ${sha:0:12} — ${status_desc}"
+      refresh_attestation_check "$sha" "$repo"
+      ;;
+    failure)
+      [[ -n "$description" ]] || description="Sign-off checks failed after ${elapsed}s (via ${via})"
+      post_failure_status "$repo" "$sha" "$description"
+      fail "${message:-sign-off checks failed} (ran via ${via})"
+      ;;
+    incomplete)
+      fail "${message:-the checks reached no verdict} (ran via ${via}) — no status posted; sign off again"
+      ;;
+    *)
+      fail "verdict file ${file} has an unknown verdict: '${verdict}'"
+      ;;
+  esac
 }
 
 # Pick the current STATUS_CONTEXT state out of a combined-status payload. The
@@ -3057,9 +3187,14 @@ Developers:
   scripts/signoff --note TEXT  Add TEXT to the sign-off description; with
                                --no-verify it replaces "(checks not verified
                                locally)", so say where the checks ran
-  scripts/signoff verify [--skip-targeted]
+  scripts/signoff verify [--skip-targeted] [--verdict-file FILE]
                                Run the checks on HEAD, post no status. HEAD need
-                               not be pushed (see scripts/signoff-batch)
+                               not be pushed (see scripts/signoff-batch). With
+                               --verdict-file, also write the verdict to FILE
+  scripts/signoff attest FILE --via WHERE [--note TEXT]
+                               Post the verdict in FILE (from verify
+                               --verdict-file) on the commit it names, saying the
+                               checks ran via WHERE (see scripts/signoff-amber)
   scripts/signoff --skip-targeted
                                Skip the branch-scoped pre-lint and unit tests
                                (steps 1-2); the full gate still runs
@@ -3118,8 +3253,10 @@ Checks (when verify is on):
   the GitHub compare API when the clone is too shallow for merge-base.
 
   make signoff-remote dispatches signoff.yml on GitHub Actions (self-hosted
-  runner) for the current branch. Sign-off runs only where it is accountable:
-  this machine, or the runner — never ad-hoc SSH hosts.
+  runner) for the current branch. make signoff-amber runs the checks in your
+  own Amber box and attests from this machine. Sign-off runs only where it is
+  accountable: this machine, your Amber box, or the runner — never ad-hoc SSH
+  hosts.
 
 The sign-off is a '${STATUS_CONTEXT}' commit status bound to the exact commit you
 pushed. Sign off again after any code change or manual conflict resolution. The
@@ -3133,6 +3270,7 @@ main() {
     ""|signoff) shift || true; cmd_signoff "$@" ;;
     -f|--force|--no-verify|--skip-targeted|--note) cmd_signoff "$@" ;;
     verify)   shift; cmd_verify "$@" ;;
+    attest)   shift; cmd_attest "$@" ;;
     remote)   shift; cmd_remote "$@" ;;
     status)   shift; cmd_status "$@" ;;
     mine)     shift; cmd_mine "$@" ;;

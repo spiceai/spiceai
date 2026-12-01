@@ -417,10 +417,10 @@ gh workflow run signoff.yml -f branch=<your-branch>   # prints the created run's
 gh run watch <run-id>                                  # the number that URL ends in
 ```
 
-Sign-off runs only where it is accountable: your machine, or the Actions
-runner. It deliberately never SSHes into ad-hoc hosts — the LAN lab boxes
-double as benchmark machines, and a workspace build there mid-run silently
-corrupts the measurement.
+Sign-off runs only where it is accountable: your machine, your own Amber box
+(below), or the Actions runner. It deliberately never SSHes into ad-hoc hosts —
+the LAN lab boxes double as benchmark machines, and a workspace build there
+mid-run silently corrupts the measurement.
 
 The Actions workflow:
 
@@ -528,6 +528,52 @@ longer run.
 Requires write access to the repository (same as local sign-off — fork
 contributors still need a maintainer to sign off). The lab SSH path also needs
 SSH key access to the host and `gh` auth on that machine.
+
+### Sign-off in your own Amber box (`make signoff-amber`)
+
+When your machine is busy and you'd rather not wait for the runner pool, run the
+checks in an Amber box and attest from your machine:
+
+```bash
+make signoff-amber                      # the pushed HEAD; follows the run, then attests
+scripts/signoff-amber --detach          # start it and return
+scripts/signoff-amber attach            # follow the last run again, then attest
+scripts/signoff-amber status            # the box, who holds its lease, your last run
+scripts/signoff-amber stop              # stop the last run; posts nothing
+```
+
+It needs `gh` (logged in), `jq`, and `amber-cli` with your Amber key
+(`~/.amber/door` and `~/.amber/key`).
+
+How it works:
+
+1. **One box, not one per folder.** The script talks to `amber-cli` directly
+   and uses the box labeled `role=spiceai-signoff`, creating it from
+   `claude-code-build-4` on first use. (The folder-level `amber` command makes a
+   box per directory and copies the folder up, so it is never used.) Set
+   `SIGNOFF_AMBER_BOX=<id>` to use a box you already have, for example when your
+   account is at its box limit.
+2. **One warm checkout.** Every run checks out the pushed SHA in
+   `~/spiceai-signoff` in the box, keeping `target/` between runs.
+3. **A lease.** A run takes an exclusive `flock` in the box before it touches the
+   checkout, and holds it until its process tree exits. A second run waits for it
+   (`--no-wait` refuses instead), and a run that dies or is stopped releases it
+   with no cleanup.
+4. **Detached.** The run is started with `amber box exec --detach`, so it does not
+   depend on your terminal or the connection. The script follows the run's log
+   file and, if the stream drops, reconnects from the byte it reached.
+5. **Attested here.** The box runs `scripts/signoff verify --verdict-file`, and
+   your machine posts that verdict with `scripts/signoff attest … --via amber`,
+   using your `gh` login. The box holds no GitHub credentials: it clones the
+   public repository anonymously. A failed verdict posts `failure` and refreshes
+   **Attestation**, as `make signoff` does; a run that reached no verdict posts
+   nothing. The status reads `Signed off by <you> via amber — lint+test passed in
+   <N>s — run <id>`, and the full log is saved under
+   `~/.local/state/spiceai-signoff-amber/runs/<id>/`.
+
+A branch based before `verify --verdict-file` existed still works: the box takes
+the verdict from the exit status, and anything but a pass or a signal counts as a
+failure.
 
 ### A cancelled Remote Sign-off is not a failed one
 
