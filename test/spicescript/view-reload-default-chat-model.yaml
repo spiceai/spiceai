@@ -1,4 +1,5 @@
 name: view-reload-default-chat-model
+duration: 11s
 description: An accelerated view refreshes when its default chat model changes, even when its prompt names a reranker.
 sources:
   api: { kind: mock-http }
