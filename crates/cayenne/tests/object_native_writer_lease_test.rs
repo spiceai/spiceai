@@ -1712,7 +1712,10 @@ async fn lease_and_head_generation(
 
 /// Two datasets that share a change source's consumer are one write unit:
 /// one instance writes both, and when it stops, another takes both over, at
-/// the generation its lease grants, never one of them alone.
+/// the generation its lease grants, never one of them alone. Loaded together,
+/// as the runtime loads a Spicepod's datasets, each opens its table as the
+/// writer: the one created first waits for the other, rather than open a
+/// table the unit's opening leaves unable to write.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn datasets_on_one_consumer_are_written_by_one_instance() {
     let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
@@ -1721,8 +1724,7 @@ async fn datasets_on_one_consumer_are_written_by_one_instance() {
             .with_consumer("postgres slot shared", &["orders", "audit"])
     };
     let a = Node::start(&objects, "a", units()).await;
-    a.load("orders").await;
-    a.load("audit").await;
+    tokio::join!(a.load("orders"), a.load("audit"));
     let b = Node::start(&objects, "b", units()).await;
     b.load("orders").await;
     b.load("audit").await;
@@ -1734,10 +1736,6 @@ async fn datasets_on_one_consumer_are_written_by_one_instance() {
         !b.writes("orders") && !b.writes("audit"),
         "B writes neither"
     );
-    // `orders` opened before its unit was complete, so it reopens before
-    // writing, as the runtime reloads a dataset when writing starts.
-    a.load("orders").await;
-    a.load("audit").await;
     a.insert("orders", 1, 10).await.expect("A writes orders");
     a.insert("audit", 1, 20).await.expect("A writes audit");
 
@@ -1779,27 +1777,6 @@ async fn datasets_on_one_consumer_are_written_by_one_instance() {
     assert_eq!((b.count("orders").await, b.count("audit").await), (10, 20));
     b.insert("orders", 11, 15).await.expect("B writes orders");
     b.insert("audit", 21, 25).await.expect("B writes audit");
-}
-
-/// Datasets on one consumer that one instance loads together open their
-/// tables as the writer: a member created before the others waits for them,
-/// rather than open a table that the unit's opening leaves unable to write,
-/// which the runtime would replace although the writer never changed.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn datasets_loaded_together_on_one_consumer_write_without_reopening() {
-    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-    let units = cayenne::metastore::object_native::WriteUnits::default()
-        .with_consumer("postgres slot shared", &["orders", "audit"]);
-    let a = Node::start(&objects, "a", units).await;
-    tokio::join!(a.load("orders"), a.load("audit"));
-    assert!(a.writes("orders") && a.writes("audit"), "A writes both");
-    a.insert("orders", 1, 10)
-        .await
-        .expect("orders writes through the table it opened");
-    a.insert("audit", 1, 20)
-        .await
-        .expect("audit writes through the table it opened");
-    assert_eq!((a.count("orders").await, a.count("audit").await), (10, 20));
 }
 
 /// An instance that writes fewer datasets than its share asks the instance
