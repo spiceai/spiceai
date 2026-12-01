@@ -442,6 +442,8 @@ When the server bounds the slot, the WARN says so instead of "until the slot is 
 
 `dataset_postgres_replication_inactive_slot_retained_wal_bytes{name, slot}` reports the same quantity for as long as the slot retains WAL. It follows the server's WAL end, which Spice receives with every keepalive, so it grows as the source writes, with no extra query. Spice reads the slot again every minute, and the series disappears once the slot is dropped, invalidated (`wal_status = 'lost'`), or consumed again. An invalidated slot retains no WAL, so it is not reported. The lookup needs no grant beyond what CDC setup already uses (`SELECT` on `pg_replication_slots`, `EXECUTE` on `pg_current_wal_lsn`). If it fails, Spice logs a WARN with the cause, keeps loading the dataset, and tries again every minute.
 
+Only the instance that runs the dataset's change stream (the writer) looks up its previous slot, so the WARN and the gauge cover that one slot. Replicas do not open the source change stream and do not check theirs. If more than one instance replicated this dataset before the upgrade, each left its own previous slot: list them with the `pg_replication_slots` query above and check every inactive `spice_` slot, not only the one the WARN names, before you drop them.
+
 Drop the slot once you will **not** roll back to the previous release:
 
 ```sql

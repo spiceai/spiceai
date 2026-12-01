@@ -216,12 +216,18 @@ async fn lookup_reports_an_inactive_slot_and_the_wal_it_retains() -> Result<(), 
         ),
         "{message}"
     );
+    // On PostgreSQL 17+ a positive inactivity age adds ` (inactive for …)`
+    // between "on the source" and the comma, so check the parts either side.
+    assert!(message.contains("of WAL on the source"), "{message}");
     assert!(
         message.contains(
-            "of WAL on the source, and that grows until the slot is dropped. It is the slot this dataset used before its slot was named for its state location"
+            ", and that grows until the slot is dropped. It is the slot this dataset used before its slot was named for its state location"
         ),
         "{message}"
     );
+    if version < PG_17 {
+        assert!(!message.contains("(inactive for "), "{message}");
+    }
     assert!(
         message.contains("run `SELECT pg_drop_replication_slot('spice_itest_previous_inactive')`"),
         "{message}"
