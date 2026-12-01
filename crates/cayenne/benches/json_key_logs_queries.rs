@@ -47,7 +47,8 @@ limitations under the License.
 //!   rows to a new table whose compaction trigger they reach, and that compaction.
 //!   Reports P99, P99.9 and max of wall time and of process CPU time (user and
 //!   system, every thread) per flush and per appends-and-compaction, and the
-//!   bytes of the files each writes.
+//!   bytes of the files each writes. `JSON_KEY_WRITES=flushes` runs only the
+//!   flushes, `JSON_KEY_WRITES=compactions` only the appends and compactions.
 //!
 //! Builds compare sample by sample when each runs as its own process and they
 //! take turns in a ring: `JSON_KEY_TURN_IN` names this process's FIFO (`mkfifo`)
@@ -919,6 +920,9 @@ async fn writes(turns: &mut Turns) {
     const APPENDS: usize = 4;
     const FLUSHES_PER_TABLE: usize = 100;
     let samples = env_usize("JSON_KEY_SAMPLES", 1_000);
+    let phases = std::env::var("JSON_KEY_WRITES").unwrap_or_default();
+    let flush_samples = if phases == "compactions" { 0 } else { samples };
+    let compact_samples = if phases == "flushes" { 0 } else { samples };
     let label = label();
     let root = tempfile::tempdir().expect("temp dir");
     let mut rng = Rng(20_261_130);
@@ -935,7 +939,7 @@ async fn writes(turns: &mut Turns) {
     let mut table: Option<Arc<CayenneTableProvider>> = None;
     // A sample's whole turn holds its unmeasured work too, so no process's
     // appends or file listings run beside another's measured flush.
-    for sample in 0..samples {
+    for sample in 0..flush_samples {
         turns.wait();
         if sample % FLUSHES_PER_TABLE == 0 {
             let dir = root.path().join(format!("flush-{sample}"));
@@ -1012,7 +1016,7 @@ async fn writes(turns: &mut Turns) {
 
     let (mut compact_wall, mut compact_cpu, mut compacted_bytes, mut compacted_files) =
         (Vec::new(), Vec::new(), 0_u64, 0_usize);
-    for sample in 0..samples {
+    for sample in 0..compact_samples {
         turns.wait();
         let dir = root.path().join(format!("compact-{sample}"));
         let table = create_table(
@@ -1060,24 +1064,28 @@ async fn writes(turns: &mut Turns) {
         turns.pass();
     }
     println!("{label}: load after: {}", load_average());
-    report(&label, "inline flush wall", &mut flush_wall);
-    report(&label, "inline flush process CPU", &mut flush_cpu);
-    report(&label, "4 appends + compaction wall", &mut compact_wall);
-    report(
-        &label,
-        "4 appends + compaction process CPU",
-        &mut compact_cpu,
-    );
-    println!(
-        "  {label} inline flush files: {} bytes per {FLUSH_ROWS} rows",
-        flush_bytes / samples as u64
-    );
-    println!(
-        "  {label} compacted files: {} bytes per {} rows, {:.2} files",
-        compacted_bytes / samples as u64,
-        APPENDS * APPEND_ROWS,
-        compacted_files as f64 / samples as f64
-    );
+    if flush_samples > 0 {
+        report(&label, "inline flush wall", &mut flush_wall);
+        report(&label, "inline flush process CPU", &mut flush_cpu);
+        println!(
+            "  {label} inline flush files: {} bytes per {FLUSH_ROWS} rows",
+            flush_bytes / flush_samples as u64
+        );
+    }
+    if compact_samples > 0 {
+        report(&label, "4 appends + compaction wall", &mut compact_wall);
+        report(
+            &label,
+            "4 appends + compaction process CPU",
+            &mut compact_cpu,
+        );
+        println!(
+            "  {label} compacted files: {} bytes per {} rows, {:.2} files",
+            compacted_bytes / compact_samples as u64,
+            APPENDS * APPEND_ROWS,
+            compacted_files as f64 / compact_samples as f64
+        );
+    }
 }
 
 fn main() {
