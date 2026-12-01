@@ -233,11 +233,23 @@ impl DataSink for CayennePartitionedAppendSink {
 
     async fn write_all(
         &self,
+        data: SendableRecordBatchStream,
+        context: &Arc<TaskContext>,
+    ) -> datafusion::common::Result<u64> {
+        let coordinator_guard = Arc::clone(&self.coordinator_lock).lock_owned().await;
+        self.write_holding(coordinator_guard, data, context).await
+    }
+}
+
+impl CayennePartitionedAppendSink {
+    /// [`DataSink::write_all`] for a caller that already holds the table's
+    /// coordinator lock, which the write keeps until it has committed.
+    pub(super) async fn write_holding(
+        &self,
+        coordinator_guard: tokio::sync::OwnedMutexGuard<()>,
         mut data: SendableRecordBatchStream,
         context: &Arc<TaskContext>,
     ) -> datafusion::common::Result<u64> {
-        let _coordinator_guard = Arc::clone(&self.coordinator_lock).lock_owned().await;
-
         let target_partitions = context.session_config().target_partitions();
         let superseded = util::session_state::superseded_rows(context.session_config());
 
@@ -501,7 +513,7 @@ impl DataSink for CayennePartitionedAppendSink {
         let catalog = Arc::clone(&self.catalog);
         let table_root = self.table_root.clone();
         let completion = tokio::spawn(async move {
-            let _coordinator_guard = _coordinator_guard;
+            let _coordinator_guard = coordinator_guard;
             // Every partition's target is staged. Commit them all in a single
             // metastore transaction; readers cannot observe a subset through a
             // fresh directory listing.
@@ -695,9 +707,7 @@ impl DataSink for CayennePartitionedAppendSink {
             ))),
         }
     }
-}
 
-impl CayennePartitionedAppendSink {
     pub(super) fn new(
         catalog: Arc<CayenneCatalog>,
         coordinator_lock: Arc<tokio::sync::Mutex<()>>,

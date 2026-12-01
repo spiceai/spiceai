@@ -172,7 +172,9 @@ pub use query_admission::set_query_admission_governor;
 pub use retention::TimeRetentionFilterBuilder;
 pub use scan::CayenneAccelerationExec;
 pub use scan_file_statistics::ScanFileStatisticsCounters;
-pub use staged_upsert::{CayenneStagedUpsert, PreparedTxnCommit, TransactionWriteToken};
+pub use staged_upsert::{
+    CayenneStagedUpsert, HeldKeyProbe, HeldWriteLock, PreparedTxnCommit, TransactionWriteToken,
+};
 pub use staging_wal::{CayenneStagedAppend, PartitionedWalObjectStore, PreparedStagedAppend};
 pub use table::{
     CayenneCdcWrite, CayenneTableProvider, CayenneTableProviderBuilder, FileDeletionHold,

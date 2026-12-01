@@ -165,12 +165,25 @@ impl DataSink for ObjectNativePartitionedAppendSink {
 
     async fn write_all(
         &self,
-        mut data: SendableRecordBatchStream,
+        data: SendableRecordBatchStream,
         context: &Arc<TaskContext>,
     ) -> datafusion::common::Result<u64> {
         // One coordinator at a time on this table, as for the other
         // cross-partition writes; within it, every partition stages in parallel.
         let coordinator_guard = Arc::clone(&self.coordinator_lock).lock_owned().await;
+        self.write_holding(coordinator_guard, data, context).await
+    }
+}
+
+impl ObjectNativePartitionedAppendSink {
+    /// [`DataSink::write_all`] for a caller that already holds the table's
+    /// coordinator lock, which the write keeps until it has committed.
+    pub(super) async fn write_holding(
+        &self,
+        coordinator_guard: tokio::sync::OwnedMutexGuard<()>,
+        mut data: SendableRecordBatchStream,
+        context: &Arc<TaskContext>,
+    ) -> datafusion::common::Result<u64> {
         let target_partitions = context.session_config().target_partitions();
         let superseded = util::session_state::superseded_rows(context.session_config());
 

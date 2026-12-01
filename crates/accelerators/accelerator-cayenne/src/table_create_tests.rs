@@ -1920,6 +1920,176 @@ async fn partition_moves_upsert_and_plain_insert() {
     }
 }
 
+/// A partitioned `orders` table keyed by `id` alone, partitioned by `v` and
+/// upserting, loaded with `ids` at `v = id * 10`.
+async fn movable_orders(
+    base: &Path,
+    flag: &str,
+    ids: std::ops::Range<i64>,
+) -> (
+    Arc<CayenneAccelerator>,
+    Arc<dyn TableProvider>,
+    SessionContext,
+) {
+    use datafusion_table_providers::util::column_reference::ColumnReference;
+    use datafusion_table_providers::util::constraints::UpsertOptions;
+    use runtime_acceleration::acceleration::OnConflictBehavior;
+
+    let mut source = dataset(base, "orders", flag, Mode::File);
+    let mut acceleration = source.acceleration().expect("acceleration").clone();
+    let key = ColumnReference::new(vec!["id".into()]);
+    acceleration.primary_key = Some(key.clone());
+    acceleration
+        .on_conflict
+        .insert(key, OnConflictBehavior::Upsert(UpsertOptions::default()));
+    acceleration.partition_by = vec![spicepod::partitioning::PartitionedBy {
+        name: "v".into(),
+        expression: "v".into(),
+    }];
+    source.set_acceleration(acceleration);
+    let (accelerator, table) = start(&source).await;
+    load(&accelerator, &source, &table, ids).await;
+    let ctx = SessionContext::new();
+    ctx.register_table("orders", Arc::clone(&table))
+        .expect("register");
+    (accelerator, table, ctx)
+}
+
+/// The child table of `table` that holds the rows with `v = value`.
+async fn partition_holding(table: &Arc<dyn TableProvider>, value: i64) -> Arc<dyn TableProvider> {
+    let parent = spice_table::find_concrete::<
+        runtime_table_partition::provider::PartitionTableProvider,
+    >(table.as_ref(), spice_table::LayerWalk::Write)
+    .expect("partitioned table");
+    for partition in parent.partition_table_providers().await {
+        let rows = cluster_rows(&partition).await;
+        if !rows.is_empty() && rows.iter().all(|(_, v)| *v == value) {
+            return partition;
+        }
+    }
+    panic!("no partition holds v = {value}");
+}
+
+/// Insert `(id, v)` straight into one child table, as a writer that does not go
+/// through the partitioned table would.
+async fn insert_into_partition(partition: Arc<dyn TableProvider>, id: i64, v: i64) {
+    let batch = RecordBatch::try_new(
+        schema(),
+        vec![
+            Arc::new(Int64Array::from(vec![id])),
+            Arc::new(Int64Array::from(vec![v])),
+        ],
+    )
+    .expect("batch");
+    let ctx = SessionContext::new();
+    let input = MemorySourceConfig::try_new_exec(&[vec![batch]], schema(), None).expect("input");
+    let plan = partition
+        .insert_into(&ctx.state(), input, InsertOp::Append)
+        .await
+        .expect("plan the partition write");
+    collect(plan, ctx.task_ctx())
+        .await
+        .expect("write the partition");
+}
+
+fn child_table_id(partition: &Arc<dyn TableProvider>) -> String {
+    partition
+        .downcast_ref::<cayenne::CayenneTableProvider>()
+        .expect("child")
+        .table_id()
+        .to_string()
+}
+
+/// A statement that writes one partition and moves no key holds every other
+/// partition's write lock from its probe until it has committed: a write to a
+/// probed partition cannot publish one of its keys in between.
+#[tokio::test]
+async fn an_unmoved_key_write_excludes_writes_to_probed_partitions_until_it_commits() {
+    for flag in ["disabled", "enabled"] {
+        let base = tempfile::tempdir().expect("directory");
+        let (accelerator, table, ctx) = movable_orders(base.path(), flag, 1..3).await;
+        let probed = partition_holding(&table, 20).await;
+        let blocked: Arc<parking_lot::Mutex<Option<tokio::task::JoinHandle<()>>>> = Arc::default();
+        let slot = Arc::clone(&blocked);
+        let write_target = Arc::clone(&probed);
+        crate::partitioned_insert_strategy::AFTER_PARTITION_KEY_PROBE
+            .lock()
+            .push((
+                child_table_id(&probed),
+                Box::pin(async move {
+                    let mut write = tokio::spawn(insert_into_partition(write_target, 1, 20));
+                    // Asserting that something does not happen needs a bound: the
+                    // write must still be waiting when the statement goes on.
+                    assert!(
+                        tokio::time::timeout(std::time::Duration::from_millis(300), &mut write)
+                            .await
+                            .is_err(),
+                        "a write to a probed partition published before the statement committed"
+                    );
+                    *slot.lock() = Some(write);
+                }),
+            ));
+        ctx.sql("INSERT INTO orders VALUES (1, 10)")
+            .await
+            .expect("plan")
+            .collect()
+            .await
+            .expect("an unmoved key's write");
+        let write = blocked
+            .lock()
+            .take()
+            .expect("the statement probed partition 20");
+        write
+            .await
+            .expect("the partition write after the statement");
+        // The partition write went through no partition check, so it leaves
+        // its own copy beside the statement's.
+        assert_eq!(
+            cluster_rows(&table).await,
+            vec![(1, 10), (1, 20), (2, 20)],
+            "{flag}"
+        );
+        accelerator.release_writer_leases().await;
+    }
+}
+
+/// A statement that writes several partitions registers every partition it
+/// probed but does not write: one that changes after its probe makes the
+/// statement fail, rather than commit beside a copy of its key.
+#[tokio::test]
+async fn a_write_across_partitions_refuses_a_partition_changed_after_its_probe() {
+    for flag in ["disabled", "enabled"] {
+        let base = tempfile::tempdir().expect("directory");
+        let (accelerator, table, ctx) = movable_orders(base.path(), flag, 1..4).await;
+        let probed = partition_holding(&table, 30).await;
+        let write_target = Arc::clone(&probed);
+        crate::partitioned_insert_strategy::AFTER_PARTITION_KEY_PROBE
+            .lock()
+            .push((
+                child_table_id(&probed),
+                Box::pin(insert_into_partition(write_target, 4, 30)),
+            ));
+        let error = async {
+            ctx.sql("INSERT INTO orders VALUES (4, 10), (5, 20)")
+                .await?
+                .collect()
+                .await
+        }
+        .await
+        .expect_err("partition 30 changed after its probe");
+        assert!(
+            error.to_string().contains("Transaction write conflict"),
+            "{flag}: {error}"
+        );
+        assert_eq!(
+            cluster_rows(&table).await,
+            vec![(1, 10), (2, 20), (3, 30), (4, 30)],
+            "{flag}: the statement left nothing behind"
+        );
+        accelerator.release_writer_leases().await;
+    }
+}
+
 async fn scanned_ids(table: &Arc<dyn TableProvider>) -> Vec<i64> {
     let ctx = SessionContext::new();
     let plan = table

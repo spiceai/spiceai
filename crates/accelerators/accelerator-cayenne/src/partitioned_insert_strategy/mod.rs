@@ -56,6 +56,8 @@ mod native_append;
 
 #[cfg(test)]
 pub(crate) use insert::DURING_PARTITION_OVERWRITE_COMMIT;
+#[cfg(test)]
+pub(crate) use moving_append::AFTER_PARTITION_KEY_PROBE;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -547,6 +549,30 @@ impl InsertStrategy for CayennePartitionedInsertStrategy {
                     .downcast_ref::<cayenne::CayennePartitionCreator>()
                     .is_some_and(cayenne::CayennePartitionCreator::keys_can_move_partitions)
                 {
+                    let unmoved = match &self.commits {
+                        PartitionCommits::Sqlite(catalog) => moving_append::UnmovedAppend::Sqlite(
+                            append::CayennePartitionedAppendSink::new(
+                                Arc::clone(catalog),
+                                Arc::clone(&self.coordinator_lock),
+                                Arc::clone(&context.creator),
+                                Arc::clone(&context.partitions),
+                                Arc::clone(&context.schema),
+                                physical_exprs.clone(),
+                                self.table_root.clone(),
+                            ),
+                        ),
+                        PartitionCommits::ObjectNative { .. } => {
+                            moving_append::UnmovedAppend::ObjectNative(
+                                native_append::ObjectNativePartitionedAppendSink::new(
+                                    Arc::clone(&self.coordinator_lock),
+                                    Arc::clone(&context.creator),
+                                    Arc::clone(&context.partitions),
+                                    Arc::clone(&context.schema),
+                                    physical_exprs.clone(),
+                                ),
+                            )
+                        }
+                    };
                     let sink = Arc::new(moving_append::MovingPartitionAppendSink::new(
                         Arc::clone(&context.publication_fence),
                         Arc::clone(&self.coordinator_lock),
@@ -554,6 +580,7 @@ impl InsertStrategy for CayennePartitionedInsertStrategy {
                         Arc::clone(&context.partitions),
                         Arc::clone(&context.schema),
                         physical_exprs,
+                        Arc::new(unmoved),
                     ));
                     return Ok(Arc::new(DataSinkExec::new(input, sink, None)));
                 }
