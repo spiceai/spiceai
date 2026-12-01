@@ -81,6 +81,7 @@ mod generators;
 mod load;
 mod query;
 mod steps;
+mod timing;
 
 use api::{http_step, refresh, source_query, spice_cli};
 use background::{start_background, stop_background};
@@ -478,10 +479,47 @@ impl std::fmt::Display for QueryFailures {
 
 impl std::error::Error for QueryFailures {}
 
+/// The latency samples of a timed step that passed, for `--results`.
+#[derive(Debug, Clone)]
+pub struct StepTiming {
+    /// The script and matrix combination, as `name[key=value,…]`.
+    pub run: String,
+    /// The instance.
+    pub who: String,
+    pub step: usize,
+    pub what: String,
+    pub samples: Samples,
+}
+
+/// What a timed step measured.
+#[derive(Debug, Clone, Default)]
+pub struct Samples {
+    /// Every latency, in the order taken.
+    pub all: Vec<Duration>,
+    /// A load's latencies again, by query, in the load's query order.
+    pub by_query: Vec<(String, Vec<Duration>)>,
+    /// A load's right answers per second, or a background's successful
+    /// iterations per second.
+    pub per_second: Option<f64>,
+    /// A background paced by `every:`, whose rate is that pace, not capacity.
+    pub paced_every: Option<Duration>,
+}
+
+impl From<Vec<Duration>> for Samples {
+    fn from(all: Vec<Duration>) -> Self {
+        Self {
+            all,
+            ..Self::default()
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Report {
     pub passed: usize,
     pub failures: Vec<Failure>,
+    /// Every timed step's samples, in the order the steps finished.
+    pub timings: Vec<StepTiming>,
     /// How long the script held slots: its run time, without the time it
     /// waited for them.
     pub ran: Duration,
@@ -529,6 +567,9 @@ struct Instance {
     cache_dir: PathBuf,
     /// Work running in the background, by id, until a `stop-background`.
     background: BTreeMap<String, Background>,
+    /// The iteration latencies of each background stopped so far, by id, for
+    /// a `lag` sampler to show beside its lags the writer that stamped them.
+    stopped_background: BTreeMap<String, Vec<Duration>>,
     /// `/metrics` scrapes taken by `mark-metrics`, by id.
     metric_marks: BTreeMap<String, String>,
     /// Files recorded by `mark-files`, by id.
@@ -538,6 +579,8 @@ struct Instance {
     corpus_started: BTreeMap<usize, Instant>,
     /// The application sidecar in front of `spiced` (`sidecar:`).
     sidecar: Option<Sidecar>,
+    /// The latencies the step running now timed, which `record` takes.
+    samples: Option<Samples>,
 }
 
 /// An instance's application sidecar: a `spiced --role sidecar` whose
@@ -576,11 +619,18 @@ struct Background {
     stop: Arc<std::sync::atomic::AtomicBool>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
     stats: Arc<parking_lot::Mutex<BackgroundStats>>,
+    /// What a `lag` sampler has seen.
+    lag: Option<Arc<background::LagSampler>>,
+    started: Instant,
+    /// `every:`: each loop runs at most once per this long, so its rate is
+    /// set by the script rather than measured.
+    every: Option<Duration>,
 }
 
 #[derive(Default)]
 struct BackgroundStats {
     iterations: u64,
+    /// How long each iteration that succeeded took.
     latencies: Vec<Duration>,
     /// Every failure's time and message, in order.
     errors: Vec<(chrono::DateTime<chrono::Utc>, String)>,
@@ -738,6 +788,7 @@ pub async fn run_script(script: &Script, options: &Options, slots: &Slots) -> Re
         say!("{}", out.trim_end_matches('\n'));
         report.passed += part.passed;
         report.failures.extend(part.failures);
+        report.timings.extend(part.timings);
     }
     report.ran = script_busy.total();
     Ok(report)
@@ -948,7 +999,8 @@ async fn run_combination(
                 script.defaults.compare_to.as_deref(),
                 report,
                 run_label,
-            )?;
+            )
+            .await?;
         } else if options.targets.len() > 1 {
             // Variants may differ from one another, but each answers the same
             // on every binary.
@@ -960,7 +1012,7 @@ async fn run_combination(
                     .push(instance);
             }
             for group in by_variant.values() {
-                compare_instances(&steps, group, None, report, run_label)?;
+                compare_instances(&steps, group, None, report, run_label).await?;
             }
         }
         // Every process of every instance at once.
@@ -1463,10 +1515,12 @@ async fn create_instances(
                 context: context_for_steps,
                 spice_cli: options.spice_cli.clone(),
                 background: BTreeMap::new(),
+                stopped_background: BTreeMap::new(),
                 cache_dir: options.work_dir.join("cache"),
                 corpus_started: BTreeMap::new(),
                 sidecar,
                 key_room: None,
+                samples: None,
             });
         }
     }
@@ -1546,7 +1600,7 @@ async fn run_lockstep(
     for step in steps {
         if is_source_step(&step.action) {
             let outcome = run_source_step(&step.action, sources).await;
-            record(report, run_label, "all", step, outcome);
+            record(report, run_label, "all", step, outcome, None);
             continue;
         }
         let shared: &Sources = sources;
@@ -1562,7 +1616,8 @@ async fn run_lockstep(
         .await;
         for (instance, mut outcome) in outcomes {
             note_broken(instance, step, &mut outcome).await;
-            record(report, run_label, &instance.label, step, outcome);
+            let samples = instance.samples.take();
+            record(report, run_label, &instance.label, step, outcome, samples);
         }
     }
 }
@@ -1585,7 +1640,8 @@ async fn run_sequential(
             run_instance_step(script, instance, step, sources).await
         };
         note_broken(instance, step, &mut outcome).await;
-        record(report, run_label, &instance.label, step, outcome);
+        let samples = instance.samples.take();
+        record(report, run_label, &instance.label, step, outcome, samples);
     }
 }
 
@@ -1639,7 +1695,15 @@ async fn run_independent(
                     _ => run_instance_step(script, instance, step, sources).await,
                 };
                 note_broken(instance, step, &mut outcome).await;
-                record(&mut part, run_label, &instance.label, step, outcome);
+                let samples = instance.samples.take();
+                record(
+                    &mut part,
+                    run_label,
+                    &instance.label,
+                    step,
+                    outcome,
+                    samples,
+                );
             }
             stop_processes(instance).await;
             part
@@ -1651,6 +1715,7 @@ async fn run_independent(
         }
         report.passed += part.passed;
         report.failures.extend(part.failures);
+        report.timings.extend(part.timings);
     }
 }
 
@@ -1778,11 +1843,27 @@ fn base_release_feature_gap(log: &str, version: &str, spec: &str) -> Option<Stri
     ))
 }
 
-fn record(report: &mut Report, run_label: &str, who: &str, step: &Step, outcome: Result<String>) {
+fn record(
+    report: &mut Report,
+    run_label: &str,
+    who: &str,
+    step: &Step,
+    outcome: Result<String>,
+    samples: Option<Samples>,
+) {
     let what = describe_step(step);
     match outcome {
         Ok(detail) => {
             report.passed += 1;
+            if let Some(samples) = samples {
+                report.timings.push(StepTiming {
+                    run: run_label.to_string(),
+                    who: who.to_string(),
+                    step: step.index,
+                    what: what.clone(),
+                    samples,
+                });
+            }
             say!("   ok   {who:<20} {:>3} {what}{detail}", step.index);
         }
         Err(e) => {
@@ -1967,7 +2048,7 @@ fn namespace(instance: &Instance, source: &str) -> Result<String> {
 }
 
 /// Every instance must have given the same final answer to every query.
-fn compare_instances(
+async fn compare_instances(
     steps: &[Step],
     instances: &[&Instance],
     compare_to: Option<&str>,
@@ -1999,7 +2080,9 @@ fn compare_instances(
         };
         let mut mismatches = String::new();
         for (label, answer) in rest {
-            if let Some(diff) = compare::compare(label, &q.sql, answer, base, q.expect_empty)? {
+            if let Some(diff) =
+                compare::compare_async(label, &q.sql, answer, base, q.expect_empty).await?
+            {
                 let _ = writeln!(mismatches, "{label} vs {base_label}: {diff}");
             }
         }

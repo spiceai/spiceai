@@ -31,6 +31,7 @@ use futures::TryStreamExt;
 use runtime_query_engine::query_engine::{QueryEngine, QueryRequest};
 use snafu::prelude::*;
 use snafu::{ResultExt, Snafu};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -48,6 +49,22 @@ pub const DEFAULT_TASK_HISTORY_TABLE: &str = "task_history";
 pub const LOCAL_TASK_HISTORY_TABLE: &str = "local_task_history";
 pub const DEFAULT_TASK_HISTORY_RETENTION_PERIOD_SECS: u64 = 8 * 60 * 60; // 8 hours
 pub const DEFAULT_TASK_HISTORY_RETENTION_CHECK_INTERVAL_SECS: u64 = 15 * 60; // 15 minutes
+
+/// The most bytes `task_history` stores for one text value: `input`, `captured_output`,
+/// `error_message`, or a label key or value. A longer value is cut at a character boundary and
+/// ends with `...[truncated]`, so a large request cannot keep that much memory for the
+/// retention period.
+const MAX_STORED_TEXT_BYTES: usize = 1024 * 1024;
+
+/// `value` cut to [`MAX_STORED_TEXT_BYTES`].
+fn stored_text(value: &str) -> Cow<'_, str> {
+    if value.len() <= MAX_STORED_TEXT_BYTES {
+        return Cow::Borrowed(value);
+    }
+    let suffix = otel_exporter::TRUNCATED_TASK_HISTORY_CONTEXT_SUFFIX;
+    let end = value.floor_char_boundary(MAX_STORED_TEXT_BYTES - suffix.len());
+    Cow::Owned(format!("{}{suffix}", &value[..end]))
+}
 
 /// [`TaskSpan`] records information about the execution of a given task. On [`finish`], it will write to the datafusion.
 #[derive(Clone)]
@@ -298,12 +315,14 @@ impl TaskSpan {
                     }
                     "input" => {
                         let str_builder = downcast_builder::<StringBuilder>(field_builder)?;
-                        str_builder.append_value(&span.input);
+                        str_builder.append_value(stored_text(&span.input));
                     }
                     "captured_output" => {
                         let str_builder = downcast_builder::<StringBuilder>(field_builder)?;
                         match &span.captured_output {
-                            Some(captured_output) => str_builder.append_value(captured_output),
+                            Some(captured_output) => {
+                                str_builder.append_value(stored_text(captured_output));
+                            }
                             None => str_builder.append_null(),
                         }
                     }
@@ -337,7 +356,9 @@ impl TaskSpan {
                     "error_message" => {
                         let str_builder = downcast_builder::<StringBuilder>(field_builder)?;
                         match &span.error_message {
-                            Some(error_message) => str_builder.append_value(error_message),
+                            Some(error_message) => {
+                                str_builder.append_value(stored_text(error_message));
+                            }
                             None => str_builder.append_null(),
                         }
                     }
@@ -349,8 +370,8 @@ impl TaskSpan {
                         let keys_field = downcast_builder::<StringBuilder>(keys_field)?;
                         let values_field = downcast_builder::<StringBuilder>(values_field)?;
                         for (key, value) in &span.labels {
-                            keys_field.append_value(key);
-                            values_field.append_value(value);
+                            keys_field.append_value(stored_text(key));
+                            values_field.append_value(stored_text(value));
                         }
                         map_builder
                             .append(true)
@@ -430,4 +451,84 @@ pub enum Error {
     InvalidConfiguration {
         source: Box<dyn std::error::Error + Send + Sync>,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow::array::AsArray;
+
+    fn span_with_text(text: &Arc<str>) -> TaskSpan {
+        TaskSpan {
+            trace_id: "1".repeat(32).into(),
+            trace_id_override: None,
+            span_id: "1".repeat(16).into(),
+            parent_span_id: None,
+            distributed_parent_id: None,
+            task: "sql_query".into(),
+            input: Arc::clone(text),
+            captured_output: Some(Arc::clone(text)),
+            start_time: SystemTime::UNIX_EPOCH,
+            end_time: SystemTime::UNIX_EPOCH,
+            execution_duration_ms: 0.0,
+            error_message: Some(Arc::clone(text)),
+            labels: HashMap::from([(Arc::clone(text), Arc::clone(text))]),
+            node_id: None,
+        }
+    }
+
+    #[test]
+    fn each_stored_text_value_is_cut_to_the_byte_limit() {
+        let suffix = otel_exporter::TRUNCATED_TASK_HISTORY_CONTEXT_SUFFIX;
+        // One byte, then two-byte characters: the cut at an even offset falls inside a character
+        // and steps back one byte to its start.
+        let long: Arc<str> = format!("a{}", "é".repeat(MAX_STORED_TEXT_BYTES / 2)).into();
+        let short: Arc<str> = "SELECT 1".into();
+        let batch = TaskSpan::to_record_batch(
+            vec![span_with_text(&long), span_with_text(&short)],
+            &TaskSpan::table_schema(false),
+        )
+        .expect("task history rows");
+
+        let column = |name: &str| {
+            batch
+                .column_by_name(name)
+                .unwrap_or_else(|| panic!("column {name}"))
+                .as_string::<i32>()
+                .clone()
+        };
+        let labels = batch
+            .column_by_name("labels")
+            .expect("column labels")
+            .as_map()
+            .clone();
+        let stored = [
+            ("input", column("input")),
+            ("captured_output", column("captured_output")),
+            ("error_message", column("error_message")),
+            ("label key", labels.keys().as_string::<i32>().clone()),
+            ("label value", labels.values().as_string::<i32>().clone()),
+        ];
+        for (name, values) in stored {
+            let cut = values.value(0);
+            assert!(
+                cut.len() <= MAX_STORED_TEXT_BYTES,
+                "{name} keeps {} bytes",
+                cut.len()
+            );
+            let kept = cut
+                .strip_suffix(suffix)
+                .unwrap_or_else(|| panic!("{name} ends with {suffix}"));
+            assert!(
+                long.starts_with(kept),
+                "{name} keeps the start of the value"
+            );
+            assert_eq!(
+                kept.len(),
+                MAX_STORED_TEXT_BYTES - suffix.len() - 1,
+                "{name} is cut at the character boundary before the limit"
+            );
+            assert_eq!(values.value(1), "SELECT 1", "{name} keeps a short value");
+        }
+    }
 }

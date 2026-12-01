@@ -118,8 +118,8 @@ own section below — a count here would be one more thing to keep true by hand.
 | [clickhouse-rs](#clickhouse-rs) | `d93e350575d4be2f56f37d513bfbfc672d128528` | `async-await` |
 | [datafusion](#datafusion) | `74eeca062c9cb9a48ea7687e042f50299842efff` | `spiceai-55` |
 | [datafusion-ballista](#datafusion-ballista) | `6e7a8775a6deb99c2ebf924f1ff5b3111d38e615` | `spiceai-55` |
-| [datafusion-federation](#datafusion-federation-and-datafusion-table-providers) | `c5f1094e4f5aa7bc0cb5d3bf0f7753a33e5fc39d` | `spiceai-55` |
-| [datafusion-table-providers](#datafusion-federation-and-datafusion-table-providers) | `b0464de933ba5e0cf5e8847f5b4341b75908667f` | `spiceai-55` |
+| [datafusion-federation](#datafusion-federation-and-datafusion-table-providers) | `1f12127b9d6a30f47d2aa448c0bc6c43f33328fe` | `spiceai-55` |
+| [datafusion-table-providers](#datafusion-federation-and-datafusion-table-providers) | `d16a4c825c011b1e4bb96f997a2f1cf27e8faa64` | `spiceai-55` |
 | [delta-kernel-rs](#delta-kernel-rs) | `16ac28606464d742b6837de4a51f41011c3f6dc0` | `spiceai-0.27` |
 | [docx-rs](#docx-rs) | `81faaf2187185b097710b9ee589bf039efdd74de` | `jeadie/render-zip-upgrade` |
 | [graph-rs-sdk](#graph-rs-sdk) | `25bc483efc3200df7a4f5426c176cddb18a84ad9` | `spiceai` |
@@ -573,8 +573,12 @@ changes.
 Between `daa91fe` and `b0464de` (spiceai/datafusion-table-providers#123, #126, #127 and #128, squash-merged),
 it adds the Postgres DML literal, MySQL double-quote, SQL-edit and sub-microsecond bound rows below and their
 tests, and changes no manifest.
+Between `b0464de` and `d16a4c8` (spiceai/datafusion-table-providers#132 and #133, squash-merged), it plans each SQL
+scan through one helper that keeps a filter the source does not accept out of the SQL and applies it locally (the
+SQL-scan row below; `core/src/sql/sql_provider_datafusion/mod.rs` and each backend's `sql_table.rs`), with its test,
+and moves its own federation pin to match this workspace's.
 
-The federation pin adds [#95](https://github.com/spiceai/datafusion-federation/pull/95) on `109661c`: unnamed computed projection outputs retain their logical names when local table qualifiers are replaced with remote ones. Its test dependency pins match the DataFusion revision used here. It then adds [#96](https://github.com/spiceai/datafusion-federation/pull/96) on `300acfc`: a grouping-set aggregate federated beneath a node that stays local is not asked for its internal grouping id.
+The federation pin adds [#95](https://github.com/spiceai/datafusion-federation/pull/95) on `109661c`: unnamed computed projection outputs retain their logical names when local table qualifiers are replaced with remote ones. Its test dependency pins match the DataFusion revision used here. It then adds [#96](https://github.com/spiceai/datafusion-federation/pull/96) on `300acfc`: a grouping-set aggregate federated beneath a node that stays local is not asked for its internal grouping id. It then adds [#97](https://github.com/spiceai/datafusion-federation/pull/97) on `c5f1094`: the two rows below for a sort pushed into the federated scan that the executor would not run, and a `DISTINCT ON ... ORDER BY` kept above a federated scan, with their tests (`sql/mod.rs`, `sql/executor.rs`, `analyzer/mod.rs`).
 
 The provider pin descends from `f103fe8`. Since `4a29207` ([#15580](https://github.com/spiceai/spiceai/pull/15580), which moved it for the `duckdb-rs` Brotli fix) it also carries table-providers #89, #90 and #93, described below. On top of those it adds [#101](https://github.com/spiceai/datafusion-table-providers/pull/101) for full source schemas in scan capability callbacks, [#102](https://github.com/spiceai/datafusion-table-providers/pull/102) for positional result nullability, and capability boundaries for nested DuckDB unions, unsupported MySQL FULL JOIN, computed MySQL HAVING predicates, and explicit NULL ordering that MySQL cannot preserve. Guards include `crates/data_components/src/function_support.rs::scan_filter_capability_uses_full_source_schema`, `test/spicescript/federated-result-columns.yaml`, and `test/spicescript/mysql-null-ordering.yaml`.
 
@@ -604,6 +608,9 @@ structs that only spiceai/datafusion-federation#92 (still open) can read back. T
 | MongoDB filters are pushed down only where MongoDB selects the rows SQL keeps from the converted documents — negations that exclude null and missing fields, conditions guarded by the BSON types a column accepts, arrays and `ObjectId`s and symbols rendered as the conversion renders them, NaN and signed zeros, the collection's collation, and casts that keep values — and the scan claims no sort order; a projection names no path beside one of its prefixes; a date too distant for a microsecond or nanosecond column reads as NULL ([table-providers PR #77](https://github.com/spiceai/datafusion-table-providers/pull/77)) | The operator-for-operator translation comes back: `$ne`/`$nin` keep rows SQL evaluates to NULL, a type-bracketed comparison drops a value rendered into a string column, a case-insensitive default collation narrows `<>` and ranges, `TRY_CAST` to a finer unit is read as the stored value, and MongoDB's sort order (nulls first, types before values) is reported to `DataFusion` as the SQL one. A filter that matches nothing, such as `x = 2.5` on an integer column, matches every document of a view that projects `_id` away. With unnesting, `SELECT *` over a field that is a document in some documents and a scalar in others fails with `Path collision`, and a year-2262 date in a column declared `timestamp` wraps to 1677 | silent (wrong rows); query failure | `crates/runtime/tests/mongo/pushdown_roundtrip.rs::mongodb_pushdown_round_trips`, which runs each query against the federated dataset and an Arrow acceleration of the same collection and requires the same rows, and that each case expected to push down did. Its `noid` view projects `_id` away, its `nested` collection fails to load with the path collision, and its `distant` collection asserts the NULLs directly, since both sides share the conversion. Needs Docker and the `mongodb` runtime feature. The fork's `mongodb::utils::expression` tests pin the translated documents |
 | `VirtualExecutionPlan` asks the executor for the `SELECT 1` placeholder of an empty projection and reduces it to the row count (federation PR #91) | A federated scan whose plan needs no column — one that only filters, only feeds `count(*)`, or under a projection or aggregate of constants alone — is unparsed as `SELECT 1` for `DuckDB` and `SQLite`, which have no empty select list, while the executor is told to expect no column: `DuckDB` fails with "Unexpected number of columns. Expected: 0, Found: 1" and the `SQLite` row decoder panics, surfacing as `ConnectionClosed`. TPC-DS q9 failed this way on both accelerators while decimal `AVG` was kept out of the pushed-down plan (#14670) | silent (query failure) | **GAP** — see [Open gaps](#open-gaps). Its guard ran on the SQLite accelerator, removed in v2.5; the `DuckDB` data connector still federates such a scan |
 | `VirtualExecutionPlan` takes a sort pushed down to it from an executor that opts in through `SQLExecutor::supports_sort_pushdown`, which defaults to `false`, and `SchemaCastScanExec` passes the sort through on the columns it keeps at their type (federation PR #93) | Once a source refuses the projection that calls a Spice-only function, the analyzer federates the scan beneath it, and an `ORDER BY` above stays a local `SortExec` over every row the remote returns ([#13770](https://github.com/spiceai/spiceai/issues/13770)). Measured on a debug build over `PostgreSQL`, a 50,000-row `ORDER BY` went from 97 ms to 128 ms p99. A default of `true` would drop `DataFusion`'s sort above an executor whose engine orders rows differently, and a sort passed through a column the cast changes would be declared in the remote's order rather than the cast values' | silent (perf); silent (wrong row order) for the default and the type check | `crates/data_components/src/federation.rs::tests::scan_pushdown::a_sort_above_a_refused_projection_reaches_the_source` fails without either node's `try_pushdown_sort`. `::an_executor_that_does_not_opt_in_keeps_the_sort_local` fails with the default flipped to `true`. `::a_schema_cast_passes_a_sort_only_on_columns_it_keeps_at_their_type` fails without the type check. In the fork, `sql/mod.rs::tests::virtual_execution_plan_takes_a_sort_only_from_a_sorting_executor` and `::schema_cast_passes_a_sort_through_only_on_columns_it_keeps_at_their_type` |
+| `VirtualExecutionPlan` takes a pushed sort only when the executor can run the sorted plan (`can_execute_plan`), as it decides for the same sort in the logical plan (federation PR #97) | A sort the executor keeps local in the logical plan reaches the source anyway: a ClickHouse sort by an `Enum`, `UUID` or IP column, which ClickHouse orders by its stored value, or a sort over a `UNION`, which ClickHouse applies to the last `SELECT` only, returns rows in another order, or other rows under a `LIMIT` | silent (wrong rows) | `crates/data-connectors/connector-clickhouse/src/federation.rs::tests::the_federated_scan_declines_a_sort_by_a_stored_value`. In the fork, `sql/mod.rs::tests::virtual_execution_plan_takes_a_sort_only_from_a_sorting_executor` |
+| Analyzer: a `DISTINCT ON` that has an `ORDER BY` and stays above a federated scan is rebuilt with its sort keys (federation PR #97) | `LogicalPlan::with_new_exprs` asserts on a `DISTINCT ON` with sort keys, so the query panics its worker ("Query driver task ended unexpectedly") | query failure | **GAP** — no guard here yet; in the fork, `sql/mod.rs::tests::a_distinct_on_with_an_order_by_kept_local_keeps_its_sort`; see [Open gaps](#open-gaps) |
+| A SQL scan writes into its SQL only the filters the source accepts (`supports_filters_pushdown`); it applies the others locally above the scan (table-providers PR #132) | A caller that hands the scan filters the source never accepted (the accelerated fallback, `localpod` caching, an `INSERT ... SELECT` after simplification) gets them written into the source's SQL: on MySQL a backslash string its `FunctionSupport` policy refuses ends its literal early, so the query errors or matches other rows | silent (wrong rows) or query failure | **GAP** — no guard here yet; in the fork, `core/tests/sqlite/mod.rs::test_sqlite_scan_keeps_a_refused_filter_out_of_the_sql`; see [Open gaps](#open-gaps) |
 | `SqlTable` opts in to that sort pushdown through the switch its own scan already honors: `supports_sort_pushdown` returns `allow_physical_sort_pushdown` (table-providers PR #91) | Without the opt-in, every `SqlTable`-backed source (`PostgreSQL`, ODBC, `ClickHouse`, Snowflake) keeps the sort local as the row above describes. If the switch is ignored, `ORDER BY` reaches `ScyllaDB`, which turns the switch off because CQL accepts `ORDER BY` only when the partition key is restricted | silent (perf); silent (query failure) | `crates/data_components/src/federation.rs::tests::scan_pushdown::a_sort_above_a_refused_projection_reaches_the_source`. Its `t` case fails without the opt-in, and its `s` case, whose switch is off, fails when the switch is ignored |
 | `VirtualExecutionPlan` takes a limit pushed down to it into its SQL (`with_fetch`), and `SchemaCastScanExec` passes it through. The scan declines a count past a signed 64-bit `LIMIT`, a plan the executor would not federate or its dialect cannot render, and a scan already holding pushed filters, and once it holds a `LIMIT` it declines filters pushed later (federation PR #94) | Once a source refuses the projection that calls a Spice-only function, a `LIMIT` above it stays local and the remote is asked for every row. Without both the bound and the check that the rendered SQL carries the requested count, `ORDER BY … LIMIT 9223372036854775807 OFFSET 9223372036854775807` reaches the source as `LIMIT -2`, the count of 2^64 − 2 wrapped into a signed 64-bit integer, and `PostgreSQL` rejects it with "LIMIT must not be negative". Without the filter decline, an executor that put a pushed filter into its SQL would apply it before the `LIMIT` rather than after | silent (perf); silent (query failure) for the bound; silent (wrong rows) for the filter decline | `crates/data_components/src/federation.rs::tests::scan_pushdown::a_limit_above_a_refused_projection_reaches_the_source` fails without either node's `with_fetch`. `::a_limit_stays_where_the_source_cannot_take_it` fails with both removed; either one alone keeps the count out of the SQL. The filter decline has no guard here because nothing here can reach it: no executor in this repository accepts a pushed filter (`SQLFilterPushDown::Exact` and `Inexact` appear only in the fork). The fork's `sql/mod.rs::tests::a_limited_virtual_execution_plan_declines_filters` covers it, with `::virtual_execution_plan_takes_a_limit_into_its_sql`, `::virtual_execution_plan_declines_a_limit_the_remote_cannot_take` and `::schema_cast_passes_a_limit_through` |
 | `SQLite` row reader returns the error `SQLite` raises while producing a row, instead of reading it as the end of the rows (table-providers PR #87) | `rows_to_arrow` read rows with `while let Ok(Some(row))`, so a statement `SQLite` aborts partway — `SUM` over `BIGINT`s past `i64::MAX`, `abs(-9223372036854775808)`, both `integer overflow` — answered the rows read so far, usually none, as a successful result: an ungrouped `SUM` came back as `[]` with HTTP 200 ([#14661](https://github.com/spiceai/spiceai/issues/14661)) | silent (wrong rows) | **GAP** — not reachable: only the SQLite accelerator, removed in v2.5, read rows through `rows_to_arrow`, so nothing in this workspace exercises the patch. Drop it at the next re-cut rather than guard it |
@@ -999,7 +1006,7 @@ patch is a build failure, so no behaviour guard applies.
 
 ## Open gaps
 
-**75 rows above are marked GAP** — they have no repo-side guard. Every one of them
+**77 rows above are marked GAP** — they have no repo-side guard. Every one of them
 is accounted for below; `scripts/check_fork_patches.py` fails if that count and this
 sentence disagree, so the list cannot quietly fall behind the tables.
 
@@ -1052,15 +1059,18 @@ They are not equal in consequence; this is the order to close them in.
    fourth returns DeepSeek-V4's tool calls as markup in `content`. The fork's own
    tests guard the third and fourth, and only run there. A guard needs a GGUF-loaded model in a test here; today's
    evidence is the three models served on the 3-node DGX Spark cluster.
+6. `datafusion-table-providers` keeping a filter the source refused out of a SQL scan (table-providers PR
+   #132) — covered by the fork's tests only. A guard here scans a `SqlTable` handed a filter its `FunctionSupport`
+   refuses and checks that the filter stays out of the SQL and is applied above the scan.
 
 **Hangs, crashes and failures.** These take a query or the process down:
 
-6. `datafusion-ballista` scheduler lock hygiene (fork PR #60) and shuffle-fetch
+7. `datafusion-ballista` scheduler lock hygiene (fork PR #60) and shuffle-fetch
    resilience (fork PRs #36, #61–#63) — #36 is the quiet half, a `FetchFailed`
    that reaches the scheduler buried in `Shared(Arc(ArrowError(ExternalError(…))))`
    and is read as a non-retryable execution error, so the recovery that reruns
    the offending map stage never runs.
-7. `datafusion-ballista` cluster reliability, six rows across fork PRs #54, #57
+8. `datafusion-ballista` cluster reliability, six rows across fork PRs #54, #57
    and #59: a missing partition file read as an empty partition; shuffle-fetch
    clients pooled per peer; the reconciliation sweep that revives a lost stage or
    finishes a job whose graph already succeeded; job-graph persistence moved off
@@ -1069,7 +1079,7 @@ They are not equal in consequence; this is the order to close them in.
    active cache. Every one needs a running cluster to exhibit, and three are
    races, so each row records what the fork measured rather than what a test
    here could assert.
-8. `mistral.rs` GGUF graphs for `qwen4exp`, `deepseek41` and `glm5-next`, Jinja
+9. `mistral.rs` GGUF graphs for `qwen4exp`, `deepseek41` and `glm5-next`, Jinja
    loop controls in chat templates, and single-node loads plus the ring head's
    request queue in a `distributed` build — three rows. Each fails loudly (a load
    error, an HTTP 500, or a hang), never with wrong text. A guard needs a GGUF of
@@ -1099,11 +1109,14 @@ They are not equal in consequence; this is the order to close them in.
    (spiceai/llama.cpp#33) would be an abort with one graph slot if lost, covered by
    the fork's `test-meta-shared-views`; a guard here would need a model split by
    tensor across devices, and Spice's default of two graph slots does not reach it.
-9. `orc-rust` in-codec decode allowance — losing it lets one compressed metadata
+10. `orc-rust` in-codec decode allowance — losing it lets one compressed metadata
    chunk decode in full before the stream is rejected. A guard needs a memory
    measurement around one ORC open; the rejection itself is guarded.
+11. `datafusion-federation` rebuilding a local `DISTINCT ON` with its sort keys (federation PR #97) — covered by the
+   fork's test only. A guard here runs a federated `DISTINCT ON ... ORDER BY` whose sort stays local and checks
+   that the query answers instead of panicking its worker.
 
-10. `datafusion-federation` empty-projection placeholder (federation PR #91) — its guard
+12. `datafusion-federation` empty-projection placeholder (federation PR #91) — its guard
    ran on the SQLite accelerator. The `DuckDB` data connector still federates a scan that
    needs no column; a guard needs a `DuckDB` dataset that a statement only filters while
    another part of the plan stays local, the shape TPC-DS q9 took.
@@ -1111,14 +1124,14 @@ They are not equal in consequence; this is the order to close them in.
 **Blocked, not merely undone.** These have been looked at and cannot be closed by
 writing a test; each says what would unblock it:
 
-11. `snowflake-rs` (five rows) — no host override, private response types. Needs a
+13. `snowflake-rs` (five rows) — no host override, private response types. Needs a
    live account, or an upstream change letting the base URL be set.
-12. `vortex` lazy split admission (fork PR #87) — the fork guards it with a reader
+14. `vortex` lazy split admission (fork PR #87) — the fork guards it with a reader
    that counts registered splits; a guard here needs the same count through the
    scan the opener builds, which the opener does not expose.
-13. `graph-rs-sdk` tower middleware — nothing here configures Graph middleware, so
+15. `graph-rs-sdk` tower middleware — nothing here configures Graph middleware, so
    there is no behaviour of ours to assert on.
-14. The patches only the SQLite accelerator reached, removed in v2.5 (six rows):
+16. The patches only the SQLite accelerator reached, removed in v2.5 (six rows):
    `rusqlite` `bundled-decimal`, the `sea-query` SQLite decimal declared type, and
    `datafusion-table-providers`' `SQLite` row reader (PR #87), interval rewrite (PR #88),
    `Unnest` refusal (PR #105) and nested columns stored as JSON (PR #90). Nothing in this
@@ -1127,7 +1140,7 @@ writing a test; each says what would unblock it:
 
 **Reported late rather than wrongly.** The right answer, after an avoidable wait:
 
-15. `async-openai` a 404 ends the retry loop instead of being retried — a mistyped
+17. `async-openai` a 404 ends the retry loop instead of being retried — a mistyped
    `endpoint` is retried through the whole backoff budget before reporting, so a
    configuration error looks like a slow provider. What changes is *when* the
    error arrives, and asserting that is a timing test.
@@ -1135,7 +1148,7 @@ writing a test; each says what would unblock it:
 **Diagnostics only.** The query is unaffected; what is lost is the ability to see
 how it ran:
 
-16. `datafusion-ballista` distributed `EXPLAIN ANALYZE` (fork PR #34, now
+18. `datafusion-ballista` distributed `EXPLAIN ANALYZE` (fork PR #34, now
    upstream's; `EXPLAIN FORMAT TREE` is not carried) — plain `EXPLAIN` is guarded
    through the cluster harness, and `ANALYZE` is not issued through it by anything. Closing this needs the
    harness to submit the statement rather than build its text as a label.
@@ -1146,7 +1159,7 @@ the scheduled TPC-H/TPC-DS jobs), which already trend these numbers over time an
 will show the regression as a step change. A unit test cannot assert a speedup
 without becoming a flaky timing test:
 
-17. `vortex` intra-file decode parallelism; `iceberg-rust` parallel file scanning;
+19. `vortex` intra-file decode parallelism; `iceberg-rust` parallel file scanning;
     `mistral.rs`/`candle` i-quant MoE kernels; `candle-index-select-cu` fallback shim; `model2vec-rs` fast WordPiece;
     `mistral.rs` `deepseek41` and `glm5-next` decode kernels (spiceai/mistral.rs#49), which
     no suite here trends yet — their evidence is the DGX Spark decode A/B in that PR;
@@ -1179,7 +1192,7 @@ without becoming a flaky timing test:
 **Unoptimised builds only.** No query answers anything differently; what is lost
 is stack headroom in a debug build (release builds were not measured):
 
-18. `datafusion` join-arm helper refactor (`cbda233a6`, spiceai/datafusion#249) —
+20. `datafusion` join-arm helper refactor (`cbda233a6`, spiceai/datafusion#249) —
     it keeps the unparser's opt-level-0 frame from growing with #233 and #234, which
     without it push the fork's `roundtrip_statement` past the 2 MiB default test
     thread (it needs 2,112 KiB without the refactor, 1,984 KiB with it). This repo's
