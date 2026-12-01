@@ -1,0 +1,704 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright 2024-2026 The Spice.ai OSS Authors
+
+//! How each Vortex file a write produces reaches the object store.
+
+use std::io;
+use std::sync::Arc;
+
+use object_store::MultipartUpload;
+use object_store::ObjectStore;
+use object_store::PutMultipartOptions;
+use object_store::PutOptions;
+use object_store::PutPayload;
+use object_store::path::Path;
+use tokio::task::JoinSet;
+use vortex::io::IoBuf;
+use vortex::io::VortexWrite;
+use vortex::io::object_store::ObjectStoreWrite;
+
+/// How each file of a write is uploaded.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FileUpload {
+    /// A multipart upload, begun when the file is opened.
+    #[default]
+    Multipart,
+    /// One PUT when the whole file fits in one 16 MiB part, a multipart
+    /// upload otherwise. For stores where every request is a network
+    /// round trip: a small file then costs one request instead of three.
+    SinglePutWhenSmall,
+}
+
+/// The part size of a multipart upload, and the largest file sent as one PUT.
+pub(super) const PART_SIZE: usize = 16 * 1024 * 1024;
+
+/// Parts uploading at once; bounds a writer's buffered bytes to this many parts.
+const MAX_PARTS_IN_FLIGHT: usize = 8;
+
+/// The object-store writer of one file, as [`FileUpload`] selects.
+pub(super) enum FileObjectWrite {
+    Multipart(ObjectStoreWrite),
+    SinglePutWhenSmall(SinglePutWhenSmallWrite),
+}
+
+impl VortexWrite for FileObjectWrite {
+    async fn write_all<B: IoBuf>(&mut self, buffer: B) -> io::Result<B> {
+        match self {
+            Self::Multipart(writer) => VortexWrite::write_all(writer, buffer).await,
+            Self::SinglePutWhenSmall(writer) => writer.write_all(buffer).await,
+        }
+    }
+
+    async fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Multipart(writer) => VortexWrite::flush(writer).await,
+            // Bytes leave as whole parts, or as the one PUT at shutdown.
+            Self::SinglePutWhenSmall(_) => Ok(()),
+        }
+    }
+
+    async fn shutdown(&mut self) -> io::Result<()> {
+        match self {
+            Self::Multipart(writer) => VortexWrite::shutdown(writer).await,
+            Self::SinglePutWhenSmall(writer) => writer.shutdown().await,
+        }
+    }
+}
+
+enum UploadState {
+    /// Nothing sent yet: the file's bytes so far, at most one part.
+    Buffering(Vec<u8>),
+    /// The file outgrew one part.
+    Multipart(PartUploads),
+    Finished,
+}
+
+/// Sends nothing until the file either outgrows one part, which begins a
+/// multipart upload, or ends, which sends it as one unconditional PUT. Either
+/// way the object becomes visible only at shutdown, and only as a whole file;
+/// it is not committed until a commit names it.
+pub(super) struct SinglePutWhenSmallWrite {
+    store: Arc<dyn ObjectStore>,
+    location: Path,
+    state: UploadState,
+}
+
+impl SinglePutWhenSmallWrite {
+    pub(super) fn new(store: Arc<dyn ObjectStore>, location: Path) -> Self {
+        Self {
+            store,
+            location,
+            state: UploadState::Buffering(Vec::new()),
+        }
+    }
+
+    async fn write_all<B: IoBuf>(&mut self, buffer: B) -> io::Result<B> {
+        // A failed write leaves the upload finished, so a later shutdown
+        // cannot store or complete a partial file.
+        self.state = match std::mem::replace(&mut self.state, UploadState::Finished) {
+            UploadState::Buffering(mut pending) => {
+                pending.extend_from_slice(buffer.as_slice());
+                if pending.len() > PART_SIZE {
+                    let upload = self
+                        .store
+                        .put_multipart_opts(&self.location, PutMultipartOptions::default())
+                        .await?;
+                    let mut parts = PartUploads::new(upload);
+                    parts.write(&pending).await?;
+                    UploadState::Multipart(parts)
+                } else {
+                    UploadState::Buffering(pending)
+                }
+            }
+            UploadState::Multipart(mut parts) => {
+                parts.write(buffer.as_slice()).await?;
+                UploadState::Multipart(parts)
+            }
+            UploadState::Finished => return Err(finished(&self.location)),
+        };
+        Ok(buffer)
+    }
+
+    async fn shutdown(&mut self) -> io::Result<()> {
+        match std::mem::replace(&mut self.state, UploadState::Finished) {
+            UploadState::Buffering(pending) => {
+                self.store
+                    .put_opts(
+                        &self.location,
+                        PutPayload::from(pending),
+                        PutOptions::default(),
+                    )
+                    .await?;
+            }
+            UploadState::Multipart(parts) => parts.finish().await?,
+            UploadState::Finished => return Err(finished(&self.location)),
+        }
+        Ok(())
+    }
+}
+
+/// A multipart upload that sends whole parts as its bytes arrive, at most
+/// [`MAX_PARTS_IN_FLIGHT`] at once, and aborts on any failure so no parts are
+/// left on the store. Dropped unfinished (a cancelled write), it neither
+/// completes nor aborts; the store's incomplete-upload expiry reclaims those parts.
+struct PartUploads {
+    upload: Box<dyn MultipartUpload>,
+    in_flight: JoinSet<object_store::Result<()>>,
+    /// Bytes not yet sent, less than one part.
+    tail: Vec<u8>,
+}
+
+impl PartUploads {
+    fn new(upload: Box<dyn MultipartUpload>) -> Self {
+        Self {
+            upload,
+            in_flight: JoinSet::new(),
+            tail: Vec::new(),
+        }
+    }
+
+    async fn write(&mut self, mut bytes: &[u8]) -> io::Result<()> {
+        while !bytes.is_empty() {
+            let take = bytes.len().min(PART_SIZE - self.tail.len());
+            self.tail.extend_from_slice(&bytes[..take]);
+            bytes = &bytes[take..];
+            if self.tail.len() == PART_SIZE {
+                let part = std::mem::replace(&mut self.tail, Vec::with_capacity(PART_SIZE));
+                self.send(part).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Starts one part once fewer than [`MAX_PARTS_IN_FLIGHT`] are uploading.
+    async fn send(&mut self, part: Vec<u8>) -> io::Result<()> {
+        if let Err(e) = self.wait_until_fewer_than(MAX_PARTS_IN_FLIGHT).await {
+            return Err(self.abort(e).await);
+        }
+        self.in_flight
+            .spawn(self.upload.put_part(PutPayload::from(part)));
+        Ok(())
+    }
+
+    async fn finish(mut self) -> io::Result<()> {
+        if !self.tail.is_empty() {
+            let part = std::mem::take(&mut self.tail);
+            self.send(part).await?;
+        }
+        if let Err(e) = self.wait_until_fewer_than(1).await {
+            return Err(self.abort(e).await);
+        }
+        match self.upload.complete().await {
+            Ok(_) => Ok(()),
+            Err(e) => Err(self.abort(e.into()).await),
+        }
+    }
+
+    async fn wait_until_fewer_than(&mut self, parts: usize) -> io::Result<()> {
+        while self.in_flight.len() >= parts {
+            match self.in_flight.join_next().await {
+                Some(Ok(Ok(()))) => {}
+                Some(Ok(Err(e))) => return Err(e.into()),
+                Some(Err(e)) => return Err(io::Error::other(e)),
+                None => break,
+            }
+        }
+        Ok(())
+    }
+
+    /// Stops the parts still uploading and aborts the upload; returns `error`,
+    /// the failure that caused it.
+    async fn abort(&mut self, error: io::Error) -> io::Error {
+        self.in_flight.shutdown().await;
+        if let Err(abort) = self.upload.abort().await {
+            tracing::debug!("Failed to abort a multipart upload after a failed part: {abort}");
+        }
+        error
+    }
+}
+
+fn finished(location: &Path) -> io::Error {
+    io::Error::other(format!(
+        "the upload of '{location}' already finished or failed, so it takes no more bytes"
+    ))
+}
+
+/// An in-memory store that records each write request it receives, for tests
+/// that assert how files are uploaded.
+#[cfg(test)]
+pub(super) mod recording_store {
+    use std::fmt;
+    use std::sync::Arc;
+
+    use async_trait::async_trait;
+    use futures::stream::BoxStream;
+    use object_store::CopyOptions;
+    use object_store::GetOptions;
+    use object_store::GetResult;
+    use object_store::ListResult;
+    use object_store::MultipartUpload;
+    use object_store::ObjectMeta;
+    use object_store::ObjectStore;
+    use object_store::PutMultipartOptions;
+    use object_store::PutOptions;
+    use object_store::PutPayload;
+    use object_store::PutResult;
+    use object_store::UploadPart;
+    use object_store::memory::InMemory;
+    use object_store::path::Path;
+    use parking_lot::Mutex;
+
+    /// Each write request as `put <bytes>`, `begin`, `part <bytes>`,
+    /// `complete` or `abort`, with the path it writes, in the order received.
+    type Requests = Arc<Mutex<Vec<(String, String)>>>;
+
+    #[derive(Debug, Default)]
+    pub(crate) struct RecordingStore {
+        pub(crate) inner: InMemory,
+        requests: Requests,
+        /// Refuse, before it is stored, every single PUT whose path contains this.
+        refuse_puts: Option<String>,
+        /// Refuse to begin any multipart upload.
+        refuse_multipart: bool,
+        /// Fail every part upload after the first this many.
+        fail_parts_after: Option<usize>,
+        /// Part uploads running now, and the most seen at once.
+        parts_in_flight: Arc<Mutex<(usize, usize)>>,
+    }
+
+    impl RecordingStore {
+        /// A store that refuses every single PUT before it is stored.
+        pub(crate) fn refusing_puts() -> Self {
+            Self::refusing_puts_containing("")
+        }
+
+        /// A store that refuses, before it is stored, every single PUT whose
+        /// path contains `marker`; multipart uploads still succeed.
+        pub(crate) fn refusing_puts_containing(marker: &str) -> Self {
+            Self {
+                refuse_puts: Some(marker.to_string()),
+                ..Self::default()
+            }
+        }
+
+        /// A store whose part uploads fail after the first `parts`.
+        pub(crate) fn failing_parts_after(parts: usize) -> Self {
+            Self {
+                fail_parts_after: Some(parts),
+                ..Self::default()
+            }
+        }
+
+        /// The most part uploads that ran at once.
+        pub(crate) fn most_parts_in_flight(&self) -> usize {
+            self.parts_in_flight.lock().1
+        }
+
+        /// A store that refuses to begin any multipart upload.
+        pub(crate) fn refusing_multipart() -> Self {
+            Self {
+                refuse_multipart: true,
+                ..Self::default()
+            }
+        }
+
+        /// Every write request, in order.
+        pub(crate) fn requests(&self) -> Vec<String> {
+            self.requests
+                .lock()
+                .iter()
+                .map(|(_, request)| request.clone())
+                .collect()
+        }
+
+        /// The write requests for `path`, in order.
+        pub(crate) fn requests_for(&self, path: &str) -> Vec<String> {
+            self.requests
+                .lock()
+                .iter()
+                .filter(|(at, _)| at == path)
+                .map(|(_, request)| request.clone())
+                .collect()
+        }
+
+        fn note(&self, path: &Path, request: String) {
+            self.requests.lock().push((path.to_string(), request));
+        }
+    }
+
+    impl fmt::Display for RecordingStore {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "RecordingStore")
+        }
+    }
+
+    #[derive(Debug)]
+    struct RecordingUpload {
+        inner: Box<dyn MultipartUpload>,
+        path: Path,
+        requests: Requests,
+        parts: usize,
+        fail_parts_after: Option<usize>,
+        parts_in_flight: Arc<Mutex<(usize, usize)>>,
+    }
+
+    impl RecordingUpload {
+        fn note(&self, request: String) {
+            self.requests.lock().push((self.path.to_string(), request));
+        }
+    }
+
+    #[async_trait]
+    impl MultipartUpload for RecordingUpload {
+        fn put_part(&mut self, data: PutPayload) -> UploadPart {
+            self.note(format!("part {}", data.content_length()));
+            self.parts += 1;
+            let fail = self
+                .fail_parts_after
+                .is_some_and(|after| self.parts > after);
+            let upload = self.inner.put_part(data);
+            let in_flight = Arc::clone(&self.parts_in_flight);
+            Box::pin(async move {
+                {
+                    let mut counts = in_flight.lock();
+                    counts.0 += 1;
+                    counts.1 = counts.1.max(counts.0);
+                }
+                // Long enough for parts started together to overlap.
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                in_flight.lock().0 -= 1;
+                if fail {
+                    return Err(object_store::Error::Generic {
+                        store: "RecordingStore",
+                        source: "the part upload failed".into(),
+                    });
+                }
+                upload.await
+            })
+        }
+
+        async fn complete(&mut self) -> object_store::Result<PutResult> {
+            self.note("complete".to_string());
+            self.inner.complete().await
+        }
+
+        async fn abort(&mut self) -> object_store::Result<()> {
+            self.note("abort".to_string());
+            self.inner.abort().await
+        }
+    }
+
+    #[async_trait]
+    impl ObjectStore for RecordingStore {
+        async fn put_opts(
+            &self,
+            location: &Path,
+            payload: PutPayload,
+            opts: PutOptions,
+        ) -> object_store::Result<PutResult> {
+            self.note(location, format!("put {}", payload.content_length()));
+            if self
+                .refuse_puts
+                .as_deref()
+                .is_some_and(|marker| location.as_ref().contains(marker))
+            {
+                return Err(object_store::Error::Generic {
+                    store: "RecordingStore",
+                    source: "the put is refused".into(),
+                });
+            }
+            self.inner.put_opts(location, payload, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &Path,
+            opts: PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn MultipartUpload>> {
+            self.note(location, "begin".to_string());
+            if self.refuse_multipart {
+                return Err(object_store::Error::Generic {
+                    store: "RecordingStore",
+                    source: "the multipart upload is refused".into(),
+                });
+            }
+            let inner = self.inner.put_multipart_opts(location, opts).await?;
+            Ok(Box::new(RecordingUpload {
+                inner,
+                path: location.clone(),
+                requests: Arc::clone(&self.requests),
+                parts: 0,
+                fail_parts_after: self.fail_parts_after,
+                parts_in_flight: Arc::clone(&self.parts_in_flight),
+            }))
+        }
+
+        async fn get_opts(
+            &self,
+            location: &Path,
+            options: GetOptions,
+        ) -> object_store::Result<GetResult> {
+            self.inner.get_opts(location, options).await
+        }
+
+        fn delete_stream(
+            &self,
+            locations: BoxStream<'static, object_store::Result<Path>>,
+        ) -> BoxStream<'static, object_store::Result<Path>> {
+            self.inner.delete_stream(locations)
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&Path>,
+        ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+            self.inner.list(prefix)
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&Path>,
+        ) -> object_store::Result<ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &Path,
+            to: &Path,
+            options: CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use object_store::ObjectStoreExt;
+
+    use super::recording_store::RecordingStore;
+    use super::*;
+
+    /// `len` bytes that differ from one position to the next.
+    fn file_bytes(len: usize) -> Vec<u8> {
+        (0..len)
+            .map(|i| u8::try_from(i % 251).expect("below 251"))
+            .collect()
+    }
+
+    /// Write `bytes` as one file in `write_calls` calls of near-equal size.
+    async fn write_file(
+        store: &Arc<RecordingStore>,
+        upload: FileUpload,
+        bytes: &[u8],
+        write_calls: usize,
+    ) -> io::Result<()> {
+        let location = Path::from("t/file.vortex");
+        let as_dyn = Arc::clone(store) as Arc<dyn ObjectStore>;
+        let mut writer = match upload {
+            FileUpload::Multipart => FileObjectWrite::Multipart(
+                ObjectStoreWrite::new(as_dyn, &location)
+                    .await
+                    .map_err(|error| io::Error::other(error.to_string()))?,
+            ),
+            FileUpload::SinglePutWhenSmall => {
+                FileObjectWrite::SinglePutWhenSmall(SinglePutWhenSmallWrite::new(as_dyn, location))
+            }
+        };
+        let step = bytes.len().div_ceil(write_calls.max(1)).max(1);
+        for chunk in bytes.chunks(step) {
+            VortexWrite::write_all(&mut writer, chunk.to_vec()).await?;
+            VortexWrite::flush(&mut writer).await?;
+        }
+        VortexWrite::shutdown(&mut writer).await
+    }
+
+    async fn stored(store: &RecordingStore) -> Option<Vec<u8>> {
+        match store.inner.get(&Path::from("t/file.vortex")).await {
+            Ok(result) => Some(result.bytes().await.expect("read the object").to_vec()),
+            Err(object_store::Error::NotFound { .. }) => None,
+            Err(error) => panic!("read the object: {error}"),
+        }
+    }
+
+    /// A file of at most one part is one PUT of the whole file, with no
+    /// multipart request; one byte more begins a multipart upload of full
+    /// parts and sends no PUT.
+    #[tokio::test]
+    async fn a_file_within_one_part_is_one_put_and_a_larger_one_is_multipart() {
+        for (len, expected) in [
+            (0, vec!["put 0".to_string()]),
+            (1, vec!["put 1".to_string()]),
+            (4096, vec!["put 4096".to_string()]),
+            (PART_SIZE, vec![format!("put {PART_SIZE}")]),
+            (
+                PART_SIZE + 1,
+                vec![
+                    "begin".to_string(),
+                    format!("part {PART_SIZE}"),
+                    "part 1".to_string(),
+                    "complete".to_string(),
+                ],
+            ),
+            (
+                2 * PART_SIZE + 7,
+                vec![
+                    "begin".to_string(),
+                    format!("part {PART_SIZE}"),
+                    format!("part {PART_SIZE}"),
+                    "part 7".to_string(),
+                    "complete".to_string(),
+                ],
+            ),
+        ] {
+            let bytes = file_bytes(len);
+            for writes in [1, 3, 64] {
+                let store = Arc::new(RecordingStore::default());
+                write_file(&store, FileUpload::SinglePutWhenSmall, &bytes, writes)
+                    .await
+                    .expect("the write succeeds");
+                assert_eq!(store.requests(), expected, "{len} bytes in {writes} writes");
+                assert_eq!(
+                    stored(&store).await.as_deref(),
+                    Some(bytes.as_slice()),
+                    "{len} bytes in {writes} writes: the object holds the file"
+                );
+            }
+        }
+    }
+
+    /// The multipart mode begins its upload when the file opens, whatever its size.
+    #[tokio::test]
+    async fn the_multipart_mode_uploads_a_small_file_in_three_requests() {
+        let store = Arc::new(RecordingStore::default());
+        let bytes = file_bytes(4096);
+        write_file(&store, FileUpload::Multipart, &bytes, 1)
+            .await
+            .expect("the write succeeds");
+        assert_eq!(store.requests(), ["begin", "part 4096", "complete"]);
+        assert_eq!(stored(&store).await.as_deref(), Some(bytes.as_slice()));
+    }
+
+    /// A refused PUT fails the write and leaves no object.
+    #[tokio::test]
+    async fn a_refused_put_fails_the_write_and_leaves_no_object() {
+        let store = Arc::new(RecordingStore::refusing_puts());
+        let error = write_file(&store, FileUpload::SinglePutWhenSmall, &file_bytes(4096), 2)
+            .await
+            .expect_err("the refused put fails the write");
+        assert!(error.to_string().contains("the put is refused"), "{error}");
+        assert_eq!(store.requests(), ["put 4096"]);
+        assert_eq!(stored(&store).await, None, "no object is stored");
+    }
+
+    /// A write that fails to begin the multipart upload leaves the writer
+    /// finished: shutdown is an error, not a PUT of the bytes buffered so far.
+    #[tokio::test]
+    async fn a_failed_switch_to_multipart_stores_nothing_at_shutdown() {
+        let store = Arc::new(RecordingStore::refusing_multipart());
+        let mut writer = SinglePutWhenSmallWrite::new(
+            Arc::clone(&store) as Arc<dyn ObjectStore>,
+            Path::from("t/file.vortex"),
+        );
+        writer
+            .write_all(file_bytes(PART_SIZE))
+            .await
+            .expect("one part is buffered");
+        let error = writer
+            .write_all(vec![0_u8])
+            .await
+            .expect_err("the refused multipart upload fails the write");
+        assert!(
+            error
+                .to_string()
+                .contains("the multipart upload is refused"),
+            "{error}"
+        );
+        writer
+            .shutdown()
+            .await
+            .expect_err("a failed writer stores nothing at shutdown");
+        assert_eq!(store.requests(), ["begin"]);
+        assert_eq!(stored(&store).await, None, "no object is stored");
+    }
+
+    /// A finished upload sends nothing more: a second shutdown is an error, not
+    /// a second PUT that would replace the file with an empty one.
+    #[tokio::test]
+    async fn a_second_shutdown_sends_nothing() {
+        let store = Arc::new(RecordingStore::default());
+        let mut writer = SinglePutWhenSmallWrite::new(
+            Arc::clone(&store) as Arc<dyn ObjectStore>,
+            Path::from("t/file.vortex"),
+        );
+        writer.write_all(vec![1_u8, 2, 3]).await.expect("write");
+        writer
+            .shutdown()
+            .await
+            .expect("the first shutdown puts the file");
+        writer
+            .shutdown()
+            .await
+            .expect_err("a second shutdown is refused");
+        assert_eq!(store.requests(), ["put 3"]);
+        assert_eq!(stored(&store).await, Some(vec![1, 2, 3]));
+    }
+
+    /// One write of many parts uploads at most `MAX_PARTS_IN_FLIGHT` at once.
+    #[tokio::test]
+    async fn one_large_write_keeps_the_parts_in_flight_bounded() {
+        let parts = MAX_PARTS_IN_FLIGHT + 3;
+        let store = Arc::new(RecordingStore::default());
+        let bytes = file_bytes(parts * PART_SIZE);
+        write_file(&store, FileUpload::SinglePutWhenSmall, &bytes, 1)
+            .await
+            .expect("the write succeeds");
+        assert_eq!(
+            store
+                .requests()
+                .iter()
+                .filter(|r| r.starts_with("part"))
+                .count(),
+            parts
+        );
+        let most = store.most_parts_in_flight();
+        assert_eq!(most, MAX_PARTS_IN_FLIGHT, "parts in flight at once");
+        assert_eq!(stored(&store).await.as_deref(), Some(bytes.as_slice()));
+    }
+
+    /// A failed part aborts the multipart upload, so its parts are not left on
+    /// the store, and stores no object.
+    #[tokio::test]
+    async fn a_failed_part_aborts_the_upload() {
+        for (len, parts_that_succeed) in [
+            // A part fails while the file is still being written.
+            (MAX_PARTS_IN_FLIGHT * 2 * PART_SIZE, 1),
+            // A middle part fails while shutdown waits for the last parts.
+            (2 * PART_SIZE + 1, 1),
+            // The last, partial part fails.
+            (2 * PART_SIZE + 1, 2),
+        ] {
+            let case = format!("{len} bytes, part {} fails", parts_that_succeed + 1);
+            let store = Arc::new(RecordingStore::failing_parts_after(parts_that_succeed));
+            let error = write_file(&store, FileUpload::SinglePutWhenSmall, &file_bytes(len), 1)
+                .await
+                .expect_err("the failed part fails the write");
+            assert!(
+                error.to_string().contains("the part upload failed"),
+                "{case}: {error}"
+            );
+            let requests = store.requests();
+            assert_eq!(
+                requests.last().map(String::as_str),
+                Some("abort"),
+                "{case}: {requests:?}"
+            );
+            assert!(
+                !requests.iter().any(|r| r == "complete"),
+                "{case}: {requests:?}"
+            );
+            assert_eq!(stored(&store).await, None, "{case}: no object is stored");
+        }
+    }
+}

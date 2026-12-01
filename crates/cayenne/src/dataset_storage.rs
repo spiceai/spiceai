@@ -1116,6 +1116,51 @@ mod tests {
         );
     }
 
+    /// A single PUT, how a small data file is uploaded to a remote store, is
+    /// refused once another instance writes the dataset: it is never sent, so
+    /// the object never exists.
+    #[tokio::test]
+    async fn a_put_is_refused_once_the_instance_stops_writing() {
+        let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let gate = crate::catalog::DataWriteGate::open();
+        let storage = DatasetStorage::new(
+            "orders",
+            "s3://bucket/p/a",
+            "0193aaaa-bbbb-7ccc-8ddd-eeeeffff0000",
+            Arc::clone(&inner),
+            gate.for_table(),
+        )
+        .expect("storage");
+        let written = Path::from("p/a/written.vortex");
+        storage
+            .store()
+            .put(&written, PutPayload::from_static(b"first"))
+            .await
+            .expect("a put goes while this instance writes");
+        assert!(inner.head(&written).await.is_ok(), "the put is stored");
+
+        gate.set(false);
+        let path = Path::from("p/a/file.vortex");
+        let refused = storage
+            .store()
+            .put(&path, PutPayload::from_static(b"second"))
+            .await
+            .expect_err("no put goes once another instance writes");
+        assert!(
+            refused
+                .to_string()
+                .contains("accepts no change from this table"),
+            "{refused}"
+        );
+        assert!(
+            matches!(
+                inner.head(&path).await,
+                Err(object_store::Error::NotFound { .. })
+            ),
+            "the object never exists"
+        );
+    }
+
     #[tokio::test]
     async fn deletes_outside_the_dataset_fail_in_place() {
         let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());

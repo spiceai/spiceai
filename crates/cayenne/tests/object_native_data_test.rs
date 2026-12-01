@@ -1181,6 +1181,16 @@ async fn a_failed_upload_is_invisible_and_resolves_all_or_nothing() {
         failed.is_err(),
         "the write whose upload failed reports an error"
     );
+    let refused: Vec<String> = setup
+        .faults
+        .blocked()
+        .into_iter()
+        .map(|(path, _, _)| path.to_string())
+        .collect();
+    assert!(
+        refused.iter().any(|path| path.ends_with(".vortex")),
+        "the refused request is a data file's single PUT: {refused:?}"
+    );
     assert_eq!(
         count_and_sum(&ctx, "ledger").await,
         (1000, expected_sum(1, 1000)),
@@ -1204,6 +1214,68 @@ async fn a_failed_upload_is_invisible_and_resolves_all_or_nothing() {
         "after a reopen the failed write is all there or not at all: {after:?}"
     );
     eprintln!("a_failed_upload: after reopen {after:?}");
+}
+
+/// A small write to a remote store sends each data file as one PUT and no
+/// multipart request, and every data file stored is one of those PUTs.
+#[tokio::test]
+async fn a_small_write_uploads_each_data_file_in_one_put() {
+    let (setup, _catalog, _table, ctx) = create("puts").await;
+    let before = setup.faults.log().len();
+    run(
+        &ctx,
+        "INSERT INTO puts SELECT value AS id, value * 10 AS v FROM generate_series(1, 1000)",
+    )
+    .await;
+    assert_eq!(
+        count_and_sum(&ctx, "puts").await,
+        (1000, expected_sum(1, 1000))
+    );
+
+    // Listed before the log is read, so every stored file's upload is in the log.
+    let stored = objects_under(&setup, &setup.data_prefix, ".vortex").await;
+    assert_ne!(stored, Vec::<String>::new(), "the write stored data files");
+    let log = setup.faults.log();
+    let data_writes: Vec<(Op, String)> = log[before..]
+        .iter()
+        .filter(|request| {
+            request.path.as_ref().starts_with(&setup.data_prefix)
+                && request.path.as_ref().ends_with(".vortex")
+                && matches!(
+                    request.op,
+                    Op::Put
+                        | Op::Create
+                        | Op::Cas
+                        | Op::MultipartBegin
+                        | Op::MultipartPart
+                        | Op::MultipartComplete
+                )
+        })
+        .map(|request| (request.op, request.path.to_string()))
+        .collect();
+    assert_ne!(data_writes, Vec::new(), "the write uploaded data files");
+    assert!(
+        data_writes.iter().all(|(op, _)| *op == Op::Put),
+        "each data file is one PUT: {data_writes:?}"
+    );
+    let mut put_paths: Vec<&String> = data_writes.iter().map(|(_, path)| path).collect();
+    put_paths.sort();
+    let unique = put_paths.len();
+    put_paths.dedup();
+    assert_eq!(
+        unique,
+        put_paths.len(),
+        "no data file is PUT twice: {put_paths:?}"
+    );
+    let not_put: Vec<&String> = stored
+        .iter()
+        .filter(|path| !put_paths.contains(path))
+        .collect();
+    assert_eq!(
+        not_put,
+        Vec::<&String>::new(),
+        "every stored data file is one of the PUTs: {put_paths:?}"
+    );
 }
 
 /// Whether `key` is a deletion vector (`….arrow`).
