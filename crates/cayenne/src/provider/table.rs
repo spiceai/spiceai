@@ -79,12 +79,13 @@ use super::scan_file_statistics::{
 use super::streaming::StreamingExec;
 use crate::bounded_fifo::BoundedFifoSet;
 use crate::catalog::{
-    CatalogError, CatalogResult, MemTierDurableCommit, MetadataCatalog, SnapshotSequenceCommit,
+    CatalogError, CatalogResult, ColdTombstoneKeep, MemTierDurableCommit, MetadataCatalog,
+    SnapshotSequenceCommit,
 };
 use crate::maintained_aggregate::{MaintainedAggregateRegistry, MaintainedAggregateSpec};
 use crate::metadata::{
     CreateTableOptions, InlinedData, InlinedDataStats, InlinedDelete, PkConflictDetection,
-    SnapshotFile, SnapshotFileStatistics, TableMetadata, TableStatistics,
+    RecordedFileStatistics, SnapshotFile, SnapshotFileStatistics, TableMetadata, TableStatistics,
 };
 use crate::provider::scan::{
     CayenneAccelerationExec, SnapshotScanRef, round_robin_repartition_if_needed,
@@ -2135,6 +2136,19 @@ struct ColdTierBranch {
     max_sequence_column: Option<usize>,
 }
 
+/// `statistics` of the file `object` adjusted for the rows `format` hides, as
+/// its `infer_stats` adjusts a footer's. A format other than Vortex hides none.
+fn adjust_file_statistics_for_deletions(
+    format: &dyn FileFormat,
+    object: &ObjectMeta,
+    statistics: Statistics,
+) -> Statistics {
+    match format.downcast_ref::<VortexFormat>() {
+        Some(vortex) => vortex.adjust_statistics(object, statistics),
+        None => statistics,
+    }
+}
+
 /// Whether any tombstone in `deletion_snapshot` is newer than some of
 /// `cold_files` — the only case in which the cold branch needs a deletion
 /// filter (see [`ColdTierBranch`]).
@@ -2150,12 +2164,39 @@ fn cold_files_need_deletion_filter(
 /// Which durable tombstones a warm-to-datalake promotion keeps; see
 /// `CayenneTableProvider::cold_tombstone_retention`.
 struct ColdTombstoneRetention {
-    /// Every tombstone and re-insert record above this sequence is kept, the
-    /// rest cleared; `None` clears them all. The kept ones may still hide a
-    /// superseded row of a cold file the promotion carries forward.
+    /// Nothing at or below this sequence is kept; `None` clears every
+    /// tombstone and re-insert record. Without `kept_keys`, everything above it
+    /// is kept: the kept tombstones may still hide a superseded row of a cold
+    /// file the promotion carries forward.
     retain_above: Option<i64>,
+    /// The only key tombstones the promotion keeps, when it can name them; the
+    /// re-insert records above `retain_above` stay as well. `None` keeps every
+    /// tombstone above `retain_above`.
+    kept_keys: Option<KeptKeyTombstones>,
     /// Tombstoned keys the decision ran against (observability only).
     tombstones: usize,
+}
+
+/// The key tombstones that may each still hide a row of a carried datalake
+/// file, which a promotion rewrites into delete files of their own in place of
+/// every existing one.
+struct KeptKeyTombstones {
+    /// Each kept tombstone.
+    keys: Vec<KeptKeyTombstone>,
+    /// The key-based delete files the decision read, which the promotion's
+    /// commit replaces.
+    superseded: Vec<crate::metadata::DeleteFile>,
+}
+
+/// One tombstone a datalake promotion keeps (see [`KeptKeyTombstones`]).
+struct KeptKeyTombstone {
+    /// The key as the delete files store it.
+    key: Box<[u8]>,
+    /// The key's newest delete sequence.
+    delete_sequence: i64,
+    /// The key's newest re-insert sequence, when that is above the retention
+    /// cutoff.
+    reinsert_sequence: Option<i64>,
 }
 
 /// The in-memory deletion index a datalake promotion keeps, built before the
@@ -2783,6 +2824,16 @@ type TestSchemaStatisticsLockProbe = (
 #[cfg(test)]
 type TestPostCaptureHook = Box<dyn FnOnce() -> futures::future::BoxFuture<'static, ()> + Send>;
 
+/// Test-only seams fired by `load_deletion_vectors_all` after it reads the
+/// delete-file rows and before it reads their files, by table id, so a test can
+/// land a commit in the window a deletion-vector load reads the table across.
+/// Keyed by table id because the load has no provider; each is consumed on
+/// first fire.
+#[cfg(test)]
+static TEST_POST_DELETION_ROWS_READ_HOOKS: std::sync::LazyLock<
+    ParkingMutex<HashMap<String, TestPostCaptureHook>>,
+> = std::sync::LazyLock::new(|| ParkingMutex::new(HashMap::new()));
+
 /// Test-only probe of the writer-concurrent full rewrite's capture: the first
 /// sender fires once the rewrite holds `write_lock` to capture, the second once it
 /// has taken its cutoff. See `CayenneTableProvider::test_rewrite_capture_probe`.
@@ -2866,7 +2917,9 @@ pub struct CayenneTableProvider {
     /// loaded (old files read under the old schema stay valid). All schema
     /// readers must go through [`Self::table_schema`] rather than
     /// `table_metadata.schema`, which is frozen at open time.
-    table_schema: Arc<ArcSwap<arrow_schema::Schema>>,
+    table_schema: Arc<ArcSwap<LiveSchema>>,
+    /// [`Self::data_in_object_native_location`], fixed by the table's path.
+    data_in_object_native_location: bool,
     /// Reference to the metadata catalog for file operations
     catalog: Arc<dyn MetadataCatalog>,
     /// Underlying Vortex `ListingTable` that scans all virtual files in the table directory.
@@ -5010,6 +5063,21 @@ struct SubsetRewriteCarry {
 /// ([`CayenneTableProvider::collect_scan_file_statistics`]): the file and how to
 /// read it, the schema the statistics are computed in, and the cache generation
 /// the collection started in.
+/// The table schema with the [`crate::stats::schema_identity`] that recorded
+/// file statistics laid out as it carry, swapped together.
+#[derive(Debug)]
+pub(crate) struct LiveSchema {
+    pub(crate) schema: SchemaRef,
+    pub(crate) identity: Option<u64>,
+}
+
+impl LiveSchema {
+    fn new(schema: SchemaRef) -> Self {
+        let identity = crate::stats::schema_identity(&schema);
+        Self { schema, identity }
+    }
+}
+
 struct ScanFileStatisticsRequest<'a> {
     state: &'a dyn Session,
     snapshot_id: &'a str,
@@ -7153,7 +7221,7 @@ impl CayenneTableProvider {
     /// always prefer it over `table_metadata.schema`, which is frozen at open.
     #[must_use]
     pub fn table_schema(&self) -> SchemaRef {
-        self.table_schema.load_full()
+        Arc::clone(&self.table_schema.load().schema)
     }
 
     /// The schema advertised to query planning and produced by `scan()`: the
@@ -7328,7 +7396,8 @@ impl CayenneTableProvider {
                     .await
                     .map_err(|source| Error::Catalog { source })?;
             }
-            self.table_schema.store(Arc::clone(&plan.evolved_schema));
+            self.table_schema
+                .store(Arc::new(LiveSchema::new(Arc::clone(&plan.evolved_schema))));
             if drop_table_stats {
                 self.cold_manifest.store(Arc::new(None));
             }
@@ -9971,7 +10040,7 @@ impl CayenneTableProvider {
     /// The table path the metastore recorded at creation is the placement record
     /// (see [`crate::metastore_layout::is_object_native_data_path`]).
     pub(crate) fn data_in_object_native_location(&self) -> bool {
-        crate::metastore_layout::is_object_native_data_path(&self.table_metadata.path)
+        self.data_in_object_native_location
     }
 
     /// Whether `id` names a reserved directory of the table rather than a
@@ -10053,15 +10122,20 @@ impl CayenneTableProvider {
             .unwrap_or(0);
         let rows: Vec<SnapshotFile> = files
             .iter()
-            .map(|(file_path, size)| SnapshotFile {
-                table_id: table_id.clone(),
-                snapshot_id: snapshot_id.to_string(),
-                file_path: file_path.clone(),
-                row_count: 0,
-                file_size_bytes: i64::try_from(*size).unwrap_or(i64::MAX),
-                min_sequence: 0,
-                max_sequence,
-                digest: None,
+            .map(|(file_path, size)| {
+                let (row_count, recorded_statistics) =
+                    self.file_statistics_to_record(file_path, None);
+                SnapshotFile {
+                    table_id: table_id.clone(),
+                    snapshot_id: snapshot_id.to_string(),
+                    file_path: file_path.clone(),
+                    row_count,
+                    file_size_bytes: i64::try_from(*size).unwrap_or(i64::MAX),
+                    min_sequence: 0,
+                    max_sequence,
+                    digest: None,
+                    recorded_statistics,
+                }
             })
             .collect();
         self.catalog
@@ -12856,9 +12930,12 @@ impl CayenneTableProvider {
             test_rewrite_capture_probe: Arc::new(ParkingMutex::new(None)),
             #[cfg(test)]
             test_rewrite_post_capture_hook: Arc::new(ParkingMutex::new(None)),
-            table_schema: Arc::new(ArcSwap::new(Arc::<arrow_schema::Schema>::clone(
+            table_schema: Arc::new(ArcSwap::from_pointee(LiveSchema::new(Arc::clone(
                 &table_metadata.schema,
-            ))),
+            )))),
+            data_in_object_native_location: crate::metastore_layout::is_object_native_data_path(
+                &table_metadata.path,
+            ),
             table_metadata,
             catalog,
             listing_table: Arc::new(ArcSwap::new(listing_table)),
@@ -13777,9 +13854,14 @@ impl CayenneTableProvider {
                 }
             }
 
-            fn file_written(&self, file_path: &object_store::path::Path, size: u64) {
+            fn file_written(
+                &self,
+                file_path: &object_store::path::Path,
+                size: u64,
+                footer: &vortex::file::Footer,
+            ) {
                 for observer in &self.0 {
-                    observer.file_written(file_path, size);
+                    observer.file_written(file_path, size, footer);
                 }
             }
         }
@@ -13971,6 +14053,8 @@ impl CayenneTableProvider {
                 super::uncommitted_files::UncommittedFilesObserver {
                     files: Arc::clone(&self.uncommitted_files),
                     snapshot_id: snapshot_id.to_string(),
+                    session: write_format.session().clone(),
+                    schema: self.table_schema.load_full(),
                 },
             ));
         }
@@ -15374,6 +15458,7 @@ impl CayenneTableProvider {
             table_metadata: self.table_metadata.clone(),
             // Shared so a live schema swap is observed by every writer clone.
             table_schema: Arc::clone(&self.table_schema),
+            data_in_object_native_location: self.data_in_object_native_location,
             catalog: Arc::clone(&self.catalog),
             listing_table: Arc::clone(&self.listing_table),
             listing_fence: Arc::clone(&self.listing_fence),
@@ -25918,6 +26003,8 @@ impl CayenneTableProvider {
         let config = self.require_object_store()?;
         let mut listed: HashSet<String> = HashSet::new();
         let mut retired = Vec::new();
+        // The unregistered run files described, retired together below.
+        let mut unregistered: Vec<(&str, &str, Vec<String>, &str)> = Vec::new();
         for meta in objects {
             let Some(relative) = crate::object_relative(table_prefix, &meta.location) else {
                 continue;
@@ -25971,14 +26058,31 @@ impl CayenneTableProvider {
             let Some(files) = described else {
                 continue;
             };
+            unregistered.push((key, name, files, relative));
+        }
+        if !unregistered.is_empty() {
+            let runs: Vec<crate::metastore::object_native::IndexRunFile<'_>> = unregistered
+                .iter()
+                .map(
+                    |(key, name, files, relative)| crate::metastore::object_native::IndexRunFile {
+                        index_key: key,
+                        run_name: name,
+                        files,
+                        run_key: relative,
+                    },
+                )
+                .collect();
             let held = self.uncommitted_files.held_keys();
-            if native
-                .retire_index_run(table_id, key, name, &files, relative, &held)
+            let outcome = native
+                .retire_index_runs(table_id, &runs, &held)
                 .await
-                .map_err(|source| Error::Catalog { source })?
-            {
-                retired.push(relative.to_string());
-            }
+                .map_err(|source| Error::Catalog { source })?;
+            retired.extend(
+                runs.iter()
+                    .zip(outcome)
+                    .filter(|(_, retired)| *retired)
+                    .map(|(run, _)| run.run_key.to_string()),
+            );
         }
         self.index_run_covers
             .lock()
@@ -28363,15 +28467,21 @@ impl CayenneTableProvider {
         // existing ranges could clobber a compaction-authored merged `[min, max]`
         // with the per-file fallback and overstate `min_sequence` (an unsafe
         // reference-in-place input for the seq-prefix bake).
-        let existing: std::collections::HashMap<String, (i64, i64, Option<String>)> = match tag {
-            ManifestSequenceTag::PreserveOrUniform { .. } => self
-                .catalog
+        //
+        // A catalog that records footer statistics with the files reads it for
+        // `Uniform` too: a file the snapshot already names keeps the statistics
+        // its writer recorded.
+        let read_existing = matches!(tag, ManifestSequenceTag::PreserveOrUniform { .. })
+            || self.records_file_statistics();
+        let existing: std::collections::HashMap<String, SnapshotFile> = if read_existing {
+            self.catalog
                 .get_snapshot_files(&table_id, snapshot_id)
                 .await?
                 .into_iter()
-                .map(|f| (f.file_path, (f.min_sequence, f.max_sequence, f.digest)))
-                .collect(),
-            ManifestSequenceTag::Uniform { .. } => std::collections::HashMap::new(),
+                .map(|f| (f.file_path.clone(), f))
+                .collect()
+        } else {
+            std::collections::HashMap::new()
         };
 
         // A per-file integrity digest is computed only when the feature is
@@ -28391,8 +28501,8 @@ impl CayenneTableProvider {
                 // bake-eligible, never wrongly referenced, never resurrecting a
                 // deleted row).
                 ManifestSequenceTag::PreserveOrUniform { min, max } => existing_entry
-                    .map_or((min, max), |(existing_min, existing_max, _)| {
-                        (*existing_min, *existing_max)
+                    .map_or((min, max), |existing| {
+                        (existing.min_sequence, existing.max_sequence)
                     }),
             };
             replacement.push(
@@ -28401,7 +28511,7 @@ impl CayenneTableProvider {
                     file_name,
                     *size,
                     (min_sequence, max_sequence),
-                    existing_entry.and_then(|(_, _, digest)| digest.clone()),
+                    existing_entry,
                 )
                 .await,
             );
@@ -28435,27 +28545,34 @@ impl CayenneTableProvider {
     }
 
     /// The manifest row of `file_name` (`size` bytes) in `snapshot_id`, tagged
-    /// with the commit-sequence range `sequences`.
+    /// with the commit-sequence range `sequences`. `existing` is the snapshot's
+    /// committed row for the file, if it names it already.
     async fn manifest_row(
         &self,
         snapshot_id: &str,
         file_name: &str,
         size: u64,
         (min_sequence, max_sequence): (i64, i64),
-        existing_digest: Option<String>,
+        existing: Option<&SnapshotFile>,
     ) -> SnapshotFile {
         let table_id = self.table_metadata.table_id.clone();
-        // Reuse the per-file footer row count when the scan path already
-        // persisted it for this exact (snapshot, file); the manifest entry is
-        // a hint until the manifest becomes the scan's file source, so a 0
-        // here is correct-but-imprecise, never wrong.
-        let row_count = self
-            .catalog
-            .get_snapshot_file_statistics(&table_id, snapshot_id, file_name)
-            .await
-            .ok()
-            .flatten()
-            .map_or(0, |stats| stats.num_rows);
+        let existing_digest = existing.and_then(|row| row.digest.clone());
+        // Any table but one whose writers record statistics reuses the count
+        // the scan path persisted for this exact (snapshot, file); the manifest
+        // entry is a hint until the manifest becomes the scan's file source, so
+        // a 0 here is correct-but-imprecise, never wrong.
+        let (row_count, recorded_statistics) = if self.records_file_statistics() {
+            self.file_statistics_to_record(file_name, existing)
+        } else {
+            let row_count = self
+                .catalog
+                .get_snapshot_file_statistics(&table_id, snapshot_id, file_name)
+                .await
+                .ok()
+                .flatten()
+                .map_or(0, |stats| stats.num_rows);
+            (row_count, None)
+        };
 
         // Reuse a digest a prior flush already recorded for this immutable
         // file (preserved even when the feature is now off, so toggling off
@@ -28493,7 +28610,36 @@ impl CayenneTableProvider {
             min_sequence,
             max_sequence,
             digest,
+            recorded_statistics,
         }
+    }
+
+    /// Whether this table's writers record each data file's footer statistics
+    /// in the commit that adds it, so its scans read those and persist none:
+    /// only a table in the object-native location reports every file it writes.
+    pub(crate) fn records_file_statistics(&self) -> bool {
+        self.data_in_object_native_location()
+    }
+
+    /// The row count and footer statistics a manifest row of `file_name`
+    /// records: its writer's if this process wrote it, else `existing`'s, so a
+    /// rebuilt manifest keeps what the file's commit recorded.
+    pub(crate) fn file_statistics_to_record(
+        &self,
+        file_name: &str,
+        existing: Option<&SnapshotFile>,
+    ) -> (i64, Option<RecordedFileStatistics>) {
+        let recorded = self
+            .records_file_statistics()
+            .then(|| self.uncommitted_files.statistics(file_name))
+            .flatten()
+            .or_else(|| existing.and_then(|row| row.recorded_statistics.clone()));
+        let rows = recorded
+            .as_ref()
+            .map(|recorded| recorded.rows)
+            .or_else(|| existing.map(|row| row.row_count))
+            .unwrap_or(0);
+        (rows, recorded)
     }
 
     /// The manifest rows of `files`, written at their final keys into
@@ -31039,20 +31185,26 @@ impl CayenneTableProvider {
         result
     }
 
-    /// Decide which durable tombstones a promotion keeps: every tombstone at or
-    /// above the lowest delete sequence that may still hide a row of one of
-    /// `cold_files`, the existing manifest the promotion carries forward (see
-    /// [`super::cold_partition`]). The files the promotion writes hold the warm
-    /// tier's live rows at the promotion's own sequence, which no existing
-    /// tombstone is newer than, so they never need one.
+    /// Decide which durable tombstones a promotion keeps: exactly those that
+    /// may still hide a row of one of `cold_files`, the existing manifest the
+    /// promotion carries forward (see [`super::cold_partition`]). The files the
+    /// promotion writes hold the warm tier's live rows at the promotion's own
+    /// sequence, which no existing tombstone is newer than, so they never need
+    /// one, and neither does any file written later.
     ///
     /// Tombstoned keys come from the DURABLE deletion vectors — the in-memory
     /// key index stores only key hashes, but the DV rows persist the
     /// `RowConverter`-encoded key bytes (Int64-PK tables persist raw
     /// big-endian `i64`). The caller runs after the mem-tier/inline
-    /// checkpoints, so the durable set is complete. A key-based vector whose
-    /// file is missing cannot be read, so its tombstones count as hiding a cold
-    /// row whenever its sequence is newer than some cold file.
+    /// checkpoints, so the durable set is complete.
+    ///
+    /// When every tombstone is readable, the decision names the kept keys
+    /// ([`ColdTombstoneRetention::kept_keys`]), so a tombstone that hides
+    /// nothing is cleared even when an older one must stay. A key-based vector
+    /// whose file is missing cannot be read, so its tombstones count as hiding
+    /// a cold row whenever its sequence is newer than some cold file, and the
+    /// decision falls back to keeping every tombstone above the lowest one that
+    /// may hide a row.
     ///
     /// # Errors
     ///
@@ -31064,8 +31216,8 @@ impl CayenneTableProvider {
         cold_files: &[crate::metadata::ColdTierFile],
     ) -> Result<ColdTombstoneRetention> {
         use super::cold_partition::{
-            decode_int64_tombstone_keys, decode_tombstone_keys, encode_int64_bloom_probes,
-            lowest_cold_relevant_tombstone_sequence,
+            cold_relevant_tombstones, decode_int64_tombstone_keys, decode_tombstone_keys,
+            encode_int64_bloom_probes,
         };
 
         let internal = |message: String| Error::Internal {
@@ -31074,6 +31226,7 @@ impl CayenneTableProvider {
         };
         let keep_none = ColdTombstoneRetention {
             retain_above: None,
+            kept_keys: None,
             tombstones: 0,
         };
 
@@ -31089,7 +31242,12 @@ impl CayenneTableProvider {
         if delete_files.is_empty() {
             return Ok(keep_none);
         }
-        let (_, deleted_row_keys, _, missing) =
+        let superseded: Vec<crate::metadata::DeleteFile> = delete_files
+            .iter()
+            .filter(|file| file.source_data_file_path.is_none())
+            .cloned()
+            .collect();
+        let (_, deleted_row_keys, reinserted_row_keys, missing) =
             super::delete::read_deletion_vectors(delete_files, self.dataset_storage.clone())
                 .await?;
         let unreadable_floor = missing
@@ -31100,7 +31258,7 @@ impl CayenneTableProvider {
         if deleted_row_keys.is_empty() {
             return Ok(ColdTombstoneRetention {
                 retain_above: unreadable_floor.map(|sequence| sequence.saturating_sub(1)),
-                tombstones: 0,
+                ..keep_none
             });
         }
 
@@ -31133,29 +31291,67 @@ impl CayenneTableProvider {
         // are already the converter row encoding the per-file blooms insert;
         // Int64 DV keys are raw BE and must be re-encoded. `None` merely
         // disables the bloom refinement (rectangle-only decision).
-        let bloom_probes: Option<Vec<Box<[u8]>>> = if self.pk_row_converter.is_some() {
-            Some(key_bytes)
+        let int64_probes: Option<Vec<Box<[u8]>>> = if self.pk_row_converter.is_some() {
+            None
         } else {
             self.build_pk_converter(&self.pk_column_indices)
                 .ok()
                 .and_then(|converter| encode_int64_bloom_probes(&converter, &decoded))
         };
+        let bloom_probes: Option<&[Box<[u8]>]> = if self.pk_row_converter.is_some() {
+            Some(&key_bytes)
+        } else {
+            int64_probes.as_deref()
+        };
 
         let tombstones: Vec<(Vec<ScalarValue>, i64)> =
             decoded.into_iter().zip(delete_sequences).collect();
-        let lowest_relevant = lowest_cold_relevant_tombstone_sequence(
+        let relevant = cold_relevant_tombstones(
             cold_files,
             &tombstones,
-            bloom_probes.as_deref(),
+            bloom_probes,
             &self.table_metadata.schema,
             &self.pk_column_indices,
         );
+        let lowest_relevant = tombstones
+            .iter()
+            .zip(&relevant)
+            .filter(|(_, relevant)| **relevant)
+            .map(|((_, sequence), _)| *sequence)
+            .min();
         let lowest_kept = [lowest_relevant, unreadable_floor]
             .into_iter()
             .flatten()
             .min();
+        let retain_above = lowest_kept.map(|sequence| sequence.saturating_sub(1));
+        // An unreadable vector's keys are unknown, so only the sequence floor
+        // can keep them.
+        let kept_keys = match (retain_above, unreadable_floor) {
+            (Some(cutoff), None) => Some(KeptKeyTombstones {
+                keys: key_bytes
+                    .into_iter()
+                    .zip(&tombstones)
+                    .zip(&relevant)
+                    .filter(|(_, relevant)| **relevant)
+                    .map(|((key, (_, delete_sequence)), _)| {
+                        let reinsert_sequence = reinserted_row_keys
+                            .get(&key)
+                            .copied()
+                            .filter(|sequence| *sequence > cutoff);
+                        KeptKeyTombstone {
+                            key,
+                            delete_sequence: *delete_sequence,
+                            reinsert_sequence,
+                        }
+                    })
+                    .collect(),
+                superseded,
+            }),
+            _ => None,
+        };
         Ok(ColdTombstoneRetention {
-            retain_above: lowest_kept.map(|sequence| sequence.saturating_sub(1)),
+            retain_above,
+            kept_keys,
             tombstones: tombstones.len(),
         })
     }
@@ -31313,6 +31509,7 @@ impl CayenneTableProvider {
             target: "cayenne::compaction",
             table = self.table_metadata.table_name.as_str(),
             tombstones = retention.tombstones,
+            kept_tombstones = ?retention.kept_keys.as_ref().map(|kept| kept.keys.len()),
             carried_files = prior_cold_len,
             retain_tombstones_above = ?retention.retain_above,
             "Decided which tombstones the datalake move keeps"
@@ -31382,10 +31579,10 @@ impl CayenneTableProvider {
         // manifest row (verbatim — their objects were never touched),
         // overwrite-clear warm + the prior cold manifest, and flip to a fresh
         // empty warm snapshot, then sync in-memory state. The same commit clears
-        // every tombstone at or below `retention.retain_above` (all of them when
-        // `None`): the warm stream applied each one to the rows it read, and none
-        // can hide a row of a carried file. The tombstones above it stay, durably
-        // and in memory, to keep hiding the superseded rows of carried files.
+        // every tombstone the retention decision does not keep: the warm stream
+        // applied each one to the rows it read, and none can hide a row of a
+        // carried file. The kept ones stay, durably and in memory, to keep hiding
+        // the superseded rows of carried files.
         let written_files = cold_files.len();
         let carried_datalake_files = prior_cold_len;
         // Newly WRITTEN bytes only (carried files cost zero object-store IO) —
@@ -31401,6 +31598,17 @@ impl CayenneTableProvider {
             let dir = self.snapshot_dir_path_for(&new_snapshot_id);
             Self::ensure_snapshot_dir_exists(&dir).await?;
         }
+        // The kept key tombstones, rewritten into delete files of the new
+        // snapshot, which the commit registers in place of every existing one.
+        // A table on a remote path keeps every tombstone above the cutoff
+        // instead: its delete files are object-store keys.
+        let rewritten_delete_files = match retention.kept_keys.as_ref() {
+            Some(kept) if !self.table_metadata.path.starts_with("s3://") => Some(
+                self.write_kept_key_tombstones(&new_snapshot_id, kept)
+                    .await?,
+            ),
+            _ => None,
+        };
         // A cold promotion has TWO visibility publication points: the metastore
         // commit (the cold manifest a scan's capture resolves) and the in-memory
         // snapshot flip (the warm snapshot id it captures). Publishing them at
@@ -31430,9 +31638,23 @@ impl CayenneTableProvider {
         // The kept tombstones, pruned from the live index before the fence so the
         // publish below only stores them. Writers are excluded (`write_lock`), so
         // the index cannot change between this read and the publish.
-        let retained_tombstones = retention
-            .retain_above
-            .map(|cutoff| self.deletion_index_retained_above(cutoff));
+        let retained_tombstones = retention.retain_above.map(|cutoff| {
+            match (
+                retention.kept_keys.as_ref(),
+                rewritten_delete_files.is_some(),
+            ) {
+                (Some(kept), true) => self.deletion_index_retained_keys(cutoff, &kept.keys),
+                _ => self.deletion_index_retained_above(cutoff),
+            }
+        });
+        let keep = match (rewritten_delete_files.as_deref(), retention.retain_above) {
+            (Some(delete_files), Some(cutoff)) => ColdTombstoneKeep::Rewritten {
+                delete_files,
+                insert_records_above: cutoff,
+            },
+            (_, Some(cutoff)) => ColdTombstoneKeep::Above(cutoff),
+            (_, None) => ColdTombstoneKeep::Nothing,
+        };
         // Demote the served exactness BEFORE publishing. The commit below clears the
         // deletion index, so `has_pending_deletions()` — the mask that has been
         // keeping a delete-staled count off the `Exact` path — goes false the moment
@@ -31444,15 +31666,31 @@ impl CayenneTableProvider {
         // resting state anyway.
         self.table_statistics.write().count_exact = false;
         {
-            let _fence = self.listing_fence.write().await;
-            self.catalog
+            let fence = self.listing_fence.write().await;
+            if let Err(error) = self
+                .catalog
                 .commit_overwrite_to_cold(
                     &self.table_metadata.table_id,
                     &new_snapshot_id,
                     &cold_files,
-                    retention.retain_above,
+                    keep,
                 )
-                .await?;
+                .await
+            {
+                drop(fence);
+                if let Some(files) = rewritten_delete_files.as_deref() {
+                    let paths: Vec<std::path::PathBuf> = files
+                        .iter()
+                        .map(|file| std::path::PathBuf::from(&file.path))
+                        .collect();
+                    super::delete::cleanup_uncommitted_delete_paths(
+                        &paths,
+                        self.dataset_storage.as_deref(),
+                    )
+                    .await;
+                }
+                return Err(error.into());
+            }
             // Cold graduation's content is the registered cold files; the overwrite
             // clear drops the warm tier's inline corpus with nothing to replace it,
             // so there are no inline rows to republish.
@@ -31468,6 +31706,12 @@ impl CayenneTableProvider {
             // snapshot. Every subsequent capture then resolves both halves with no
             // metastore read, and no capture can observe one half without the other.
             self.store_cold_manifest(&new_snapshot_id, &self.table_schema(), &cold_files);
+        }
+        // No catalog row names the delete files the rewritten ones replaced.
+        if rewritten_delete_files.is_some()
+            && let Some(kept) = retention.kept_keys
+        {
+            self.remove_dropped_deletion_vector_files(kept.superseded);
         }
 
         // Re-baseline the maintained live row count from the manifest this commit
@@ -35987,6 +36231,99 @@ impl CayenneTableProvider {
         }
     }
 
+    /// [`Self::deletion_index_retained_above`], keeping only the entries of
+    /// `keys` (as the delete files store them): the in-memory half of a
+    /// promotion that rewrites its kept tombstones
+    /// ([`KeptKeyTombstones`]). Falls back to the cutoff alone, which keeps a
+    /// superset, if an `Int64` key is malformed.
+    fn deletion_index_retained_keys(
+        &self,
+        cutoff: i64,
+        keys: &[KeptKeyTombstone],
+    ) -> RetainedTombstones {
+        match &self.pk_deletion_strategy {
+            PkDeletionStrategyWithCache::Int64Pk {
+                deletion_snapshot, ..
+            } => {
+                let Some(pks) = keys
+                    .iter()
+                    .map(|kept| {
+                        <[u8; 8]>::try_from(&kept.key[..])
+                            .ok()
+                            .map(i64::from_be_bytes)
+                    })
+                    .collect::<Option<HashSet<i64>>>()
+                else {
+                    return self.deletion_index_retained_above(cutoff);
+                };
+                RetainedTombstones::Int64Pk(
+                    deletion_snapshot
+                        .load()
+                        .tombstones
+                        .prune_deletes_retaining_keys(cutoff, &pks),
+                )
+            }
+            PkDeletionStrategyWithCache::RowConverterBased {
+                deletion_snapshot, ..
+            } => {
+                let keys: Vec<Box<[u8]>> = keys.iter().map(|kept| kept.key.clone()).collect();
+                RetainedTombstones::RowConverterBased(
+                    deletion_snapshot
+                        .load()
+                        .tombstones
+                        .prune_deletes_retaining_keys(cutoff, &keys),
+                )
+            }
+            PkDeletionStrategyWithCache::PositionBased { .. } => RetainedTombstones::PositionBased,
+        }
+    }
+
+    /// Write a promotion's kept key tombstones into delete files of
+    /// `snapshot_id`, one per distinct delete and re-insert sequence pair, so
+    /// reloading them rebuilds each key's newest delete and re-insert exactly.
+    /// The caller registers the returned files, or removes them if its commit
+    /// fails.
+    async fn write_kept_key_tombstones(
+        &self,
+        snapshot_id: &str,
+        kept: &KeptKeyTombstones,
+    ) -> Result<Vec<crate::metadata::DeleteFile>> {
+        let sequences = |kept: &&KeptKeyTombstone| (kept.delete_sequence, kept.reinsert_sequence);
+        let mut sorted: Vec<&KeptKeyTombstone> = kept.keys.iter().collect();
+        sorted.sort_unstable_by_key(sequences);
+        let groups: Vec<&[&KeptKeyTombstone]> = sorted
+            .chunk_by(|a, b| sequences(a) == sequences(b))
+            .collect();
+        let mut table = self.table_metadata.clone();
+        table.current_snapshot_id = snapshot_id.to_string();
+        let reinserts: Vec<Option<i64>> = groups
+            .iter()
+            .map(|group| group[0].reinsert_sequence)
+            .collect();
+        let specs = groups
+            .iter()
+            .map(|group| {
+                DeletionVectorWriteSpec::new_key_based(
+                    group.iter().map(|kept| kept.key.clone()).collect(),
+                )
+                .with_sequence_number(group[0].delete_sequence)
+            })
+            .collect();
+        let written = DeletionVectorWriter::new(&table, self.dataset_storage.as_ref())
+            .write(specs)
+            .await?;
+        // `write` returns one result per non-empty spec, in spec order, and no
+        // group is empty.
+        Ok(written
+            .into_iter()
+            .zip(reinserts)
+            .map(|(result, reinsert_sequence)| crate::metadata::DeleteFile {
+                reinsert_sequence,
+                ..result.delete_file
+            })
+            .collect())
+    }
+
     /// Publish the tombstones a datalake promotion kept, after its publish
     /// cleared the deletion index. The caller holds `listing_fence` for writing,
     /// so a scan sees the new cold manifest only together with these.
@@ -36399,6 +36736,16 @@ impl CayenneTableProvider {
     #[cfg(test)]
     pub(super) async fn run_test_post_inline_publish_hook(&self) {
         let hook = self.test_post_inline_publish_hook.lock().take();
+        if let Some(hook) = hook {
+            hook().await;
+        }
+    }
+
+    /// Fire (and consume) the test-only hook [`TEST_POST_DELETION_ROWS_READ_HOOKS`]
+    /// holds for `table_id`, if one is installed.
+    #[cfg(test)]
+    async fn run_test_post_deletion_rows_read_hook(table_id: &str) {
+        let hook = TEST_POST_DELETION_ROWS_READ_HOOKS.lock().remove(table_id);
         if let Some(hook) = hook {
             hook().await;
         }
@@ -44956,13 +45303,18 @@ impl CayenneTableProvider {
 
     /// Read the files of `delete_files`, delete-file rows just read from the catalog.
     ///
-    /// On a table with no primary key, the file of a position deletion vector is
-    /// removed once the commit that replaced or cleared its row lands, which another
-    /// provider of the same table can do between this load's catalog read and its
-    /// file reads. When a read fails and the table's rows are no longer the ones it
-    /// read, it reads again against the rows the catalog holds now: a replacing
-    /// vector holds every position of the one it replaced. A read that fails
-    /// against rows that are still current returns its error.
+    /// The file of a deletion vector is removed once the commit that replaced or
+    /// cleared its row lands, which a commit of this or another provider of the
+    /// same table can do between this load's catalog read and its file reads: on
+    /// a table with no primary key, a replacing position vector; on a datalake
+    /// table, a promotion that rewrites the key tombstones it keeps into new
+    /// vectors. When a read fails and the table's rows are no longer the ones it
+    /// read, or a key vector's file is missing and its row is no longer current,
+    /// it reads again against the rows the catalog holds now: the replacing
+    /// vectors hold every delete of the ones they replaced that can still hide a
+    /// row. A read that fails against rows that are still current returns its
+    /// error, and a key vector missing while its row is still current is returned
+    /// for the caller to reconcile.
     async fn read_deletion_vectors_of_current_rows(
         catalog: &dyn MetadataCatalog,
         table_id: &str,
@@ -44978,10 +45330,14 @@ impl CayenneTableProvider {
                 .collect();
             let result =
                 super::delete::read_deletion_vectors(delete_files, storage.map(Arc::clone)).await;
-            let error = match result {
-                Ok(read) => return Ok(read),
-                Err(error) => error,
-            };
+            if let Ok(read) = &result
+                && read.3.is_empty()
+            {
+                return result.map_err(|error| CatalogError::InvalidOperation {
+                    message: "Failed to read deletion vectors.".to_string(),
+                    source: Box::new(error),
+                });
+            }
             let current = catalog
                 .get_table_delete_files(table_id)
                 .await
@@ -44989,13 +45345,19 @@ impl CayenneTableProvider {
                     message: "Failed to load deletion vectors from catalog.".to_string(),
                     source: Box::new(e),
                 })?;
-            let rows_moved = current
+            let current_rows: HashSet<&str> = current
                 .iter()
                 .map(|file| file.delete_file_id.as_str())
-                .collect::<HashSet<_>>()
-                != read_rows.iter().map(String::as_str).collect();
+                .collect();
+            let rows_moved = match &result {
+                Ok(read) => read
+                    .3
+                    .iter()
+                    .any(|missing| !current_rows.contains(missing.delete_file_id.as_str())),
+                Err(_) => current_rows != read_rows.iter().map(String::as_str).collect(),
+            };
             if !rows_moved || reads >= MAX_READS {
-                return Err(CatalogError::InvalidOperation {
+                return result.map_err(|error| CatalogError::InvalidOperation {
                     message: "Failed to read deletion vectors.".to_string(),
                     source: Box::new(error),
                 });
@@ -45032,6 +45394,8 @@ impl CayenneTableProvider {
                 message: "Failed to load deletion vectors from catalog.".to_string(),
                 source: Box::new(e),
             })?;
+        #[cfg(test)]
+        Self::run_test_post_deletion_rows_read_hook(table_id).await;
 
         // Load insert records from catalog (only for PK-based strategies)
         let insert_records_bytes = if strategy == PkDeletionStrategy::PositionBased {
@@ -46449,6 +46813,7 @@ impl CayenneTableProvider {
                             min_sequence: 0,
                             max_sequence: 0,
                             digest: None,
+                            recorded_statistics: None,
                         });
                     }
                 }
@@ -46514,7 +46879,11 @@ impl CayenneTableProvider {
                 );
                 // Same conversion `pruned_partition_list` uses for the
                 // unpartitioned case (`object_meta.into()`).
-                PartitionedFile::from(object_meta)
+                let mut partitioned = PartitionedFile::from(object_meta);
+                if let Some(recorded) = file.recorded_statistics {
+                    partitioned.extensions.insert(recorded);
+                }
+                partitioned
             })
             .collect()
     }
@@ -47003,9 +47372,29 @@ impl CayenneTableProvider {
         // never a newer one; it is decoded against `table_schema`. A schema that
         // changed during the read never returns to `table_schema`, so the row is
         // not used. Footer I/O below stays outside the lock.
-        let persisted =
+        //
+        // Recorded statistics are used only when laid out as this scan's schema:
+        // bounds decode by the scan's column types.
+        let recorded_with_files = self.records_file_statistics();
+        let restored =
             if written_since_open || table_schema.as_ref() != self.table_schema().as_ref() {
                 None
+            } else if recorded_with_files {
+                part_file
+                    .extensions
+                    .get::<RecordedFileStatistics>()
+                    .filter(|recorded| {
+                        let live = self.table_schema.load();
+                        live.schema.as_ref() == table_schema.as_ref()
+                            && live.identity == Some(recorded.schema)
+                    })
+                    .and_then(|recorded| {
+                        crate::stats::restore_persisted_statistics(
+                            &recorded.blob,
+                            table_schema,
+                            recorded.rows,
+                        )
+                    })
             } else {
                 self.catalog
                     .get_snapshot_file_statistics(
@@ -47016,15 +47405,19 @@ impl CayenneTableProvider {
                     .await
                     .ok()
                     .flatten()
-                    .filter(|_| table_schema.as_ref() == self.table_schema().as_ref())
+                    .filter(|persisted| {
+                        table_schema.as_ref() == self.table_schema().as_ref()
+                            && persisted.file_size_bytes == file_size_bytes
+                    })
+                    .and_then(|persisted| {
+                        crate::stats::restore_persisted_statistics(
+                            &persisted.statistics_blob,
+                            table_schema,
+                            persisted.num_rows,
+                        )
+                    })
             };
-        if let Some(persisted) = persisted
-            && persisted.file_size_bytes == file_size_bytes
-            && let Some(restored) = crate::stats::restore_persisted_statistics(
-                &persisted.statistics_blob,
-                table_schema,
-                persisted.num_rows,
-            )
+        if let Some(restored) = restored
             // A blob written before NaN was accounted for has its float bounds
             // ignored; re-inferring from the footer restores them.
             && restored.accounts_for_nan
@@ -47038,7 +47431,18 @@ impl CayenneTableProvider {
             && crate::stats::blob_carries_per_column_byte_sizes(&restored.statistics)
         {
             self.scan_file_statistics_flights.record_persisted_hit();
-            let statistics = restored.statistics;
+            // A writer records its file's statistics with no deletion applied, so
+            // they are adjusted here as a footer read's are; a row a scan
+            // persisted was adjusted when that scan read the footer.
+            let statistics = if recorded_with_files {
+                Arc::new(adjust_file_statistics_for_deletions(
+                    request.format,
+                    &part_file.object_meta,
+                    Arc::unwrap_or_clone(restored.statistics),
+                ))
+            } else {
+                restored.statistics
+            };
             self.publish_scan_file_statistics(request, &statistics);
             return Ok(statistics);
         }
@@ -47056,11 +47460,12 @@ impl CayenneTableProvider {
                 .await?,
         );
 
-        let persist = request
-            .state
-            .config()
-            .get_extension::<ReplacedFilesScan>()
-            .is_none();
+        let persist = !recorded_with_files
+            && request
+                .state
+                .config()
+                .get_extension::<ReplacedFilesScan>()
+                .is_none();
         if persist
             && let Some(blob) =
                 crate::stats::statistics_to_persisted_blob(statistics.as_ref(), table_schema)
@@ -47124,7 +47529,7 @@ impl CayenneTableProvider {
         tokio::spawn(async move {
             let _pending = pending;
             let _guard = lock.lock().await;
-            if collected_under.as_ref() != live_schema.load_full().as_ref()
+            if collected_under.as_ref() != live_schema.load().schema.as_ref()
                 || !flights.is_current(generation)
             {
                 return;
@@ -68800,6 +69205,7 @@ mod tests {
                 min_sequence: 0,
                 max_sequence: 0,
                 digest: None,
+                recorded_statistics: None,
             })
             .await
             .expect("seed a sentinel manifest row");
@@ -68978,6 +69384,7 @@ mod tests {
                     min_sequence: seq,
                     max_sequence: seq,
                     digest: None,
+                    recorded_statistics: None,
                 })
                 .await
                 .expect("upsert manifest row");
@@ -69044,6 +69451,7 @@ mod tests {
                     min_sequence: min_seq,
                     max_sequence: max_seq,
                     digest: None,
+                    recorded_statistics: None,
                 })
                 .await
                 .expect("upsert manifest row");
@@ -69222,6 +69630,7 @@ mod tests {
                         min_sequence: seq,
                         max_sequence: seq,
                         digest: None,
+                        recorded_statistics: None,
                     })
                     .await
                     .expect("pin manifest sequence");
@@ -70131,6 +70540,7 @@ mod tests {
                         min_sequence: seq,
                         max_sequence: seq,
                         digest: None,
+                        recorded_statistics: None,
                     })
                     .await
                     .expect("pin manifest sequence");
@@ -71239,6 +71649,7 @@ mod tests {
                         min_sequence: seq,
                         max_sequence: seq,
                         digest: None,
+                        recorded_statistics: None,
                     })
                     .await
                     .expect("re-pin manifest sequence");
@@ -71345,6 +71756,7 @@ mod tests {
                     min_sequence: 5, // <= T=20: the write-range trap
                     max_sequence: 5,
                     digest: None,
+                    recorded_statistics: None,
                 })
                 .await
                 .expect("pin low write-range");
@@ -71921,6 +72333,7 @@ mod tests {
             min_sequence: 1,
             max_sequence: 1,
             digest: None,
+            recorded_statistics: None,
         };
         let all_rows = vec![
             // current snapshot owns one file...
@@ -71970,6 +72383,7 @@ mod tests {
             min_sequence: 1,
             max_sequence: 1,
             digest: None,
+            recorded_statistics: None,
         };
         for row in [
             mk("snapA", "a0.vortex"),
@@ -90127,6 +90541,8 @@ mod tests {
     mod bake_isolation;
 
     mod bake_partial;
+
+    mod datalake_tombstone_rewrite;
 
     mod first_load_pk_filter;
 

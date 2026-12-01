@@ -24,7 +24,8 @@ use super::{
 };
 use crate::{
     catalog::{
-        CatalogError, CatalogResult, MemTierDurableCommit, MetadataCatalog, SnapshotSequenceCommit,
+        CatalogError, CatalogResult, ColdTombstoneKeep, MemTierDurableCommit, MetadataCatalog,
+        SnapshotSequenceCommit,
     },
     metadata::{
         ColdTierFile, CreateTableOptions, DeleteFile, IndexRunRecord, InlinedData,
@@ -932,7 +933,7 @@ impl MetadataCatalog for Domain {
         table_id: &str,
         new_snapshot_id: &str,
         cold_files: &[ColdTierFile],
-        retain_tombstones_above: Option<i64>,
+        keep: ColdTombstoneKeep<'_>,
     ) -> CatalogResult<()> {
         validate_uuid("table_id", table_id)?;
         validate_uuid("new_snapshot_id", new_snapshot_id)?;
@@ -943,14 +944,14 @@ impl MetadataCatalog for Domain {
                 inner.blob(bloom).await?;
             }
         }
-        let mut batch = match retain_tombstones_above {
-            None => actions::overwrite_clear(table_id, new_snapshot_id),
+        // The vectors are listed from the state this writer holds, which the
+        // commit is conditioned on, so none committed since can be missed.
+        let mut batch = match keep {
+            ColdTombstoneKeep::Nothing => actions::overwrite_clear(table_id, new_snapshot_id),
             // Keep the key-based deletion vectors above the cutoff, which may still
             // hide superseded rows of the carried-forward datalake files; every
-            // position-based one names a warm file this clear retires. The vectors
-            // are listed from the state this writer holds, which the commit is
-            // conditioned on, so none committed since can be missed.
-            Some(cutoff) => {
+            // position-based one names a warm file this clear retires.
+            ColdTombstoneKeep::Above(cutoff) => {
                 let removed: Vec<String> = inner
                     .table(table_id)?
                     .delete_files
@@ -959,6 +960,34 @@ impl MetadataCatalog for Domain {
                     .map(|dv| dv.id.clone())
                     .collect();
                 actions::overwrite_clear_retaining(table_id, new_snapshot_id, &removed, cutoff)
+            }
+            // The kept tombstones arrive rewritten in `delete_files`, so every
+            // existing vector goes and the rewritten ones are registered after it.
+            ColdTombstoneKeep::Rewritten {
+                delete_files,
+                insert_records_above,
+            } => {
+                if let Some(file) = delete_files.iter().find(|file| file.table_id != table_id) {
+                    return Err(invalid(format!(
+                        "Delete-file table_id '{}' does not match datalake promotion table_id '{table_id}'",
+                        file.table_id
+                    )));
+                }
+                let removed: Vec<String> = inner
+                    .table(table_id)?
+                    .delete_files
+                    .keys()
+                    .cloned()
+                    .collect();
+                let mut batch = actions::overwrite_clear_retaining(
+                    table_id,
+                    new_snapshot_id,
+                    &removed,
+                    insert_records_above,
+                );
+                let (_, added) = inner.delete_batch_after_removal(delete_files, &removed)?;
+                batch.extend(added);
+                batch
             }
         };
         batch.push(actions::add_cold(ObjRef::of, table_id, cold_files));
@@ -1531,19 +1560,24 @@ impl Domain {
     /// stops holding them): the files a scan can read, or may once their
     /// snapshot goes live. A file not among them is gone (deleted, or never to be
     /// committed: another instance's writes are fenced), and no run over it
-    /// is built again.
-    fn readable_file_names(
-        table: &cayenne_metastore_actions::TableState,
-        in_flight: &std::collections::HashSet<String>,
-    ) -> std::collections::HashSet<String> {
+    /// is built again. Borrowed from `table` and `in_flight`, so building it
+    /// allocates no name.
+    fn readable_file_names<'a>(
+        table: &'a cayenne_metastore_actions::TableState,
+        in_flight: &'a std::collections::HashSet<String>,
+    ) -> std::collections::HashSet<&'a str> {
+        fn name(key: &str) -> &str {
+            key.rsplit('/').next().unwrap_or(key)
+        }
+        // Every snapshot's manifest rows (the live snapshots' among them) and
+        // every deletion vector: the live keys, and the manifested.
         table
-            .live_keys()
-            .iter()
-            .map(String::as_str)
-            .chain(table.retired.iter().map(String::as_str))
-            .chain(table.files.keys().map(|(_, path)| path.as_ref()))
-            .map(|key| key.rsplit('/').next().unwrap_or(key).to_string())
-            .chain(in_flight.iter().cloned())
+            .files
+            .keys()
+            .map(|(_, path)| name(path))
+            .chain(table.delete_files.values().map(|dv| name(&dv.path)))
+            .chain(table.retired.iter().map(|key| name(key)))
+            .chain(in_flight.iter().map(String::as_str))
             .collect()
     }
 
@@ -1561,9 +1595,12 @@ impl Domain {
         let mut inner = self.inner.take().await;
         let table = inner.table(&run.table_id)?;
         let readable = Self::readable_file_names(table, in_flight);
-        if table.retired.contains(run_key) || !files.iter().all(|file| readable.contains(file)) {
+        if table.retired.contains(run_key)
+            || !files.iter().all(|file| readable.contains(file.as_str()))
+        {
             return Ok(false);
         }
+        drop(readable);
         inner
             .commit(vec![Action::new(Kind::AddIndexRun(proto::IndexRun {
                 table_id: run.table_id.clone(),
@@ -1576,52 +1613,69 @@ impl Domain {
         Ok(true)
     }
 
-    /// Retire lookup-index run file `run_key` (run `run_name` of `index_key`,
-    /// over the data files `files`) in one commit that also unregisters the
-    /// run, once one of those data files is gone: no run over them can be
-    /// built again, so its name is never registered again and deleting its
-    /// file cannot remove a file a later registration names. Returns whether
-    /// the run file is retired; `false`, committing nothing, while all its
-    /// files can still be read, the log is stopped, or a transaction reserves
-    /// the table.
-    pub(super) async fn retire_index_run(
+    /// Retire the lookup-index run files `runs` whose rule allows it, in one
+    /// commit: each is retired, and its run unregistered, once one of the data
+    /// files it covers is gone. No run over those files can be built again, so
+    /// its name is never registered again and deleting its file cannot remove a
+    /// file a later registration names. Returns, per run, whether its file is
+    /// retired; all `false`, committing nothing, while the log is stopped or a
+    /// transaction reserves the table. One judgment of which files are gone
+    /// serves every run.
+    pub(super) async fn retire_index_runs(
         &self,
         table_id: &str,
-        index_key: &str,
-        run_name: &str,
-        files: &[String],
-        run_key: &str,
+        runs: &[super::IndexRunFile<'_>],
         in_flight: &std::collections::HashSet<String>,
-    ) -> CatalogResult<bool> {
+    ) -> CatalogResult<Vec<bool>> {
         let mut inner = self.inner.take().await;
         if inner.stop.is_some() || inner.reserved(table_id) {
-            return Ok(false);
+            return Ok(vec![false; runs.len()]);
         }
         let table = inner.table(table_id)?;
         let readable = Self::readable_file_names(table, in_flight);
-        if files.iter().all(|file| readable.contains(file)) {
-            return Ok(false);
-        }
-        let mut actions = Vec::new();
-        if table
-            .index_runs
-            .contains_key(&(index_key.to_string(), run_name.to_string()))
-        {
-            actions.push(Action::new(Kind::RemoveIndexRun(proto::IndexRun {
-                table_id: table_id.to_string(),
-                index_key: index_key.to_string(),
-                run_name: run_name.to_string(),
-                rows: 0,
-                size: 0,
-            })));
-        }
-        if !table.retired.contains(run_key) {
-            actions.push(actions::retire_files(table_id, &[run_key.to_string()]));
+        let mut unregistered = std::collections::BTreeSet::new();
+        let mut keys = std::collections::BTreeSet::new();
+        let retired: Vec<bool> = runs
+            .iter()
+            .map(|run| {
+                if run
+                    .files
+                    .iter()
+                    .all(|file| readable.contains(file.as_str()))
+                {
+                    return false;
+                }
+                let id = (run.index_key.to_string(), run.run_name.to_string());
+                if table.index_runs.contains_key(&id) {
+                    unregistered.insert(id);
+                }
+                if !table.retired.contains(run.run_key) {
+                    keys.insert(run.run_key.to_string());
+                }
+                true
+            })
+            .collect();
+        drop(readable);
+        let mut actions: Vec<Action> = unregistered
+            .into_iter()
+            .map(|(index_key, run_name)| {
+                Action::new(Kind::RemoveIndexRun(proto::IndexRun {
+                    table_id: table_id.to_string(),
+                    index_key,
+                    run_name,
+                    rows: 0,
+                    size: 0,
+                }))
+            })
+            .collect();
+        if !keys.is_empty() {
+            let keys: Vec<String> = keys.into_iter().collect();
+            actions.push(actions::retire_files(table_id, &keys));
         }
         if !actions.is_empty() {
             inner.commit(actions).await?;
         }
-        Ok(true)
+        Ok(retired)
     }
 
     /// Retire `keys` of `table_id` in one commit: objects the orphan sweep

@@ -892,12 +892,36 @@ async fn register(location: &Location, folder: &Path) {
     )
     .await
     .expect("take the registry over");
+    // A registry entry: a marker byte, then the dataset's copies. This mirrors
+    // the registry's persistent contract rather than the crate's own encoder.
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct RegisteredDataset {
+        #[prost(message, repeated, tag = "1")]
+        copies: Vec<RegisteredCopy>,
+    }
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct RegisteredCopy {
+        #[prost(string, tag = "1")]
+        folder: String,
+        #[prost(bytes = "vec", tag = "2")]
+        definition: Vec<u8>,
+    }
+    let mut entry = vec![0xFF_u8];
+    entry.extend(
+        RegisteredDataset {
+            copies: vec![RegisteredCopy {
+                folder,
+                definition: Vec::new(),
+            }],
+        }
+        .encode_to_vec(),
+    );
     let record = Record {
         actions: vec![Action::new(Kind::AdvanceSourcePosition(
             proto::AdvanceSourcePosition {
                 source: "cayenne:datasets".into(),
                 partition: DATASET.into(),
-                position: folder.into_bytes(),
+                position: entry,
                 clear: false,
             },
         ))],

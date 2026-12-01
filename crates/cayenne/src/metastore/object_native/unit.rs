@@ -158,6 +158,7 @@ impl Units {
     /// consumer's, when it shares one, or else its own. The registry (`""`)
     /// is a unit of its own that is never balanced.
     pub(super) fn unit_for(self: &Arc<Self>, dataset: &str, prefix: &Path) -> Arc<UnitLease> {
+        let shared = self.groups.consumer_of(dataset).is_some();
         let (key, path, expected, label, balanced) = match self.groups.consumer_of(dataset) {
             Some(consumer) => {
                 let file = consumer_file(consumer);
@@ -181,7 +182,7 @@ impl Units {
         if let Some(unit) = by_key.get(&key).and_then(Weak::upgrade) {
             return unit;
         }
-        let unit = Arc::new(self.new_unit(path, label, expected, balanced, None));
+        let unit = Arc::new(self.new_unit(path, label, expected, balanced, shared, None));
         by_key.retain(|_, unit| unit.strong_count() > 0);
         by_key.insert(key, Arc::downgrade(&unit));
         unit
@@ -208,6 +209,7 @@ impl Units {
             Arc::from(dataset),
             BTreeSet::from([dataset.to_string()]),
             false,
+            false,
             Some((Arc::from(partition), assigned)),
         ));
         by_key.retain(|_, unit| unit.strong_count() > 0);
@@ -221,6 +223,7 @@ impl Units {
         label: Arc<str>,
         expected: BTreeSet<String>,
         balanced: bool,
+        shared: bool,
         partition: Option<(Arc<str>, bool)>,
     ) -> UnitLease {
         let holder = Holder::new(Arc::clone(&self.identity), uuid::Uuid::now_v7().to_string());
@@ -234,6 +237,7 @@ impl Units {
             label,
             expected,
             balanced,
+            shared,
             assigned: partition
                 .as_ref()
                 .map(|(_, assigned)| AtomicBool::new(*assigned)),
@@ -303,7 +307,7 @@ impl Units {
         let units: Vec<Arc<UnitLease>> = self
             .live_units()
             .into_iter()
-            .filter(|unit| unit.balanced)
+            .filter(|unit| unit.balanced && !unit.declined())
             .collect();
         let held: Vec<(Arc<UnitLease>, String)> = units
             .iter()
@@ -435,6 +439,8 @@ pub(super) struct UnitLease {
     expected: BTreeSet<String>,
     /// Counted when spreading units over instances.
     balanced: bool,
+    /// Whether the unit is a shared consumer's, which holds several datasets.
+    shared: bool,
     /// For a partition's unit, whether the partition is assigned to this
     /// instance: it holds the lease only then, and takes it over at once
     /// rather than when it lapses. `None` for every other unit.
@@ -647,7 +653,7 @@ impl UnitLease {
     /// How the member log at `prefix` opens: as the writer when this process
     /// holds the unit, at a generation above its head's.
     pub(super) async fn open_as(&self, prefix: &Path) -> CatalogResult<OpenAs> {
-        if self.units.upgrade().is_none_or(|units| units.closing()) {
+        if self.units.upgrade().is_none_or(|units| units.closing()) || self.declined() {
             return Ok(OpenAs::Replica);
         }
         let mut held = self.held.lock().await;
@@ -819,6 +825,9 @@ impl UnitLease {
     /// once all members are written at the generation this process holds:
     /// a consumer is never started for some of its datasets only.
     fn open_writes(&self, valid_until: Option<Instant>) {
+        if self.declined() {
+            return;
+        }
         for member in self.members() {
             if let Some(until) = valid_until {
                 member.data_writes.hold_until(until);
@@ -863,7 +872,7 @@ impl UnitLease {
     /// One renewal: see [`Self::keep_while_open`].
     pub(super) async fn keep(self: &Arc<Self>) {
         let mut held = self.held.lock().await;
-        if self.units.upgrade().is_none_or(|units| units.closing()) {
+        if self.units.upgrade().is_none_or(|units| units.closing()) || self.declined() {
             return;
         }
         let was_holder = held.generation != 0;
@@ -878,6 +887,14 @@ impl UnitLease {
                 return;
             }
         };
+        // Declined while the request was in flight: hand back what it acquired
+        // rather than become the writer of a copy this instance does not serve.
+        if self.declined() {
+            if matches!(found, Found::Holder { .. }) {
+                self.decline_held(&mut held).await;
+            }
+            return;
+        }
         match found {
             Found::Standby { holder } => {
                 // A partition another instance took over was assigned to it
@@ -1025,6 +1042,65 @@ impl UnitLease {
     /// renews it nor drops what it accepted without committing it.
     async fn hand_over_as(&self, to: Option<&str>, unassign: bool) {
         let mut held = self.held.lock().await;
+        self.hand_over_held(&mut held, to, unassign).await;
+    }
+
+    /// Whether a member's copy was refused this instance
+    /// ([`Domain::decline_lease`]): it then writes no member of the unit.
+    fn declined(&self) -> bool {
+        self.members().iter().any(|member| member.declined())
+    }
+
+    /// Stop writing the unit, because a member declined its lease, and hand
+    /// the lease back if this process holds it. A renewal in flight hands back
+    /// what it acquires itself ([`Self::keep`]), so this waits for none.
+    pub(super) async fn decline(self: &Arc<Self>) {
+        self.close_writes();
+        if self.shared {
+            tracing::warn!(
+                "{} is not written by this instance while one of its datasets is refused its copy, so none of its datasets ingests here; the instance whose Spicepod matches every copy writes them",
+                self.subject()
+            );
+        }
+        // A handoff this instance asked for would hand it a lease it no longer
+        // takes, and every other instance would wait for that lease to lapse.
+        let requested = self.units.upgrade().and_then(|units| {
+            let mut requested = units.requested.lock();
+            (requested.as_ref() == Some(&self.request))
+                .then(|| requested.take())
+                .flatten()
+        });
+        if let Some(request) = requested
+            && let Err(error) = self.store.delete(&request).await
+        {
+            tracing::debug!("Failed to withdraw handoff request {request}: {error}");
+        }
+        if let Ok(mut held) = self.held.try_lock() {
+            self.decline_held(&mut held).await;
+            return;
+        }
+        // Whatever holds the lease state now may have opened writes before
+        // the decline was set: close them, and hand back, once it is done.
+        let unit = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut held = unit.held.lock().await;
+            if unit.declined() {
+                unit.decline_held(&mut held).await;
+            }
+        });
+    }
+
+    /// Hand back the unit's lease and every member this process writes,
+    /// whatever generation the lease state is at.
+    async fn decline_held(&self, held: &mut Held) {
+        self.hand_over_held(held, None, false).await;
+        for member in self.members() {
+            member.hand_over(None).await;
+        }
+    }
+
+    /// [`Self::hand_over_as`], with the lease state already locked.
+    async fn hand_over_held(&self, held: &mut Held, to: Option<&str>, unassign: bool) {
         if unassign && let Some(assigned) = &self.assigned {
             assigned.store(false, Ordering::Release);
         }
