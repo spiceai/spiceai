@@ -1,5 +1,5 @@
 name: cluster-not-in-subquery
-duration: 11s
+duration: 18s
 description: >
   On a cluster, `NOT IN (subquery)` over nullable columns runs as a
   distributed `/v1/queries` job without a null-aware anti join. Ballista runs
@@ -8,7 +8,9 @@ description: >
   SF100. The distributed plan holds a plain anti join instead, and every answer
   matches DuckDB's and Flight's: a NULL among the subquery's values selects no
   row, an empty subquery selects every row with NULL probes included, and
-  otherwise a NULL probe is not selected.
+  otherwise a NULL probe is not selected. The plain anti join reads the
+  subquery twice, so a subquery whose rows can differ between reads (a
+  volatile expression or a LIMIT) keeps the null-aware join.
 
 sources:
   lake: { kind: files }
@@ -68,6 +70,12 @@ steps:
   - query: SELECT count(*) AS n FROM probes WHERE k NOT IN (SELECT v FROM vals)
   # An empty subquery: every row is selected, NULL probes included.
   - query: SELECT count(*) AS n, sum(id) AS s FROM probes WHERE k NOT IN (SELECT v FROM vals WHERE v < 0)
+  # Two NOT IN predicates in one filter, and a NOT IN over the probe table itself.
+  - query: SELECT count(*) AS n, sum(id) AS s FROM probes WHERE k NOT IN (SELECT v FROM vals WHERE tag = 'x' AND v IS NOT NULL) AND id NOT IN (SELECT v FROM vals WHERE v IS NOT NULL)
+  - query: SELECT count(*) AS n, sum(id) AS s FROM probes WHERE k NOT IN (SELECT k FROM probes WHERE id <= 100 AND k IS NOT NULL)
+  # A subquery that keeps only some of its rows keeps the null-aware join and answers the same.
+  - query: SELECT count(*) AS n, sum(id) AS s FROM probes WHERE k NOT IN (SELECT v FROM vals ORDER BY v NULLS LAST LIMIT 50)
+  - query: SELECT count(*) AS n FROM probes WHERE k NOT IN (SELECT v FROM vals ORDER BY v NULLS FIRST LIMIT 50)
   # The TPC-H q16 shape: a grouped distinct count over the rows the predicate keeps.
   - query: |
       SELECT grp, count(DISTINCT k) AS keys, count(*) AS n
@@ -83,8 +91,43 @@ steps:
   - http: { method: GET, path: '/v1/queries/${captured.explain}' }
     expect:
       status: 200
-      body-matches: [distributed_plan, LeftAnti]
+      body-matches: [distributed_plan, LeftAnti, __ballista_not_in]
       body-lacks: [null_aware]
+      json:
+        - { pointer: /status, equals: SUCCEEDED }
+    eventually: 60s
+
+  # A subquery whose rows can differ between reads is not read twice: it keeps the null-aware join.
+  - http: { method: POST, path: /v1/queries, headers: { content-type: application/json }, body: '{"sql": "EXPLAIN SELECT count(*) AS n FROM probes WHERE k NOT IN (SELECT v FROM vals WHERE random() < 0.5)"}' }
+    expect: { status: 202 }
+    capture: { volatile: /query_id }
+  - http: { method: GET, path: '/v1/queries/${captured.volatile}' }
+    expect:
+      status: 200
+      body-matches: [distributed_plan, null_aware]
+      body-lacks: [__ballista_not_in]
+      json:
+        - { pointer: /status, equals: SUCCEEDED }
+    eventually: 60s
+  - http: { method: POST, path: /v1/queries, headers: { content-type: application/json }, body: '{"sql": "EXPLAIN SELECT count(*) AS n FROM probes WHERE k NOT IN (SELECT v FROM vals ORDER BY v NULLS LAST LIMIT 50)"}' }
+    expect: { status: 202 }
+    capture: { limited: /query_id }
+  - http: { method: GET, path: '/v1/queries/${captured.limited}' }
+    expect:
+      status: 200
+      body-matches: [distributed_plan, null_aware]
+      body-lacks: [__ballista_not_in]
+      json:
+        - { pointer: /status, equals: SUCCEEDED }
+    eventually: 60s
+  - http: { method: POST, path: /v1/queries, headers: { content-type: application/json }, body: '{"sql": "EXPLAIN SELECT count(*) AS n FROM probes WHERE k NOT IN (SELECT first_value(v) FROM vals GROUP BY tag)"}' }
+    expect: { status: 202 }
+    capture: { order_dependent: /query_id }
+  - http: { method: GET, path: '/v1/queries/${captured.order_dependent}' }
+    expect:
+      status: 200
+      body-matches: [distributed_plan, null_aware]
+      body-lacks: [__ballista_not_in]
       json:
         - { pointer: /status, equals: SUCCEEDED }
     eventually: 60s
