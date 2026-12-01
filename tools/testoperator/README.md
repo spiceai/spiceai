@@ -39,10 +39,12 @@ finish (a script that doesn't parse, a source that doesn't start).
 
 ## Object store behind S3 latency (`testoperator object-store`)
 
-`testoperator object-store` starts the `rustfs` store a script's `kind: rustfs` source runs, behind the same `latency:` proxy (`--latency s3-standard` delays GET and HEAD by 10-30 ms and every other method by 40-80 ms; `--latency 20ms` delays every response), creates a bucket (`--bucket`, default `benchmarks`), prints the `S3_ENDPOINT`, `S3_KEY`, `S3_SECRET` and `S3_SESSION_TOKEN` exports a spicepod's `${secrets:S3_*}` read (and writes them to `--env-file`), and serves until Ctrl-C, which removes its containers. It lets a benchmark keep `runtime.state` behind S3 Standard's request latency on one Mac. For example, CH-benCH SF1 on three arms, with a PostgreSQL started as `.github/actions/setup-chbench-postgres` does and `CHBENCH_PG_HOST` pointing at it (an address `spiced` can resolve: on OrbStack, the container's IP rather than its `*.orb.local` name):
+`testoperator object-store` starts the `rustfs` store a script's `kind: rustfs` source runs, behind the same `latency:` proxy (`--latency s3-standard` delays GET and HEAD by 10-30 ms and every other method by 40-80 ms; `--latency 20ms` delays every response), creates a bucket (`--bucket`, default `benchmarks`), prints the `S3_ENDPOINT`, `S3_KEY`, `S3_SECRET` and `S3_SESSION_TOKEN` exports a spicepod's `${secrets:S3_*}` read (and writes them to `--env-file` once the bucket is ready), and serves until Ctrl-C, which removes its containers. It lets a benchmark keep `runtime.state` behind S3 Standard's request latency on one Mac. For example, CH-benCH SF1 on three arms, with a PostgreSQL started as `.github/actions/setup-chbench-postgres` does and `CHBENCH_PG_HOST` pointing at it (an address `spiced` can resolve: on OrbStack, the container's IP rather than its `*.orb.local` name):
 
 ```bash
+rm -f /tmp/s3.env  # so the wait below can't pick up an earlier store's endpoint
 testoperator object-store --latency s3-standard --env-file /tmp/s3.env &  # the S3 arm's store
+store=$!; until [ -s /tmp/s3.env ]; do kill -0 $store || break; sleep 1; done  # written once the bucket is ready
 htap() { testoperator run htap -s spiced -p "test/spicepods/chbench/accelerated/$1.yaml" \
   --source-type postgres --query-set chbench --scale-factor 1 --rate 9250 --duration 600 \
   --ready-wait 600 --metrics-dump "$1-metrics.json" --summary-out "$1-summary.md"; }

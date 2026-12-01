@@ -57,6 +57,31 @@ fn exports(endpoint: &str, key: &str, secret: &str) -> String {
     )
 }
 
+/// Writes `lines` to a sibling file and renames it into place, so a caller
+/// polling for `path` sees either no file or the whole of it.
+fn publish(path: &std::path::Path, lines: &str) -> Result<()> {
+    publish_with(path, lines, |_| {})
+}
+
+fn publish_with(
+    path: &std::path::Path,
+    lines: &str,
+    before_rename: impl FnOnce(&std::path::Path),
+) -> Result<()> {
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(format!(".{}.tmp", std::process::id()));
+    let tmp = PathBuf::from(tmp);
+    let written = std::fs::write(&tmp, lines).and_then(|()| {
+        before_rename(&tmp);
+        std::fs::rename(&tmp, path)
+    });
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("Failed to publish {}", path.display()));
+    }
+    Ok(())
+}
+
 /// Starts the store, prints how to reach it, and serves until SIGINT or
 /// SIGTERM, which remove its containers.
 ///
@@ -78,8 +103,7 @@ pub async fn serve(args: ObjectStoreArgs) -> Result<()> {
     };
     let lines = exports(&field("endpoint")?, &field("key")?, &field("secret")?);
     if let Some(path) = &args.env_file {
-        std::fs::write(path, &lines)
-            .with_context(|| format!("Failed to write {}", path.display()))?;
+        publish(path, &lines)?;
     }
     print!("{lines}");
     let names: Vec<&str> = store.containers().iter().map(|c| c.name.as_str()).collect();
@@ -126,5 +150,43 @@ mod tests {
             exports("http://127.0.0.1:1", "k", "s"),
             "export S3_ENDPOINT=http://127.0.0.1:1\nexport S3_KEY=k\nexport S3_SECRET=s\nexport S3_SESSION_TOKEN=\n"
         );
+    }
+
+    #[test]
+    fn the_env_file_appears_whole_and_a_failed_publish_leaves_nothing() {
+        let dir = std::env::temp_dir().join(format!("serve-env-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("s3.env");
+        let earlier = "export S3_ENDPOINT=http://earlier\n";
+        std::fs::write(&path, earlier).expect("earlier file");
+        let lines = exports("http://127.0.0.1:1", "k", "s");
+        publish_with(&path, &lines, |tmp| {
+            assert_eq!(
+                std::fs::read_to_string(&path).expect("reads"),
+                earlier,
+                "the env file must not change until the new one is complete"
+            );
+            assert_eq!(std::fs::read_to_string(tmp).expect("reads"), lines);
+        })
+        .expect("publishes");
+        assert_eq!(std::fs::read_to_string(&path).expect("reads"), lines);
+
+        let blocked = dir.join("blocked");
+        std::fs::create_dir_all(blocked.join("child")).expect("a non-empty directory");
+        let err = publish(&blocked, &lines).expect_err("cannot replace a non-empty directory");
+        assert!(err.to_string().contains("Failed to publish"), "{err}");
+        let mut left: Vec<_> = std::fs::read_dir(&dir)
+            .expect("lists")
+            .filter_map(|e| e.ok().map(|e| e.file_name()))
+            .collect();
+        left.sort();
+        assert_eq!(
+            left,
+            vec![
+                std::ffi::OsString::from("blocked"),
+                std::ffi::OsString::from("s3.env")
+            ]
+        );
+        std::fs::remove_dir_all(&dir).expect("cleans up");
     }
 }
