@@ -212,8 +212,9 @@ as changing the script.
 | `mongodb` | MongoDB (`9.0`) single-node replica set, with a database per instance. Connector params include its connection string. |
 | `dynamodb` | LocalStack (`4.9`), with a table-name prefix per instance. Tables are `<namespace>_<table>`, created on first write with a numeric or string HASH key and `NEW_AND_OLD_IMAGES` streams. Connector params include endpoint, region and test credentials. |
 | `rustfs` | An S3-compatible store with conditional writes, with a bucket per instance, managed with the `aws` CLI. `${sources.<name>.params}` holds the `s3_*` parameters. `.bucket`, `.endpoint`, `.key` and `.secret` serve other uses, such as a Cayenne data tier or a state location. `.shared_bucket` is one bucket every instance shares, for two variants that act as replicas over one state location. `latency: 20ms` puts a toxiproxy in front of the store that delays every response by that long; `.endpoint` and `.params` then go through it, while the harness's own requests (`assert-objects`) go to the store directly. `latency: s3-standard` puts an Envoy there instead that delays each request as S3 Standard does: GET and HEAD by 10-30 ms, every other method (PUT, conditional PUT, POST, DELETE) by 40-80 ms. Every delay is inside those ranges, with no tail, so the profile models typical S3 latency, not its worst case. |
-| `files` | A directory per instance (`${sources.<name>.path}`) holding generated Parquet or CSV part files. |
+| `files` | A directory per instance (`${sources.<name>.path}`) holding generated Parquet or CSV part files and literal text fixtures written by `source-exec`. |
 | `iceberg` | An Iceberg REST catalog over rustfs. `source-exec` and oracle queries run through the `duckdb` CLI attached to the catalog, so a script writes Iceberg with plain SQL and checks Spice against DuckDB reading the same tables. |
+| `sqlite` | A SQLite file per instance, seeded with `source-exec` and queried by the independent `sqlite3` CLI (`-json`, SQLite 3.35+). Install `adbc-driver-sqlite` and set `SPICESCRIPT_SQLITE_DRIVER` to its shared library. `.path` is the file and `.params` / `.adbc_params` hold the SQLite ADBC parameters. The oracle encodes values positionally with SQLite `typeof()` and `hex()`, preserving duplicate aliases, embedded NULs and BLOB bytes. |
 | `duckdb` | A DuckDB file per instance, written before `start` or while Spice is stopped. `${sources.<name>.params}` holds `duckdb_open`; `.path` is the file path and `.adbc_params` holds the DuckDB ADBC parameters. CLI and library are one DuckDB release (see **DuckDB releases**). |
 | `ducklake` | A DuckLake lake with its catalog in PostgreSQL, written with the CLI of one DuckDB release (see **DuckDB releases**). `version` is that release; the catalog runs the default PostgreSQL image. |
 | `docker` | Any image: `image`, `ports`, `env` (`${port.N}` is the host port of container port N), `command`, and `ready` (a shell command that succeeds once the container is ready). `source-exec` runs a shell command inside it and `source-query` returns the lines it prints. `host-network: true` lets the container reach `spiced` and the other sources on the host: on Linux it shares the host's network, elsewhere Docker routes to the host, and `${sources.<name>.host_from_container}` is the host's address from inside the container either way. Useful for services such as Debezium Server. |
@@ -815,7 +816,7 @@ top-level `ORDER BY … LIMIT`, with ties at the cutoff allowed and floats withi
   first: each retries until then, and one reached after it gets one attempt.
 - **Empty answers.** `expect-empty: true` is required for an empty answer.
 - **Errors.** `expect-error: true` or `"<text>"` expects a rejection.
-- **Prepared statements.** `parameters: [...]` runs the query as a Flight SQL
+- **Prepared statements.** `parameters: [...]` (including `{binary: "00ff"}` for bytes in hexadecimal) runs the query as a Flight SQL
   prepared statement; `flight-session: <name>` keeps a Flight SQL session.
 
 Defaults (`defaults:`):
@@ -871,6 +872,25 @@ that matches nothing fails instead of passing vacuously. `count: N`, `'>=N'` or
 `count: '>=1'` is "some row", `count: 0` is "no row". Like the other
 expectations, `json` retries under `eventually` and `consistently`.
 
+### Structural plan checks
+
+A `query` or `corpus` step can require every source to read Cayenne or the
+whole query to federate. These checks examine every operator and source leaf,
+rejecting an unexpected local operator or a source outside the acceleration:
+
+```yaml
+- corpus: corpus/queries.sql
+  sent:
+    - { place: [federated], evaluation: federated, fragment: '', sent: true }
+    - { place: [accelerated], evaluation: cayenne, fragment: '', sent: true }
+```
+
+`evaluation: federated` permits only remote scans and transparent wrappers.
+Its `fragment`, when nonempty, names the one expression permitted to remain
+local; it must appear locally and never in remote SQL. `evaluation: cayenne`
+requires every leaf to be under `CayenneAccelerationExec`, or a constant
+`PlaceholderRowExec` / `EmptyExec` derived from statistics.
+
 ### Corpora
 
 A `corpus: <file.sql>` step runs each statement in the file (relative to the
@@ -886,6 +906,21 @@ statement apply to it:
 
 Corpora for literal matrices are generated by Python scripts beside them
 (`corpus/postgres_literals.py` and others); regenerate after editing the script.
+
+### Literal files
+
+For a `files` source, `source-exec` takes a YAML mapping of relative file paths
+(to stay inside that instance's directory) to text contents. It creates parent
+directories and replaces the named files. This supports JSON arrays, JSONL,
+single objects, SODA documents and text fixtures without encoding them through
+Spice's own readers. For example:
+
+```yaml
+- source-exec:
+    src: |
+      people.json: |
+        [{"id":1,"name":"alice"},{"id":2,"name":null}]
+```
 
 ### Generated tables
 

@@ -79,6 +79,7 @@ mod checks;
 mod cluster;
 mod generators;
 mod load;
+mod plan;
 mod query;
 mod steps;
 mod timing;

@@ -1083,12 +1083,22 @@ pub struct QueryStep {
     pub session: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanEvaluation {
+    Federated,
+    Cayenne,
+}
+
 /// At a place (variant and matrix conditions), what the query's plan, or the
 /// SQL it sends to its source, must contain: a fragment (`sends`, `plan-has`),
 /// no such fragment (`keeps`, `plan-lacks`), or the fragment exactly `count`
 /// times (`plan-count`).
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
 pub struct SentCheck {
+    /// A structural requirement on every operator / source of the physical plan.
+    #[serde(default)]
+    pub evaluation: Option<PlanEvaluation>,
     pub place: Vec<String>,
     pub fragment: String,
     /// Whether the fragment must appear (`count` takes precedence).
@@ -1731,6 +1741,7 @@ fn corpus_statements(text: &str, path: &Path) -> Result<Vec<Map<String, Value>>>
                     (None, fragment)
                 };
                 let check = SentCheck {
+                    evaluation: None,
                     place: place
                         .split('&')
                         .map(|c| c.trim().to_string())

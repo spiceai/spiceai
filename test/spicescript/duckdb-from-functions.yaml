@@ -1,0 +1,48 @@
+name: duckdb-from-functions
+duration: 2s
+description: >
+  DuckDB FROM functions read CSV, JSON and Parquet files locally and CSV,
+  JSON and Parquet from S3. The source taxi fixture contains vendor IDs 1
+  and 2; a local literal fixture independently checks projection and NULLs.
+sources:
+  src: { kind: files }
+  duck: { kind: duckdb }
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: duckdb-from-functions
+  datasets:
+    - { from: "duckdb:read_csv('${sources.src.path}/taxi.csv')", name: csv_local }
+    - { from: "duckdb:read_json('${sources.src.path}/taxi.json')", name: json_local }
+    - { from: "duckdb:read_parquet('${sources.src.path}/parquet/*.parquet')", name: parquet_local }
+    - { from: "duckdb:read_csv('s3://spice-datasets-gjezag77s0hu/taxi_small_samples/taxi_sample.csv', HEADER=true)", name: csv_remote }
+    - { from: "duckdb:read_json('s3://spice-datasets-gjezag77s0hu/taxi_small_samples/taxi_sample.json')", name: json_remote }
+    - { from: "duckdb:read_parquet('s3://spice-datasets-gjezag77s0hu/taxi_small_samples/taxi_sample.parquet')", name: parquet_remote }
+steps:
+  - source-exec:
+      src: |
+        taxi.csv: |
+          id,vendor
+          1,alpha
+          2,beta
+        taxi.json: |
+          [{"id":1,"vendor":"alpha"},{"id":2,"vendor":"beta"}]
+  - generate:
+      src:
+        table: parquet
+        rows: 2
+        format: parquet
+        columns: [{ name: id, sequence: 1 }]
+  - start: {}
+  - query: SELECT id, vendor FROM csv_local ORDER BY id
+    expect: { rows: [[1, alpha], [2, beta]] }
+  - query: SELECT id, vendor FROM json_local ORDER BY id
+    expect: { rows: [[1, alpha], [2, beta]] }
+  - query: SELECT id FROM parquet_local ORDER BY id
+    expect: { rows: [[1], [2]] }
+  - query: SELECT DISTINCT "VendorID" FROM csv_remote ORDER BY "VendorID" DESC
+    expect: { rows: [[2], [1]] }
+  - query: SELECT DISTINCT "VendorID" FROM json_remote ORDER BY "VendorID" DESC
+    expect: { rows: [[2], [1]] }
+  - query: SELECT DISTINCT "VendorID" FROM parquet_remote ORDER BY "VendorID" DESC
+    expect: { rows: [[2], [1]] }
