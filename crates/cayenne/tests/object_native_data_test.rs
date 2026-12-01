@@ -1395,24 +1395,33 @@ async fn a_small_write_outside_the_location_uploads_data_files_in_multipart() {
         (1000, expected_sum(1, 1000))
     );
 
-    let mut data_writes: Vec<(Op, String)> = faults.log()[before..]
-        .iter()
-        .filter(|request| request.path.as_ref().ends_with(".vortex"))
-        .filter(|request| {
-            matches!(
-                request.op,
-                Op::Put | Op::MultipartBegin | Op::MultipartComplete
-            )
-        })
-        .map(|request| (request.op, request.path.to_string()))
+    let mut stored: Vec<String> = counting
+        .inner
+        .list(Some(&Path::from(data_prefix.as_str())))
+        .map_ok(|meta| meta.location.to_string())
+        .try_collect::<Vec<_>>()
+        .await
+        .expect("list the data files")
+        .into_iter()
+        .filter(|path| path.ends_with(".vortex"))
         .collect();
-    assert_ne!(data_writes, Vec::new(), "the write uploaded data files");
-    data_writes.retain(|(op, _)| *op != Op::MultipartBegin);
-    assert!(
-        data_writes
-            .iter()
-            .all(|(op, path)| *op == Op::MultipartComplete && path.starts_with(&data_prefix)),
-        "each data file completed a multipart upload under {data_prefix}: {data_writes:?}"
+    assert_ne!(stored, Vec::<String>::new(), "the write stored data files");
+    let mut completed: Vec<String> = Vec::new();
+    for request in &faults.log()[before..] {
+        let path = request.path.as_ref();
+        if !path.ends_with(".vortex") {
+            continue;
+        }
+        assert_ne!(request.op, Op::Put, "a data file is not one PUT: {path}");
+        if request.op == Op::MultipartComplete {
+            completed.push(path.to_string());
+        }
+    }
+    completed.sort();
+    stored.sort();
+    assert_eq!(
+        completed, stored,
+        "every stored data file completed a multipart upload"
     );
 }
 
