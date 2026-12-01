@@ -80,6 +80,11 @@ impl KafkaCheckpointStore for SqliteKafkaCheckpointStore {
         &self,
         checkpoint: &KafkaCheckpoint,
     ) -> Result<Option<KafkaCheckpoint>, CheckpointError> {
+        if !checkpoint.offsets.is_empty() {
+            return Err(CheckpointError::Store {
+                source: "a recorded Kafka checkpoint starts with no offsets".into(),
+            });
+        }
         if let Some(stored) = self.get().await? {
             return Ok(Some(stored));
         }

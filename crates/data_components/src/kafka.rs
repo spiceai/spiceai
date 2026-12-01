@@ -735,10 +735,10 @@ impl KafkaConsumer {
         )
     }
 
-    /// Construct a consumer that reads a topic from its beginning in a consumer group
-    /// of its own, for sampling messages (to infer a schema) without joining the group
-    /// the dataset reads with. Dropping it leaves its group, which has no committed
-    /// offsets and so no lasting state.
+    /// Construct a consumer that samples a topic's messages (to infer a schema) without
+    /// joining any consumer group, as [`KafkaConsumer::fetch_latest_message`] does: it
+    /// is given its partitions by [`KafkaConsumer::assign_from_beginning`] rather than
+    /// by subscribing, so it needs no permission on a group, and it commits nothing.
     pub fn create_for_sampling(dataset: &str, kafka_config: &KafkaConfig) -> Result<Self> {
         Self::create(
             dataset,
@@ -747,6 +747,62 @@ impl KafkaConsumer {
             StartOffsets::Stored(HashMap::new()),
             true,
         )
+    }
+
+    /// Assign every partition of `topic` to `consumer`, each from its beginning,
+    /// without joining a consumer group. For a consumer made by
+    /// [`KafkaConsumer::create_for_sampling`].
+    ///
+    /// # Errors
+    /// Returns an error if the topic's partitions cannot be listed within `timeout`, or
+    /// the assignment fails.
+    pub async fn assign_from_beginning(
+        consumer: &Arc<Self>,
+        topic: &str,
+        timeout: Duration,
+    ) -> Result<()> {
+        // `fetch_metadata` is a synchronous librdkafka call that blocks for up to
+        // `timeout`, so it runs on the blocking pool.
+        let partitions = {
+            let consumer = Arc::clone(consumer);
+            let topic = topic.to_string();
+            tokio::task::spawn_blocking(move || -> Result<Vec<i32>> {
+                let metadata = consumer
+                    .consumer
+                    .fetch_metadata(Some(&topic), timeout)
+                    .context(UnableToRestartTopicSnafu {
+                        message: "Failed to fetch topic metadata".to_string(),
+                    })?;
+                let topic_metadata = metadata
+                    .topics()
+                    .iter()
+                    .find(|t| t.name() == topic)
+                    .context(MetadataTopicNotFoundSnafu {
+                        topic: topic.clone(),
+                    })?;
+                Ok(topic_metadata
+                    .partitions()
+                    .iter()
+                    .map(MetadataPartition::id)
+                    .collect())
+            })
+            .await
+            .context(TaskJoinSnafu)??
+        };
+        let mut assignment = TopicPartitionList::new();
+        for partition in partitions {
+            assignment
+                .add_partition_offset(topic, partition, Offset::Beginning)
+                .context(UnableToRestartTopicSnafu {
+                    message: format!("Failed to configure partition {partition}"),
+                })?;
+        }
+        consumer
+            .consumer
+            .assign(&assignment)
+            .context(UnableToSubscribeToTopicSnafu { topic })?;
+        let _ = consumer.topic.set(topic.to_string());
+        Ok(())
     }
 
     #[must_use]

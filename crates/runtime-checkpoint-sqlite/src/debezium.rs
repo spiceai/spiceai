@@ -65,6 +65,11 @@ impl DebeziumCheckpointStore for SqliteDebeziumCheckpointStore {
         &self,
         checkpoint: &DebeziumCheckpoint,
     ) -> Result<Option<DebeziumCheckpoint>, CheckpointError> {
+        if !checkpoint.offsets.is_empty() {
+            return Err(CheckpointError::Store {
+                source: "a recorded Debezium checkpoint starts with no offsets".into(),
+            });
+        }
         if let Some(stored) = self.get().await? {
             return Ok(Some(stored));
         }

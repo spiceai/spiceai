@@ -332,7 +332,10 @@ steps:
     eventually: 120s
     only: b
     when: { src: postgres }
-  - query: SELECT batch, count(DISTINCT id) AS ids, sum(DISTINCT id) AS id_total FROM events GROUP BY batch ORDER BY batch
+  # Each batch inserts the contiguous ids lo..hi with v = id, so a distinct
+  # count of hi - lo + 1 and no row with another value fix its exact rows:
+  # a missing id, a stray one or a stale value fails here, never waived.
+  - query: SELECT batch, count(DISTINCT id) AS ids, min(id) AS lo, max(id) AS hi, sum(CASE WHEN v = id THEN 0 ELSE 1 END) AS wrong FROM events GROUP BY batch ORDER BY batch
     eventually: 180s
     only: a
     when: { src: postgres }
@@ -565,9 +568,10 @@ steps:
   # its own transaction; B takes over from the offsets in the location.
   # Expected to fail at times (recordings/expected-failures.json, may-pass): in
   # 1 of 7 runs B, writing within seconds of taking over, kept two rows for
-  # some keys of this primary-keyed dataset. Only that shape is waived: the key
-  # set is checked first and never waived, so a waived row-count mismatch can
-  # only be extra copies of keys the source has.
+  # some keys of this primary-keyed dataset. Only that shape is waived: the
+  # exact distinct (id, v) rows are checked first and never waived, so a waived
+  # row-count mismatch can only be extra copies of rows the source has, never
+  # a missing key or a stale value.
   - source-exec:
       src: |
         DO $$ BEGIN FOR i IN 1..300 LOOP
@@ -590,7 +594,7 @@ steps:
     eventually: 120s
     only: b
     when: { src: debezium }
-  - query: SELECT count(DISTINCT id) AS ids, sum(DISTINCT id) AS id_total FROM events
+  - query: SELECT DISTINCT id, v FROM events ORDER BY id
     eventually: 180s
     only: b
     when: { src: debezium }
@@ -609,7 +613,7 @@ steps:
         DELETE FROM events WHERE id % 23 = 0;
     only: b
     when: { src: debezium }
-  - query: SELECT count(DISTINCT id) AS ids, sum(DISTINCT id) AS id_total FROM events
+  - query: SELECT DISTINCT id, v FROM events ORDER BY id
     eventually: 120s
     only: b
     when: { src: debezium }
@@ -617,7 +621,7 @@ steps:
     eventually: 120s
     only: b
     when: { src: debezium }
-  - query: SELECT count(DISTINCT id) AS ids, sum(DISTINCT id) AS id_total FROM events
+  - query: SELECT DISTINCT id, v FROM events ORDER BY id
     eventually: 120s
     only: a
     when: { src: debezium }
