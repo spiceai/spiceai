@@ -6034,11 +6034,17 @@ impl DataFusion {
             .await?;
 
         // Engine DDL committed; persist the canonical schema (preserving the stored
-        // refresh_sql) so restarts classify against the evolved schema.
-        let refresh_sql = checkpoint.get_refresh_sql().await.ok().flatten();
-        checkpoint
-            .checkpoint(&plan.evolved_schema, refresh_sql.as_deref())
-            .await?;
+        // refresh_sql) so restarts classify against the evolved schema. An acceleration
+        // no refresh has loaded (a `sink`) records the schema alone, so the evolution
+        // does not turn its record into a load.
+        if checkpoint.exists().await {
+            let refresh_sql = checkpoint.get_refresh_sql().await.ok().flatten();
+            checkpoint
+                .checkpoint(&plan.evolved_schema, refresh_sql.as_deref())
+                .await?;
+        } else {
+            checkpoint.record_schema(&plan.evolved_schema).await?;
+        }
         Ok(())
     }
 

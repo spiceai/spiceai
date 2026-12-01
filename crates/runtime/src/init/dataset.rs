@@ -1054,6 +1054,13 @@ impl Runtime {
                         // attempt held. Keep an owned reinitialization intent, so the
                         // next attempt initializes again rather than loading with the
                         // revoked bootstrap.
+                        // A store that refuses the request now, as one whose credentials
+                        // changed while it was unreachable, does not accept it on a retry.
+                        if matches!(err, Error::AcceleratorInitializationFailed { .. })
+                            && runtime_acceleration::is_refused_object_store_request(&err)
+                        {
+                            return Err(RetryError::permanent(err));
+                        }
                         if !bootstrap.needs_reinitialization() {
                             *bootstrap = self.df.awaiting_accelerator_reinitialization(&ds.name);
                         }
@@ -2918,13 +2925,31 @@ impl Runtime {
             let bootstrap_status = match init_results.get(&ds.name) {
                 Some(Ok(status)) => status.clone(),
                 // Error already logged in initialize_datasets_accelerators. A dataset
-                // the change adds retries its initialization in its load task, as at
-                // startup.
-                Some(Err(err)) if !existing_datasets.iter().any(|d| d.name == ds.name) => {
-                    match self.retried_initialization(ds, err) {
-                        Some(bootstrap) => bootstrap,
-                        None => continue,
+                // the change adds, or one whose load was still running, retries its
+                // initialization in its load task, as at startup.
+                Some(Err(err))
+                    if !existing_datasets.iter().any(|d| d.name == ds.name)
+                        || still_loading.contains(&ds.name) =>
+                {
+                    if !retries_initialization(err) {
+                        continue;
                     }
+                    // The superseded load may have registered the table. Unload it
+                    // before taking the reinitialization intent: unloading takes the
+                    // dataset's generation, which would revoke an intent taken first.
+                    if still_loading.contains(&ds.name)
+                        && !Arc::clone(&self)
+                            .remove_dataset_with_bootstrap(
+                                ds.name.clone(),
+                                ds.acceleration.as_ref(),
+                                CacheInvalidation::Reload,
+                                &BootstrapStatus::None.into(),
+                            )
+                            .await
+                    {
+                        continue;
+                    }
+                    self.df.awaiting_accelerator_reinitialization(&ds.name)
                 }
                 Some(Err(_)) => continue,
                 None => {
@@ -3037,7 +3062,9 @@ impl Runtime {
             // waiting for its own: the superseded wait never registered anything, so
             // the table is still the one that was serving before either change.
             let pending = bootstrap_status.is_pending();
-            let serving = if still_loading.contains(&ds.name) && !pending {
+            // A retried initialization unloaded its superseded load above.
+            let retrying = bootstrap_status.needs_reinitialization();
+            let serving = if still_loading.contains(&ds.name) && !pending && !retrying {
                 // A superseded attempt can be dropped after it registered the table
                 // and before its load completed. Pending construction also owns
                 // storage without a catalog entry.

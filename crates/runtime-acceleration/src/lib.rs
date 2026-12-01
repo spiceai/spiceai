@@ -58,6 +58,26 @@ pub fn is_transient_object_store_failure(error: &(dyn std::error::Error + 'stati
         })
 }
 
+/// Whether `error`, or an error that caused it, is an object store refusing a request
+/// that no retry changes: the credentials, the permissions, the configuration, or the
+/// path. A missing, existing, or conflicting object is not one.
+#[must_use]
+pub fn is_refused_object_store_request(error: &(dyn std::error::Error + 'static)) -> bool {
+    std::iter::successors(Some(error), |error| error.source())
+        .find_map(|error| error.downcast_ref::<object_store::Error>())
+        .is_some_and(|error| {
+            matches!(
+                error,
+                object_store::Error::PermissionDenied { .. }
+                    | object_store::Error::Unauthenticated { .. }
+                    | object_store::Error::UnknownConfigurationKey { .. }
+                    | object_store::Error::InvalidPath { .. }
+                    | object_store::Error::NotSupported { .. }
+                    | object_store::Error::NotImplemented { .. }
+            )
+        })
+}
+
 #[derive(Debug, Snafu)]
 pub enum Error {
     #[snafu(display(

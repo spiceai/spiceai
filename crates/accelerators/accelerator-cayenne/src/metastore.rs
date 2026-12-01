@@ -583,8 +583,7 @@ impl CayenneAccelerator {
         let secrets = source.secrets();
         let catalog = cell
             .get_or_try_init(move || async move {
-                // One client for the location; the logs' requests and the data files'
-                // are measured apart.
+                // One client for the location.
                 let (store, prefix) = runtime_state_location::build_unmetered_object_store(
                     Arc::clone(&secrets),
                     tokio::runtime::Handle::current(),
@@ -597,10 +596,23 @@ impl CayenneAccelerator {
                 let prefix = object_store::path::Path::parse(&prefix)
                     .boxed()
                     .context(AccelerationInitializationFailedSnafu)?;
-                let data_store = runtime_state_location::metrics::metered(
-                    Arc::clone(&store),
-                    runtime_state_location::StateFeature::CayenneData,
-                );
+                // The location's requests are measured, the logs' apart from the data
+                // files'. This instance's own catalog is not `runtime.state.location`,
+                // whose request metrics would otherwise count its local requests.
+                let (log_store, data_store) = if instance_local {
+                    (Arc::clone(&store), store)
+                } else {
+                    (
+                        runtime_state_location::metrics::metered(
+                            Arc::clone(&store),
+                            runtime_state_location::StateFeature::CayenneMetastore,
+                        ),
+                        runtime_state_location::metrics::metered(
+                            store,
+                            runtime_state_location::StateFeature::CayenneData,
+                        ),
+                    )
+                };
                 // Instances on one location share its accelerations: a writer
                 // lease on each dataset decides which instance writes it, and
                 // the others serve it as replicas until it lapses. This
@@ -617,10 +629,7 @@ impl CayenneAccelerator {
                     ..cayenne::metastore::object_native::NativeCatalogConfig::default()
                 };
                 let native = cayenne::metastore::object_native::ObjectNativeCatalog::open_or_create_at_with_config(
-                        runtime_state_location::metrics::metered(
-                            store,
-                            runtime_state_location::StateFeature::CayenneMetastore,
-                        ),
+                        log_store,
                         prefix.join("v1").join("catalog"),
                         &format!("{}/cayenne/v1", location.location.trim_end_matches('/')),
                         config,

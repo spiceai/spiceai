@@ -1389,9 +1389,9 @@ impl Refresher {
         // (whose interval checkpoints without refreshing) nor was restored from one
         // (whose checkpoint is the snapshot's); for those, the last refresh is
         // reported once one completes.
-        let refreshes = !matches!(acceleration_refresh_mode, AccelerationRefreshMode::Disabled);
-        if refreshes
-            && self.snapshot_config.is_none()
+        // A schema recorded for an acceleration no refresh loads carries no refresh time,
+        // so it reports none.
+        if self.snapshot_config.is_none()
             && !self.bootstrap_status.is_bootstrapped()
             && let Some(checkpointer) = &self.checkpointer
             && let Ok(Some(last_refresh)) = checkpointer.last_checkpoint_time().await

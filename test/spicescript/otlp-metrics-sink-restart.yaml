@@ -27,6 +27,7 @@ spicepod:
     - from: sink
       name: requests
       access: read_write
+      on_schema_change: append_new_columns
       acceleration: { enabled: true, engine: cayenne, mode: file }
 
 defaults:
@@ -43,9 +44,19 @@ steps:
       headers: { content-type: application/json }
       body: '{"resourceMetrics":[{"resource":{"attributes":[]},"scopeMetrics":[{"scope":{},"metrics":[{"name":"requests","gauge":{"dataPoints":[{"timeUnixNano":"1700000000000000000","asDouble":1.5,"attributes":[{"key":"region","value":{"stringValue":"us"}}]},{"timeUnixNano":"1700000001000000000","asDouble":2.5,"attributes":[{"key":"region","value":{"stringValue":"eu"}}]}]}}]}]}]}'
     expect: { status: 200 }
+  # A new dimension widens the acceleration; the recorded schema follows it and
+  # stays a schema, not a load.
+  - http:
+      path: /v1/metrics
+      method: POST
+      headers: { content-type: application/json }
+      body: '{"resourceMetrics":[{"resource":{"attributes":[]},"scopeMetrics":[{"scope":{},"metrics":[{"name":"requests","gauge":{"dataPoints":[{"timeUnixNano":"1700000002000000000","asDouble":3.5,"attributes":[{"key":"region","value":{"stringValue":"ap"}},{"key":"tenant","value":{"stringValue":"acme"}}]}]}}]}]}]}'
+    expect: { status: 200 }
   - query: SELECT region, value, time_unix_nano FROM requests ORDER BY time_unix_nano
-    expect: { rows: &points [[us, '1.5', '1700000000000000000'], [eu, '2.5', '1700000001000000000']] }
+    expect: { rows: &points [[us, '1.5', '1700000000000000000'], [eu, '2.5', '1700000001000000000'], [ap, '3.5', '1700000002000000000']] }
     eventually: 10s
+  - query: SELECT region, tenant FROM requests ORDER BY time_unix_nano
+    expect: { rows: [[us, null], [eu, null], [ap, acme]] }
   # No export after the restart: the stored data points are served at once.
   - restart: {}
   - query: SELECT region, value, time_unix_nano FROM requests ORDER BY time_unix_nano
@@ -61,12 +72,14 @@ steps:
     expect: { rows: *points }
     only: sqlite
   # Switched to a source with `refresh_mode: full`, the dataset loads the source:
-  # the schema the sink recorded is not a load. The object-native metastore
-  # refuses a changed `from` on its own, so this runs on SQLite.
+  # the schema the sink recorded, widened above, is not a load. This reopens the
+  # SQLite record, so the flag is disabled again; the object-native metastore
+  # refuses a changed `from` on its own.
   - stop: {}
     only: sqlite
   - start:
       patch:
+        spicepod: { runtime: { params: { cayenne_vnext: disabled } } }
         datasets:
           requests: { from: 'postgres:public.requests', params: '${sources.src.params}', access: read, acceleration: { refresh_mode: full } }
     only: sqlite
