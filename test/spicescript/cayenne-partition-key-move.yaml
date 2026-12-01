@@ -1,11 +1,7 @@
-# Known failing (#15540): in a partitioned Cayenne table with a primary key
-# that does not contain the partition column, a key that moves to another
-# partition keeps its old row too: through an INSERT, and through change
-# capture of a source UPDATE to the partition column. The upsert writes the
-# row into the partition of its new value and tombstones the key there only.
-# A key that changes with its partition is right (its old key is deleted from
-# every partition). On the SQLite metastore and on object-native data, and
-# the copies survive a restart and a kill under change capture.
+# Regression guard for #15540: in a partitioned Cayenne table whose primary
+# key does not contain the partition column, a key that moves to another
+# partition (by INSERT, or by change capture of a source UPDATE) leaves no
+# copy in its old partition, across a restart and a kill.
 name: cayenne-partition-key-move
 duration: 67s
 description: >

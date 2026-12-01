@@ -1,19 +1,9 @@
-# Known failing (group #15540): a SQL UPDATE that changes the partition
-# column of a partitioned Cayenne acceleration rewrites the row's value but
-# leaves it in the partition of its old value, so a query filtering on the
-# new value prunes to the new partition and misses it (wrong rows), while a
-# full scan shows it. With or without a primary key, on the SQLite metastore
-# and on object-native data; an unpartitioned table is right.
 name: cayenne-update-partition-column
 duration: 5s
 description: >
-  A SQL UPDATE through Spice that changes the partition column of rows in a
-  partitioned Cayenne acceleration (`access: read_write`, `write_mode:
-  acceleration`) leaves each row once, in the partition of its new value, as
-  PostgreSQL holds the same rows after the same UPDATE: a scan, a filter on
-  the new value and a filter on the old one all agree with PostgreSQL, with
-  and without a primary key, on the SQLite metastore and on object-native
-  data.
+  Partitioned Cayenne refuses SQL UPDATEs that change partition columns, with
+  or without a primary key and on either metastore. Unpartitioned tables
+  apply the updates. Refused statements leave all rows unchanged.
 
 sources:
   src: { kind: postgres }
@@ -54,6 +44,9 @@ spicepod:
 
 defaults:
   expect: { oracle: src }
+  # Partitioned variants refuse the moves the plain ones apply.
+  compare-variants: false
+  single-node: a cluster scheduler refuses every UPDATE of an acceleration-only dataset, which its executors hold
 
 steps:
   - source-exec:
@@ -67,7 +60,12 @@ steps:
 
   # One row to a partition that exists, then rows to one that does not yet.
   - spice-exec: "UPDATE ev SET region = 'eu' WHERE id = 1"
+    only: [plain, plain-keyless]
+  - spice-exec: "UPDATE ev SET region = 'eu' WHERE id = 1"
+    except: [plain, plain-keyless]
+    expect-error: "cannot run an UPDATE that changes 'region'"
   - source-exec: { src: "UPDATE model SET region = 'eu' WHERE id = 1" }
+    only: [plain, plain-keyless]
   - query: SELECT id, region, v FROM ev
     oracle-sql: SELECT id, region, v FROM model
   - query: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM ev
@@ -77,14 +75,33 @@ steps:
   - query: SELECT id, v FROM ev WHERE region = 'us'
     oracle-sql: SELECT id, v FROM model WHERE region = 'us'
   - spice-exec: "UPDATE ev SET region = 'sa', v = v + 1 WHERE region = 'eu'"
+    only: [plain, plain-keyless]
+  - spice-exec: "UPDATE ev SET region = 'sa', v = v + 1 WHERE region = 'eu'"
+    except: [plain, plain-keyless]
+    expect-error: "cannot run an UPDATE that changes 'region'"
   - source-exec: { src: "UPDATE model SET region = 'sa', v = v + 1 WHERE region = 'eu'" }
+    only: [plain, plain-keyless]
   - query: SELECT id, region, v FROM ev
     oracle-sql: SELECT id, region, v FROM model
   - query: SELECT id, v FROM ev WHERE region = 'sa'
     oracle-sql: SELECT id, v FROM model WHERE region = 'sa'
+    only: [plain, plain-keyless]
+  - query: SELECT id, v FROM ev WHERE region = 'sa'
+    oracle-sql: SELECT id, v FROM model WHERE region = 'sa'
+    except: [plain, plain-keyless]
+    expect-empty: true
   - query: SELECT id, v FROM ev WHERE region = 'eu'
     oracle-sql: SELECT id, v FROM model WHERE region = 'eu'
+    only: [plain, plain-keyless]
     expect-empty: true
+  - query: SELECT id, v FROM ev WHERE region = 'eu'
+    oracle-sql: SELECT id, v FROM model WHERE region = 'eu'
+    except: [plain, plain-keyless]
   - query: SELECT region, count(*) AS n FROM ev GROUP BY region
     oracle-sql: SELECT region, count(*) AS n FROM model GROUP BY region
 
+  # Updating an ordinary column still works on every variant.
+  - spice-exec: "UPDATE ev SET v = v + 1 WHERE id = 5"
+  - source-exec: { src: "UPDATE model SET v = v + 1 WHERE id = 5" }
+  - query: SELECT id, region, v FROM ev
+    oracle-sql: SELECT id, region, v FROM model
