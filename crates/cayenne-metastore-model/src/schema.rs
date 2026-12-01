@@ -66,6 +66,9 @@ pub struct Copy {
     pub writer: Option<usize>,
     /// The writer committed a schema and has written no data under it yet.
     pub unwritten_commit: bool,
+    /// The writer killed first while its committed schema had no data under
+    /// it, until the next write under that schema.
+    pub killed_writer: Option<usize>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -108,8 +111,6 @@ impl Seen {
     const DROPPED_SERVED: u16 = 1 << 1;
     /// The previous Spicepod's instance wrote data under the widened schema.
     const PREVIOUS_WROTE_WIDE: u16 = 1 << 2;
-    /// A writer was killed with a committed schema it had written no data under.
-    const KILLED_AFTER_COMMIT: u16 = 1 << 3;
     /// Another instance then took the copy over and wrote under that schema.
     const TOOK_OVER_AFTER_COMMIT: u16 = 1 << 4;
     /// The recreating writer refused to drop a copy another instance served.
@@ -371,6 +372,7 @@ impl Model for Protocol {
                         folder: 0,
                         writer: Some(i),
                         unwritten_commit: false,
+                        killed_writer: None,
                     });
                     n.instances[i] = Instance {
                         status: Status::Serving,
@@ -454,11 +456,13 @@ impl Model for Protocol {
                 copy.data |= 1 << bound;
                 if bound == 1 {
                     copy.unwritten_commit = false;
+                    // Only the first write under the commit counts: a takeover
+                    // after the killed writer itself wrote under it is not one.
+                    if copy.killed_writer.take().is_some_and(|writer| writer != i) {
+                        n.seen |= Seen::TOOK_OVER_AFTER_COMMIT;
+                    }
                     if i == 1 {
                         n.seen |= Seen::PREVIOUS_WROTE_WIDE;
-                    }
-                    if s.has_seen(Seen::KILLED_AFTER_COMMIT) {
-                        n.seen |= Seen::TOOK_OVER_AFTER_COMMIT;
                     }
                 }
             }
@@ -511,6 +515,7 @@ impl Model for Protocol {
                         folder: folder + 1,
                         writer: Some(i),
                         unwritten_commit: false,
+                        killed_writer: None,
                     });
                     n.instances[i].bound = INCOMPATIBLE;
                     n.instances[i].folder = folder + 1;
@@ -551,7 +556,8 @@ impl Model for Protocol {
                     && copy.writer == Some(i)
                 {
                     if copy.unwritten_commit {
-                        n.seen |= Seen::KILLED_AFTER_COMMIT;
+                        // Keep the first: the writer that committed the schema.
+                        copy.killed_writer.get_or_insert(i);
                     }
                     copy.writer = None;
                 }
@@ -651,6 +657,81 @@ impl Model for Protocol {
             Action::Recreate(i) => format!("instance {i} meets a change it would recreate for"),
             Action::Retry(i) => format!("instance {i} loads the dataset again"),
             Action::Kill(i) => format!("instance {i} is killed"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(model: &Protocol, mut state: State, actions: &[Action]) -> State {
+        for &action in actions {
+            assert!(
+                model.enabled(&state).contains(&action),
+                "{action:?} is enabled in {state:?}"
+            );
+            state = model
+                .step(&state, action)
+                .expect("enabled action changes state");
+        }
+        state
+    }
+
+    #[test]
+    fn takeover_requires_a_different_writer_after_the_kill() {
+        let model = Protocol::new("schema");
+        for writer in [0, 2] {
+            let killed = run(
+                &model,
+                State::default(),
+                &[
+                    Action::Open(writer),
+                    Action::SourceWidens,
+                    Action::CommitSchema(writer),
+                    Action::Kill(writer),
+                ],
+            );
+            // The killed writer restarts and writes: no takeover, then or later.
+            let restarted = run(
+                &model,
+                killed.clone(),
+                &[Action::Open(writer), Action::Write(writer)],
+            );
+            assert!(
+                !restarted.has_seen(Seen::TOOK_OVER_AFTER_COMMIT),
+                "writer {writer} restarting is not another instance taking over"
+            );
+            let later = run(
+                &model,
+                restarted,
+                &[Action::Kill(writer), Action::Open(1), Action::Write(1)],
+            );
+            assert!(
+                !later.has_seen(Seen::TOOK_OVER_AFTER_COMMIT),
+                "after writer {writer} wrote under its commit, a later takeover is not of an unwritten commit"
+            );
+            // Another instance takes over, is killed, and the committer writes.
+            let back = run(
+                &model,
+                killed.clone(),
+                &[
+                    Action::Open(1),
+                    Action::Kill(1),
+                    Action::Open(writer),
+                    Action::Write(writer),
+                ],
+            );
+            assert!(
+                !back.has_seen(Seen::TOOK_OVER_AFTER_COMMIT),
+                "writer {writer} writing its own commit after an intervening writer is not a takeover"
+            );
+            // Another instance takes over and writes first: a takeover.
+            let taken = run(&model, killed, &[Action::Open(1), Action::Write(1)]);
+            assert!(
+                taken.has_seen(Seen::TOOK_OVER_AFTER_COMMIT),
+                "instance 1 writing writer {writer}'s unwritten commit is a takeover"
+            );
         }
     }
 }

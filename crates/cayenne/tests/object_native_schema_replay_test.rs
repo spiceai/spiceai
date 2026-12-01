@@ -974,15 +974,41 @@ async fn replay_all(text: &str, control: Option<&str>) -> Tally {
     tally
 }
 
+/// A replica runs its kept schema-0 plan, without following first, after the
+/// writer widens and writes row 2 (`v` = `3_000_000_002`, outside `Int32`). The
+/// trace runs once per backend and layout and has one `Run`, and the oracle
+/// (a checked `i32::try_from`) expects that run to fail, so every case must
+/// count exactly one cast error: an answer, NULL or wrapped, fails the replay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn object_native_schema_replay_kept_plan_overflow() {
+    let tally = replay_all(
+        r#"{"kind":"witness","run":"schema","actions":["Open(0)","Open(1)","Write(0)","Plan(1)","SourceWidens","CommitSchema(0)","Write(0)","Run(1)"]}"#,
+        None,
+    )
+    .await;
+    let cases = BACKENDS.len() * LAYOUTS.len();
+    assert_eq!(tally.traces, cases);
+    assert_eq!(tally.steps, 8 * cases);
+    assert_eq!(tally.driven.get("Write"), Some(&(2 * cases)));
+    assert_eq!(tally.driven.get("Run"), Some(&cases));
+    assert_eq!(tally.driven.get("Follow"), None);
+    assert_eq!(tally.replans, 0, "the replica kept its Int32 plan");
+    assert_eq!(tally.conformed, cases);
+    assert_eq!(tally.adoptions, cases);
+    assert_eq!(
+        tally.cast_errors, cases,
+        "every kept plan must reject overflow"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn object_native_schema_replay_design() {
     let tally = replay_all(include_str!("traces/schema.jsonl"), None).await;
     // The suite reaches the paths it is here for.
     assert!(tally.adoptions > 0, "a replica took up a wider schema");
     assert!(tally.conformed > 0, "a kept plan ran across a widening");
-    // No trace runs a schema-0 plan over a row whose `v` needs the wider type
-    // (the widening witnesses write before the replica plans), so the cast
-    // error branch of guarantee 2 is checked when met but not reached here.
+    // The fixture traces do not run a schema-0 plan over an out-of-range row.
+    // object_native_schema_replay_kept_plan_overflow covers that schedule.
     assert!(tally.replans > 0, "a kept plan was planned again");
     assert!(tally.driven.contains_key("CommitSchema"));
     assert!(tally.driven.contains_key("TakeLease"));
@@ -995,12 +1021,13 @@ async fn object_native_schema_replay_control_positional() {
         Some("schema-positional"),
     )
     .await;
-    // A replica opens at the stored schema, so the witness's plan is made at
-    // the schema its data was written under and the kept plan never outlives a
-    // change: the breaking step does not arise. The design replay reaches it.
+    // The witness's replica plans before the writer commits the widening and
+    // writes under it, then runs the kept plan: the step the control breaks.
+    // In every replay of the witness the real replica takes up the wider
+    // schema and conforms the scan to the planned one.
     assert_eq!(
-        tally.conformed, 0,
-        "the replica planned at the stored schema"
+        tally.conformed, tally.traces,
+        "the replica's kept plan ran across the widening"
     );
 }
 
@@ -1011,12 +1038,13 @@ async fn object_native_schema_replay_control_no_conform() {
         Some("schema-no-conform"),
     )
     .await;
-    // A replica opens at the stored schema, so the witness's plan is made at
-    // the schema its data was written under and the kept plan never outlives a
-    // change: the breaking step does not arise. The design replay reaches it.
+    // The witness's replica plans before the writer commits the widening and
+    // writes under it, then runs the kept plan: the step the control breaks.
+    // In every replay of the witness the real replica takes up the wider
+    // schema and conforms the scan to the planned one.
     assert_eq!(
-        tally.conformed, 0,
-        "the replica planned at the stored schema"
+        tally.conformed, tally.traces,
+        "the replica's kept plan ran across the widening"
     );
 }
 

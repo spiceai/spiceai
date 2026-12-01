@@ -155,10 +155,12 @@ still be detected by the same full catalog/row comparisons and then reverted.
 | schema-stale-plan.jsonl | schema-stale-plan | control: 1 FAIL + 4 REACHED |
 
 Generated serially from the repository root, starting with absent output files
-(`TRACE_JSON` appends):
+(`TRACE_JSON` appends). One model thread keeps the minimized witnesses the same
+from run to run:
 
 ```sh
 cargo build --release -p cayenne-metastore-model
+export MODEL_THREADS=1
 EXHAUST=1 TRACE_JSON=crates/cayenne/tests/traces/schema.jsonl target/release/cayenne-metastore-model run schema
 EXHAUST=1 WALK=42:30:40 TRACE_JSON=crates/cayenne/tests/traces/schema.jsonl target/release/cayenne-metastore-model run schema
 EXHAUST=1 TRACE_JSON=crates/cayenne/tests/traces/schema-<c>.jsonl target/release/cayenne-metastore-model run schema-<c>

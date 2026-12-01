@@ -629,8 +629,114 @@ impl PublishedLiveRowsDelta {
 
 #[cfg(test)]
 mod post_write_maintenance_tests {
-    use super::{PostWriteMaintenance, RetentionBackoff};
+    use super::{PostWriteMaintenance, QueuedStatistics, RetentionBackoff};
+    use crate::provider::column_stats::ColumnStatsAccumulator;
+    use arrow::array::{ArrayRef, Int32Array, Int64Array, RecordBatch};
+    use arrow_schema::{DataType, Field, Schema};
+    use datafusion_common::{ScalarValue, stats::Precision};
+    use std::sync::Arc;
     use std::time::Duration;
+
+    fn queued_statistics(
+        data_type: &DataType,
+        values: [i32; 2],
+        delta: i64,
+        count: u64,
+    ) -> QueuedStatistics {
+        let schema = Schema::new(vec![Field::new("v", data_type.clone(), false)]);
+        let values: ArrayRef = match data_type {
+            DataType::Int32 => Arc::new(Int32Array::from(values.to_vec())),
+            DataType::Int64 => Arc::new(Int64Array::from(values.map(i64::from).to_vec())),
+            _ => panic!("test supports only Int32 and Int64"),
+        };
+        let batch =
+            RecordBatch::try_new(Arc::new(schema.clone()), vec![values]).expect("statistics batch");
+        let stats = Arc::new(ColumnStatsAccumulator::new(&schema).expect("supported schema"));
+        stats.update(&batch);
+        QueuedStatistics {
+            stats: Some(stats),
+            live_rows_delta: delta,
+            live_rows_delta_count: count,
+        }
+    }
+
+    #[test]
+    fn queued_statistics_merge_equal_schemas_merges_bounds_and_deltas() {
+        let mut queued = queued_statistics(&DataType::Int64, [3, 7], 5, 2);
+        let live = queued.stats.as_ref().expect("statistics").schema().clone();
+        queued.merge(queued_statistics(&DataType::Int64, [-4, 19], -2, 3), &live);
+
+        let stats = queued.stats.as_ref().expect("retained statistics");
+        assert_eq!(stats.schema(), &live);
+        let (blob, rows) = stats
+            .to_file_statistics_blob_with_row_count()
+            .expect("persisted bounds");
+        assert_eq!(rows, 4);
+        let restored = crate::stats::statistics_from_persisted_blob(&blob, &live, rows)
+            .expect("restored statistics");
+        assert_eq!(
+            restored.column_statistics[0].min_value,
+            Precision::Exact(ScalarValue::Int64(Some(-4)))
+        );
+        assert_eq!(
+            restored.column_statistics[0].max_value,
+            Precision::Exact(ScalarValue::Int64(Some(19)))
+        );
+        assert_eq!(queued.live_rows_delta, 3);
+        assert_eq!(queued.live_rows_delta_count, 5);
+    }
+
+    #[test]
+    fn queued_statistics_merge_live_then_stale_retains_stale_schema_and_deltas() {
+        let mut queued = queued_statistics(&DataType::Int64, [3, 7], 5, 2);
+        let live = queued
+            .stats
+            .as_ref()
+            .expect("live statistics")
+            .schema()
+            .clone();
+        let stale = queued_statistics(&DataType::Int32, [-4, 19], -2, 3);
+        let stale_schema = stale
+            .stats
+            .as_ref()
+            .expect("stale statistics")
+            .schema()
+            .clone();
+        queued.merge(stale, &live);
+
+        assert_eq!(
+            queued.stats.as_ref().expect("retained statistics").schema(),
+            &stale_schema
+        );
+        assert_eq!(queued.live_rows_delta, 3);
+        assert_eq!(queued.live_rows_delta_count, 5);
+    }
+
+    #[test]
+    fn queued_statistics_merge_stale_then_live_retains_stale_schema_and_deltas() {
+        let mut queued = queued_statistics(&DataType::Int32, [-4, 19], -2, 3);
+        let stale_schema = queued
+            .stats
+            .as_ref()
+            .expect("stale statistics")
+            .schema()
+            .clone();
+        let incoming = queued_statistics(&DataType::Int64, [3, 7], 5, 2);
+        let live = incoming
+            .stats
+            .as_ref()
+            .expect("live statistics")
+            .schema()
+            .clone();
+        queued.merge(incoming, &live);
+
+        assert_eq!(
+            queued.stats.as_ref().expect("retained statistics").schema(),
+            &stale_schema
+        );
+        assert_eq!(queued.live_rows_delta, 3);
+        assert_eq!(queued.live_rows_delta_count, 5);
+    }
 
     /// The retry spacing doubles per consecutive failure and stops at the cap,
     /// so a pass that can never succeed logs a bounded number of lines.
