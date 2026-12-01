@@ -5,11 +5,20 @@ expression: "normalize_chat_completion_response(response, true)"
 {
   "choices": [
     {
-      "finish_reason": "stop",
+      "finish_reason": "tool_calls",
       "index": 0,
       "message": {
-        "content": "content_val",
-        "role": "assistant"
+        "role": "assistant",
+        "tool_calls": [
+          {
+            "function": {
+              "arguments": "{\"text\":\"\",\"datasets\":\"spice.public.taxi_trips\",\"limit\":\"10000\",\"where\":\"\",\"additional_columns\":[]}",
+              "name": "search"
+            },
+            "id": "call-b6bf68b3-74da-426e-9442-988a56dda576",
+            "type": "function"
+          }
+        ]
       }
     }
   ],
