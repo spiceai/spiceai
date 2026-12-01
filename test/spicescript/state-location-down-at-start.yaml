@@ -1,12 +1,13 @@
 name: state-location-down-at-start
-duration: 47s
+duration: 72s
 description: >
   With `runtime.params.cayenne_vnext` enabled, a Cayenne dataset reads its
   metastore from `runtime.state.location` while its accelerator initializes.
   The location is down while `spiced` starts and back 20 s later: the dataset
   keeps retrying its initialization and loads and serves once the location is
   back, without a restart (#16870). A store outage after the dataset is Ready
-  recovers as soon as the store is back.
+  recovers as soon as the store is back. A Spicepod change made while the
+  dataset still retries its initialization takes effect once the store is back.
 
 sources:
   src: { kind: postgres }
@@ -35,6 +36,8 @@ spicepod:
 
 defaults:
   expect: { oracle: src }
+  # The last steps change the Spicepod while spiced runs.
+  spiced-args: [--pods-watcher-enabled]
 
 steps:
   - source-exec:
@@ -57,4 +60,18 @@ steps:
   - sleep: 20s
   - start-source: lake
   - query: SELECT * FROM items
+    eventually: 180s
+  # Down while spiced starts again, and the dataset changes while it retries:
+  # once the store is back it loads with the change.
+  - kill-spiced: {}
+  - stop-source: lake
+  - start: { wait: false }
+  - sleep: 10s
+  - edit-spicepod:
+      datasets:
+        items: { acceleration: { refresh_sql: 'SELECT * FROM items WHERE id <= 10' } }
+  - sleep: 15s
+  - start-source: lake
+  - query: SELECT count(*) AS n FROM items
+    oracle-sql: SELECT count(*) AS n FROM items WHERE id <= 10
     eventually: 180s
