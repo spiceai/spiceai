@@ -244,10 +244,20 @@ jobs:
 
       - name: Start ${{ matrix.store }} on the host
         if: runner.os == 'macOS' && (matrix.store == 'minio' || matrix.store == 'rustfs')
+        env:
+          RUNNER_ENV: ${{ runner.environment }}
         run: |
           set -euo pipefail
           dir="$RUNNER_TEMP/wal-$STORE"
           mkdir -p "$dir/data"
+          # Downloads go through cached_fetch.sh, which checks each against its pinned
+          # SHA-256 and retries network errors such as a connection reset (curl exit 56),
+          # which `curl --retry` does not. A self-hosted Mac outlives the job, so the
+          # download is also kept on the host for the next job there.
+          if [ -z "${CI_CACHE_DIR:-}" ] && [ "$RUNNER_ENV" = self-hosted ]; then
+            export CI_CACHE_DIR="$HOME/Library/Caches/spice-ci/downloads"
+          fi
+          fetch="$GITHUB_WORKSPACE/.github/scripts/cached_fetch.sh"
           case "$STORE" in
             # MinIO no longer publishes binaries. This builds the final community
             # release, RELEASE.2025-10-15T17-29-55Z, the way MinIO built its own
@@ -257,8 +267,8 @@ jobs:
             # dereferences null, so the server dies with SIGSEGV before it starts.
             minio)
               # The toolchain MinIO's go.mod names for that release.
-              curl -fsSL --retry 3 -o "$dir/go.tar.gz" https://go.dev/dl/go1.24.8.darwin-arm64.tar.gz
-              echo "0db27ff8c3e35fd93ccf9d31dd88a0f9c6454e8d9b30c28bd88a70b930cc4240  $dir/go.tar.gz" | shasum -a 256 -c -
+              bash "$fetch" 0db27ff8c3e35fd93ccf9d31dd88a0f9c6454e8d9b30c28bd88a70b930cc4240 \
+                "$dir/go.tar.gz" https://go.dev/dl/go1.24.8.darwin-arm64.tar.gz
               tar -xzf "$dir/go.tar.gz" -C "$dir"
               commit=9e49d5e7a648f00e26f2246f4dc28e6b07f8c84a
               GOBIN="$dir" GOMODCACHE="$dir/go-mod" GOCACHE="$dir/go-build" GOFLAGS=-modcacherw \
@@ -274,10 +284,8 @@ jobs:
               rm -rf "$dir/go" "$dir/go.tar.gz" "$dir/go-mod" "$dir/go-build"
               ;;
             rustfs)
-              digest=18aac7101c3484b98f93de64a0609aaa8e02aba072ba7927172c4b2eae7d4843
-              curl -fsSL --retry 3 -o "$dir/rustfs.zip" \
-                https://github.com/rustfs/rustfs/releases/download/1.0.1/rustfs-macos-aarch64-v1.0.1.zip
-              echo "$digest  $dir/rustfs.zip" | shasum -a 256 -c -
+              bash "$fetch" 18aac7101c3484b98f93de64a0609aaa8e02aba072ba7927172c4b2eae7d4843 \
+                "$dir/rustfs.zip" https://github.com/rustfs/rustfs/releases/download/1.0.1/rustfs-macos-aarch64-v1.0.1.zip
               unzip -q -o "$dir/rustfs.zip" rustfs -d "$dir"
               ;;
           esac
