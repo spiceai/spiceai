@@ -38,7 +38,7 @@ use evaluate_api::{
 use futures::future::try_join_all;
 use serde_json::{Map, Value};
 
-use super::{Error, LlmStrategy, Rerank, Result};
+use super::{Error, LlmStrategy, Rerank, RerankUsage, Reranked, Result};
 
 const POINTWISE_QUESTION_ID: &str = "relevant";
 const POINTWISE_INSTRUCTIONS: &str =
@@ -161,7 +161,7 @@ impl EvaluateRerank {
             .collect()
     }
 
-    async fn score_one(&self, query: &str, document: &str) -> Result<f32> {
+    async fn score_one(&self, query: &str, document: &str) -> Result<(f32, Option<RerankUsage>)> {
         let state = Map::from_iter([
             ("query".to_string(), Value::from(query)),
             ("document".to_string(), Value::from(document)),
@@ -171,13 +171,22 @@ impl EvaluateRerank {
             noul_question(POINTWISE_INSTRUCTIONS.to_string()),
         )]);
         let response = self.ask(state, questions).await?;
-        self.noul_score(&response, POINTWISE_QUESTION_ID)
+        let score = self.noul_score(&response, POINTWISE_QUESTION_ID)?;
+        Ok((score, usage_of(&response)))
     }
 
     /// Requests run concurrently. Rate limits are the evaluation model's own: `TypeSafe`
     /// takes a rate-controller permit per call.
-    async fn rerank_pointwise(&self, query: &str, documents: &[String]) -> Result<Vec<f32>> {
-        try_join_all(documents.iter().map(|doc| self.score_one(query, doc))).await
+    async fn rerank_pointwise(&self, query: &str, documents: &[String]) -> Result<Reranked> {
+        let (scores, usages): (Vec<f32>, Vec<Option<RerankUsage>>) =
+            try_join_all(documents.iter().map(|doc| self.score_one(query, doc)))
+                .await?
+                .into_iter()
+                .unzip();
+        Ok(Reranked {
+            scores,
+            usage: RerankUsage::sum(usages),
+        })
     }
 
     /// One choice question over all the documents, so the model compares them in one
@@ -186,10 +195,10 @@ impl EvaluateRerank {
     /// More than [`MAX_LISTWISE_DOCUMENTS`] fails instead of being split into windows:
     /// a probability is relative to the documents in its own request, so scores from
     /// different windows are not comparable.
-    async fn rerank_listwise(&self, query: &str, documents: &[String]) -> Result<Vec<f32>> {
+    async fn rerank_listwise(&self, query: &str, documents: &[String]) -> Result<Reranked> {
         // An evaluation needs at least one question, and a choice at least one option.
         if documents.is_empty() {
-            return Ok(Vec::new());
+            return Ok(Reranked::default());
         }
         if documents.len() > MAX_LISTWISE_DOCUMENTS {
             return Err(Error::TooManyDocuments {
@@ -206,7 +215,9 @@ impl EvaluateRerank {
         };
         // A single document is the only option, so it needs no request.
         if let Some(answer) = question.foregone_answer() {
-            return self.choice_scores(Some(&answer), &ids);
+            return self
+                .choice_scores(Some(&answer), &ids)
+                .map(Reranked::unmetered);
         }
         let state = Map::from_iter([
             ("query".to_string(), Value::from(query)),
@@ -222,13 +233,23 @@ impl EvaluateRerank {
         ]);
         let questions = BTreeMap::from([(LISTWISE_QUESTION_ID.to_string(), question)]);
         let response = self.ask(state, questions).await?;
-        self.choice_scores(response.answers.get(LISTWISE_QUESTION_ID), &ids)
+        Ok(Reranked {
+            scores: self.choice_scores(response.answers.get(LISTWISE_QUESTION_ID), &ids)?,
+            usage: usage_of(&response),
+        })
     }
+}
+
+fn usage_of(response: &EvaluateResponse) -> Option<RerankUsage> {
+    response.usage.as_ref().map(|usage| RerankUsage {
+        input_tokens: usage.input_tokens,
+        output_tokens: usage.output_tokens,
+    })
 }
 
 #[async_trait]
 impl Rerank for EvaluateRerank {
-    async fn rerank(&self, query: &str, documents: &[String]) -> Result<Vec<f32>> {
+    async fn rerank(&self, query: &str, documents: &[String]) -> Result<Reranked> {
         match self.strategy {
             LlmStrategy::Pointwise => self.rerank_pointwise(query, documents).await,
             LlmStrategy::Listwise => self.rerank_listwise(query, documents).await,
@@ -254,6 +275,7 @@ impl Rerank for EvaluateRerank {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use evaluate_api::Usage;
     use std::sync::Mutex;
 
     /// Answers each question with `answer(state, question)` and records every request
@@ -299,7 +321,7 @@ mod tests {
             Ok(EvaluateResponse {
                 model: "mock".into(),
                 answers,
-                usage: None,
+                usage: Some(MOCK_USAGE),
             })
         }
 
@@ -356,6 +378,16 @@ mod tests {
         Some(choice(probabilities))
     }
 
+    /// The usage the mock reports for each evaluation.
+    const MOCK_USAGE: Usage = Usage {
+        input_tokens: 100,
+        output_tokens: 3,
+        cached_tokens: None,
+        cache_write_tokens: None,
+        reasoning_tokens: None,
+        total_tokens: None,
+    };
+
     fn docs(texts: &[&str]) -> Vec<String> {
         texts.iter().map(ToString::to_string).collect()
     }
@@ -369,12 +401,20 @@ mod tests {
         let mock = MockEvaluate::new(pointwise_score);
         let reranker = EvaluateRerank::new("jev", Arc::clone(&mock) as Arc<dyn Evaluate>);
 
-        let scores = reranker
+        let reranked = reranker
             .rerank("q", &docs(&["1", "9", "5"]))
             .await
             .expect("rerank");
 
-        assert_eq!(scores, vec![0.1, 0.9, 0.5]);
+        assert_eq!(reranked.scores, vec![0.1, 0.9, 0.5]);
+        // The usage of the three requests, summed.
+        assert_eq!(
+            reranked.usage,
+            Some(RerankUsage {
+                input_tokens: 300,
+                output_tokens: 9,
+            })
+        );
         let requests = mock.requests();
         assert_eq!(requests.len(), 3);
         assert!(requests.iter().all(|r| r.model == "jev"
@@ -392,14 +432,21 @@ mod tests {
             .with_strategy(LlmStrategy::Listwise);
         let texts: Vec<String> = (0..11).map(|i| format!("doc {i}")).collect();
 
-        let scores = reranker.rerank("q", &texts).await.expect("rerank");
+        let reranked = reranker.rerank("q", &texts).await.expect("rerank");
 
         #[expect(
             clippy::cast_possible_truncation,
             reason = "the test compares the same f64 → f32 cast the adapter makes"
         )]
         let expected: Vec<f32> = (0..11u8).map(|i| (f64::from(i) / 55.0) as f32).collect();
-        assert_eq!(scores, expected);
+        assert_eq!(reranked.scores, expected);
+        assert_eq!(
+            reranked.usage,
+            Some(RerankUsage {
+                input_tokens: 100,
+                output_tokens: 3,
+            })
+        );
         let requests = mock.requests();
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].questions.len(), 1);
@@ -426,9 +473,9 @@ mod tests {
         let reranker = EvaluateRerank::new("jev", Arc::clone(&mock) as Arc<dyn Evaluate>)
             .with_strategy(LlmStrategy::Listwise);
 
-        let scores = reranker.rerank("q", &docs(&["a"])).await.expect("rerank");
+        let reranked = reranker.rerank("q", &docs(&["a"])).await.expect("rerank");
 
-        assert_eq!(scores, vec![1.0]);
+        assert_eq!(reranked, Reranked::unmetered(vec![1.0]));
         assert_eq!(mock.requests(), Vec::<EvaluateRequest>::new());
     }
 
@@ -438,8 +485,9 @@ mod tests {
             let mock = MockEvaluate::new(listwise_score);
             let reranker = EvaluateRerank::new("jev", Arc::clone(&mock) as Arc<dyn Evaluate>)
                 .with_strategy(strategy);
-            let scores = reranker.rerank("q", &[]).await.expect("rerank");
-            assert!(scores.is_empty(), "{strategy:?}");
+            let reranked = reranker.rerank("q", &[]).await.expect("rerank");
+            assert!(reranked.scores.is_empty(), "{strategy:?}");
+            assert_eq!(reranked.usage.unwrap_or_default().total_tokens(), 0);
             assert!(mock.requests().is_empty(), "{strategy:?}");
         }
     }

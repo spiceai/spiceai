@@ -27,7 +27,7 @@ use serde::Serialize;
 use std::fmt::Debug;
 
 use super::http::{CohereLikeResponse, scores_from_results_strict};
-use super::{Error, ModelCallFailedSnafu, Rerank, Result};
+use super::{Error, ModelCallFailedSnafu, Rerank, Reranked, Result};
 use crate::provider::create_http_client;
 use snafu::ResultExt;
 
@@ -93,9 +93,9 @@ impl CohereReranker {
 
 #[async_trait]
 impl Rerank for CohereReranker {
-    async fn rerank(&self, query: &str, documents: &[String]) -> Result<Vec<f32>> {
+    async fn rerank(&self, query: &str, documents: &[String]) -> Result<Reranked> {
         if documents.is_empty() {
-            return Ok(Vec::new());
+            return Ok(Reranked::default());
         }
 
         let body = RerankRequest {
@@ -125,6 +125,7 @@ impl Rerank for CohereReranker {
             })?;
 
         scores_from_results_strict(&resp.results, documents.len(), &self.name)
+            .map(Reranked::unmetered)
     }
 
     fn model_name(&self) -> Option<&str> {

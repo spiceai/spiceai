@@ -116,7 +116,8 @@ pub async fn register_udfs(runtime: &crate::Runtime) {
         Arc::downgrade(&runtime.df) as _;
     let rerank_models = RerankModelStores {
         rerankers: runtime.rerankers(),
-        chat_models: runtime.completion_llms(),
+        // No runtime tools: the documents are untrusted text and must not steer a tool call.
+        chat_models: runtime.completion_llms_without_tools(),
         evaluate_models: runtime.evaluate_models(),
         capabilities: runtime.model_capabilities(),
     };

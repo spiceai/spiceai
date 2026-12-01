@@ -911,6 +911,11 @@ impl Runtime {
     }
 
     #[must_use]
+    pub fn completion_llms_without_tools(&self) -> Arc<RwLock<LLMChatCompletionsModelStore>> {
+        self.llm_runtime_stores.completion_llms_without_tools()
+    }
+
+    #[must_use]
     pub fn evaluate_models(&self) -> Arc<RwLock<crate::model::EvaluateModelStore>> {
         self.llm_runtime_stores.evaluate_models()
     }

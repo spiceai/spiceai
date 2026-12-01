@@ -35,6 +35,10 @@ limitations under the License.
 //! chat store ([`LlmRerank`]), then the evaluation store ([`EvaluateRerank`])
 //! — so users can rerank with any already-registered model without extra config.
 
+use async_openai::types::chat::{
+    ChatCompletionRequestMessage, ChatCompletionRequestUserMessage,
+    ChatCompletionRequestUserMessageContent, CreateChatCompletionRequest,
+};
 use async_trait::async_trait;
 
 // The contract lives in `rerank-api`, below every provider; re-exported so existing
@@ -124,7 +128,8 @@ Response (JSON only):"#;
 ///
 /// Constructed by the `rerank()` UDTF when the requested model name resolves
 /// to a chat model rather than a native reranker. Holds an `Arc<dyn Chat>` and
-/// formats prompts per `strategy`.
+/// formats prompts per `strategy`. Give it a chat model without runtime tools: the
+/// documents are untrusted text, and must not be able to steer a tool call.
 pub struct LlmRerank {
     chat: Arc<dyn Chat>,
     name: String,
@@ -190,61 +195,88 @@ impl LlmRerank {
         render_template(template, &[("{query}", query), ("{document}", document)])
     }
 
-    async fn call_chat(&self, prompt: String) -> Result<String> {
-        self.chat
-            .run(prompt)
-            .await
-            .map_err(|e| Error::ModelCallFailed {
-                model: self.name.clone(),
-                source: Box::new(e),
-            })?
+    /// Sends `prompt` as one user message. Calls [`Chat::chat_request`], not
+    /// [`Chat::run`], because only the response has the token usage.
+    async fn call_chat(&self, prompt: String) -> Result<(String, Option<RerankUsage>)> {
+        let request = CreateChatCompletionRequest {
+            model: self.name.clone(),
+            messages: vec![ChatCompletionRequestMessage::User(
+                ChatCompletionRequestUserMessage {
+                    content: ChatCompletionRequestUserMessageContent::Text(prompt),
+                    name: None,
+                },
+            )],
+            ..Default::default()
+        };
+        let response =
+            self.chat
+                .chat_request(request)
+                .await
+                .map_err(|e| Error::ModelCallFailed {
+                    model: self.name.clone(),
+                    source: Box::new(e),
+                })?;
+        let usage = response.usage.as_ref().map(|usage| RerankUsage {
+            input_tokens: u64::from(usage.prompt_tokens),
+            output_tokens: u64::from(usage.completion_tokens),
+        });
+        let text = response
+            .choices
+            .into_iter()
+            .next()
+            .and_then(|choice| choice.message.content)
             .ok_or_else(|| Error::UnparseableResponse {
                 model: self.name.clone(),
                 response: "<empty response>".to_string(),
-            })
+            })?;
+        Ok((text, usage))
     }
 
-    async fn rerank_listwise(&self, query: &str, documents: &[String]) -> Result<Vec<f32>> {
+    async fn rerank_listwise(&self, query: &str, documents: &[String]) -> Result<Reranked> {
         if documents.is_empty() {
-            return Ok(Vec::new());
+            return Ok(Reranked::default());
         }
         let prompt = self.format_listwise(query, documents);
-        let response = self.call_chat(prompt).await?;
+        let (response, usage) = self.call_chat(prompt).await?;
         let scores = parse_listwise_response(&response, documents.len(), &self.name)?;
-        Ok(scores)
+        Ok(Reranked { scores, usage })
     }
 
-    async fn rerank_pointwise(&self, query: &str, documents: &[String]) -> Result<Vec<f32>> {
+    async fn rerank_pointwise(&self, query: &str, documents: &[String]) -> Result<Reranked> {
         // Run sequentially for v1. Parallelization can be added alongside
         // rate-controller integration when native rerankers land — doing it
         // ad-hoc here would bypass the per-model concurrency controls that
         // already exist for chat models.
-        let mut out = Vec::with_capacity(documents.len());
+        let mut scores = Vec::with_capacity(documents.len());
+        let mut usages = Vec::with_capacity(documents.len());
         for doc in documents {
             let prompt = self.format_pointwise(query, doc);
-            let response = self.call_chat(prompt).await?;
-            let score = parse_pointwise_response(&response, &self.name)?;
-            out.push(score);
+            let (response, usage) = self.call_chat(prompt).await?;
+            scores.push(parse_pointwise_response(&response, &self.name)?);
+            usages.push(usage);
         }
-        Ok(out)
+        Ok(Reranked {
+            scores,
+            usage: RerankUsage::sum(usages),
+        })
     }
 }
 
 #[async_trait]
 impl Rerank for LlmRerank {
-    async fn rerank(&self, query: &str, documents: &[String]) -> Result<Vec<f32>> {
-        let scores = match self.strategy {
+    async fn rerank(&self, query: &str, documents: &[String]) -> Result<Reranked> {
+        let reranked = match self.strategy {
             LlmStrategy::Listwise => self.rerank_listwise(query, documents).await?,
             LlmStrategy::Pointwise => self.rerank_pointwise(query, documents).await?,
         };
-        if scores.len() != documents.len() {
+        if reranked.scores.len() != documents.len() {
             return Err(Error::MismatchedScoreCount {
                 model: self.name.clone(),
                 expected: documents.len(),
-                actual: scores.len(),
+                actual: reranked.scores.len(),
             });
         }
-        Ok(scores)
+        Ok(reranked)
     }
 
     fn model_name(&self) -> Option<&str> {
@@ -540,5 +572,134 @@ mod tests {
     fn render_template_multiple_occurrences() {
         let out = render_template("{query} and again {query}", &[("{query}", "X")]);
         assert_eq!(out, "X and again X");
+    }
+
+    /// Answers every chat request with `content` and the given token usage, and
+    /// records each request. `run` panics: the reranker must call `chat_request`,
+    /// whose response has the usage.
+    #[derive(Debug)]
+    struct ScriptedChat {
+        content: &'static str,
+        prompt_tokens: u32,
+        completion_tokens: u32,
+        requests: std::sync::Mutex<Vec<CreateChatCompletionRequest>>,
+    }
+
+    impl ScriptedChat {
+        fn new(content: &'static str, prompt_tokens: u32, completion_tokens: u32) -> Arc<Self> {
+            Arc::new(Self {
+                content,
+                prompt_tokens,
+                completion_tokens,
+                requests: std::sync::Mutex::new(Vec::new()),
+            })
+        }
+
+        fn requests(&self) -> Vec<CreateChatCompletionRequest> {
+            self.requests.lock().expect("lock").clone()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl llms_chat_module::Chat for ScriptedChat {
+        fn as_sql(&self) -> Option<&dyn llms_chat_module::nsql::SqlGeneration> {
+            None
+        }
+
+        async fn run(&self, _prompt: String) -> llms_chat_module::Result<Option<String>> {
+            panic!("the reranker must call chat_request, not run");
+        }
+
+        async fn chat_stream(
+            &self,
+            _req: CreateChatCompletionRequest,
+        ) -> std::result::Result<
+            async_openai::types::chat::ChatCompletionResponseStream,
+            async_openai::error::OpenAIError,
+        > {
+            unimplemented!()
+        }
+
+        async fn chat_request(
+            &self,
+            req: CreateChatCompletionRequest,
+        ) -> std::result::Result<
+            async_openai::types::chat::CreateChatCompletionResponse,
+            async_openai::error::OpenAIError,
+        > {
+            self.requests.lock().expect("lock").push(req);
+            Ok(serde_json::from_value(serde_json::json!({
+                "id": "chatcmpl-1",
+                "object": "chat.completion",
+                "created": 0,
+                "model": "scripted",
+                "choices": [{
+                    "index": 0,
+                    "message": { "role": "assistant", "content": self.content },
+                    "finish_reason": "stop"
+                }],
+                "usage": {
+                    "prompt_tokens": self.prompt_tokens,
+                    "completion_tokens": self.completion_tokens,
+                    "total_tokens": self.prompt_tokens + self.completion_tokens
+                }
+            }))
+            .expect("a valid chat completion response"))
+        }
+    }
+
+    fn texts(docs: &[&str]) -> Vec<String> {
+        docs.iter().map(ToString::to_string).collect()
+    }
+
+    #[tokio::test]
+    async fn listwise_reports_the_usage_of_its_one_request() {
+        let chat = ScriptedChat::new(
+            r#"[{"id": 2, "score": 0.9}, {"id": 1, "score": 0.1}]"#,
+            50,
+            7,
+        );
+        let reranker = LlmRerank::new("gpt5mini", Arc::clone(&chat) as Arc<dyn Chat>)
+            .with_strategy(LlmStrategy::Listwise);
+
+        let reranked = reranker
+            .rerank("q", &texts(&["a", "b"]))
+            .await
+            .expect("rerank");
+
+        assert_eq!(reranked.scores, vec![0.1, 0.9]);
+        assert_eq!(
+            reranked.usage,
+            Some(RerankUsage {
+                input_tokens: 50,
+                output_tokens: 7,
+            })
+        );
+        let requests = chat.requests();
+        assert_eq!(requests.len(), 1);
+        // The model name labels the request metrics.
+        assert_eq!(requests[0].model, "gpt5mini");
+    }
+
+    #[tokio::test]
+    async fn pointwise_sums_the_usage_of_every_request() {
+        let chat = ScriptedChat::new(r#"{"score": 0.5}"#, 20, 4);
+        let reranker = LlmRerank::new("gpt5mini", Arc::clone(&chat) as Arc<dyn Chat>)
+            .with_strategy(LlmStrategy::Pointwise);
+
+        let reranked = reranker
+            .rerank("q", &texts(&["a", "b", "c"]))
+            .await
+            .expect("rerank");
+
+        assert_eq!(reranked.scores, vec![0.5, 0.5, 0.5]);
+        assert_eq!(
+            reranked.usage,
+            Some(RerankUsage {
+                input_tokens: 60,
+                output_tokens: 12,
+            })
+        );
+        assert_eq!(chat.requests().len(), 3);
     }
 }

@@ -19,6 +19,7 @@ use async_openai::{
     error::OpenAIError,
     types::chat::{
         ChatCompletionRequestMessage, ChatCompletionRequestSystemMessageArgs,
+        ChatCompletionRequestUserMessage, ChatCompletionRequestUserMessageContent,
         ChatCompletionResponseStream, ChatCompletionStreamOptions, CompletionUsage,
         CreateChatCompletionRequest, CreateChatCompletionResponse,
         CreateChatCompletionStreamResponse,
@@ -285,8 +286,30 @@ impl Chat for ChatWrapper {
         result
     }
 
+    /// Through [`ChatWrapper::chat_request`], not the inner model's `run`, so that the
+    /// call records the same metrics and task history as `/v1/chat/completions`.
     async fn run(&self, prompt: String) -> ChatResult<Option<String>> {
-        self.chat.run(prompt).await
+        let req = CreateChatCompletionRequest {
+            model: self.public_name.clone(),
+            messages: vec![ChatCompletionRequestMessage::User(
+                ChatCompletionRequestUserMessage {
+                    content: ChatCompletionRequestUserMessageContent::Text(prompt),
+                    name: None,
+                },
+            )],
+            ..Default::default()
+        };
+        let resp =
+            self.chat_request(req)
+                .await
+                .map_err(|e| llms::chat::Error::FailedToRunModel {
+                    source: Box::new(e),
+                })?;
+        Ok(resp
+            .choices
+            .into_iter()
+            .next()
+            .and_then(|choice| choice.message.content))
     }
 
     async fn stream<'a>(
@@ -490,5 +513,80 @@ mod stream_options_null_suppression {
             serde_json::to_string(&options).expect("stream options serialize"),
             "{}"
         );
+    }
+}
+
+#[cfg(test)]
+mod run_goes_through_chat_request {
+    use std::sync::{Arc, Mutex};
+
+    use async_openai::{
+        error::OpenAIError,
+        types::chat::{
+            ChatCompletionResponseStream, CreateChatCompletionRequest, CreateChatCompletionResponse,
+        },
+    };
+    use async_trait::async_trait;
+    use llms::chat::{Chat, Result as ChatResult, nsql::SqlGeneration};
+
+    use super::ChatWrapper;
+
+    /// Records each chat request and answers it with "ok". Its own `run` panics, so a
+    /// wrapper that delegates `run` to it fails the test.
+    #[derive(Default)]
+    struct Inner {
+        requests: Mutex<Vec<CreateChatCompletionRequest>>,
+    }
+
+    #[async_trait]
+    impl Chat for Inner {
+        fn as_sql(&self) -> Option<&dyn SqlGeneration> {
+            None
+        }
+
+        async fn run(&self, _prompt: String) -> ChatResult<Option<String>> {
+            panic!("ChatWrapper::run must call its own chat_request, which records metrics");
+        }
+
+        async fn chat_stream(
+            &self,
+            _req: CreateChatCompletionRequest,
+        ) -> Result<ChatCompletionResponseStream, OpenAIError> {
+            unimplemented!()
+        }
+
+        async fn chat_request(
+            &self,
+            req: CreateChatCompletionRequest,
+        ) -> Result<CreateChatCompletionResponse, OpenAIError> {
+            self.requests.lock().expect("lock").push(req);
+            Ok(serde_json::from_value(serde_json::json!({
+                "id": "chatcmpl-1",
+                "object": "chat.completion",
+                "created": 0,
+                "model": "provider-model",
+                "choices": [{
+                    "index": 0,
+                    "message": { "role": "assistant", "content": "ok" },
+                    "finish_reason": "stop"
+                }],
+                "usage": { "prompt_tokens": 3, "completion_tokens": 1, "total_tokens": 4 }
+            }))
+            .expect("a valid chat completion response"))
+        }
+    }
+
+    #[tokio::test]
+    async fn run_sends_a_request_named_for_the_public_model() {
+        let inner = Arc::new(Inner::default());
+        let wrapper = ChatWrapper::new(Arc::clone(&inner) as Arc<dyn Chat>, "gpt5mini", None);
+
+        let output = wrapper.run("hello".to_string()).await.expect("run");
+
+        assert_eq!(output.as_deref(), Some("ok"));
+        let requests = inner.requests.lock().expect("lock").clone();
+        assert_eq!(requests.len(), 1);
+        // The `model` metric label comes from the request.
+        assert_eq!(requests[0].model, "gpt5mini");
     }
 }
