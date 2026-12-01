@@ -870,6 +870,20 @@ async fn a_dataset_whose_partition_name_is_taken_fails_alone() {
 /// Name `folder` (`…/datasets/<folder>`) as dataset `orders` in the
 /// location's registry, as its writer does when it creates the dataset.
 async fn register(location: &Location, folder: &Path) {
+    // A registry entry: a marker byte, then the dataset's copies. This mirrors
+    // the registry's persistent contract rather than the crate's own encoder.
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct RegisteredDataset {
+        #[prost(message, repeated, tag = "1")]
+        copies: Vec<RegisteredCopy>,
+    }
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct RegisteredCopy {
+        #[prost(string, tag = "1")]
+        folder: String,
+        #[prost(bytes = "vec", tag = "2")]
+        definition: Vec<u8>,
+    }
     use cayenne_metastore_actions::{Action, Kind, Record, proto};
     use object_store_occ::headlog::{HeadLogConfig, Outcome, Reader, Writer};
     use prost::Message;
@@ -892,20 +906,6 @@ async fn register(location: &Location, folder: &Path) {
     )
     .await
     .expect("take the registry over");
-    // A registry entry: a marker byte, then the dataset's copies. This mirrors
-    // the registry's persistent contract rather than the crate's own encoder.
-    #[derive(Clone, PartialEq, prost::Message)]
-    struct RegisteredDataset {
-        #[prost(message, repeated, tag = "1")]
-        copies: Vec<RegisteredCopy>,
-    }
-    #[derive(Clone, PartialEq, prost::Message)]
-    struct RegisteredCopy {
-        #[prost(string, tag = "1")]
-        folder: String,
-        #[prost(bytes = "vec", tag = "2")]
-        definition: Vec<u8>,
-    }
     let mut entry = vec![0xFF_u8];
     entry.extend(
         RegisteredDataset {

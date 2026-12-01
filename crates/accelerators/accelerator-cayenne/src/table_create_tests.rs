@@ -1904,6 +1904,12 @@ async fn partition_moves_upsert_and_plain_insert() {
                 "compaction preserves moved keys"
             );
             accelerator.release_writer_leases().await;
+            // A second accelerator in this process opens the configured paths
+            // only once the first has shut down.
+            accelerator
+                .shutdown()
+                .await
+                .expect("shut the first accelerator down");
             let (_, reopened) = start(&source).await;
             assert_eq!(
                 cluster_rows(&reopened).await,
