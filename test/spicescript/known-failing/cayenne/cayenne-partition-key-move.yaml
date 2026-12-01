@@ -1,16 +1,35 @@
-# Known failing (#15540): in a partitioned Cayenne table with a primary key, a key that
-# moves to another partition keeps its old row too: through an INSERT, and
-# through change capture of a source UPDATE to the partition column.
+# Known failing (#15540): in a partitioned Cayenne table with a primary key
+# that does not contain the partition column, a key that moves to another
+# partition keeps its old row too: through an INSERT, and through change
+# capture of a source UPDATE to the partition column. The upsert writes the
+# row into the partition of its new value and tombstones the key there only.
+# A key that changes with its partition is right (its old key is deleted from
+# every partition). On the SQLite metastore and on object-native data, and
+# the copies survive a restart and a kill under change capture.
 name: cayenne-partition-key-move
 duration: 67s
 description: >
-  A row whose partition column changes (written directly, or updated at the
-  source and replicated) is in its new partition only, once per key.
+  A row whose partition column changes while its key stays the same (written
+  directly, or updated at the source and replicated) is in its new partition
+  only, once per key, as at the source: into an existing partition and a new
+  one, and also when the key changes with it, after a restart, and after
+  spiced is killed, on the SQLite metastore and on object-native data.
 sources:
   src: { kind: postgres }
 variants:
   write: {}
   cdc: { datasets: { ev: { access: read, acceleration: { refresh_mode: changes, write_mode: null } } } }
+  write-object-native:
+    spicepod:
+      runtime:
+        params: { cayenne_vnext: enabled }
+        state: { location: 'file://${instance.dir}/state/' }
+  cdc-object-native:
+    spicepod:
+      runtime:
+        params: { cayenne_vnext: enabled }
+        state: { location: 'file://${instance.dir}/state/' }
+    datasets: { ev: { access: read, acceleration: { refresh_mode: changes, write_mode: null } } }
 spicepod:
   version: v1
   kind: Spicepod
@@ -30,13 +49,45 @@ spicepod:
         partition_by: [region]
 defaults:
   compare-variants: false
+  expect: { oracle: src }
 steps:
   - source-exec:
-      src: CREATE TABLE ev (id bigint PRIMARY KEY, region text NOT NULL, v int); INSERT INTO ev VALUES (1, 'us', 1), (2, 'us', 2), (3, 'eu', 3);
+      src: CREATE TABLE ev (id bigint PRIMARY KEY, region text NOT NULL, v int); INSERT INTO ev VALUES (1, 'us', 1), (2, 'us', 2), (3, 'eu', 3), (4, 'eu', 4), (5, 'us', 5), (6, 'eu', 6);
   - start: {}
-  - spice-exec: INSERT INTO ev VALUES (1, 'eu', 10)
-    only: write
-  - source-exec: { src: "UPDATE ev SET region = 'eu', v = 10 WHERE id = 1" }
-  - query: SELECT id, region, v FROM ev ORDER BY id, region
-    expect: { rows: [['1', 'eu', '10'], ['2', 'us', '2'], ['3', 'eu', '3']] }
+  - query: SELECT id, region, v FROM ev
+
+  # The same key into an existing partition and into a new one.
+  - spice-exec: INSERT INTO ev VALUES (1, 'eu', 10), (5, 'ap', 5)
+    only: [write, write-object-native]
+  - source-exec: { src: "UPDATE ev SET region = 'eu', v = 10 WHERE id = 1; UPDATE ev SET region = 'ap' WHERE id = 5" }
+  - query: SELECT id, region, v FROM ev
     eventually: 30s
+  - query: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM ev
+  - query: SELECT id, v FROM ev WHERE region = 'us'
+
+  # A key that changes with its partition.
+  - spice-exec: DELETE FROM ev WHERE id = 6
+    only: [write, write-object-native]
+  - spice-exec: INSERT INTO ev VALUES (2006, 'us', 6)
+    only: [write, write-object-native]
+  - source-exec: { src: "UPDATE ev SET id = 2006, region = 'us' WHERE id = 6" }
+  - query: SELECT id, region, v FROM ev
+    eventually: 30s
+  - query: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM ev
+
+  # After a restart, after a kill, and for a move made after the kill.
+  - restart: {}
+  - query: SELECT id, region, v FROM ev
+    eventually: 30s
+  - query: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM ev
+  - kill-spiced: {}
+  - start: {}
+  - query: SELECT id, region, v FROM ev
+    eventually: 30s
+  - query: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM ev
+  - spice-exec: INSERT INTO ev VALUES (2, 'eu', 2)
+    only: [write, write-object-native]
+  - source-exec: { src: "UPDATE ev SET region = 'eu' WHERE id = 2" }
+  - query: SELECT id, region, v FROM ev
+    eventually: 30s
+  - query: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM ev

@@ -31,17 +31,353 @@
     {
       "run": "cayenne-partition-key-move",
       "who": "cdc",
-      "key": "query: SELECT id, region, v FROM ev ORDER BY id, region",
+      "key": "query: SELECT id, region, v FROM ev #2",
       "kind": "wrong-answer",
-      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: RowCountMismatch { expected: 3, actual: 4 }",
+      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: RowCountMismatch { expected: 6, actual: 8 }",
+      "group": "cayenne"
+    },
+    {
+      "run": "cayenne-partition-key-move",
+      "who": "cdc",
+      "key": "query: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM ev",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: DataMismatch { column: \"n\", row_number: 1, expected: \"\\\"6\\\"\", actual: \"\\\"8\\\"\" }",
+      "group": "cayenne"
+    },
+    {
+      "run": "cayenne-partition-key-move",
+      "who": "cdc",
+      "key": "query: SELECT id, v FROM ev WHERE region = 'us'",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: RowCountMismatch { expected: 1, actual: 3 }",
+      "group": "cayenne"
+    },
+    {
+      "run": "cayenne-partition-key-move",
+      "who": "cdc",
+      "key": "query: SELECT id, region, v FROM ev #3",
+      "kind": "wrong-answer",
+      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: RowCountMismatch { expected: 6, actual: 8 }",
+      "group": "cayenne"
+    },
+    {
+      "run": "cayenne-partition-key-move",
+      "who": "cdc",
+      "key": "query: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM ev #2",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: DataMismatch { column: \"n\", row_number: 1, expected: \"\\\"6\\\"\", actual: \"\\\"8\\\"\" }",
+      "group": "cayenne"
+    },
+    {
+      "run": "cayenne-partition-key-move",
+      "who": "cdc",
+      "key": "query: SELECT id, region, v FROM ev #4",
+      "kind": "wrong-answer",
+      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: RowCountMismatch { expected: 6, actual: 8 }",
+      "group": "cayenne"
+    },
+    {
+      "run": "cayenne-partition-key-move",
+      "who": "cdc",
+      "key": "query: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM ev #3",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: DataMismatch { column: \"n\", row_number: 1, expected: \"\\\"6\\\"\", actual: \"\\\"8\\\"\" }",
+      "group": "cayenne"
+    },
+    {
+      "run": "cayenne-partition-key-move",
+      "who": "cdc",
+      "key": "query: SELECT id, region, v FROM ev #5",
+      "kind": "wrong-answer",
+      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: RowCountMismatch { expected: 6, actual: 8 }",
+      "group": "cayenne"
+    },
+    {
+      "run": "cayenne-partition-key-move",
+      "who": "cdc",
+      "key": "query: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM ev #4",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: DataMismatch { column: \"n\", row_number: 1, expected: \"\\\"6\\\"\", actual: \"\\\"8\\\"\" }",
+      "group": "cayenne"
+    },
+    {
+      "run": "cayenne-partition-key-move",
+      "who": "cdc",
+      "key": "query: SELECT id, region, v FROM ev #6",
+      "kind": "wrong-answer",
+      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: RowCountMismatch { expected: 6, actual: 9 }",
+      "group": "cayenne"
+    },
+    {
+      "run": "cayenne-partition-key-move",
+      "who": "cdc",
+      "key": "query: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM ev #5",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: DataMismatch { column: \"n\", row_number: 1, expected: \"\\\"6\\\"\", actual: \"\\\"9\\\"\" }",
+      "group": "cayenne"
+    },
+    {
+      "run": "cayenne-partition-key-move",
+      "who": "cdc-object-native",
+      "key": "query: SELECT id, region, v FROM ev #2",
+      "kind": "wrong-answer",
+      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: RowCountMismatch { expected: 6, actual: 8 }",
+      "group": "cayenne"
+    },
+    {
+      "run": "cayenne-partition-key-move",
+      "who": "cdc-object-native",
+      "key": "query: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM ev",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: DataMismatch { column: \"n\", row_number: 1, expected: \"\\\"6\\\"\", actual: \"\\\"8\\\"\" }",
+      "group": "cayenne"
+    },
+    {
+      "run": "cayenne-partition-key-move",
+      "who": "cdc-object-native",
+      "key": "query: SELECT id, v FROM ev WHERE region = 'us'",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: RowCountMismatch { expected: 1, actual: 3 }",
+      "group": "cayenne"
+    },
+    {
+      "run": "cayenne-partition-key-move",
+      "who": "cdc-object-native",
+      "key": "query: SELECT id, region, v FROM ev #3",
+      "kind": "wrong-answer",
+      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: RowCountMismatch { expected: 6, actual: 8 }",
+      "group": "cayenne"
+    },
+    {
+      "run": "cayenne-partition-key-move",
+      "who": "cdc-object-native",
+      "key": "query: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM ev #2",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: DataMismatch { column: \"n\", row_number: 1, expected: \"\\\"6\\\"\", actual: \"\\\"8\\\"\" }",
+      "group": "cayenne"
+    },
+    {
+      "run": "cayenne-partition-key-move",
+      "who": "cdc-object-native",
+      "key": "query: SELECT id, region, v FROM ev #4",
+      "kind": "wrong-answer",
+      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: RowCountMismatch { expected: 6, actual: 8 }",
+      "group": "cayenne"
+    },
+    {
+      "run": "cayenne-partition-key-move",
+      "who": "cdc-object-native",
+      "key": "query: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM ev #3",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: DataMismatch { column: \"n\", row_number: 1, expected: \"\\\"6\\\"\", actual: \"\\\"8\\\"\" }",
+      "group": "cayenne"
+    },
+    {
+      "run": "cayenne-partition-key-move",
+      "who": "cdc-object-native",
+      "key": "query: SELECT id, region, v FROM ev #5",
+      "kind": "wrong-answer",
+      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: RowCountMismatch { expected: 6, actual: 8 }",
+      "group": "cayenne"
+    },
+    {
+      "run": "cayenne-partition-key-move",
+      "who": "cdc-object-native",
+      "key": "query: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM ev #4",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: DataMismatch { column: \"n\", row_number: 1, expected: \"\\\"6\\\"\", actual: \"\\\"8\\\"\" }",
+      "group": "cayenne"
+    },
+    {
+      "run": "cayenne-partition-key-move",
+      "who": "cdc-object-native",
+      "key": "query: SELECT id, region, v FROM ev #6",
+      "kind": "wrong-answer",
+      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: RowCountMismatch { expected: 6, actual: 9 }",
+      "group": "cayenne"
+    },
+    {
+      "run": "cayenne-partition-key-move",
+      "who": "cdc-object-native",
+      "key": "query: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM ev #5",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: DataMismatch { column: \"n\", row_number: 1, expected: \"\\\"6\\\"\", actual: \"\\\"9\\\"\" }",
       "group": "cayenne"
     },
     {
       "run": "cayenne-partition-key-move",
       "who": "write",
-      "key": "query: SELECT id, region, v FROM ev ORDER BY id, region",
+      "key": "query: SELECT id, region, v FROM ev #2",
       "kind": "wrong-answer",
-      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: RowCountMismatch { expected: 3, actual: 4 }",
+      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: RowCountMismatch { expected: 6, actual: 8 }",
+      "group": "cayenne"
+    },
+    {
+      "run": "cayenne-partition-key-move",
+      "who": "write",
+      "key": "query: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM ev",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: DataMismatch { column: \"n\", row_number: 1, expected: \"\\\"6\\\"\", actual: \"\\\"8\\\"\" }",
+      "group": "cayenne"
+    },
+    {
+      "run": "cayenne-partition-key-move",
+      "who": "write",
+      "key": "query: SELECT id, v FROM ev WHERE region = 'us'",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: RowCountMismatch { expected: 1, actual: 3 }",
+      "group": "cayenne"
+    },
+    {
+      "run": "cayenne-partition-key-move",
+      "who": "write",
+      "key": "query: SELECT id, region, v FROM ev #3",
+      "kind": "wrong-answer",
+      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: RowCountMismatch { expected: 6, actual: 8 }",
+      "group": "cayenne"
+    },
+    {
+      "run": "cayenne-partition-key-move",
+      "who": "write",
+      "key": "query: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM ev #2",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: DataMismatch { column: \"n\", row_number: 1, expected: \"\\\"6\\\"\", actual: \"\\\"8\\\"\" }",
+      "group": "cayenne"
+    },
+    {
+      "run": "cayenne-partition-key-move",
+      "who": "write",
+      "key": "query: SELECT id, region, v FROM ev #4",
+      "kind": "wrong-answer",
+      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: RowCountMismatch { expected: 6, actual: 8 }",
+      "group": "cayenne"
+    },
+    {
+      "run": "cayenne-partition-key-move",
+      "who": "write",
+      "key": "query: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM ev #3",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: DataMismatch { column: \"n\", row_number: 1, expected: \"\\\"6\\\"\", actual: \"\\\"8\\\"\" }",
+      "group": "cayenne"
+    },
+    {
+      "run": "cayenne-partition-key-move",
+      "who": "write",
+      "key": "query: SELECT id, region, v FROM ev #5",
+      "kind": "wrong-answer",
+      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: RowCountMismatch { expected: 6, actual: 8 }",
+      "group": "cayenne"
+    },
+    {
+      "run": "cayenne-partition-key-move",
+      "who": "write",
+      "key": "query: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM ev #4",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: DataMismatch { column: \"n\", row_number: 1, expected: \"\\\"6\\\"\", actual: \"\\\"8\\\"\" }",
+      "group": "cayenne"
+    },
+    {
+      "run": "cayenne-partition-key-move",
+      "who": "write",
+      "key": "query: SELECT id, region, v FROM ev #6",
+      "kind": "wrong-answer",
+      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: RowCountMismatch { expected: 6, actual: 9 }",
+      "group": "cayenne"
+    },
+    {
+      "run": "cayenne-partition-key-move",
+      "who": "write",
+      "key": "query: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM ev #5",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: DataMismatch { column: \"n\", row_number: 1, expected: \"\\\"6\\\"\", actual: \"\\\"9\\\"\" }",
+      "group": "cayenne"
+    },
+    {
+      "run": "cayenne-partition-key-move",
+      "who": "write-object-native",
+      "key": "query: SELECT id, region, v FROM ev #2",
+      "kind": "wrong-answer",
+      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: RowCountMismatch { expected: 6, actual: 8 }",
+      "group": "cayenne"
+    },
+    {
+      "run": "cayenne-partition-key-move",
+      "who": "write-object-native",
+      "key": "query: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM ev",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: DataMismatch { column: \"n\", row_number: 1, expected: \"\\\"6\\\"\", actual: \"\\\"8\\\"\" }",
+      "group": "cayenne"
+    },
+    {
+      "run": "cayenne-partition-key-move",
+      "who": "write-object-native",
+      "key": "query: SELECT id, v FROM ev WHERE region = 'us'",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: RowCountMismatch { expected: 1, actual: 3 }",
+      "group": "cayenne"
+    },
+    {
+      "run": "cayenne-partition-key-move",
+      "who": "write-object-native",
+      "key": "query: SELECT id, region, v FROM ev #3",
+      "kind": "wrong-answer",
+      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: RowCountMismatch { expected: 6, actual: 8 }",
+      "group": "cayenne"
+    },
+    {
+      "run": "cayenne-partition-key-move",
+      "who": "write-object-native",
+      "key": "query: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM ev #2",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: DataMismatch { column: \"n\", row_number: 1, expected: \"\\\"6\\\"\", actual: \"\\\"8\\\"\" }",
+      "group": "cayenne"
+    },
+    {
+      "run": "cayenne-partition-key-move",
+      "who": "write-object-native",
+      "key": "query: SELECT id, region, v FROM ev #4",
+      "kind": "wrong-answer",
+      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: RowCountMismatch { expected: 6, actual: 8 }",
+      "group": "cayenne"
+    },
+    {
+      "run": "cayenne-partition-key-move",
+      "who": "write-object-native",
+      "key": "query: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM ev #3",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: DataMismatch { column: \"n\", row_number: 1, expected: \"\\\"6\\\"\", actual: \"\\\"8\\\"\" }",
+      "group": "cayenne"
+    },
+    {
+      "run": "cayenne-partition-key-move",
+      "who": "write-object-native",
+      "key": "query: SELECT id, region, v FROM ev #5",
+      "kind": "wrong-answer",
+      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: RowCountMismatch { expected: 6, actual: 8 }",
+      "group": "cayenne"
+    },
+    {
+      "run": "cayenne-partition-key-move",
+      "who": "write-object-native",
+      "key": "query: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM ev #4",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: DataMismatch { column: \"n\", row_number: 1, expected: \"\\\"6\\\"\", actual: \"\\\"8\\\"\" }",
+      "group": "cayenne"
+    },
+    {
+      "run": "cayenne-partition-key-move",
+      "who": "write-object-native",
+      "key": "query: SELECT id, region, v FROM ev #6",
+      "kind": "wrong-answer",
+      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: RowCountMismatch { expected: 6, actual: 9 }",
+      "group": "cayenne"
+    },
+    {
+      "run": "cayenne-partition-key-move",
+      "who": "write-object-native",
+      "key": "query: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM ev #5",
+      "kind": "wrong-answer",
+      "signature": "answer differs from the expected one: DataMismatch { column: \"n\", row_number: 1, expected: \"\\\"6\\\"\", actual: \"\\\"9\\\"\" }",
       "group": "cayenne"
     }
   ],
