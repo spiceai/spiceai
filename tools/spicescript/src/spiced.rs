@@ -957,6 +957,16 @@ impl Spiced {
     /// Runs a statement over Flight SQL `ExecuteUpdate`, returning the count
     /// of rows it reports affected.
     pub async fn flight_update(&self, sql: &str, key: &Key) -> Result<i64> {
+        let mut client = self.flight_sql_client(key).await?;
+        Ok(client.execute_update(sql.to_string(), None).await?)
+    }
+
+    /// A Flight SQL client, connected and (with a key) authenticated, for
+    /// several statements on one connection.
+    pub async fn flight_sql_client(
+        &self,
+        key: &Key,
+    ) -> Result<arrow_flight::sql::client::FlightSqlServiceClient<tonic::transport::Channel>> {
         use arrow_flight::sql::client::FlightSqlServiceClient;
         let channel =
             tonic::transport::Endpoint::from_shared(format!("http://127.0.0.1:{}", self.flight))?
@@ -972,7 +982,7 @@ impl Spiced {
         if let Some(key) = key {
             client.handshake("spicescript", &key).await?;
         }
-        Ok(client.execute_update(sql.to_string(), None).await?)
+        Ok(client)
     }
 
     /// Runs `sql` as a Flight SQL prepared statement with `parameters` bound,
