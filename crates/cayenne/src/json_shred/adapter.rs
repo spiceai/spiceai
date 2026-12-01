@@ -966,7 +966,7 @@ mod tests {
         use arrow::datatypes::UInt32Type;
 
         let dir = tempfile::tempdir().expect("temp dir");
-        let rows = 3 * 8192;
+        let rows: usize = 3 * 8192;
         // Rows of the first block hold "a", "b" and NULL; rows after it only "c".
         let services: StringArray = (0..rows)
             .map(|row| {
@@ -1082,15 +1082,16 @@ mod tests {
                 .as_any()
                 .downcast_ref::<Int64Array>()
                 .expect("ids");
-            let plain = arrow::compute::cast(batch.column(1), &DataType::Utf8).expect("cast back");
-            let plain = plain
+            let cast_back =
+                arrow::compute::cast(batch.column(1), &DataType::Utf8).expect("cast back");
+            let texts = cast_back
                 .as_any()
                 .downcast_ref::<StringArray>()
                 .expect("strings");
             for row in 0..batch.num_rows() {
                 read.push((
                     ids.value(row),
-                    plain.is_valid(row).then(|| plain.value(row).to_string()),
+                    texts.is_valid(row).then(|| texts.value(row).to_string()),
                 ));
             }
         }
