@@ -1704,6 +1704,53 @@ async fn cluster_file_create_whose_recreate_fails_keeps_rows_and_state_together(
     after.release_writer_leases().await;
 }
 
+/// Single-instance UPDATE uses the same partition boundary on either metastore.
+#[tokio::test]
+async fn single_instance_update_refuses_partition_moves() {
+    for flag in ["disabled", "enabled"] {
+        let base = tempfile::tempdir().expect("directory");
+        let mut source = dataset(base.path(), "orders", flag, Mode::File);
+        let mut acceleration = source.acceleration().expect("acceleration").clone();
+        acceleration.partition_by = vec![spicepod::partitioning::PartitionedBy {
+            name: "id".into(),
+            expression: "id".into(),
+        }];
+        source.set_acceleration(acceleration);
+        let (accelerator, table) = start(&source).await;
+        load(&accelerator, &source, &table, 1..3).await;
+        let ctx = SessionContext::new();
+        ctx.register_table("orders", Arc::clone(&table))
+            .expect("register");
+        for sql in [
+            "UPDATE orders SET id = 2 WHERE id = 1",
+            "UPDATE orders SET id = 4 WHERE id = 1",
+            "UPDATE orders SET id = id + 1 WHERE id = 1",
+        ] {
+            let error = async { ctx.sql(sql).await?.collect().await }
+                .await
+                .expect_err("partition move must be refused")
+                .to_string();
+            assert!(
+                error.contains("cannot run an UPDATE that changes 'id'"),
+                "{flag}: {sql}: {error}"
+            );
+        }
+        ctx.sql("UPDATE orders SET v = 99 WHERE id = 1")
+            .await
+            .expect("plan non-partition update")
+            .collect()
+            .await
+            .expect("update value");
+        ctx.sql("UPDATE orders SET id = id WHERE id = 1")
+            .await
+            .expect("plan identity update")
+            .collect()
+            .await
+            .expect("identity update");
+        assert_eq!(row_count(&table).await, 2);
+    }
+}
+
 /// Keys outside the partition expression have one visible copy after each write.
 #[tokio::test]
 async fn partition_moves_upsert_and_plain_insert() {

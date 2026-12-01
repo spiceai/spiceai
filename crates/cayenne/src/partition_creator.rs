@@ -394,7 +394,7 @@ impl CayennePartitionCreator {
 }
 
 /// The refusal of an UPDATE that sets `partition`, the partition expression whose value
-/// it would change, on a cluster executor: UPDATE rewrites rows within their partition.
+/// it would change: UPDATE rewrites rows within their partition.
 fn partition_update_refusal(dataset: &str, partition: &str) -> String {
     format!(
         "Dataset '{dataset}' (cayenne) cannot run an UPDATE that changes '{partition}', because its rows would move to another partition. Delete the rows, then insert their replacements. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
@@ -408,16 +408,27 @@ impl PartitionCreator for CayennePartitionCreator {
         filters: &[Expr],
         assignments: &[(String, Expr)],
     ) -> Result<(), DataFusionError> {
-        if !self.assignment_scoped {
+        let native = self
+            .assignment_scoped
+            .then(|| {
+                self.catalog
+                    .as_any()
+                    .downcast_ref::<crate::metastore::object_native::ObjectNativeCatalog>()
+            })
+            .flatten();
+        // Without ownership to check, only an assignment to a partition column
+        // can move a row, so any other mutation needs no catalog read.
+        if native.is_none()
+            && !self.partition_by.iter().any(|partition| {
+                partition
+                    .expression
+                    .column_refs()
+                    .iter()
+                    .any(|column| assignments.iter().any(|(name, _)| name == &column.name))
+            })
+        {
             return Ok(());
         }
-        let Some(native) = self
-            .catalog
-            .as_any()
-            .downcast_ref::<crate::metastore::object_native::ObjectNativeCatalog>()
-        else {
-            return Ok(());
-        };
         self.catalog
             .follow_commits(&self.table_id)
             .await
@@ -451,13 +462,15 @@ impl PartitionCreator for CayennePartitionCreator {
             if excluded {
                 continue;
             }
-            native
-                .ensure_partition_held(
-                    &self.table_name,
-                    &partition.partition_columns,
-                    &partition.partition_values,
-                )
-                .map_err(|source| DataFusionError::External(Box::new(source)))?;
+            if let Some(native) = native {
+                native
+                    .ensure_partition_held(
+                        &self.table_name,
+                        &partition.partition_columns,
+                        &partition.partition_values,
+                    )
+                    .map_err(|source| DataFusionError::External(Box::new(source)))?;
+            }
             let mut target = partition.partition_values.clone();
             for (index, partition_expr) in self.partition_by.iter().enumerate() {
                 if !partition_expr
@@ -499,9 +512,11 @@ impl PartitionCreator for CayennePartitionCreator {
                     encode_key(&value.cast_to(&partition_expr.expression.get_type(&schema)?)?)
                         .map_err(|source| DataFusionError::External(Box::new(source)))?;
             }
-            native
-                .ensure_partition_held(&self.table_name, &partition.partition_columns, &target)
-                .map_err(|source| DataFusionError::External(Box::new(source)))?;
+            if let Some(native) = native {
+                native
+                    .ensure_partition_held(&self.table_name, &partition.partition_columns, &target)
+                    .map_err(|source| DataFusionError::External(Box::new(source)))?;
+            }
             if let Some(changed) = self
                 .partition_by
                 .iter()
