@@ -430,10 +430,15 @@ pub enum Error {
         change: String,
     },
 
-    #[snafu(display("{}", shared_schema_recreate_message(dataset_name, reason)))]
+    #[snafu(display(
+        "{}",
+        shared_schema_recreate_message(dataset_name, reason, *policy, *evolving_policy)
+    ))]
     SharedSchemaRecreate {
         dataset_name: String,
         reason: String,
+        policy: OnSchemaChange,
+        evolving_policy: Option<OnSchemaChange>,
     },
 
     #[snafu(display("{}", shared_settings_recreate_message(dataset_name, reason)))]
@@ -889,11 +894,52 @@ fn shared_settings_recreate_message(dataset: &str, reason: &str) -> String {
     )
 }
 
-fn shared_schema_recreate_message(dataset: &str, reason: &str) -> String {
+/// The least `on_schema_change` policy that would apply the change from `current` to
+/// `incoming` in place where `policy` does not, so the refusal to rebuild a shared copy can
+/// name a recovery that keeps the copy. `None` when no policy evolves the change in place
+/// (`in_place_supported` is false for an engine or refresh mode without in-place
+/// evolution), or when `policy` already does.
+fn policy_that_evolves_in_place(
+    current: &Schema,
+    incoming: &Schema,
+    ctx: &EvolutionContext<'_>,
+    policy: OnSchemaChange,
+    in_place_supported: bool,
+) -> Option<OnSchemaChange> {
+    if !in_place_supported {
+        return None;
+    }
+    let SchemaEvolution::Widening(plan) =
+        arrow_tools::schema_evolution::classify(current, incoming, ctx)
+    else {
+        return None;
+    };
+    if evolution_allowed(policy, &plan) {
+        return None;
+    }
+    [
+        OnSchemaChange::AppendNewColumns,
+        OnSchemaChange::SyncAllColumns,
+    ]
+    .into_iter()
+    .find(|candidate| evolution_allowed(*candidate, &plan))
+}
+
+fn shared_schema_recreate_message(
+    dataset: &str,
+    reason: &str,
+    policy: OnSchemaChange,
+    evolving_policy: Option<OnSchemaChange>,
+) -> String {
     let reason = util::single_line(reason);
-    format!(
-        "Failed to load dataset '{dataset}' (cayenne): the source schema changed in a way the acceleration cannot apply in place ({reason}), and rebuilding it would drop its copy in the state location, which other Spice instances may be serving. This instance does not load the dataset; the other instances keep serving its existing rows. Revert the source schema change to load it again. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
-    )
+    match evolving_policy {
+        Some(evolving_policy) => format!(
+            "Failed to load dataset '{dataset}' (cayenne): the source schema changed in a way `on_schema_change: {policy}` does not apply in place ({reason}), and rebuilding the acceleration would drop its copy in the state location, which other Spice instances may be serving. This instance does not load the dataset; the other instances keep serving its existing rows. Set `on_schema_change: {evolving_policy}` to apply the change in place, or revert the source schema change, to load it again. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+        ),
+        None => format!(
+            "Failed to load dataset '{dataset}' (cayenne): the source schema changed in a way the acceleration cannot apply in place ({reason}), and rebuilding it would drop its copy in the state location, which other Spice instances may be serving. This instance does not load the dataset; the other instances keep serving its existing rows. Revert the source schema change to load it again. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+        ),
+    }
 }
 
 /// The line an operator reads when an acceleration is rebuilt: for changed settings its
@@ -5613,12 +5659,23 @@ impl DataFusion {
             );
             return Ok(Some(Arc::clone(&comparison_schema)));
         }
-        // Refuses only what would drop the copy: a recreate on a shared copy.
+        // Refuses only what would drop the copy: a recreate on a shared copy. When
+        // another policy would evolve the change in place, the refusal names it.
+        let in_place_supported = refresh_mode != RefreshMode::Caching
+            && engine_supports_in_place_evolution(acceleration_settings.engine);
         let refuse_shared_recreate = |reason: &str| -> Result<()> {
             if allow_recreate && shared_copy {
                 SharedSchemaRecreateSnafu {
                     dataset_name: dataset.name.to_string(),
                     reason: reason.to_string(),
+                    policy,
+                    evolving_policy: policy_that_evolves_in_place(
+                        &comparison_schema,
+                        refresh_schema,
+                        &EvolutionContext { constraint_columns },
+                        policy,
+                        in_place_supported,
+                    ),
                 }
                 .fail()
             } else {
@@ -9082,16 +9139,159 @@ mod tests {
     fn shared_schema_recreate_message_names_the_copy_and_recovery() {
         let expected = "Failed to load dataset 'orders' (cayenne): the source schema changed in a way the acceleration cannot apply in place (v changed from Int32 to Utf8), and rebuilding it would drop its copy in the state location, which other Spice instances may be serving. This instance does not load the dataset; the other instances keep serving its existing rows. Revert the source schema change to load it again. See: https://spiceai.org/docs/components/data-accelerators/cayenne";
         assert_eq!(
-            shared_schema_recreate_message("orders", "v changed from Int32 to Utf8"),
+            shared_schema_recreate_message(
+                "orders",
+                "v changed from Int32 to Utf8",
+                OnSchemaChange::Block,
+                None
+            ),
             expected
         );
         assert_eq!(
             Error::SharedSchemaRecreate {
                 dataset_name: "orders".to_string(),
-                reason: "v changed from Int32 to Utf8".to_string()
+                reason: "v changed from Int32 to Utf8".to_string(),
+                policy: OnSchemaChange::Block,
+                evolving_policy: None,
             }
             .to_string(),
             expected
+        );
+    }
+
+    #[test]
+    fn shared_schema_recreate_message_names_the_policy_that_evolves_in_place() {
+        let expected = "Failed to load dataset 'orders' (cayenne): the source schema changed in a way `on_schema_change: block` does not apply in place (1 added column (note)), and rebuilding the acceleration would drop its copy in the state location, which other Spice instances may be serving. This instance does not load the dataset; the other instances keep serving its existing rows. Set `on_schema_change: append_new_columns` to apply the change in place, or revert the source schema change, to load it again. See: https://spiceai.org/docs/components/data-accelerators/cayenne";
+        assert_eq!(
+            shared_schema_recreate_message(
+                "orders",
+                "1 added column (note)",
+                OnSchemaChange::Block,
+                Some(OnSchemaChange::AppendNewColumns)
+            ),
+            expected
+        );
+        assert_eq!(
+            Error::SharedSchemaRecreate {
+                dataset_name: "orders".to_string(),
+                reason: "1 added column (note)".to_string(),
+                policy: OnSchemaChange::Block,
+                evolving_policy: Some(OnSchemaChange::AppendNewColumns),
+            }
+            .to_string(),
+            expected
+        );
+    }
+
+    fn decide_shared_recreate_recovery(
+        current: Vec<(&str, DataType)>,
+        incoming: Vec<(&str, DataType)>,
+        policy: OnSchemaChange,
+        in_place_supported: bool,
+    ) -> Option<OnSchemaChange> {
+        let schema = |fields: Vec<(&str, DataType)>| {
+            Schema::new(
+                fields
+                    .into_iter()
+                    .map(|(name, data_type)| Field::new(name, data_type, true))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        policy_that_evolves_in_place(
+            &schema(current),
+            &schema(incoming),
+            &EvolutionContext {
+                constraint_columns: &[],
+            },
+            policy,
+            in_place_supported,
+        )
+    }
+
+    #[test]
+    fn shared_schema_recreate_added_column_under_block_names_append_new_columns() {
+        // The `file_update` fallback under the default `block` policy.
+        assert_eq!(
+            decide_shared_recreate_recovery(
+                vec![("v", DataType::Int32)],
+                vec![("v", DataType::Int32), ("note", DataType::Utf8)],
+                OnSchemaChange::Block,
+                true,
+            ),
+            Some(OnSchemaChange::AppendNewColumns)
+        );
+    }
+
+    #[test]
+    fn shared_schema_recreate_widening_under_append_new_columns_names_sync_all_columns() {
+        assert_eq!(
+            decide_shared_recreate_recovery(
+                vec![("v", DataType::Int32)],
+                vec![("v", DataType::Int64)],
+                OnSchemaChange::AppendNewColumns,
+                true,
+            ),
+            Some(OnSchemaChange::SyncAllColumns)
+        );
+    }
+
+    #[test]
+    fn shared_schema_recreate_widening_and_added_column_under_block_names_sync_all_columns() {
+        // The least policy that covers the whole change.
+        assert_eq!(
+            decide_shared_recreate_recovery(
+                vec![("v", DataType::Int32)],
+                vec![("v", DataType::Int64), ("note", DataType::Utf8)],
+                OnSchemaChange::Block,
+                true,
+            ),
+            Some(OnSchemaChange::SyncAllColumns)
+        );
+    }
+
+    #[test]
+    fn shared_schema_recreate_change_no_policy_evolves_names_no_policy() {
+        // A narrowing.
+        for policy in [OnSchemaChange::Block, OnSchemaChange::AppendNewColumns] {
+            assert_eq!(
+                decide_shared_recreate_recovery(
+                    vec![("v", DataType::Int64)],
+                    vec![("v", DataType::Int32)],
+                    policy,
+                    true,
+                ),
+                None
+            );
+        }
+        // A dropped column.
+        assert_eq!(
+            decide_shared_recreate_recovery(
+                vec![("v", DataType::Int32), ("note", DataType::Utf8)],
+                vec![("v", DataType::Int32)],
+                OnSchemaChange::Block,
+                true,
+            ),
+            None
+        );
+        // An engine or refresh mode without in-place evolution: no policy helps.
+        assert_eq!(
+            decide_shared_recreate_recovery(
+                vec![("v", DataType::Int32)],
+                vec![("v", DataType::Int32), ("note", DataType::Utf8)],
+                OnSchemaChange::Block,
+                false,
+            ),
+            None
+        );
+        // The policy already evolves the change, so naming one would not help.
+        assert_eq!(
+            decide_shared_recreate_recovery(
+                vec![("v", DataType::Int32)],
+                vec![("v", DataType::Int32), ("note", DataType::Utf8)],
+                OnSchemaChange::AppendNewColumns,
+                true,
+            ),
+            None
         );
     }
 
