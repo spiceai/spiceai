@@ -2590,6 +2590,9 @@ mod snapshot_metrics {
         async fn set_schema(&self, _schema: &SchemaRef) -> dataset_checkpoint::Result<()> {
             Ok(())
         }
+        async fn record_schema(&self, _schema: &SchemaRef) -> dataset_checkpoint::Result<()> {
+            Ok(())
+        }
 
         async fn delete(&self) -> dataset_checkpoint::Result<()> {
             Ok(())

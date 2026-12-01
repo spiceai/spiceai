@@ -1,0 +1,166 @@
+name: object-native-caching-disabled
+duration: 11s
+description: >
+  Two instances run one Spicepod against one state location with
+  `runtime.params.cayenne_vnext` enabled. A `refresh_mode: caching` dataset is
+  each instance's own: each fills it from its own misses with its own requests,
+  losing one instance's disk leaves the other's entries in place, and a miss is
+  answered while the instance that writes the location is down. A `sink`
+  dataset of OpenTelemetry metrics, which is never refreshed (its refresh mode
+  is `disabled`), is the location's: data points ingested on the writer are
+  served by both instances, after a restart, and after an empty-disk
+  replacement.
+
+sources:
+  # One mock API per instance, so each instance's requests are counted apart.
+  api: { kind: mock-http }
+  # Its shared bucket holds the state location both instances use.
+  lake: { kind: rustfs }
+
+variants:
+  a: {}
+  b: {}
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: object-native-caching-disabled
+  runtime:
+    caching: { sql_results: { enabled: false } }
+    params: { cayenne_vnext: enabled }
+    state:
+      location: s3://${sources.lake.shared_bucket}/state/
+      params:
+        s3_endpoint: ${sources.lake.endpoint}
+        s3_region: us-east-1
+        s3_auth: key
+        s3_key: ${sources.lake.key}
+        s3_secret: ${sources.lake.secret}
+        allow_http: 'true'
+  datasets:
+    - from: ${sources.api.url}/v1
+      name: cached
+      params: { file_format: json, allowed_request_paths: '/*', request_query_filters: enabled, max_retries: '0', response_cache_max_size_bytes: '0' }
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: caching, params: { caching_ttl: 1h } }
+    # Never refreshed: its rows are the OTLP metric `kept`'s data points
+    # ingested on `/v1/metrics`.
+    - from: sink
+      name: kept
+      access: read_write
+      acceleration: { enabled: true, engine: cayenne, mode: file }
+
+defaults:
+  # The instances share one location, so they run side by side.
+  run-variants: side-by-side
+  compare-variants: false
+
+steps:
+  - source-exec:
+      api:
+        - "{ path: /v1/items, headers: { content-type: application/json }, body: '[{\"k\": \"items\", \"v\": 1}]' }"
+        - "{ path: /v1/other, headers: { content-type: application/json }, body: '[{\"k\": \"other\", \"v\": 2}]' }"
+
+  # A starts first and writes the location; B serves it as a replica.
+  - start: {}
+    only: a
+  - start: {}
+    only: b
+
+  # Each instance fills its own cache from its own miss: B's request reaches
+  # B's API only, and A's miss is a request of A's own.
+  - query: SELECT content FROM cached WHERE request_path = '/items'
+    expect: { rows: [['{"k":"items","v":1}']] }
+    only: b
+  - source-query: { api: count /v1/items }
+    expect: { rows: [['1']] }
+    only: b
+  - source-query: { api: count /v1/items }
+    expect: { rows: [['0']] }
+    only: a
+  - query: SELECT content FROM cached WHERE request_path = '/items'
+    expect: { rows: [['{"k":"items","v":1}']] }
+    only: a
+  - source-query: { api: count /v1/items }
+    expect: { rows: [['1']] }
+  # Asked again, each answers from its own entry.
+  - query: SELECT content FROM cached WHERE request_path = '/items'
+    expect: { rows: [['{"k":"items","v":1}']] }
+  - source-query: { api: count /v1/items }
+    expect: { rows: [['1']] }
+  # The population is the instance's own: none of it is in the shared location.
+  - assert-files: { contains: ['^\.spice/data/instance/cayenne/v1/catalog/head$'] }
+  - assert-objects: { source: lake, prefix: state/cayenne/v1/catalog, max: 0 }
+    only: a
+
+  # `kept` is never refreshed: its rows are the data points ingested on the
+  # writer, and the replica serves them from the location.
+  - http:
+      path: /v1/metrics
+      method: POST
+      headers: { content-type: application/json }
+      body: '{"resourceMetrics":[{"resource":{"attributes":[]},"scopeMetrics":[{"scope":{},"metrics":[{"name":"kept","gauge":{"dataPoints":[{"timeUnixNano":"1700000000000000000","asDouble":1.5,"attributes":[{"key":"region","value":{"stringValue":"us"}}]},{"timeUnixNano":"1700000001000000000","asDouble":2.5,"attributes":[{"key":"region","value":{"stringValue":"eu"}}]}]}}]}]}]}'
+    expect: { status: 200 }
+    only: a
+  - query: SELECT region, value, time_unix_nano FROM kept ORDER BY time_unix_nano
+    expect: { rows: [[us, '1.5', '1700000000000000000'], [eu, '2.5', '1700000001000000000']] }
+    eventually: 30s
+    only: a
+  - query: SELECT region, value, time_unix_nano FROM kept ORDER BY time_unix_nano
+    expect: { rows: [[us, '1.5', '1700000000000000000'], [eu, '2.5', '1700000001000000000']] }
+    eventually: 60s
+    only: b
+  - http:
+      path: /v1/metrics
+      method: POST
+      headers: { content-type: application/json }
+      body: '{"resourceMetrics":[{"resource":{"attributes":[]},"scopeMetrics":[{"scope":{},"metrics":[{"name":"kept","gauge":{"dataPoints":[{"timeUnixNano":"1700000002000000000","asDouble":3.5,"attributes":[{"key":"region","value":{"stringValue":"ap"}}]}]}}]}]}]}'
+    expect: { status: 200 }
+    only: a
+  - query: SELECT region, value, time_unix_nano FROM kept ORDER BY time_unix_nano
+    expect: { rows: &kept [[us, '1.5', '1700000000000000000'], [eu, '2.5', '1700000001000000000'], [ap, '3.5', '1700000002000000000']] }
+    eventually: 60s
+    only: b
+
+  # B restarts, then loses its disk: its cache starts empty and refills from a
+  # request of its own, A's entry stays, and B serves `kept` from the location.
+  - restart: {}
+    only: b
+  - query: SELECT region, value, time_unix_nano FROM kept ORDER BY time_unix_nano
+    expect: { rows: *kept }
+    eventually: 60s
+    only: b
+  - kill-spiced: {}
+    only: b
+  - wipe-instance-dir: {}
+    only: b
+  - start: {}
+    only: b
+  - query: SELECT region, value, time_unix_nano FROM kept ORDER BY time_unix_nano
+    expect: { rows: *kept }
+    eventually: 60s
+    only: b
+  - query: SELECT content FROM cached WHERE request_path = '/items'
+    expect: { rows: [['{"k":"items","v":1}']] }
+    only: b
+  - source-query: { api: count /v1/items }
+    expect: { rows: [['2']] }
+    only: b
+  - query: SELECT content FROM cached WHERE request_path = '/items'
+    expect: { rows: [['{"k":"items","v":1}']] }
+    only: a
+  - source-query: { api: count /v1/items }
+    expect: { rows: [['1']] }
+    only: a
+
+  # The writer is down: a miss on B is still B's own request and answer.
+  - kill-spiced: {}
+    only: a
+  - query: SELECT content FROM cached WHERE request_path = '/other'
+    expect: { rows: [['{"k":"other","v":2}']] }
+    only: b
+  - source-query: { api: count /v1/other }
+    expect: { rows: [['1']] }
+    only: b
+  - query: SELECT region, value, time_unix_nano FROM kept ORDER BY time_unix_nano
+    expect: { rows: *kept }
+    only: b

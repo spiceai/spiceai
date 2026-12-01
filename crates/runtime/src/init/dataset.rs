@@ -327,7 +327,11 @@ impl Runtime {
         // Validate that no datasets with snapshots share acceleration files
         let initialized_sources: Vec<Arc<dyn AccelerationSource>> = startup_datasets
             .iter()
-            .filter(|ds| init_results.get(&ds.name).is_some_and(Result::is_ok))
+            .filter(|ds| match init_results.get(&ds.name) {
+                Some(Ok(_)) => true,
+                Some(Err(err)) => retries_initialization(err),
+                None => false,
+            })
             .map(|ds| ds.clone_arc())
             .collect();
         if let Err(err) =
@@ -357,19 +361,22 @@ impl Runtime {
 
         for ds in &startup_datasets {
             let bootstrap_status = match init_results.get(&ds.name) {
-                Some(Ok(status)) => status.clone(),
-                Some(Err(_)) => {
-                    // Error already logged in initialize_datasets_accelerators
-                    continue;
+                Some(Ok(status)) => {
+                    self.status
+                        .update_dataset(&ds.name, status::ComponentStatus::Initializing);
+                    status.clone()
                 }
+                // Error already logged in initialize_datasets_accelerators. The
+                // dataset keeps its error status while its load task retries.
+                Some(Err(err)) => match self.retried_initialization(ds, err) {
+                    Some(bootstrap) => bootstrap,
+                    None => continue,
+                },
                 None => {
                     tracing::error!("Dataset {} missing from initialization results", ds.name);
                     continue;
                 }
             };
-
-            self.status
-                .update_dataset(&ds.name, status::ComponentStatus::Initializing);
 
             if let Some(parent) = localpod_parent(ds) {
                 localpod_by_parent
@@ -513,7 +520,14 @@ impl Runtime {
         // parent dataset's task. Wording avoids the words "failed" / "error" so it
         // doesn't trip quickstart CI checks that grep spice.log for those tokens as a
         // sentinel for real failures.
-        let init_skipped = init_results.values().filter(|r| r.is_err()).count();
+        let init_skipped = init_results
+            .values()
+            .filter(|result| {
+                result
+                    .as_ref()
+                    .is_err_and(|err| !retries_initialization(err))
+            })
+            .count();
         let total = startup_datasets.len();
         if total > 0 {
             tracing::info!(
@@ -1032,8 +1046,20 @@ impl Runtime {
                         },
                     ));
                 };
-                // Initialization leaves a reader's restore pending, as at startup.
-                *bootstrap = result.map_err(RetryError::transient)?.restore_once().await;
+                match result {
+                    // Initialization leaves a reader's restore pending, as at startup.
+                    Ok(initialized) => *bootstrap = initialized.restore_once().await,
+                    Err(err) => {
+                        // The failed `initialize_accelerator` revoked the owner this
+                        // attempt held. Keep an owned reinitialization intent, so the
+                        // next attempt initializes again rather than loading with the
+                        // revoked bootstrap.
+                        if !bootstrap.needs_reinitialization() {
+                            *bootstrap = self.df.awaiting_accelerator_reinitialization(&ds.name);
+                        }
+                        return Err(RetryError::transient(err));
+                    }
+                }
             }
             match self
                 .try_load_dataset_once(
@@ -1137,8 +1163,17 @@ impl Runtime {
                 .await
                 .remove(&ds.name)
             {
-                Some(Ok(status)) => status,
-                Some(Err(_)) => return, // error already logged in initialize_datasets_accelerators
+                Some(Ok(status)) => {
+                    self.status
+                        .update_dataset(&ds.name, status::ComponentStatus::Initializing);
+                    status
+                }
+                // Error already logged in initialize_datasets_accelerators. The
+                // table keeps its error status while its load task retries.
+                Some(Err(err)) => match self.retried_initialization(&ds, &err) {
+                    Some(bootstrap) => bootstrap,
+                    None => return,
+                },
                 None => {
                     let message = format!(
                         "Dataset {} missing from accelerator initialization results",
@@ -1153,9 +1188,6 @@ impl Runtime {
                 }
             }
         };
-
-        self.status
-            .update_dataset(&ds.name, status::ComponentStatus::Initializing);
 
         let semaphore = Arc::clone(&self.dataset_load_semaphore);
         let load = self.dataset_loads.begin(&ds.name);
@@ -1353,7 +1385,9 @@ impl Runtime {
     /// a key its table has, so that dataset waits for its source once, and its next
     /// checkpoint records the key.
     async fn existing_acceleration_schema(ds: &Dataset) -> Option<arrow_schema::SchemaRef> {
-        let schema = crate::dataconnector::sink::recorded_checkpoint_schema(ds).await?;
+        // Only a load: a schema recorded for an acceleration no refresh loads is not
+        // one, and serving it would hide a dataset whose refresh mode changed.
+        let schema = crate::dataconnector::sink::loaded_checkpoint_schema(ds).await?;
         if records_acceleration_primary_key(&schema) {
             return Some(schema);
         }
@@ -2883,10 +2917,16 @@ impl Runtime {
         for ds in &datasets_to_apply {
             let bootstrap_status = match init_results.get(&ds.name) {
                 Some(Ok(status)) => status.clone(),
-                Some(Err(_)) => {
-                    // Error already logged in initialize_datasets_accelerators
-                    continue;
+                // Error already logged in initialize_datasets_accelerators. A dataset
+                // the change adds retries its initialization in its load task, as at
+                // startup.
+                Some(Err(err)) if !existing_datasets.iter().any(|d| d.name == ds.name) => {
+                    match self.retried_initialization(ds, err) {
+                        Some(bootstrap) => bootstrap,
+                        None => continue,
+                    }
                 }
+                Some(Err(_)) => continue,
                 None => {
                     tracing::error!("Dataset {} missing from initialization results", ds.name);
                     continue;
@@ -3286,6 +3326,14 @@ impl Runtime {
         init_results
     }
 
+    /// The bootstrap `ds` loads with after its accelerator failed to initialize with
+    /// `err`, when its load task retries the initialization with capped backoff:
+    /// the acceleration's object store was unreachable, and loads once it is back.
+    /// `None` when the failure is final, such as a configuration error.
+    fn retried_initialization(&self, ds: &Dataset, err: &Error) -> Option<AcceleratorBootstrap> {
+        retries_initialization(err).then(|| self.df.awaiting_accelerator_reinitialization(&ds.name))
+    }
+
     pub(crate) async fn get_initialized_datasets(
         self: Arc<Self>,
         app: &Arc<App>,
@@ -3526,6 +3574,14 @@ fn newest_by_time_without_overlap_warning(dataset_name: &str, time_column: &str)
     format!(
         "Dataset '{dataset_name}' keeps the newest version of each key by '{time_column}', but without `refresh_append_overlap` an append never re-reads late rows, so a late update is not loaded. Set `refresh_append_overlap` to how late rows can arrive. See: https://spiceai.org/docs/features/data-acceleration/constraints"
     )
+}
+
+/// Whether a dataset whose accelerator failed to initialize with `err` retries the
+/// initialization: the failure is an object store request a retry can clear, such
+/// as `runtime.state.location` being unreachable at startup.
+fn retries_initialization(err: &Error) -> bool {
+    matches!(err, Error::AcceleratorInitializationFailed { .. })
+        && runtime_acceleration::is_transient_object_store_failure(err)
 }
 
 /// Returns `true` when a dataset load failure cannot be cleared by retrying it.

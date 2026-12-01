@@ -2163,13 +2163,26 @@ impl DataFusion {
                     // Sink connectors don't know their schema until the first data is received. Park this registration until the schema is known via the first write.
                     self.runtime_status
                         .update_dataset(&dataset_table_ref, status::ComponentStatus::Ready);
-                    self.pending_sink_tables.write().await.insert(
-                        dataset_table_ref.clone(),
-                        Arc::new(Mutex::new(Some(PendingSinkRegistration {
-                            dataset: Arc::clone(&dataset),
-                            secrets: Arc::clone(&secrets),
-                        }))),
-                    );
+                    let slot = Arc::new(Mutex::new(Some(PendingSinkRegistration {
+                        dataset: Arc::clone(&dataset),
+                        secrets: Arc::clone(&secrets),
+                    })));
+                    self.pending_sink_tables
+                        .write()
+                        .await
+                        .insert(dataset_table_ref.clone(), Arc::clone(&slot));
+                    // An instance that serves an acceleration shared through a location
+                    // another instance writes never writes it itself, so no write here
+                    // ends the wait: the dataset is reloaded once the writer records it.
+                    if matches!(
+                        crate::dataaccelerator::spice_sys::shared_location_id(&dataset).await,
+                        Ok(Some(_))
+                    ) {
+                        self.io_runtime.spawn(reload_when_shared_sink_is_recorded(
+                            Arc::downgrade(&slot),
+                            self.writer_role_changes.clone(),
+                        ));
+                    }
                     None
                 } else {
                     self.register_accelerated_table(
@@ -8358,6 +8371,63 @@ async fn shared_initial_load_record(
         )
         .into(),
     })
+}
+
+/// How often a `sink` dataset waiting for its first write checks whether the
+/// instance that writes its shared acceleration has recorded it.
+const SHARED_SINK_RECORD_POLL: Duration = Duration::from_secs(5);
+
+/// Ask for a `sink` dataset waiting for its first write to be reloaded once its
+/// acceleration, shared through a location, records a schema: the instance that
+/// writes the location wrote it, and the reload registers the stored rows here.
+/// Ends when the wait does: a write here registered the dataset (emptying `slot`),
+/// or a reload or removal dropped the registration. Holds `slot` weakly, so the
+/// wait keeps neither the dataset nor the runtime alive.
+async fn reload_when_shared_sink_is_recorded(
+    slot: std::sync::Weak<Mutex<Option<PendingSinkRegistration>>>,
+    reloads: tokio::sync::mpsc::UnboundedSender<TableReference>,
+) {
+    // Whether the previous poll found the schema recorded with this instance writing
+    // the acceleration.
+    let mut seen_writing = false;
+    loop {
+        tokio::time::sleep(SHARED_SINK_RECORD_POLL).await;
+        let Some(slot) = slot.upgrade() else {
+            return;
+        };
+        let Some(dataset) = slot
+            .lock()
+            .await
+            .as_ref()
+            .map(|pending| Arc::clone(&pending.dataset))
+        else {
+            return;
+        };
+        drop(slot);
+        if crate::dataconnector::sink::accelerated_checkpoint_schema(&dataset)
+            .await
+            .is_some()
+        {
+            // A replica reloads at once. The instance that writes the acceleration
+            // registers it with its own first write, which records the schema while
+            // that registration runs, so it waits a poll for that write to empty the
+            // slot. One still waiting then took the acceleration over without a write
+            // of its own, and reloads like a replica. A role not known yet is asked
+            // again on the next poll.
+            match crate::dataaccelerator::spice_sys::writes_shared_acceleration(&dataset).await {
+                Some(false) => {
+                    let _ = reloads.send(dataset.name.clone());
+                    return;
+                }
+                Some(true) if seen_writing => {
+                    let _ = reloads.send(dataset.name.clone());
+                    return;
+                }
+                Some(true) => seen_writing = true,
+                None => seen_writing = false,
+            }
+        }
+    }
 }
 
 /// How often a table that serves the wrong writer role asks again for its

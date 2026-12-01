@@ -951,6 +951,9 @@ mod tests {
         async fn set_schema(&self, _: &SchemaRef) -> CheckpointResult<()> {
             Ok(())
         }
+        async fn record_schema(&self, _: &SchemaRef) -> CheckpointResult<()> {
+            Ok(())
+        }
         async fn delete(&self) -> CheckpointResult<()> {
             Ok(())
         }

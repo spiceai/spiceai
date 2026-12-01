@@ -1,0 +1,75 @@
+name: otlp-metrics-sink-restart
+duration: 3s
+description: >
+  A `sink` dataset that stores an OpenTelemetry metric in a Cayenne file
+  acceleration (its refresh mode resolves to `disabled`) serves its stored data
+  points after a restart, before any new export arrives, on the SQLite and the
+  object-native metastores: its acceleration records its schema although no
+  refresh loads it. That record is not a load, so the same dataset switched to
+  a source with `refresh_mode: full` loads the source rather than serving the
+  sink's rows. With `runtime.params.cayenne_vnext` enabled later, a sink SQLite
+  holds keeps serving its rows from SQLite.
+
+sources:
+  # The source the dataset is switched to at the end.
+  src: { kind: postgres }
+
+variants:
+  sqlite: {}
+  object-native: object-native
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: otlp-metrics-sink-restart
+  datasets:
+    # The dataset is named after the metric it stores.
+    - from: sink
+      name: requests
+      access: read_write
+      acceleration: { enabled: true, engine: cayenne, mode: file }
+
+defaults:
+  compare-variants: false
+  expect: { oracle: src }
+
+steps:
+  - source-exec:
+      src: "CREATE TABLE requests (region text, value double precision); INSERT INTO requests VALUES ('src1', 10), ('src2', 20);"
+  - start: {}
+  - http:
+      path: /v1/metrics
+      method: POST
+      headers: { content-type: application/json }
+      body: '{"resourceMetrics":[{"resource":{"attributes":[]},"scopeMetrics":[{"scope":{},"metrics":[{"name":"requests","gauge":{"dataPoints":[{"timeUnixNano":"1700000000000000000","asDouble":1.5,"attributes":[{"key":"region","value":{"stringValue":"us"}}]},{"timeUnixNano":"1700000001000000000","asDouble":2.5,"attributes":[{"key":"region","value":{"stringValue":"eu"}}]}]}}]}]}]}'
+    expect: { status: 200 }
+  - query: SELECT region, value, time_unix_nano FROM requests ORDER BY time_unix_nano
+    expect: { rows: &points [[us, '1.5', '1700000000000000000'], [eu, '2.5', '1700000001000000000']] }
+    eventually: 10s
+  # No export after the restart: the stored data points are served at once.
+  - restart: {}
+  - query: SELECT region, value, time_unix_nano FROM requests ORDER BY time_unix_nano
+    expect: { rows: *points }
+  - restart: {}
+  - query: SELECT region, value, time_unix_nano FROM requests ORDER BY time_unix_nano
+    expect: { rows: *points }
+  # With `runtime.params.cayenne_vnext` enabled, the rows SQLite holds keep
+  # serving from it: no source can load them into the new metastore again.
+  - restart: { patch: { spicepod: { runtime: { params: { cayenne_vnext: enabled } } } } }
+    only: sqlite
+  - query: SELECT region, value, time_unix_nano FROM requests ORDER BY time_unix_nano
+    expect: { rows: *points }
+    only: sqlite
+  # Switched to a source with `refresh_mode: full`, the dataset loads the source:
+  # the schema the sink recorded is not a load. The object-native metastore
+  # refuses a changed `from` on its own, so this runs on SQLite.
+  - stop: {}
+    only: sqlite
+  - start:
+      patch:
+        datasets:
+          requests: { from: 'postgres:public.requests', params: '${sources.src.params}', access: read, acceleration: { refresh_mode: full } }
+    only: sqlite
+  - query: SELECT region, value FROM requests
+    eventually: 20s
+    only: sqlite

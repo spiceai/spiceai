@@ -274,9 +274,15 @@ fn position(source: &str, partition: &str, value: Option<Vec<u8>>) -> Action {
         position: value.unwrap_or_default(),
     }))
 }
-fn invalid(error: impl std::fmt::Display) -> CatalogError {
-    CatalogError::InvalidOperationNoSource {
-        message: error.to_string(),
+/// A failed request to the store holding the metastore, kept as the error's source
+/// so a caller can tell an unreachable store from an invalid metastore.
+fn store_error(source: object_store::Error) -> CatalogError {
+    CatalogError::ObjectStore { source }
+}
+/// An invalid operation caused by `error`, kept as the error's source.
+fn invalid(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> CatalogError {
+    CatalogError::InvalidOperationCausedBy {
+        source: error.into(),
     }
 }
 fn validate_uuid(name: &str, value: &str) -> CatalogResult<()> {

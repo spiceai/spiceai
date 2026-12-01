@@ -1389,7 +1389,9 @@ impl Refresher {
         // (whose interval checkpoints without refreshing) nor was restored from one
         // (whose checkpoint is the snapshot's); for those, the last refresh is
         // reported once one completes.
-        if self.snapshot_config.is_none()
+        let refreshes = !matches!(acceleration_refresh_mode, AccelerationRefreshMode::Disabled);
+        if refreshes
+            && self.snapshot_config.is_none()
             && !self.bootstrap_status.is_bootstrapped()
             && let Some(checkpointer) = &self.checkpointer
             && let Ok(Some(last_refresh)) = checkpointer.last_checkpoint_time().await
@@ -1426,7 +1428,21 @@ impl Refresher {
             canonical_checkpoint_schema(&self.accelerator.schema(), &federated_schema);
 
         let mut on_start_refresh_external = match (acceleration_refresh_mode, time_column) {
-            (AccelerationRefreshMode::Disabled, _) => return Ok(None),
+            (AccelerationRefreshMode::Disabled, _) => {
+                // No refresh will checkpoint this acceleration, so its schema is recorded
+                // here: a start finds it and serves the stored rows (a `sink` registers
+                // from it) instead of waiting for the next write.
+                if let Some(checkpointer) = &checkpointer
+                    && !self.bootstrap_status.is_bootstrapped()
+                    && let Err(error) = checkpointer.record_schema(&checkpoint_schema).await
+                {
+                    tracing::warn!(
+                        "{}",
+                        unrecorded_schema_warning(&dataset_name, &error.to_string())
+                    );
+                }
+                return Ok(None);
+            }
             (
                 AccelerationRefreshMode::Append(receiver)
                 | AccelerationRefreshMode::Full(receiver)
@@ -2115,8 +2131,24 @@ async fn record_refresh_done(
     false
 }
 
+/// The warning for an acceleration no refresh writes whose schema could not be recorded.
+fn unrecorded_schema_warning(dataset: &TableReference, cause: &str) -> String {
+    format!(
+        "Failed to record the schema of dataset '{dataset}', so after a restart its stored rows are not served until the next write to it. Check that Spice can write the acceleration's metastore: `runtime.state.location`, or the `.spice/data` directory. See: https://spiceai.org/docs/components/data-accelerators. Cause: {cause}"
+    )
+}
+
 #[cfg(test)]
 mod tests {
+    /// The warning names the dataset and what the user observes, with the cause.
+    #[test]
+    fn unrecorded_schema_warning_names_the_dataset_and_its_effect() {
+        assert_eq!(
+            super::unrecorded_schema_warning(&TableReference::bare("kept"), "disk full"),
+            "Failed to record the schema of dataset 'kept', so after a restart its stored rows are not served until the next write to it. Check that Spice can write the acceleration's metastore: `runtime.state.location`, or the `.spice/data` directory. See: https://spiceai.org/docs/components/data-accelerators. Cause: disk full"
+        );
+    }
+
     use arrow::{
         array::{
             Array, ArrowNativeTypeOp, RecordBatch, StringArray, StructArray, TimestampSecondArray,
@@ -2471,6 +2503,12 @@ mod tests {
             _schema: &SchemaRef,
         ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             // Not needed for this test
+            Ok(())
+        }
+        async fn record_schema(
+            &self,
+            _schema: &SchemaRef,
+        ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             Ok(())
         }
 

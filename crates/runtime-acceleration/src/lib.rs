@@ -42,6 +42,22 @@ pub use schema_change::OnSchemaChange;
 pub use sidecar::{AcceleratorSidecar, OpenOption};
 pub use snapshot::{SnapshotDownloadInfo, SnapshotPoll, SnapshotPollOutcome};
 
+/// Whether `error`, or an error that caused it, is an object store request that a
+/// retry can clear: the store could not be reached, timed out, or answered with a
+/// server error. A store that refused the credentials, the request, or the
+/// configuration is not, so that failure is reported at once.
+#[must_use]
+pub fn is_transient_object_store_failure(error: &(dyn std::error::Error + 'static)) -> bool {
+    std::iter::successors(Some(error), |error| error.source())
+        .find_map(|error| error.downcast_ref::<object_store::Error>())
+        .is_some_and(|error| {
+            matches!(
+                error,
+                object_store::Error::Generic { .. } | object_store::Error::JoinError { .. }
+            )
+        })
+}
+
 #[derive(Debug, Snafu)]
 pub enum Error {
     #[snafu(display(
