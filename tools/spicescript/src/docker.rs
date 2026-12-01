@@ -238,6 +238,25 @@ impl Container {
             .with_context(|| format!("container {} does not publish {container_port}", self.name))
     }
 
+    /// The container's address on the network it joined (Docker's default
+    /// bridge when it joined none), where other containers on that network
+    /// reach its own ports directly, without the host's published ports. A
+    /// container sharing the host's or another container's network has none.
+    pub async fn bridge_ip(&self) -> Result<Option<String>> {
+        let settings = self
+            .docker
+            .inspect_container(&self.id, None::<InspectContainerOptions>)
+            .await
+            .with_context(|| format!("Failed to inspect container {}", self.name))?
+            .network_settings;
+        let network = self.network.as_deref().unwrap_or("bridge");
+        Ok(settings
+            .and_then(|s| s.networks)
+            .and_then(|mut networks| networks.remove(network))
+            .and_then(|endpoint| endpoint.ip_address)
+            .filter(|ip| !ip.is_empty()))
+    }
+
     /// Starts a stopped container and waits for it to be healthy.
     pub async fn resume(&self) -> Result<()> {
         self.docker
