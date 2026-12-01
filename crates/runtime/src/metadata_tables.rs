@@ -312,4 +312,36 @@ mod tests {
         assert!(!duckdb_version.is_empty());
         assert!(!sqlite_version.is_empty());
     }
+
+    #[tokio::test]
+    async fn runtime_metadata_tables_are_queryable() {
+        use datafusion::catalog::MemoryCatalogProvider;
+        use datafusion::execution::SessionStateBuilder;
+
+        let config = datafusion::prelude::SessionConfig::new()
+            .with_information_schema(true)
+            .with_create_default_catalog_and_schema(false);
+        let mut config = config;
+        config.options_mut().catalog.default_catalog = "spice".to_string();
+        config.options_mut().catalog.default_schema = "public".to_string();
+        let state = SessionStateBuilder::new()
+            .with_config(config)
+            .with_default_features()
+            .build();
+        let ctx = SessionContext::new_with_state(state);
+        let catalog = MemoryCatalogProvider::new();
+        catalog
+            .register_schema("runtime", Arc::new(datafusion::catalog::MemorySchemaProvider::new()))
+            .expect("register runtime schema");
+        ctx.register_catalog("spice", Arc::new(catalog))
+            .expect("register spice catalog");
+
+        register_metadata_tables(&ctx);
+
+        for table in [UDFS_TABLE, UDTFS_TABLE, BUILD_TABLE] {
+            let sql = format!("SELECT * FROM spice.runtime.{table} LIMIT 1");
+            let df = ctx.sql(&sql).await.expect("query should plan");
+            df.collect().await.expect("query should run");
+        }
+    }
 }
