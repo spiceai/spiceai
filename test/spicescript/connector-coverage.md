@@ -17,9 +17,9 @@ Run outputs belong in the PR, not this file.
 | DuckDB differential federation and Cayenne memory/file | `duckdb-connector.yaml`, `corpus/duckdb-connector.sql` and `corpus/duckdb-connector-like.sql`; same fixture and all 114 SQL cases, CLI oracle with structural operator/source checks |
 | DuckDB CSV/JSON/Parquet FROM functions, local and remote | `duckdb-from-functions.yaml`; local literals and original public taxi fixture |
 | DuckDB ORDER BY NULL / random | `duckdb-connector.yaml`; exact five-row subset invariants retain LIMIT 5 without relying on random or unspecified identity cutoffs |
-| DuckDB regexp and JSON UDFs, local UDF evaluation | `corpus/duckdb-connector-functions.sql`; independent DuckDB equivalents and `keeps federated` checks |
+| DuckDB regexp and JSON UDFs, local UDF evaluation | `corpus/duckdb-connector-json.sql` and `corpus/duckdb-connector-regexp.sql`, also run over CSV FROM-function scans in `duckdb-from-functions.yaml`; independent DuckDB equivalents and `keeps federated` checks |
 | DuckDB non-finite inner product | `duckdb-connector.yaml`; explicit kernel NULL contract, including overflow, NaN and both infinities; plan requires `isfinite` |
-| DuckDB binary filters, casts, projection, bound parameter | `duckdb-connector.yaml` and functions corpus; DuckDB `from_hex`, Binary Flight SQL parameter |
+| DuckDB binary filters, casts, projection, bound parameter | `duckdb-connector.yaml` and `corpus/duckdb-connector-binary.sql`; DuckDB `from_hex`, Binary Flight SQL parameter |
 | DuckDB UNION branch bounds and formatted EXPLAIN | `duckdb-connector.yaml`; CLI answers and physical plan assertions |
 | JSON array, JSONL, object, auto, SODA with/without metadata | `json-projection.yaml`; literal source documents, federated and Cayenne memory/file. Uses local files instead of the original public S3 fixture; this tests format readers without depending on that bucket |
 | SQLite connector DECIMAL and btrim tests | No `runtime/tests/sqlite` module exists at the starting revision; do not recreate coverage for a removed connector/accelerator |

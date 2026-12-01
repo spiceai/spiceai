@@ -1,5 +1,5 @@
 name: duckdb-connector
-duration: 18s
+duration: 13s
 description: >
   DuckDB connector predicates, coercions, aggregates, joins, subqueries,
   sorts and windows agree with the independent DuckDB CLI over a fixture
@@ -108,7 +108,9 @@ steps:
       - { place: [federated], evaluation: federated, fragment: ' LIKE ', sent: true }
       - { place: [memory], evaluation: cayenne, fragment: '', sent: true }
       - { place: [file], evaluation: cayenne, fragment: '', sent: true }
-  - corpus: corpus/duckdb-connector-functions.sql
+  - corpus: corpus/duckdb-connector-binary.sql
+  - corpus: corpus/duckdb-connector-json.sql
+  - corpus: corpus/duckdb-connector-regexp.sql
   # The kernel's non-finite contract (#13787) is NULL. The CLI's raw
   # array_inner_product returns infinity/NaN, so this uses that explicit
   # contract rather than treating DuckDB's non-finite answers as the oracle.
