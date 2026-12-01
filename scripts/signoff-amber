@@ -205,9 +205,9 @@ run() {
     args+=(--verdict-file "$run_dir/verdict")
   fi
   local start=$SECONDS rc
-  # verify.out is complete once this pipeline returns, unlike the outer log.
-  scripts/signoff "${args[@]}" 2>&1 | tee "$run_dir/verify.out"
-  rc=${PIPESTATUS[0]}
+  # Without fd 9: a daemon the build leaves behind must not keep the lease.
+  scripts/signoff "${args[@]}" 9>&-
+  rc=$?
   if (( ! has_verdict_file )); then
     # A branch based before `verify --verdict-file` existed: take the verdict
     # from the exit status. Anything but a clean pass or a signal is a failure,
@@ -216,7 +216,7 @@ run() {
     if (( rc == 0 )); then
       # The summary is the script's own ("no Rust changes (lint/test skipped)"
       # is not "lint+test passed"). No such line, no success.
-      line=$(grep -E "^✓ Verified ${sha:0:12} — .* in [0-9]+s \(no status posted\)$" "$run_dir/verify.out" | tail -n 1)
+      line=$(grep -E "^✓ Verified ${sha:0:12} — .* in [0-9]+s \(no status posted\)$" "$run_dir/log" | tail -n 1)
       if [[ -n "$line" ]]; then
         verdict=success
         desc="${line#*— }"; desc="${desc% in *}"
@@ -234,8 +234,10 @@ run() {
   return "$rc"
 }
 
-run 2>&1 | tee -a "$run_dir/log"
-rc=${PIPESTATUS[0]}
+# Straight to the file, which is what the Mac follows: no pipe for a leftover
+# daemon to hold open, so `exit` is written as soon as the run returns.
+run >>"$run_dir/log" 2>&1
+rc=$?
 echo "$rc" >"$run_dir/exit"
 exit "$rc"
 RUNNER
@@ -316,6 +318,11 @@ attest() {
   rm -f "$rec/verdict"
   amber_json box cp-out "$box" "${run_dir}/verdict" "$rec/verdict" >/dev/null 2>&1 \
     || fail "the run wrote no verdict — nothing posted. Its log: ${rec}/log"
+  local verdict_sha want_sha
+  verdict_sha=$(sed -n 's/^sha=//p' "$rec/verdict" | head -n 1)
+  want_sha=$(meta "$id" sha)
+  [[ "$verdict_sha" == "$want_sha" ]] \
+    || fail "the verdict names ${verdict_sha:-no commit}, but run ${id} was for ${want_sha} — nothing posted"
   info ""
   info "Log saved to ${rec}/log"
   # From the repository the run was started in, so gh resolves the same repo
@@ -374,8 +381,9 @@ cmd_run() {
   id="$(date -u +%Y%m%dT%H%M%SZ)-${sha:0:12}"
   rec=$(record_dir "$id")
   mkdir -p "$rec"
-  # The attestation is posted by the scripts/signoff of the commit being
-  # signed off, as it was at launch: the checkout here may change during the run.
+  # The attestation is posted by this checkout's scripts/signoff as it was at
+  # launch (it has `attest`; the commit under test may predate it), so a branch
+  # switch here during the run changes nothing.
   cp "${script_dir}/signoff" "$rec/signoff"
   runner="$rec/runner.sh"
   runner_script >"$runner"
@@ -420,13 +428,20 @@ cmd_attach() {
   local rc=0
   follow "$id" || rc=$?
   trap - INT
-  (( rc != 2 )) || exit 2
-  attest "$id"
+  # Only a run that finished (wrote its exit file) has a verdict to post. A
+  # stopped, timed-out or never-started run posts nothing, whatever a killed
+  # child may have left in the verdict file.
+  case "$rc" in
+    0) attest "$id" ;;
+    2) exit 2 ;;
+    *) fail "run ${id} did not finish — nothing posted. Its log: $(record_dir "$id")/log" ;;
+  esac
 }
 
 cmd_stop() {
   local id="${1:-}"
   [[ -n "$id" ]] || id=$(last_id)
+  [[ -f "$(record_dir "$id")/meta" ]] || fail "no run ${id} recorded on this machine"
   load_door
   amber_human box stop "$(meta "$id" box)" "$(meta "$id" amber_run)"
   echo "Stopped ${id}. No status was posted."

@@ -572,8 +572,11 @@ How it works:
    `~/.local/state/spiceai-signoff-amber/runs/<id>/`.
 
 A branch based before `verify --verdict-file` existed still works: the box takes
-the verdict from the exit status, and anything but a pass or a signal counts as a
-failure.
+the verdict from the exit status. A pass counts only with the script's own
+`✓ Verified` line, whose summary the status repeats; a signal, or a pass without
+that line, posts nothing; anything else counts as a failure. Only a run that
+finished posts: `scripts/signoff-amber stop`, the run's time limit, or a box
+restart leave the status as it was.
 
 ### A cancelled Remote Sign-off is not a failed one
 
