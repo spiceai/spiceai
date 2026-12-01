@@ -35,6 +35,9 @@ BACKEND="file"
 EXPECT="pass"
 TRUNK_SPICED=""
 BRANCH_SPICED=""
+IDS_GIVEN=0
+STAGGER_GIVEN=0
+BACKEND_GIVEN=0
 HOSTNAME_VALUE="verify-cayenne-writer-identity"
 WRITER_LINE="Dataset 't' (cayenne) is now written by this instance"
 DUPLICATE_NEEDLE="Another running instance uses SPICE_INSTANCE_ID"
@@ -47,9 +50,9 @@ parse_args() {
       --evidence) EVIDENCE="$2"; shift 2 ;;
       --label) LABEL="$2"; shift 2 ;;
       --seconds) SECONDS_N="$2"; shift 2 ;;
-      --stagger) STAGGER_N="$2"; shift 2 ;;
-      --ids) IDS="$2"; shift 2 ;;
-      --backend) BACKEND="$2"; shift 2 ;;
+      --stagger) STAGGER_N="$2"; STAGGER_GIVEN=1; shift 2 ;;
+      --ids) IDS="$2"; IDS_GIVEN=1; shift 2 ;;
+      --backend) BACKEND="$2"; BACKEND_GIVEN=1; shift 2 ;;
       --expect) EXPECT="$2"; shift 2 ;;
       --trunk-spiced) TRUNK_SPICED="$2"; shift 2 ;;
       --branch-spiced) BRANCH_SPICED="$2"; shift 2 ;;
@@ -414,6 +417,25 @@ dataset_lease_files() {
     || true
 }
 
+# Copies every dataset lease object from the MinIO bucket into ${WORK}/s3-leases,
+# so the sampler reads the S3 backend's leases rather than local files.
+fetch_s3_leases() {
+  local endpoint dest listing key
+  endpoint="$(cat "$(minio_endpointfile)" 2>/dev/null)" || return 0
+  dest="${WORK}/s3-leases"
+  rm -rf "$dest"
+  mkdir -p "$dest"
+  listing="$(curl -sS --max-time 5 --aws-sigv4 'aws:amz:us-east-1:s3' --user minioadmin:minioadmin \
+    "${endpoint}/verify-bucket?list-type=2&prefix=state/" 2>/dev/null || true)"
+  while IFS= read -r key; do
+    [[ -n "$key" ]] || continue
+    mkdir -p "$dest/$(dirname "$key")"
+    curl -sS --max-time 5 --aws-sigv4 'aws:amz:us-east-1:s3' --user minioadmin:minioadmin \
+      -o "$dest/$key" "${endpoint}/verify-bucket/${key}" 2>/dev/null || rm -f "$dest/$key"
+  done < <(printf '%s' "$listing" | grep -o '<Key>[^<]*/datasets/[^<]*/leases/writer\.json</Key>' \
+    | sed -e 's/^<Key>//' -e 's/<\/Key>$//')
+}
+
 cmd_doctor() {
   parse_args "$@"
   require_work
@@ -437,6 +459,10 @@ cmd_poll() {
   parse_args "$@"
   [[ -n "$EVIDENCE" && -n "$LABEL" ]] || die "poll needs --evidence and --label"
   require_work
+  # Judge the pair as `seed` and `launch-pair` set it up, unless a flag says otherwise.
+  if (( ! IDS_GIVEN )) && [[ -f "${WORK}/ids" ]]; then IDS="$(cat "${WORK}/ids")"; fi
+  if (( ! STAGGER_GIVEN )) && [[ -f "${WORK}/stagger" ]]; then STAGGER_N="$(cat "${WORK}/stagger")"; fi
+  if (( ! BACKEND_GIVEN )) && [[ -f "${WORK}/backend" ]]; then BACKEND="$(cat "${WORK}/backend")"; fi
   mkdir -p "$EVIDENCE/$LABEL"
   local dest
   dest="$(cd "$EVIDENCE/$LABEL" && pwd)"
@@ -465,6 +491,9 @@ cmd_poll() {
     identity_matches b || die "instance b identity mismatch during poll"
     local ts
     ts="$(date +%s)"
+    if [[ "$BACKEND" == "s3" ]]; then
+      fetch_s3_leases
+    fi
     python3 - "$ts" "$dest/leases.csv" "${WORK}" <<'PY'
 import json, os, pathlib, sys
 ts, dest, work = sys.argv[1], pathlib.Path(sys.argv[2]), pathlib.Path(sys.argv[3])
@@ -505,8 +534,6 @@ PY
   b_dup="$(count_needle "$dest/b.spiced.log" "$DUPLICATE_NEEDLE")"
   a_refresh="$(refresh_count "$http_a")"
   b_refresh="$(refresh_count "$http_b")"
-  a_refresh="${a_refresh:-0}"
-  b_refresh="${b_refresh:-0}"
 
   JUDGE_DEST="$dest" JUDGE_IDS="$IDS" JUDGE_A_WRITER="$a_writer" JUDGE_B_WRITER="$b_writer" \
     JUDGE_A_DUP="$a_dup" JUDGE_B_DUP="$b_dup" JUDGE_A_REFRESH="$a_refresh" JUDGE_B_REFRESH="$b_refresh" \
@@ -527,10 +554,13 @@ seconds = os.environ["JUDGE_SECONDS"]
 samples = os.environ["JUDGE_SAMPLES"]
 stagger = os.environ["JUDGE_STAGGER"]
 backend = os.environ["JUDGE_BACKEND"]
+reasons = []
 try:
     a_refresh_i, b_refresh_i = int(a_refresh), int(b_refresh)
 except ValueError:
+    # An unavailable observation is not zero refreshes.
     a_refresh_i, b_refresh_i = -1, -1
+    reasons.append(f"refresh count unavailable or not a number, a={a_refresh!r} b={b_refresh!r}")
 
 leases = []
 for line in (dest / "leases.csv").read_text(encoding="utf-8").splitlines()[1:]:
@@ -549,7 +579,6 @@ identities = {row[3] for row in leases}
 writers_with_line = int(a_writer > 0) + int(b_writer > 0)
 dups_with_line = int(a_dup > 0) + int(b_dup > 0)
 refreshers = int(a_refresh_i > 0) + int(b_refresh_i > 0)
-reasons = []
 # The first holder of an empty location does not log "now written by this
 # instance" (that line is a takeover). Dual-writer is both logs repeating it.
 if ids == "unset":
@@ -563,7 +592,9 @@ if ids == "unset":
     writer_dup = a_dup if a_refresh_i > 0 else b_dup
     if writer_dup > 0:
         reasons.append("the writer logged a duplicate-identity error of itself")
-    if leases:
+    if not leases:
+        reasons.append(f"no dataset lease samples were collected from the {backend} backend")
+    else:
         if len(gens) != 1:
             reasons.append(f"generation not stable: {sorted(gens)}")
         if len(holders) != 1:
@@ -683,14 +714,15 @@ cmd_compare() {
   mkdir -p "$EVIDENCE"
   EVIDENCE="$(cd "$EVIDENCE" && pwd)"
   local failed=0
-  run_one "$TRUNK_SPICED" trunk-unset-1 unset file 8 fail || failed=1
-  run_one "$TRUNK_SPICED" trunk-unset-2 unset file 8 fail || failed=1
-  run_one "$TRUNK_SPICED" trunk-distinct distinct file 8 pass || failed=1
-  run_one "$BRANCH_SPICED" branch-unset-1 unset file 8 pass || failed=1
-  run_one "$BRANCH_SPICED" branch-unset-2 unset file 8 pass || failed=1
-  run_one "$BRANCH_SPICED" branch-unset-stagger40 unset file 40 pass || failed=1
-  run_one "$BRANCH_SPICED" branch-distinct distinct file 8 pass || failed=1
-  if run_one "$BRANCH_SPICED" branch-unset-s3 unset s3 8 pass; then
+  ( run_one "$TRUNK_SPICED" trunk-unset-1 unset file 8 fail ) || failed=1
+  ( run_one "$TRUNK_SPICED" trunk-unset-2 unset file 8 fail ) || failed=1
+  ( run_one "$TRUNK_SPICED" trunk-distinct distinct file 8 pass ) || failed=1
+  ( run_one "$BRANCH_SPICED" branch-unset-1 unset file 8 pass ) || failed=1
+  ( run_one "$BRANCH_SPICED" branch-unset-2 unset file 8 pass ) || failed=1
+  ( run_one "$BRANCH_SPICED" branch-unset-stagger40 unset file 40 pass ) || failed=1
+  ( run_one "$BRANCH_SPICED" branch-distinct distinct file 8 pass ) || failed=1
+  # Each trial in a subshell: a `die` or its EXIT cleanup trap stays local to it.
+  if ( run_one "$BRANCH_SPICED" branch-unset-s3 unset s3 8 pass ); then
     echo "s3 trial: pass"
   else
     echo "s3 trial: not run or fail — see $EVIDENCE/branch-unset-s3 if present"

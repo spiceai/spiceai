@@ -76,12 +76,15 @@ Doctor requires both pid/identity records still match, `/health` reachable, `/v1
 
 `$LABEL` is `trunk-unset-1`, `branch-unset-1`, `branch-distinct`, and so on. Default `--seconds` is 75.
 
-Each second the helper:
+Every two seconds during the polling window the helper copies every dataset `writer.json` lease record into `leases.csv`: from the local state directory, or, with `--backend s3`, fetched from the MinIO bucket. A run that collects no lease sample fails.
 
-- copies every `writer.json` under the state location
+Once the window ends, it takes these aggregate observations once:
+
 - counts `Dataset 't' (cayenne) is now written by this instance` in each log
 - counts `Another running instance uses SPICE_INSTANCE_ID` in each log
-- queries `runtime.task_history` `acceleration_refresh` rows for `t` on each HTTP port
+- queries `runtime.task_history` `acceleration_refresh` rows for `t` on each HTTP port; a failed or non-numeric answer fails the run rather than counting as zero
+
+`poll` judges the pair with the `--ids`, `--stagger`, and `--backend` that `seed` and `launch-pair` saved under `$WORK_DIR`, unless you pass them.
 
 ### 5. Evidence
 

@@ -360,15 +360,14 @@ async fn the_first_instance_writes_and_a_second_follows() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_live_processes_of_one_identity_do_not_both_write() {
     let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-    let lease = Duration::from_secs(60);
-    let first = Instance::start(&objects, "a", lease).await;
+    let first = Instance::start(&objects, "a", LEASE).await;
     let data_url = first.create().await;
     first
         .insert(1, 100)
         .await
         .expect("the first process writes");
 
-    let second = Instance::start(&objects, "a", lease).await;
+    let second = Instance::start(&objects, "a", LEASE).await;
     second.open_table(&data_url).await;
     assert_eq!(second.count_and_sum().await, expected(1..=100));
     let refused = second
@@ -381,7 +380,8 @@ async fn two_live_processes_of_one_identity_do_not_both_write() {
             .contains("accepts no change from this table"),
         "{refused}"
     );
-    tokio::time::sleep(LEASE * 2).await;
+    // Several renewals (every third of the short lease) and lapse windows.
+    tokio::time::sleep(LEASE * 5).await;
     first
         .insert(101, 200)
         .await

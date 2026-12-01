@@ -95,8 +95,10 @@ steps:
   - query: SELECT count(*) AS n, sum(o_total) AS total FROM orders
     eventually: 60s
     only: b
-  # B must not take writing while A is alive, including if they were to share
-  # an identity: spicescript gives each instance its own `SPICE_INSTANCE_ID`.
+  # B must not take writing while A is alive. spicescript gives each instance
+  # its own `SPICE_INSTANCE_ID`, so this covers distinct identities only; two
+  # live processes sharing one identity are covered by the Cayenne test
+  # `two_live_processes_of_one_identity_do_not_both_write`.
   - assert-log:
       lacks: ["is now written by this instance"]
     only: b
