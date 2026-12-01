@@ -55,6 +55,7 @@ steps:
         columns:
           - { name: v, int: [1, 2000], nulls: 0.02 }
           - { name: tag, choice: [x, y] }
+          - { name: grp, choice: [a, b, c, d], nulls: 0.05 }
     mirror: duck
   - start: {}
 
@@ -66,6 +67,7 @@ steps:
 
   # No NULL among the values: probes matching a value and NULL probes are not selected.
   - query: SELECT count(*) AS n, sum(id) AS s FROM probes WHERE k NOT IN (SELECT v FROM vals WHERE v IS NOT NULL)
+  - query: SELECT id, k FROM probes WHERE k NOT IN (SELECT v FROM vals WHERE v IS NOT NULL) ORDER BY id
   # A NULL among the values: no row is selected.
   - query: SELECT count(*) AS n FROM probes WHERE k NOT IN (SELECT v FROM vals)
   # An empty subquery: every row is selected, NULL probes included.
@@ -73,6 +75,14 @@ steps:
   # Two NOT IN predicates in one filter, and a NOT IN over the probe table itself.
   - query: SELECT count(*) AS n, sum(id) AS s FROM probes WHERE k NOT IN (SELECT v FROM vals WHERE tag = 'x' AND v IS NOT NULL) AND id NOT IN (SELECT v FROM vals WHERE v IS NOT NULL)
   - query: SELECT count(*) AS n, sum(id) AS s FROM probes WHERE k NOT IN (SELECT k FROM probes WHERE id <= 100 AND k IS NOT NULL)
+  # Correlated NOT IN, which the rewrite leaves to DataFusion's decorrelation: group 'a' keeps a NULL
+  # among its values and selects no row; the other groups select the rows their values miss.
+  - query: SELECT count(*) > 0 AS group_a_has_a_null FROM vals WHERE grp = 'a' AND v IS NULL
+    expect: { rows: [['true']] }
+  - query: SELECT id, k FROM probes WHERE k NOT IN (SELECT v FROM vals WHERE vals.grp = probes.grp AND (v IS NOT NULL OR vals.grp = 'a')) ORDER BY id
+    expect-empty: false
+  - query: SELECT id, k FROM probes WHERE k NOT IN (SELECT v FROM vals WHERE vals.grp = probes.grp AND v IS NOT NULL) ORDER BY id
+    expect-empty: false
   # A subquery that keeps only some of its rows keeps the null-aware join and answers the same.
   - query: SELECT count(*) AS n, sum(id) AS s FROM probes WHERE k NOT IN (SELECT v FROM vals ORDER BY v NULLS LAST LIMIT 50)
   - query: SELECT count(*) AS n FROM probes WHERE k NOT IN (SELECT v FROM vals ORDER BY v NULLS FIRST LIMIT 50)
