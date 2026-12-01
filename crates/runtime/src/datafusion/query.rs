@@ -2806,40 +2806,95 @@ where
     I: Send + 'static,
     G: Send + 'static,
 {
-    /// The query's stream and guard. A watcher task empties the slot as soon as
-    /// the query is cancelled, so a cancelled query stops and releases its plan,
-    /// the memory the plan holds, its admission permit and its registry entry
-    /// also while nothing polls this stream: a consumer that stops reading, such
-    /// as a client that keeps its connection open or a driver task blocked on a
-    /// full channel, does not keep them. Output this stream already returned
-    /// stays with the consumer until it is read or dropped.
-    type Slot<S, G> = Arc<parking_lot::Mutex<Option<(S, G)>>>;
+    /// The query's stream and guard. The stream is polled in place, and a
+    /// watcher task empties the slot as soon as the query is cancelled (it waits
+    /// for a poll in progress without holding a thread), so a
+    /// cancelled query stops and releases its plan, the memory the plan holds,
+    /// its admission permit and its registry entry also while nothing polls this
+    /// stream: a consumer that stops reading, such as a client that keeps its
+    /// connection open or a driver task blocked on a full channel, does not keep
+    /// them. Output this stream already returned stays with the consumer until
+    /// it is read or dropped.
+    type Slot<S, G> = Arc<tokio::sync::Mutex<Option<(S, G)>>>;
 
-    struct State<S, G> {
+    struct Cancellable<S, G> {
         slot: Slot<S, G>,
         token: tokio_util::sync::CancellationToken,
+        /// Wakes a consumer that waits on the stream when the query is cancelled.
+        on_cancel: Pin<Box<tokio_util::sync::WaitForCancellationFutureOwned>>,
         query_id: Arc<str>,
         timeout: QueryTimeoutState,
-        emitted_cancel: bool,
-        /// Dropped with the state, which ends the watcher.
-        _watching: tokio::sync::oneshot::Sender<()>,
+        ended: bool,
+        /// Dropped when the stream ends, which ends the watcher.
+        watching: Option<tokio::sync::oneshot::Sender<()>>,
     }
 
-    impl<S, G> State<S, G> {
-        /// Ends the stream with its cancellation error, releasing the query's
-        /// resources first.
-        fn cancelled<I>(mut self) -> (Result<I, DataFusionError>, Self) {
-            self.emitted_cancel = true;
-            let query = self.slot.lock().take();
+    impl<S, G> Cancellable<S, G> {
+        /// Ends the stream and releases the query's resources. A locked slot
+        /// means the watcher is releasing them.
+        fn end(&mut self) {
+            self.ended = true;
+            self.watching = None;
+            let query = self.slot.try_lock().ok().and_then(|mut slot| slot.take());
             drop(query);
-            let error = DataFusionError::External(Box::new(
+        }
+
+        /// Ends the stream with its cancellation error.
+        fn cancelled<I>(&mut self) -> Poll<Option<Result<I, DataFusionError>>> {
+            self.end();
+            Poll::Ready(Some(Err(DataFusionError::External(Box::new(
                 self.timeout.cancellation_error(&self.query_id),
-            ));
-            (Err(error), self)
+            )))))
         }
     }
 
-    let slot: Slot<S, G> = Arc::new(parking_lot::Mutex::new(Some((stream, guard))));
+    impl<S, I, G> Stream for Cancellable<S, G>
+    where
+        S: Stream<Item = Result<I, DataFusionError>> + Unpin,
+    {
+        type Item = Result<I, DataFusionError>;
+
+        fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            let this = self.get_mut();
+            if this.ended {
+                return Poll::Ready(None);
+            }
+            this.timeout.cancel_if_expired(&this.token);
+            if this.token.is_cancelled() {
+                return this.cancelled();
+            }
+            // Only the watcher locks the slot from outside, after the query is
+            // cancelled: a locked slot means it is releasing the query, an empty
+            // slot that it has released it.
+            let next = this.slot.try_lock().ok().and_then(|mut slot| {
+                slot.as_mut()
+                    .map(|(stream, _guard)| stream.poll_next_unpin(cx))
+            });
+            let Some(next) = next else {
+                return this.cancelled();
+            };
+            match next {
+                Poll::Pending => {
+                    if this.on_cancel.as_mut().poll(cx).is_ready() {
+                        return this.cancelled();
+                    }
+                    Poll::Pending
+                }
+                Poll::Ready(item) => {
+                    this.timeout.cancel_if_expired(&this.token);
+                    if this.token.is_cancelled() {
+                        return this.cancelled();
+                    }
+                    if item.is_none() {
+                        this.end();
+                    }
+                    Poll::Ready(item)
+                }
+            }
+        }
+    }
+
+    let slot: Slot<S, G> = Arc::new(tokio::sync::Mutex::new(Some((stream, guard))));
     let (watching, unwatched) = tokio::sync::oneshot::channel::<()>();
     let watched = Arc::downgrade(&slot);
     let watch_token = cancellation_token.clone();
@@ -2847,7 +2902,7 @@ where
         tokio::select! {
             () = watch_token.cancelled() => {
                 if let Some(slot) = watched.upgrade() {
-                    let query = slot.lock().take();
+                    let query = slot.lock().await.take();
                     drop(query);
                 }
             }
@@ -2855,47 +2910,15 @@ where
         }
     });
 
-    let state = State {
+    Box::pin(Cancellable {
         slot,
+        on_cancel: Box::pin(cancellation_token.clone().cancelled_owned()),
         token: cancellation_token,
         query_id,
         timeout: timeout_state,
-        emitted_cancel: false,
-        _watching: watching,
-    };
-
-    let wrapped = futures::stream::unfold(state, |state| async move {
-        if state.emitted_cancel {
-            return None;
-        }
-        state.timeout.cancel_if_expired(&state.token);
-        if state.token.is_cancelled() {
-            return Some(state.cancelled());
-        }
-        let token = state.token.clone();
-        // An empty slot means the watcher has already released a cancelled query.
-        let Some((mut stream, guard)) = state.slot.lock().take() else {
-            return Some(state.cancelled());
-        };
-        tokio::select! {
-            biased;
-            () = token.cancelled() => {
-                drop((stream, guard));
-                Some(state.cancelled())
-            }
-            next = stream.next() => {
-                *state.slot.lock() = Some((stream, guard));
-                state.timeout.cancel_if_expired(&state.token);
-                if state.token.is_cancelled() {
-                    Some(state.cancelled())
-                } else {
-                    next.map(|item| (item, state))
-                }
-            }
-        }
-    });
-
-    Box::pin(wrapped)
+        ended: false,
+        watching: Some(watching),
+    })
 }
 
 fn attach_query_tracker_to_cached_raw(
@@ -5057,6 +5080,109 @@ mod tests {
         assert!(a_data.next().await.is_none());
     }
 
+    /// Registers `waiting`, a table whose scan returns at once but whose rows
+    /// never arrive, like a source that stops answering after a query starts
+    /// reading it.
+    fn register_waiting_table(df: &crate::datafusion::DataFusion) {
+        #[derive(Debug)]
+        struct NoRows(arrow::datatypes::SchemaRef);
+
+        impl datafusion::physical_plan::streaming::PartitionStream for NoRows {
+            fn schema(&self) -> &arrow::datatypes::SchemaRef {
+                &self.0
+            }
+
+            fn execute(
+                &self,
+                _ctx: Arc<datafusion::execution::TaskContext>,
+            ) -> datafusion::execution::SendableRecordBatchStream {
+                Box::pin(
+                    datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(
+                        Arc::clone(&self.0),
+                        futures::stream::pending(),
+                    ),
+                )
+            }
+        }
+
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let table = datafusion::catalog::streaming::StreamingTable::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(NoRows(schema))],
+        )
+        .expect("build the table");
+        df.ctx
+            .register_table("waiting", Arc::new(table))
+            .expect("register the table");
+    }
+
+    /// [query admission] A query whose last read found no row yet (its source
+    /// has not answered) and that is then no longer read is released when its
+    /// `runtime.query.timeout` fires, so the next query is admitted.
+    #[tokio::test(start_paused = true)]
+    async fn a_query_left_waiting_on_its_source_is_released_when_it_times_out() {
+        use ::cache::result::query::QueryResultSource;
+        use futures::FutureExt as _;
+        use std::time::Duration;
+        let df = Arc::new(
+            DataFusionBuilder::new(
+                RuntimeStatus::new(),
+                Arc::new(AcceleratorEngineRegistry::new()),
+                Handle::current(),
+            )
+            .max_concurrent_queries(Some(1))
+            .build(),
+        );
+        register_waiting_table(&df);
+
+        let query_a_id = uuid::Uuid::new_v4();
+        let df_a = Arc::clone(&df);
+        let query_a = Arc::new(
+            RequestContext::builder(Protocol::Http)
+                .with_query_timeout(Some(Duration::from_millis(500)))
+                .build(),
+        )
+        .scope(async move {
+            QueryBuilder::new("SELECT id FROM waiting", df_a)
+                .query_id(query_a_id)
+                .build()
+                .run()
+                .await
+        })
+        .await
+        .expect("query A should run");
+        let QueryResultSource::Stream {
+            data: mut a_data, ..
+        } = query_a.into_source()
+        else {
+            panic!("query A must not be a results-cache hit");
+        };
+        // One read finds no row yet; after it, nothing reads A again.
+        assert!(
+            a_data.next().now_or_never().is_none(),
+            "query A's source has no rows to return"
+        );
+
+        let df_b = Arc::clone(&df);
+        tokio::time::timeout(Duration::from_secs(10), async move {
+            QueryBuilder::new("SELECT 43 AS value", df_b)
+                .build()
+                .run()
+                .await
+                .map(|_query| ())
+        })
+        .await
+        .expect("query B must be admitted once A times out, although A is no longer read")
+        .expect("query B should run");
+        assert!(
+            df.query_cancel_registry()
+                .list_all()
+                .iter()
+                .all(|info| info.query_id != query_a_id),
+            "the timed-out query A must leave the active-query registry"
+        );
+    }
+
     /// A table whose `scan` never returns, like a source that stops answering
     /// while the query is planned.
     #[derive(Debug)]
@@ -6009,6 +6135,68 @@ mod tests {
         );
         assert!(guard_dropped.load(Ordering::SeqCst));
         assert!(stream.next().await.is_none());
+    }
+
+    /// A read that waits on a stream that never wakes its reader ends with the
+    /// cancellation error when the query is cancelled.
+    #[tokio::test(start_paused = true)]
+    async fn a_read_waiting_on_a_silent_stream_ends_when_the_query_is_cancelled() {
+        let cancel_token = CancellationToken::new();
+        let guard_dropped = Arc::new(AtomicBool::new(false));
+        let query_id = Arc::<str>::from(uuid::Uuid::new_v4().to_string());
+        let mut stream = attach_cancellation_to_item_stream(
+            futures::stream::pending::<Result<RecordBatch, DataFusionError>>(),
+            cancel_token.clone(),
+            Arc::clone(&query_id),
+            QueryTimeoutState::default(),
+            DropFlag::new(Arc::clone(&guard_dropped)),
+        );
+        let read = tokio::spawn(async move { stream.next().await });
+        // The read polls the stream and waits.
+        tokio::task::yield_now().await;
+        assert!(!read.is_finished());
+
+        cancel_token.cancel();
+        let item = tokio::time::timeout(std::time::Duration::from_secs(10), read)
+            .await
+            .expect("the waiting read must end when the query is cancelled")
+            .expect("the read task should not panic")
+            .expect("the read should return the cancellation error");
+        assert_query_cancelled(
+            item.expect_err("the read should return the cancellation error"),
+            &query_id,
+        );
+        assert!(guard_dropped.load(Ordering::SeqCst));
+    }
+
+    /// A stream read to its end releases the query at once, also while the
+    /// consumer still holds the stream (a cached raw result is served through
+    /// the item wrapper with no adapter that drops it at its end).
+    #[tokio::test]
+    async fn a_stream_read_to_its_end_releases_the_query_while_it_is_held() {
+        let guard_dropped = Arc::new(AtomicBool::new(false));
+        let mut stream = attach_cancellation_to_item_stream(
+            futures::stream::iter([Ok::<_, DataFusionError>(42)]),
+            CancellationToken::new(),
+            Arc::from(uuid::Uuid::new_v4().to_string()),
+            QueryTimeoutState::default(),
+            DropFlag::new(Arc::clone(&guard_dropped)),
+        );
+        assert_eq!(
+            stream
+                .next()
+                .await
+                .expect("the stream should return its item")
+                .expect("the item should succeed"),
+            42
+        );
+        assert!(!guard_dropped.load(Ordering::SeqCst));
+        assert!(stream.next().await.is_none());
+        assert!(
+            guard_dropped.load(Ordering::SeqCst),
+            "the query must be released when its stream ends"
+        );
+        drop(stream);
     }
 
     #[tokio::test]
