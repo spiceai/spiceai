@@ -166,12 +166,34 @@ async fn initialize(routes: &Router, key: &str) -> String {
 
 async fn list_tools(routes: &Router, key: &str, session: &str) -> Answer {
     let list = json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" });
+    post(routes, key, session, &list).await
+}
+
+async fn post(routes: &Router, key: &str, session: &str, message: &Value) -> Answer {
     send(
         routes,
-        request(Method::POST, key, Some(session), Some(&list)),
+        request(Method::POST, key, Some(session), Some(message)),
     )
     .await
     .0
+}
+
+/// A client notification that cancels request 2, and a client response and error response to a
+/// server request.
+fn client_messages() -> [Value; 3] {
+    [
+        json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/cancelled",
+            "params": { "requestId": 2, "reason": "session-test" },
+        }),
+        json!({ "jsonrpc": "2.0", "id": 0, "result": {} }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 0,
+            "error": { "code": -32601, "message": "Method not found" },
+        }),
+    ]
 }
 
 /// A sessionless (`2026-07-28`) `tools/list` that carries `session` anyway.
@@ -280,6 +302,34 @@ async fn another_principal_cannot_post_to_or_stream_a_session() {
     assert_stream_opened(&open_stream(&routes, OWNER, &session).await);
     // A sessionless request has no session to protect, whatever id it carries.
     assert_tools_listed(&sessionless_list_tools(&routes, OTHER, &session).await);
+}
+
+#[tokio::test]
+async fn another_principal_cannot_notify_or_respond_in_a_session() {
+    let routes = routes(true).await;
+    let session = initialize(&routes, OWNER).await;
+
+    for message in client_messages() {
+        let answer = post(&routes, OTHER, &session, &message).await;
+        assert_eq!(
+            answer,
+            post(&routes, OTHER, UNKNOWN_SESSION, &message).await,
+            "{message}"
+        );
+        assert_eq!(answer, session_not_found(), "{message}");
+    }
+    for message in client_messages() {
+        assert_eq!(
+            post(&routes, OWNER, &session, &message).await,
+            Answer {
+                status: StatusCode::ACCEPTED,
+                content_type: None,
+                body: String::new(),
+            },
+            "{message}"
+        );
+    }
+    assert_tools_listed(&list_tools(&routes, OWNER, &session).await);
 }
 
 #[tokio::test]
