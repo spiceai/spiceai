@@ -6840,7 +6840,7 @@ dependencies = [
 [[package]]
 name = "datafusion-federation"
 version = "0.4.2"
-source = "git+https://github.com/spiceai/datafusion-federation.git?rev=c5f1094e4f5aa7bc0cb5d3bf0f7753a33e5fc39d#c5f1094e4f5aa7bc0cb5d3bf0f7753a33e5fc39d"
+source = "git+https://github.com/spiceai/datafusion-federation.git?rev=1f12127b9d6a30f47d2aa448c0bc6c43f33328fe#1f12127b9d6a30f47d2aa448c0bc6c43f33328fe"
 dependencies = [
  "arrow-json",
  "async-stream",
@@ -7338,7 +7338,7 @@ dependencies = [
 [[package]]
 name = "datafusion-table-providers"
 version = "0.1.0"
-source = "git+https://github.com/spiceai/datafusion-table-providers.git?rev=b0464de933ba5e0cf5e8847f5b4341b75908667f#b0464de933ba5e0cf5e8847f5b4341b75908667f"
+source = "git+https://github.com/spiceai/datafusion-table-providers.git?rev=d16a4c825c011b1e4bb96f997a2f1cf27e8faa64#d16a4c825c011b1e4bb96f997a2f1cf27e8faa64"
 dependencies = [
  "adbc_core",
  "adbc_driver_manager",
@@ -14848,12 +14848,14 @@ dependencies = [
 name = "package"
 version = "2.5.0-unstable"
 dependencies = [
+ "async-trait",
  "bytes",
  "futures",
  "object_store 0.13.2",
  "serde",
  "snafu",
  "spicepod",
+ "tokio",
  "tracing",
  "yaml",
  "zip",
@@ -17644,6 +17646,7 @@ dependencies = [
  "aws-sdk-s3",
  "aws-sdk-sqs",
  "aws-sdk-sts",
+ "aws-smithy-http-client",
  "axum",
  "axum-extra",
  "azure_core 0.31.0",

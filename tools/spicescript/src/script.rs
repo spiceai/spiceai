@@ -193,12 +193,14 @@ pub struct SourceSpec {
     /// instance it reaches, so such steps take `only:`.
     #[serde(default)]
     pub shared: bool,
-    /// `rustfs` sources: put a toxiproxy in front of the store that delays
-    /// every response by this long, so `spiced` (`${sources.<name>.endpoint}`
-    /// and `.params`) sees a remote store's round trip. The harness's own
-    /// requests (buckets, `assert-objects`) go to the store directly.
-    #[serde(default, with = "opt_duration")]
-    pub latency: Option<Duration>,
+    /// `rustfs` sources: put a proxy in front of the store, so `spiced`
+    /// (`${sources.<name>.endpoint}` and `.params`) sees a remote store's
+    /// round trip: a duration delays every response by that long (toxiproxy),
+    /// `s3-standard` delays each request by S3 Standard's per-method profile
+    /// (Envoy). The harness's own requests (buckets, `assert-objects`) go to
+    /// the store directly.
+    #[serde(default)]
+    pub latency: Option<Latency>,
     /// `mysql` sources: route the connector through the partition proxy.
     #[serde(default)]
     pub partitionable: bool,
@@ -516,6 +518,9 @@ pub enum Action {
     FlightExec {
         sql: String,
         count: Option<i64>,
+        /// Run it this many times, one after another, and report their
+        /// latency; `${i}` in the SQL is the run's number, from 1.
+        times: Option<usize>,
         key: crate::spiced::Key,
         expect_error: bool,
         error_contains: Option<String>,
@@ -555,6 +560,12 @@ pub enum Action {
         wait: bool,
         /// Overrides the dataset's `refresh_sql` for this refresh.
         refresh_sql: Option<String>,
+        /// Refresh this many times, one after another, and report how long
+        /// each took.
+        times: Option<usize>,
+        /// With `times`, a statement run on this source before each refresh,
+        /// untimed, `${i}` in it the refresh's number: (source, SQL).
+        drive: Option<(String, String)>,
     },
     Query(QueryStep),
     /// Run a statement (DML) through `spiced`.
@@ -563,6 +574,9 @@ pub enum Action {
         expect_error: bool,
         /// Text the error must contain.
         error_contains: Option<String>,
+        /// Run it this many times, one after another, and report their
+        /// latency; `${i}` in the SQL is the run's number, from 1.
+        times: Option<usize>,
     },
     /// `EXPLAIN` (or `EXPLAIN ANALYZE`) a query and check the plan's text.
     Explain(ExplainStep),
@@ -615,6 +629,13 @@ pub enum Action {
         id: String,
         /// Failures matching one of these do not fail the step.
         allow: Vec<regex::Regex>,
+        /// For a `lag` sampler: a source and a query answering the number of
+        /// changed rows it must have sampled.
+        expect_samples: Option<(String, String)>,
+        /// For a `lag` sampler: the background, stopped before it, that wrote
+        /// the stamped rows, whose iteration latencies bound how far each
+        /// stamp precedes its commit.
+        writer: Option<String>,
     },
     /// Runs the `spice` CLI against the instance's runtime, in the instance's
     /// directory, with `input` on its standard input.
@@ -728,6 +749,8 @@ pub struct LoadStep {
 /// One query of a load, with what its answers must be.
 #[derive(Debug, Clone)]
 pub struct LoadQuery {
+    /// What reports call it: its corpus file's name, if it has one.
+    pub name: Option<String>,
     pub sql: String,
     pub oracle_sql: Option<String>,
     pub expect: Option<Expect>,
@@ -908,6 +931,11 @@ pub enum BackgroundWork {
         source: String,
         sql: String,
     },
+    /// A query through `/v1/sql` that samples how long changes take to become
+    /// visible: each answer row is a change, `stamp_us` the host time in
+    /// microseconds its writer stamped it with, and `${since}` the greatest
+    /// stamp seen so far.
+    Lag(String),
 }
 
 impl BackgroundWork {
@@ -915,6 +943,7 @@ impl BackgroundWork {
         match self {
             Self::Query(sql) => format!("query {sql}"),
             Self::SourceExec { source, sql } => format!("source-exec {source}: {sql}"),
+            Self::Lag(sql) => format!("lag {sql}"),
         }
     }
 }
@@ -941,6 +970,9 @@ pub struct HttpStep {
     pub body_lacks: Vec<regex::Regex>,
     /// Predicates over the body parsed as JSON.
     pub json: Vec<crate::json_assert::JsonAssertion>,
+    /// Values of the JSON body kept for later steps, by name and JSON Pointer:
+    /// a later step reads one as `${captured.<name>}`.
+    pub capture: Vec<(String, String)>,
     pub timing: Timing,
     /// The API key the request presents (`api-key: none` for none).
     pub key: crate::spiced::Key,
@@ -1324,6 +1356,8 @@ impl Script {
             );
         }
         let mut ids = std::collections::BTreeSet::new();
+        // Each background's id, and whether it is a `lag` sampler.
+        let mut backgrounds = std::collections::BTreeMap::new();
         // A load's faults are steps too, checked as the steps around them.
         let nested: Vec<&Step> = script
             .steps
@@ -1353,6 +1387,30 @@ impl Script {
                             step.index
                         );
                     }
+                }
+            }
+            if let Action::Background(b) = &step.action {
+                backgrounds.insert(b.id.clone(), matches!(b.work, BackgroundWork::Lag(_)));
+            }
+            if let Action::StopBackground {
+                id,
+                expect_samples,
+                writer,
+                ..
+            } = &step.action
+                && (expect_samples.is_some() || writer.is_some())
+            {
+                ensure!(
+                    backgrounds.get(id) == Some(&true),
+                    "step {}: `expect-samples` and `writer` apply to a `lag` background, and no earlier `lag` background has the id '{id}'",
+                    step.index
+                );
+                if let Some(writer) = writer {
+                    ensure!(
+                        backgrounds.contains_key(writer),
+                        "step {}: `writer: {writer}` names no earlier background",
+                        step.index
+                    );
                 }
             }
             if let Action::Query(q) = &step.action {
@@ -1572,6 +1630,15 @@ fn expand_corpus(corpus: &Value, step: &Value, base: &Path) -> Result<Vec<Step>>
 
 /// The text of the corpus `file` names, relative to `base`, and its path.
 fn corpus_text(base: &Path, file: &str) -> Result<(std::path::PathBuf, String)> {
+    corpus_text_and_files(base, file).map(|(path, text, _)| (path, text))
+}
+
+/// [`corpus_text`], with the name (file stem) of each file a directory corpus
+/// read, in its order; empty for a corpus that is one file.
+fn corpus_text_and_files(
+    base: &Path,
+    file: &str,
+) -> Result<(std::path::PathBuf, String, Vec<String>)> {
     let mut path = base.join(file);
     // A directory, or `dir/prefix*suffix`, is a corpus of one statement per
     // matching `.sql` file, in file-name order (as testoperator's query sets
@@ -1584,6 +1651,7 @@ fn corpus_text(base: &Path, file: &str) -> Result<(std::path::PathBuf, String)> 
     if pattern.is_some() {
         path = path.parent().map(Path::to_path_buf).unwrap_or_default();
     }
+    let mut names = Vec::new();
     let text = if path.is_dir() {
         let mut files: Vec<_> = std::fs::read_dir(&path)
             .with_context(|| format!("Failed to list corpus {}", path.display()))?
@@ -1597,6 +1665,14 @@ fn corpus_text(base: &Path, file: &str) -> Result<(std::path::PathBuf, String)> 
             })
             .collect();
         files.sort();
+        names = files
+            .iter()
+            .map(|f| {
+                f.file_stem()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            })
+            .collect();
         let mut text = String::new();
         for file in files {
             let statement = std::fs::read_to_string(&file)?;
@@ -1608,7 +1684,7 @@ fn corpus_text(base: &Path, file: &str) -> Result<(std::path::PathBuf, String)> 
         std::fs::read_to_string(&path)
             .with_context(|| format!("Failed to read corpus {}", path.display()))?
     };
-    Ok((path, text))
+    Ok((path, text, names))
 }
 
 /// Each statement of a corpus's text as the keys of a `query` step: `query`
@@ -1966,6 +2042,7 @@ fn parse_step(index: usize, step: Value, base: &Path) -> Result<Step> {
             Action::FlightExec {
                 sql: string_arg(&arg, name)?,
                 count: opts.parse("count", "`count` is a number")?,
+                times: timed_runs(&mut opts, expect_error)?,
                 key: api_key_choice(opts.string("api-key")?),
                 expect_error,
                 error_contains,
@@ -2034,12 +2111,18 @@ fn parse_step(index: usize, step: Value, base: &Path) -> Result<Step> {
             Action::SourceExec { source, sql }
         }
         "refresh" => match arg {
-            Value::String(dataset) => Action::Refresh {
-                dataset,
-                expect_error: opts.bool("expect-error")?,
-                wait: true,
-                refresh_sql: None,
-            },
+            Value::String(dataset) => {
+                let expect_error = opts.bool("expect-error")?;
+                let times = timed_runs(&mut opts, expect_error)?;
+                Action::Refresh {
+                    dataset,
+                    expect_error,
+                    wait: true,
+                    refresh_sql: None,
+                    times,
+                    drive: refresh_drive(&mut opts, times)?,
+                }
+            }
             Value::Object(mut m) => {
                 let dataset = m
                     .remove("dataset")
@@ -2053,12 +2136,20 @@ fn parse_step(index: usize, step: Value, base: &Path) -> Result<Step> {
                     Some(_) => bail!("`wait` must be true or false"),
                 };
                 let refresh_sql = inner.string("refresh-sql")?;
+                let times = timed_runs(&mut inner, expect_error)?;
+                ensure!(
+                    wait || times.is_none(),
+                    "`times` waits for each refresh, so it cannot be combined with `wait: false`"
+                );
+                let drive = refresh_drive(&mut inner, times)?;
                 inner.finish()?;
                 Action::Refresh {
                     dataset,
                     expect_error,
                     wait,
                     refresh_sql,
+                    times,
+                    drive,
                 }
             }
             _ => bail!("`refresh` takes a dataset name"),
@@ -2100,6 +2191,7 @@ fn parse_step(index: usize, step: Value, base: &Path) -> Result<Step> {
                 sql: string_arg(&arg, name)?,
                 expect_error,
                 error_contains,
+                times: timed_runs(&mut opts, expect_error)?,
             }
         }
         "explain" => {
@@ -2319,16 +2411,24 @@ fn parse_step(index: usize, step: Value, base: &Path) -> Result<Step> {
             let id = inner.string("id")?.context("`background` needs an `id`")?;
             let query = inner.string("query")?;
             let source_exec = inner.take("source-exec");
-            let work = match (query, source_exec) {
-                (Some(sql), None) => BackgroundWork::Query(sql),
-                (None, Some(Value::Object(m))) => {
+            let lag = inner.string("lag")?;
+            let work = match (query, source_exec, lag) {
+                (Some(sql), None, None) => BackgroundWork::Query(sql),
+                (None, Some(Value::Object(m)), None) => {
                     let (source, sql) = single_entry(m, "`source-exec` takes exactly one source")?;
                     let Value::String(sql) = sql else {
                         bail!("background `source-exec` SQL must be a string");
                     };
                     BackgroundWork::SourceExec { source, sql }
                 }
-                _ => bail!("`background` needs one of `query` or `source-exec`"),
+                (None, None, Some(sql)) => {
+                    ensure!(
+                        sql.contains("${since}"),
+                        "background `lag` must filter on `${{since}}`, the greatest stamp seen so far, or every poll reads every change again"
+                    );
+                    BackgroundWork::Lag(sql)
+                }
+                _ => bail!("`background` needs one of `query`, `source-exec` or `lag`"),
             };
             let concurrency = inner
                 .parse("concurrency", "`concurrency` must be a number")?
@@ -2355,6 +2455,12 @@ fn parse_step(index: usize, step: Value, base: &Path) -> Result<Step> {
                 expect.is_none() || matches!(work, BackgroundWork::Query(_)),
                 "background `expect` applies to a `query`"
             );
+            if matches!(work, BackgroundWork::Lag(_)) {
+                ensure!(
+                    concurrency == 1 && every.is_some(),
+                    "background `lag` polls from one loop, so it needs `every` and a `concurrency` of 1"
+                );
+            }
             inner.finish()?;
             Action::Background(BackgroundStep {
                 id,
@@ -2365,20 +2471,47 @@ fn parse_step(index: usize, step: Value, base: &Path) -> Result<Step> {
             })
         }
         "stop-background" => {
-            let (id, allow) = match arg {
-                Value::String(id) => (id, Vec::new()),
+            let (id, allow, expect_samples, writer) = match arg {
+                Value::String(id) => (id, Vec::new(), None, None),
                 Value::Object(m) => {
                     let mut inner = Opts(m);
                     let id = inner
                         .string("id")?
                         .context("`stop-background` needs an `id`")?;
                     let allow = one_or_many(inner.take("allow"), "allow", "a pattern or a list")?;
+                    let expect_samples = match inner.take("expect-samples") {
+                        None => None,
+                        Some(Value::Object(m)) => {
+                            let (source, sql) = single_entry(
+                                m,
+                                "`expect-samples` takes exactly one source and its query",
+                            )?;
+                            let Value::String(sql) = sql else {
+                                bail!("`expect-samples` takes a source and its query, as a string");
+                            };
+                            Some((source, sql))
+                        }
+                        Some(_) => {
+                            bail!("`expect-samples` takes a mapping of one source to its query")
+                        }
+                    };
+                    let writer = inner.string("writer")?;
                     inner.finish()?;
-                    (id, compile_patterns("allow", &allow)?)
+                    (
+                        id,
+                        compile_patterns("allow", &allow)?,
+                        expect_samples,
+                        writer,
+                    )
                 }
                 _ => bail!("`stop-background` takes an id"),
             };
-            Action::StopBackground { id, allow }
+            Action::StopBackground {
+                id,
+                allow,
+                expect_samples,
+                writer,
+            }
         }
         "http" => {
             let mut inner = Opts::of_mapping(arg, "`http` takes a mapping with a `path`")?;
@@ -2465,6 +2598,19 @@ fn parse_step(index: usize, step: Value, base: &Path) -> Result<Step> {
                 Some(_) => bail!("`expect` must be a mapping"),
             };
             inner.finish()?;
+            let capture = match opts.take("capture") {
+                None => Vec::new(),
+                Some(Value::Object(m)) => m
+                    .into_iter()
+                    .map(|(name, pointer)| match pointer {
+                        Value::String(p) if p.starts_with('/') => Ok((name, p)),
+                        _ => bail!(
+                            "`capture` maps each name to a JSON Pointer, such as `/queries/0/query_id`"
+                        ),
+                    })
+                    .collect::<Result<_>>()?,
+                Some(_) => bail!("`capture` must map names to JSON Pointers"),
+            };
             let timing = opts.timing("a check")?;
             Action::Http(HttpStep {
                 method,
@@ -2479,6 +2625,7 @@ fn parse_step(index: usize, step: Value, base: &Path) -> Result<Step> {
                 body_matches,
                 body_lacks,
                 json,
+                capture,
                 timing,
                 key,
                 refused,
@@ -2774,6 +2921,9 @@ fn parse_load(arg: Value, base: &Path) -> Result<LoadStep> {
         "`queries` is a list of SQL strings or mappings with `sql`",
     )?;
     let corpus = inner.string("corpus")?;
+    // A directory corpus names each query after its file, when every file
+    // holds one statement.
+    let mut names = Vec::new();
     let entries: Vec<Map<String, Value>> = match (listed, &corpus) {
         (Some(listed), None) => listed
             .into_iter()
@@ -2784,8 +2934,8 @@ fn parse_load(arg: Value, base: &Path) -> Result<LoadStep> {
             })
             .collect::<Result<_>>()?,
         (None, Some(file)) => {
-            let (path, text) = corpus_text(base, file)?;
-            corpus_statements(&text, &path)?
+            let (path, text, files) = corpus_text_and_files(base, file)?;
+            let statements: Vec<Map<String, Value>> = corpus_statements(&text, &path)?
                 .into_iter()
                 .map(|mut statement| {
                     if let Some(sql) = statement.remove("query") {
@@ -2793,14 +2943,22 @@ fn parse_load(arg: Value, base: &Path) -> Result<LoadStep> {
                     }
                     statement
                 })
-                .collect()
+                .collect();
+            if files.len() == statements.len() {
+                names = files;
+            }
+            statements
         }
         _ => bail!("`load` takes one of `queries` or `corpus`"),
     };
     let queries = entries
         .into_iter()
         .enumerate()
-        .map(|(i, entry)| load_query(entry).with_context(|| format!("load query {}", i + 1)))
+        .map(|(i, entry)| {
+            let mut query = load_query(entry).with_context(|| format!("load query {}", i + 1))?;
+            query.name = names.get(i).cloned();
+            Ok(query)
+        })
         .collect::<Result<Vec<_>>>()?;
     ensure!(!queries.is_empty(), "`load` needs at least one query");
     let clients: usize = inner
@@ -2874,6 +3032,7 @@ fn load_query(entry: Map<String, Value>) -> Result<LoadQuery> {
     let mut entry = Opts(entry);
     let sql = entry.string("sql")?.context("a load query needs `sql`")?;
     let query = LoadQuery {
+        name: None,
         sql,
         oracle_sql: entry.string("oracle-sql")?,
         expect: entry.parse("expect", "invalid `expect`")?,
@@ -3044,6 +3203,39 @@ pub fn parse_duration(v: &Value) -> Result<Duration> {
     }
 }
 
+/// A step's `times: n`: run it n times in a row and report their latency.
+/// Each run must succeed, so it does not combine with `expect-error`.
+fn timed_runs(opts: &mut Opts, expect_error: bool) -> Result<Option<usize>> {
+    let times: Option<usize> = opts.parse("times", "`times` must be a positive number")?;
+    ensure!(times != Some(0), "`times` must be a positive number");
+    ensure!(
+        times.is_none() || !expect_error,
+        "`times` times runs that succeed, so it cannot be combined with `expect-error`"
+    );
+    Ok(times)
+}
+
+/// A `refresh`'s `drive: { <source>: <sql> }`: a write before each of its
+/// `times` refreshes.
+fn refresh_drive(opts: &mut Opts, times: Option<usize>) -> Result<Option<(String, String)>> {
+    let drive = match opts.take("drive") {
+        None => None,
+        Some(Value::Object(m)) => {
+            let (source, sql) = single_entry(m, "`drive` takes exactly one `<source>: <sql>`")?;
+            let Value::String(sql) = sql else {
+                bail!("`drive` SQL must be a string");
+            };
+            Some((source, sql))
+        }
+        Some(_) => bail!("`drive` takes a mapping of one source to SQL"),
+    };
+    ensure!(
+        drive.is_none() || times.is_some(),
+        "`drive` writes before each of the `times` refreshes, so it needs `times`"
+    );
+    Ok(drive)
+}
+
 /// The sibling option keys of a step; [`Opts::finish`] rejects any left unread.
 struct Opts(Map<String, Value>);
 
@@ -3173,6 +3365,29 @@ mod opt_duration {
         Option::<Value>::deserialize(d)?
             .map(|v| super::parse_duration(&v).map_err(serde::de::Error::custom))
             .transpose()
+    }
+}
+
+/// The `latency:` of a `rustfs` source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Latency {
+    /// Every response is this late.
+    Fixed(Duration),
+    /// Reads wait 10-30 ms and every other method 40-80 ms, as on S3 Standard.
+    S3Standard,
+}
+
+impl<'de> Deserialize<'de> for Latency {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let value = Value::deserialize(d)?;
+        if value.as_str() == Some("s3-standard") {
+            return Ok(Self::S3Standard);
+        }
+        parse_duration(&value).map(Self::Fixed).map_err(|e| {
+            serde::de::Error::custom(format!(
+                "bad latency {value}: {e:#}; expected a duration such as `20ms` or `s3-standard`"
+            ))
+        })
     }
 }
 
@@ -3492,6 +3707,124 @@ mod tests {
     }
 
     #[test]
+    fn times_repeats_a_write_or_a_refresh_and_refuses_what_it_cannot_time() {
+        let parse =
+            |steps: &str| Script::parse(&format!("name: s\nspicepod: {{}}\nsteps:\n{steps}"));
+        let script = parse(
+            "  - spice-exec: INSERT INTO t SELECT ${i}\n    times: 3\n  - flight-exec: DELETE FROM t\n    times: 2\n    count: 0\n  - refresh: t\n    times: 20\n    drive: { src: 'INSERT INTO t VALUES (${i})' }\n  - refresh: { dataset: t, times: 4, drive: { src: 'INSERT INTO t VALUES (${i})' } }\n  - spice-exec: DELETE FROM t\n",
+        )
+        .expect("script parses");
+        let times: Vec<Option<usize>> = script
+            .steps
+            .iter()
+            .map(|s| match &s.action {
+                Action::SpiceExec { times, .. }
+                | Action::FlightExec { times, .. }
+                | Action::Refresh { times, .. } => *times,
+                other => panic!("unexpected step {other:?}"),
+            })
+            .collect();
+        assert_eq!(times, [Some(3), Some(2), Some(20), Some(4), None]);
+        for step in &script.steps[2..4] {
+            assert!(
+                matches!(
+                    &step.action,
+                    Action::Refresh { drive: Some((source, sql)), .. }
+                        if source == "src" && sql == "INSERT INTO t VALUES (${i})"
+                ),
+                "{:?}",
+                step.action
+            );
+        }
+        for (steps, expected) in [
+            (
+                "  - spice-exec: DELETE FROM t\n    times: 0\n",
+                "step 1: `times` must be a positive number",
+            ),
+            (
+                "  - spice-exec: DELETE FROM t\n    times: 2\n    expect-error: true\n",
+                "step 1: `times` times runs that succeed, so it cannot be combined with `expect-error`",
+            ),
+            (
+                "  - refresh: { dataset: t, times: 2, wait: false }\n",
+                "step 1: `times` waits for each refresh, so it cannot be combined with `wait: false`",
+            ),
+            (
+                "  - refresh: { dataset: t, drive: { src: 'INSERT INTO t VALUES (1)' } }\n",
+                "step 1: `drive` writes before each of the `times` refreshes, so it needs `times`",
+            ),
+        ] {
+            assert_eq!(
+                format!("{:#}", parse(steps).expect_err(steps)),
+                expected,
+                "{steps}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_lag_background_polls_since_the_last_stamp_and_its_stop_counts_the_samples() {
+        let parse =
+            |steps: &str| Script::parse(&format!("name: s\nspicepod: {{}}\nsteps:\n{steps}"));
+        let script = parse(
+            "  - background: { id: w, source-exec: { src: 'UPDATE t SET stamp_us = ${now_us}' } }\n  - background: { id: lag, lag: 'SELECT id, ver, stamp_us FROM t WHERE stamp_us >= ${since}', every: 25ms }\n  - stop-background: w\n  - stop-background: { id: lag, expect-samples: { src: SELECT sum(ver) FROM t }, writer: w }\n",
+        )
+        .expect("script parses");
+        let Action::Background(b) = &script.steps[1].action else {
+            panic!("expected background");
+        };
+        assert!(
+            matches!(&b.work, BackgroundWork::Lag(sql) if sql == "SELECT id, ver, stamp_us FROM t WHERE stamp_us >= ${since}")
+        );
+        assert_eq!(b.every, Some(Duration::from_millis(25)));
+        assert!(matches!(
+            &script.steps[3].action,
+            Action::StopBackground { id, expect_samples: Some((source, sql)), writer: Some(writer), .. }
+                if id == "lag" && source == "src" && sql == "SELECT sum(ver) FROM t" && writer == "w"
+        ));
+        for (steps, expected) in [
+            (
+                "  - background: { id: lag, lag: SELECT * FROM t, every: 25ms }\n",
+                "step 1: background `lag` must filter on `${since}`, the greatest stamp seen so far, or every poll reads every change again",
+            ),
+            (
+                "  - background: { id: lag, lag: 'SELECT * FROM t WHERE stamp_us >= ${since}' }\n",
+                "step 1: background `lag` polls from one loop, so it needs `every` and a `concurrency` of 1",
+            ),
+            (
+                "  - background: { id: lag, lag: 'SELECT * FROM t WHERE stamp_us >= ${since}', every: 25ms, concurrency: 2 }\n",
+                "step 1: background `lag` polls from one loop, so it needs `every` and a `concurrency` of 1",
+            ),
+            (
+                "  - background: { id: lag, query: SELECT 1, lag: 'SELECT ${since}', every: 25ms }\n",
+                "step 1: `background` needs one of `query`, `source-exec` or `lag`",
+            ),
+            (
+                "  - stop-background: { id: lag, expect-samples: SELECT 1 }\n",
+                "step 1: `expect-samples` takes a mapping of one source to its query",
+            ),
+            (
+                "  - stop-background: { id: lag, expect-samples: { a: SELECT 1, b: SELECT 1 } }\n",
+                "step 1: `expect-samples` takes exactly one source and its query",
+            ),
+            (
+                "  - background: { id: q, query: SELECT 1 }\n  - stop-background: { id: q, expect-samples: { src: SELECT 1 } }\n",
+                "step 2: `expect-samples` and `writer` apply to a `lag` background, and no earlier `lag` background has the id 'q'",
+            ),
+            (
+                "  - background: { id: lag, lag: 'SELECT ${since}', every: 25ms }\n  - stop-background: { id: lag, writer: nobody }\n",
+                "step 2: `writer: nobody` names no earlier background",
+            ),
+        ] {
+            assert_eq!(
+                format!("{:#}", parse(steps).expect_err(steps)),
+                expected,
+                "{steps}"
+            );
+        }
+    }
+
+    #[test]
     fn ledger_keys_sort_nested_objects() {
         let arg: Value =
             serde_json::from_str(r#"{"table":"t","seed":1,"options":{"z":2,"a":1},"queries":200}"#)
@@ -3664,7 +3997,20 @@ steps:
         .expect("latency parses");
         assert_eq!(
             script.sources["slow"].latency,
-            Some(Duration::from_millis(20))
+            Some(Latency::Fixed(Duration::from_millis(20)))
+        );
+        let script = Script::parse(
+            "name: l\nsources: { slow: { kind: rustfs, latency: s3-standard } }\nspicepod: {}\nsteps: [{ start: {} }]\n",
+        )
+        .expect("s3-standard parses");
+        assert_eq!(script.sources["slow"].latency, Some(Latency::S3Standard));
+        let error = Script::parse(
+            "name: l\nsources: { slow: { kind: rustfs, latency: s3-premium } }\nspicepod: {}\nsteps: [{ start: {} }]\n",
+        )
+        .expect_err("unknown profile");
+        assert!(
+            format!("{error:#}").contains("bad latency \"s3-premium\""),
+            "{error:#}"
         );
         Script::parse(
             "name: l\nsources: { slow: { kind: rustfs, latency: soon } }\nspicepod: {}\nsteps: [{ start: {} }]\n",

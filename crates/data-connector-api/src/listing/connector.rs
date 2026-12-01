@@ -4910,6 +4910,83 @@ mod tests {
         assert!(message.contains("Dataset 'test'"), "{message}");
     }
 
+    async fn gzip(plain: &[u8]) -> Vec<u8> {
+        let owned = bytes::Bytes::copy_from_slice(plain);
+        let stream = futures::stream::once(async move { Ok(owned) }).boxed();
+        let mut encoded = FileCompressionType::GZIP
+            .convert_to_compress_stream(stream)
+            .expect("gzip encoder");
+        let mut acc = Vec::new();
+        while let Some(chunk) = encoded.next().await {
+            acc.extend_from_slice(&chunk.expect("compress"));
+        }
+        acc
+    }
+
+    #[tokio::test]
+    async fn create_listing_table_refuses_a_csv_gz_header_longer_than_the_limit() {
+        // The header record and its `\n` must fit in 1 MiB of decoded bytes.
+        const HEADER_LIMIT: usize = 1024 * 1024;
+        let registered = ",event_id,user_id,region,amount_cents,ts";
+        let rows = "\nx,1,10,us,100,t0\nx,2,20,eu,200,t1\n";
+        let mut long = "n".repeat(HEADER_LIMIT - registered.len());
+        long.push_str(registered);
+        long.push_str(rows);
+        let short = format!("n{registered}{rows}");
+
+        let mut params = HashMap::new();
+        params.insert("file_format".to_string(), "csv".to_string());
+        let (connector, _) = setup_connector(String::new(), params);
+        let pool: Arc<dyn MemoryPool> =
+            Arc::new(datafusion::execution::memory_pool::UnboundedMemoryPool::default());
+        let mut dirs = Vec::new();
+        let mut results = Vec::new();
+        for (name, csv) in [("long_header", long), ("short_header", short)] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("events.csv.gz");
+            std::fs::write(&path, gzip(csv.as_bytes()).await).expect("write csv.gz");
+            let table_url = format!("file://{}", path.display());
+            let dataset = DatasetSpec::new(table_url.clone(), TableReference::bare(name));
+            let url = Url::parse(&table_url).expect("url");
+            let (Some(file_format), extension) = connector
+                .get_file_format_and_extension(&dataset)
+                .await
+                .expect("csv format")
+            else {
+                panic!("expected a CSV file format");
+            };
+            assert_eq!(extension, ".csv.gz");
+            results.push(
+                connector
+                    .create_listing_table(&dataset, &url, &extension, file_format, &pool)
+                    .await,
+            );
+            dirs.push(dir);
+        }
+        let mut results = results.into_iter();
+
+        let message = results
+            .next()
+            .expect("long_header result")
+            .expect_err("a header longer than the limit must not load")
+            .to_string();
+        assert!(
+            message.contains(
+                "events.csv.gz': the header record does not end within the first 1048576 decoded bytes"
+            ),
+            "{message}"
+        );
+
+        let provider = results
+            .next()
+            .expect("short_header result")
+            .expect("the other dataset still loads");
+        assert_eq!(
+            csv_listing_sums(provider, false).await,
+            (Some(300), Some(30))
+        );
+    }
+
     fn write_events_ndjson(path: &std::path::Path, lines: &[&str]) {
         let mut text = String::new();
         for line in lines {
