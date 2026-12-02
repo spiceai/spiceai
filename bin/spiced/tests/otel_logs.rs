@@ -357,8 +357,9 @@ fn a_nested_query_finishing_first_leaves_the_parent_its_pinned_trace_id() {
     );
 }
 
-/// The tasks other than a query that take a pinned id — chat, NSQL, responses,
-/// decisions — take it the same way, and their records carry it.
+/// The tasks other than a query that take a pinned id — chat, responses,
+/// messages, Gemini, decisions, NSQL, search — take it the same way, and their
+/// records carry it.
 #[test]
 fn a_record_in_another_task_that_took_a_pinned_id_carries_it() {
     let mut task_span_id = SpanId::INVALID;
@@ -380,12 +381,21 @@ fn a_record_in_another_task_that_took_a_pinned_id_carries_it() {
 /// A task's pinned id is kept as long as the task span is open, which can be
 /// after its trace span closes, and no longer: the ids are kept process-wide,
 /// so one that outlived its task would leak an entry per pinned query.
+///
+/// The task here starts before it takes the pinned id, so it cannot join the
+/// pinned trace: it keeps the trace id the SDK gave it and declares the pinned
+/// one instead.
 #[test]
 fn a_pinned_trace_id_is_kept_while_its_task_is_open() {
     exported_by(true, || {
         let task = tracing::info_span!(target: "task_history", "sql_query");
-        let trace = correlation::begin_task_trace(&task, &declaring_request());
         let task_trace_id = task.context().span().span_context().trace_id();
+        let trace = correlation::begin_task_trace(&task, &pinned_request());
+        assert_eq!(
+            task.context().span().span_context().trace_id(),
+            task_trace_id,
+            "a started task keeps its trace"
+        );
         assert_ne!(
             task_trace_id,
             TraceId::INVALID,

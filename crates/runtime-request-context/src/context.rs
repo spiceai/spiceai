@@ -345,8 +345,8 @@ impl RequestContext {
     /// The trace id an earlier RPC of this same exchange already returned to
     /// the client, if one was carried in.
     ///
-    /// The request's root task joins this trace, as it joins one the client
-    /// pinned, so the exporter has no override to reconcile afterwards.
+    /// Unless the client pinned a different id, the request's root task joins
+    /// this trace, so the exporter has no override to reconcile afterwards.
     #[must_use]
     pub fn propagated_trace_id(&self) -> Option<&Arc<str>> {
         self.propagated_trace_id.get()

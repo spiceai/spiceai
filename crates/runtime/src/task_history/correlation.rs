@@ -308,9 +308,8 @@ fn join_propagated_trace(task_span: &Span, request_context: &RequestContext) {
 /// Only a task at the root of its request's task tree joins. A nested task is
 /// already in the trace through the task above it, and setting its parent would
 /// replace the real one. Nor does a task join when an earlier RPC of this
-/// exchange returned a different id: the client may already hold that one, so
-/// the task keeps a trace of its own and the pinned id is applied as an
-/// override.
+/// exchange returned a different id: it keeps a trace of its own, and the
+/// pinned id is applied as an override.
 ///
 /// The span must not have been entered, nor its OpenTelemetry context read:
 /// either starts it, and a started span keeps its parent. Such a task falls
@@ -519,6 +518,43 @@ mod tests {
             assert_eq!(child.parent_span_id, root.span_context.span_id());
             assert_eq!(root.parent_span_id, root_parent);
         }
+    }
+
+    /// Each task at the root of a request joins its pinned trace, not only the
+    /// first: a request can start several, one after another.
+    #[test]
+    fn every_root_task_of_a_pinned_request_joins_its_trace() {
+        use opentelemetry::trace::TracerProvider;
+        use opentelemetry_sdk::trace::SdkTracerProvider;
+        use runtime_request_context::TraceParent;
+        use tracing_subscriber::{Layer as _, layer::SubscriberExt as _};
+
+        let pinned = TraceId::from_hex(PINNED).expect("valid trace id");
+        let caller = SpanId::from_hex("b7ad6b7169203331").expect("valid parent id");
+        let provider = SdkTracerProvider::builder().build();
+        let subscriber = tracing_subscriber::registry().with(
+            tracing_opentelemetry::layer()
+                .with_tracer(provider.tracer("root-join-test"))
+                .with_filter(tracing_subscriber::filter::filter_fn(|metadata| {
+                    metadata.target() == "task_history"
+                })),
+        );
+        let request = RequestContextBuilder::new(Protocol::Http)
+            .with_client_trace_id(Some(Arc::from(PINNED)))
+            .with_trace_parent(Some(TraceParent {
+                trace_id: pinned,
+                span_id: caller,
+                trace_flags: TraceFlags::SAMPLED,
+            }))
+            .build();
+
+        tracing::subscriber::with_default(subscriber, || {
+            for _ in 0..2 {
+                let root = tracing::info_span!(target: "task_history", "root");
+                let _trace = begin_task_trace(&root, &request);
+                assert_eq!(root.context().span().span_context().trace_id(), pinned);
+            }
+        });
     }
 
     fn unpinned() -> RequestContext {
