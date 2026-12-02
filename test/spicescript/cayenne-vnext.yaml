@@ -1,5 +1,5 @@
 name: cayenne-vnext
-duration: 11s
+duration: 13s
 tags: [long]
 description: >
   `runtime.params.cayenne_vnext: enabled` puts every Cayenne dataset on the
@@ -182,3 +182,13 @@ steps:
         - "Dataset 'after_flag' \\(cayenne\\) ignores `cayenne_file_path`, because its acceleration is now in '.*'\\. To keep acceleration data on that disk, set `runtime.state.location` to it\\. Remove `cayenne_file_path` from this dataset\\. See: https://spiceai\\.org/docs/components/data-accelerators/cayenne"
         - "Dataset 'before_flag' \\(cayenne\\) ignores `cayenne_file_path`"
   - assert-files: { lacks: ['elsewhere'], lacks-dirs: ['^elsewhere'] }
+
+  # The flag on, and `runtime.state.location` set to the instance's own state
+  # directory, where it keeps its caching datasets: refused before either
+  # catalog opens, rather than one catalog opened by two writers.
+  - restart:
+      ready: false
+      patch:
+        spicepod: { runtime: { params: { cayenne_vnext: enabled }, state: { location: 'file://${instance.dir}/.spice/data/instance/' } } }
+  - assert-status: { dataset: after_flag, status: Error, message-contains: "/.spice/data/instance/', which is this instance's own state directory, where it keeps its `refresh_mode: caching` datasets. Set `runtime.state.location` to another directory, such as the default `.spice/data`." }
+    eventually: 60s

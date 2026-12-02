@@ -1,5 +1,5 @@
 name: otlp-metrics-sink-restart
-duration: 8s
+duration: 9s
 description: >
   A `sink` dataset that stores an OpenTelemetry metric in a Cayenne file
   acceleration (its refresh mode resolves to `disabled`) serves its stored data
@@ -15,7 +15,9 @@ sources:
   src: { kind: postgres }
 
 variants:
-  sqlite: {}
+  # With a `cayenne_file_path`, which places the SQLite copy and so must keep
+  # working when the flag is enabled over it.
+  sqlite: { datasets: { requests: { acceleration: { params: { cayenne_file_path: '${instance.dir}/accel' } } } } }
   object-native: object-native
 
 spicepod:
@@ -73,6 +75,9 @@ steps:
     only: sqlite
   - query: SELECT region, value, time_unix_nano FROM requests ORDER BY time_unix_nano
     expect: { rows: *points }
+    only: sqlite
+  # It is not told to remove the `cayenne_file_path` that still places it.
+  - assert-log: { contains: ["Dataset 'requests' keeps the SQLite Cayenne metastore"], lacks: ['ignores `cayenne_file_path`'] }
     only: sqlite
   # Switched to a source with `refresh_mode: full`, the dataset loads the source:
   # the schema the sink recorded, widened above, is not a load. This reopens the
