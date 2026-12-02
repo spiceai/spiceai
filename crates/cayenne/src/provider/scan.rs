@@ -17,7 +17,10 @@ limitations under the License.
 use std::{
     any::Any,
     collections::{BTreeSet, HashMap},
-    sync::{Arc, OnceLock},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use crate::maintained_aggregate::{MaintainedAggregateRegistry, PredicateConjuncts};
@@ -75,45 +78,52 @@ use vortex_datafusion::VortexSource;
 pub(crate) struct SnapshotScanRef {
     refs: Arc<Mutex<SnapshotScanRefs>>,
     snapshot_ids: Vec<String>,
-    /// For a table that serves another instance's writes, the time after
-    /// which a scan of the captured files stops (see [`ReadDeadline`]). Set
-    /// once, when the scan view holding this guard is first planned.
+    /// The latest time, in [`crate::boot_clock::now_ns`] nanoseconds, at which
+    /// the captured files were known to be current (see
+    /// [`Self::files_current_at`]); `0` when never. Only moves forward.
+    current_at_boot_ns: AtomicU64,
+    /// For a table that serves another instance's writes, how a scan of the
+    /// captured files stops (see [`ReadDeadline`]). Set once, when a scan is
+    /// first planned from the view holding this guard.
     read_deadline: OnceLock<ReadDeadline>,
 }
 
 /// When a scan of a table that serves another instance's writes must stop
-/// reading: the files the scan view names stay in storage for the data-file
-/// retention after a commit of that instance removes them (see
-/// [`crate::metastore_layout::data_file_retention`]), and that commit came
-/// after the view's state was confirmed current. A scan still reading past
-/// `confirmed_at + retention` stops with
+/// reading: a file named by a view confirmed current at `X` stays in storage
+/// until at least `X + retention`, because the commit that removes it comes
+/// after `X` and the writer keeps a removed file for the data-file retention
+/// after its sweep observes the removal (see
+/// [`crate::metastore_layout::data_file_retention`]). A scan still reading
+/// past the latest such `X` of its guard plus the retention stops with
 /// [`crate::dataset_storage::QueryReadError::OutlivedFiles`] rather than read
 /// a file that may be reclaimed.
+///
+/// Time is read on [`crate::boot_clock::now_ns`], which counts host suspend
+/// as the writer's reclaim does; `Instant` does not on Linux and macOS. A
+/// guard never confirmed current, or a clock that cannot be read, counts as
+/// past the deadline, as the writer's gate refuses writes then.
 #[derive(Debug, Clone)]
 pub(crate) struct ReadDeadline {
-    deadline: std::time::Instant,
     retention: std::time::Duration,
     dataset: Arc<str>,
 }
 
 impl ReadDeadline {
-    /// The deadline of a scan view whose state was confirmed current at
-    /// `confirmed_at`: for a view that serves another instance's writes, when
-    /// the read of the head was sent.
-    pub(crate) fn new(
-        confirmed_at: std::time::Instant,
-        retention: std::time::Duration,
-        dataset: Arc<str>,
-    ) -> Self {
-        Self {
-            deadline: confirmed_at + retention,
-            retention,
-            dataset,
-        }
+    pub(crate) fn new(retention: std::time::Duration, dataset: Arc<str>) -> Self {
+        Self { retention, dataset }
     }
 
-    fn passed(&self) -> bool {
-        std::time::Instant::now() >= self.deadline
+    /// Whether a scan whose files were last known current at
+    /// `current_at_boot_ns` (`0`: never) must stop.
+    fn passed(&self, current_at_boot_ns: u64) -> bool {
+        if current_at_boot_ns == 0 {
+            return true;
+        }
+        let Some(now) = crate::boot_clock::now_ns() else {
+            return true;
+        };
+        let retention = u64::try_from(self.retention.as_nanos()).unwrap_or(u64::MAX);
+        now >= current_at_boot_ns.saturating_add(retention)
     }
 
     fn error(&self) -> DataFusionError {
@@ -129,11 +139,20 @@ impl ReadDeadline {
 /// A scan's output, stopped with [`ReadDeadline::error`] once its deadline
 /// passes: checked before each read of the input, so no read starts after
 /// it, and applied to an input error that arrives after it, which may be a
-/// file reclaimed under a read that started just before.
+/// file reclaimed under a read that started just before. The deadline is
+/// read from `guard` at each check, so a later confirmation of the same
+/// files extends a scan already running.
 struct ReadDeadlineStream {
     input: SendableRecordBatchStream,
+    guard: Arc<SnapshotScanRef>,
     deadline: ReadDeadline,
     stopped: bool,
+}
+
+impl ReadDeadlineStream {
+    fn passed(&self) -> bool {
+        self.deadline.passed(self.guard.current_at_boot_ns())
+    }
 }
 
 impl futures::Stream for ReadDeadlineStream {
@@ -146,12 +165,12 @@ impl futures::Stream for ReadDeadlineStream {
         if self.stopped {
             return std::task::Poll::Ready(None);
         }
-        if self.deadline.passed() {
+        if self.passed() {
             self.stopped = true;
             return std::task::Poll::Ready(Some(Err(self.deadline.error())));
         }
         match self.input.poll_next_unpin(cx) {
-            std::task::Poll::Ready(Some(Err(_))) if self.deadline.passed() => {
+            std::task::Poll::Ready(Some(Err(_))) if self.passed() => {
                 self.stopped = true;
                 std::task::Poll::Ready(Some(Err(self.deadline.error())))
             }
@@ -185,13 +204,33 @@ impl SnapshotScanRef {
         Arc::new(Self {
             refs,
             snapshot_ids,
+            current_at_boot_ns: AtomicU64::new(0),
             read_deadline: OnceLock::new(),
         })
     }
 
-    /// Stop every scan holding this guard at `deadline`. The first call wins:
-    /// a scan view's guard is shared by every scan planned from the view, and
-    /// the view's confirmation time does not change.
+    /// Record that the captured files were current at `boot_ns`
+    /// ([`crate::boot_clock::now_ns`]; `None` when the clock could not be
+    /// read, which records nothing): when a read of the dataset head that
+    /// found this guard's view current was sent, or when the instance that
+    /// writes the table captured it. Keeps the latest time recorded: the
+    /// guard is shared by every scan planned from its view, and a later
+    /// confirmation keeps the same files for longer, including for a scan
+    /// already running.
+    pub(crate) fn files_current_at(&self, boot_ns: Option<u64>) {
+        if let Some(boot_ns) = boot_ns {
+            self.current_at_boot_ns
+                .fetch_max(boot_ns.max(1), Ordering::AcqRel);
+        }
+    }
+
+    fn current_at_boot_ns(&self) -> u64 {
+        self.current_at_boot_ns.load(Ordering::Acquire)
+    }
+
+    /// Stop every scan holding this guard once its files may be reclaimed
+    /// (see [`ReadDeadline`]). The first call wins; every call for one table
+    /// passes the same retention and dataset.
     pub(crate) fn limit_reads(&self, deadline: ReadDeadline) {
         let _ = self.read_deadline.set(deadline);
     }
@@ -1405,9 +1444,12 @@ impl ExecutionPlan for CayenneAccelerationExec {
         // per batch; it drops (releasing the ref-count) when the stream is fully
         // consumed or dropped. `None` on the inner per-snapshot wrappers.
         let scan_guard = self.scan_guard.clone();
-        let read_deadline = scan_guard
-            .as_ref()
-            .and_then(|guard| guard.read_deadline().cloned());
+        let read_deadline = scan_guard.as_ref().and_then(|guard| {
+            guard
+                .read_deadline()
+                .cloned()
+                .map(|deadline| (Arc::clone(guard), deadline))
+        });
         let mapped = mapped.map(move |item| {
             let _hold = &scan_guard;
             item
@@ -1416,8 +1458,9 @@ impl ExecutionPlan for CayenneAccelerationExec {
         // files it reads may be reclaimed (see `ReadDeadline`).
         let mapped: futures::stream::BoxStream<'static, Result<arrow::record_batch::RecordBatch>> =
             match read_deadline {
-                Some(deadline) => Box::pin(ReadDeadlineStream {
+                Some((guard, deadline)) => Box::pin(ReadDeadlineStream {
                     input: Box::pin(RecordBatchStreamAdapter::new(Arc::clone(&schema), mapped)),
+                    guard,
                     deadline,
                     stopped: false,
                 }),

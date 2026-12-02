@@ -341,7 +341,7 @@ steps:
     eventually: 180s
     only: a
     when: { src: postgres }
-  - query: SELECT batch, count(*) AS n, count(DISTINCT id) AS ids, sum(v) AS total FROM events GROUP BY batch ORDER BY batch
+  - query: SELECT batch, count(*) - count(DISTINCT id) AS duplicate_rows FROM events GROUP BY batch ORDER BY batch
     eventually: 180s
     only: a
     when: { src: postgres }
@@ -571,9 +571,9 @@ steps:
   # Expected to fail at times (recordings/expected-failures.json, may-pass): in
   # 1 of 7 runs B, writing within seconds of taking over, kept two rows for
   # some keys of this primary-keyed dataset. Only that shape is waived: the
-  # exact distinct (id, v) rows are checked first and never waived, so a waived
-  # row-count mismatch can only be extra copies of rows the source has, never
-  # a missing key or a stale value.
+  # exact distinct (id, v) rows are checked first and never waived, and the
+  # waived check counts duplicate rows alone, so the waiver covers extra copies
+  # of rows the source has and never a missing key or a stale value.
   - source-exec:
       src: |
         DO $$ BEGIN FOR i IN 1..300 LOOP
@@ -600,7 +600,7 @@ steps:
     eventually: 180s
     only: b
     when: { src: debezium }
-  - query: SELECT count(*) AS n, count(DISTINCT id) AS ids, sum(v) AS total, sum(id * v) AS weighted FROM events
+  - query: SELECT count(*) - count(DISTINCT id) AS duplicate_rows FROM events
     eventually: 180s
     only: b
     when: { src: debezium }
@@ -619,7 +619,7 @@ steps:
     eventually: 120s
     only: b
     when: { src: debezium }
-  - query: SELECT count(*) AS n, count(DISTINCT id) AS ids, sum(v) AS total, sum(id * v) AS weighted FROM events
+  - query: SELECT count(*) - count(DISTINCT id) AS duplicate_rows FROM events
     eventually: 120s
     only: b
     when: { src: debezium }
@@ -627,7 +627,7 @@ steps:
     eventually: 120s
     only: a
     when: { src: debezium }
-  - query: SELECT count(*) AS n, count(DISTINCT id) AS ids, sum(v) AS total, sum(id * v) AS weighted FROM events
+  - query: SELECT count(*) - count(DISTINCT id) AS duplicate_rows FROM events
     eventually: 120s
     only: a
     when: { src: debezium }

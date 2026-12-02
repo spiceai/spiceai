@@ -5317,6 +5317,8 @@ impl DataFusion {
             } else {
                 runtime_table::accelerated::SharedAcceleration::Writer { initial_load }
             });
+        } else {
+            self.runtime_status().set_dataset_not_shared(&dataset.name);
         }
         if replica {
             // Never polled: the refresh that would consume it does not start.
@@ -5655,7 +5657,7 @@ impl DataFusion {
             && accelerator
                 .writer_role(dataset)
                 .await
-                .is_some_and(|role| !*role.borrow())
+                .is_some_and(|role| !*role.writes.borrow())
         {
             tracing::debug!(
                 dataset = %dataset.name,

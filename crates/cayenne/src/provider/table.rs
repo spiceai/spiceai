@@ -2270,12 +2270,6 @@ struct ScanView {
     /// [`ScanViewCache::try_serve_latest`]). Errs towards `false`, which only
     /// keeps the ordinary lag reuse.
     captured_nothing: bool,
-    /// When the state this view holds was last known current: for a table
-    /// that serves another instance's writes, when the read of the dataset
-    /// head was sent; otherwise when the capture started. A scan of such a
-    /// table reads its files until this plus the data-file retention (see
-    /// [`crate::provider::scan::ReadDeadline`]).
-    captured_at: Instant,
 }
 
 /// A completed, cached scan view plus its identity and ordering metadata. Held by
@@ -40187,7 +40181,6 @@ impl CayenneTableProvider {
         &self,
         raw: RawScanInput,
         structural_version: u64,
-        captured_at: Instant,
     ) -> datafusion_common::Result<ScanView> {
         #[cfg(test)]
         {
@@ -40218,7 +40211,6 @@ impl CayenneTableProvider {
             union_tombstones,
             structural_version,
             captured_nothing,
-            captured_at,
         })
     }
 
@@ -40440,7 +40432,7 @@ impl CayenneTableProvider {
             // unit-test path): build inline and wrap the ready result, publishing
             // it before `build_permit` drops at the end of this scope.
             let result = self
-                .build_scan_view(raw, structural_version, captured_at)
+                .build_scan_view(raw, structural_version)
                 .map(Arc::new)
                 .map_err(Arc::new);
             if let Ok(view) = &result {
@@ -40451,17 +40443,15 @@ impl CayenneTableProvider {
             return futures::future::ready(result).boxed().shared();
         };
         let build = async move {
-            task::spawn_blocking(move || {
-                provider.build_scan_view(raw, structural_version, captured_at)
-            })
-            .await
-            .map_err(|join_error| {
-                Arc::new(datafusion_common::DataFusionError::Execution(format!(
-                    "scan-view build task failed to join: {join_error}"
-                )))
-            })?
-            .map(Arc::new)
-            .map_err(Arc::new)
+            task::spawn_blocking(move || provider.build_scan_view(raw, structural_version))
+                .await
+                .map_err(|join_error| {
+                    Arc::new(datafusion_common::DataFusionError::Execution(format!(
+                        "scan-view build task failed to join: {join_error}"
+                    )))
+                })?
+                .map(Arc::new)
+                .map_err(Arc::new)
         }
         .boxed()
         .shared();
@@ -40582,14 +40572,18 @@ impl CayenneTableProvider {
             return Ok(view);
         }
         // Stamped before the read is sent: the view holds at least every
-        // commit the head named by then.
+        // commit the head named by then. The suspend-counting reading taken
+        // with it bounds how long the view's files are kept (see
+        // `ReadDeadline`); taken here, not converted from `sent_at` later,
+        // so a suspend during the read itself counts.
         let confirmed_at = if let Some(reload_guard) = reload_guard {
             let sent_at = Instant::now();
+            let sent_at_boot_ns = crate::boot_clock::now_ns();
             self.confirm_head()
                 .await
                 .map_err(|error| DataFusionError::External(Box::new(error)))?;
             drop(reload_guard);
-            Some(sent_at)
+            Some((sent_at, sent_at_boot_ns))
         } else {
             None
         };
@@ -40606,7 +40600,23 @@ impl CayenneTableProvider {
             // capture read: freshness checks compare it with when a scan asked,
             // and a stamp taken after the capture would let a write that
             // completed in between pass for already included.
-            let captured_at = confirmed_at.unwrap_or_else(Instant::now);
+            let captured_at = confirmed_at.map_or_else(Instant::now, |(sent_at, _)| sent_at);
+            // When the captured files were known current: when a head read
+            // that this capture follows was sent, or, on the instance that
+            // writes the table, now, its own state being the head. A capture
+            // of a table that serves another instance's writes without a head
+            // read proves nothing.
+            let files_current_at = match confirmed_at {
+                Some((_, sent_at_boot_ns)) => sent_at_boot_ns,
+                None if !self.serves_from_writer() => crate::boot_clock::now_ns(),
+                None => None,
+            };
+            // Every view returned below matches this capture's key, so its
+            // files are the captured files.
+            let current = |view: Arc<ScanView>| {
+                view.raw.scan_guard.files_current_at(files_current_at);
+                view
+            };
             let order_before = self.scan_input_version.load(Ordering::Acquire);
             let (structural_version, raw) = match self
                 .structural_version
@@ -40661,7 +40671,7 @@ impl CayenneTableProvider {
             // Another scan may have published while we captured — serve it
             // without taking the in-flight mutex.
             if let Some(view) = self.scan_view_cache.serve_if_key(&key, order, captured_at) {
-                return Ok(view);
+                return Ok(current(view));
             }
 
             // Dedup or spawn under the in-flight lock; await AFTER releasing it.
@@ -40709,7 +40719,7 @@ impl CayenneTableProvider {
             };
 
             return match action {
-                ScanViewAction::Serve(view) => Ok(view),
+                ScanViewAction::Serve(view) => Ok(current(view)),
                 ScanViewAction::Await {
                     build,
                     key,
@@ -40733,7 +40743,7 @@ impl CayenneTableProvider {
                         captured_at,
                         Arc::clone(&view),
                     );
-                    Ok(view)
+                    Ok(current(view))
                 }
             };
         }
@@ -49944,15 +49954,14 @@ impl TableProvider for CayenneTableProvider {
         let scan_view = self.scan_view_confirming_head(reuse, confirm_head).await?;
         // A table that serves another instance's writes reads files that
         // instance reclaims on its own schedule, so its scans stop at the
-        // retention counted from when the view's head read was sent. The
-        // writer's own scans are not limited: its views are reused until a
-        // write replaces them, and its sweep is its own.
+        // retention counted from the latest head read that found the view's
+        // files current. The writer's own scans are not limited: its views
+        // are reused until a write replaces them, and its sweep is its own.
         if self.serves_from_writer() {
             scan_view
                 .raw
                 .scan_guard
                 .limit_reads(crate::provider::scan::ReadDeadline::new(
-                    scan_view.captured_at,
                     crate::metastore_layout::data_file_retention(),
                     Arc::from(self.table_metadata.table_name.as_str()),
                 ));
@@ -79647,9 +79656,7 @@ mod tests {
         upsert(11).await;
         provider.checkpoint_mem_tier().await.expect("checkpoint");
 
-        let view = provider
-            .build_scan_view(build, 0, Instant::now())
-            .expect("build");
+        let view = provider.build_scan_view(build, 0).expect("build");
         let mut rows: Vec<(i64, i64)> = view
             .visible_segments
             .iter()
@@ -83571,11 +83578,7 @@ mod tests {
         // rest of the test (as an in-flight scan's plan would).
         let held: Arc<ScanView> = {
             let raw = provider.capture_raw_scan_input().await.expect("capture");
-            Arc::new(
-                provider
-                    .build_scan_view(raw, 0, Instant::now())
-                    .expect("build"),
-            )
+            Arc::new(provider.build_scan_view(raw, 0).expect("build"))
         };
         assert_eq!(
             collect_segment_pairs(&held.visible_segments),
@@ -91444,6 +91447,7 @@ mod tests {
     mod object_native_index_run_reload;
     mod object_native_scan_consistency;
     mod repeated_keys;
+    mod replica_read_deadline;
     mod scan_deletes_across_compaction;
     mod update_visibility;
 }

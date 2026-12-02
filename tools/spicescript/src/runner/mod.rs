@@ -1234,6 +1234,8 @@ async fn create_instances(
         "host.docker.internal".to_string()
     };
     let mut instances = Vec::new();
+    // The `--spiced` target of each instance, in `instances` order.
+    let mut instance_targets: Vec<String> = Vec::new();
     // A shared source's namespace, created by the first instance.
     let mut shared_namespaces: BTreeMap<String, crate::source::Namespace> = BTreeMap::new();
     for target in &options.targets {
@@ -1501,6 +1503,7 @@ async fn create_instances(
                 spiced_args.extend(scheduler.iter().cloned());
             }
             spiced.set_extra_args(spiced_args);
+            instance_targets.push(target.name.clone());
             instances.push(Instance {
                 label,
                 variant: variant_name.clone(),
@@ -1533,19 +1536,60 @@ async fn create_instances(
     }
     // Every instance's steps can name every instance's `SPICE_INSTANCE_ID`,
     // as `${instances.<name>.id}`.
-    let ids: Map<String, Value> = instances
-        .iter()
-        .map(|instance| {
-            (
-                instance.label.clone(),
-                json!({ "id": instance.context["instance"]["id"] }),
-            )
-        })
-        .collect();
-    for instance in &mut instances {
-        instance.context["instances"] = Value::Object(ids.clone());
+    let contexts = {
+        let identities: Vec<InstanceIdentity<'_>> = instances
+            .iter()
+            .zip(&instance_targets)
+            .map(|(instance, target)| InstanceIdentity {
+                target,
+                variant: &instance.variant,
+                label: &instance.label,
+                id: &instance.context["instance"]["id"],
+            })
+            .collect();
+        instances_contexts(&identities)
+    };
+    for (instance, context) in instances.iter_mut().zip(contexts) {
+        instance.context["instances"] = context;
     }
     Ok(instances)
+}
+
+/// What `${instances.<name>.id}` resolves against for one instance.
+struct InstanceIdentity<'a> {
+    /// The `--spiced` target the instance runs.
+    target: &'a str,
+    variant: &'a str,
+    /// `<target>/<variant>` when the run has several targets, else the variant.
+    label: &'a str,
+    id: &'a Value,
+}
+
+/// Each instance's `instances` placeholder mapping, in `identities` order.
+///
+/// Every instance's label names it, so `${instances.release/a.id}` reaches
+/// target `release`'s instance `a` from any target. A bare variant name is an
+/// alias for that variant on the instance's *own* target, so a script written
+/// for one target (`${instances.a.id}`) runs unchanged under several
+/// `--spiced` targets, and never resolves to another target's instance.
+fn instances_contexts(identities: &[InstanceIdentity<'_>]) -> Vec<Value> {
+    let labelled: Map<String, Value> = identities
+        .iter()
+        .map(|i| (i.label.to_string(), json!({ "id": i.id })))
+        .collect();
+    identities
+        .iter()
+        .map(|own| {
+            let mut names = labelled.clone();
+            for other in identities.iter().filter(|i| i.target == own.target) {
+                // A label wins over an alias that would shadow it.
+                if !names.contains_key(other.variant) {
+                    names.insert(other.variant.to_string(), json!({ "id": other.id }));
+                }
+            }
+            Value::Object(names)
+        })
+        .collect()
 }
 
 /// The sidecar of the instance whose placeholders are `context`, in a
@@ -2246,6 +2290,67 @@ steps: [{ start: {} }]
             err.to_string()
                 .contains("unknown placeholder '${instance.flight_port}'"),
             "{err}"
+        );
+    }
+
+    /// With several `--spiced` targets, `${instances.<variant>.id}` names the
+    /// variant on the instance's own target, and `<target>/<variant>` names
+    /// any target's.
+    #[test]
+    fn instance_names_resolve_within_the_own_target() {
+        let ids = [
+            json!("rel-a"),
+            json!("rel-b"),
+            json!("dev-a"),
+            json!("dev-b"),
+        ];
+        let identities = [
+            ("release", "a", "release/a"),
+            ("release", "b", "release/b"),
+            ("dev", "a", "dev/a"),
+            ("dev", "b", "dev/b"),
+        ]
+        .iter()
+        .zip(&ids)
+        .map(|(&(target, variant, label), id)| InstanceIdentity {
+            target,
+            variant,
+            label,
+            id,
+        })
+        .collect::<Vec<_>>();
+        let contexts = instances_contexts(&identities);
+        let render = |at: usize, text: &str| {
+            crate::template::substitute_text(text, &json!({ "instances": contexts[at] }))
+                .expect("placeholder resolves")
+        };
+        // release/b's steps.
+        assert_eq!(render(1, "${instances.a.id}"), "rel-a");
+        assert_eq!(render(1, "${instances.b.id}"), "rel-b");
+        assert_eq!(render(1, "${instances.dev/a.id}"), "dev-a");
+        // dev/b's steps: the same script text names dev's instances.
+        assert_eq!(render(3, "${instances.a.id}"), "dev-a");
+        assert_eq!(render(3, "${instances.b.id}"), "dev-b");
+        assert_eq!(render(3, "${instances.release/a.id}"), "rel-a");
+
+        // One target: labels are the variant names.
+        let single = [
+            InstanceIdentity {
+                target: "dev",
+                variant: "a",
+                label: "a",
+                id: &ids[0],
+            },
+            InstanceIdentity {
+                target: "dev",
+                variant: "b",
+                label: "b",
+                id: &ids[1],
+            },
+        ];
+        assert_eq!(
+            instances_contexts(&single)[1],
+            json!({ "a": { "id": "rel-a" }, "b": { "id": "rel-b" } })
         );
     }
 

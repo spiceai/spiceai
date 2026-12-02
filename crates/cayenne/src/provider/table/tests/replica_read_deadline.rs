@@ -1,0 +1,297 @@
+/*
+Copyright 2024-2026 The Spice.ai OSS Authors
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+     https://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+//! A replica's scan reads the files a view names until the data-file
+//! retention after the view was last confirmed current, counted on a clock
+//! that runs through host suspend, as the writer's reclaim does.
+
+use super::*;
+use crate::metadata::ObjectStoreConfig;
+use crate::metastore::object_native::{
+    Access, NativeCatalogConfig, ObjectNativeCatalog, new_dataset_folder,
+};
+use object_store::memory::InMemory;
+
+const TABLE: &str = "orders";
+const CATALOG_PREFIX: &str = "state/cayenne/v1/catalog";
+const LOCATION: &str = "s3://bucket/state/cayenne/v1";
+const ROWS: usize = 100;
+
+fn schema() -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("v", DataType::Int64, false),
+    ]))
+}
+
+async fn open_catalog(bucket: &Arc<dyn ObjectStore>, access: Access) -> ObjectNativeCatalog {
+    let catalog = ObjectNativeCatalog::open_or_create_at_with_config(
+        Arc::clone(bucket),
+        ObjectStorePath::from(CATALOG_PREFIX),
+        LOCATION,
+        NativeCatalogConfig {
+            access,
+            ..NativeCatalogConfig::default()
+        },
+    )
+    .await
+    .expect("open the object-native catalog");
+    catalog.init().await.expect("init the catalog");
+    catalog
+}
+
+fn builder(
+    bucket: &Arc<dyn ObjectStore>,
+    data_url: &str,
+    catalog: ObjectNativeCatalog,
+    ctx: &SessionContext,
+) -> CayenneTableProviderBuilder {
+    CayenneTableProviderBuilder::new(Arc::new(catalog), ctx.runtime_env()).with_object_store(
+        ObjectStoreConfig {
+            url: url::Url::parse(data_url).expect("data url"),
+            store: Arc::clone(bucket),
+        },
+    )
+}
+
+/// A writer's session with rows `1..=100` in files, and a replica's session
+/// and table over the same location.
+async fn writer_and_replica() -> (SessionContext, SessionContext, Arc<CayenneTableProvider>) {
+    let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let writer_catalog = open_catalog(&bucket, Access::Writer).await;
+    let data_url = format!(
+        "s3://bucket/{}/{}/data",
+        writer_catalog.datasets_prefix(),
+        new_dataset_folder(TABLE)
+    );
+    let writer = SessionContext::new();
+    let table = builder(&bucket, &data_url, writer_catalog, &writer)
+        .create(CreateTableOptions {
+            table_name: TABLE.to_string(),
+            schema: schema(),
+            primary_key: Vec::new(),
+            on_conflict: None,
+            base_path: data_url.clone(),
+            partition_column: None,
+            vortex_config: VortexConfig {
+                compaction_background_interval_ms: 0,
+                inline_max_rows: 0,
+                inline_max_bytes: 0,
+                ..VortexConfig::default()
+            },
+        })
+        .await
+        .expect("create the writer's table");
+    let table = Arc::new(table);
+    writer
+        .register_table(TABLE, Arc::clone(&table) as Arc<dyn TableProvider>)
+        .expect("register the writer's table");
+    writer
+        .sql(&format!(
+            "INSERT INTO {TABLE} SELECT value AS id, value * 10 AS v FROM generate_series(1, {ROWS})"
+        ))
+        .await
+        .expect("plan the insert")
+        .collect()
+        .await
+        .expect("insert");
+    // Commit nothing more, so the replica's head stays put.
+    table.quiesce().await;
+
+    let replica = SessionContext::new();
+    let replica_catalog = open_catalog(&bucket, Access::Replica).await;
+    let table = Arc::new(
+        builder(&bucket, &data_url, replica_catalog, &replica)
+            .open(TABLE)
+            .await
+            .expect("open the replica's table"),
+    );
+    assert!(
+        table.serves_from_writer(),
+        "precondition: the replica serves the writer's commits"
+    );
+    replica
+        .register_table(TABLE, Arc::clone(&table) as Arc<dyn TableProvider>)
+        .expect("register the replica's table");
+    (writer, replica, table)
+}
+
+/// The replica's scan of every row, planned now: planning confirms the head
+/// unless the replica reuses a view within its lag.
+async fn plan_scan(replica: &SessionContext) -> Arc<dyn ExecutionPlan> {
+    replica
+        .sql(&format!("SELECT id, v FROM {TABLE}"))
+        .await
+        .expect("plan the query")
+        .create_physical_plan()
+        .await
+        .expect("plan the scan")
+}
+
+/// Execute `plan`, planned for this one execution.
+async fn run(
+    replica: &SessionContext,
+    plan: &Arc<dyn ExecutionPlan>,
+) -> datafusion_common::Result<usize> {
+    datafusion::physical_plan::collect(Arc::clone(plan), replica.task_ctx())
+        .await
+        .map(|batches| batches.iter().map(RecordBatch::num_rows).sum())
+}
+
+/// Require `result` to be the query-outlived-its-files error.
+fn assert_outlived(result: datafusion_common::Result<usize>, retention: Duration, what: &str) {
+    let error = result.expect_err(what);
+    let expected = crate::dataset_storage::query_outlived_files_message(TABLE, retention);
+    assert!(
+        error.to_string().contains(&expected),
+        "{what}: expected '{expected}', got: {error}"
+    );
+}
+
+/// The view the replica's cache serves now.
+fn cached_view(table: &CayenneTableProvider) -> Arc<ScanView> {
+    Arc::clone(
+        &table
+            .scan_view_cache
+            .latest_complete
+            .load_full()
+            .expect("a cached view")
+            .view,
+    )
+}
+
+/// A host suspend moves the writer's reclaim clock but not `Instant`: a scan
+/// still running when the suspend has outlasted the retention since its
+/// confirmation stops, instead of reading files the writer may have deleted.
+#[tokio::test]
+async fn a_replica_scan_stops_once_a_suspend_outlasts_the_retention() {
+    let (_writer, replica, _table) = writer_and_replica().await;
+    let retention = crate::metastore_layout::data_file_retention();
+    let before = plan_scan(&replica).await;
+    let after = plan_scan(&replica).await;
+    assert_eq!(
+        run(&replica, &before)
+            .await
+            .expect("read before the suspend"),
+        ROWS
+    );
+
+    let _suspended =
+        crate::boot_clock::test_clock::suspend_for(retention + Duration::from_secs(60));
+    assert_outlived(
+        run(&replica, &after).await,
+        retention,
+        "a scan past the retention on the suspend-counting clock",
+    );
+}
+
+/// When the suspend-counting clock cannot be read, a replica's scan cannot
+/// tell whether its files are still kept, and stops rather than risk reading
+/// a reclaimed one, as the writer's gate refuses writes.
+#[tokio::test]
+async fn a_replica_scan_stops_when_the_boot_clock_cannot_be_read() {
+    let (_writer, replica, _table) = writer_and_replica().await;
+    let retention = crate::metastore_layout::data_file_retention();
+    let _unreadable = crate::boot_clock::test_clock::unreadable();
+    let plan = plan_scan(&replica).await;
+    assert_outlived(
+        run(&replica, &plan).await,
+        retention,
+        "a scan without a readable boot clock",
+    );
+}
+
+/// A quiet replica keeps serving one cached view while each query confirms
+/// the head again. Each confirmation proves the view's files were still
+/// current then, so they stay for the retention from that confirmation: a
+/// scan reads until the latest one's deadline, not the first one's.
+#[tokio::test]
+async fn a_reused_view_reads_until_its_latest_confirmation_ends() {
+    let (_writer, replica, table) = writer_and_replica().await;
+    let retention = Duration::from_secs(2);
+    let _retention = crate::metastore_layout::test_retention::set(retention);
+
+    let first_planned_after = Instant::now();
+    let first = plan_scan(&replica).await;
+    let first_planned = Instant::now();
+    let view = cached_view(&table);
+
+    tokio::time::sleep_until((first_planned_after + retention / 2).into()).await;
+    let second_planned_after = Instant::now();
+    let second = plan_scan(&replica).await;
+    let third = plan_scan(&replica).await;
+    let third_planned = Instant::now();
+    assert!(
+        Arc::ptr_eq(&view, &cached_view(&table)),
+        "precondition: the later queries confirmed the head and reused the first view"
+    );
+
+    // Past the first confirmation's deadline, before the second's.
+    tokio::time::sleep_until((first_planned + retention + Duration::from_millis(100)).into()).await;
+    assert!(
+        Instant::now() + Duration::from_millis(300) < second_planned_after + retention,
+        "precondition: the test reached the window between the two deadlines in time"
+    );
+    assert_eq!(
+        run(&replica, &second).await.expect(
+            "a scan planned from the second confirmation reads past the first one's deadline"
+        ),
+        ROWS
+    );
+    assert_eq!(
+        run(&replica, &first)
+            .await
+            .expect("the first scan reads the same files, which the later confirmations keep"),
+        ROWS
+    );
+
+    tokio::time::sleep_until((third_planned + retention + Duration::from_millis(100)).into()).await;
+    assert_outlived(
+        run(&replica, &third).await,
+        retention,
+        "a scan past the latest confirmation's deadline",
+    );
+}
+
+/// A query that reuses a view within the replica's lag reads no head, so it
+/// confirms nothing and leaves the view's deadline where the last
+/// confirmation put it.
+#[tokio::test]
+async fn a_reuse_without_a_head_read_keeps_the_deadline() {
+    let (_writer, replica, table) = writer_and_replica().await;
+    table.set_replica_view_lag(Duration::from_hours(1));
+    let retention = Duration::from_secs(2);
+    let _retention = crate::metastore_layout::test_retention::set(retention);
+
+    let first_planned_after = Instant::now();
+    let _first = plan_scan(&replica).await;
+    let first_planned = Instant::now();
+    let view = cached_view(&table);
+
+    tokio::time::sleep_until((first_planned_after + retention / 2).into()).await;
+    let reused = plan_scan(&replica).await;
+    assert!(
+        Arc::ptr_eq(&view, &cached_view(&table)),
+        "precondition: the second query reused the first view within the lag"
+    );
+
+    tokio::time::sleep_until((first_planned + retention + Duration::from_millis(100)).into()).await;
+    assert_outlived(
+        run(&replica, &reused).await,
+        retention,
+        "a scan of a reused view past its only confirmation's deadline",
+    );
+}
