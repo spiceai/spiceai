@@ -60,6 +60,11 @@ const SCHEDULER_STATE_LOCATION: &str = "file:///data/scheduler-state";
 const MAX_USER_DATA_BYTES: usize = 16 * 1024;
 /// Boot, Docker install and image pull come before `spiced` starts.
 const MIN_READY_WAIT: Duration = Duration::from_mins(15);
+/// Docker's `x86_64` static release. Nodes install it from download.docker.com,
+/// because the Ubuntu package mirror can be slow enough to outlast `MIN_READY_WAIT`.
+const DOCKER_STATIC_VERSION: &str = "29.10.1";
+const DOCKER_STATIC_SHA256: &str =
+    "061642059fa7f2ed9b2f04a327a951cff4249585cf04b2661c2a6539197c9962";
 
 /// Resources one EC2 cluster run owns. `terminate` empties it, so dropping it
 /// afterwards does nothing.
@@ -707,9 +712,15 @@ fn node_user_data(
 set -euxo pipefail
 shutdown -h +{max_lifetime}
 
-export DEBIAN_FRONTEND=noninteractive
-apt-get update -y
-apt-get install -y docker.io mdadm openssl
+# mdadm and openssl ship with the Ubuntu AMI.
+curl -fsSL --retry 5 -o /tmp/docker.tgz \
+  https://download.docker.com/linux/static/stable/x86_64/docker-{docker_version}.tgz
+echo '{docker_sha256}  /tmp/docker.tgz' | sha256sum -c -
+tar -xzf /tmp/docker.tgz -C /usr/local/bin --strip-components=1
+rm /tmp/docker.tgz
+systemd-run --unit dockerd /usr/local/bin/dockerd --iptables=false --bridge=none
+for _ in $(seq 60); do docker version >/dev/null 2>&1 && break; sleep 1; done
+docker version
 
 # Instance-store NVMe disks (striped when there are several) hold /data.
 mapfile -t disks < <(lsblk -dpno NAME,MODEL | awk '/Instance Storage/ {{print $1}}')
@@ -751,6 +762,8 @@ docker run -d --name spiced --network host --ulimit nofile=1048576:1048576 \
 systemd-run --unit spiced-console sh -c 'docker logs -f spiced > /dev/console 2>&1'
 "#,
         max_lifetime = config.max_lifetime_minutes,
+        docker_version = DOCKER_STATIC_VERSION,
+        docker_sha256 = DOCKER_STATIC_SHA256,
         ca_cert = ca.cert_pem.trim(),
         ca_key = ca.key_pem.trim(),
         image = config.image,
