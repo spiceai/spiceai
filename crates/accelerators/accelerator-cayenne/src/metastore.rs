@@ -322,7 +322,7 @@ impl CayenneAccelerator {
             .is_some_and(|acceleration| !acceleration.partition_by.is_empty());
         if vnext {
             ensure_setting_supported(&table_name, object_native_data_unsupported(source))?;
-            self.ignored_file_path_notice(source);
+            ensure_state_location_is_shared(source).await?;
             let location_supported = url::Url::parse(&object_native_location(source)?.location)
                 .is_ok_and(|location| {
                     location_datasets_url(&location, &object_store::path::Path::default()).is_some()
@@ -414,6 +414,11 @@ impl CayenneAccelerator {
                 )),
             }
         );
+        // `cayenne_file_path` places only a SQLite copy: one kept on SQLite above still
+        // uses it, so only a dataset in the object-native metastore is told it is ignored.
+        if vnext {
+            self.ignored_file_path_notice(source);
+        }
         // `mode: file_create` with the flag disabled drops the object-native copy
         // and recreates the table, which then lands in SQLite.
         Ok(Metastore::ObjectNative)
@@ -1008,6 +1013,40 @@ pub(super) fn caches_locally(source: &dyn AccelerationSource) -> bool {
 /// instance's `.spice/data/instance/` directory for a caching population
 /// ([`caches_locally`]), and the shared state location
 /// ([`effective_state_location`]) for any other acceleration.
+/// Refuses a `runtime.state.location` that is this instance's own state directory
+/// (`.spice/data/instance/`), where the shared catalog and the instance's caching
+/// catalog would be the same catalog, opened by two writers with different access.
+async fn ensure_state_location_is_shared(source: &dyn AccelerationSource) -> Result<()> {
+    async fn canonical(path: PathBuf) -> PathBuf {
+        tokio::fs::canonicalize(&path).await.unwrap_or(path)
+    }
+    let shared = effective_state_location(&source.app())?;
+    let Some(shared_dir) = url::Url::parse(&shared.location)
+        .ok()
+        .filter(|url| url.scheme() == "file")
+        .and_then(|url| url.to_file_path().ok())
+    else {
+        return Ok(());
+    };
+    let instance = Path::new(&spice_data_base_path()).join(INSTANCE_STATE_DIR);
+    let same = canonical(shared_dir).await == canonical(instance).await;
+    ensure!(
+        !same,
+        InvalidConfigurationSnafu {
+            detail: Arc::from(instance_state_location_refusal(&shared.location)),
+        }
+    );
+    Ok(())
+}
+
+/// The refusal for a `runtime.state.location` that is this instance's own state
+/// directory.
+fn instance_state_location_refusal(location: &str) -> String {
+    format!(
+        "`runtime.state.location` is '{location}', which is this instance's own state directory, where it keeps its `refresh_mode: caching` datasets. Set `runtime.state.location` to another directory, such as the default `.spice/data`. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+    )
+}
+
 pub(super) fn object_native_location(source: &dyn AccelerationSource) -> Result<StateLocation> {
     if !caches_locally(source) {
         return effective_state_location(&source.app());
@@ -1132,6 +1171,14 @@ fn ignored_caching_file_path_message(dataset: &str, location: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_instance_state_location_refusal_names_the_location_and_the_fix() {
+        assert_eq!(
+            instance_state_location_refusal("file:///srv/app/.spice/data/instance/"),
+            "`runtime.state.location` is 'file:///srv/app/.spice/data/instance/', which is this instance's own state directory, where it keeps its `refresh_mode: caching` datasets. Set `runtime.state.location` to another directory, such as the default `.spice/data`. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+        );
+    }
 
     #[test]
     fn the_ignored_file_path_warning_names_the_dataset_the_location_and_the_fix() {
