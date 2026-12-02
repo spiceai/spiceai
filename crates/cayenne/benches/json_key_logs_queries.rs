@@ -1036,20 +1036,28 @@ async fn writes(turns: &mut Turns) {
         )
         .await;
         let batches: Vec<RecordBatch> = (0..APPENDS).map(|_| batch(APPEND_ROWS)).collect();
+        trace_clear();
+        trace_note(&format!("sample {sample} start"));
         let (cpu, started) = (process_cpu(), Instant::now());
-        for batch in batches {
+        for (index, batch) in batches.into_iter().enumerate() {
             append(&table, vec![batch]).await;
+            trace_note(&format!("append {index} returned"));
         }
         table
             .drain_in_flight_maintenance()
             .await
             .expect("drain maintenance");
+        trace_note("drain returned");
         compact_wall.push(started.elapsed());
         compact_cpu.push(process_cpu().saturating_sub(cpu));
         let files = table
             .list_snapshot_files_with_sizes(&table.current_snapshot_id())
             .await
             .expect("files");
+        if files.len() >= APPENDS {
+            trace_note(&format!("files after drain: {files:?}"));
+            trace_dump(&format!("{label}-{}-{sample}.log", std::process::id()));
+        }
         assert!(
             files.len() < APPENDS,
             "the appended files were not compacted: {files:?}"
@@ -1088,7 +1096,62 @@ async fn writes(turns: &mut Turns) {
     }
 }
 
+/// Cayenne's log lines for the current compaction sample, captured when
+/// `JSON_KEY_TRACE` names a directory: cleared at each sample's start and
+/// written to that directory only when the sample fails its check.
+static TRACE: std::sync::OnceLock<Arc<std::sync::Mutex<Vec<u8>>>> = std::sync::OnceLock::new();
+
+struct TraceWriter(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl Write for TraceWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().expect("trace buffer").extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn install_trace_capture() {
+    if std::env::var_os("JSON_KEY_TRACE").is_none() {
+        return;
+    }
+    let buffer = Arc::clone(TRACE.get_or_init(Default::default));
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("cayenne=debug"));
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_ansi(false)
+        .with_thread_names(true)
+        .with_writer(move || TraceWriter(Arc::clone(&buffer)))
+        .init();
+}
+
+fn trace_note(note: &str) {
+    if let Some(buffer) = TRACE.get() {
+        let line = format!("{:?} BENCH {note}\n", std::time::SystemTime::now());
+        buffer.lock().expect("trace buffer").extend_from_slice(line.as_bytes());
+    }
+}
+
+fn trace_clear() {
+    if let Some(buffer) = TRACE.get() {
+        buffer.lock().expect("trace buffer").clear();
+    }
+}
+
+fn trace_dump(name: &str) {
+    if let (Some(buffer), Some(dir)) = (TRACE.get(), std::env::var_os("JSON_KEY_TRACE")) {
+        let path = Path::new(&dir).join(name);
+        std::fs::write(&path, &*buffer.lock().expect("trace buffer")).expect("write the trace");
+        eprintln!("trace written to {}", path.display());
+    }
+}
+
 fn main() {
+    install_trace_capture();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
