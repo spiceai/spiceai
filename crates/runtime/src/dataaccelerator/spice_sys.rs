@@ -44,8 +44,10 @@ use crate::dataaccelerator::AcceleratorEngineRegistry;
 ///
 /// # Errors
 ///
-/// Returns [`CheckpointError::Store`] when acceleration is disabled, the engine is not
-/// registered (not compiled in), or the engine cannot open its sidecar.
+/// Returns [`CheckpointError::NotFound`] when the sidecar does not exist and
+/// `open_option` is `OpenExisting`, [`CheckpointError::Unsupported`] when the engine keeps
+/// no sidecar, and [`CheckpointError::Store`] when acceleration is disabled, the engine is
+/// not registered (not compiled in), or the sidecar does not open.
 pub async fn sidecar_for(
     source: &dyn AccelerationSource,
     registry: Arc<AcceleratorEngineRegistry>,
@@ -188,6 +190,37 @@ pub async fn append_cursor_store_for(
             );
             AppendCursorStore::in_memory()
         }
+    }
+}
+
+/// Clears the source positions `source` has in its sidecar, for a table recreated
+/// empty. A sidecar that does not exist, or an engine that keeps none, has none.
+///
+/// # Errors
+///
+/// Returns the error when the sidecar exists but does not open, or fails to clear
+/// them: the connector would otherwise resume from positions past every row the
+/// recreated table lost.
+pub async fn clear_source_positions(
+    source: &dyn AccelerationSource,
+    registry: Arc<AcceleratorEngineRegistry>,
+    open_option: OpenOption,
+) -> Result<(), CheckpointError> {
+    if !source.is_file_accelerated() {
+        return Ok(());
+    }
+    match sidecar_for(source, registry, open_option).await {
+        Ok(sidecar) => sidecar.clear_source_positions().await,
+        Err(
+            CheckpointError::NotFound { source: e } | CheckpointError::Unsupported { source: e },
+        ) => {
+            tracing::debug!(
+                "Dataset '{}' has no sidecar with source positions to clear ({e})",
+                source.name()
+            );
+            Ok(())
+        }
+        Err(e) => Err(e),
     }
 }
 

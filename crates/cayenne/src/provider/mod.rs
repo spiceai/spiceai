@@ -2741,11 +2741,11 @@ mod tests {
         if let Some((release, scan)) = parked {
             release.send(()).expect("release captured cold scan");
             let batches = scan.await.expect("old cold task");
-            let (precision, scale, first, second) = if park_refill {
-                (14, 4, 1_234_500_i128, 6_789_000_i128)
-            } else {
-                (10, 2, 12_345_i128, 67_890_i128)
-            };
+            // Both scans entered `scan` at the old schema. One parked on the
+            // manifest refill captures its view after the evolution, at the
+            // evolved schema, and is conformed back to the schema it was
+            // planned against; one parked after capturing reads the old one.
+            let (precision, scale, first, second) = (10, 2, 12_345_i128, 67_890_i128);
             let mut values = Vec::new();
             for batch in batches {
                 assert_eq!(batch.column(0).null_count(), 0);

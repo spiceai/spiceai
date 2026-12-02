@@ -18,6 +18,7 @@ mod segment_cache;
 mod sink;
 mod source;
 mod stream;
+mod upload;
 
 pub use access_plan::{
     VortexAccessPlan, VortexAccessPlanProvider, VortexRuntimeAccessPlanProvider, exclude_by_index,
@@ -38,6 +39,7 @@ pub use segment_cache::{
     register_segment_cache_metrics,
 };
 pub use source::VortexSource;
+pub use upload::FileUpload;
 pub use write_observer::VortexWriteObserver;
 
 #[cfg(test)]
