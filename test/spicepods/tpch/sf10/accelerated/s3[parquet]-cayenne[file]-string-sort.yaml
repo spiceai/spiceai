@@ -1,0 +1,72 @@
+version: v1
+kind: Spicepod
+name: s3[parquet]-cayenne[file]-string-sort
+# File pruning on string columns.
+#
+# Each large table is sorted by the string columns that TPC-H filters with `=` or
+# `IN`, so each Cayenne file holds a narrow range of those values:
+#   lineitem: l_shipmode (q12), l_shipinstruct (q19)
+#   part:     p_brand, p_container (q17, q19)
+#   customer: c_mktsegment (q3)
+#
+# Expected: q3, q12, q17 and q19 skip the files whose string min/max cannot
+# match the filter. Compare files_scanned from EXPLAIN ANALYZE, and query times,
+# between two spiced builds on this Spicepod.
+datasets:
+  - from: s3://benchmarks/tpch_sf10/customer.parquet
+    name: customer
+    params: &s3_params
+      file_format: parquet
+      allow_http: true
+      s3_auth: key
+      s3_endpoint: ${secrets:S3_ENDPOINT}
+      s3_key: ${secrets:S3_KEY}
+      s3_secret: ${secrets:S3_SECRET}
+      s3_session_token: ${secrets:S3_SESSION_TOKEN}
+    acceleration:
+      enabled: true
+      engine: cayenne
+      mode: file
+      params:
+        cayenne_sort_columns: c_mktsegment
+  - from: s3://benchmarks/tpch_sf10/lineitem.parquet
+    name: lineitem
+    params: *s3_params
+    acceleration:
+      enabled: true
+      engine: cayenne
+      mode: file
+      params:
+        cayenne_sort_columns: l_shipmode,l_shipinstruct
+  - from: s3://benchmarks/tpch_sf10/nation.parquet
+    name: nation
+    params: *s3_params
+    acceleration: &acceleration
+      enabled: true
+      engine: cayenne
+      mode: file
+  - from: s3://benchmarks/tpch_sf10/orders.parquet
+    name: orders
+    params: *s3_params
+    acceleration: *acceleration
+  - from: s3://benchmarks/tpch_sf10/part.parquet
+    name: part
+    params: *s3_params
+    acceleration:
+      enabled: true
+      engine: cayenne
+      mode: file
+      params:
+        cayenne_sort_columns: p_brand,p_container
+  - from: s3://benchmarks/tpch_sf10/partsupp.parquet
+    name: partsupp
+    params: *s3_params
+    acceleration: *acceleration
+  - from: s3://benchmarks/tpch_sf10/region.parquet
+    name: region
+    params: *s3_params
+    acceleration: *acceleration
+  - from: s3://benchmarks/tpch_sf10/supplier.parquet
+    name: supplier
+    params: *s3_params
+    acceleration: *acceleration
