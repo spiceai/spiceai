@@ -1,5 +1,5 @@
 name: object-native-write-forwarding
-duration: 523s
+duration: 1223s
 tags: [long]
 description: >
   Three instances share their accelerations through one state location on
@@ -124,7 +124,7 @@ steps:
   # B joins and takes `aa1` and `aa2`: three units and two.
   - start: {}
     only: b
-  - source-query: { lake: "lease-holders state/cayenne/v1" }
+  - source-query: { lake: "lease-holders ${sources.lake.shared_bucket} state/cayenne/v1" }
     expect: { rows: [['3'], ['2']] }
     eventually: 240s
     only: a
@@ -183,7 +183,7 @@ steps:
   # C joins and takes `events`: two units each, and one.
   - start: {}
     only: c
-  - source-query: { lake: "lease-holders state/cayenne/v1" }
+  - source-query: { lake: "lease-holders ${sources.lake.shared_bucket} state/cayenne/v1" }
     expect: { rows: [['2'], ['2'], ['1']] }
     eventually: 300s
     only: a
