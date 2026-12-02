@@ -242,42 +242,56 @@ if [ "$rc" -eq 0 ] && grep -q "none yet" "$W/out"; then ok=0; else ok=1; fi
 check "status with no box and no build template says none yet" "$ok" "rc=$rc $(cat "$W/out")"
 touch "$W/box.exists"
 
-# The follow lock: a symlink to the follower's pid, so there is no moment when
-# a lock exists without its holder. Finished runs, so no GNU tail is needed.
-dead_pid() { sh -c 'echo $$'; }   # a pid that has exited by the time it is used
+# The follow lock: a kernel lock on the run's follow.flock, released by the
+# kernel when its holder goes. Finished runs, so no GNU tail is needed.
 lockdir() { echo "$XDG_STATE_HOME/spiceai-signoff-amber/runs/$1"; }
+# hold_flock FILE: a process that holds FILE's kernel lock until killed.
+hold_flock() {
+  perl -MFcntl=:flock -e 'open(my $f, ">>", $ARGV[0]) or die; flock($f, LOCK_EX) or die; print "held\n"; sleep 300' "$1" \
+    >"$W/held" 2>&1 &
+  echo $!
+  for _ in $(seq 1 50); do grep -q held "$W/held" 2>/dev/null && break; sleep 0.1; done
+}
+lock_is_free() { perl -MFcntl=:flock -e 'open(my $f, ">>", $ARGV[0]) or exit 2; flock($f, LOCK_EX | LOCK_NB) or exit 1' "$1"; }
 
-reset_logs; fake_run 20260101T000010Z-aaaaaaaaaaaa-00000a
-sleep 300 & live=$!
-ln -s "$live" "$(lockdir 20260101T000010Z-aaaaaaaaaaaa-00000a)/follow.lock"
-DIR="$W/repo" driver attach 20260101T000010Z-aaaaaaaaaaaa-00000a; rc=$?
+reset_logs; r=20260101T000010Z-aaaaaaaaaaaa-00000a; fake_run "$r"
+live=$(hold_flock "$(lockdir "$r")/follow.flock"); echo "$live" >"$(lockdir "$r")/follow.pid"
+DIR="$W/repo" driver attach "$r"; rc=$?
 if [ "$rc" -ne 0 ] && grep -q "already being followed (pid $live)" "$W/out" && [ "$(posts)" -eq 0 ]; then ok=0; else ok=1; fi
 check "a run whose follower is alive is not followed twice" "$ok" "rc=$rc posts=$(posts) $(cat "$W/out")"
-check "…and its lock is left alone" \
-  "$(holds [ "$(readlink "$(lockdir 20260101T000010Z-aaaaaaaaaaaa-00000a)/follow.lock")" = "$live" ])" \
-  "$(ls -l "$(lockdir 20260101T000010Z-aaaaaaaaaaaa-00000a)")"
-kill "$live" 2>/dev/null
+check "…and its follower keeps the lock" "$(holds_not lock_is_free "$(lockdir "$r")/follow.flock")" "the lock was free"
+kill "$live" 2>/dev/null; wait "$live" 2>/dev/null
 
-reset_logs; fake_run 20260101T000011Z-aaaaaaaaaaaa-00000b
-ln -s "$(dead_pid)" "$(lockdir 20260101T000011Z-aaaaaaaaaaaa-00000b)/follow.lock"
-DIR="$W/repo" driver attach 20260101T000011Z-aaaaaaaaaaaa-00000b; rc=$?
-if [ "$rc" -eq 0 ] && [ "$(posts)" -eq 1 ] && [ ! -e "$(lockdir 20260101T000011Z-aaaaaaaaaaaa-00000b)/follow.lock" ]; then ok=0; else ok=1; fi
-check "a lock whose follower is gone is taken over, and released after" "$ok" "rc=$rc posts=$(posts) $(cat "$W/out")"
+reset_logs; r=20260101T000011Z-aaaaaaaaaaaa-00000b; fake_run "$r"
+gone=$(hold_flock "$(lockdir "$r")/follow.flock"); echo "$gone" >"$(lockdir "$r")/follow.pid"
+kill -9 "$gone" 2>/dev/null; wait "$gone" 2>/dev/null
+DIR="$W/repo" driver attach "$r"; rc=$?
+if [ "$rc" -eq 0 ] && [ "$(posts)" -eq 1 ] && lock_is_free "$(lockdir "$r")/follow.flock"; then ok=0; else ok=1; fi
+check "a follower that died leaves no lock behind (the kernel releases it)" "$ok" "rc=$rc posts=$(posts) $(cat "$W/out")"
 
-reset_logs; fake_run 20260101T000012Z-aaaaaaaaaaaa-00000c
-sleep 300 & live=$!
-ln -s "$(dead_pid)" "$(lockdir 20260101T000012Z-aaaaaaaaaaaa-00000c)/follow.lock"
-ln -s "$live" "$(lockdir 20260101T000012Z-aaaaaaaaaaaa-00000c)/follow.lock.takeover"
-DIR="$W/repo" driver attach 20260101T000012Z-aaaaaaaaaaaa-00000c; rc=$?
-if [ "$rc" -ne 0 ] && grep -q "taking over" "$W/out" && [ "$(posts)" -eq 0 ]; then ok=0; else ok=1; fi
-check "a takeover already under way is not raced" "$ok" "rc=$rc posts=$(posts) $(cat "$W/out")"
-kill "$live" 2>/dev/null
-
-reset_logs; fake_run 20260101T000013Z-aaaaaaaaaaaa-00000d
-mkdir "$(lockdir 20260101T000013Z-aaaaaaaaaaaa-00000d)/follow.lock"
-DIR="$W/repo" driver attach 20260101T000013Z-aaaaaaaaaaaa-00000d; rc=$?
+reset_logs; r=20260101T000013Z-aaaaaaaaaaaa-00000d; fake_run "$r"
+mkdir "$(lockdir "$r")/follow.lock"; ln -s 999999 "$(lockdir "$r")/follow.lock/stale"
+DIR="$W/repo" driver attach "$r"; rc=$?
 if [ "$rc" -eq 0 ] && [ "$(posts)" -eq 1 ]; then ok=0; else ok=1; fi
-check "an older lock directory with no holder is taken over" "$ok" "rc=$rc posts=$(posts) $(cat "$W/out")"
+check "an older lock directory does not get in the way" "$ok" "rc=$rc posts=$(posts) $(cat "$W/out")"
+
+# Several followers at once: the kernel admits exactly one.
+reset_logs; r=20260101T000014Z-aaaaaaaaaaaa-00000e; fake_run "$r"
+pids=()
+for i in 1 2 3 4 5; do (cd "$W/repo" && bash "$subject" attach "$r" >"$W/race.$i" 2>&1) & pids+=($!); done
+wait "${pids[@]}"
+refused=$(grep -l "already being followed" "$W"/race.* 2>/dev/null | wc -l | tr -d ' ')
+check "five followers started at once: exactly one follows and posts" \
+  "$(holds [ "$(posts)" -eq 1 ])" "posts=$(posts), refused=$refused"
+check "…and the other four are refused" "$(holds [ "$refused" -eq 4 ])" "refused=$refused"
+
+# The same with an older follow.lock directory present, which a lock that
+# creates a link at that path would step into.
+reset_logs; r=20260101T000015Z-aaaaaaaaaaaa-00000f; fake_run "$r"; mkdir "$(lockdir "$r")/follow.lock"
+pids=()
+for i in 1 2 3 4 5; do (cd "$W/repo" && bash "$subject" attach "$r" >"$W/race2.$i" 2>&1) & pids+=($!); done
+wait "${pids[@]}"
+check "…and still exactly one with an older lock directory in the way" "$(holds [ "$(posts)" -eq 1 ])" "posts=$(posts)"
 
 echo "runner:"
 # Linux by name: the suite's own stubs are already on PATH (getent among
@@ -398,7 +412,7 @@ else
 
   reset_logs; live_run F4 16 0.5
   (cd "$W/repo" && exec bash "$subject" attach F4 >"$W/out" 2>&1) & f=$!
-  for _ in $(seq 1 50); do [[ -L "$XDG_STATE_HOME/spiceai-signoff-amber/runs/F4/follow.lock" ]] && break; sleep 0.2; done
+  for _ in $(seq 1 50); do [[ -e "$XDG_STATE_HOME/spiceai-signoff-amber/runs/F4/follow.pid" ]] && break; sleep 0.2; done
   (cd "$W/repo" && exec bash "$subject" attach F4 >"$W/out2" 2>&1); rc=$?
   check "a second follower of one run is refused" "$(holds grep -q "already being followed" "$W/out2")" "rc=$rc $(cat "$W/out2")"
   wait "$f"

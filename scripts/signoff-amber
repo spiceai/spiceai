@@ -468,7 +468,7 @@ follow() {
             tail -c "+$1" --pid="$2" -F "$3" & t=$!
             while kill -0 "$t" 2>/dev/null; do sleep "$4"; printf "\n" >&2; done
             wait "$t"' _ "$((offset + 1))" "$pid" "${run_dir}/log" "$KEEPALIVE_SECONDS" \
-          >>"$local_log" 2>>"$stream_err" &
+          >>"$local_log" 2>>"$stream_err" 8>&- &
         cli=$!
         FOLLOW_CLI=$cli
         # Watchdog: a live stream brings log bytes or a keepalive at least
@@ -628,42 +628,26 @@ cmd_run() {
   cmd_attach "$id"
 }
 
-# The follow lock is a symlink whose target is the follower's pid: created in
-# one atomic step, so no reader ever sees a lock without its holder. A lock
-# whose holder is gone is taken over by one follower at a time, through a
-# second such symlink, and only after re-checking the holder under it.
+# One follower per run, by a kernel lock (flock(2)) on the run's follow.flock,
+# held on fd 8 for as long as this process lives: the kernel releases it when
+# the follower exits or dies, so there is no stale lock to take over and no
+# check-then-unlink to race. perl takes it on the shell's own fd; macOS has no
+# flock(1). follow.pid only names the holder in the refusal.
 take_follow_lock() {
-  local lock="$1" id="$2" holder
-  ln -s "$$" "$lock" 2>/dev/null && return 0
-  holder=$(readlink "$lock" 2>/dev/null || true)
-  if [[ "$holder" =~ ^[0-9]+$ ]] && kill -0 "$holder" 2>/dev/null; then
-    fail "run ${id} is already being followed (pid ${holder}) — one follower per run"
-  fi
-  if ! ln -s "$$" "$lock.takeover" 2>/dev/null; then
-    holder=$(readlink "$lock.takeover" 2>/dev/null || true)
-    if [[ "$holder" =~ ^[0-9]+$ ]] && kill -0 "$holder" 2>/dev/null; then
-      fail "another follower is taking over run ${id} — try again"
-    fi
-    rm -f "$lock.takeover"
-    fail "cleared a takeover left by a follower that is gone — run attach again"
-  fi
-  # Re-checked under the takeover: another follower may have just taken it.
-  holder=$(readlink "$lock" 2>/dev/null || true)
-  if [[ "$holder" =~ ^[0-9]+$ ]] && kill -0 "$holder" 2>/dev/null; then
-    rm -f "$lock.takeover"
-    fail "run ${id} is already being followed (pid ${holder}) — one follower per run"
-  fi
-  rm -rf "$lock"
-  if ! ln -s "$$" "$lock" 2>/dev/null; then
-    rm -f "$lock.takeover"
-    fail "could not take over the follow lock for run ${id}"
-  fi
-  rm -f "$lock.takeover"
+  local lock="$1" id="$2" rc=0
+  exec 8>>"$lock.flock" || fail "could not open the follow lock ${lock}.flock"
+  perl -MFcntl=:flock -e 'open(my $fh, ">&=", 8) or exit 2; flock($fh, LOCK_EX | LOCK_NB) or exit 1' || rc=$?
+  case "$rc" in
+    0) echo $$ >"$lock.pid" ;;
+    1) fail "run ${id} is already being followed (pid $(cat "$lock.pid" 2>/dev/null || echo unknown)) — one follower per run" ;;
+    *) fail "could not take the follow lock ${lock}.flock (perl exited ${rc})" ;;
+  esac
 }
 
-# Release the follow lock, only if this process holds it.
+# Give the lock up before this process ends (it would go with it anyway).
 release_follow_lock() {
-  [[ "$(readlink "$1" 2>/dev/null)" != "$$" ]] || rm -f "$1"
+  rm -f "$1.pid"
+  exec 8>&-
 }
 
 cmd_attach() {
@@ -675,13 +659,13 @@ cmd_attach() {
   # One follower per run: two would both resume from the same offset and
   # append the same bytes to the local log.
   local lock
-  lock="$(record_dir "$id")/follow.lock"
+  lock="$(record_dir "$id")/follow"
   take_follow_lock "$lock" "$id"
   # Show the run as follow() copies it down: the last lines so far, then new ones.
   local log display
   log="$(record_dir "$id")/log"
   touch "$log"
-  tail -n 20 -f "$log" &
+  tail -n 20 -f "$log" 8>&- &
   display=$!
   # Ctrl-C, a closed terminal or a kill ends this machine's stream client and
   # display, never the run.
