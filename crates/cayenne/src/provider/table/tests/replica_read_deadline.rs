@@ -423,3 +423,182 @@ async fn a_lapsed_writer_taken_over_serves_the_new_writers_commit() {
         "the lapsed writer served its own older revision as current after a takeover"
     );
 }
+
+/// A store that, while armed, answers no request until it is disarmed: a
+/// shared state location that stopped responding, then recovers.
+#[derive(Debug)]
+struct UnresponsiveStore {
+    inner: Arc<dyn ObjectStore>,
+    armed: tokio::sync::watch::Sender<bool>,
+}
+
+impl UnresponsiveStore {
+    fn arm(&self, armed: bool) {
+        self.armed.send_replace(armed);
+    }
+
+    async fn hang_if_armed(&self) {
+        let mut armed = self.armed.subscribe();
+        // The sender lives as long as the store, so the wait ends only when
+        // the store is disarmed.
+        let _ = armed.wait_for(|armed| !*armed).await;
+    }
+}
+
+impl std::fmt::Display for UnresponsiveStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("UnresponsiveStore")
+    }
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for UnresponsiveStore {
+    async fn put_opts(
+        &self,
+        location: &ObjectStorePath,
+        payload: object_store::PutPayload,
+        opts: object_store::PutOptions,
+    ) -> object_store::Result<object_store::PutResult> {
+        self.hang_if_armed().await;
+        self.inner.put_opts(location, payload, opts).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &ObjectStorePath,
+        opts: object_store::PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        self.hang_if_armed().await;
+        self.inner.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(
+        &self,
+        location: &ObjectStorePath,
+        options: object_store::GetOptions,
+    ) -> object_store::Result<object_store::GetResult> {
+        self.hang_if_armed().await;
+        self.inner.get_opts(location, options).await
+    }
+
+    fn delete_stream(
+        &self,
+        locations: futures::stream::BoxStream<'static, object_store::Result<ObjectStorePath>>,
+    ) -> futures::stream::BoxStream<'static, object_store::Result<ObjectStorePath>> {
+        self.inner.delete_stream(locations)
+    }
+
+    fn list(
+        &self,
+        prefix: Option<&ObjectStorePath>,
+    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+        let mut armed = self.armed.subscribe();
+        let listing = self.inner.list(prefix);
+        Box::pin(
+            futures::stream::once(async move {
+                let _ = armed.wait_for(|armed| !*armed).await;
+                listing
+            })
+            .flatten(),
+        )
+    }
+
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&ObjectStorePath>,
+    ) -> object_store::Result<object_store::ListResult> {
+        self.hang_if_armed().await;
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &ObjectStorePath,
+        to: &ObjectStorePath,
+        options: object_store::CopyOptions,
+    ) -> object_store::Result<()> {
+        self.hang_if_armed().await;
+        self.inner.copy_opts(from, to, options).await
+    }
+}
+
+/// Queries that arrive together while the shared state location does not
+/// answer all fail with *Location unreachable* once the confirmation they
+/// waited behind times out, rather than each making its own attempt in turn.
+#[tokio::test]
+async fn queries_queued_behind_an_unanswered_confirmation_share_its_failure() {
+    const QUERIES: usize = 3;
+    let (bucket, data_url, _writer, _table) = writer().await;
+    let unresponsive = Arc::new(UnresponsiveStore {
+        inner: Arc::clone(&bucket),
+        armed: tokio::sync::watch::Sender::new(false),
+    });
+    let replica = SessionContext::new();
+    let replica_catalog = open_catalog(
+        &(Arc::clone(&unresponsive) as Arc<dyn ObjectStore>),
+        Access::Replica,
+    )
+    .await;
+    let table = Arc::new(
+        builder(&bucket, &data_url, replica_catalog, &replica)
+            .open(TABLE)
+            .await
+            .expect("open the replica's table"),
+    );
+    replica
+        .register_table(TABLE, Arc::clone(&table) as Arc<dyn TableProvider>)
+        .expect("register the replica's table");
+    assert_eq!(
+        run(&replica, &plan_scan(&replica).await)
+            .await
+            .expect("the replica reads while the location answers"),
+        ROWS,
+        "precondition: the replica serves the writer's rows"
+    );
+
+    // The location stops answering. Virtual time, so each unanswered head
+    // read times out as soon as nothing else can run.
+    unresponsive.arm(true);
+    tokio::time::pause();
+    let started = tokio::time::Instant::now();
+    let query = || async {
+        let result = replica
+            .sql(&format!("SELECT id, v FROM {TABLE}"))
+            .await
+            .expect("plan the query")
+            .create_physical_plan()
+            .await;
+        (result.map(|_| ()), started.elapsed())
+    };
+    let outcomes = futures::future::join_all((0..QUERIES).map(|_| query())).await;
+
+    let deadline = crate::metastore_layout::HEAD_CONFIRM_DEADLINE;
+    let expected_cause = format!(
+        "did not respond, so the query fails rather than return results that may miss acknowledged writes. Retry once the location responds. Cause: no answer within {}",
+        crate::metastore_layout::describe_duration(deadline)
+    );
+    let elapsed: Vec<Duration> = outcomes.iter().map(|(_, elapsed)| *elapsed).collect();
+    for (result, _) in outcomes {
+        let error = result.expect_err("a query while the location does not answer");
+        assert!(
+            error.to_string().contains(&expected_cause),
+            "expected Location unreachable ('{expected_cause}'), got: {error}"
+        );
+    }
+    assert!(
+        elapsed.iter().all(|elapsed| *elapsed < deadline * 2),
+        "every query should fail within one confirmation of arriving, not one after another; failed after {elapsed:?} (deadline {deadline:?})"
+    );
+    eprintln!("queries failed after {elapsed:?} (deadline {deadline:?})");
+
+    // A query that arrives after those failures confirms the head again, so
+    // once the location answers it is served rather than handed the old
+    // failure.
+    unresponsive.arm(false);
+    assert_eq!(
+        run(&replica, &plan_scan(&replica).await)
+            .await
+            .expect("the replica reads once the location answers again"),
+        ROWS
+    );
+}

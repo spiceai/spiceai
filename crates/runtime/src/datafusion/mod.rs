@@ -5320,7 +5320,7 @@ impl DataFusion {
                 runtime_table::accelerated::SharedAcceleration::Writer { initial_load }
             });
         } else {
-            self.runtime_status().set_dataset_not_shared(&dataset.name);
+            accelerated_table_builder.record_not_shared();
         }
         if replica {
             // Never polled: the refresh that would consume it does not start.
