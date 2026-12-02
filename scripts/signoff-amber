@@ -362,8 +362,27 @@ meta() { # meta ID KEY
   return 1
 }
 
+# The run `attach`, `stop` and `status` act on when given no id: the newest run
+# started from this worktree, since several worktrees share one box and one
+# record directory. Outside a worktree, or with none from it, the newest run
+# on this machine.
 last_id() {
+  local root found
+  root=$(git rev-parse --show-toplevel 2>/dev/null || true)
+  if [[ -n "$root" ]]; then
+    # Run ids start with a UTC timestamp, so the last path in sort order is
+    # the newest run.
+    # `|| true`: no match is the ordinary case for a new worktree, and under
+    # pipefail grep's status would end the script here.
+    found=$({ grep -lxF "repo_root=${root}" "${STATE_DIR}"/runs/*/meta 2>/dev/null || true; } | sort | tail -n 1)
+    if [[ -n "$found" ]]; then
+      found="${found%/meta}"
+      echo "${found##*/}"
+      return 0
+    fi
+  fi
   [[ -f "${STATE_DIR}/last" ]] || fail "no sign-off run recorded on this machine yet"
+  [[ -z "$root" ]] || info "note: no run started from ${root}; using the last run on this machine"
   cat "${STATE_DIR}/last"
 }
 
@@ -607,7 +626,7 @@ cmd_status() {
   echo "Lease: $(box_sh "$box" 'f="$HOME/.spiceai-signoff"; if [ -f "$f/lease" ] && ! flock -n "$f/lease" true; then cat "$f/lease.holder"; else echo free; fi')"
   if [[ -f "${STATE_DIR}/last" ]]; then
     local id; id=$(last_id)
-    echo "Last run on this machine: ${id} ($(meta "$id" branch) @ $(meta "$id" sha | cut -c1-12), started $(meta "$id" started))"
+    echo "Last run: ${id} ($(meta "$id" branch) @ $(meta "$id" sha | cut -c1-12), started $(meta "$id" started))"
   fi
 }
 
