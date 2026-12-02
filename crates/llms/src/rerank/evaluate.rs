@@ -401,15 +401,15 @@ mod tests {
         let mock = MockEvaluate::new(pointwise_score);
         let reranker = EvaluateRerank::new("jev", Arc::clone(&mock) as Arc<dyn Evaluate>);
 
-        let reranked = reranker
+        let rerank_output = reranker
             .rerank("q", &docs(&["1", "9", "5"]))
             .await
             .expect("rerank");
 
-        assert_eq!(reranked.scores, vec![0.1, 0.9, 0.5]);
+        assert_eq!(rerank_output.scores, vec![0.1, 0.9, 0.5]);
         // The usage of the three requests, summed.
         assert_eq!(
-            reranked.usage,
+            rerank_output.usage,
             Some(RerankUsage {
                 input_tokens: 300,
                 output_tokens: 9,
@@ -432,16 +432,16 @@ mod tests {
             .with_strategy(LlmStrategy::Listwise);
         let texts: Vec<String> = (0..11).map(|i| format!("doc {i}")).collect();
 
-        let reranked = reranker.rerank("q", &texts).await.expect("rerank");
+        let rerank_output = reranker.rerank("q", &texts).await.expect("rerank");
 
         #[expect(
             clippy::cast_possible_truncation,
             reason = "the test compares the same f64 → f32 cast the adapter makes"
         )]
         let expected: Vec<f32> = (0..11u8).map(|i| (f64::from(i) / 55.0) as f32).collect();
-        assert_eq!(reranked.scores, expected);
+        assert_eq!(rerank_output.scores, expected);
         assert_eq!(
-            reranked.usage,
+            rerank_output.usage,
             Some(RerankUsage {
                 input_tokens: 100,
                 output_tokens: 3,
@@ -473,9 +473,9 @@ mod tests {
         let reranker = EvaluateRerank::new("jev", Arc::clone(&mock) as Arc<dyn Evaluate>)
             .with_strategy(LlmStrategy::Listwise);
 
-        let reranked = reranker.rerank("q", &docs(&["a"])).await.expect("rerank");
+        let rerank_output = reranker.rerank("q", &docs(&["a"])).await.expect("rerank");
 
-        assert_eq!(reranked, Reranked::unmetered(vec![1.0]));
+        assert_eq!(rerank_output, Reranked::unmetered(vec![1.0]));
         assert_eq!(mock.requests(), Vec::<EvaluateRequest>::new());
     }
 
@@ -485,9 +485,9 @@ mod tests {
             let mock = MockEvaluate::new(listwise_score);
             let reranker = EvaluateRerank::new("jev", Arc::clone(&mock) as Arc<dyn Evaluate>)
                 .with_strategy(strategy);
-            let reranked = reranker.rerank("q", &[]).await.expect("rerank");
-            assert!(reranked.scores.is_empty(), "{strategy:?}");
-            assert_eq!(reranked.usage.unwrap_or_default().total_tokens(), 0);
+            let rerank_output = reranker.rerank("q", &[]).await.expect("rerank");
+            assert!(rerank_output.scores.is_empty(), "{strategy:?}");
+            assert_eq!(rerank_output.usage.unwrap_or_default().total_tokens(), 0);
             assert!(mock.requests().is_empty(), "{strategy:?}");
         }
     }

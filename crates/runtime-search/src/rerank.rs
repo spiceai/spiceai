@@ -1264,7 +1264,7 @@ impl ExecutionPlan for RerankExec {
                 non_null = non_null_docs.len(),
                 "RerankExec: calling reranker"
             );
-            let reranked = if non_null_docs.is_empty() {
+            let rerank_output = if non_null_docs.is_empty() {
                 Reranked::default()
             } else {
                 reranker
@@ -1273,10 +1273,10 @@ impl ExecutionPlan for RerankExec {
                     .map_err(|e| DataFusionError::External(Box::new(e)))?
             };
             // Same label names as the `ai_completion` task history of a chat request.
-            if let Some(usage) = reranked.usage {
+            if let Some(usage) = rerank_output.usage {
                 tracing::info!(target: "task_history", prompt_tokens = %usage.input_tokens, completion_tokens = %usage.output_tokens, total_tokens = %usage.total_tokens(), "labels");
             }
-            let non_null_scores = reranked.scores;
+            let non_null_scores = rerank_output.scores;
 
             tracing::debug!(
                 scores = non_null_scores.len(),

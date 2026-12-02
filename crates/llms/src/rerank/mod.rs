@@ -662,14 +662,14 @@ mod tests {
         let reranker = LlmRerank::new("gpt5mini", Arc::clone(&chat) as Arc<dyn Chat>)
             .with_strategy(LlmStrategy::Listwise);
 
-        let reranked = reranker
+        let rerank_output = reranker
             .rerank("q", &texts(&["a", "b"]))
             .await
             .expect("rerank");
 
-        assert_eq!(reranked.scores, vec![0.1, 0.9]);
+        assert_eq!(rerank_output.scores, vec![0.1, 0.9]);
         assert_eq!(
-            reranked.usage,
+            rerank_output.usage,
             Some(RerankUsage {
                 input_tokens: 50,
                 output_tokens: 7,
@@ -687,14 +687,14 @@ mod tests {
         let reranker = LlmRerank::new("gpt5mini", Arc::clone(&chat) as Arc<dyn Chat>)
             .with_strategy(LlmStrategy::Pointwise);
 
-        let reranked = reranker
+        let rerank_output = reranker
             .rerank("q", &texts(&["a", "b", "c"]))
             .await
             .expect("rerank");
 
-        assert_eq!(reranked.scores, vec![0.5, 0.5, 0.5]);
+        assert_eq!(rerank_output.scores, vec![0.5, 0.5, 0.5]);
         assert_eq!(
-            reranked.usage,
+            rerank_output.usage,
             Some(RerankUsage {
                 input_tokens: 60,
                 output_tokens: 12,
