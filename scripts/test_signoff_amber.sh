@@ -101,6 +101,7 @@ case "$1 ${2:-}" in
         sleep 0.5
         if [[ -n "${STUB_IDLE_SECONDS:-}" ]] \
           && (( $(date +%s) - $(stat -c %Y "$W/active.$$" 2>/dev/null || date +%s) >= STUB_IDLE_SECONDS )); then
+          echo "idle-cut" >>"$W/amber.log"
           kill -- "-$c" 2>/dev/null; rm -f "$W/active.$$" "$W/err.$$"; exit 125
         fi
       done
@@ -344,8 +345,10 @@ else
 
   reset_logs; live_run F2 6 0.1 3 8
   (cd "$W/repo" && exec bash "$subject" attach F2 >"$W/out" 2>&1); rc=$?
-  check "a keepalive holds one stream through 8 s of silence (the stub closes silent streams at 3 s)" \
-    "$(holds [ "$(follows)" -eq 1 ])" "$(follows) follow streams"
+  # The cut itself, not a reconnect count: a driver that notices a dead stream
+  # late can finish without reconnecting, and would hide a cut from a count.
+  check "a keepalive keeps the stream open through 8 s of silence (the stub closes silent streams at 3 s)" \
+    "$(holds_not grep -q idle-cut "$W/amber.log")" "$(grep -c idle-cut "$W/amber.log") idle cuts, $(follows) follow streams"
   check "…and the log is exact" "$(holds exact F2 6)" "$(cat "$XDG_STATE_HOME/spiceai-signoff-amber/runs/F2/log" | tr '\n' ' ')"
 
   reset_logs; rm -f "$W/hung"; live_run F3 16 0.5
