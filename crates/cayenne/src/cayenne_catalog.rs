@@ -3391,16 +3391,7 @@ impl MetadataCatalog for CayenneCatalog {
                     if let Some(stats) = &commit.table_statistics {
                         tx.execute(ExecuteParams {
                             sql: TABLE_STATISTICS_UPSERT_SQL,
-                            params: vec![
-                                MetastoreValue::Text(stats.table_id.clone()),
-                                MetastoreValue::Blob(stats.statistics_blob.clone()),
-                                MetastoreValue::Integer(stats.num_rows),
-                                stats
-                                    .ndv_sketches
-                                    .clone()
-                                    .map_or(MetastoreValue::Null, MetastoreValue::Blob),
-                                MetastoreValue::Integer(i64::from(stats.num_rows_exact)),
-                            ],
+                            params: table_statistics_params(stats),
                         })
                         .await?;
                     }
@@ -4220,6 +4211,7 @@ impl MetadataCatalog for CayenneCatalog {
         inlined: Option<&InlinedData>,
         delete_files: &[crate::metadata::DeleteFile],
         files: Option<&[SnapshotFile]>,
+        table_statistics: Option<&TableStatistics>,
     ) -> CatalogResult<()> {
         // Same retry-on-conflict shape as commit_compaction; the only
         // additional work happens inside the transaction via
@@ -4253,7 +4245,16 @@ impl MetadataCatalog for CayenneCatalog {
                     inlined,
                     delete_files,
                 )
-                .await
+                .await?;
+                // After the clear, which deletes the replaced rows' record.
+                if let Some(stats) = table_statistics {
+                    tx.execute(ExecuteParams {
+                        sql: TABLE_STATISTICS_UPSERT_SQL,
+                        params: table_statistics_params(stats),
+                    })
+                    .await?;
+                }
+                Ok::<(), CatalogError>(())
             }
             .await;
             match applied {
@@ -4472,16 +4473,7 @@ impl MetadataCatalog for CayenneCatalog {
         self.metastore
             .execute_helper(ExecuteParams {
                 sql: TABLE_STATISTICS_UPSERT_SQL,
-                params: vec![
-                    MetastoreValue::Text(stats.table_id.clone()),
-                    MetastoreValue::Blob(stats.statistics_blob.clone()),
-                    MetastoreValue::Integer(stats.num_rows),
-                    stats
-                        .ndv_sketches
-                        .clone()
-                        .map_or(MetastoreValue::Null, MetastoreValue::Blob),
-                    MetastoreValue::Integer(i64::from(stats.num_rows_exact)),
-                ],
+                params: table_statistics_params(stats),
             })
             .await
     }
@@ -6526,6 +6518,20 @@ const SNAPSHOT_SEQUENCE_UPSERT_SQL: &str = "INSERT INTO cayenne_snapshot_sequenc
      ON CONFLICT(table_id, snapshot_id) DO UPDATE SET sequence_number = excluded.sequence_number";
 
 /// Upsert of a table's `cayenne_table_statistics` row.
+/// The parameters of [`TABLE_STATISTICS_UPSERT_SQL`] for `stats`.
+fn table_statistics_params(stats: &TableStatistics) -> Vec<MetastoreValue> {
+    vec![
+        MetastoreValue::Text(stats.table_id.clone()),
+        MetastoreValue::Blob(stats.statistics_blob.clone()),
+        MetastoreValue::Integer(stats.num_rows),
+        stats
+            .ndv_sketches
+            .clone()
+            .map_or(MetastoreValue::Null, MetastoreValue::Blob),
+        MetastoreValue::Integer(i64::from(stats.num_rows_exact)),
+    ]
+}
+
 const TABLE_STATISTICS_UPSERT_SQL: &str = "INSERT INTO cayenne_table_statistics \
      (table_id, statistics_blob, num_rows, ndv_sketches, num_rows_exact) \
      VALUES (?1, ?2, ?3, ?4, ?5) \

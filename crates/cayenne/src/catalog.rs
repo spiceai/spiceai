@@ -1366,6 +1366,10 @@ pub trait MetadataCatalog: Send + Sync {
     /// in the same commit as the flip so that no crash leaves the files of a
     /// snapshot that never became current named, where no sweep reclaims them.
     /// `None` when the caller recorded the manifest already.
+    ///
+    /// `table_statistics` describes the new rows and is recorded after the
+    /// clear, in the same commit, so no statistics record of the replaced rows
+    /// can follow the flip; `None` leaves the table with no record.
     async fn commit_overwrite(
         &self,
         table_id: &str,
@@ -1373,6 +1377,7 @@ pub trait MetadataCatalog: Send + Sync {
         inlined: Option<&InlinedData>,
         delete_files: &[crate::metadata::DeleteFile],
         files: Option<&[SnapshotFile]>,
+        table_statistics: Option<&TableStatistics>,
     ) -> CatalogResult<()>;
 
     /// Add a partition to a table.

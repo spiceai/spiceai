@@ -295,7 +295,7 @@ async fn commit_overwrite_clears_all_per_snapshot_state() {
 
     let new_snapshot = uuid::Uuid::now_v7().to_string();
     catalog
-        .commit_overwrite(&table_id, &new_snapshot, None, &[], None)
+        .commit_overwrite(&table_id, &new_snapshot, None, &[], None, None)
         .await
         .expect("commit_overwrite happy path");
 
@@ -368,7 +368,14 @@ async fn commit_overwrite_replaces_inlined_corpus_atomically() {
 
     let new_snapshot = uuid::Uuid::now_v7().to_string();
     catalog
-        .commit_overwrite(&table_id, &new_snapshot, Some(&replacement), &[], None)
+        .commit_overwrite(
+            &table_id,
+            &new_snapshot,
+            Some(&replacement),
+            &[],
+            None,
+            None,
+        )
         .await
         .expect("commit_overwrite with inline payload");
 
@@ -411,7 +418,7 @@ async fn commit_overwrite_replaces_inlined_corpus_atomically() {
     };
     let third_snapshot = uuid::Uuid::now_v7().to_string();
     catalog
-        .commit_overwrite(&table_id, &third_snapshot, Some(&second), &[], None)
+        .commit_overwrite(&table_id, &third_snapshot, Some(&second), &[], None, None)
         .await
         .expect("second inlined overwrite");
     let rows = catalog
@@ -524,7 +531,7 @@ async fn commit_overwrite_isolated_by_table_id() {
 
     let new_snap_a = uuid::Uuid::now_v7().to_string();
     catalog
-        .commit_overwrite(&table_a, &new_snap_a, None, &[], None)
+        .commit_overwrite(&table_a, &new_snap_a, None, &[], None, None)
         .await
         .expect("commit_overwrite table_a");
 
@@ -559,7 +566,7 @@ async fn commit_overwrite_succeeds_on_empty_pre_state() {
     // No state planted — fresh table.
     let new_snapshot = uuid::Uuid::now_v7().to_string();
     catalog
-        .commit_overwrite(&table_id, &new_snapshot, None, &[], None)
+        .commit_overwrite(&table_id, &new_snapshot, None, &[], None, None)
         .await
         .expect("commit_overwrite on empty pre-state");
 
@@ -614,7 +621,7 @@ async fn commit_overwrite_clears_inlined_state_unlike_commit_compaction() {
         .await
         .expect("commit_compaction");
     catalog
-        .commit_overwrite(&overwrite_id, &new_overwrite_snap, None, &[], None)
+        .commit_overwrite(&overwrite_id, &new_overwrite_snap, None, &[], None, None)
         .await
         .expect("commit_overwrite");
 
@@ -860,7 +867,7 @@ async fn commit_overwrite_with_manifest_records_it_with_the_flip() {
         &["new-a.vortex", "new-b.vortex", "new-c.vortex"],
     );
     catalog
-        .commit_overwrite(&table_id, &new_snapshot, None, &[], Some(&new_rows))
+        .commit_overwrite(&table_id, &new_snapshot, None, &[], Some(&new_rows), None)
         .await
         .expect("commit_overwrite with a manifest");
 
@@ -883,7 +890,7 @@ async fn commit_overwrite_with_manifest_records_it_with_the_flip() {
     // An empty manifest is recorded too: the new snapshot names no file.
     let empty_snapshot = uuid::Uuid::now_v7().to_string();
     catalog
-        .commit_overwrite(&table_id, &empty_snapshot, None, &[], Some(&[]))
+        .commit_overwrite(&table_id, &empty_snapshot, None, &[], Some(&[]), None)
         .await
         .expect("commit_overwrite with an empty manifest");
     let after = probe_state(&catalog, &table_id, "overwrite_manifest").await;
@@ -917,7 +924,7 @@ async fn commit_overwrite_failing_after_its_manifest_leaves_no_rows() {
     let bad_snapshot = "not-a-uuid";
     let new_rows = manifest_rows(&table_id, bad_snapshot, &["new-a.vortex", "new-b.vortex"]);
     let failed = catalog
-        .commit_overwrite(&table_id, bad_snapshot, None, &[], Some(&new_rows))
+        .commit_overwrite(&table_id, bad_snapshot, None, &[], Some(&new_rows), None)
         .await;
     let error = failed.expect_err("the flip rejects a snapshot id that is not a UUID");
     assert!(
