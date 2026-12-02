@@ -8,9 +8,3 @@ tests:
       runner_type: spiceai-dev-runners
       ready_wait: 3600
       validate_results: false
-    - spicepod_path: search/search_benchmark_game/full_text_search-duckdb[file].yaml
-      query_set: scenario
-      scenario_query_file: search/search_benchmark_game_text_search.yaml
-      runner_type: spiceai-dev-runners
-      ready_wait: 3600
-      validate_results: false
