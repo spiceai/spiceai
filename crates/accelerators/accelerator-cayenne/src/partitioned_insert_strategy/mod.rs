@@ -57,7 +57,7 @@ mod native_append;
 #[cfg(test)]
 pub(crate) use insert::DURING_PARTITION_OVERWRITE_COMMIT;
 #[cfg(test)]
-pub(crate) use moving_append::AFTER_PARTITION_KEY_PROBE;
+pub(crate) use moving_append::{AFTER_PARTITION_KEY_PROBE, AT_UNMOVED_COMMIT};
 
 use std::collections::HashMap;
 use std::path::PathBuf;

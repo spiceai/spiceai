@@ -2149,26 +2149,27 @@ fn child_table_id(partition: &Arc<dyn TableProvider>) -> String {
 /// probed partition cannot publish one of its keys in between.
 #[tokio::test]
 async fn an_unmoved_key_write_excludes_writes_to_probed_partitions_until_it_commits() {
+    type Acquire = futures::future::BoxFuture<'static, cayenne::HeldWriteLock>;
     for flag in ["disabled", "enabled"] {
         let base = tempfile::tempdir().expect("directory");
         let (accelerator, table, ctx) = movable_orders(base.path(), flag, 1..3).await;
         let probed = partition_holding(&table, 20).await;
-        let blocked: Arc<parking_lot::Mutex<Option<tokio::task::JoinHandle<()>>>> = Arc::default();
-        let slot = Arc::clone(&blocked);
-        let write_target = Arc::clone(&probed);
-        let statement_table = Arc::clone(&table);
-        let coordinator = spice_table::find_concrete::<
-            runtime_table_partition::provider::PartitionTableProvider,
-        >(table.as_ref(), spice_table::LayerWalk::Write)
-        .expect("partitioned table")
-        .write_coordinator();
+        // A competing write to the probed partition, queued on its write lock
+        // after the probe. A tokio mutex hands a released lock to the waiter at
+        // the head of its queue, so polling this once tells, with no scheduling
+        // involved, whether the statement has released the lock.
+        let acquire: Arc<parking_lot::Mutex<Option<Acquire>>> = Arc::default();
+        // Whether the competitor held the lock when the statement's commit had
+        // returned; `None` until the statement reaches its commit.
+        let at_commit: Arc<parking_lot::Mutex<Option<bool>>> = Arc::default();
+        let queue = Arc::clone(&acquire);
+        let lock_target = Arc::clone(&probed);
         crate::partitioned_insert_strategy::AFTER_PARTITION_KEY_PROBE
             .lock()
             .push((
                 child_table_id(&probed),
                 Box::pin(async move {
-                    let lock_target = Arc::clone(&write_target);
-                    let mut acquire = Box::pin(tokio::task::unconstrained(async move {
+                    let mut waiting: Acquire = Box::pin(tokio::task::unconstrained(async move {
                         lock_target
                             .downcast_ref::<cayenne::CayenneTableProvider>()
                             .expect("child")
@@ -2176,52 +2177,58 @@ async fn an_unmoved_key_write_excludes_writes_to_probed_partitions_until_it_comm
                             .await
                     }));
                     // Polling the actual child lock to Pending establishes
-                    // arrival in its wait queue; scheduling a task alone does
-                    // not establish that it has attempted the lock.
+                    // arrival in its wait queue.
                     assert!(
-                        matches!(futures::poll!(&mut acquire), std::task::Poll::Pending),
+                        matches!(futures::poll!(&mut waiting), std::task::Poll::Pending),
                         "a probed partition's lock was free after the probe"
                     );
-                    // Queued behind the statement, the write gets the lock
-                    // only once the statement has released it. The statement
-                    // holds the table's write coordinator until its write has
-                    // committed, and that write waits on tasks of its own, so a
-                    // lock released before then is seen here, before this task
-                    // yields, with the coordinator still taken.
-                    let write = tokio::spawn(async move {
-                        let lock = acquire.await;
-                        assert!(
-                            coordinator.try_lock().is_ok(),
-                            "a write to a probed partition acquired its lock before the statement committed"
-                        );
-                        assert!(
-                            cluster_rows(&statement_table).await.contains(&(1, 10)),
-                            "the statement's row is not visible once it has released the probed partition"
-                        );
-                        drop(lock);
-                        insert_into_partition(write_target, 1, 20).await;
-                    });
-                    *slot.lock() = Some(write);
+                    *queue.lock() = Some(waiting);
                 }),
             ));
-        ctx.sql("INSERT INTO orders VALUES (1, 10)")
+        let queue = Arc::clone(&acquire);
+        let seen = Arc::clone(&at_commit);
+        crate::partitioned_insert_strategy::AT_UNMOVED_COMMIT
+            .lock()
+            .push((
+                child_table_id(&probed),
+                Box::pin(async move {
+                    let mut waiting = queue.lock().take().expect("queued after the probe");
+                    let acquired =
+                        matches!(futures::poll!(&mut waiting), std::task::Poll::Ready(_));
+                    *seen.lock() = Some(acquired);
+                    if !acquired {
+                        *queue.lock() = Some(waiting);
+                    }
+                }),
+            ));
+        // Key 3 is new, so the statement's row is visible only once it commits.
+        ctx.sql("INSERT INTO orders VALUES (3, 10)")
             .await
             .expect("plan")
             .collect()
             .await
             .expect("an unmoved key's write");
-        let write = blocked
+        assert_eq!(
+            *at_commit.lock(),
+            Some(false),
+            "{flag}: a write to a probed partition acquired its lock before the statement committed"
+        );
+        let waiting = acquire
             .lock()
             .take()
-            .expect("the statement probed partition 20");
-        write
-            .await
-            .expect("the partition write after the statement");
-        // The partition write went through no partition check, so it leaves
+            .expect("the competitor still waits on the probed partition");
+        let lock = waiting.await;
+        assert!(
+            cluster_rows(&table).await.contains(&(3, 10)),
+            "{flag}: the statement's row is not visible once it has released the probed partition"
+        );
+        drop(lock);
+        // The partition write goes through no partition check, so it leaves
         // its own copy beside the statement's.
+        insert_into_partition(Arc::clone(&probed), 3, 20).await;
         assert_eq!(
             cluster_rows(&table).await,
-            vec![(1, 10), (1, 20), (2, 20)],
+            vec![(1, 10), (2, 20), (3, 10), (3, 20)],
             "{flag}"
         );
         accelerator.release_writer_leases().await;

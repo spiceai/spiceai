@@ -123,10 +123,26 @@ pub(crate) static AFTER_PARTITION_KEY_PROBE: parking_lot::Mutex<
     Vec<(String, futures::future::BoxFuture<'static, ()>)>,
 > = parking_lot::Mutex::new(Vec::new());
 
+/// Runs, for tests, when a statement that moves no key has committed through
+/// the per-partition sink and before it releases the partitions it probed,
+/// keyed by the table id of a partition of the table.
+#[cfg(test)]
+pub(crate) static AT_UNMOVED_COMMIT: parking_lot::Mutex<
+    Vec<(String, futures::future::BoxFuture<'static, ()>)>,
+> = parking_lot::Mutex::new(Vec::new());
+
 #[cfg(test)]
 async fn after_partition_key_probe_hook(participants: &[Participant]) {
+    run_partition_hook(&AFTER_PARTITION_KEY_PROBE, participants).await;
+}
+
+#[cfg(test)]
+async fn run_partition_hook(
+    hooks: &parking_lot::Mutex<Vec<(String, futures::future::BoxFuture<'static, ()>)>>,
+    participants: &[Participant],
+) {
     let hook = {
-        let mut hooks = AFTER_PARTITION_KEY_PROBE.lock();
+        let mut hooks = hooks.lock();
         hooks
             .iter()
             .position(|(id, _)| {
@@ -274,6 +290,8 @@ impl MovingPartitionAppendSink {
                     .unmoved
                     .write_holding(coordinator_guard, self.stream(batches), context)
                     .await;
+                #[cfg(test)]
+                run_partition_hook(&AT_UNMOVED_COMMIT, &participants).await;
                 drop(held);
                 return written;
             }
