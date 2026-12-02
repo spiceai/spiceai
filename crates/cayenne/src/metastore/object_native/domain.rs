@@ -724,20 +724,15 @@ impl Inner {
         // A log that accepts no change could never commit a reference to the
         // blob, so it does not upload one: a replica writes nothing.
         self.ensure_accepting()?;
-        let reference = ObjRef::of(bytes);
-        let path = self
-            .reader
-            .prefix
-            .clone()
-            .join("objects")
-            .join("blobs")
-            .join(blake3::hash(bytes).to_hex().as_str());
-        self.reader
-            .store
-            .put(&path, bytes::Bytes::copy_from_slice(bytes).into())
-            .await
-            .map_err(invalid)?;
-        Ok(reference)
+        self.blobs().put(bytes).await
+    }
+
+    /// Where this log's blobs are stored, for uploads made without its state.
+    pub(super) fn blobs(&self) -> Blobs {
+        Blobs {
+            store: Arc::clone(&self.reader.store),
+            prefix: self.reader.prefix.clone(),
+        }
     }
 
     /// The action that sets `stats`, with its blobs stored.
@@ -745,18 +740,12 @@ impl Inner {
         &self,
         stats: &TableStatistics,
     ) -> CatalogResult<Action> {
-        let blob = Some(self.blob(&stats.statistics_blob).await?);
+        let blob = self.blob(&stats.statistics_blob).await?;
         let ndv = match &stats.ndv_sketches {
             Some(bytes) => Some(self.blob(bytes).await?),
             None => None,
         };
-        Ok(Action::new(Kind::SetTableStats(proto::SetTableStats {
-            table_id: stats.table_id.clone(),
-            blob,
-            ndv,
-            num_rows: stats.num_rows,
-            exact: stats.num_rows_exact,
-        })))
+        Ok(table_stats_action(stats, blob, ndv))
     }
 
     pub(super) async fn commit(&mut self, actions: Vec<Action>) -> CatalogResult<()> {
@@ -1153,6 +1142,11 @@ impl Inner {
                 configured: configured_location.unwrap_or_else(|| "<unset>".to_string()),
             });
         }
+        // Replicas serve the writer's stored settings and schema. Taking the
+        // writer lease reloads the dataset and applies this instance's options.
+        if !matches!(self.head, Head::Writer(_)) {
+            return Ok(stored.table_id);
+        }
         let original_config = serde_json::to_string(&stored.vortex_config).map_err(invalid)?;
         let original_conflict = stored.on_conflict.as_ref().map(ToString::to_string);
         let new_vc = &options.vortex_config;
@@ -1226,7 +1220,7 @@ impl Inner {
                     table_id: stored.table_id.clone(),
                     schema: Some(schema),
                 })));
-                if plan.changes_decimal_scale() {
+                if plan.reinterprets_stored_bounds() {
                     batch.extend([
                         actions::clear_table_stats(&stored.table_id),
                         actions::remove_file_stats(&stored.table_id, proto::Select::All, &[]),
@@ -1468,6 +1462,47 @@ impl Inner {
             Some(stop) => Err(self.stopped(stop)),
         }
     }
+}
+
+/// A log's content-addressed blob store. A blob is stored under the hash of
+/// its bytes and never changes, so it can be uploaded before the commit that
+/// references it; one whose commit fails is left unreferenced.
+pub(super) struct Blobs {
+    store: Arc<dyn ObjectStore>,
+    prefix: Path,
+}
+
+impl Blobs {
+    /// Store `bytes`, returning the reference a record names them by.
+    pub(super) async fn put(&self, bytes: &[u8]) -> CatalogResult<ObjRef> {
+        let reference = ObjRef::of(bytes);
+        let path = self
+            .prefix
+            .clone()
+            .join("objects")
+            .join("blobs")
+            .join(blake3::hash(bytes).to_hex().as_str());
+        self.store
+            .put(&path, bytes::Bytes::copy_from_slice(bytes).into())
+            .await
+            .map_err(invalid)?;
+        Ok(reference)
+    }
+}
+
+/// The action that sets `stats`, whose blobs are stored as `blob` and `ndv`.
+pub(super) fn table_stats_action(
+    stats: &TableStatistics,
+    blob: ObjRef,
+    ndv: Option<ObjRef>,
+) -> Action {
+    Action::new(Kind::SetTableStats(proto::SetTableStats {
+        table_id: stats.table_id.clone(),
+        blob: Some(blob),
+        ndv,
+        num_rows: stats.num_rows,
+        exact: stats.num_rows_exact,
+    }))
 }
 
 /// The refusal [`Inner::open`] returns when another instance holds a newer lease.

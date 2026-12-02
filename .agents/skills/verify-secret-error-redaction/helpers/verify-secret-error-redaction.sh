@@ -1,0 +1,511 @@
+#!/usr/bin/env bash
+# Drive a real spiced S3 dataset with a fake access key and grep status + logs.
+# Subcommands: seed | launch | doctor | drive | cleanup | compare
+set -euo pipefail
+
+FAKE_KEY="AKIAMINREPRO0000TEST"
+FAKE_SECRET="minrepro-fake-secret-not-used-in-aws-xml"
+
+usage() {
+  cat <<'EOF'
+verify-secret-error-redaction.sh <seed|launch|doctor|drive|cleanup|compare> [flags]
+
+  seed     --work DIR
+  launch   --spiced PATH --work DIR [--http ADDR] [--flight ADDR] [--metrics ADDR]
+  doctor   --work DIR --http ADDR [--spiced PATH]
+  drive    --work DIR --http ADDR --evidence DIR --label LABEL
+  cleanup  --work DIR
+  compare  --trunk-spiced PATH --branch-spiced PATH --evidence DIR
+EOF
+}
+
+die() { echo "error: $*" >&2; exit 1; }
+
+require_cmd() {
+  command -v "$1" >/dev/null 2>&1 || die "missing command: $1"
+}
+
+WORK=""
+SPICED=""
+HTTP_ADDR=""
+FLIGHT_ADDR=""
+METRICS_ADDR=""
+EVIDENCE=""
+LABEL=""
+TRUNK_SPICED=""
+BRANCH_SPICED=""
+
+parse_args() {
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --work) WORK="$2"; shift 2 ;;
+      --spiced) SPICED="$2"; shift 2 ;;
+      --http) HTTP_ADDR="$2"; shift 2 ;;
+      --flight) FLIGHT_ADDR="$2"; shift 2 ;;
+      --metrics) METRICS_ADDR="$2"; shift 2 ;;
+      --evidence) EVIDENCE="$2"; shift 2 ;;
+      --label) LABEL="$2"; shift 2 ;;
+      --trunk-spiced) TRUNK_SPICED="$2"; shift 2 ;;
+      --branch-spiced) BRANCH_SPICED="$2"; shift 2 ;;
+      --help|-h) usage; exit 0 ;;
+      *) die "unknown flag: $1" ;;
+    esac
+  done
+}
+
+pidfile() { echo "${WORK}/spiced.pid"; }
+logfile() { echo "${WORK}/spiced.log"; }
+binfile() { echo "${WORK}/spiced.binary"; }
+identityfile() { echo "${WORK}/spiced.identity"; }
+
+process_stat_field() {
+  local pid="$1"
+  local index="$2"
+  python3 - "$pid" "$index" <<'PY'
+import pathlib, sys
+pid = sys.argv[1]
+index = int(sys.argv[2])
+try:
+    text = pathlib.Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+except OSError:
+    sys.exit(0)
+parts = text.rsplit(")", 1)
+if len(parts) != 2:
+    sys.exit(0)
+fields = parts[1].split()
+if index < 0 or index >= len(fields):
+    sys.exit(0)
+print(fields[index])
+PY
+}
+
+process_starttime() {
+  local start
+  start="$(process_stat_field "$1" 19)"
+  [[ -n "$start" ]] || return 1
+  printf '%s\n' "$start"
+}
+
+process_state() {
+  process_stat_field "$1" 0
+}
+
+process_is_stopped() {
+  local pid="$1"
+  kill -0 "$pid" 2>/dev/null || return 0
+  local state
+  state="$(process_state "$pid")"
+  [[ "$state" == "Z" ]]
+}
+
+write_process_identity() {
+  local pid="$1"
+  local exe="$2"
+  local start
+  start="$(process_starttime "$pid")"
+  printf '%s\t%s\t%s\n' "$pid" "$exe" "$start" >"$(identityfile)"
+}
+
+process_matches_identity() {
+  local pid="$1"
+  local want_exe="$2"
+  local want_start="$3"
+  kill -0 "$pid" 2>/dev/null || return 1
+  local exe start
+  exe="$(readlink -f "/proc/${pid}/exe" 2>/dev/null || true)"
+  [[ -n "$exe" && "$exe" == "$want_exe" ]] || return 1
+  start="$(process_starttime "$pid" 2>/dev/null || true)"
+  [[ -n "$start" && "$start" == "$want_start" ]]
+}
+
+work_tracks_live_spiced() {
+  local pf identf
+  pf="$(pidfile)"
+  identf="$(identityfile)"
+  [[ -f "$pf" && -f "$identf" ]] || return 1
+  local pid want_pid want_exe want_start
+  pid="$(cat "$pf")"
+  IFS=$'\t' read -r want_pid want_exe want_start <"$identf"
+  [[ -n "$pid" && "$pid" == "$want_pid" ]] || return 1
+  process_matches_identity "$pid" "$want_exe" "$want_start"
+}
+
+refuse_if_already_running() {
+  work_tracks_live_spiced || return 0
+  local pid
+  pid="$(cat "$(pidfile)")"
+  die "work directory already tracks live pid ${pid}; refusing to launch a second instance"
+}
+
+require_work() {
+  [[ -n "$WORK" ]] || die "--work is required"
+  mkdir -p "$WORK"
+  WORK="$(cd "$WORK" && pwd)"
+}
+
+resolve_spiced() {
+  local path="$1"
+  [[ -n "$path" ]] || die "spiced path is empty"
+  [[ -x "$path" ]] || die "spiced is not executable: $path"
+  local resolved
+  resolved="$(readlink -f -- "$path" 2>/dev/null || true)"
+  if [[ -z "$resolved" ]]; then
+    if [[ "$path" == /* ]]; then
+      resolved="$path"
+    else
+      resolved="$(cd "$(dirname -- "$path")" && pwd)/$(basename -- "$path")"
+    fi
+  fi
+  [[ -x "$resolved" ]] || die "spiced is not executable: $resolved"
+  printf '%s\n' "$resolved"
+}
+
+seed_spicepod() {
+  cat >"${WORK}/spicepod.yaml" <<'YAML'
+version: v1
+kind: Spicepod
+name: secret-error-redaction
+datasets:
+  - from: s3://spiceai-demo-datasets/tpch/nation/
+    name: nation
+    params:
+      file_format: parquet
+      s3_auth: key
+      s3_key: ${secrets:MIN_S3_KEY}
+      s3_secret: ${secrets:MIN_S3_SECRET}
+      s3_region: us-east-1
+YAML
+}
+
+cmd_seed() {
+  require_work
+  seed_spicepod
+  echo "seeded ${WORK}/spicepod.yaml"
+}
+
+free_port() {
+  python3 - <<'PY'
+import socket
+s = socket.socket()
+s.bind(("127.0.0.1", 0))
+print(s.getsockname()[1])
+s.close()
+PY
+}
+
+wait_health() {
+  local url="http://${HTTP_ADDR}/health"
+  local deadline=$((SECONDS + 90))
+  local last="unreachable"
+  : >"${WORK}/health.body"
+  while (( SECONDS < deadline )); do
+    if [[ -f "$(pidfile)" ]]; then
+      local pid
+      pid="$(cat "$(pidfile)")"
+      if ! kill -0 "$pid" 2>/dev/null; then
+        die "spiced pid ${pid} exited before /health; see $(logfile)"
+      fi
+    fi
+    local code body curl_rc=0
+    code="$(curl -sS -o "${WORK}/health.body" -w '%{http_code}' --max-time 2 "$url")" || curl_rc=$?
+    body="$(tr -d '\r' <"${WORK}/health.body" 2>/dev/null || true)"
+    last="${code:-000} ${body}"
+    if (( curl_rc == 0 )) && [[ "$code" == "200" ]]; then
+      echo "health: ${url} -> 200"
+      return 0
+    fi
+    sleep 0.25
+  done
+  die "GET ${url} did not become 200 within 90s (last: ${last}); see $(logfile)"
+}
+
+wait_dataset_error() {
+  local url="http://${HTTP_ADDR}/v1/datasets?status=true"
+  local deadline=$((SECONDS + 90))
+  local last="unreachable"
+  while (( SECONDS < deadline )); do
+    if [[ -f "$(pidfile)" ]]; then
+      local pid
+      pid="$(cat "$(pidfile)")"
+      if ! kill -0 "$pid" 2>/dev/null; then
+        die "spiced pid ${pid} exited before dataset error; see $(logfile)"
+      fi
+    fi
+    local body curl_rc=0
+    body="$(curl -sS --max-time 5 "$url")" || curl_rc=$?
+    last="${curl_rc} ${body:0:200}"
+    if (( curl_rc == 0 )); then
+      if python3 - "$body" <<'PY'
+import json, sys
+data = json.loads(sys.argv[1])
+for row in data:
+    if row.get("name") == "nation" and row.get("error_message"):
+        sys.exit(0)
+sys.exit(1)
+PY
+      then
+        echo "nation error_message is set"
+        return 0
+      fi
+    fi
+    sleep 0.5
+  done
+  die "nation never got an error_message within 90s (last: ${last}); see $(logfile)"
+}
+
+cmd_launch() {
+  [[ -n "$WORK" && -n "$SPICED" ]] || die "--work and --spiced are required"
+  require_cmd curl
+  require_work
+  SPICED="$(resolve_spiced "$SPICED")"
+  refuse_if_already_running
+  [[ -f "${WORK}/spicepod.yaml" ]] || seed_spicepod
+  HTTP_ADDR="${HTTP_ADDR:-127.0.0.1:$(free_port)}"
+  FLIGHT_ADDR="${FLIGHT_ADDR:-127.0.0.1:$(free_port)}"
+  METRICS_ADDR="${METRICS_ADDR:-127.0.0.1:$(free_port)}"
+  : >"$(logfile)"
+  local pid
+  pid="$(
+    cd "$WORK" || exit 1
+    export MIN_S3_KEY="$FAKE_KEY"
+    export MIN_S3_SECRET="$FAKE_SECRET"
+    nohup "$SPICED" --telemetry-enabled=false \
+      --http "$HTTP_ADDR" --flight "$FLIGHT_ADDR" --metrics "$METRICS_ADDR" \
+      . >"$(logfile)" 2>&1 &
+    echo $!
+  )"
+  echo "$pid" >"$(pidfile)"
+  printf '%s\n' "$SPICED" >"$(binfile)"
+  write_process_identity "$pid" "$SPICED"
+  printf '%s\n' "$HTTP_ADDR" >"${WORK}/http.addr"
+  echo "started pid=${pid} http=${HTTP_ADDR} log=$(logfile)"
+  wait_health
+  wait_dataset_error
+}
+
+cmd_doctor() {
+  [[ -n "$HTTP_ADDR" ]] || die "--http is required"
+  require_work
+  local pf identf
+  pf="$(pidfile)"
+  identf="$(identityfile)"
+  [[ -f "$pf" ]] || die "no pidfile at $pf"
+  [[ -f "$identf" ]] || die "no process identity at ${identf}; refusing to accept pid $(cat "$pf")"
+  local pid
+  pid="$(cat "$pf")"
+  local want_pid want_exe want_start
+  IFS=$'\t' read -r want_pid want_exe want_start <"$identf"
+  [[ "$pid" == "$want_pid" ]] || die "pidfile ${pid} does not match identity ${want_pid}"
+  if ! process_matches_identity "$pid" "$want_exe" "$want_start"; then
+    die "pid ${pid} is not the launched spiced (exe/starttime mismatch); refusing to accept"
+  fi
+  local exe
+  exe="$(readlink -f "/proc/${pid}/exe" 2>/dev/null || true)"
+  if [[ -n "$SPICED" ]]; then
+    local want
+    want="$(readlink -f "$SPICED")"
+    [[ "$want" == "$want_exe" && "$exe" == "$want" ]] || \
+      die "pid $pid exe is ${exe}, expected ${want} (launch identity ${want_exe})"
+  fi
+  local code curl_rc=0
+  : >"${WORK}/health.body"
+  code="$(curl -sS -o "${WORK}/health.body" -w '%{http_code}' --max-time 5 "http://${HTTP_ADDR}/health")" || curl_rc=$?
+  echo "doctor pid=${pid} exe=${exe} health=${code:-000}"
+  if (( curl_rc != 0 )); then
+    die "/health transport failed (curl=${curl_rc} http=${code:-000}) at ${HTTP_ADDR}"
+  fi
+  [[ "$code" == "200" ]] || die "/health is ${code:-000} at ${HTTP_ADDR}"
+  local datasets
+  datasets="$(curl -sS --max-time 10 "http://${HTTP_ADDR}/v1/datasets?status=true")"
+  python3 - "$datasets" <<'PY'
+import json, sys
+data = json.loads(sys.argv[1])
+row = next((d for d in data if d.get("name") == "nation"), None)
+if row is None:
+    raise SystemExit(f"nation missing: {data}")
+msg = row.get("error_message") or ""
+if not msg:
+    raise SystemExit(f"nation has no error_message: {row}")
+print(f"doctor nation status={row.get('status')} error={row.get('error')} error_message_len={len(msg)}")
+PY
+}
+
+cmd_drive() {
+  [[ -n "$HTTP_ADDR" && -n "$EVIDENCE" && -n "$LABEL" ]] || \
+    die "--http --evidence --label are required"
+  require_work
+  mkdir -p "$EVIDENCE"
+  local ev="${EVIDENCE}/${LABEL}"
+  mkdir -p "$ev"
+  curl -sS --max-time 10 "http://${HTTP_ADDR}/v1/datasets?status=true" \
+    >"${EVIDENCE}/${LABEL}-datasets.json"
+  python3 - "$FAKE_KEY" "${EVIDENCE}/${LABEL}-datasets.json" "${EVIDENCE}/${LABEL}-summary.txt" <<'PY'
+import json, sys
+key, path, summary = sys.argv[1], sys.argv[2], sys.argv[3]
+text = open(path, encoding="utf-8").read()
+data = json.loads(text)
+row = next((d for d in data if d.get("name") == "nation"), None)
+msg = (row or {}).get("error_message") or ""
+in_status = key in text
+lines = [
+    f"canary={key}",
+    f"in_datasets_json={str(in_status).lower()}",
+    f"status={(row or {}).get('status')}",
+    f"error={(row or {}).get('error')}",
+    f"error_message={msg}",
+]
+open(summary, "w", encoding="utf-8").write("\n".join(lines) + "\n")
+print("\n".join(lines))
+if row is None:
+    raise SystemExit("nation missing from /v1/datasets?status=true")
+PY
+  local log_grep="${EVIDENCE}/${LABEL}-log-grep.txt"
+  {
+    echo "canary=${FAKE_KEY}"
+    if grep -nF -- "$FAKE_KEY" "$(logfile)" >"${log_grep}.matches" 2>/dev/null; then
+      local count
+      count="$(wc -l <"${log_grep}.matches" | tr -d ' ')"
+      echo "log_matches=${count}"
+      cat "${log_grep}.matches"
+    else
+      echo "log_matches=0"
+    fi
+  } >"$log_grep"
+  cat "$log_grep"
+  local in_log
+  in_log="$(awk -F= '/^log_matches=/{print $2}' "$log_grep")"
+  {
+    echo "log_matches=${in_log}"
+  } >>"${EVIDENCE}/${LABEL}-summary.txt"
+  echo "drive complete ${EVIDENCE} label=${LABEL}"
+}
+
+cmd_cleanup() {
+  require_work
+  local pf identf
+  pf="$(pidfile)"
+  identf="$(identityfile)"
+  if [[ -f "$pf" ]]; then
+    local pid
+    pid="$(cat "$pf")"
+    if process_is_stopped "$pid"; then
+      rm -f "$pf" "$identf"
+      echo "pid ${pid} is already gone"
+    else
+      [[ -f "$identf" ]] || die "no process identity at ${identf}; refusing to signal pid ${pid}"
+      local want_pid want_exe want_start
+      IFS=$'\t' read -r want_pid want_exe want_start <"$identf"
+      [[ "$pid" == "$want_pid" ]] || die "pidfile ${pid} does not match identity ${want_pid}; refusing to signal"
+      local bin
+      bin="$(cat "$(binfile)" 2>/dev/null || true)"
+      [[ -n "$bin" && "$bin" == "$want_exe" ]] || die "identity exe ${want_exe} does not match $(binfile); refusing to signal pid ${pid}"
+      if ! process_matches_identity "$pid" "$want_exe" "$want_start"; then
+        die "pid ${pid} is not the launched spiced (exe/starttime mismatch); refusing to signal"
+      fi
+      kill -TERM "$pid" 2>/dev/null || true
+      local i
+      for i in $(seq 1 40); do
+        process_is_stopped "$pid" && break
+        sleep 0.1
+      done
+      if ! process_is_stopped "$pid"; then
+        if process_matches_identity "$pid" "$want_exe" "$want_start"; then
+          kill -KILL "$pid" 2>/dev/null || true
+        fi
+      fi
+      rm -f "$pf" "$identf"
+      echo "stopped pid ${pid}"
+    fi
+  else
+    echo "no pidfile; nothing to stop"
+  fi
+}
+
+run_one_side() {
+  local label="$1"
+  local binary="$2"
+  local ev="$3"
+  local work
+  work="$(mktemp -d "/tmp/spice-secret-error-redaction-${label}.XXXXXX")"
+  (
+    HTTP_ADDR="127.0.0.1:$(free_port)"
+    FLIGHT_ADDR="127.0.0.1:$(free_port)"
+    METRICS_ADDR="127.0.0.1:$(free_port)"
+    WORK="$work"
+    SPICED="$binary"
+    EVIDENCE="$ev"
+    LABEL="$label"
+    verify_status=0
+    cleanup_on_exit() {
+      local trap_status=$?
+      local status="$verify_status"
+      if (( status == 0 && trap_status != 0 )); then
+        status="$trap_status"
+      fi
+      local cleanup_status=0
+      ( cmd_cleanup ) || cleanup_status=$?
+      if (( status != 0 )); then
+        exit "$status"
+      fi
+      if (( cleanup_status != 0 )); then
+        echo "error: cleanup failed after successful ${label} verification (status ${cleanup_status})" >&2
+        exit "$cleanup_status"
+      fi
+    }
+    trap cleanup_on_exit EXIT
+    cmd_seed
+    cmd_launch
+    cmd_doctor
+    cmd_drive
+  )
+}
+
+cmd_compare() {
+  [[ -n "$TRUNK_SPICED" && -n "$BRANCH_SPICED" && -n "$EVIDENCE" ]] || \
+    die "--trunk-spiced --branch-spiced --evidence are required"
+  TRUNK_SPICED="$(resolve_spiced "$TRUNK_SPICED")"
+  BRANCH_SPICED="$(resolve_spiced "$BRANCH_SPICED")"
+  mkdir -p "$EVIDENCE"
+  echo "compare trunk=${TRUNK_SPICED} branch=${BRANCH_SPICED}"
+  run_one_side trunk "$TRUNK_SPICED" "$EVIDENCE"
+  run_one_side branch "$BRANCH_SPICED" "$EVIDENCE"
+  python3 - "$EVIDENCE" "$FAKE_KEY" <<'PY'
+import pathlib, sys
+ev = pathlib.Path(sys.argv[1])
+key = sys.argv[2]
+trunk_json = (ev / "trunk-datasets.json").read_text(encoding="utf-8")
+branch_json = (ev / "branch-datasets.json").read_text(encoding="utf-8")
+trunk_log = (ev / "trunk-log-grep.txt").read_text(encoding="utf-8")
+branch_log = (ev / "branch-log-grep.txt").read_text(encoding="utf-8")
+errors = []
+if key not in trunk_json:
+    errors.append("trunk /v1/datasets?status=true did not echo the canary (the leak is gone on trunk?)")
+if key in branch_json:
+    errors.append("branch /v1/datasets?status=true still contains the canary")
+if "log_matches=0" in trunk_log.splitlines()[:5] and key not in trunk_log:
+    errors.append("trunk logs did not echo the canary (the leak is gone on trunk?)")
+if key in branch_log.splitlines() and not branch_log.splitlines()[0].startswith("canary="):
+    pass
+if any(line.startswith("log_matches=") and line != "log_matches=0" for line in branch_log.splitlines()):
+    errors.append("branch logs still contain the canary")
+if errors:
+    raise SystemExit("compare failed:\n- " + "\n- ".join(errors))
+print("compare ok: trunk leaks the canary; branch does not")
+PY
+}
+
+if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
+  cmd="${1:-}"
+  shift || true
+  parse_args "$@"
+  case "$cmd" in
+    seed) cmd_seed ;;
+    launch) cmd_launch ;;
+    doctor) cmd_doctor ;;
+    drive) cmd_drive ;;
+    cleanup) cmd_cleanup ;;
+    compare) cmd_compare ;;
+    ""|-h|--help) usage ;;
+    *) usage; die "unknown command: $cmd" ;;
+  esac
+fi
