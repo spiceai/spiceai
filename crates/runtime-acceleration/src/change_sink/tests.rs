@@ -606,6 +606,9 @@ struct GatedBackend {
     release: Arc<Semaphore>,
     finalized: Arc<AtomicUsize>,
     flushed: AtomicUsize,
+    coalesces_while_publishing: bool,
+    /// Rows of each write the backend applied, in order.
+    applied_rows: parking_lot::Mutex<Vec<usize>>,
 }
 
 #[async_trait]
@@ -620,16 +623,21 @@ impl ChangeSinkBackend for GatedBackend {
             deferred_durability: false,
             deferred_deletes: false,
             schema_evolution: SchemaEvolutionSupport::Restart,
+            coalesces_while_publishing: self.coalesces_while_publishing,
         }
     }
 
     async fn apply(
         &self,
-        _write: ChangeWrite,
+        write: ChangeWrite,
         _options: WriteOptions,
         _context: &SessionContext,
         _positions: Vec<super::PositionWrite>,
     ) -> Result<BackendWrite> {
+        self.applied_rows.lock().push(match &write {
+            ChangeWrite::Rows(rows) => rows.num_rows(),
+            ChangeWrite::Cdc(_) => 0,
+        });
         let started = Arc::clone(&self.started);
         let release = Arc::clone(&self.release);
         let finalized = Arc::clone(&self.finalized);
@@ -662,14 +670,22 @@ impl ChangeSinkBackend for GatedBackend {
 }
 
 fn gated_sink() -> (Arc<GatedBackend>, ChangeSink, ChangeBatch) {
+    gated_sink_coalescing(false)
+}
+
+fn gated_sink_coalescing(
+    coalesces_while_publishing: bool,
+) -> (Arc<GatedBackend>, ChangeSink, ChangeBatch) {
     let backend = Arc::new(GatedBackend {
         started: Arc::new(Notify::new()),
         release: Arc::new(Semaphore::new(0)),
         finalized: Arc::new(AtomicUsize::new(0)),
         flushed: AtomicUsize::new(0),
+        coalesces_while_publishing,
+        applied_rows: parking_lot::Mutex::new(Vec::new()),
     });
     let selected: Arc<dyn ChangeSinkBackend> = Arc::<GatedBackend>::clone(&backend);
-    let sink = ChangeSink::new(selected, SessionContext::new(), &Handle::current(), 2);
+    let sink = ChangeSink::new(selected, SessionContext::new(), &Handle::current(), 8);
     let schema = scope_schema();
     let batch = ChangeBatch::append(Arc::clone(&schema), vec![scope_row(&schema, "A", "B", 7)])
         .expect("valid append");
@@ -736,6 +752,60 @@ async fn callback_survives_cancelled_close_waiter() {
         .expect("drain must succeed");
     assert_eq!(backend.finalized.load(Ordering::SeqCst), 1);
     assert_eq!(backend.flushed.load(Ordering::SeqCst), 1);
+}
+
+/// A backend that commits one write at a time asks the owner to coalesce what
+/// arrives while the previous write publishes: two writes submitted while the
+/// first one's publication is held apply as one burst once it lands, even with
+/// no coalescing age, and every write is published.
+#[tokio::test]
+async fn writes_arriving_while_a_publication_is_in_flight_join_one_burst() {
+    let (backend, sink, _) = gated_sink_coalescing(true);
+    let schema = scope_schema();
+    let ingress = scoped_lane(Duration::ZERO);
+    let submit = |scope, id| {
+        let sink = &sink;
+        let batch = scoped_write(&schema, &ingress, scope, &[id], false);
+        async move {
+            sink.reserve()
+                .await
+                .expect("reserve")
+                .submit(batch, WriteOptions::default())
+                .expect("submit")
+        }
+    };
+    let first = submit(("A", "west"), 1).await;
+    tokio::time::timeout(WAIT, backend.started.notified())
+        .await
+        .expect("the first finalizer must start");
+    let second = submit(("B", "west"), 2).await;
+    // Let the owner take the second write and run out of queued input before
+    // the third arrives, so only waiting on the publication can join them.
+    for _ in 0..16 {
+        tokio::task::yield_now().await;
+    }
+    let third = submit(("C", "west"), 3).await;
+    // Both are queued behind the held publication; none has been applied.
+    assert_eq!(*backend.applied_rows.lock(), vec![1]);
+    // Enough for a commit per write, so a sink that does not coalesce still
+    // finishes and fails on the burst sizes below.
+    backend.release.add_permits(3);
+    for mut submission in [first, second, third] {
+        let receipt = tokio::time::timeout(WAIT, submission.wait())
+            .await
+            .expect("write must be received")
+            .expect("write must be accepted");
+        tokio::time::timeout(WAIT, receipt.published())
+            .await
+            .expect("write must publish in time")
+            .expect("write must publish");
+    }
+    assert_eq!(
+        *backend.applied_rows.lock(),
+        vec![1, 2],
+        "the writes that arrived during the first publication apply as one burst"
+    );
+    assert_eq!(backend.finalized.load(Ordering::SeqCst), 2);
 }
 
 fn scoped_lane(max_age: Duration) -> Arc<AppendIngress> {

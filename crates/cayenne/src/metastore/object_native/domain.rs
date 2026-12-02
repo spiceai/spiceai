@@ -595,10 +595,10 @@ pub(super) fn replay_state(opened: Opened) -> CatalogResult<Replayed> {
     })
 }
 
-/// Batches the head may list above its floor while a checkpoint uploads beside
-/// the commits; past this a commit waits for the upload. Far below the head's
-/// own bound (`HeadLogConfig::max_listed_batches`), which a checkpoint that
-/// never lands would otherwise exhaust.
+/// Most batches the head may list above its floor while a checkpoint uploads
+/// beside the commits; past this a commit waits for the upload. A head that
+/// lists fewer than twice this many batches (`HeadLogConfig::max_listed_batches`)
+/// allows half of them, so a checkpoint that does not land never exhausts it.
 const MAX_BATCHES_BEHIND_CHECKPOINT_UPLOAD: usize = 32;
 
 impl Inner {
@@ -614,17 +614,11 @@ impl Inner {
         // of batches above its floor, so once an upload falls this far behind,
         // the commit waits for it rather than let the index run out.
         if let Some((at, upload)) = self.checkpoint_upload.take() {
-            if !upload.is_finished()
-                && self.batches_above_floor() < MAX_BATCHES_BEHIND_CHECKPOINT_UPLOAD
-            {
+            if !upload.is_finished() && self.batches_above_floor() < self.upload_backlog_bound() {
                 self.checkpoint_upload = Some((at, upload));
                 return Ok(());
             }
-            upload.await.map_err(invalid)?.map_err(invalid)?;
-            self.writer_mut()?.record_checkpoint(at).map_err(invalid)?;
-            self.staged_checkpoint = at;
-            self.collect();
-            return Ok(());
+            return self.record_checkpoint_upload(at, upload).await;
         }
         let Head::Writer(writer) = &self.head else {
             return Ok(());
@@ -659,12 +653,39 @@ impl Inner {
             }
         }
         let root = cayenne_metastore_actions::state_as_root(&self.floor_state).encode_to_vec();
-        let upload = self
-            .writer_mut()?
-            .stage_checkpoint(at, root.into())
-            .map_err(invalid)?;
-        self.checkpoint_upload = Some((at, tokio::spawn(upload)));
+        let upload = tokio::spawn(
+            self.writer_mut()?
+                .stage_checkpoint(at, root.into())
+                .map_err(invalid)?,
+        );
+        // A head with no room for further batches above its floor records the
+        // checkpoint before the next commit, as if it were uploaded in line.
+        if self.batches_above_floor() >= self.upload_backlog_bound() {
+            return self.record_checkpoint_upload(at, upload).await;
+        }
+        self.checkpoint_upload = Some((at, upload));
         Ok(())
+    }
+
+    /// Wait for the checkpoint upload at `at`, then record its floor, which
+    /// publishes with the next commit.
+    async fn record_checkpoint_upload(
+        &mut self,
+        at: u64,
+        upload: tokio::task::JoinHandle<object_store_occ::headlog::Result<()>>,
+    ) -> CatalogResult<()> {
+        upload.await.map_err(invalid)?.map_err(invalid)?;
+        self.writer_mut()?.record_checkpoint(at).map_err(invalid)?;
+        self.staged_checkpoint = at;
+        self.collect();
+        Ok(())
+    }
+
+    /// How many batches the head may list above its floor while a checkpoint
+    /// uploads beside the commits: half of what the head can list, and at
+    /// most [`MAX_BATCHES_BEHIND_CHECKPOINT_UPLOAD`].
+    fn upload_backlog_bound(&self) -> usize {
+        (self.config.log.max_listed_batches / 2).min(MAX_BATCHES_BEHIND_CHECKPOINT_UPLOAD)
     }
 
     /// How many batches the head lists above the newest floor this writer has

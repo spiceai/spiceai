@@ -10107,6 +10107,13 @@ impl CayenneTableProvider {
     /// state and never list, and every write records its files before returning.
     /// The table path the metastore recorded at creation is the placement record
     /// (see [`crate::metastore_layout::is_object_native_data_path`]).
+    /// Whether the table's data and commits are in `runtime.state.location`,
+    /// where a write is visible only once its record commits there.
+    #[must_use]
+    pub fn commits_in_state_location(&self) -> bool {
+        self.data_in_object_native_location()
+    }
+
     pub(crate) fn data_in_object_native_location(&self) -> bool {
         self.data_in_object_native_location
     }

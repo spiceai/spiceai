@@ -1447,3 +1447,97 @@ async fn headlog_checkpoint_retried_after_a_lost_response_succeeds() {
         assert_eq!(writer.state().head.floor, at);
     }
 }
+
+/// A checkpoint staged at one batch end uploads while commits continue past
+/// another sealed batch. Uploaded but not recorded, it leaves the floor where it
+/// was; recorded, it publishes with the next commit, and a reader opens from it
+/// with exactly the records above it, while the writer still resolves an
+/// attempt below it. A pending attempt refuses both staging and recording.
+#[tokio::test]
+async fn headlog_checkpoint_staged_beside_commits_publishes_once_recorded() {
+    for backend in backends() {
+        let mut writer = writer(&backend).await;
+        let mut payloads = vec![];
+        let mut receipts = vec![];
+        for commit in 1..=8_u8 {
+            let payload = Bytes::from(vec![commit; 10]);
+            receipts.push(append(&mut writer, payload.clone()).await);
+            payloads.push(payload);
+        }
+        writer.wait_for_sealing().await;
+        let at = writer.state().head.batches[0];
+        assert_eq!(at, 4, "batches of four end at 4 and 8");
+        let upload = writer
+            .stage_checkpoint(at, Bytes::from_static(b"root at the first batch"))
+            .expect("stage");
+        // Commits continue while the upload runs, sealing another batch.
+        for commit in 9..=12_u8 {
+            let payload = Bytes::from(vec![commit; 10]);
+            receipts.push(append(&mut writer, payload.clone()).await);
+            payloads.push(payload);
+        }
+        upload.await.expect("upload");
+        writer.wait_for_sealing().await;
+        // Another batch sealed above the staged checkpoint (a batch is cut once
+        // the window holds more than four records).
+        assert_eq!(writer.state().head.batches, vec![4, 8]);
+
+        // Uploaded but not recorded: the next commit keeps the floor.
+        let payload = Bytes::from_static(b"commit 13");
+        append(&mut writer, payload.clone()).await;
+        payloads.push(payload);
+        assert_eq!(writer.state().head.floor, 0);
+
+        writer.record_checkpoint(at).expect("record");
+        let payload = Bytes::from_static(b"publishes the floor");
+        append(&mut writer, payload.clone()).await;
+        payloads.push(payload);
+        assert_eq!(writer.state().head.floor, at);
+
+        let (_, opened) = Reader::open(Arc::clone(&backend.store), backend.prefix.clone())
+            .await
+            .expect("open from the recorded floor");
+        assert_eq!(
+            opened.checkpoint_root,
+            Some(Bytes::from_static(b"root at the first batch"))
+        );
+        assert_eq!(
+            opened.records.iter().map(|r| r.commit).collect::<Vec<_>>(),
+            (5..=14).collect::<Vec<u64>>()
+        );
+        assert_eq!(
+            opened
+                .records
+                .iter()
+                .map(|r| r.record.payload.clone())
+                .collect::<Vec<_>>(),
+            payloads[4..].to_vec()
+        );
+        assert_eq!(
+            writer.resolve(&receipts[0]).await.expect("resolve"),
+            Outcome::Accepted { commit: 1 }
+        );
+
+        // A pending attempt refuses staging and recording.
+        let pending = writer
+            .prepare(Bytes::from_static(b"pending"))
+            .await
+            .expect("prepare");
+        let next = *writer.state().head.batches.last().expect("sealed batch");
+        let Err(staging) = writer.stage_checkpoint(next, Bytes::from_static(b"root")) else {
+            panic!("staging must be refused while an attempt is pending");
+        };
+        assert!(staging.to_string().contains("pending attempt"), "{staging}");
+        let recording = writer
+            .record_checkpoint(next)
+            .expect_err("recording must be refused while an attempt is pending");
+        assert!(
+            recording.to_string().contains("pending attempt"),
+            "{recording}"
+        );
+        assert_eq!(
+            writer.commit(&pending).await.expect("commit"),
+            Outcome::Accepted { commit: 15 }
+        );
+    }
+}

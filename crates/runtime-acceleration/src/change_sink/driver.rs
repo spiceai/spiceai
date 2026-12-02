@@ -635,14 +635,15 @@ impl Owner {
                 .checked_add(limits.max_age)
         });
         let mut linger = None;
-        // While the previous write's publication is in flight, its commit holds
-        // the backend, so a burst applied now would only wait to commit on its
-        // own. Inputs that arrive meanwhile join this burst instead, and it
-        // commits them together once the previous one lands.
-        let mut in_flight = self
-            .pending
-            .clone()
-            .filter(|publication| !publication.is_ready());
+        // A backend that commits one write at a time asks for this
+        // (`ChangeCapabilities::coalesces_while_publishing`): while the previous
+        // write's publication is in flight, a burst applied now would only wait
+        // to commit on its own, so inputs that arrive meanwhile join this burst
+        // and commit together once the previous one lands. That wait is not
+        // linger: no coalescing window is running.
+        let mut in_flight = self.pending.clone().filter(|publication| {
+            !publication.is_ready() && self.backend.capabilities().coalesces_while_publishing
+        });
         let reason = loop {
             if burst.is_full() {
                 break if limits.is_some_and(|limits| burst.len() >= limits.max_inputs.max(1)) {
@@ -661,7 +662,6 @@ impl Owner {
                         break "shutdown";
                     }
                     if let Some(publication) = in_flight.clone() {
-                        linger.get_or_insert_with(Instant::now);
                         tokio::select! {
                             biased;
                             _ = self.closing.changed() => break "shutdown",

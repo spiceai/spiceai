@@ -465,6 +465,7 @@ impl ChangeSinkBackend for ProviderChangeSinkBackend {
             deferred_durability: false,
             deferred_deletes: false,
             schema_evolution: self.schema_evolution,
+            coalesces_while_publishing: false,
         }
     }
 
