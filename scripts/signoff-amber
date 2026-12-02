@@ -214,7 +214,8 @@ run() {
   # scripts/signoff stopped using it in the same change that added
   # --verdict-file; an older commit's copy would die partway with a bare
   # `/dev/fd/63` error, so refuse before verify, with no verdict.
-  if [[ ! -e /dev/fd/0 ]] && grep -q '<(' scripts/signoff; then
+  # Uses only: a line whose `<(` comes before any `#` (comments may name it).
+  if [[ ! -e /dev/fd/0 ]] && grep -qE '^[^#]*<\(' scripts/signoff; then
     echo "✗ this commit's scripts/signoff uses process substitution, which needs /dev/fd, and the box has none — merge trunk, then sign off again"
     return 1
   fi
