@@ -70,6 +70,34 @@ fn builder(
 /// A writer's session with rows `1..=100` in files, and a replica's session
 /// and table over the same location.
 async fn writer_and_replica() -> (SessionContext, SessionContext, Arc<CayenneTableProvider>) {
+    let (bucket, data_url, writer, _table) = writer().await;
+
+    let replica = SessionContext::new();
+    let replica_catalog = open_catalog(&bucket, Access::Replica).await;
+    let table = Arc::new(
+        builder(&bucket, &data_url, replica_catalog, &replica)
+            .open(TABLE)
+            .await
+            .expect("open the replica's table"),
+    );
+    assert!(
+        table.serves_from_writer(),
+        "precondition: the replica serves the writer's commits"
+    );
+    replica
+        .register_table(TABLE, Arc::clone(&table) as Arc<dyn TableProvider>)
+        .expect("register the replica's table");
+    (writer, replica, table)
+}
+
+/// A writer's table with rows `1..=100` in files, its session, and the
+/// location's store and data path.
+async fn writer() -> (
+    Arc<dyn ObjectStore>,
+    String,
+    SessionContext,
+    Arc<CayenneTableProvider>,
+) {
     let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let writer_catalog = open_catalog(&bucket, Access::Writer).await;
     let data_url = format!(
@@ -110,23 +138,7 @@ async fn writer_and_replica() -> (SessionContext, SessionContext, Arc<CayenneTab
         .expect("insert");
     // Commit nothing more, so the replica's head stays put.
     table.quiesce().await;
-
-    let replica = SessionContext::new();
-    let replica_catalog = open_catalog(&bucket, Access::Replica).await;
-    let table = Arc::new(
-        builder(&bucket, &data_url, replica_catalog, &replica)
-            .open(TABLE)
-            .await
-            .expect("open the replica's table"),
-    );
-    assert!(
-        table.serves_from_writer(),
-        "precondition: the replica serves the writer's commits"
-    );
-    replica
-        .register_table(TABLE, Arc::clone(&table) as Arc<dyn TableProvider>)
-        .expect("register the replica's table");
-    (writer, replica, table)
+    (bucket, data_url, writer, table)
 }
 
 /// The replica's scan of every row, planned now: planning confirms the head
@@ -293,5 +305,56 @@ async fn a_reuse_without_a_head_read_keeps_the_deadline() {
         run(&replica, &reused).await,
         retention,
         "a scan of a reused view past its only confirmation's deadline",
+    );
+}
+
+/// Whether a scan is limited is decided when it is planned. A writer whose
+/// gate lapses serves from the head for a while, and its scans of the cached
+/// view are limited then; once a renewal reopens the gate, scans it plans of
+/// that same view are its own again and read however long they run, while
+/// the scan planned during the lapse keeps its deadline.
+#[tokio::test]
+async fn a_writer_scan_of_a_view_limited_during_a_lapse_is_not_limited() {
+    let (_bucket, _data_url, writer, table) = writer().await;
+    let retention = crate::metastore_layout::data_file_retention();
+    let _writing = plan_scan(&writer).await;
+
+    // The gate's deadline passes before a renewal extends it.
+    table.table_writes.hold_until_boot_ns(0);
+    assert!(
+        table.serves_from_writer(),
+        "precondition: with its gate lapsed, the table serves from the head"
+    );
+    let lapsed = plan_scan(&writer).await;
+    let view = cached_view(&table);
+    assert!(
+        table.serves_from_writer(),
+        "precondition: the gate stayed lapsed while the scan was planned"
+    );
+
+    // A continuous renewal reopens the gate.
+    table.table_writes.hold_until_boot_ns(u64::MAX);
+    assert!(
+        !table.serves_from_writer(),
+        "precondition: the reopened gate makes the table the writer again"
+    );
+    let reopened = plan_scan(&writer).await;
+    assert!(
+        Arc::ptr_eq(&view, &cached_view(&table)),
+        "precondition: the writer planned its scan from the view cached during the lapse"
+    );
+
+    let _suspended =
+        crate::boot_clock::test_clock::suspend_for(retention + Duration::from_secs(60));
+    assert_eq!(
+        run(&writer, &reopened)
+            .await
+            .expect("a scan planned while writing reads past the lapse's deadline"),
+        ROWS
+    );
+    assert_outlived(
+        run(&writer, &lapsed).await,
+        retention,
+        "a scan planned during the lapse, past its deadline",
     );
 }

@@ -82,10 +82,6 @@ pub(crate) struct SnapshotScanRef {
     /// the captured files were known to be current (see
     /// [`Self::files_current_at`]); `0` when never. Only moves forward.
     current_at_boot_ns: AtomicU64,
-    /// For a table that serves another instance's writes, how a scan of the
-    /// captured files stops (see [`ReadDeadline`]). Set once, when a scan is
-    /// first planned from the view holding this guard.
-    read_deadline: OnceLock<ReadDeadline>,
 }
 
 /// When a scan of a table that serves another instance's writes must stop
@@ -97,6 +93,12 @@ pub(crate) struct SnapshotScanRef {
 /// past the latest such `X` of its guard plus the retention stops with
 /// [`crate::dataset_storage::QueryReadError::OutlivedFiles`] rather than read
 /// a file that may be reclaimed.
+///
+/// Whether a scan is limited is decided when it is planned, and carried by
+/// its plan ([`CayenneAccelerationExec::with_read_deadline`]): a view is
+/// cached across a change of role, and a scan planned while this instance
+/// writes the table is not limited by what an earlier scan of the same view
+/// needed.
 ///
 /// Time is read on [`crate::boot_clock::now_ns`], which counts host suspend
 /// as the writer's reclaim does; `Instant` does not on Linux and macOS. A
@@ -205,7 +207,6 @@ impl SnapshotScanRef {
             refs,
             snapshot_ids,
             current_at_boot_ns: AtomicU64::new(0),
-            read_deadline: OnceLock::new(),
         })
     }
 
@@ -226,17 +227,6 @@ impl SnapshotScanRef {
 
     fn current_at_boot_ns(&self) -> u64 {
         self.current_at_boot_ns.load(Ordering::Acquire)
-    }
-
-    /// Stop every scan holding this guard once its files may be reclaimed
-    /// (see [`ReadDeadline`]). The first call wins; every call for one table
-    /// passes the same retention and dataset.
-    pub(crate) fn limit_reads(&self, deadline: ReadDeadline) {
-        let _ = self.read_deadline.set(deadline);
-    }
-
-    fn read_deadline(&self) -> Option<&ReadDeadline> {
-        self.read_deadline.get()
     }
 }
 
@@ -275,6 +265,11 @@ pub struct CayenneAccelerationExec {
     /// `with_fetch`, `try_swapping_with_projection`, `reset_state`) or a concurrent
     /// compaction could GC a snapshot mid-execution.
     scan_guard: Option<Arc<SnapshotScanRef>>,
+    /// When this scan stops reading `scan_guard`'s files (see [`ReadDeadline`]):
+    /// set when the scan is planned while its table serves another instance's
+    /// writes, `None` otherwise. Carried through every plan-rewriting method
+    /// with `scan_guard`.
+    read_deadline: Option<ReadDeadline>,
     maintained_aggregates: Option<Arc<MaintainedAggregateRegistry>>,
     maintained_aggregate_epoch: u64,
     /// Column-statistics overlay sourced from the table's maintained optimizer
@@ -302,6 +297,7 @@ impl CayenneAccelerationExec {
             scan_identity: OnceLock::new(),
             decode_concurrency: OnceLock::new(),
             scan_guard: None,
+            read_deadline: None,
             maintained_aggregates: None,
             maintained_aggregate_epoch: 0,
             optimizer_column_overlay: None,
@@ -319,6 +315,7 @@ impl CayenneAccelerationExec {
             scan_identity: OnceLock::new(),
             decode_concurrency: OnceLock::new(),
             scan_guard: Some(guard),
+            read_deadline: None,
             maintained_aggregates: None,
             maintained_aggregate_epoch: 0,
             optimizer_column_overlay: None,
@@ -340,6 +337,7 @@ impl CayenneAccelerationExec {
             scan_identity: OnceLock::new(),
             decode_concurrency: OnceLock::new(),
             scan_guard: None,
+            read_deadline: None,
             maintained_aggregates: Some(maintained_aggregates),
             maintained_aggregate_epoch,
             optimizer_column_overlay: None,
@@ -364,6 +362,7 @@ impl CayenneAccelerationExec {
             scan_identity: OnceLock::new(),
             decode_concurrency: OnceLock::new(),
             scan_guard: Some(guard),
+            read_deadline: None,
             maintained_aggregates: Some(maintained_aggregates),
             maintained_aggregate_epoch,
             optimizer_column_overlay: None,
@@ -393,6 +392,15 @@ impl CayenneAccelerationExec {
     #[must_use]
     pub(crate) fn with_table_name(mut self, table_name: impl Into<Arc<str>>) -> Self {
         self.table_name = Some(table_name.into());
+        self
+    }
+
+    /// Stop this scan at `read_deadline`, counted from when its guard's files
+    /// were last known current (see [`ReadDeadline`]); `None` leaves it
+    /// unlimited.
+    #[must_use]
+    pub(crate) fn with_read_deadline(mut self, read_deadline: Option<ReadDeadline>) -> Self {
+        self.read_deadline = read_deadline;
         self
     }
 
@@ -469,6 +477,7 @@ impl CayenneAccelerationExec {
             scan_identity: OnceLock::new(),
             decode_concurrency: OnceLock::new(),
             scan_guard: self.scan_guard.clone(),
+            read_deadline: self.read_deadline.clone(),
             maintained_aggregates: self.maintained_aggregates.clone(),
             maintained_aggregate_epoch: self.maintained_aggregate_epoch,
             optimizer_column_overlay: self.optimizer_column_overlay.clone(),
@@ -1445,9 +1454,8 @@ impl ExecutionPlan for CayenneAccelerationExec {
         // consumed or dropped. `None` on the inner per-snapshot wrappers.
         let scan_guard = self.scan_guard.clone();
         let read_deadline = scan_guard.as_ref().and_then(|guard| {
-            guard
-                .read_deadline()
-                .cloned()
+            self.read_deadline
+                .clone()
                 .map(|deadline| (Arc::clone(guard), deadline))
         });
         let mapped = mapped.map(move |item| {

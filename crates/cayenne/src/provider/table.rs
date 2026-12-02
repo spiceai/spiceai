@@ -572,17 +572,25 @@ const MAX_PK_SELECTIVE_RANGE_SPAN: i64 = 32;
 /// `MoR` exceeds the bound and falls through to the post-decode deletion filter.
 const MAX_VORTEX_KEY_DELETE_PUSHDOWN: usize = 2048;
 
-/// Whether a scan pushes the keys its tombstones hide into its scan filters as
-/// `pk NOT IN (...)` (see `vortex_key_delete_pushdown_filter`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TombstonePushdown {
-    /// Push them, so listing and Vortex skip the files and chunks they cover.
-    Apply,
-    /// Leave every hidden row to the deletion filters. A rewrite reads every
-    /// file anyway, and its filters' `rows_deleted` counts are the yield its
-    /// reclaim records (see [`super::deletion_yield`]): a file pruned from the
-    /// scan would remove rows that no filter counts.
-    Skip,
+/// What a scan planned from a scan view is for, which decides whether it
+/// pushes the keys its tombstones hide into its scan filters as
+/// `pk NOT IN (...)` (see `vortex_key_delete_pushdown_filter`) and whether it
+/// stops at a read deadline.
+#[derive(Debug, Clone)]
+enum ViewScanFor {
+    /// A query. Pushes the hidden keys, so listing and Vortex skip the files
+    /// and chunks they cover, and stops at `read_deadline` when the table
+    /// serves another instance's writes (see
+    /// [`crate::provider::scan::ReadDeadline`]).
+    Query {
+        read_deadline: Option<crate::provider::scan::ReadDeadline>,
+    },
+    /// A rewrite, which runs only on the instance that writes the table and
+    /// is not limited. Leaves every hidden row to the deletion filters: a
+    /// rewrite reads every file anyway, and its filters' `rows_deleted` counts
+    /// are the yield its reclaim records (see [`super::deletion_yield`]): a
+    /// file pruned from the scan would remove rows that no filter counts.
+    Rewrite,
 }
 
 /// Result of a Cayenne CDC append write.
@@ -30629,7 +30637,7 @@ impl CayenneTableProvider {
                 &[],
                 None,
                 scan_view,
-                TombstonePushdown::Skip,
+                ViewScanFor::Rewrite,
             )
             .await?)
     }
@@ -35172,6 +35180,7 @@ impl CayenneTableProvider {
         &self,
         plan: Arc<dyn ExecutionPlan>,
         scan_guard: Arc<SnapshotScanRef>,
+        read_deadline: Option<crate::provider::scan::ReadDeadline>,
         maintained_aggregate_epoch: Option<u64>,
         lookup_index: Option<super::lookup_index::LookupIndexExplain>,
     ) -> Arc<dyn ExecutionPlan> {
@@ -35187,14 +35196,16 @@ impl CayenneTableProvider {
                 )
                 .with_optimizer_column_overlay(overlay)
                 .with_table_name(table_name)
-                .with_lookup_index(lookup_index),
+                .with_lookup_index(lookup_index)
+                .with_read_deadline(read_deadline),
             )
         } else {
             Arc::new(
                 CayenneAccelerationExec::with_guard(plan, scan_guard)
                     .with_optimizer_column_overlay(overlay)
                     .with_table_name(table_name)
-                    .with_lookup_index(lookup_index),
+                    .with_lookup_index(lookup_index)
+                    .with_read_deadline(read_deadline),
             )
         }
     }
@@ -49352,7 +49363,7 @@ impl CayenneTableProvider {
         filters: &[Expr],
         limit: Option<usize>,
         scan_view: Arc<ScanView>,
-        tombstone_pushdown: TombstonePushdown,
+        scan_for: ViewScanFor,
     ) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
         let warm_files = scan_view.raw.warm_files.clone();
         let mem_tier_any_rows = scan_view.raw.mem_tier_shards.iter().any(|s| !s.is_empty());
@@ -49474,7 +49485,11 @@ impl CayenneTableProvider {
         let effective_filters = rewritten_scan_filters(filters, retention_keep_filter.as_ref());
         let mut scan_filters_owned = effective_filters.unwrap_or_else(|| filters.to_vec());
         let mem_tier_pruning_filters = scan_filters_owned.clone();
-        if tombstone_pushdown == TombstonePushdown::Apply
+        let (push_tombstones, read_deadline) = match scan_for {
+            ViewScanFor::Query { read_deadline } => (true, read_deadline),
+            ViewScanFor::Rewrite => (false, None),
+        };
+        if push_tombstones
             && let Some(tombstone_filter) = self.vortex_key_delete_pushdown_filter(
                 &deletion_snapshot,
                 cold_files.as_ref().and_then(|files| {
@@ -49882,6 +49897,7 @@ impl CayenneTableProvider {
             return Ok(self.wrap_scan_plan_with_cayenne_metadata(
                 plan,
                 scan_guard,
+                read_deadline,
                 maintained_aggregate_epoch,
                 lookup_index_explain,
             ));
@@ -49890,6 +49906,7 @@ impl CayenneTableProvider {
         Ok(self.wrap_scan_plan_with_cayenne_metadata(
             plan,
             scan_guard,
+            read_deadline,
             maintained_aggregate_epoch,
             lookup_index_explain,
         ))
@@ -49957,15 +49974,14 @@ impl TableProvider for CayenneTableProvider {
         // retention counted from the latest head read that found the view's
         // files current. The writer's own scans are not limited: its views
         // are reused until a write replaces them, and its sweep is its own.
-        if self.serves_from_writer() {
-            scan_view
-                .raw
-                .scan_guard
-                .limit_reads(crate::provider::scan::ReadDeadline::new(
-                    crate::metastore_layout::data_file_retention(),
-                    Arc::from(self.table_metadata.table_name.as_str()),
-                ));
-        }
+        // Decided for this scan alone: the view may be cached across a change
+        // of role, and a scan planned earlier keeps the deadline it got.
+        let read_deadline = self.serves_from_writer().then(|| {
+            crate::provider::scan::ReadDeadline::new(
+                crate::metastore_layout::data_file_retention(),
+                Arc::from(self.table_metadata.table_name.as_str()),
+            )
+        });
         let captured_schema = Arc::clone(&scan_view.raw.read_schema);
         #[cfg(test)]
         {
@@ -49981,7 +49997,7 @@ impl TableProvider for CayenneTableProvider {
                 filters,
                 limit,
                 scan_view,
-                TombstonePushdown::Apply,
+                ViewScanFor::Query { read_deadline },
             )
             .await?;
         if captured_schema.as_ref() == planned_schema.as_ref() {
