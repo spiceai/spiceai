@@ -2382,10 +2382,18 @@ cmd_verify() {
   local revision sha start elapsed check_status=0 user
   revision=$(current_revision true)
   sha=$(revision_sha "$revision") || fail "could not resolve ${revision}"
-  # Written before the checks start, so a run that dies without reaching a
-  # verdict leaves `incomplete` behind rather than no file, or a file from an
-  # earlier run at the same path.
-  [[ -z "$verdict_file" ]] || write_verdict "$verdict_file" "$sha" incomplete 0 "" ""
+  if [[ -n "$verdict_file" ]]; then
+    # Written before the checks start, so a run that dies without reaching a
+    # verdict leaves `incomplete` behind, never a file from an earlier run. A
+    # verdict this run cannot record must not run checks at all: an earlier
+    # success left at the path would be attested in its place.
+    write_verdict "$verdict_file" "$sha" incomplete 0 "" "" \
+      || fail "could not write the verdict file ${verdict_file} — no checks run"
+    # The checks run somewhere else on someone's behalf (scripts/signoff-amber),
+    # so watch their output as a remote run does: a full disk or an unreachable
+    # cache is then reported as the machine's fault, not the branch's.
+    SIGNOFF_DISK_WATCH=1
+  fi
   # Who the failure description names. SIGNOFF_ACTOR lets a caller that runs
   # verify on someone's behalf (scripts/signoff-amber) attribute it to them.
   user="${SIGNOFF_ACTOR:-$(local_user_name || true)}"
@@ -2403,20 +2411,26 @@ cmd_verify() {
       # An empty status description is describe_check_failure's way of saying
       # the checks reached no verdict (a signal), so that stays `incomplete`.
       if [[ -n "$SIGNOFF_FAILURE_STATUS_DESC" ]]; then
-        write_verdict "$verdict_file" "$sha" failure "$elapsed" "$SIGNOFF_FAILURE_STATUS_DESC" "$SIGNOFF_FAILURE_MESSAGE"
+        write_verdict "$verdict_file" "$sha" failure "$elapsed" "$SIGNOFF_FAILURE_STATUS_DESC" "$SIGNOFF_FAILURE_MESSAGE" \
+          || fail "${SIGNOFF_FAILURE_MESSAGE}, and the verdict could not be recorded in ${verdict_file}"
       else
-        write_verdict "$verdict_file" "$sha" incomplete "$elapsed" "" "$SIGNOFF_FAILURE_MESSAGE"
+        write_verdict "$verdict_file" "$sha" incomplete "$elapsed" "" "$SIGNOFF_FAILURE_MESSAGE" \
+          || fail "${SIGNOFF_FAILURE_MESSAGE}, and the verdict could not be recorded in ${verdict_file}"
       fi
     fi
     fail "${SIGNOFF_FAILURE_MESSAGE} (no status posted)"
   fi
-  [[ -z "$verdict_file" ]] || write_verdict "$verdict_file" "$sha" success "$elapsed" "$SIGNOFF_CHECK_SUMMARY" ""
+  [[ -z "$verdict_file" ]] || write_verdict "$verdict_file" "$sha" success "$elapsed" "$SIGNOFF_CHECK_SUMMARY" "" \
+    || fail "the checks passed, but the verdict could not be recorded in ${verdict_file} — nothing to attest"
   echo "${OK} Verified ${sha:0:12} — ${SIGNOFF_CHECK_SUMMARY} in ${elapsed}s (no status posted)"
 }
 
 # The verdict of a `verify` run, for `attest` to post from another machine.
 # One `key=value` per line; values are single-line by construction (newlines are
 # replaced), and the file is replaced atomically so a reader never sees half.
+# Returns non-zero when the verdict could not be recorded. Then whatever was at
+# the path has been emptied where possible, so no earlier verdict stands in
+# for this one: `attest` refuses a file with no sha.
 #   sha=<40 hex>  verdict=success|failure|incomplete  elapsed=<seconds>
 #   description=<success: the check summary; failure: the status description>
 #   message=<the failure message, for the terminal>
@@ -2429,8 +2443,12 @@ write_verdict() {
     printf 'elapsed=%s\n' "$elapsed"
     printf 'description=%s\n' "${description//$'\n'/ }"
     printf 'message=%s\n' "${message//$'\n'/ }"
-  } >"$tmp" && mv -f "$tmp" "$file" \
-    || info "warning: could not write the verdict file ${file}"
+  } >"$tmp" 2>/dev/null && mv -f "$tmp" "$file" 2>/dev/null && return 0
+  rm -f "$tmp" 2>/dev/null
+  # The directory may refuse a new file but still let an old one be emptied.
+  [[ ! -e "$file" ]] || : >"$file" 2>/dev/null || rm -f "$file" 2>/dev/null || true
+  info "warning: could not write the verdict file ${file}"
+  return 1
 }
 
 # Read one key from a verdict file. Fails when the key is absent.

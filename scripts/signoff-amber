@@ -115,9 +115,10 @@ box_sh() {
 }
 
 # The box to run in: SIGNOFF_AMBER_BOX, else the one labeled BOX_LABEL, else a
-# new one. Prints its ID.
+# new one. Prints its ID. With `lookup`, never creates one: prints nothing when
+# there is no box yet.
 find_box() {
-  local answer box
+  local mode="${1:-}" answer box
   if [[ -n "${SIGNOFF_AMBER_BOX:-}" ]]; then
     answer=$(amber_json box get "$SIGNOFF_AMBER_BOX") || true
     [[ "$(jq -r '.ok' <<<"$answer")" == "true" ]] \
@@ -146,6 +147,7 @@ find_box() {
     [[ -n "$template" ]] \
       || fail "no claude-code-build-* template on this Amber service — set SIGNOFF_AMBER_TEMPLATE (list them with: ${AMBER_CLI} template ls)"
   fi
+  [[ "$mode" != "lookup" ]] || return 0
   info "No box labeled ${BOX_LABEL} yet — creating one from template ${template}…"
   answer=$(amber_json box create --template "$template" --name "$BOX_NAME" --label "$BOX_LABEL" \
     --network public --idempotency-key "spiceai-signoff-box-$(id -un)") || true
@@ -170,7 +172,9 @@ id="$1" url="$2" branch="$3" sha="$4" skip="$5"
 state="$HOME/.spiceai-signoff"
 run_dir="$state/runs/$id"
 checkout="$HOME/spiceai-signoff"
-mkdir -p "$run_dir"
+mkdir -p "$state/runs"
+# Exclusive: two launches must never share a run's pid, log, verdict or exit.
+mkdir "$run_dir" || { echo "✗ run directory ${run_dir} already exists — not starting"; exit 1; }
 echo $$ >"$run_dir/pid"
 
 # Download Debian packages as this user and unpack them under DEST, without
@@ -199,6 +203,16 @@ run() {
   for tool in git flock make cargo python3 curl tar getent apt-get dpkg; do
     command -v "$tool" >/dev/null || { echo "✗ the box has no ${tool}"; return 1; }
   done
+
+  # A full gate needs ~84 GiB on this filesystem (OS, toolchain, caches and a
+  # 72 GiB target/ measured on a 126 GiB box); a smaller disk fails hours in,
+  # in the last step. Refuse it now, with no verdict.
+  local disk_gib min_gib="${SIGNOFF_AMBER_MIN_DISK_GIB:-100}"
+  disk_gib=$(( $(df -Pk "$HOME" | awk 'NR==2 {print $2}') / 1048576 ))
+  if (( disk_gib < min_gib )); then
+    echo "✗ the box's disk is ${disk_gib} GiB; a full sign-off needs ${min_gib} GiB or more — use a larger box (SIGNOFF_AMBER_TEMPLATE / SIGNOFF_AMBER_BOX) or make signoff-remote"
+    return 1
+  fi
 
   # The lease: one run at a time in the shared checkout. flock holds it on fd 9
   # for as long as this process tree lives, so a run that dies or is stopped
@@ -312,8 +326,12 @@ run() {
     args+=(--verdict-file "$run_dir/verdict")
   fi
   local start=$SECONDS rc
-  # Without fd 9: a daemon the build leaves behind must not keep the lease.
-  "${wrap[@]}" scripts/signoff "${args[@]}" 9>&-
+  # The checks inherit fd 9, so the lease stays held for as long as anything
+  # that can touch the checkout is alive: if this shell dies, a second run must
+  # still not check out over a build that is running. A process left behind
+  # holding it shows as the holder in `status`; `scripts/signoff-amber stop`
+  # ends the run and everything it started.
+  "${wrap[@]}" scripts/signoff "${args[@]}"
   rc=$?
   if (( ! has_verdict_file )); then
     # A branch based before `verify --verdict-file` existed: take the verdict
@@ -367,7 +385,7 @@ meta() { # meta ID KEY
 # record directory. Outside a worktree, or with none from it, the newest run
 # on this machine.
 last_id() {
-  local root found
+  local purpose="${1:-}" root found
   root=$(git rev-parse --show-toplevel 2>/dev/null || true)
   if [[ -n "$root" ]]; then
     # Run ids start with a UTC timestamp, so the last path in sort order is
@@ -382,8 +400,21 @@ last_id() {
     fi
   fi
   [[ -f "${STATE_DIR}/last" ]] || fail "no sign-off run recorded on this machine yet"
-  [[ -z "$root" ]] || info "note: no run started from ${root}; using the last run on this machine"
+  if [[ -n "$root" && "$purpose" == "act" ]]; then
+    # attach posts a verdict and stop ends a run: never on another worktree's
+    # run by default. Name it, and let the caller pass the id.
+    fail "no run started from ${root} — the last run on this machine is $(cat "${STATE_DIR}/last"); pass its id to act on it"
+  fi
   cat "${STATE_DIR}/last"
+}
+
+# A worktree's newest run can be for a branch it no longer has checked out.
+warn_other_branch() {
+  local branch here
+  branch=$(meta "$1" branch 2>/dev/null || true)
+  here=$(git rev-parse --abbrev-ref HEAD 2>/dev/null || true)
+  [[ -z "$branch" || -z "$here" || "$branch" == "$here" ]] \
+    || info "note: run $1 is for ${branch}; this worktree is now on ${here}"
 }
 
 # --- following a run ---------------------------------------------------------
@@ -437,6 +468,7 @@ follow() {
             wait "$t"' _ "$((offset + 1))" "$pid" "${run_dir}/log" "$KEEPALIVE_SECONDS" \
           >>"$local_log" 2>>"$stream_err" &
         cli=$!
+        FOLLOW_CLI=$cli
         # Watchdog: a live stream brings log bytes or a keepalive at least
         # every KEEPALIVE_SECONDS. The service can drop a stream without the
         # client noticing (half-open), so when neither has moved for three
@@ -457,6 +489,7 @@ follow() {
           fi
         done
         wait "$cli" 2>/dev/null || true
+        FOLLOW_CLI=""
         if (( $(wc -c <"$local_log" | tr -d ' ') > offset )); then
           attempt=0
         else
@@ -496,10 +529,10 @@ attest() {
 
 cmd_run() {
   # The targeted pre-lint and unit tests are off by default, as on the Remote
-  # Sign-off workflow: they exist to fail fast while someone watches, and a
-  # detached run has no one watching. In a shared box they also cost disk,
-  # since each builds the changed crates under their own feature set.
-  # --targeted turns them back on.
+  # Sign-off workflow. The full gate checks everything they check; they only
+  # surface a failure in the changed crates sooner, at the price of building
+  # those crates a second time under their own feature set, which in a shared
+  # box also costs disk (+0.8 GiB measured). --targeted turns them back on.
   local skip=skip detach=0
   export SIGNOFF_AMBER_NO_WAIT=""
   while [[ $# -gt 0 ]]; do
@@ -530,7 +563,10 @@ cmd_run() {
     || fail "${REMOTE}/${branch} is ${remote_sha:0:12} but HEAD is ${sha:0:12} — push (or pull) first; the box checks out what is pushed"
   [[ -z "$(git status --porcelain)" ]] \
     || info "note: uncommitted changes are not signed off — the box checks out ${sha:0:12} as pushed"
-  url=$(git remote get-url "$REMOTE")
+  # As configured, not as this machine rewrites it (insteadOf): the box has
+  # none of this machine's Git configuration.
+  url=$(git config --get "remote.${REMOTE}.url" || true)
+  [[ -n "$url" ]] || fail "remote ${REMOTE} has no URL"
   # The box has no GitHub credentials, so it clones over anonymous HTTPS.
   case "$url" in
     git@github.com:*) url="https://github.com/${url#git@github.com:}" ;;
@@ -544,9 +580,12 @@ cmd_run() {
   local box home id rec runner answer amber_run
   box=$(find_box)
   home=$(box_sh "$box" 'printf %s "$HOME"')
-  id="$(date -u +%Y%m%dT%H%M%SZ)-${sha:0:12}"
+  # The random part keeps two launches in the same second, for the same
+  # commit, from sharing a record here or a run directory in the box.
+  id="$(date -u +%Y%m%dT%H%M%SZ)-${sha:0:12}-$(od -An -N3 -tx1 /dev/urandom | tr -d ' \n')"
   rec=$(record_dir "$id")
-  mkdir -p "$rec"
+  mkdir -p "${STATE_DIR}/runs"
+  mkdir "$rec" || fail "run record ${rec} already exists — not starting a second run under the same id"
   # The attestation is posted by this checkout's scripts/signoff as it was at
   # launch (it has `attest`; the commit under test may predate it), so a branch
   # switch here during the run changes nothing.
@@ -586,7 +625,7 @@ cmd_run() {
 
 cmd_attach() {
   local id="${1:-}"
-  [[ -n "$id" ]] || id=$(last_id)
+  [[ -n "$id" ]] || { id=$(last_id act) && warn_other_branch "$id"; }
   [[ -f "$(record_dir "$id")/meta" ]] || fail "no run ${id} recorded on this machine"
   command -v jq >/dev/null || fail "jq not found — install it (brew install jq)"
   load_door
@@ -596,10 +635,12 @@ cmd_attach() {
   touch "$log"
   tail -n 20 -f "$log" &
   display=$!
-  trap 'kill "$display" 2>/dev/null; echo; info "Stopped following. The run continues: scripts/signoff-amber attach '"$id"'"; exit 130' INT
+  # Ctrl-C, a closed terminal or a kill ends this machine's stream client and
+  # display, never the run.
+  trap 'kill "$display" ${FOLLOW_CLI:-} 2>/dev/null; wait 2>/dev/null; echo; info "Stopped following. The run continues: scripts/signoff-amber attach '"$id"'"; exit 130' INT TERM HUP
   local rc=0
   follow "$id" || rc=$?
-  trap - INT
+  trap - INT TERM HUP
   sleep 1
   kill "$display" 2>/dev/null || true
   # Only a run that finished (wrote its exit file) has a verdict to post. A
@@ -614,7 +655,7 @@ cmd_attach() {
 
 cmd_stop() {
   local id="${1:-}"
-  [[ -n "$id" ]] || id=$(last_id)
+  [[ -n "$id" ]] || { id=$(last_id act) && warn_other_branch "$id"; }
   [[ -f "$(record_dir "$id")/meta" ]] || fail "no run ${id} recorded on this machine"
   load_door
   amber_human box stop "$(meta "$id" box)" "$(meta "$id" amber_run)"
@@ -625,13 +666,19 @@ cmd_status() {
   command -v jq >/dev/null || fail "jq not found — install it (brew install jq)"
   load_door
   local box
-  box=$(find_box)
+  box=$(find_box lookup)
+  if [[ -z "$box" ]]; then
+    echo "Box: none yet (the first sign-off creates it)"
+    return 0
+  fi
   echo "Box: ${box}"
   amber_json box get "$box" | jq -r '.data | "  \(.state), \(.template), \(.vcpus) vCPU, \(.memory_mib) MiB"'
   echo "Lease: $(box_sh "$box" 'f="$HOME/.spiceai-signoff"; if [ -f "$f/lease" ] && ! flock -n "$f/lease" true; then cat "$f/lease.holder"; else echo free; fi')"
   if [[ -f "${STATE_DIR}/last" ]]; then
-    local id; id=$(last_id)
-    echo "Last run: ${id} ($(meta "$id" branch) @ $(meta "$id" sha | cut -c1-12), started $(meta "$id" started))"
+    local id where="this machine"
+    id=$(last_id)
+    [[ "$(meta "$id" repo_root 2>/dev/null)" != "$(git rev-parse --show-toplevel 2>/dev/null)" ]] || where="this worktree"
+    echo "Last run from ${where}: ${id} ($(meta "$id" branch) @ $(meta "$id" sha | cut -c1-12), started $(meta "$id" started))"
   fi
 }
 

@@ -302,6 +302,68 @@ inherits = "dev"
         self.assertIn("lint+test passed", result.stdout)
         self.assertFalse((self.root / "status").exists())
 
+    def verdict(self, path):
+        return dict(line.split("=", 1) for line in (self.root / path).read_text().splitlines())
+
+    def test_verdict_file_records_the_full_sha_and_summary(self):
+        self.write("crates/probe/src/lib.rs", "#[test] fn right_rows() { assert_eq!(1, 1); }\n")
+        self.commit()
+        result = self.signoff(command="cmd_verify", args=("--verdict-file", str(self.root / "verdict")))
+        self.assertEqual(result.returncode, 0, result.stdout)
+        verdict = self.verdict("verdict")
+        self.assertEqual(verdict["sha"], self.run_ok("git", "rev-parse", "HEAD"))
+        self.assertEqual(verdict["verdict"], "success")
+        self.assertEqual(verdict["description"], "lint+test passed")
+
+    def test_verdict_file_names_a_skipped_rust_gate(self):
+        self.write("docs/example.md", "Documentation only.\n")
+        self.commit()
+        result = self.signoff(command="cmd_verify", args=("--verdict-file", str(self.root / "verdict")))
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(self.verdict("verdict")["verdict"], "success")
+        self.assertEqual(self.verdict("verdict")["description"], "no Rust changes (lint/test skipped)")
+
+    def test_verdict_file_records_a_classified_failure(self):
+        self.write("crates/probe/src/lib.rs", "#[test] fn wrong_rows() { assert_eq!(2, 1); }\n")
+        self.commit()
+        result = self.signoff(command="cmd_verify", args=("--verdict-file", str(self.root / "verdict")))
+        self.assertEqual(result.returncode, 1, result.stdout)
+        verdict = self.verdict("verdict")
+        self.assertEqual(verdict["verdict"], "failure")
+        self.assertRegex(verdict["description"], r"^Sign-off checks failed after \d+s \(triggered by audit\)$")
+
+    def test_verdict_file_classifies_a_full_disk_as_infrastructure(self):
+        # A build that dies on ENOSPC is the box's problem, not the branch's, and
+        # must say so even when the disk has room again by the time it is read.
+        self.write("Makefile", (self.root / "Makefile").read_text().replace(
+            "nextest:\n\t./target/probe\n",
+            "nextest:\n\t@echo 'error: No space left on device (os error 28)' >&2; exit 101\n"))
+        self.write("crates/probe/src/lib.rs", "#[test] fn right_rows() { assert_eq!(1, 1); }\n")
+        self.commit()
+        result = self.signoff(command="cmd_verify", args=("--verdict-file", str(self.root / "verdict")))
+        self.assertEqual(result.returncode, 1, result.stdout)
+        verdict = self.verdict("verdict")
+        self.assertEqual(verdict["verdict"], "failure")
+        self.assertTrue(verdict["description"].startswith("Runner out of disk after"), verdict)
+
+    @unittest.skipIf(os.geteuid() == 0, "root ignores directory permissions")
+    def test_unwritable_verdict_file_stops_before_the_checks(self):
+        # An earlier success at the same path must not survive a run that cannot
+        # record its own verdict: that success would be attested for this run.
+        self.write("crates/probe/src/lib.rs", "#[test] fn wrong_rows() { assert_eq!(2, 1); }\n")
+        self.commit()
+        out = self.root / "out"
+        out.mkdir()
+        (out / "verdict").write_text("sha=%s\nverdict=success\nelapsed=1\ndescription=old\nmessage=\n"
+                                     % self.run_ok("git", "rev-parse", "HEAD"))
+        out.chmod(0o500)
+        self.addCleanup(out.chmod, 0o700)
+        result = self.signoff(command="cmd_verify", args=("--verdict-file", str(out / "verdict")))
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("could not write the verdict file", result.stdout)
+        self.assertFalse((self.root / "target").exists(), "checks ran without a recordable verdict")
+        self.assertNotIn("verdict=success", (out / "verdict").read_text())
+
     def test_note_replaces_the_unverified_suffix(self):
         result = self.signoff(args=("-f", "--no-verify", "--note", "verified in batch abc"))
         self.assertEqual(result.returncode, 0, result.stdout)
