@@ -537,6 +537,7 @@ checks in an Amber box and attest from your machine:
 ```bash
 make signoff-amber                      # the pushed HEAD; follows the run, then attests
 scripts/signoff-amber --detach          # start it and return
+scripts/signoff-amber --targeted        # also run the targeted pre-lint and unit tests
 scripts/signoff-amber attach            # follow the last run again, then attest
 scripts/signoff-amber status            # the box, who holds its lease, your last run
 scripts/signoff-amber stop              # stop the last run; posts nothing
@@ -553,16 +554,21 @@ How it works:
    box per directory and copies the folder up, so it is never used.) Set
    `SIGNOFF_AMBER_BOX=<id>` to use a box you already have, for example when your
    account is at its box limit.
-2. **One warm checkout.** Every run checks out the pushed SHA in
+2. **Full gate only, by default.** As on the Remote Sign-off workflow, the
+   targeted pre-lint and unit tests (steps 1–2 above) are off: they exist to
+   fail fast while someone watches, and in a shared box each one builds the
+   changed crates under their own feature set, which costs disk. `--targeted`
+   turns them back on.
+3. **One warm checkout.** Every run checks out the pushed SHA in
    `~/spiceai-signoff` in the box, keeping `target/` between runs.
-3. **A lease.** A run takes an exclusive `flock` in the box before it touches the
+4. **A lease.** A run takes an exclusive `flock` in the box before it touches the
    checkout, and holds it until its process tree exits. A second run waits for it
    (`--no-wait` refuses instead), and a run that dies or is stopped releases it
    with no cleanup.
-4. **Detached.** The run is started with `amber box exec --detach`, so it does not
+5. **Detached.** The run is started with `amber box exec --detach`, so it does not
    depend on your terminal or the connection. The script follows the run's log
    file and, if the stream drops, reconnects from the byte it reached.
-5. **Attested here.** The box runs `scripts/signoff verify --verdict-file`, and
+6. **Attested here.** The box runs `scripts/signoff verify --verdict-file`, and
    your machine posts that verdict with `scripts/signoff attest … --via amber`,
    using your `gh` login. The box holds no GitHub credentials: it clones the
    public repository anonymously. A failed verdict posts `failure` and refreshes

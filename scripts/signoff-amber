@@ -26,7 +26,7 @@
 # status is posted here, by you, naming where the checks ran.
 #
 # Usage:
-#   scripts/signoff-amber [--skip-targeted] [--no-wait] [--detach]
+#   scripts/signoff-amber [--targeted] [--no-wait] [--detach]
 #                                   Sign off on HEAD (or: make signoff-amber)
 #   scripts/signoff-amber attach [ID]
 #                                   Follow a run (default: the last one), then attest
@@ -160,7 +160,7 @@ find_box() {
 # --- the run in the box ------------------------------------------------------
 
 # The script the box runs. Arguments: run id, clone URL, branch, SHA, and
-# "skip" or "" for --skip-targeted. Writes, under ~/.spiceai-signoff/runs/<id>:
+# "skip" (the default) or "" for --targeted. Writes, under ~/.spiceai-signoff/runs/<id>:
 # pid (first), log, verdict, exit (last).
 runner_script() {
   cat <<'RUNNER'
@@ -495,11 +495,16 @@ attest() {
 # --- commands ----------------------------------------------------------------
 
 cmd_run() {
-  local skip="" detach=0
+  # The targeted pre-lint and unit tests are off by default, as on the Remote
+  # Sign-off workflow: they exist to fail fast while someone watches, and a
+  # detached run has no one watching. In a shared box they also cost disk,
+  # since each builds the changed crates under their own feature set.
+  # --targeted turns them back on.
+  local skip=skip detach=0
   export SIGNOFF_AMBER_NO_WAIT=""
   while [[ $# -gt 0 ]]; do
     case "$1" in
-      --skip-targeted) skip=skip; shift ;;
+      --targeted) skip=""; shift ;;
       --no-wait) SIGNOFF_AMBER_NO_WAIT=1; shift ;;
       --detach) detach=1; shift ;;
       -h|--help) sed -n '2,49p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
