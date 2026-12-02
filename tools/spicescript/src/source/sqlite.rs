@@ -91,7 +91,7 @@ impl Source for Sqlite {
         None
     }
 
-    async fn create_namespace(&self, namespace: &str) -> Result<Namespace> {
+    async fn create_namespace(&self, namespace: &str, _shared: &str) -> Result<Namespace> {
         self.run(namespace, "PRAGMA user_version = 0;", false)
             .await?;
         let path = self.path(namespace);

@@ -89,7 +89,7 @@ impl Source for Postgres {
         Some(&self.container)
     }
 
-    async fn create_namespace(&self, namespace: &str) -> Result<super::Namespace> {
+    async fn create_namespace(&self, namespace: &str, _shared: &str) -> Result<super::Namespace> {
         self.psql(
             "postgres",
             &["-c", &format!("CREATE DATABASE \"{namespace}\"")],

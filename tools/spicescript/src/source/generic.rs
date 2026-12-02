@@ -108,7 +108,7 @@ impl Source for Generic {
         Some(&self.container)
     }
 
-    async fn create_namespace(&self, _namespace: &str) -> Result<super::Namespace> {
+    async fn create_namespace(&self, _namespace: &str, _shared: &str) -> Result<super::Namespace> {
         let mut extra = serde_json::Map::new();
         extra.insert("host".into(), json!("127.0.0.1"));
         extra.insert("host_from_container".into(), json!("host.docker.internal"));

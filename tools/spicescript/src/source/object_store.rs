@@ -23,9 +23,11 @@ limitations under the License.
 //! `${sources.<name>.params}` holds the `s3_*` parameters an `s3://` dataset
 //! needs; `${sources.<name>.bucket}`, `.endpoint`, `.key` and `.secret` serve
 //! other uses, such as a Cayenne datalake tier or a state location.
-//! `${sources.<name>.shared_bucket}` is one bucket every instance of the run
-//! sees, for state that instances share, such as one `runtime.state.location`
-//! for two replicas.
+//! `${sources.<name>.shared_bucket}` is one bucket every instance of a
+//! `--spiced` target sees, for state that instances share, such as one
+//! `runtime.state.location` for two replicas. It is the bucket of the target's
+//! shared namespace, so no instance's own bucket has its name (those begin
+//! with the instance's index), and each target's instances share their own.
 //!
 //! With `latency:`, a proxy sharing the store's network namespace delays the
 //! store's responses, and `.endpoint` and `.params` reach the store through
@@ -529,10 +531,6 @@ fn envoy_config() -> serde_json::Value {
     })
 }
 
-/// The bucket shared by every instance; no namespace bucket has this name,
-/// since those begin with the instance's index.
-const SHARED_BUCKET: &str = "shared";
-
 /// Bucket names allow lowercase letters, digits, dots and hyphens.
 fn bucket(namespace: &str) -> String {
     namespace.replace('_', "-").to_lowercase()
@@ -561,7 +559,8 @@ impl Source for ObjectStore {
         store_removed
     }
 
-    async fn create_namespace(&self, namespace: &str) -> Result<super::Namespace> {
+    async fn create_namespace(&self, namespace: &str, shared: &str) -> Result<super::Namespace> {
+        let shared_bucket = bucket(shared);
         let bucket = bucket(namespace);
         // The server can answer its health check a moment before it takes
         // requests; retry the first one briefly.
@@ -584,18 +583,18 @@ impl Source for ObjectStore {
         }
         // Every instance creates the shared bucket; the first one wins.
         if self
-            .aws(&["s3api", "create-bucket", "--bucket", SHARED_BUCKET])
+            .aws(&["s3api", "create-bucket", "--bucket", &shared_bucket])
             .await
             .is_err()
         {
-            self.aws(&["s3api", "head-bucket", "--bucket", SHARED_BUCKET])
+            self.aws(&["s3api", "head-bucket", "--bucket", &shared_bucket])
                 .await
-                .with_context(|| format!("Failed to create bucket '{SHARED_BUCKET}'"))?;
+                .with_context(|| format!("Failed to create bucket '{shared_bucket}'"))?;
         }
         let endpoint = self.spiced_endpoint()?;
         let mut extra = serde_json::Map::new();
         extra.insert("bucket".into(), json!(bucket));
-        extra.insert("shared_bucket".into(), json!(SHARED_BUCKET));
+        extra.insert("shared_bucket".into(), json!(shared_bucket));
         extra.insert("endpoint".into(), json!(endpoint));
         extra.insert("key".into(), json!(USER));
         extra.insert("secret".into(), json!(self.secret));

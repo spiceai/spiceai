@@ -1236,9 +1236,12 @@ async fn create_instances(
     let mut instances = Vec::new();
     // The `--spiced` target of each instance, in `instances` order.
     let mut instance_targets: Vec<String> = Vec::new();
-    // A shared source's namespace, created by the first instance.
-    let mut shared_namespaces: BTreeMap<String, crate::source::Namespace> = BTreeMap::new();
+    // A shared source's namespace, created by the first instance of each
+    // target, keyed by the target's shared namespace and the source's name.
+    let mut shared_namespaces: BTreeMap<(String, String), crate::source::Namespace> =
+        BTreeMap::new();
     for target in &options.targets {
+        let shared_namespace = shared_namespace(&target.name, options.targets.len());
         for (variant_name, variant) in variants {
             if !when_matches(&variant.when, combo) {
                 continue;
@@ -1255,16 +1258,17 @@ async fn create_instances(
             for (name, src) in &sources.by_name {
                 let shared = sources.shared.contains(name);
                 let namespace = if shared {
-                    "shared".to_string()
+                    shared_namespace.clone()
                 } else {
                     format!("i{index}_{}", sanitize(variant_name))
                 };
-                let created = match shared_namespaces.get(name) {
+                let key = (shared_namespace.clone(), name.clone());
+                let created = match shared_namespaces.get(&key) {
                     Some(created) if shared => created.clone(),
                     _ => {
-                        let created = src.create_namespace(&namespace).await?;
+                        let created = src.create_namespace(&namespace, &shared_namespace).await?;
                         if shared {
-                            shared_namespaces.insert(name.clone(), created.clone());
+                            shared_namespaces.insert(key, created.clone());
                         }
                         created
                     }
@@ -2181,6 +2185,19 @@ async fn compare_instances(
     Ok(())
 }
 
+/// The namespace the instances of `target` share, out of `targets` targets:
+/// a `shared: true` source's, and an object store's shared bucket. Each target
+/// gets its own when several run, so their instances never contend for one
+/// database, directory or state location: each target's instances form a
+/// group of their own, as when it runs alone.
+fn shared_namespace(target: &str, targets: usize) -> String {
+    if targets > 1 {
+        format!("{}_{}", crate::source::SHARED_NAMESPACE, sanitize(target))
+    } else {
+        crate::source::SHARED_NAMESPACE.to_string()
+    }
+}
+
 fn sanitize(s: &str) -> String {
     s.chars()
         .map(|c| {
@@ -2198,6 +2215,20 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    /// One target's instances share the namespace `shared`, as before targets
+    /// could be compared; with several targets, each target's instances share
+    /// one of their own, so two targets' replica pairs never contend for one
+    /// database, directory or state location.
+    #[test]
+    fn each_target_shares_a_namespace_of_its_own() {
+        assert_eq!(shared_namespace("dev", 1), "shared");
+        assert_eq!(shared_namespace("release", 2), "shared_release");
+        assert_eq!(shared_namespace("dev", 2), "shared_dev");
+        assert_ne!(shared_namespace("release", 2), shared_namespace("dev", 2));
+        // A target name becomes a valid database name and bucket name.
+        assert_eq!(shared_namespace("v1.2-rc", 2), "shared_v1_2_rc");
+    }
 
     /// An executor gives back its share of the combination's reservation the
     /// first time it starts, and only then: a restart (after `kill-executor`)

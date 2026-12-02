@@ -358,3 +358,68 @@ async fn a_writer_scan_of_a_view_limited_during_a_lapse_is_not_limited() {
         "a scan planned during the lapse, past its deadline",
     );
 }
+
+/// A writer whose gate lapses before a renewal may already have been taken
+/// over: another instance takes the lease and commits a delete. The lapsed writer's
+/// next query confirms the head against the location rather than its own
+/// state, so it answers with the new writer's commit, never its own older
+/// revision as if it were current.
+#[tokio::test]
+async fn a_lapsed_writer_taken_over_serves_the_new_writers_commit() {
+    let (bucket, data_url, lapsed, table) = writer().await;
+    assert_eq!(
+        run(&lapsed, &plan_scan(&lapsed).await)
+            .await
+            .expect("the writer reads its own rows"),
+        ROWS
+    );
+
+    // The gate's deadline passes before a renewal extends it.
+    table.table_writes.hold_until_boot_ns(0);
+    assert!(
+        table.serves_from_writer(),
+        "precondition: with its gate lapsed, the table serves from the head"
+    );
+    // A query during the lapse confirms the head while no other instance
+    // has taken over yet.
+    assert_eq!(
+        run(&lapsed, &plan_scan(&lapsed).await)
+            .await
+            .expect("the lapsed writer reads its rows before a takeover"),
+        ROWS
+    );
+
+    // Another instance takes the dataset over and commits more rows.
+    let next = SessionContext::new();
+    let next_catalog = open_catalog(&bucket, Access::Writer).await;
+    let next_table = Arc::new(
+        builder(&bucket, &data_url, next_catalog, &next)
+            .open(TABLE)
+            .await
+            .expect("open the new writer's table"),
+    );
+    next.register_table(TABLE, Arc::clone(&next_table) as Arc<dyn TableProvider>)
+        .expect("register the new writer's table");
+    next.sql(&format!("DELETE FROM {TABLE} WHERE id <= {}", ROWS / 2))
+        .await
+        .expect("plan the new writer's delete")
+        .collect()
+        .await
+        .expect("the new writer's delete");
+    next_table.quiesce().await;
+    assert_eq!(
+        run(&next, &plan_scan(&next).await)
+            .await
+            .expect("the new writer reads its commit"),
+        ROWS / 2,
+        "precondition: the new writer committed the delete"
+    );
+
+    let read = async { run(&lapsed, &plan_scan(&lapsed).await).await };
+    assert_eq!(
+        read.await
+            .expect("the lapsed writer reads the location's current state"),
+        ROWS / 2,
+        "the lapsed writer served its own older revision as current after a takeover"
+    );
+}

@@ -1564,17 +1564,18 @@ impl Inner {
     /// On a replica, apply the commits the writer made since this log last
     /// read its head: one conditional GET when nothing changed. Returns the
     /// log's revision afterwards, and when the writer built the oldest record
-    /// after revision `served` to commit it. The writer's own state is always
-    /// current.
+    /// after revision `served` to commit it. The writer's own state is current
+    /// while its data-write gate is open; once the gate has closed, see
+    /// [`Self::confirm_writer_current`].
     pub(super) async fn follow(
         &mut self,
         served: u64,
     ) -> CatalogResult<crate::catalog::FollowedCommits> {
+        if matches!(self.head, Head::Writer(_)) {
+            return self.confirm_writer_current(served).await;
+        }
         let Head::Replica(reader) = &mut self.head else {
-            return Ok(crate::catalog::FollowedCommits {
-                revision: self.revision,
-                oldest_unserved_ms: None,
-            });
+            return Ok(self.followed(served));
         };
         let poll = if self.reread {
             Poll::Reopen
@@ -1607,6 +1608,35 @@ impl Inner {
                 self.reread_as_replica().await?;
                 self.reread = false;
             }
+        }
+        Ok(self.followed(served))
+    }
+
+    /// A writer's state is current while its data-write gate is open: no other
+    /// instance takes the log over before the gate closes, a margin ahead of
+    /// the lease. Once it has closed (the lease lapsed before a renewal, or was
+    /// handed back) another instance may have taken over and committed, so the
+    /// writer reads the shared head: unchanged, its state is still current;
+    /// changed, it reads what committed and serves it as a replica until it
+    /// holds the lease again. A head it cannot read fails the query rather
+    /// than answer from a state it could not confirm.
+    async fn confirm_writer_current(
+        &mut self,
+        served: u64,
+    ) -> CatalogResult<crate::catalog::FollowedCommits> {
+        let Head::Writer(writer) = &self.head else {
+            return Ok(self.followed(served));
+        };
+        if self.data_writes.allows() {
+            return Ok(self.followed(served));
+        }
+        let Some(head) = writer.changed_head().await.map_err(super::read_failure)? else {
+            return Ok(self.followed(served));
+        };
+        let taken_over = head.lease > writer.state().head.lease;
+        self.reload_committed().await?;
+        if taken_over {
+            tracing::info!("{}", super::handed_over_message(&self.dataset, None));
         }
         Ok(self.followed(served))
     }

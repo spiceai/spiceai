@@ -188,8 +188,8 @@ impl Source for Document {
         self.inner.container()
     }
 
-    async fn create_namespace(&self, namespace: &str) -> Result<Namespace> {
-        let mut ns = self.inner.create_namespace(namespace).await?;
+    async fn create_namespace(&self, namespace: &str, shared: &str) -> Result<Namespace> {
+        let mut ns = self.inner.create_namespace(namespace, shared).await?;
         let port = |p: u16| self.container_ref()?.host_port(p);
         ns.params = match self.kind.as_str() {
             "kafka" => {

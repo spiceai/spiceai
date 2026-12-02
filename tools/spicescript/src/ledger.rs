@@ -477,6 +477,12 @@ fn normalized(message: &str) -> String {
     const DETAIL: &[&str] = &[" --- ", " with top memory consumers"];
     static RULES: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
         [
+            // A UUID first: its tail (`abcd-7000-8000-123456789012`) has the
+            // shape of an instance name.
+            (
+                r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
+                "<id>",
+            ),
             // The `SPICE_INSTANCE_ID` the runner gives each process:
             // `<script>-<combination>[-repetition-<r>]-<pid>-<index>`, plus
             // `-<name>` for an executor or sidecar. The pid varies per run.
@@ -487,10 +493,6 @@ fn normalized(message: &str) -> String {
             (r"(127\.0\.0\.1|localhost|\[::1\]):\d+", "$1:<port>"),
             (r"(/Users|/private|/tmp|/var|/home|/opt)/\S+", "<path>"),
             (r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z?", "<time>"),
-            (
-                r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
-                "<id>",
-            ),
             (r"spicescript-[a-z0-9_-]+", "<container>"),
             (r"\bi\d+[_-][a-z0-9_-]+", "<namespace>"),
             (r"\b\d+ attempts", "<n> attempts"),
@@ -637,6 +639,16 @@ mod tests {
         assert_eq!(
             signature("on 2026-11-29 in run-1-2"),
             "on 2026-11-29 in run-1-2"
+        );
+    }
+
+    #[test]
+    fn signature_replaces_a_uuid_whose_tail_looks_like_an_instance_name() {
+        // The tail of a UUID (`abcd-7000-8000-123456789012`) has the shape of
+        // an instance name; the whole UUID is still one id.
+        assert_eq!(
+            signature("object 019b0001-abcd-7000-8000-123456789012 missing"),
+            "object <id> missing"
         );
     }
 

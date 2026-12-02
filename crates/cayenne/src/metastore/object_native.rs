@@ -229,7 +229,10 @@ pub struct NativeCatalogConfig {
     pub reclaim_after: std::time::Duration,
     /// How long after a dataset is dropped the instance that dropped it waits
     /// before it deletes the dataset's folder, once no restore point or export
-    /// holds its tables' deletions. Running scans do not extend this retention.
+    /// holds its tables' deletions: as long as a retired file waits
+    /// ([`crate::metastore_layout::data_file_reclaim_after`]), so a replica
+    /// query that reads until the retention, on a clock that may run slower,
+    /// never meets a deleted file. Running scans do not extend this retention.
     pub dropped_grace: std::time::Duration,
     /// How long the coordinator of a transaction across datasets tries to
     /// commit it before it aborts it instead, so its client gets an answer and
@@ -259,7 +262,7 @@ impl Default for NativeCatalogConfig {
             attempt_horizon: object_store_occ::headlog::DEFAULT_ATTEMPT_HORIZON,
             retain_below_floor: object_store_occ::headlog::DEFAULT_RETENTION,
             reclaim_after: std::time::Duration::from_hours(1),
-            dropped_grace: crate::metastore_layout::DATA_FILE_RETENTION,
+            dropped_grace: crate::metastore_layout::data_file_reclaim_after(),
             transaction_deadline: std::time::Duration::from_secs(60),
             publish_attempts: 8,
             retry_delay: std::time::Duration::from_millis(100),
@@ -443,6 +446,23 @@ pub(crate) fn replica_schema_unservable_message(dataset: &str, reason: &str) -> 
     format!(
         "Failed to query dataset '{dataset}' (cayenne): its writer stored a schema this instance cannot widen to ({reason}), so the query fails rather than return columns that do not match it. Restart this instance to load the dataset with the stored schema. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
     )
+}
+
+#[cfg(test)]
+mod dropped_grace_tests {
+    /// A dropped or replaced dataset's folder holds files a replica's query
+    /// may still read until the retention after its last head read, on a clock
+    /// that may run slower than the writer's. The folder is deleted only after
+    /// the same margin a retired file waits for, never at the retention itself.
+    #[test]
+    fn a_dropped_folder_waits_as_long_as_a_retired_file() {
+        let grace = super::NativeCatalogConfig::default().dropped_grace;
+        assert_eq!(grace, crate::metastore_layout::data_file_reclaim_after());
+        assert!(
+            grace > crate::metastore_layout::data_file_retention(),
+            "a dropped folder is deleted at the retention a replica's query reads until: {grace:?}"
+        );
+    }
 }
 
 #[cfg(test)]
