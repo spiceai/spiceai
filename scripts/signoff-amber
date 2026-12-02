@@ -36,7 +36,8 @@
 # Environment:
 #   SIGNOFF_AMBER_BOX       Box ID to use. Default: the box labeled
 #                           role=spiceai-signoff, created on first use
-#   SIGNOFF_AMBER_TEMPLATE  Template for a new box (default: claude-code-build-4)
+#   SIGNOFF_AMBER_TEMPLATE  Template for a new box (default: the service's
+#                           claude-code-build-* template with the largest size)
 #   SIGNOFF_AMBER_TIMEOUT_MINUTES
 #                           Limit on one run, lease wait included (default: 600)
 #   SIGNOFF_REMOTE          Git remote the branch is pushed to (default: origin)
@@ -50,7 +51,6 @@ set -euo pipefail
 
 readonly BOX_LABEL="role=spiceai-signoff"
 readonly BOX_NAME="spiceai-signoff"
-readonly TEMPLATE="${SIGNOFF_AMBER_TEMPLATE:-claude-code-build-4}"
 readonly TIMEOUT_MINUTES="${SIGNOFF_AMBER_TIMEOUT_MINUTES:-600}"
 readonly REMOTE="${SIGNOFF_REMOTE:-origin}"
 readonly STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/spiceai-signoff-amber"
@@ -136,8 +136,18 @@ find_box() {
     echo "$box"
     return
   fi
-  info "No box labeled ${BOX_LABEL} yet — creating one from template ${TEMPLATE}…"
-  answer=$(amber_json box create --template "$TEMPLATE" --name "$BOX_NAME" --label "$BOX_LABEL" \
+  local template="${SIGNOFF_AMBER_TEMPLATE:-}"
+  if [[ -z "$template" ]]; then
+    # The build templates differ by service and are named for their size
+    # (claude-code-build-4, claude-code-build-128); a gate needs the largest.
+    answer=$(amber_json template ls) || true
+    template=$(jq -r '[.data.templates[]?.name // empty | select(test("^claude-code-build-[0-9]+$"))]
+      | sort_by(sub("^claude-code-build-"; "") | tonumber) | last // empty' <<<"$answer")
+    [[ -n "$template" ]] \
+      || fail "no claude-code-build-* template on this Amber service — set SIGNOFF_AMBER_TEMPLATE (list them with: ${AMBER_CLI} template ls)"
+  fi
+  info "No box labeled ${BOX_LABEL} yet — creating one from template ${template}…"
+  answer=$(amber_json box create --template "$template" --name "$BOX_NAME" --label "$BOX_LABEL" \
     --network public --idempotency-key "spiceai-signoff-box-$(id -un)") || true
   if [[ "$(jq -r '.ok' <<<"$answer")" != "true" ]]; then
     fail "could not create the sign-off box: $(jq -r '.error.message' <<<"$answer")
