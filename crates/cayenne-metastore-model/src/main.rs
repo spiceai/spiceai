@@ -58,6 +58,7 @@ fn main() -> Result<(), String> {
                 "source-positions",
                 "definitions",
                 "definitions-unrecorded",
+                "schema",
                 "commits-restart-turnover",
                 "unknown-action-refusal",
                 "naming",

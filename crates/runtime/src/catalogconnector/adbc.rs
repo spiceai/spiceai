@@ -25,6 +25,7 @@ use crate::{
     Runtime,
     component::catalog::{Catalog, table_selector},
     dataconnector::parameters::ConnectorParams,
+    parameters::Parameters,
 };
 use adbc_core::options::AdbcVersion;
 use adbc_core::{Driver as _, LOAD_FLAG_DEFAULT};
@@ -176,6 +177,10 @@ impl CatalogConnector for AdbcCatalog {
         self
     }
 
+    fn parameters(&self) -> Option<&Parameters> {
+        Some(&self.params.parameters)
+    }
+
     async fn refreshable_catalog_provider(
         self: Arc<Self>,
         _runtime: Arc<Runtime>,
@@ -195,6 +200,7 @@ impl CatalogConnector for AdbcCatalog {
                     connector_component: connector_component.clone(),
                     message: e.to_string(),
                 }
+                .redact_secrets(&self.params.parameters)
             })?;
 
         let (driver_name, pool) = create_pool(&self.params).await.map_err(|e| {
@@ -203,6 +209,7 @@ impl CatalogConnector for AdbcCatalog {
                 connector_component: connector_component.clone(),
                 source: Box::new(e),
             }
+            .redact_secrets(&self.params.parameters)
         })?;
 
         let table_factory =
@@ -216,14 +223,14 @@ impl CatalogConnector for AdbcCatalog {
             catalog.name.clone(),
         ));
 
-        provider
-            .refresh()
-            .await
-            .map_err(|e| super::Error::UnableToGetCatalogProvider {
+        provider.refresh().await.map_err(|e| {
+            super::Error::UnableToGetCatalogProvider {
                 connector: PREFIX.to_string(),
                 connector_component,
                 source: e,
-            })?;
+            }
+            .redact_secrets(&self.params.parameters)
+        })?;
 
         Ok(provider as Arc<dyn RefreshableCatalogProvider>)
     }

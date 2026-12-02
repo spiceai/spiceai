@@ -34,7 +34,7 @@ use async_trait::async_trait;
 use cayenne::metastore::object_native::ObjectNativeCatalog;
 use runtime_acceleration::{
     dataset_checkpoint::{DatasetCheckpointer, deserialize_schema, serialize_schema},
-    sidecar::AcceleratorSidecar,
+    sidecar::{AcceleratorSidecar, SourcePositions},
     snapshot::SnapshotBehavior,
 };
 use runtime_checkpoint_api::{
@@ -85,6 +85,18 @@ impl Values {
             .set_sidecar_value_and_counters(&self.key, Some(Some(bytes)), &offset_counters(offsets))
             .await
             .map_err(store_error)
+    }
+
+    /// The value, recording `value` first when there is none and this instance
+    /// writes the dataset's log; `None` on a replica when there is none yet.
+    async fn get_or_record(&self, value: &Value) -> Result<Option<Value>, CheckpointError> {
+        let bytes = serde_json::to_vec(value).map_err(store_error)?;
+        self.catalog
+            .sidecar_value_or_record(&self.key, || bytes)
+            .await
+            .map_err(store_error)?
+            .map(|bytes| serde_json::from_slice(&bytes).map_err(store_error))
+            .transpose()
     }
 
     async fn advance_offsets(&self, offsets: &[KafkaOffset]) -> Result<(), CheckpointError> {
@@ -211,6 +223,26 @@ impl AcceleratorSidecar for NativeSidecar {
             self.values(DATASET_CHECKPOINT),
         )))
     }
+
+    /// Clears nothing: the native catalog keeps Kafka offsets as counters that only
+    /// move up, so a cleared position would come back with the next write.
+    async fn clear_source_positions(&self) -> Result<(), CheckpointError> {
+        Ok(())
+    }
+
+    /// Snapshots are not supported under the native catalog.
+    async fn export_source_positions(&self) -> Result<Option<SourcePositions>, CheckpointError> {
+        Ok(None)
+    }
+
+    async fn import_source_positions(
+        &self,
+        _positions: Option<&SourcePositions>,
+    ) -> Result<(), CheckpointError> {
+        Err(store_error(
+            "the object-native Cayenne metastore does not restore snapshots",
+        ))
+    }
 }
 
 /// `{ "data": <payload>, "updated_at": <unix seconds> }`.
@@ -262,30 +294,52 @@ impl KafkaCheckpointStore for NativeKafkaStore {
         let Some(value) = self.0.get().await? else {
             return Ok(None);
         };
-        Ok(Some(KafkaCheckpoint {
-            consumer_group_id: text(&value, "consumer_group_id")?,
-            topic: text(&value, "topic")?,
-            schema_json: text(&value, "schema_json")?,
-            offsets: self.0.offsets().await?,
-        }))
+        self.checkpoint(&value).await.map(Some)
     }
 
     async fn upsert(&self, checkpoint: &KafkaCheckpoint) -> Result<(), CheckpointError> {
         self.0
-            .set_with_offsets(
-                &json!({
-                    "consumer_group_id": checkpoint.consumer_group_id,
-                    "topic": checkpoint.topic,
-                    "schema_json": checkpoint.schema_json,
-                }),
-                &checkpoint.offsets,
-            )
+            .set_with_offsets(&kafka_value(checkpoint), &checkpoint.offsets)
             .await
+    }
+
+    async fn get_or_record(
+        &self,
+        checkpoint: &KafkaCheckpoint,
+    ) -> Result<Option<KafkaCheckpoint>, CheckpointError> {
+        if !checkpoint.offsets.is_empty() {
+            return Err(store_error(
+                "a recorded Kafka checkpoint starts with no offsets",
+            ));
+        }
+        match self.0.get_or_record(&kafka_value(checkpoint)).await? {
+            Some(value) => self.checkpoint(&value).await.map(Some),
+            None => Ok(None),
+        }
     }
 
     async fn upsert_offsets(&self, offsets: &[KafkaOffset]) -> Result<(), CheckpointError> {
         self.0.advance_offsets(offsets).await
     }
+}
+
+impl NativeKafkaStore {
+    async fn checkpoint(&self, value: &Value) -> Result<KafkaCheckpoint, CheckpointError> {
+        Ok(KafkaCheckpoint {
+            consumer_group_id: text(value, "consumer_group_id")?,
+            topic: text(value, "topic")?,
+            schema_json: text(value, "schema_json")?,
+            offsets: self.0.offsets().await?,
+        })
+    }
+}
+
+fn kafka_value(checkpoint: &KafkaCheckpoint) -> Value {
+    json!({
+        "consumer_group_id": checkpoint.consumer_group_id,
+        "topic": checkpoint.topic,
+        "schema_json": checkpoint.schema_json,
+    })
 }
 
 /// `{ "consumer_group_id", "topic", "primary_keys", "schema_fields_json" }`, plus
@@ -298,6 +352,37 @@ impl DebeziumCheckpointStore for NativeDebeziumStore {
         let Some(value) = self.0.get().await? else {
             return Ok(None);
         };
+        self.checkpoint(&value).await.map(Some)
+    }
+
+    async fn upsert(&self, checkpoint: &DebeziumCheckpoint) -> Result<(), CheckpointError> {
+        self.0
+            .set_with_offsets(&debezium_value(checkpoint), &checkpoint.offsets)
+            .await
+    }
+
+    async fn get_or_record(
+        &self,
+        checkpoint: &DebeziumCheckpoint,
+    ) -> Result<Option<DebeziumCheckpoint>, CheckpointError> {
+        if !checkpoint.offsets.is_empty() {
+            return Err(store_error(
+                "a recorded Debezium checkpoint starts with no offsets",
+            ));
+        }
+        match self.0.get_or_record(&debezium_value(checkpoint)).await? {
+            Some(value) => self.checkpoint(&value).await.map(Some),
+            None => Ok(None),
+        }
+    }
+
+    async fn upsert_offsets(&self, offsets: &[KafkaOffset]) -> Result<(), CheckpointError> {
+        self.0.advance_offsets(offsets).await
+    }
+}
+
+impl NativeDebeziumStore {
+    async fn checkpoint(&self, value: &Value) -> Result<DebeziumCheckpoint, CheckpointError> {
         let primary_keys = value
             .get("primary_keys")
             .cloned()
@@ -305,32 +390,23 @@ impl DebeziumCheckpointStore for NativeDebeziumStore {
             .transpose()
             .map_err(store_error)?
             .ok_or_else(|| store_error("checkpoint has no 'primary_keys'"))?;
-        Ok(Some(DebeziumCheckpoint {
-            consumer_group_id: text(&value, "consumer_group_id")?,
-            topic: text(&value, "topic")?,
+        Ok(DebeziumCheckpoint {
+            consumer_group_id: text(value, "consumer_group_id")?,
+            topic: text(value, "topic")?,
             primary_keys,
-            schema_fields_json: text(&value, "schema_fields_json")?,
+            schema_fields_json: text(value, "schema_fields_json")?,
             offsets: self.0.offsets().await?,
-        }))
+        })
     }
+}
 
-    async fn upsert(&self, checkpoint: &DebeziumCheckpoint) -> Result<(), CheckpointError> {
-        self.0
-            .set_with_offsets(
-                &json!({
-                    "consumer_group_id": checkpoint.consumer_group_id,
-                    "topic": checkpoint.topic,
-                    "primary_keys": checkpoint.primary_keys,
-                    "schema_fields_json": checkpoint.schema_fields_json,
-                }),
-                &checkpoint.offsets,
-            )
-            .await
-    }
-
-    async fn upsert_offsets(&self, offsets: &[KafkaOffset]) -> Result<(), CheckpointError> {
-        self.0.advance_offsets(offsets).await
-    }
+fn debezium_value(checkpoint: &DebeziumCheckpoint) -> Value {
+    json!({
+        "consumer_group_id": checkpoint.consumer_group_id,
+        "topic": checkpoint.topic,
+        "primary_keys": checkpoint.primary_keys,
+        "schema_fields_json": checkpoint.schema_fields_json,
+    })
 }
 
 /// [`MongoCheckpointMetadata`] as JSON, with the store's write time.
@@ -588,6 +664,232 @@ mod tests {
                 ("orders".to_string(), 1, 9),
                 ("orders".to_string(), 2, 1)
             ]
+        );
+    }
+
+    fn kafka_proposal(group: &str) -> KafkaCheckpoint {
+        KafkaCheckpoint {
+            consumer_group_id: group.to_string(),
+            topic: "orders".to_string(),
+            schema_json: "{}".to_string(),
+            offsets: Vec::new(),
+        }
+    }
+
+    fn debezium_proposal(group: &str) -> DebeziumCheckpoint {
+        DebeziumCheckpoint {
+            consumer_group_id: group.to_string(),
+            topic: "server.public.orders".to_string(),
+            primary_keys: vec!["o_id".to_string()],
+            schema_fields_json: "[]".to_string(),
+            offsets: Vec::new(),
+        }
+    }
+
+    const REFUSED_KAFKA: &str =
+        "Checkpoint store operation failed: a recorded Kafka checkpoint starts with no offsets";
+    const REFUSED_DEBEZIUM: &str =
+        "Checkpoint store operation failed: a recorded Debezium checkpoint starts with no offsets";
+
+    /// `get_or_record` through the `SQLite` store and the native one gives the
+    /// same answers: the first proposal recorded wins, a later proposal reads it
+    /// back with the offsets advanced since, and a proposal that carries
+    /// offsets is refused.
+    #[tokio::test]
+    async fn kafka_get_or_record_matches_the_sqlite_store() {
+        let (native, pool, _directory) = sidecars().await;
+        let sqlite = SqliteKafkaCheckpointStore::new(pool, "orders".to_string());
+        let native = native.kafka_checkpoint_store().expect("native kafka store");
+        let stores: [&dyn KafkaCheckpointStore; 2] = [&sqlite, native.as_ref()];
+        let mut answers = Vec::new();
+        for store in stores {
+            let mut seen = Vec::new();
+            for group in ["first", "second"] {
+                let got = store
+                    .get_or_record(&kafka_proposal(group))
+                    .await
+                    .expect("get or record")
+                    .expect("a writer records");
+                seen.push((got.consumer_group_id, sorted(got.offsets)));
+            }
+            store
+                .upsert_offsets(&[offset("orders", 0, 7), offset("orders", 1, 3)])
+                .await
+                .expect("upsert offsets");
+            let got = store
+                .get_or_record(&kafka_proposal("third"))
+                .await
+                .expect("get or record")
+                .expect("stored");
+            seen.push((got.consumer_group_id, sorted(got.offsets)));
+            let refused = store
+                .get_or_record(&KafkaCheckpoint {
+                    offsets: vec![offset("orders", 0, 1)],
+                    ..kafka_proposal("fourth")
+                })
+                .await
+                .expect_err("a proposal with offsets is refused");
+            answers.push((seen, refused.to_string()));
+        }
+        assert_eq!(answers[0], answers[1]);
+        assert_eq!(
+            answers[1],
+            (
+                vec![
+                    ("first".to_string(), vec![]),
+                    ("first".to_string(), vec![]),
+                    (
+                        "first".to_string(),
+                        vec![("orders".to_string(), 0, 7), ("orders".to_string(), 1, 3)]
+                    ),
+                ],
+                REFUSED_KAFKA.to_string()
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn debezium_get_or_record_matches_the_sqlite_store() {
+        let (native, pool, _directory) = sidecars().await;
+        let sqlite = SqliteDebeziumCheckpointStore::new(pool, "orders".to_string());
+        let native = native
+            .debezium_checkpoint_store()
+            .expect("native debezium store");
+        let stores: [&dyn DebeziumCheckpointStore; 2] = [&sqlite, native.as_ref()];
+        let topic = "server.public.orders";
+        let mut answers = Vec::new();
+        for store in stores {
+            let mut seen = Vec::new();
+            for group in ["first", "second"] {
+                let got = store
+                    .get_or_record(&debezium_proposal(group))
+                    .await
+                    .expect("get or record")
+                    .expect("a writer records");
+                seen.push((got.consumer_group_id, sorted(got.offsets)));
+            }
+            store
+                .upsert_offsets(&[offset(topic, 0, 42)])
+                .await
+                .expect("upsert offsets");
+            let got = store
+                .get_or_record(&debezium_proposal("third"))
+                .await
+                .expect("get or record")
+                .expect("stored");
+            seen.push((got.consumer_group_id, sorted(got.offsets)));
+            let refused = store
+                .get_or_record(&DebeziumCheckpoint {
+                    offsets: vec![offset(topic, 0, 1)],
+                    ..debezium_proposal("fourth")
+                })
+                .await
+                .expect_err("a proposal with offsets is refused");
+            answers.push((seen, refused.to_string()));
+        }
+        assert_eq!(answers[0], answers[1]);
+        assert_eq!(
+            answers[1],
+            (
+                vec![
+                    ("first".to_string(), vec![]),
+                    ("first".to_string(), vec![]),
+                    ("first".to_string(), vec![(topic.to_string(), 0, 42)]),
+                ],
+                REFUSED_DEBEZIUM.to_string()
+            )
+        );
+    }
+
+    /// A native replica records no checkpoint: `get_or_record` answers `None`
+    /// until the writer records one, then the writer's.
+    #[tokio::test]
+    async fn a_native_replica_records_no_checkpoint() {
+        use cayenne::metastore::object_native::{Access, NativeCatalogConfig};
+        use object_store::ObjectStore;
+
+        let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let writer = ObjectNativeCatalog::create(Arc::clone(&objects), Path::from("catalog"))
+            .await
+            .expect("writer catalog");
+        let replica = ObjectNativeCatalog::open_with_config(
+            Arc::clone(&objects),
+            Path::from("catalog"),
+            NativeCatalogConfig {
+                access: Access::Replica,
+                ..NativeCatalogConfig::default()
+            },
+        )
+        .await
+        .expect("replica catalog");
+        let writer = NativeSidecar::new(Arc::new(writer), "orders".to_string());
+        let replica = NativeSidecar::new(Arc::new(replica), "orders".to_string());
+
+        let replica_kafka = replica.kafka_checkpoint_store().expect("replica kafka");
+        let replica_debezium = replica
+            .debezium_checkpoint_store()
+            .expect("replica debezium");
+        assert!(
+            replica_kafka
+                .get_or_record(&kafka_proposal("replica"))
+                .await
+                .expect("kafka get or record")
+                .is_none(),
+            "a replica records no Kafka checkpoint"
+        );
+        assert!(
+            replica_debezium
+                .get_or_record(&debezium_proposal("replica"))
+                .await
+                .expect("debezium get or record")
+                .is_none(),
+            "a replica records no Debezium checkpoint"
+        );
+        assert!(
+            replica_kafka.get().await.expect("kafka get").is_none(),
+            "nothing was recorded"
+        );
+
+        writer
+            .kafka_checkpoint_store()
+            .expect("writer kafka")
+            .get_or_record(&kafka_proposal("writer"))
+            .await
+            .expect("writer records")
+            .expect("recorded");
+        writer
+            .debezium_checkpoint_store()
+            .expect("writer debezium")
+            .get_or_record(&debezium_proposal("writer"))
+            .await
+            .expect("writer records")
+            .expect("recorded");
+
+        // The replica follows the writer's commits; poll until it has read them.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let (kafka, debezium) = loop {
+            let kafka = replica_kafka
+                .get_or_record(&kafka_proposal("replica"))
+                .await
+                .expect("kafka get or record");
+            let debezium = replica_debezium
+                .get_or_record(&debezium_proposal("replica"))
+                .await
+                .expect("debezium get or record");
+            if (kafka.is_some() && debezium.is_some()) || tokio::time::Instant::now() >= deadline {
+                break (kafka, debezium);
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        assert_eq!(
+            kafka.map(|c| c.consumer_group_id),
+            Some("writer".to_string()),
+            "the replica reads the writer's Kafka checkpoint"
+        );
+        assert_eq!(
+            debezium.map(|c| c.consumer_group_id),
+            Some("writer".to_string()),
+            "the replica reads the writer's Debezium checkpoint"
         );
     }
 

@@ -185,6 +185,7 @@ transaction and byte-storage compositions use the same variable-size `Store`.
 | `dataset-prepare-query-expiry*` | Prepared actions, maintenance and checkpoint/log collection with a query that may start during a prepared transaction and whose retention expires; the `-byte-window` sibling adds byte batches, sealing and floor publication | 3 accepted records (5 with the byte window's 2-record metadata prefix), 2 clock advances, 1 query |
 | `dataset-byte-window-metadata-prefix*` | Lifecycle actions in shared byte-window Store, delayed sealing, aligned floors, checkpoint PK pages and retention of every running query's state | 5 total records including 2 initial metadata records, 2 buffered operations, 2 warm rewrites, 1 promotion, 1 metadata removal, 2 checkpoint pages, 1 storage collection; early-floor controls use 3 total records |
 | `source-positions` | Numbered append stream, buffered/grouped data and positions, ambiguous CAS, identical retry, acknowledgement, crash reacquisition, takeover, redelivery and skip; I10/I2 | 2 source changes, 4 attempt identities, 1 crash and 1 external takeover, up to 2 generation advances |
+| `source-positions-idle` | The `source-positions` graph plus source positions with nothing to apply (a shared replication slot carrying WAL for other tables): the writer credits its volatile applied floor past an idle position at once, a separate record pass commits the applied floor as the source position, the pump acknowledges the source at the applied floor capped at the recorded position, and a replication connection reconnects at the acknowledged position, seeding its acknowledgement from that start and never lowering it; a crash or takeover resets the applied floor to the recorded position. I10/I2 over data positions only; witness: a recorded idle position acknowledged | 3 source positions, each data or idle |
 | `commits-restart-turnover` | Existing commit composition plus volatile buffer/handle clearing, persist-before-send receipts, restore, delayed requests and takeover; I1–I5 and existing replay checks | 1 logical writer, 2 attempt identities, original/retry delivery, 1 restart, up to 3 lease generations; no checkpoint/filler actions |
 | `unknown-action-refusal` | Older reader refuses an action the serial append oracle understands; I11 | 2 records, one unsupported action kind |
 | `transactions-three-participants` | Three identical participant heads; Prepare/decision/Resolve, ordinary writes, checkpoint/GC and uncertain CAS; full participant values sorted by derived `Ord` for symmetry | Exhaustive symmetry bound 0; original bound-1 samples unchanged |
@@ -192,6 +193,8 @@ transaction and byte-storage compositions use the same variable-size `Store`.
 | `commits-retry` | Unavailable head read, fresh-id retry, delayed deliveries and acknowledgement; exactly-once logical write, I5 | Exhaustive/control 2; one writer, two attempts |
 | `commits-retry-expiry` | The retry graph plus a head store clock that advances with every head write, including takeovers, and checkpoints that drop attempt ids older than the evidence horizon; resolution consults only retained evidence, and an attempt past the horizon resolves unresolved and is reported as commit outcome unknown, never retried; I2/I5, no double apply, unknown never retried | Exhaustive/control 2; one writer, two attempts, horizon 2 store-time units, up to three leases |
 | `standby` / `standby-three` | Two or three instances of one Spicepod on one location: a lease object with an expiry on a discrete clock, renewal by the holder, crash, restart, pause and resume, acquisition only after expiry, and takeover by a head commit that raises the generation; only the generation in the head fences writers; the ingester commits source changes by exact-head CAS and then acknowledges them; standbys serve head reads. No change applied twice or acknowledged without commit, no stale-generation commit accepted, one committing instance per head generation, lease exclusivity, no lease loss by a healthy holder, and an ingester again within the lease duration of a holder failure | Exhaustive: lease duration 3 ticks, 2 source changes, 1 crash, 1 pause, at most 4 lease epochs; a running holder renews and a running standby acquires or takes over before the next tick |
+| `standby` reads | Every instance serves reads: a writer from its local table, which includes the change it applied but has not committed; any other instance from the committed head. A writer discards that buffer the moment it is demoted (renewal refused, takeover refused, commit fenced, or a newer lease or generation seen). Every read is a source prefix with no row twice, and only a writer sees its uncommitted rows; witnesses: a writer reads its uncommitted change, and a demoted writer that discarded its buffer serves committed rows | The standby bounds |
+| `standby-partition` | The standby graph with one instance cut off from the location but not the source: it cannot renew, acquire, take over or commit, and keeps reading the source. Ingesting needs the source's single exclusive consumer, held from the first read until crash, demotion (including on reaching the location again and finding a newer lease or generation), or self-fencing: an instance that cannot renew releases the consumer once its own lease has expired by its own clock, before the next tick. Adds: an ingester is never blocked from the consumer for more than a grace of 1 tick (the clocks do not drift, so the design never waits); availability counts only ticks with a running instance that reaches the location. Pausing is left out: a paused process cannot release the consumer, and the source's own timeout of a silent consumer is not modeled | Standby bounds with 1 partition in place of the pause |
 | `standby-early-safety` | The standby graph with acquisition allowed before expiry; checks only the safety properties, which do not depend on lease timing | Same bounds |
 | `write-units-grouping` | Two datasets on one replication slot, the second of which may never open in the metastore, and two instances that each group the slot's datasets or lease each on its own (Spicepods mid-rollout): a unit lease, each dataset's own lease, renewals that take what they may, and bounded releases. At most one instance has data writes open on each dataset, and every dataset that opens has a writer once the leases settle | Exhaustive: every grouping and opening, 2 releases |
 | `write-units-grouping-declined` | The same, with instance 0 refused one member's copy: it never takes the unit and opens no data writes, and it operates on one dataset alone (a drop, or the rebuild after it) under that dataset's own lease. No other instance has data writes open on a dataset while it is operated on alone, and every dataset is written once the leases settle | Exhaustive: every grouping and opening, 2 releases, 2 operations |
@@ -258,6 +261,15 @@ none ingests; it reaches the lease duration and never exceeds it. Ingest CAS
 responses are never lost here; uncertain outcomes are covered by `commits-*` and
 `source-positions`.
 
+The `source-positions` family models reconnect only with no attempt in flight
+and clears the buffer; reconnect during an outstanding commit is not modeled.
+Position 0 is an established durable source prefix, not the implementation's
+`AckSlot::recorded() == 0` sentinel for no recorded position, where the code
+holds the slot at the committed floor. Idle witnesses require a record pass
+followed by acknowledgement without an intervening data commit, and a reconnect
+below the recorded position or applied floor followed by skipping a redelivered
+change already covered by the recorded position.
+
 `commits-retry` and `commits-no-resolve-before-retry` extend the commit
 composition with an unavailable head read: safe classification stays unresolved;
 the control reports rejection and permits a fresh attempt id for the same logical
@@ -285,7 +297,9 @@ as a separate maintenance process does.
 
 `list` prints every individual bound, seed and expected downstream failure. Rows below
 that hold are `rule-not-required` runs, `replicas-readers-adoption-all-present`
-is a `stronger-property` run, and the rest are `rule-required`.
+is a `stronger-property` run, `standby-partition-current` and
+`standby-demoted-keeps-buffer` are `current-defect` runs, and the rest are
+`rule-required`.
 
 | Control suffix | Removed safeguard and required downstream failure |
 |---|---|
@@ -368,6 +382,8 @@ is a `stronger-property` run, and the rest are `rule-required`.
 | `source-position-before-data` | Separate offset record lands first: logged prefix lacks rows (I10) |
 | `source-position-after-data` | Separate data record lands first, crash/redelivery appends it again: I10 |
 | `source-no-redelivery-skip` | Reapply changes already covered by logged position: I10 duplicate append |
+| `source-idle-ack-applied` | Acknowledge the source at the applied floor instead of capping it at the recorded position: an idle position credited but not yet recorded is acknowledged (I2) |
+| `source-idle-reconnect-applied` | Start a replication connection at the applied floor instead of the acknowledged position: the client seeds its acknowledgement from the start and acknowledges past the recorded position (I2) |
 | `commits-restart-no-persist-before-send` | Send without persisted attempt identity; restart forgets it and applies the logical write again: I2 |
 | `unknown-action-skip` | Ignore unsupported append: replay differs from serial oracle (I11) |
 | `commit-no-copy` / `storage-no-exists` | Evict before the immutable batch exists: I4 |
@@ -404,6 +420,8 @@ is a `stronger-property` run, and the rest are `rule-required`.
 | `standby-reads-reclaim-missing-as-empty` | A local read that meets a deleted file returns no rows for it instead of an error: wrong rows |
 | `standby-reads-boot-clock-suspend-monotonic` | The gate is timed on the process clock, which stops while the host is suspended: the writer wakes after a takeover believing its gate open and answers without the new writer's commit |
 | `standby-reads-boot-clock-no-rate-margin` / `-short-rate-margin` | The boot-clock gate closes at `renewal_sent + D`, or one tick short of the margin: the writer's slow clock and the taker's fast one overlap their gates and a local answer misses the new writer's commit |
+| `standby-partition-no-self-fence` / `standby-partition-current` | A writer cut off from the location keeps the source consumer until it reaches the location again: the new lease holder takes over but cannot ingest past the grace (availability fails too). `standby-partition-current` is the same graph declared `current-defect`: the current code releases the consumer only once the old writer learns it was demoted (#16757) |
+| `standby-demoted-keeps-buffer` | `current-defect`: a demoted writer keeps its uncommitted buffer and serves it beside the head; after the new writer commits the same change the read shows it twice (and a former writer reads uncommitted rows) |
 | `object-names-generation-only` | Name objects by generation and counter only: two units at one generation create one name with different bytes |
 | `object-names-no-generation` | Name objects by unit and counter only: successive holders of one unit create one name with different bytes |
 | `object-names-reuse-unit-id` | Give a retired unit's id to a new unit, whose generation restarts: the new unit creates a name the retired one already holds |

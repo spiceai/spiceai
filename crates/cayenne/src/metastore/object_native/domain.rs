@@ -1105,11 +1105,9 @@ impl Inner {
                 configured: configured_location.unwrap_or_else(|| "<unset>".to_string()),
             });
         }
-        // The writer owns the table's layout and schema: a replica opens the
-        // table as the writer stored it, and this instance's settings (sort
-        // columns tuned from the queries it has seen, say) apply once it
-        // writes the table.
-        if matches!(self.head, Head::Replica(_)) {
+        // Replicas serve the writer's stored settings and schema. Taking the
+        // writer lease reloads the dataset and applies this instance's options.
+        if !matches!(self.head, Head::Writer(_)) {
             return Ok(stored.table_id);
         }
         let original_config = serde_json::to_string(&stored.vortex_config).map_err(invalid)?;
@@ -1177,7 +1175,7 @@ impl Inner {
                     table_id: stored.table_id.clone(),
                     schema: Some(schema),
                 })));
-                if plan.changes_decimal_scale() {
+                if plan.reinterprets_stored_bounds() {
                     batch.extend([
                         actions::clear_table_stats(&stored.table_id),
                         actions::remove_file_stats(&stored.table_id, proto::Select::All, &[]),
