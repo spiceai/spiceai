@@ -641,6 +641,26 @@ impl TableProvider for PartitionTableProvider {
             })?
             .clone();
 
+        if let Some(plan) = self
+            .creator
+            .plan_update(
+                &session_state,
+                &assignments,
+                &filters,
+                PartitionContext {
+                    publication_fence: Arc::clone(&self.publication_fence),
+                    creator: Arc::clone(&self.creator),
+                    partition_by: self.partition_by.clone(),
+                    partitions: Arc::clone(&self.partitions),
+                    schema: Arc::clone(&self.schema),
+                },
+                &self.write_coordinator,
+            )
+            .await?
+        {
+            return Ok(plan);
+        }
+
         let partitions = self.partitions.read().await;
         let partition_list: Vec<_> = partitions.values().cloned().collect();
         drop(partitions);
@@ -1117,6 +1137,20 @@ mod tests {
 
     #[async_trait]
     impl PartitionCreator for MockCreator {
+        async fn plan_update(
+            &self,
+            _state: &datafusion::execution::SessionState,
+            _assignments: &[(String, datafusion::prelude::Expr)],
+            _filters: &[datafusion::prelude::Expr],
+            _context: crate::insert::PartitionContext,
+            _coordinator: &std::sync::Arc<tokio::sync::Mutex<()>>,
+        ) -> Result<
+            Option<std::sync::Arc<dyn datafusion::physical_plan::ExecutionPlan>>,
+            datafusion::error::DataFusionError,
+        > {
+            Ok(None)
+        }
+
         async fn validate_mutation(
             &self,
             _filters: &[datafusion::prelude::Expr],

@@ -217,6 +217,20 @@ impl TestPartitionCreator {
 
 #[async_trait]
 impl PartitionCreator for TestPartitionCreator {
+    async fn plan_update(
+        &self,
+        _state: &datafusion::execution::SessionState,
+        _assignments: &[(String, datafusion::prelude::Expr)],
+        _filters: &[datafusion::prelude::Expr],
+        _context: runtime_table_partition::insert::PartitionContext,
+        _coordinator: &std::sync::Arc<tokio::sync::Mutex<()>>,
+    ) -> Result<
+        Option<std::sync::Arc<dyn datafusion::physical_plan::ExecutionPlan>>,
+        datafusion::error::DataFusionError,
+    > {
+        Ok(None)
+    }
+
     async fn validate_mutation(
         &self,
         _filters: &[datafusion::prelude::Expr],
@@ -1828,6 +1842,20 @@ impl DeletableTestPartitionCreator {
 
 #[async_trait]
 impl PartitionCreator for DeletableTestPartitionCreator {
+    async fn plan_update(
+        &self,
+        _state: &datafusion::execution::SessionState,
+        _assignments: &[(String, datafusion::prelude::Expr)],
+        _filters: &[datafusion::prelude::Expr],
+        _context: runtime_table_partition::insert::PartitionContext,
+        _coordinator: &std::sync::Arc<tokio::sync::Mutex<()>>,
+    ) -> Result<
+        Option<std::sync::Arc<dyn datafusion::physical_plan::ExecutionPlan>>,
+        datafusion::error::DataFusionError,
+    > {
+        Ok(None)
+    }
+
     async fn validate_mutation(
         &self,
         _filters: &[datafusion::prelude::Expr],
@@ -2171,6 +2199,20 @@ impl NonDeletablePartitionCreator {
 
 #[async_trait]
 impl PartitionCreator for NonDeletablePartitionCreator {
+    async fn plan_update(
+        &self,
+        _state: &datafusion::execution::SessionState,
+        _assignments: &[(String, datafusion::prelude::Expr)],
+        _filters: &[datafusion::prelude::Expr],
+        _context: runtime_table_partition::insert::PartitionContext,
+        _coordinator: &std::sync::Arc<tokio::sync::Mutex<()>>,
+    ) -> Result<
+        Option<std::sync::Arc<dyn datafusion::physical_plan::ExecutionPlan>>,
+        datafusion::error::DataFusionError,
+    > {
+        Ok(None)
+    }
+
     async fn validate_mutation(
         &self,
         _filters: &[datafusion::prelude::Expr],

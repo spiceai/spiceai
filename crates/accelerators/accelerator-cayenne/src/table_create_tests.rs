@@ -2309,3 +2309,70 @@ async fn shut_down_accelerator_releases_dir_while_still_referenced() {
     );
     drop((first, first_table));
 }
+
+/// The SQL primary-key contract refuses a key another partition keeps and
+/// leaves both original rows intact, on either metastore.
+async fn check_key_update_across_partitions(flag: &str) {
+    let base = tempfile::tempdir().expect("directory");
+    let (accelerator, table, ctx) = movable_orders(base.path(), flag, 1..3).await;
+    let result = async {
+        ctx.sql("UPDATE orders SET id = 2 WHERE id = 1")
+            .await?
+            .collect()
+            .await
+    }
+    .await;
+    let rows = cluster_rows(&table).await;
+    assert_eq!(rows, vec![(1, 10), (2, 20)], "{flag}: result={result:?}");
+    let error = result
+        .expect_err("a stored key must refuse the UPDATE")
+        .to_string();
+    assert!(error.contains("Failed to update dataset 'orders': the new 'id' of 1 row matches a key already stored, so nothing was changed."), "{flag}: {error}");
+    ctx.sql("UPDATE orders SET id = 3 WHERE id = 1")
+        .await
+        .expect("plan valid key update")
+        .collect()
+        .await
+        .expect("write a new key");
+    assert_eq!(cluster_rows(&table).await, vec![(2, 20), (3, 10)], "{flag}");
+    // The old key of another selected row is reusable, as on the plain table.
+    ctx.sql("UPDATE orders SET id = id + 1")
+        .await
+        .expect("plan key shift")
+        .collect()
+        .await
+        .expect("shift both selected keys");
+    assert_eq!(cluster_rows(&table).await, vec![(3, 20), (4, 10)], "{flag}");
+    // A duplicate key can span two partitions. Selecting one
+    // copy must not hide the untouched copy from collision validation.
+    insert_into_partition(partition_holding(&table, 20).await, 4, 20).await;
+    let before = vec![(3, 20), (4, 10), (4, 20)];
+    assert_eq!(
+        cluster_rows(&table).await,
+        before,
+        "{flag}: legacy duplicate setup"
+    );
+    let result = async {
+        ctx.sql("UPDATE orders SET id = CASE WHEN v = 10 THEN 5 ELSE 4 END WHERE (id = 4 AND v = 10) OR id = 3")
+            .await?.collect().await
+    }.await;
+    let error = result
+        .expect_err("the untouched duplicate must remain visible")
+        .to_string();
+    assert!(
+        error.contains("the new 'id' of 1 row matches a key already stored"),
+        "{flag}: {error}"
+    );
+    assert_eq!(cluster_rows(&table).await, before, "{flag}");
+    accelerator.release_writer_leases().await;
+}
+
+#[tokio::test]
+async fn a_key_update_refuses_a_key_stored_in_another_partition_sqlite() {
+    check_key_update_across_partitions("disabled").await;
+}
+
+#[tokio::test]
+async fn a_key_update_refuses_a_key_stored_in_another_partition_object_native() {
+    check_key_update_across_partitions("enabled").await;
+}

@@ -250,6 +250,19 @@ async fn apply_update(
         Arc::clone(&context),
     )
     .await?;
+    apply_materialized_update(table, session_state, filters, upsert_only, rows, context).await
+}
+
+/// Delete the rows `filters` selects and insert `rows`, their already checked
+/// replacements. The caller holds `table`'s write lock.
+pub(crate) async fn apply_materialized_update(
+    table: CayenneTableProvider,
+    session_state: SessionState,
+    filters: Vec<Expr>,
+    upsert_only: bool,
+    rows: Vec<RecordBatch>,
+    context: Arc<TaskContext>,
+) -> Result<RecordBatch, DataFusionError> {
     // The affected-row count is the rows the predicate matched — the rows this
     // statement rewrites. The delete leg's count is not that number: it counts
     // what the deletion sink newly tombstoned, which misses a key an earlier
@@ -286,7 +299,7 @@ async fn apply_update(
     .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))
 }
 
-async fn materialize_from_logical(
+pub(crate) async fn materialize_from_logical(
     logical_plan: &LogicalPlan,
     session_state: &SessionState,
     table: &CayenneTableProvider,

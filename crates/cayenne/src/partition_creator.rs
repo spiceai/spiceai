@@ -47,6 +47,8 @@ use crate::{
     TimeRetentionFilterBuilder, metadata,
 };
 
+mod update;
+
 /// The partition column labels a Cayenne table records for each of its
 /// partitions: the column name for a plain column expression, otherwise the
 /// expression's `partition_by` name.
@@ -403,6 +405,37 @@ fn partition_update_refusal(dataset: &str, partition: &str) -> String {
 
 #[async_trait]
 impl PartitionCreator for CayennePartitionCreator {
+    async fn plan_update(
+        &self,
+        state: &datafusion::execution::SessionState,
+        assignments: &[(String, Expr)],
+        filters: &[Expr],
+        context: runtime_table_partition::insert::PartitionContext,
+        coordinator: &Arc<tokio::sync::Mutex<()>>,
+    ) -> Result<Option<Arc<dyn datafusion::physical_plan::ExecutionPlan>>, DataFusionError> {
+        // An UPDATE that keeps every key runs as one UPDATE per partition.
+        if !assignments
+            .iter()
+            .any(|(name, _)| self.primary_key.contains(name))
+        {
+            return Ok(None);
+        }
+        // A new key is checked against every partition, whatever the filters
+        // select, so this executor must be able to write every partition.
+        self.validate_mutation(&[], &[]).await?;
+        Ok(Some(Arc::new(data_components::delete::DeletionExec::new(
+            Arc::new(update::PartitionedKeyUpdate {
+                dataset: self.table_name.clone(),
+                primary_key: self.primary_key.clone(),
+                state: state.clone(),
+                assignments: assignments.to_vec(),
+                filters: filters.to_vec(),
+                context,
+                coordinator: Arc::clone(coordinator),
+            }),
+        ))))
+    }
+
     async fn validate_mutation(
         &self,
         filters: &[Expr],

@@ -89,6 +89,22 @@ pub trait PartitionCreator: AsAny + Debug + Send + Sync {
         assignments: &[(String, Expr)],
     ) -> Result<(), DataFusionError>;
 
+    /// The plan for an `UPDATE` of the whole partitioned table that the engine
+    /// runs itself, or `None` to run it as one `UPDATE` per partition.
+    /// `coordinator` is the table's write coordinator. No default: a wrapper
+    /// must forward this, or the engine's plan is silently skipped.
+    ///
+    /// # Errors
+    /// Returns an error when the engine cannot plan the `UPDATE`.
+    async fn plan_update(
+        &self,
+        state: &datafusion::execution::SessionState,
+        assignments: &[(String, Expr)],
+        filters: &[Expr],
+        context: crate::insert::PartitionContext,
+        coordinator: &std::sync::Arc<tokio::sync::Mutex<()>>,
+    ) -> Result<Option<std::sync::Arc<dyn datafusion::physical_plan::ExecutionPlan>>, DataFusionError>;
+
     /// Find and load previously created [`Partition`]s
     ///
     /// # Errors

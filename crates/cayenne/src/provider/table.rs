@@ -49926,38 +49926,11 @@ impl TableProvider for CayenneTableProvider {
         assignments: Vec<(String, Expr)>,
         filters: Vec<Expr>,
     ) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
-        let schema = self.schema();
-        let table_source = Arc::new(datafusion::datasource::DefaultTableSource::new(Arc::new(
-            self.clone_for_write(),
-        )));
-        let mut plan =
-            datafusion_expr::LogicalPlanBuilder::scan("__update_source", table_source, None)?
-                .build()?;
-
-        let scan = plan.clone();
-        let combined_filter = filters.clone().into_iter().reduce(Expr::and);
-        if let Some(combined) = combined_filter.clone() {
-            plan = datafusion_expr::LogicalPlanBuilder::from(plan)
-                .filter(combined)?
-                .build()?;
-        }
-
-        let assignment_by_col: HashMap<&str, &Expr> = assignments
-            .iter()
-            .map(|(name, expr)| (name.as_str(), expr))
-            .collect();
-        let mut proj_exprs = Vec::with_capacity(schema.fields().len());
-        for field in schema.fields() {
-            let col_name = field.name();
-            if let Some(expr) = assignment_by_col.get(col_name.as_str()) {
-                proj_exprs.push((*expr).clone().alias(col_name));
-            } else {
-                proj_exprs.push(datafusion_expr::col(col_name));
-            }
-        }
-        plan = datafusion_expr::LogicalPlanBuilder::from(plan)
-            .project(proj_exprs)?
-            .build()?;
+        let UpdatePlans {
+            scan,
+            updated: plan,
+            filter: combined_filter,
+        } = update_plans(self, &assignments, &filters)?;
 
         // Transaction: `UpdateExec` runs delete + insert, and its delete leg
         // publishes deletion vectors immediately — that breaks atomicity (a
@@ -50052,6 +50025,54 @@ impl TableProvider for CayenneTableProvider {
             data_components::update::PreparableUpdateExec::wrap(exec),
         ))
     }
+}
+
+/// The logical plans of an `UPDATE` of `table`.
+pub(crate) struct UpdatePlans {
+    /// The whole table.
+    pub(crate) scan: LogicalPlan,
+    /// The rows `filter` selects, with the assignments applied, in the table's
+    /// column order.
+    pub(crate) updated: LogicalPlan,
+    /// The statement's filters, combined; `None` selects every row.
+    pub(crate) filter: Option<Expr>,
+}
+
+/// The plans for an `UPDATE` of `table` that sets `assignments` on the rows
+/// matching every one of `filters`.
+pub(crate) fn update_plans(
+    table: &CayenneTableProvider,
+    assignments: &[(String, Expr)],
+    filters: &[Expr],
+) -> datafusion_common::Result<UpdatePlans> {
+    let schema = table.schema();
+    let table_source = Arc::new(datafusion::datasource::DefaultTableSource::new(Arc::new(
+        table.clone_for_write(),
+    )));
+    let scan = datafusion_expr::LogicalPlanBuilder::scan("__update_source", table_source, None)?
+        .build()?;
+    let filter = filters.iter().cloned().reduce(Expr::and);
+    let mut updated = datafusion_expr::LogicalPlanBuilder::from(scan.clone());
+    if let Some(combined) = filter.clone() {
+        updated = updated.filter(combined)?;
+    }
+    let assignment_by_col: HashMap<&str, &Expr> = assignments
+        .iter()
+        .map(|(name, expr)| (name.as_str(), expr))
+        .collect();
+    let projection = schema.fields().iter().map(|field| {
+        let name = field.name();
+        match assignment_by_col.get(name.as_str()) {
+            Some(expr) => (*expr).clone().alias(name),
+            None => datafusion_expr::col(name),
+        }
+    });
+    let updated = updated.project(projection)?.build()?;
+    Ok(UpdatePlans {
+        scan,
+        updated,
+        filter,
+    })
 }
 
 /// The transaction active for `table_id` on this session's request context, iff

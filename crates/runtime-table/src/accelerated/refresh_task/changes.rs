@@ -6125,6 +6125,20 @@ mod tests {
 
     #[async_trait]
     impl PartitionCreator for MemPartitionCreator {
+        async fn plan_update(
+            &self,
+            _state: &datafusion::execution::SessionState,
+            _assignments: &[(String, datafusion::prelude::Expr)],
+            _filters: &[datafusion::prelude::Expr],
+            _context: runtime_table_partition::insert::PartitionContext,
+            _coordinator: &std::sync::Arc<tokio::sync::Mutex<()>>,
+        ) -> Result<
+            Option<std::sync::Arc<dyn datafusion::physical_plan::ExecutionPlan>>,
+            datafusion::error::DataFusionError,
+        > {
+            Ok(None)
+        }
+
         async fn validate_mutation(
             &self,
             _filters: &[datafusion::prelude::Expr],
