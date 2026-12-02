@@ -1017,9 +1017,6 @@ pub(super) fn caches_locally(source: &dyn AccelerationSource) -> bool {
 /// (`.spice/data/instance/`), where the shared catalog and the instance's caching
 /// catalog would be the same catalog, opened by two writers with different access.
 async fn ensure_state_location_is_shared(source: &dyn AccelerationSource) -> Result<()> {
-    async fn canonical(path: PathBuf) -> PathBuf {
-        tokio::fs::canonicalize(&path).await.unwrap_or(path)
-    }
     let shared = effective_state_location(&source.app())?;
     let Some(shared_dir) = url::Url::parse(&shared.location)
         .ok()
@@ -1029,7 +1026,7 @@ async fn ensure_state_location_is_shared(source: &dyn AccelerationSource) -> Res
         return Ok(());
     };
     let instance = Path::new(&spice_data_base_path()).join(INSTANCE_STATE_DIR);
-    let same = canonical(shared_dir).await == canonical(instance).await;
+    let same = resolved_path(&shared_dir).await == resolved_path(&instance).await;
     ensure!(
         !same,
         InvalidConfigurationSnafu {
@@ -1037,6 +1034,30 @@ async fn ensure_state_location_is_shared(source: &dyn AccelerationSource) -> Res
         }
     );
     Ok(())
+}
+
+/// `path` with every symbolic link resolved, including when `path` does not exist
+/// yet: the deepest ancestor that exists is resolved, and the rest of `path` is
+/// appended to it, so two spellings of one directory compare equal before it is
+/// created.
+async fn resolved_path(path: &Path) -> PathBuf {
+    let mut missing = Vec::new();
+    let mut existing = path;
+    loop {
+        if let Ok(resolved) = tokio::fs::canonicalize(existing).await {
+            return missing
+                .iter()
+                .rev()
+                .fold(resolved, |resolved, component| resolved.join(component));
+        }
+        match (existing.parent(), existing.file_name()) {
+            (Some(parent), Some(name)) => {
+                missing.push(name.to_os_string());
+                existing = parent;
+            }
+            _ => return path.to_path_buf(),
+        }
+    }
 }
 
 /// The refusal for a `runtime.state.location` that is this instance's own state
@@ -1171,6 +1192,30 @@ fn ignored_caching_file_path_message(dataset: &str, location: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A directory that does not exist yet resolves through a symbolic link in its
+    /// existing ancestors, so the state location and the instance directory compare
+    /// equal however either is spelled.
+    #[tokio::test]
+    async fn a_missing_directory_resolves_through_symlinked_ancestors() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let real = root.path().join("real");
+        std::fs::create_dir(&real).expect("create the real directory");
+        let link = root.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).expect("symlink");
+        let through_link = resolved_path(&link.join(".spice/data/instance")).await;
+        let direct = resolved_path(&real.join(".spice/data/instance")).await;
+        assert_eq!(through_link, direct);
+        assert!(
+            !through_link.exists(),
+            "the compared directory does not exist: {}",
+            through_link.display()
+        );
+        assert_ne!(
+            resolved_path(&real.join(".spice/data/instance")).await,
+            resolved_path(&real.join(".spice/data/other")).await
+        );
+    }
 
     #[test]
     fn the_instance_state_location_refusal_names_the_location_and_the_fix() {
