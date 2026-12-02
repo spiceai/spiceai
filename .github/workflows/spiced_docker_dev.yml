@@ -215,7 +215,7 @@ jobs:
           else
             new_version="${current_version}-$DEV_LABEL"
           fi
-          sed -i "s/^version = \".*\"/version = \"${new_version}\"/" Cargo.toml
+          python3 .github/scripts/set_workspace_version.py "${new_version}"
           grep '^version =' Cargo.toml
 
       - name: Install docker
@@ -310,7 +310,7 @@ jobs:
           else
             new_version="${current_version}-$DEV_LABEL"
           fi
-          sed -i "s/^version = \".*\"/version = \"${new_version}\"/" Cargo.toml
+          python3 .github/scripts/set_workspace_version.py "${new_version}"
           grep '^version =' Cargo.toml
 
       - name: Set up Docker Buildx
