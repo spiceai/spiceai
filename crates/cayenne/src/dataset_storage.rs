@@ -371,6 +371,15 @@ impl DatasetStorage {
         &self.url
     }
 
+    /// Whether a small data file of this dataset goes up in one PUT. In a remote
+    /// object-native location every request is a round trip on the write's path to
+    /// its commit; a `file://` data path pays none and keeps multipart, and so do
+    /// datasets outside the location (S3 Express).
+    #[must_use]
+    pub(crate) fn uploads_small_files_in_one_put(&self) -> bool {
+        self.in_location && !self.recorded_authority.starts_with("file:")
+    }
+
     /// `scheme://host` of the recorded table path (`s3://bucket`, `file://`): which
     /// storage service the dataset's data lives in.
     #[must_use]
@@ -889,6 +898,28 @@ mod tests {
     }
 
     #[test]
+    fn only_a_remote_dataset_in_the_location_uploads_small_files_in_one_put() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let placed = "cayenne/v1/datasets/orders-0190c2c4-0000-7000-8000-000000000000/data";
+        let cases = [
+            (format!("s3://bucket/state/{placed}"), true),
+            (format!("file:///var/spice/{placed}"), false),
+            (
+                "s3://bucket--use1-az4--x-s3/express/data".to_string(),
+                false,
+            ),
+            ("s3://bucket/elsewhere/data".to_string(), false),
+        ];
+        for (path, one_put) in cases {
+            assert_eq!(
+                storage(&path, &store).uploads_small_files_in_one_put(),
+                one_put,
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
     fn the_missing_and_unreadable_texts_name_the_file_the_location_and_the_fix() {
         let location = "s3://bucket/state/cayenne/v1/datasets/orders-0190c2c4-0000-7000-8000-000000000000/data";
         assert_eq!(
@@ -1113,6 +1144,51 @@ mod tests {
                 Err(object_store::Error::NotFound { .. })
             ),
             "the object never becomes visible"
+        );
+    }
+
+    /// A single PUT, how a small data file is uploaded to a remote store, is
+    /// refused once another instance writes the dataset: it is never sent, so
+    /// the object never exists.
+    #[tokio::test]
+    async fn a_put_is_refused_once_the_instance_stops_writing() {
+        let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let gate = crate::catalog::DataWriteGate::open();
+        let storage = DatasetStorage::new(
+            "orders",
+            "s3://bucket/p/a",
+            "0193aaaa-bbbb-7ccc-8ddd-eeeeffff0000",
+            Arc::clone(&inner),
+            gate.for_table(),
+        )
+        .expect("storage");
+        let written = Path::from("p/a/written.vortex");
+        storage
+            .store()
+            .put(&written, PutPayload::from_static(b"first"))
+            .await
+            .expect("a put goes while this instance writes");
+        assert!(inner.head(&written).await.is_ok(), "the put is stored");
+
+        gate.set(false);
+        let path = Path::from("p/a/file.vortex");
+        let refused = storage
+            .store()
+            .put(&path, PutPayload::from_static(b"second"))
+            .await
+            .expect_err("no put goes once another instance writes");
+        assert!(
+            refused
+                .to_string()
+                .contains("accepts no change from this table"),
+            "{refused}"
+        );
+        assert!(
+            matches!(
+                inner.head(&path).await,
+                Err(object_store::Error::NotFound { .. })
+            ),
+            "the object never exists"
         );
     }
 

@@ -76,6 +76,12 @@ class CheckCiCachePinsTest(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("pdfium.url must contain {tag} and {asset}.", result.stdout)
 
+    def test_a_malformed_sccache_pin_fails(self):
+        self.edit_pins(lambda pins: pins["sccache"]["sha256"].update({"x86_64-unknown-linux-musl": "abc"}))
+        result = self.run_check()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("sccache.sha256.x86_64-unknown-linux-musl, which setup-sccache installs", result.stdout)
+
     def test_an_unpinned_toolchain_fails(self):
         (self.tmp / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "1.0.0"\n')
         result = self.run_check()
