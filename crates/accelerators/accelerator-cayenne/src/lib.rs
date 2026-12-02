@@ -21,6 +21,7 @@ pub(crate) mod autotune;
 mod change_sink;
 mod imds;
 mod metastore;
+mod planning;
 use metastore::{effective_state_location, location_datasets_url, object_native_data_unsupported};
 mod native_sidecar;
 pub mod partitioned_insert_strategy;
@@ -28,6 +29,20 @@ pub mod s3;
 pub mod snapshot_engine;
 #[cfg(test)]
 mod table_create_tests;
+
+use cayenne::CayenneCteMaterializationPlanner;
+use data_accelerator_api::{CayenneOptimizerRules, LocalMergePlanInput};
+use datafusion::execution::SessionStateBuilder;
+use datafusion::optimizer::OptimizerRule;
+use planning::*;
+
+use cayenne::optimizer_rules::{
+    CayenneAntiJoinSortMergeRewriter, CayenneDynamicFilterSharing, CayenneJoinRewriter,
+    CayenneMaintainedAggregateRewriter, CayenneStatsAggregateRewriter,
+};
+use datafusion::common::TableReference;
+use runtime_datafusion::join_accumulator::clamp_maximum_shared_inlist_memory_bytes;
+
 
 use std::any::Any;
 use std::collections::{HashMap, HashSet};
@@ -4084,6 +4099,114 @@ const PARAMETERS: &[ParameterSpec] = &concat_arrays::<
 
 #[async_trait]
 impl DataAccelerator for CayenneAccelerator {
+    fn ddl_handler(&self) -> Arc<dyn datafusion_ddl::CatalogDdlHandler> {
+        Arc::new(cayenne::CayenneDdlHandler {})
+    }
+    fn dml_handler(
+        &self,
+        catalog: &'static str,
+        schema: &'static str,
+    ) -> Arc<dyn datafusion_dml::CatalogDmlHandler> {
+        Arc::new(cayenne::ddl::CayenneDmlHandler::new(catalog, schema))
+    }
+    #[expect(clippy::too_many_arguments)]
+    async fn merge_input(
+        &self,
+        session: &datafusion::execution::SessionState,
+        default_catalog: &str,
+        default_schema: &str,
+        target_table: &TableReference,
+        source_table: &TableReference,
+        target_qualifier: &str,
+        source_qualifier: &str,
+        on_keys: &[(String, String)],
+        assignment_sql: &[(String, String)],
+    ) -> datafusion::error::Result<LocalMergePlanInput> {
+        cayenne::ddl::build_local_merge_plan_input(
+            session,
+            default_catalog,
+            default_schema,
+            target_table,
+            source_table,
+            target_qualifier,
+            source_qualifier,
+            on_keys,
+            assignment_sql,
+        )
+        .await
+    }
+    fn install_logical_rules(
+        &self,
+        rules: &mut Vec<Arc<dyn OptimizerRule + Send + Sync>>,
+        flags: CayenneOptimizerRules,
+        cte: spicepod::component::runtime::CteMaterialization,
+        is_engine_table: Arc<dyn Fn(&dyn TableProvider) -> bool + Send + Sync>,
+    ) {
+        if cte.is_auto() {
+            insert_cayenne_cte_materialization(rules, Arc::clone(&is_engine_table));
+        }
+        if flags.filter_propagation() {
+            insert_cayenne_filter_propagation_rule(rules, Arc::clone(&is_engine_table));
+        }
+        if flags.cross_join_reassociation() {
+            insert_cayenne_cross_join_reassociation_rule(rules, Arc::clone(&is_engine_table));
+        }
+        if flags.inlist_to_range() {
+            insert_cayenne_inlist_to_range_rewrite(rules, Arc::clone(&is_engine_table));
+        }
+        if flags.semi_join_pushdown() {
+            insert_cayenne_push_down_semi_join(rules, Arc::clone(&is_engine_table));
+        }
+    }
+    fn install_physical_rules(
+        &self,
+        mut state: SessionStateBuilder,
+        flags: CayenneOptimizerRules,
+        exact_join_filter_memory_limit: usize,
+    ) -> SessionStateBuilder {
+        if flags.dynamic_filter_sharing() {
+            state =
+                state.with_physical_optimizer_rule(Arc::new(CayenneDynamicFilterSharing::new()));
+        }
+        if flags.maintained_aggregate() {
+            state = state
+                .with_physical_optimizer_rule(Arc::new(CayenneMaintainedAggregateRewriter::new()));
+        }
+        if flags.stats_aggregate() {
+            state =
+                state.with_physical_optimizer_rule(Arc::new(CayenneStatsAggregateRewriter::new()));
+        }
+        if flags.anti_join_sort_merge() {
+            state = state
+                .with_physical_optimizer_rule(Arc::new(CayenneAntiJoinSortMergeRewriter::new()));
+        }
+        // Opt-in: restores the forked exact in-list join accumulator seam
+        // (`ExactLeftAccumulator`). Off by default — the default path uses
+        // DataFusion 53's native hash-join dynamic-filter pushdown sized by
+        // `configure_hash_join_memory_limits` above. When enabled, clamp the
+        // process-wide shared in-list reservation and register the rewriter
+        // after the sort-merge rewrite so it only touches remaining
+        // `HashJoinExec` nodes.
+        if flags.exact_join_filter() {
+            clamp_maximum_shared_inlist_memory_bytes(exact_join_filter_memory_limit);
+            state = state.with_physical_optimizer_rule(Arc::new(CayenneJoinRewriter::new()));
+        } else {
+            let _ = exact_join_filter_memory_limit;
+        }
+        state
+    }
+    fn extension_planners(
+        &self,
+    ) -> Vec<Arc<dyn datafusion::physical_planner::ExtensionPlanner + Send + Sync>> {
+        vec![Arc::new(CayenneCteMaterializationPlanner)]
+    }
+    fn is_engine_table(&self, provider: &dyn TableProvider) -> bool {
+        provider.is::<cayenne::CayenneTableProvider>()
+    }
+    fn physical_codec(&self) -> Arc<dyn data_accelerator_api::EnginePhysicalCodec> {
+        Arc::new(CayennePhysicalCodec)
+    }
+
     fn install_budgets(&self, budgets: &data_accelerator_api::EngineBudgets) {
         // These process-global limits must be ready for a Cayenne table added
         // through DDL. Only announce them at startup when the initial Spicepod

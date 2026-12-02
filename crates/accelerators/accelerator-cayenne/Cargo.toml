@@ -25,6 +25,10 @@ autotests = false
 description = "Cayenne data accelerator: implements data-accelerator-api::DataAccelerator over the native Cayenne engine."
 
 [dependencies]
+datafusion-ddl = { path = "../../datafusion-ddl" }
+datafusion-dml = { path = "../../datafusion-dml" }
+runtime-proto = { path = "../../runtime-proto" }
+prost.workspace = true
 data-accelerator-api = { path = "../../data-accelerator-api" }
 app = { path = "../../app" }
 cayenne = { path = "../../cayenne", features = ["partition-table-provider"] }

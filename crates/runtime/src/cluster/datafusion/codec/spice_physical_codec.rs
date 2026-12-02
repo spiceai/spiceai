@@ -18,7 +18,6 @@ use crate::Runtime;
 use crate::dataconnector::iceberg_cluster::IcebergClusterTableProvider;
 use arrow_schema::Schema;
 use ballista_core::serde::BallistaPhysicalExtensionCodec;
-use cayenne::provider::CayenneAccelerationExec;
 use data_components::http::provider::{HttpExec, HttpTableProvider};
 use data_connector_api::listing::{
     decode_nan_safe_listing_parquet_scan, is_nan_safe_listing_parquet_payload,
@@ -44,9 +43,9 @@ use runtime_datafusion::extension::bytes_processed::BytesProcessedExec;
 use runtime_execution_plans::{IcebergScanExec, UdtfExec};
 use runtime_metrics::telemetry::track_bytes_processed;
 use runtime_proto::{
-    BytesProcessedExecNode, CayenneAccelerationExecNode, HttpExecNode, HttpPartition,
-    IcebergHashColumn, IcebergPartitioning, IcebergTableScanExecNode, SchemaCastScanExecNode,
-    SpicePhysicalPlanNode, UdtfExecNode, spice_physical_plan_node,
+    BytesProcessedExecNode, HttpExecNode, HttpPartition, IcebergHashColumn, IcebergPartitioning,
+    IcebergTableScanExecNode, SchemaCastScanExecNode, SpicePhysicalPlanNode, UdtfExecNode,
+    spice_physical_plan_node,
 };
 use std::fmt::Debug;
 use std::sync::Arc;
@@ -56,6 +55,7 @@ use super::spice_logical_codec::SpiceLogicalCodec;
 
 /// Serialization support for custom Spice execution nodes
 pub struct SpicePhysicalCodec {
+    engine_codec: Option<Arc<dyn data_accelerator_api::EnginePhysicalCodec>>,
     inner: Arc<dyn PhysicalExtensionCodec>,
     runtime: Option<Arc<Runtime>>,
 }
@@ -70,6 +70,11 @@ impl SpicePhysicalCodec {
     pub fn new(runtime: Arc<Runtime>) -> Result<Arc<Self>> {
         Ok(Arc::new(Self {
             inner: Arc::new(BallistaPhysicalExtensionCodec::default()),
+            engine_codec: runtime
+                .df
+                .accelerator_engine
+                .as_ref()
+                .map(|engine| engine.physical_codec()),
             runtime: Some(runtime),
         }))
     }
@@ -130,9 +135,11 @@ impl PhysicalExtensionCodec for SpicePhysicalCodec {
                 )
                 .fallback_to_new_context(),
             )),
-            Some(spice_physical_plan_node::Node::CayenneAcceleration(_)) => Ok(Arc::new(
-                CayenneAccelerationExec::new(Arc::clone(&inputs[0])),
-            )),
+            Some(spice_physical_plan_node::Node::CayenneAcceleration(_)) => self
+                .engine_codec
+                .as_ref()
+                .ok_or_else(data_accelerator_api::planning::engine_unavailable)?
+                .decode(inputs),
             Some(spice_physical_plan_node::Node::Udtf(node)) => {
                 // Decode the UdtfExec by re-invoking the UDTF
                 let runtime = self.runtime()?;
@@ -322,7 +329,7 @@ impl PhysicalExtensionCodec for SpicePhysicalCodec {
                 )))
             }
             None => {
-                if let Ok(plan) = Self::try_decode_nested_physical_plan(buf, ctx) {
+                if let Ok(plan) = self.try_decode_nested_physical_plan(buf, ctx) {
                     return Ok(plan);
                 }
                 exec_err!("Cannot deserialize unknown execution plan")
@@ -472,13 +479,12 @@ impl PhysicalExtensionCodec for SpicePhysicalCodec {
                     },
                 )),
             }
-        } else if node.is::<CayenneAccelerationExec>() {
-            SpicePhysicalPlanNode {
-                node: Some(spice_physical_plan_node::Node::CayenneAcceleration(
-                    CayenneAccelerationExecNode {},
-                )),
-            }
         } else {
+            if let Some(codec) = &self.engine_codec {
+                if codec.encode(node.as_ref(), buf)? {
+                    return Ok(());
+                }
+            }
             return self.inner.try_encode(node, buf, proto_converter);
         };
 
@@ -631,6 +637,7 @@ fn decode_partitioning(partitioning: Option<&IcebergPartitioning>) -> Result<Par
 
 impl SpicePhysicalCodec {
     fn try_decode_nested_physical_plan(
+        &self,
         buf: &[u8],
         ctx: &TaskContext,
     ) -> Result<Arc<dyn ExecutionPlan>> {
@@ -639,6 +646,7 @@ impl SpicePhysicalCodec {
             ctx,
             &Self {
                 inner: Arc::new(BallistaPhysicalExtensionCodec::default()),
+                engine_codec: self.engine_codec.clone(),
                 runtime: None,
             },
         )
@@ -649,6 +657,7 @@ impl SpicePhysicalCodec {
 mod tests {
     use super::*;
     use arrow_schema::{DataType, Field, Schema};
+    use cayenne::provider::CayenneAccelerationExec;
     use datafusion::common::{JoinType, NullEquality};
     use datafusion::datasource::MemTable;
     use datafusion::datasource::memory::MemorySourceConfig;
@@ -962,6 +971,9 @@ mod tests {
         let join: Arc<dyn ExecutionPlan> = Arc::new(default_join);
         let codec = SpicePhysicalCodec {
             inner: Arc::new(BallistaPhysicalExtensionCodec::default()),
+            engine_codec: Some(data_accelerator_api::DataAccelerator::physical_codec(
+                &accelerator_cayenne::CayenneAccelerator::default(),
+            )),
             runtime: None,
         };
 
@@ -1007,6 +1019,9 @@ mod tests {
 
         let codec = SpicePhysicalCodec {
             inner: Arc::new(BallistaPhysicalExtensionCodec::default()),
+            engine_codec: Some(data_accelerator_api::DataAccelerator::physical_codec(
+                &accelerator_cayenne::CayenneAccelerator::default(),
+            )),
             runtime: None,
         };
         let mut buf = Vec::new();
@@ -1194,6 +1209,9 @@ mod tests {
         );
         let codec = SpicePhysicalCodec {
             inner: Arc::new(BallistaPhysicalExtensionCodec::default()),
+            engine_codec: Some(data_accelerator_api::DataAccelerator::physical_codec(
+                &accelerator_cayenne::CayenneAccelerator::default(),
+            )),
             runtime: None,
         };
         let proto = PhysicalPlanNode::try_from_physical_plan(Arc::clone(&plan), &codec)

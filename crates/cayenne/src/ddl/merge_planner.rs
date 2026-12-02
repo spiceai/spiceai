@@ -24,7 +24,7 @@ use datafusion::common::TableReference;
 use datafusion::datasource::provider_as_source;
 use datafusion::error::{DataFusionError, Result as DFResult};
 use datafusion::execution::SessionState;
-use datafusion::logical_expr::{LogicalPlan, LogicalPlanBuilder};
+use datafusion::logical_expr::LogicalPlanBuilder;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::prelude::{Column, Expr, JoinType, col};
 use datafusion_common::ResolvedTableReference;
@@ -100,14 +100,7 @@ impl CatalogDmlHandler for CayenneDmlHandler {
     }
 }
 
-/// Prepared local MERGE input for the generic [`datafusion_dml::DmlExtensionNode`].
-#[derive(Debug)]
-pub struct LocalMergePlanInput {
-    /// Typed MERGE metadata consumed by the generic DML extension pipeline.
-    pub params: MergeParams,
-    /// Joined and projected logical input whose rows match the target schema.
-    pub projected_input: LogicalPlan,
-}
+pub use data_accelerator_api::LocalMergePlanInput;
 
 /// Build the typed [`MergeParams`] and joined/projected logical input used by
 /// the generic DML extension pipeline for local Cayenne `MERGE`.

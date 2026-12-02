@@ -6362,6 +6362,69 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
 
     #[async_trait::async_trait]
     impl data_accelerator_api::DataAccelerator for RecordingAccelerator {
+        fn ddl_handler(&self) -> Arc<dyn datafusion_ddl::CatalogDdlHandler> {
+            data_accelerator_api::DataAccelerator::ddl_handler(
+                &accelerator_cayenne::CayenneAccelerator::default(),
+            )
+        }
+        fn dml_handler(
+            &self,
+            catalog: &'static str,
+            schema: &'static str,
+        ) -> Arc<dyn datafusion_dml::CatalogDmlHandler> {
+            data_accelerator_api::DataAccelerator::dml_handler(
+                &accelerator_cayenne::CayenneAccelerator::default(),
+                catalog,
+                schema,
+            )
+        }
+        #[expect(clippy::too_many_arguments)]
+        async fn merge_input(
+            &self,
+            _session: &datafusion::execution::SessionState,
+            _default_catalog: &str,
+            _default_schema: &str,
+            _target_table: &TableReference,
+            _source_table: &TableReference,
+            _target_qualifier: &str,
+            _source_qualifier: &str,
+            _on_keys: &[(String, String)],
+            _assignment_sql: &[(String, String)],
+        ) -> datafusion::error::Result<data_accelerator_api::LocalMergePlanInput> {
+            Err(data_accelerator_api::planning::engine_unavailable())
+        }
+        fn install_logical_rules(
+            &self,
+            _rules: &mut Vec<Arc<dyn datafusion::optimizer::OptimizerRule + Send + Sync>>,
+            _flags: data_accelerator_api::CayenneOptimizerRules,
+            _cte: spicepod::component::runtime::CteMaterialization,
+            _is_engine_table: Arc<
+                dyn Fn(&dyn datafusion::catalog::TableProvider) -> bool + Send + Sync,
+            >,
+        ) {
+        }
+        fn install_physical_rules(
+            &self,
+            state: datafusion::execution::SessionStateBuilder,
+            _flags: data_accelerator_api::CayenneOptimizerRules,
+            _exact_join_filter_memory_limit: usize,
+        ) -> datafusion::execution::SessionStateBuilder {
+            state
+        }
+        fn extension_planners(
+            &self,
+        ) -> Vec<Arc<dyn datafusion::physical_planner::ExtensionPlanner + Send + Sync>> {
+            Vec::new()
+        }
+        fn is_engine_table(&self, _provider: &dyn datafusion::catalog::TableProvider) -> bool {
+            false
+        }
+        fn physical_codec(&self) -> Arc<dyn data_accelerator_api::EnginePhysicalCodec> {
+            data_accelerator_api::DataAccelerator::physical_codec(
+                &accelerator_cayenne::CayenneAccelerator::default(),
+            )
+        }
+
         fn configure(&self, _: &std::collections::HashMap<String, String>) {}
         fn install_budgets(&self, _: &data_accelerator_api::EngineBudgets) {}
         fn inline_buffer_defaults(&self) -> (u64, u64) {

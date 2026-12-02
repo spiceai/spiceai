@@ -59,6 +59,11 @@ use std::path::PathBuf;
 use std::{any::Any, collections::HashMap, sync::Arc};
 use tokio::sync::RwLock;
 
+pub mod planning;
+pub use planning::{
+    CayenneOptimizerConfig, CayenneOptimizerRules, EnginePhysicalCodec, LocalMergePlanInput,
+};
+
 pub mod keep_first;
 pub mod pk_write_guard;
 pub mod snapshots;
@@ -595,6 +600,44 @@ pub trait DataAccelerator: Send + Sync {
     fn in_flight_tasks(&self) -> usize;
     fn reset_shutdown(&self);
     fn record_query(&self, tables: &mut dyn Iterator<Item = &TableReference>, latency_ms: f64);
+
+    fn ddl_handler(&self) -> Arc<dyn datafusion_ddl::CatalogDdlHandler>;
+    fn dml_handler(
+        &self,
+        catalog: &'static str,
+        schema: &'static str,
+    ) -> Arc<dyn datafusion_dml::CatalogDmlHandler>;
+    #[expect(clippy::too_many_arguments)]
+    async fn merge_input(
+        &self,
+        session: &datafusion::execution::SessionState,
+        default_catalog: &str,
+        default_schema: &str,
+        target_table: &TableReference,
+        source_table: &TableReference,
+        target_qualifier: &str,
+        source_qualifier: &str,
+        on_keys: &[(String, String)],
+        assignment_sql: &[(String, String)],
+    ) -> datafusion::error::Result<LocalMergePlanInput>;
+    fn install_logical_rules(
+        &self,
+        rules: &mut Vec<Arc<dyn datafusion::optimizer::OptimizerRule + Send + Sync>>,
+        flags: CayenneOptimizerRules,
+        cte: spicepod::component::runtime::CteMaterialization,
+        is_engine_table: Arc<dyn Fn(&dyn TableProvider) -> bool + Send + Sync>,
+    );
+    fn install_physical_rules(
+        &self,
+        state: datafusion::execution::SessionStateBuilder,
+        flags: CayenneOptimizerRules,
+        exact_join_filter_memory_limit: usize,
+    ) -> datafusion::execution::SessionStateBuilder;
+    fn extension_planners(
+        &self,
+    ) -> Vec<Arc<dyn datafusion::physical_planner::ExtensionPlanner + Send + Sync>>;
+    fn is_engine_table(&self, provider: &dyn TableProvider) -> bool;
+    fn physical_codec(&self) -> Arc<dyn EnginePhysicalCodec>;
 
     fn as_any(&self) -> &dyn Any;
 

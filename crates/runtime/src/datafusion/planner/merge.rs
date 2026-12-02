@@ -29,7 +29,7 @@ limitations under the License.
 
 use std::sync::Arc;
 
-use cayenne::ddl::LocalMergePlanInput;
+use data_accelerator_api::LocalMergePlanInput;
 use datafusion::common::TableReference;
 use datafusion::error::{DataFusionError, Result as DFResult};
 use datafusion::execution::SessionState;
@@ -62,6 +62,10 @@ pub(super) async fn plan_distributed_merge(
     ctx: &PlannerContext,
     original_sql: &str,
 ) -> DFResult<LogicalPlan> {
+    let engine = ctx
+        .accelerator_engine
+        .as_ref()
+        .ok_or_else(data_accelerator_api::planning::engine_unavailable)?;
     let Statement::Statement(sql_stmt) = statement else {
         return Err(DataFusionError::Internal(
             "Expected Statement::Statement for MERGE".to_string(),
@@ -138,18 +142,19 @@ pub(super) async fn plan_distributed_merge(
             params,
             projected_input,
             ..
-        } = cayenne::ddl::build_local_merge_plan_input(
-            session,
-            SPICE_DEFAULT_CATALOG,
-            SPICE_DEFAULT_SCHEMA,
-            &target_ref,
-            &source_ref,
-            &target_qualifier,
-            &source_qualifier,
-            &on_keys,
-            &assignment_sql,
-        )
-        .await?;
+        } = engine
+            .merge_input(
+                session,
+                SPICE_DEFAULT_CATALOG,
+                SPICE_DEFAULT_SCHEMA,
+                &target_ref,
+                &source_ref,
+                &target_qualifier,
+                &source_qualifier,
+                &on_keys,
+                &assignment_sql,
+            )
+            .await?;
 
         return Ok(LogicalPlan::Extension(Extension {
             node: Arc::new(DmlExtensionNode::new_with_count_output(

@@ -7780,6 +7780,7 @@ impl DataFusion {
             .await?;
 
         let ctx = planner::PlannerContext {
+            accelerator_engine: self.accelerator_engine.clone(),
             catalog_mode: if self.has_cayenne_catalog() {
                 planner::CatalogMode::Cayenne
             } else {
