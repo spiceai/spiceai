@@ -140,10 +140,7 @@ pub async fn first_unready_accelerated_table(
     // RwLock guard across the get_table awaits.
     let table_refs: Vec<TableReference> = accelerated_tables(app).into_keys().collect();
     for table_ref in table_refs {
-        if matches!(
-            status.get_dataset_status(&table_ref),
-            Some(crate::status::ComponentStatus::Error(_))
-        ) {
+        if dataset_failed_to_load(status, &table_ref) {
             continue;
         }
         if df.get_table(&table_ref).await.is_none() {
@@ -151,6 +148,22 @@ pub async fn first_unready_accelerated_table(
         }
     }
     None
+}
+
+/// Whether `table`'s dataset failed to load (status `Error`, for example a
+/// configuration the accelerator refuses). Such a dataset has no table, so its
+/// partitions can be neither loaded by an executor nor encoded by the scheduler:
+/// the readiness gate does not wait for it, discovery gives it no partitions,
+/// and initial allocation leaves out any it was assigned before it failed.
+#[must_use]
+pub fn dataset_failed_to_load(
+    status: &crate::status::RuntimeStatus,
+    table: &TableReference,
+) -> bool {
+    matches!(
+        status.get_dataset_status(table),
+        Some(crate::status::ComponentStatus::Error(_))
+    )
 }
 
 /// Helper to find all tables with acceleration partitioning configured, along with their partitioning columns.

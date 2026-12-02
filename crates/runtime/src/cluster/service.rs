@@ -997,7 +997,14 @@ impl ClusterService for ClusterServiceImpl {
             // executor so a reconnecting or failed-over executor recovers its
             // existing assignments. On a cold start this is empty; the first
             // assignment cycle assigns and pushes shortly after.
+            let status = self.datafusion.runtime_status();
             for table_ref in super::partition::accelerated_tables(app).keys() {
+                // A dataset that failed to load has no table to encode its
+                // partitions against, and this executor cannot load them
+                // either; the readiness gate above skips it the same way.
+                if super::partition::dataset_failed_to_load(&status, table_ref) {
+                    continue;
+                }
                 let Some(metadata) = partition_store.get_cached_table_metadata(table_ref) else {
                     continue;
                 };

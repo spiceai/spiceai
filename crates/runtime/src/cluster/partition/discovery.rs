@@ -61,6 +61,16 @@ pub(crate) async fn query_source_partitions(
         return Ok(Vec::new());
     }
 
+    // A dataset that failed to load has no partitions to assign: no executor
+    // could load them, and the scheduler could not encode them to send. The
+    // source query below finds no table for it; the static path must not
+    // assign its partitions either.
+    if super::dataset_failed_to_load(&df.runtime_status(), table) {
+        return Err(Error::NotAcceleratedTable {
+            table: table_name.clone(),
+        });
+    }
+
     // Fast path: if every partition expression has a statically known value set,
     // generate partition values without querying the source table.
     if let Some(values) = try_static_partition_values(partitioning) {
