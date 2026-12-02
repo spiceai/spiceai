@@ -2075,12 +2075,31 @@ async fn movable_orders(
     Arc<dyn TableProvider>,
     SessionContext,
 ) {
+    movable_orders_with(base, flag, ids, &[]).await
+}
+
+/// [`movable_orders`], with `params` added to the acceleration's.
+async fn movable_orders_with(
+    base: &Path,
+    flag: &str,
+    ids: std::ops::Range<i64>,
+    params: &[(&str, &str)],
+) -> (
+    Arc<CayenneAccelerator>,
+    Arc<dyn TableProvider>,
+    SessionContext,
+) {
     use datafusion_table_providers::util::column_reference::ColumnReference;
     use datafusion_table_providers::util::constraints::UpsertOptions;
     use runtime_acceleration::acceleration::OnConflictBehavior;
 
     let mut source = dataset(base, "orders", flag, Mode::File);
     let mut acceleration = source.acceleration().expect("acceleration").clone();
+    for (name, value) in params {
+        acceleration
+            .params
+            .insert((*name).to_string(), (*value).to_string());
+    }
     let key = ColumnReference::new(vec!["id".into()]);
     acceleration.primary_key = Some(key.clone());
     acceleration
@@ -2547,6 +2566,114 @@ async fn check_key_update_across_partitions(flag: &str) {
     );
     assert_eq!(cluster_rows(&table).await, before, "{flag}");
     accelerator.release_writer_leases().await;
+}
+
+/// Every directory under `root` whose name is `name`, with every directory below
+/// each.
+fn directories_named(root: &Path, name: &str) -> Vec<std::path::PathBuf> {
+    fn below(dir: &Path, found: &mut Vec<std::path::PathBuf>) {
+        found.push(dir.to_path_buf());
+        for entry in std::fs::read_dir(dir).expect("read directory").flatten() {
+            if entry.file_type().expect("file type").is_dir() {
+                below(&entry.path(), found);
+            }
+        }
+    }
+    let mut found = Vec::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        for entry in std::fs::read_dir(&dir).expect("read directory").flatten() {
+            if !entry.file_type().expect("file type").is_dir() {
+                continue;
+            }
+            if entry.file_name().to_string_lossy() == name {
+                below(&entry.path(), &mut found);
+            } else {
+                pending.push(entry.path());
+            }
+        }
+    }
+    found
+}
+
+fn set_writable(directories: &[std::path::PathBuf], writable: bool) {
+    use std::os::unix::fs::PermissionsExt;
+    for directory in directories {
+        std::fs::set_permissions(
+            directory,
+            std::fs::Permissions::from_mode(if writable { 0o755 } else { 0o555 }),
+        )
+        .expect("set directory permissions");
+    }
+}
+
+/// A key UPDATE that fails while writing one partition changes no partition: the
+/// partition written before it keeps its rows too.
+async fn check_key_update_failure_changes_no_partition(flag: &str) {
+    let base = tempfile::tempdir().expect("directory");
+    // Every write goes to the partition's files: none is kept in the metastore.
+    let (accelerator, table, ctx) = movable_orders_with(
+        base.path(),
+        flag,
+        1..3,
+        &[
+            ("cayenne_inline_max_rows", "0"),
+            ("cayenne_inline_max_bytes", "0"),
+            ("cayenne_inline_max_buffer_bytes", "0"),
+        ],
+    )
+    .await;
+    let before = vec![(1, 10), (2, 20)];
+    assert_eq!(cluster_rows(&table).await, before, "{flag}: setup");
+    // Partitions are written in table-id order; the later one's write fails.
+    let ids = [
+        child_table_id(&partition_holding(&table, 10).await),
+        child_table_id(&partition_holding(&table, 20).await),
+    ];
+    let later = ids.iter().max().expect("two partitions");
+    let directories = directories_named(base.path(), later);
+    assert!(
+        !directories.is_empty(),
+        "{flag}: no data directory for partition {later}"
+    );
+    set_writable(&directories, false);
+    let result = async {
+        ctx.sql("UPDATE orders SET id = id + 10")
+            .await?
+            .collect()
+            .await
+    }
+    .await;
+    set_writable(&directories, true);
+    let rows = cluster_rows(&table).await;
+    assert!(
+        result.is_err(),
+        "{flag}: the write to a read-only partition must fail; rows={rows:?}"
+    );
+    assert_eq!(rows, before, "{flag}: result={result:?}");
+    // The failed statement leaves no partition unable to take the next write.
+    ctx.sql("UPDATE orders SET id = id + 10")
+        .await
+        .expect("plan key update")
+        .collect()
+        .await
+        .expect("update every key");
+    assert_eq!(
+        cluster_rows(&table).await,
+        vec![(11, 10), (12, 20)],
+        "{flag}"
+    );
+    accelerator.release_writer_leases().await;
+}
+
+#[tokio::test]
+async fn a_failed_key_update_changes_no_partition_sqlite() {
+    check_key_update_failure_changes_no_partition("disabled").await;
+}
+
+#[tokio::test]
+async fn a_failed_key_update_changes_no_partition_object_native() {
+    check_key_update_failure_changes_no_partition("enabled").await;
 }
 
 #[tokio::test]

@@ -17783,6 +17783,22 @@ impl CayenneTableProvider {
         ))
     }
 
+    /// This provider, writing as a table that keeps the last version of each
+    /// primary key, with conflict detection on: a staged write of rows
+    /// supersedes the stored rows of their keys. A key `UPDATE` stages through
+    /// it, whatever the table's own `on_conflict`, since its new keys have been
+    /// checked against every stored key it does not replace.
+    #[must_use]
+    pub(crate) fn upserting_by_key(mut self) -> Self {
+        self.table_metadata.on_conflict = Some(OnConflict::Upsert(
+            datafusion_table_providers::util::column_reference::ColumnReference::new(
+                self.table_metadata.primary_key.clone(),
+            ),
+        ));
+        self.table_metadata.vortex_config.pk_conflict_detection = PkConflictDetection::Auto;
+        self
+    }
+
     /// This provider, counting into `rows` the rows its writes receive but do
     /// not keep.
     #[must_use]

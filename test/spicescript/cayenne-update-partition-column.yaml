@@ -124,3 +124,12 @@ steps:
   - source-exec: { src: "UPDATE model SET v = v + 1 WHERE id = 5" }
   - query: SELECT id, region, v FROM ev
     oracle-sql: SELECT id, region, v FROM model
+
+  # Every row takes a new key, several of them a key another row (in another
+  # partition when partitioned) gives up in the same statement.
+  - spice-exec: "UPDATE ev SET id = id + 1"
+  - source-exec: { src: "UPDATE model SET id = id + 1" }
+  - query: SELECT id, region, v FROM ev
+    oracle-sql: SELECT id, region, v FROM model
+  - query: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM ev
+    oracle-sql: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM model

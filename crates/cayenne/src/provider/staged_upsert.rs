@@ -516,6 +516,15 @@ impl CayenneTableProvider {
         }
     }
 
+    /// [`Self::transaction_write_token`], for a caller that already holds this
+    /// table's write lock.
+    pub(crate) async fn transaction_write_token_while_locked(&self) -> TransactionWriteToken {
+        TransactionWriteToken {
+            stage_seq: self.sequence_high_water().await,
+            staging_clean: !self.has_inflight_staging_appends(),
+        }
+    }
+
     /// Stage a primary-key upsert **off-lock** for a transaction: validation +
     /// encode run without `write_lock`; the guard is acquired and `token`
     /// re-checked at [`CayenneStagedUpsert::commit`]. The caller must have
