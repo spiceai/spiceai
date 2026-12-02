@@ -267,9 +267,9 @@ aws-smithy-runtime-api = "1.11.6"
 aws-smithy-types = "1.4.5"
 axum = { version = "0.8", features = ["macros"] }
 backoff = { path = "crates/backoff" }
-ballista-core = { git = "https://github.com/spiceai/datafusion-ballista.git", rev = "6e7a8775a6deb99c2ebf924f1ff5b3111d38e615" } # branch: spiceai-55
-ballista-executor = { git = "https://github.com/spiceai/datafusion-ballista.git", rev = "6e7a8775a6deb99c2ebf924f1ff5b3111d38e615" }
-ballista-scheduler = { git = "https://github.com/spiceai/datafusion-ballista.git", rev = "6e7a8775a6deb99c2ebf924f1ff5b3111d38e615" }
+ballista-core = { git = "https://github.com/spiceai/datafusion-ballista.git", rev = "dcae2414f0dec863c4e6364d78e9c28ca00a7f2c" } # branch: spiceai-55
+ballista-executor = { git = "https://github.com/spiceai/datafusion-ballista.git", rev = "dcae2414f0dec863c4e6364d78e9c28ca00a7f2c" }
+ballista-scheduler = { git = "https://github.com/spiceai/datafusion-ballista.git", rev = "dcae2414f0dec863c4e6364d78e9c28ca00a7f2c" }
 base64 = "0.22.1"
 bb8 = "0.9"
 bb8-postgres = "0.9"
@@ -469,11 +469,11 @@ sysinfo = "0.38.4"
 system-adapter-protocol = { git = "https://github.com/spiceai/spicebench.git", rev = "8a90555dcb14e2bbbde8263d225f2c4e7ee547fc", features = ["client", "server"] }
 tantivy = "0.26.0"
 tempfile = "3"
-tiberius = { git = "https://github.com/spiceai/tiberius", rev = "9ae93c65222b51b0579945ffce5cba053cb23cca", default-features = false, features = [
+tiberius = { git = "https://github.com/spiceai/tiberius", rev = "bee2c7f12a2d47c788e81f166d730f885c29c311", default-features = false, features = [
     "tds73",
     "rustls",
     "chrono",
-] } # spiceai branch
+] } # branch: refs/pull/3/head (spiceai/tiberius#3; on spiceai as squash 7db4348e on top of 19e3046c, which this pin leaves out)
 tokenizers = "0.21.2"
 tokio = { version = "1", features = [
     "io-std",
