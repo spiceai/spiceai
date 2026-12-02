@@ -92,6 +92,7 @@ postgres-protocol = { workspace = true, optional = true }
 rand.workspace = true
 rdkafka = { workspace = true, features = ["ssl-vendored"], optional = true }
 regex.workspace = true
+redact = { path = "../redact", optional = true }
 reqwest.workspace = true
 runtime-checkpoint-api = { path = "../runtime-checkpoint-api" }
 runtime-metrics = { path = "../runtime-metrics" }
@@ -146,7 +147,7 @@ rdkafka = { workspace = true, features = ["cmake-build"], optional = true }
 
 [features]
 bench = [] # Feature for benchmarking that exposes internal functions
-adbc = ["dep:adbc_core", "dep:adbc_driver_manager", "datafusion-table-providers/adbc-federation"]
+adbc = ["dep:adbc_core", "dep:adbc_driver_manager", "dep:redact", "datafusion-table-providers/adbc-federation"]
 databricks = ["delta_lake", "spark_connect"]
 debezium = ["dep:rdkafka", "dep:apache-avro"]
 default = []

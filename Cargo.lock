@@ -6341,7 +6341,9 @@ dependencies = [
 name = "data-connector-types"
 version = "2.4.3"
 dependencies = [
+ "datafusion",
  "globset",
+ "redact",
  "runtime-component",
  "snafu",
 ]
@@ -6453,6 +6455,7 @@ dependencies = [
  "postgres-protocol",
  "rand 0.10.1",
  "rdkafka",
+ "redact",
  "regex",
  "reqwest 0.13.4",
  "runtime-checkpoint-api",
@@ -16715,6 +16718,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d3edd4d5d42c92f0a659926464d4cce56b562761267ecf0f469d85b7de384175"
 
 [[package]]
+name = "redact"
+version = "2.4.3"
+dependencies = [
+ "percent-encoding",
+]
+
+[[package]]
 name = "redis"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -17606,6 +17616,7 @@ dependencies = [
  "rayon",
  "rcgen",
  "rdkafka",
+ "redact",
  "regex",
  "repl",
  "reqwest 0.13.4",
@@ -18201,6 +18212,7 @@ dependencies = [
  "object_store 0.13.2",
  "object_store_spawn",
  "rand 0.10.1",
+ "redact",
  "reqwest 0.13.4",
  "secrecy",
  "serde",
@@ -18225,6 +18237,7 @@ version = "2.4.3"
 dependencies = [
  "async-trait",
  "itertools 0.14.0",
+ "redact",
  "runtime-parameter-spec",
  "runtime-parameters-derive",
  "runtime-parameters-typed",
