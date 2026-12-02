@@ -1264,7 +1264,9 @@ mod tests {
         std::os::unix::fs::symlink(real.join(".spice/data/.instance"), &dangling)
             .expect("dangling symlink");
         assert_eq!(
-            resolved_path(&dangling).await.expect("resolve the dangling link"),
+            resolved_path(&dangling)
+                .await
+                .expect("resolve the dangling link"),
             direct
         );
         assert_eq!(
@@ -1276,7 +1278,9 @@ mod tests {
         // A link that points at itself is an error, not a loop.
         let looped = root.path().join("looped");
         std::os::unix::fs::symlink(&looped, &looped).expect("self link");
-        assert!(resolved_path(&looped.join("x")).await.is_err());
+        resolved_path(&looped.join("x"))
+            .await
+            .expect_err("a self-referencing link is an error");
         assert_ne!(
             resolved_path(&real.join(".spice/data/.instance"))
                 .await
