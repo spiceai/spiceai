@@ -22135,7 +22135,7 @@ dependencies = [
 [[package]]
 name = "tiberius"
 version = "0.12.3"
-source = "git+https://github.com/spiceai/tiberius?rev=9ae93c65222b51b0579945ffce5cba053cb23cca#9ae93c65222b51b0579945ffce5cba053cb23cca"
+source = "git+https://github.com/spiceai/tiberius?rev=bee2c7f12a2d47c788e81f166d730f885c29c311#bee2c7f12a2d47c788e81f166d730f885c29c311"
 dependencies = [
  "async-trait",
  "asynchronous-codec",

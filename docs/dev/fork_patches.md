@@ -135,7 +135,7 @@ own section below — a count here would be one more thing to keep true by hand.
 | [spark-connect-rs](#spark-connect-rs) | `18ae9bd3ac5c447612f292e41bf348a5c6ed9b50` | `spiceai-59-2` |
 | [text-embeddings-inference](#mistralrs-and-text-embeddings-inference) | `ac4e457936bc11c9b4fee453f2be33133d3146d8` | `spiceai` |
 | [text-splitter](#text-splitter) | `58f9c21006e01e5e968c5de80a0398b3f5ec439a` | `spiceai` |
-| [tiberius](#dependency-only-forks) | `9ae93c65222b51b0579945ffce5cba053cb23cca` | `spiceai` |
+| [tiberius](#tiberius) | `bee2c7f12a2d47c788e81f166d730f885c29c311` | `refs/pull/3/head` (spiceai/tiberius#3, squash-merged to `spiceai` as `7db4348e` on top of `19e3046c`, which this pin leaves out) |
 | [tokio-rusqlite](#rusqlite-and-tokio-rusqlite) | `b10df82e3bbc4f4700562a14a3a00714cbc2f0c7` | `spiceai` |
 | [vortex](#vortex) | `e9959de8e0e8c39f04f4dcd9adb68b2438bfc697` | `spiceai-55` |
 
@@ -994,6 +994,17 @@ workflow, and two lint-only upstream commits cherry-picked ahead of v0.28.0
 Re-confirm this at the next bump rather than assuming it: if a Spice patch becomes
 necessary again, it needs a row here and a guard.
 
+## tiberius
+
+Upstream [prisma/tiberius](https://github.com/prisma/tiberius). The fork also
+carries the `rustls` 0.23 upgrade, so the connector uses the workspace's `rustls`,
+and feature-gating so its TLS modules compile with TLS off; this workspace always
+enables `tiberius`'s `rustls` feature.
+
+| Patch | What breaks if it is lost | Loss | Guard |
+|---|---|---|---|
+| Nothing reserved up front from a declared `MAX` or `XML` value length and at most 1 MiB from a declared `IMAGE`, `TEXT` or `NTEXT` length; the buffer then grows toward the declared length to at most twice the data that has arrived, or 8 elements if that is more (spiceai/tiberius#3) | A SQL Server that declares a value longer than it sends makes `spiced` reserve the declared length before any data arrives; a length the host cannot allocate aborts the process. Losing only the growth toward the declared length lets honest `VARBINARY(MAX)` values of any size, and `IMAGE` values over 1 MiB, keep up to twice their size while `spiced` holds them | silent (crash / memory) | **GAP** — the fork's `plp`, `image`, `text` and `column_data` decode tests guard it there. The decoders are private to the crate, so a guard here needs a TDS endpoint that declares more than it sends |
+
 ## Dependency-only forks
 
 These forks exist to move a dependency version, not to change behaviour. A lost
@@ -1002,7 +1013,6 @@ patch is a build failure, so no behaviour guard applies.
 | Fork | Why it is forked |
 |---|---|
 | `reqwest-eventsource` | `reqwest` 0.13 bound |
-| `tiberius` | `rustls` 0.23 upgrade, and feature-gating so the TLS modules compile with TLS off |
 | `tokio-rusqlite` | `rusqlite` 0.40 bound |
 | `candle-cublaslt`, `candle-layer-norm`, `candle-rotary` | Windows/MSVC CUDA build fixes and `cudarc`/`candle` version bounds |
 
@@ -1010,7 +1020,7 @@ patch is a build failure, so no behaviour guard applies.
 
 ## Open gaps
 
-**77 rows above are marked GAP** — they have no repo-side guard. Every one of them
+**78 rows above are marked GAP** — they have no repo-side guard. Every one of them
 is accounted for below; `scripts/check_fork_patches.py` fails if that count and this
 sentence disagree, so the list cannot quietly fall behind the tables.
 
@@ -1116,6 +1126,13 @@ They are not equal in consequence; this is the order to close them in.
 10. `orc-rust` in-codec decode allowance — losing it lets one compressed metadata
    chunk decode in full before the stream is rejected. A guard needs a memory
    measurement around one ORC open; the rejection itself is guarded.
+
+    `tiberius`'s bound on the memory reserved up front from a declared `MAX`,
+    `XML`, `IMAGE`, `TEXT` or `NTEXT` value length has no guard here at all:
+    losing it lets a declared length reserve that much memory before any data
+    arrives. The fork's decode tests guard it there; a guard here needs a TDS
+    endpoint that declares more than it sends.
+
 11. `datafusion-federation` rebuilding a local `DISTINCT ON` with its sort keys (federation PR #97) — covered by the
    fork's test only. A guard here runs a federated `DISTINCT ON ... ORDER BY` whose sort stays local and checks
    that the query answers instead of panicking its worker.
