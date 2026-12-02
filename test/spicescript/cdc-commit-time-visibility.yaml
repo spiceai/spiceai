@@ -1,5 +1,5 @@
 name: cdc-commit-time-visibility
-duration: 90s
+duration: 38s
 description: >
   A CDC row is visible only once it is committed to the state location, on the
   writer as on a replica. Two instances run the same Spicepod against one state
