@@ -19,6 +19,9 @@ run against the macOS build, in E2E Test CI's `spicescript: macOS smoke` job;
 their sources must be `files`, `mock-http` or `duckdb`, since those runners
 have no Docker.
 
+The [connector coverage audit](connector-coverage.md) maps the embedded
+connector migration and the remaining file, HTTP and DuckLake integration cases.
+
 ## Layout
 
 | Path | Holds |

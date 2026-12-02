@@ -24,6 +24,13 @@
       "x86_64-apple-darwin": "2526753e4f10ce8a0c9c45ba634e59d7c07e4aace9a21304a0fa86fb089b7039"
     }
   },
+  "sccache": {
+    "version": "v0.9.1",
+    "url": "https://github.com/mozilla/sccache/releases/download/{version}/sccache-{version}-{target}.tar.gz",
+    "sha256": {
+      "x86_64-unknown-linux-musl": "911f611db54e48dc50c32232462a99848824be5ba0f6f52cc33903712cd78715"
+    }
+  },
   "pdfium": {
     "crate": "liteparse-pdfium-sys",
     "crate_version": "1.3.0",

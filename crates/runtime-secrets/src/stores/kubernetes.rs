@@ -81,6 +81,16 @@ pub enum Error {
 
     #[snafu(display("Unable to get secret from K8S: {source}"))]
     UnableToGetK8SSecret { source: reqwest::Error },
+
+    #[snafu(display(
+        "The Kubernetes API returned HTTP {status} for secret '{secret_name}' in namespace '{namespace}'.{advice}"
+    ))]
+    K8SSecretStatus {
+        status: u16,
+        advice: &'static str,
+        secret_name: String,
+        namespace: String,
+    },
 }
 
 #[derive(Debug, Snafu)]
@@ -112,6 +122,32 @@ struct KubernetesClient {
 fn secret_url(namespace: &str, secret_name: &str) -> String {
     let encoded_secret_name = utf8_percent_encode(secret_name, PATH_SEGMENT_ENCODE_SET);
     format!("{KUBERNETES_API_SERVER}/api/v1/namespaces/{namespace}/secrets/{encoded_secret_name}")
+}
+
+/// The store reads every key from one named secret, so any status that is not
+/// a success is an error: a secret that does not exist (404), a service
+/// account without access (401, 403), a redirect or a server error. None of
+/// them means that a key is missing.
+fn check_secret_status(
+    status: reqwest::StatusCode,
+    secret_name: &str,
+    namespace: &str,
+) -> Result<()> {
+    if status.is_success() {
+        return Ok(());
+    }
+    let advice = match status.as_u16() {
+        401 | 403 | 404 => {
+            " Check that the secret exists and that the pod's service account can get secrets in that namespace."
+        }
+        _ => "",
+    };
+    Err(Error::K8SSecretStatus {
+        status: status.as_u16(),
+        advice,
+        secret_name: secret_name.to_string(),
+        namespace: namespace.to_string(),
+    })
 }
 
 fn trim_single_trailing_newline(value: &str) -> &str {
@@ -190,12 +226,14 @@ impl KubernetesClient {
 
         let url = secret_url(namespace, secret_name);
 
-        let kubernetes_secret = client
+        let response = client
             .get(url.clone())
             .bearer_auth(token.expose_secret())
             .send()
             .await
-            .context(UnableToGetK8SSecretSnafu)?
+            .context(UnableToGetK8SSecretSnafu)?;
+        check_secret_status(response.status(), secret_name, namespace)?;
+        let kubernetes_secret = response
             .json::<HashMap<String, serde_json::value::Value>>()
             .await
             .context(UnableToGetK8SSecretSnafu)?;
@@ -290,7 +328,35 @@ impl SecretStore for KubernetesSecretStore {
 
 #[cfg(test)]
 mod tests {
-    use super::{secret_url, trim_single_trailing_newline};
+    use super::{check_secret_status, secret_url, trim_single_trailing_newline};
+
+    #[test]
+    fn a_secret_status_that_is_not_a_success_is_an_error() {
+        let check = |status: u16| {
+            check_secret_status(
+                reqwest::StatusCode::from_u16(status).expect("status"),
+                "pg",
+                "default",
+            )
+        };
+        check(200).expect("a success status is not an error");
+        for status in [302, 304, 401, 403, 404, 500, 503] {
+            let message = check(status)
+                .expect_err("a status that is not a success must not read as a missing key")
+                .to_string();
+            assert!(
+                message.contains(&format!("HTTP {status}"))
+                    && message.contains("'pg'")
+                    && message.contains("'default'"),
+                "{message}"
+            );
+            assert_eq!(
+                message.contains("service account"),
+                matches!(status, 401 | 403 | 404),
+                "{message}"
+            );
+        }
+    }
 
     #[test]
     fn secret_url_encodes_secret_name() {

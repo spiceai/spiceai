@@ -33,6 +33,7 @@ and the source disagree.
   before.
 - **`cargo-deny`**: the release archive for each target, installed by the
   `install-cargo-deny` action.
+- **`sccache`**: the Linux release archive, installed by the `setup-sccache` action.
 - **`pdfium`**: the PDFium archive that the build script of `liteparse-pdfium-sys`
   downloads, for each Linux target. The `setup-pdfium` action unpacks it into that build
   script's cache directory, so the build does not download it. The build script names its
