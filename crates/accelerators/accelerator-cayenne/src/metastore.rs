@@ -1026,7 +1026,13 @@ async fn ensure_state_location_is_shared(source: &dyn AccelerationSource) -> Res
         return Ok(());
     };
     let instance = Path::new(&spice_data_base_path()).join(INSTANCE_STATE_DIR);
-    let same = resolved_path(&shared_dir).await == resolved_path(&instance).await;
+    let resolve = |path: PathBuf| async move {
+        resolved_path(&path)
+            .await
+            .boxed()
+            .context(AccelerationInitializationFailedSnafu)
+    };
+    let same = resolve(shared_dir).await? == resolve(instance).await?;
     ensure!(
         !same,
         InvalidConfigurationSnafu {
@@ -1039,23 +1045,27 @@ async fn ensure_state_location_is_shared(source: &dyn AccelerationSource) -> Res
 /// `path` with every symbolic link resolved, including when `path` does not exist
 /// yet: the deepest ancestor that exists is resolved, and the rest of `path` is
 /// appended to it, so two spellings of one directory compare equal before it is
-/// created.
-async fn resolved_path(path: &Path) -> PathBuf {
+/// created. Any failure other than a missing directory is returned.
+async fn resolved_path(path: &Path) -> std::io::Result<PathBuf> {
     let mut missing = Vec::new();
     let mut existing = path;
     loop {
-        if let Ok(resolved) = tokio::fs::canonicalize(existing).await {
-            return missing
-                .iter()
-                .rev()
-                .fold(resolved, |resolved, component| resolved.join(component));
+        match tokio::fs::canonicalize(existing).await {
+            Ok(resolved) => {
+                return Ok(missing
+                    .iter()
+                    .rev()
+                    .fold(resolved, |resolved, component| resolved.join(component)));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
         }
         match (existing.parent(), existing.file_name()) {
             (Some(parent), Some(name)) => {
                 missing.push(name.to_os_string());
                 existing = parent;
             }
-            _ => return path.to_path_buf(),
+            _ => return Ok(path.to_path_buf()),
         }
     }
 }
@@ -1203,8 +1213,12 @@ mod tests {
         std::fs::create_dir(&real).expect("create the real directory");
         let link = root.path().join("link");
         std::os::unix::fs::symlink(&real, &link).expect("symlink");
-        let through_link = resolved_path(&link.join(".spice/data/instance")).await;
-        let direct = resolved_path(&real.join(".spice/data/instance")).await;
+        let through_link = resolved_path(&link.join(".spice/data/instance"))
+            .await
+            .expect("resolve through the link");
+        let direct = resolved_path(&real.join(".spice/data/instance"))
+            .await
+            .expect("resolve directly");
         assert_eq!(through_link, direct);
         assert!(
             !through_link.exists(),
@@ -1212,8 +1226,12 @@ mod tests {
             through_link.display()
         );
         assert_ne!(
-            resolved_path(&real.join(".spice/data/instance")).await,
-            resolved_path(&real.join(".spice/data/other")).await
+            resolved_path(&real.join(".spice/data/instance"))
+                .await
+                .expect("resolve instance"),
+            resolved_path(&real.join(".spice/data/other"))
+                .await
+                .expect("resolve other")
         );
     }
 
