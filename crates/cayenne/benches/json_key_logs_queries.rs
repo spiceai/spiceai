@@ -349,12 +349,15 @@ fn percentile(sorted: &[Duration], percent: f64) -> Duration {
 
 fn report(label: &str, what: &str, samples: &mut [Duration]) {
     samples.sort_unstable();
+    // Milliseconds at every size, so a phase of a second or more is reported to
+    // the same 0.01 ms as a shorter one.
+    let ms = |duration: Duration| format!("{:.2}ms", duration.as_secs_f64() * 1000.0);
     println!(
-        "  {label} {what:<34} P99 {:>10.2?} P99.9 {:>10.2?} max {:>10.2?} min {:>10.2?} ({} samples)",
-        percentile(samples, 99.0),
-        percentile(samples, 99.9),
-        samples[samples.len() - 1],
-        samples[0],
+        "  {label} {what:<34} P99 {:>10} P99.9 {:>10} max {:>10} min {:>10} ({} samples)",
+        ms(percentile(samples, 99.0)),
+        ms(percentile(samples, 99.9)),
+        ms(samples[samples.len() - 1]),
+        ms(samples[0]),
         samples.len()
     );
 }
