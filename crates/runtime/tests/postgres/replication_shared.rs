@@ -427,7 +427,7 @@ fn num_rows(envelope: &ChangeEnvelope) -> usize {
 /// live stream. Lag-based readiness emits zero-row heartbeats on a caught-up
 /// source, so "the next envelope is my change" is no longer valid — real change
 /// batches always carry rows, heartbeats never do.
-pub(super) async fn next_change_envelope(
+async fn next_change_envelope(
     stream: &mut ChangesStream,
     what: &str,
 ) -> Result<ChangeEnvelope, anyhow::Error> {

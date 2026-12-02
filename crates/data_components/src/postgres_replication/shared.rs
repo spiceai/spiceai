@@ -2547,19 +2547,13 @@ async fn attach_member(
         &source.params,
         &schema_name,
         &table_name,
-        params.previous_slot.as_ref(),
+        params.previous_slot.as_deref(),
     )
     .await?;
     apply_slot_setup(source, &setup, &metrics).await;
-    // Held with the member's stream below, so the re-check stops, and the gauge
-    // clears, when the stream is dropped or this attach fails part way.
-    let previous_slot_watch = super::previous_slot::report_and_watch(
-        &dataset_name,
-        &params,
-        setup.previous_slot.clone(),
-        setup.slot.retention_posture,
-        &metrics,
-    );
+    if let (Some(previous), Some(outcome)) = (&params.previous_slot, &setup.previous_slot) {
+        super::previous_slot::report(&dataset_name, previous, outcome);
+    }
 
     let rejoining = lock(&source.detached).remove(&member_key);
     // Snapshot when this slot epoch has no usable history for the table:
@@ -2978,11 +2972,7 @@ async fn attach_member(
         >())
     };
 
-    let stream: ChangesStream = Box::pin(head.chain(receiver));
-    Ok(match previous_slot_watch {
-        Some(watch) => super::previous_slot::keep_while_streaming(stream, watch),
-        None => stream,
-    })
+    Ok(Box::pin(head.chain(receiver)))
 }
 
 /// Render the slot lifetime a member needs for

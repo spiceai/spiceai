@@ -1,15 +1,18 @@
 name: cayenne-vnext-rollback
-duration: 127s
+duration: 72s
 description: >
   An upgrade into the object-native Cayenne metastore, a rollback, and an
   upgrade again, with a full acceleration and PostgreSQL and MySQL change
   capture. The release keeps them in the SQLite metastore; the binary under
   test loads each from its source instead, follows the sources further, and
   leaves the release's copy exactly as it was. Default slots keep the two
-  copies' acknowledgements separate; an explicit slot shares them. The release
-  then starts again on that copy while the sources changed again, and must
-  answer as its sources do, even when the upgraded copy acknowledged changes
-  the release's copy does not hold. Upgrading again
+  copies' acknowledgements separate, and the upgraded build drops the
+  release's slot so the source stops retaining WAL for it; an explicit slot
+  shares them. The release then starts again on that copy while the sources
+  changed again, and must answer as its sources do: with its slot missing it
+  rebuilds from the source (retention_lost), and with an explicit slot the
+  upgraded copy acknowledged changes the release's copy does not hold
+  (acknowledged_past). Upgrading again
   serves each dataset from its object-native copy, which catches up from its
   source in turn.
 
@@ -119,37 +122,29 @@ steps:
     oracle-sql: SELECT * FROM ma
     eventually: 60s
   # A shared slot must advance past the release's saved position. The default
-  # location-scoped slot advances independently and leaves the release's slot
-  # unchanged. Both checks require a slot, so neither can pass on an empty join.
+  # location-scoped slot advances independently, and the upgraded build drops
+  # the release's slot, which nothing consumes any more.
   - source-query:
       pg: "SELECT CASE WHEN count(*) = 1 AND bool_and(s.confirmed_flush_lsn > a.before) THEN 'advanced' ELSE 'not yet' END AS slot FROM pg_replication_slots s JOIN acked a USING (slot_name)"
     when: { slot: explicit }
     expect: { rows: [['advanced']] }
     eventually: 60s
   - source-query:
-      pg: "SELECT count(*) FROM pg_replication_slots s JOIN acked a USING (slot_name) WHERE s.confirmed_flush_lsn = a.before AND NOT s.active"
+      pg: "SELECT count(*) FROM pg_replication_slots s JOIN acked a USING (slot_name)"
     when: { slot: default }
-    expect: { rows: [['1']] }
+    expect: { rows: [['0']] }
+    eventually: 60s
   - source-query:
       pg: "SELECT count(*) FROM pg_replication_slots s, acked a WHERE s.slot_name <> a.slot_name AND s.active AND s.confirmed_flush_lsn > a.before"
     when: { slot: default }
     expect: { rows: [['1']] }
     eventually: 60s
-  # The release's default slot is inactive and retains WAL, so the upgraded
-  # build says so once, with the slot and how to drop it, and reports what it
-  # retains. An explicit slot is shared by both copies, so nothing is left.
   - assert-log:
-      contains: ['Dataset ''pg_a'': replication slot `spice_pg_a_[0-9a-f]+_[0-9a-f]+` is inactive and retains [0-9.]+ (bytes|KiB|MiB) of WAL on the source.*Once you will not roll back, run `SELECT pg_drop_replication_slot\(''spice_pg_a_[0-9a-f]+_[0-9a-f]+''\)`']
+      contains: ['Dataset ''pg_a'': dropped replication slot `spice_pg_a_[0-9a-f]+_[0-9a-f]+`, the slot it used before its slot was named for its state location.*A rollback to the previous release rebuilds this acceleration from the source']
     when: { slot: default }
   - assert-log:
-      lacks: 'is inactive and retains'
+      lacks: 'dropped replication slot'
     when: { slot: explicit }
-  - wait-metric:
-      name: dataset_postgres_replication_inactive_slot_retained_wal_bytes
-      labels: { name: pg_a }
-      above: 0
-      timeout: 30s
-    when: { slot: default }
 
   # Rolled back: the release on its own copy, which holds the state from
   # before the upgrade, while the sources changed again.
@@ -175,14 +170,16 @@ steps:
   - query: SELECT count(*) - count(DISTINCT id) AS duplicates FROM my_a
     expect: { rows: [['0']] }
   # With an explicit slot, the release finds it acknowledged past the position
-  # its copy recorded as applied, and rebuilds that acceleration from the source
-  # (a full re-read, which keeps no row the source no longer has); it resumes
-  # MySQL from the GTID position its copy recorded, re-reading the binlog since.
+  # its copy recorded as applied; with a default slot, it finds its slot
+  # missing, because the upgraded build dropped it. Either way it rebuilds that
+  # acceleration from the source (a full re-read, which keeps no row the source
+  # no longer has); it resumes MySQL from the GTID position its copy recorded,
+  # re-reading the binlog since.
   - assert-log:
       contains: ['Dataset ''pg_a'' will have its acceleration rebuilt from the source.*rebuild_cause="acknowledged_past"']
     when: { slot: explicit }
   - assert-log:
-      lacks: "Dataset 'pg_a' will have its acceleration rebuilt from the source"
+      contains: ['Dataset ''pg_a'' will have its acceleration rebuilt from the source.*rebuild_cause="retention_lost"']
     when: { slot: default }
   - assert-log:
       count: { "resuming from persisted GTID position dataset=my_a": 1 }
@@ -209,31 +206,9 @@ steps:
     expect: { rows: [['0']] }
   - query: SELECT count(*) - count(DISTINCT id) AS duplicates FROM my_a
     expect: { rows: [['0']] }
-
-  # The release's slot is inactive again. Its gauge follows the source's WAL
-  # without a restart, and stops reporting once the slot is dropped (the
-  # re-check runs every minute).
-  - wait-metric:
-      name: dataset_postgres_replication_inactive_slot_retained_wal_bytes
-      labels: { name: pg_a }
-      above: 0
-      timeout: 30s
+  # The release recreated its slot while rolled back; upgrading again drops it.
+  - source-query:
+      pg: "SELECT count(*) FROM pg_replication_slots s JOIN acked a USING (slot_name)"
     when: { slot: default }
-  - wait-metric:
-      name: dataset_postgres_replication_inactive_slot_retained_wal_bytes
-      labels: { name: pg_a }
-      increases: true
-      drive: { pg: "UPDATE ta SET v = 'wal ${round}' WHERE id <= 200", every: 2s, rounds: 15 }
-    when: { slot: default }
-  - source-exec: { pg: "SELECT pg_drop_replication_slot(slot_name) FROM acked" }
-    when: { slot: default }
-  - wait-metric:
-      name: dataset_postgres_replication_inactive_slot_retained_wal_bytes
-      labels: { name: pg_a }
-      absent: true
-      timeout: 120s
-    when: { slot: default }
-  - query: SELECT * FROM pg_a
-    expect: { oracle: pg }
-    oracle-sql: SELECT * FROM ta
+    expect: { rows: [['0']] }
     eventually: 60s

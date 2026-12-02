@@ -153,12 +153,6 @@ pub struct MetricsCollector {
     member_attached: AtomicU64,
     member_attached_known: AtomicBool,
 
-    /// The generated slot this dataset used before its slot was named for its
-    /// state location, while that slot is inactive and retains WAL (see
-    /// [`super::previous_slot`]). `None` means "not applicable", so the gauge
-    /// reports no series rather than a constant `0`.
-    inactive_slot: RwLock<InactiveSlotTracking>,
-
     // Watermark: commit time of the most-recent transaction we've ingested.
     // Used to compute `replication_lag_ms = now - watermark`.
     last_commit_seen_at: RwLock<Option<SystemTime>>,
@@ -394,73 +388,6 @@ impl MetricsCollector {
         self.member_attached.store(0, Ordering::Relaxed);
         self.member_attached_known.store(true, Ordering::Release);
     }
-
-    /// Start tracking the previous slot for a new attach of this dataset:
-    /// forget what an earlier attach recorded, and return the generation the
-    /// new attach's updates must carry. A re-check left running by an earlier
-    /// attach carries an older generation, so it can neither overwrite nor clear
-    /// what this attach records.
-    pub fn reset_inactive_slot(&self) -> u64 {
-        let mut tracking = self
-            .inactive_slot
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        tracking.generation = tracking.generation.wrapping_add(1);
-        tracking.slot = None;
-        tracking.generation
-    }
-
-    /// Record that the previous slot is inactive and retains WAL from
-    /// `restart_lsn`, as read when the source was at `wal_lsn`.
-    pub fn set_inactive_slot(
-        &self,
-        generation: u64,
-        slot_name: String,
-        restart_lsn: u64,
-        wal_lsn: u64,
-    ) {
-        let mut tracking = self
-            .inactive_slot
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if tracking.generation == generation {
-            tracking.slot = Some(InactiveSlotState {
-                slot_name,
-                restart_lsn,
-                wal_lsn,
-            });
-        }
-    }
-
-    /// Stop reporting the previous slot: it was dropped, invalidated or
-    /// consumed again, or the dataset stopped streaming.
-    pub fn clear_inactive_slot(&self, generation: u64) {
-        let mut tracking = self
-            .inactive_slot
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if tracking.generation == generation {
-            tracking.slot = None;
-        }
-    }
-}
-
-/// The previous slot's state, fenced by the attach that recorded it.
-#[derive(Debug, Default)]
-struct InactiveSlotTracking {
-    generation: u64,
-    slot: Option<InactiveSlotState>,
-}
-
-#[derive(Debug)]
-struct InactiveSlotState {
-    slot_name: String,
-    /// The oldest WAL position the slot needs. It does not move while nothing
-    /// consumes the slot.
-    restart_lsn: u64,
-    /// The source's WAL position read with the slot, which covers the time
-    /// before the first keepalive arrives and any time without one.
-    wal_lsn: u64,
 }
 
 /// Read-only snapshot interface used by the `MetricsProvider` callbacks.
@@ -689,29 +616,6 @@ impl Metrics {
             .member_mailbox_coalesce_limited_total
             .load(Ordering::Relaxed)
     }
-
-    /// The previous slot's name and the WAL bytes it retains, while it is
-    /// inactive and retains WAL; `None` otherwise.
-    ///
-    /// Computed at each read from the newest WAL position Spice has seen, the
-    /// server's WAL end that every keepalive and data message reports, or the
-    /// position read with the slot when that is newer, minus the slot's
-    /// `restart_lsn`. So the value follows the source's WAL growth without a
-    /// query, and costs nothing on the replication path.
-    #[must_use]
-    pub fn inactive_slot_retained_wal_bytes(&self) -> Option<(String, u64)> {
-        let tracking = self
-            .collector
-            .inactive_slot
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let slot = tracking.slot.as_ref()?;
-        let wal_lsn = slot.wal_lsn.max(self.server_wal_end_lsn());
-        Some((
-            slot.slot_name.clone(),
-            wal_lsn.saturating_sub(slot.restart_lsn),
-        ))
-    }
 }
 
 #[cfg(test)]
@@ -850,49 +754,5 @@ mod tests {
         assert_eq!(m.bootstrap_complete(), 0);
         c.mark_bootstrap_complete();
         assert_eq!(m.bootstrap_complete(), 1);
-    }
-
-    #[test]
-    fn the_inactive_slot_gauge_follows_the_servers_wal_end() {
-        let c = MetricsCollector::new();
-        let m = Metrics::new(Arc::clone(&c));
-        assert_eq!(m.inactive_slot_retained_wal_bytes(), None);
-
-        let generation = c.reset_inactive_slot();
-        c.set_inactive_slot(generation, "spice_users_abc_def".into(), 1_000, 1_520);
-        assert_eq!(
-            m.inactive_slot_retained_wal_bytes(),
-            Some(("spice_users_abc_def".to_string(), 520)),
-            "before any keepalive, the position read with the slot"
-        );
-        c.set_server_wal_end(1_000_000);
-        assert_eq!(
-            m.inactive_slot_retained_wal_bytes(),
-            Some(("spice_users_abc_def".to_string(), 999_000)),
-            "a keepalive moves the gauge without another read of the slot"
-        );
-        c.clear_inactive_slot(generation);
-        assert_eq!(m.inactive_slot_retained_wal_bytes(), None);
-    }
-
-    #[test]
-    fn an_earlier_attachs_recheck_cannot_touch_a_later_attachs_slot() {
-        let c = MetricsCollector::new();
-        let m = Metrics::new(Arc::clone(&c));
-        let earlier = c.reset_inactive_slot();
-        c.set_inactive_slot(earlier, "spice_users_abc_def".into(), 100, 200);
-        let later = c.reset_inactive_slot();
-        assert_eq!(
-            m.inactive_slot_retained_wal_bytes(),
-            None,
-            "a new attach starts from nothing"
-        );
-        c.set_inactive_slot(later, "spice_users_abc_def".into(), 100, 300);
-        c.set_inactive_slot(earlier, "spice_users_abc_def".into(), 100, 900);
-        c.clear_inactive_slot(earlier);
-        assert_eq!(
-            m.inactive_slot_retained_wal_bytes(),
-            Some(("spice_users_abc_def".to_string(), 200))
-        );
     }
 }

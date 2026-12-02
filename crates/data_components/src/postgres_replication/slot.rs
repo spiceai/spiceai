@@ -211,10 +211,10 @@ pub struct SharedMemberSetup {
     /// us between the two reads is reported as the unfillable gap it is rather
     /// than silently compared against a fabricated position.
     pub slot_restart_lsn: Option<u64>,
-    /// What the catalog says about the joining member's previous slot
-    /// ([`super::config::ReplicationParams::previous_slot`]), when it has one.
-    /// Looking it up never fails setup.
-    pub previous_slot: Option<super::PreviousSlotLookup>,
+    /// What dropping the joining member's previous slot
+    /// ([`super::config::ReplicationParams::previous_slot`]) did, when it has
+    /// one. Dropping it never fails setup.
+    pub previous_slot: Option<super::PreviousSlotDrop>,
     /// The source's current WAL insert position (`pg_current_wal_lsn()`), read
     /// in the same setup session and before the slot is ensured. An applied
     /// position a previous process recorded can never legitimately be ahead of
@@ -240,12 +240,13 @@ pub struct SharedMemberSetup {
 ///
 /// `previous_slot` is the joining member's own
 /// [`super::config::ReplicationParams::previous_slot`]: `params` are the
-/// source's, from whichever member opened it.
+/// source's, from whichever member opened it. It is dropped only after the
+/// location-scoped slot is ensured.
 pub async fn setup_shared_member(
     params: &ReplicationParams,
     schema_name: &str,
     table_name: &str,
-    previous_slot: Option<&super::PreviousSlot>,
+    previous_slot: Option<&str>,
 ) -> Result<SharedMemberSetup> {
     // Outside the retry: see [`ensure_slot`].
     let history = HistoryLatch::new();
@@ -283,15 +284,10 @@ pub async fn setup_shared_member(
                 let slot = ensure_slot(&client, params, &history).await?;
                 let slot_restart_lsn = read_slot_restart_lsn(&client, &params.slot_name).await?;
                 let previous_slot = match previous_slot {
-                    Some(previous) => Some(
-                        super::lookup_previous_slot(
-                            &client,
-                            &previous.slot_name,
-                            slot.retention_posture.server_version_num,
-                        )
-                        .await,
-                    ),
-                    None => None,
+                    Some(previous) if previous != params.slot_name => {
+                        Some(super::drop_previous_slot(&client, previous).await)
+                    }
+                    _ => None,
                 };
                 Ok(SharedMemberSetup {
                     slot,
@@ -331,7 +327,7 @@ async fn setup_once(
 
 /// Open a regular (non-replication) connection for setup queries, spawning the
 /// connection driver task.
-pub(super) async fn connect_setup(
+async fn connect_setup(
     params: &ReplicationParams,
 ) -> Result<(tokio_postgres::Client, tokio::task::JoinHandle<()>)> {
     let cfg = params.setup_pg_config();

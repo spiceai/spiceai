@@ -339,7 +339,6 @@ pub(super) async fn wait_metric(
         let text = instance.spiced.metrics().await?;
         let value = read(&text, &w.name);
         let met = match (&w.condition, value) {
-            (MetricCondition::Absent, value) => value.is_none(),
             (_, None) => false,
             (MetricCondition::Above(x), Some(v)) => v > *x,
             (MetricCondition::Below(x), Some(v)) => v < *x,

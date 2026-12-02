@@ -46,10 +46,7 @@ use crate::cdc::{AccelerationContents, ChangesStream, StreamError};
 pub use config::{ReplicationParams, SchemaEvolutionPolicy};
 pub use metrics::{Metrics as ReplicationMetrics, MetricsCollector as ReplicationMetricsCollector};
 pub use pgwire_replication::{CaCertificate, PgOutputFormat};
-pub use previous_slot::{
-    InactiveSlot, PreviousSlot, PreviousSlotLookup, inactive_slot_warning, lookup_previous_slot,
-    previous_slot_name, unreadable_slot_warning,
-};
+pub use previous_slot::{PreviousSlotDrop, drop_previous_slot, previous_slot_name};
 pub use retention::{SlotRemoval, SlotRetentionPosture};
 pub use slot::{SlotInfo, SlotSetupOutcome};
 pub use xid_registry::{EchoKeys, EchoReadGuard, XactStatus, XidEntry, XidRegistry};
@@ -664,8 +661,7 @@ pub fn creation_cause(inputs: CreationInputs) -> Option<CreationCause> {
 /// The connector page an operator is sent to when the source is read into an
 /// acceleration. One constant, so the created and rebuilt lines cannot drift
 /// onto different pages.
-pub(crate) const CONNECTOR_DOCS: &str =
-    "https://spiceai.org/docs/components/data-connectors/postgres";
+const CONNECTOR_DOCS: &str = "https://spiceai.org/docs/components/data-connectors/postgres";
 
 /// The line an operator reads when an acceleration is about to be created by
 /// reading the source.

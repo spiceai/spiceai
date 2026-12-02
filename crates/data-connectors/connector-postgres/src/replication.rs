@@ -807,20 +807,6 @@ const METRICS: &[MetricSpec] = &[
     )
     .auto_register(),
     MetricSpec::new(
-        "replication_inactive_slot_retained_wal_bytes",
-        MetricType::ObservableGaugeU64,
-    )
-    .description(
-        "WAL bytes the source retains for an inactive replication slot this dataset \
-         used before its slot was named for its state location (`pg_current_wal_lsn() - \
-         restart_lsn`), which a rollback to the previous release resumes from. Follows \
-         the server's WAL end from every keepalive. Absent when there is no such slot, \
-         or once it is dropped, invalidated or consumed again (re-checked every minute). \
-         Carries a `slot` label naming that slot.",
-    )
-    .unit("By")
-    .auto_register(),
-    MetricSpec::new(
         "replication_member_send_wait_micros_total",
         MetricType::ObservableCounterU64,
     )
@@ -1036,17 +1022,6 @@ impl MetricsProvider for PostgresMetricsProvider {
                     }
                 })))
             }
-            "replication_inactive_slot_retained_wal_bytes" => {
-                Some(ObserveMetricCallback::U64(Box::new(move |instrument| {
-                    // Observe only while that slot retains WAL; otherwise the series is
-                    // absent ("not applicable") rather than a constant `0`.
-                    if let Some((slot, bytes)) = m.inactive_slot_retained_wal_bytes() {
-                        let mut attrs = attributes.clone();
-                        attrs.push(KeyValue::new("slot", slot));
-                        instrument.observe(bytes, &attrs);
-                    }
-                })))
-            }
             "replication_member_send_stalled_seconds_total" => {
                 Some(ObserveMetricCallback::U64(Box::new(move |instrument| {
                     instrument.observe(m.member_send_stalled_seconds_total(), &attributes);
@@ -1226,13 +1201,6 @@ fn replication_params_from_connector_params(
             dataset_name,
             shared_location,
             shared,
-        )
-        .map(
-            |slot_name| data_components::postgres_replication::PreviousSlot {
-                slot_name,
-                recheck_interval:
-                    data_components::postgres_replication::previous_slot::DEFAULT_RECHECK_INTERVAL,
-            },
         ),
     })
 }
@@ -1893,7 +1861,7 @@ TXTE85+Or9IUwDI9543jsyCvuQ8=
     }
 
     #[test]
-    fn a_location_scoped_generated_slot_looks_up_this_instances_slot() {
+    fn a_location_scoped_generated_slot_drops_this_instances_slot() {
         let parsed = replication_params_from_connector_params(
             &replication_connection_params(None),
             "hits",
@@ -1903,14 +1871,7 @@ TXTE85+Or9IUwDI9543jsyCvuQ8=
         let live = config::default_slot_name_on("hits", Some("s3://bucket/spice"));
         let previous = config::default_slot_name("hits");
         assert_eq!(parsed.slot_name, live);
-        assert_eq!(
-            parsed.previous_slot,
-            Some(data_components::postgres_replication::PreviousSlot {
-                slot_name: previous.clone(),
-                recheck_interval:
-                    data_components::postgres_replication::previous_slot::DEFAULT_RECHECK_INTERVAL,
-            })
-        );
+        assert_eq!(parsed.previous_slot, Some(previous.clone()));
         assert_ne!(
             parsed.slot_name, previous,
             "the slot named for the state location must not be this instance's slot"

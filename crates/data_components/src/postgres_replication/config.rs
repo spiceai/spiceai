@@ -190,16 +190,16 @@ pub struct ReplicationParams {
     pub unclaimed_reservation_grace: Duration,
 
     /// The generated slot this dataset used before its slot was named for its
-    /// state location, which a rollback to the previous release resumes from.
-    /// `None` when there is no such slot: the dataset names its slot explicitly
-    /// (every copy shares that name), or its acceleration is not shared through
-    /// a state location.
+    /// state location. `None` when there is no such slot: the dataset names its
+    /// slot explicitly (every copy shares that name), or its acceleration is
+    /// not shared through a state location.
     ///
     /// Internal, not a spicepod parameter. The connector sets it from
-    /// [`super::previous_slot::previous_slot_name`]. Attaching looks the slot up,
-    /// warns when it is inactive and retains WAL, and reports what it retains
-    /// for as long as it does, so it cannot fill the source's disk unnoticed.
-    pub previous_slot: Option<super::previous_slot::PreviousSlot>,
+    /// [`super::previous_slot::previous_slot_name`]. Once the location-scoped
+    /// slot is in place, attaching drops this slot if nothing consumes it, so
+    /// the source does not retain WAL for it; a rollback to the previous
+    /// release rebuilds from the source.
+    pub previous_slot: Option<String>,
 }
 
 impl ReplicationParams {

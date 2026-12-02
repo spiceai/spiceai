@@ -302,7 +302,6 @@ Spice emits OpenTelemetry observables for every replicated Postgres dataset. Met
 | -------------------------------------------------- | ----- | ----- | -------------------------------------------------------------------------------------------------------------------------------------------- |
 | `dataset_postgres_replication_lag_ms`              | Gauge | ms    | `now() − commit_time(latest ingested txn)`. Primary CDC freshness signal. Alert when this crosses your SLO (e.g. `> 5000`).                  |
 | `dataset_postgres_replication_lag_bytes`           | Gauge | bytes | `server_wal_end_lsn − confirmed_flush_lsn`. Indicates unacknowledged WAL still held by Spice's slot. Track alongside Postgres disk headroom. |
-| `dataset_postgres_replication_inactive_slot_retained_wal_bytes` | Gauge | bytes | WAL the source retains for the inactive slot this dataset used before its slot was named for its state location (`server_wal_end_lsn − restart_lsn`). Follows the server's WAL end while Spice streams. Absent when there is no such slot, and within a minute of it being dropped, invalidated or consumed again. Labeled `name` (dataset) and `slot`. See [The previous slot after an upgrade](#the-previous-slot-after-an-upgrade). |
 | `dataset_postgres_replication_confirmed_flush_lsn` | Gauge | —     | Most recent LSN Spice has acknowledged. Matches `pg_replication_slots.confirmed_flush_lsn` for the dataset's slot.                           |
 | `dataset_postgres_replication_server_wal_end_lsn`  | Gauge | —     | Latest WAL end LSN reported by the server via keepalive. Diff against `confirmed_flush_lsn` to reproduce `lag_bytes`.                        |
 
@@ -371,7 +370,6 @@ To keep the default metric cardinality reasonable, only operationally critical m
 | `replication_schema_mismatch_errors_total`                      | ✅                 |
 | `replication_recv_errors_total`                                 | ✅                 |
 | `replication_reconnects_total`                                  | ✅                 |
-| `replication_inactive_slot_retained_wal_bytes`                  | ✅                 |
 | `replication_confirmed_flush_lsn`                               | — enable manually |
 | `replication_server_wal_end_lsn`                                | — enable manually |
 | `replication_truncates_total`                                   | — enable manually |
@@ -430,31 +428,21 @@ On PostgreSQL 14 to 16, `pg_replication_slots` has no inactivity timestamp (`ina
 
 ### The previous slot after an upgrade
 
-A dataset with a **generated** slot (no `pg_replication_slot`) whose acceleration is shared through a state location replicates through a slot named for that location. The slot named for the instance, which the previous release used and a rollback to it resumes from, stays on the source. Nothing consumes it, so the source retains WAL for it until you drop it or PostgreSQL invalidates it.
+A dataset with a **generated** slot (no `pg_replication_slot`) whose acceleration is shared through a state location replicates through a slot named for that location. The previous release used a slot named for the instance. Nothing consumes that slot after the upgrade, and an unconsumed slot makes the source retain all WAL written after it.
 
-When the dataset starts, Spice looks that slot up. If it is inactive and still retains WAL, Spice logs one WARN that names the slot, the WAL it retains, how long it has been inactive (PostgreSQL 17+, from `inactive_since`), and what ends the retention:
+So when the dataset starts and its location-scoped slot is in place, Spice drops the previous slot if nothing consumes it, and logs:
 
 ```
-Dataset 'orders': replication slot `spice_orders_fa4974_f65e2cb2` is inactive and retains 2.9 GiB of WAL on the source (inactive for 6h), and that grows until the slot is dropped. It is the slot this dataset used before its slot was named for its state location, and a rollback to the previous release resumes from it. Once you will not roll back, run `SELECT pg_drop_replication_slot('spice_orders_fa4974_f65e2cb2')`. See: https://spiceai.org/docs/components/data-connectors/postgres
+Dataset 'orders': dropped replication slot `spice_orders_fa4974_f65e2cb2`, the slot it used before its slot was named for its state location, so the source no longer retains WAL for it. A rollback to the previous release rebuilds this acceleration from the source. See: https://spiceai.org/docs/components/data-connectors/postgres
 ```
 
-When the server bounds the slot, the WARN says so instead of "until the slot is dropped": `idle_replication_slot_timeout` (PostgreSQL 18+) invalidates it after it has been inactive that long, and `max_slot_wal_keep_size` invalidates it once it retains more than the cap.
+**Rollback reloads from the source.** A rollback to the previous release finds its slot missing and rebuilds the acceleration from a fresh read of the source (`rebuild_cause=retention_lost`), even with `pg_replication_initial_snapshot: disabled`. It costs a first load, not data: PostgreSQL still has the rows.
 
-`dataset_postgres_replication_inactive_slot_retained_wal_bytes{name, slot}` reports the same quantity for as long as the slot retains WAL. It follows the server's WAL end, which Spice receives with every keepalive, so it grows as the source writes, with no extra query. Spice reads the slot again every minute, and the series disappears once the slot is dropped, invalidated (`wal_status = 'lost'`), or consumed again. An invalidated slot retains no WAL, so it is not reported. The lookup needs no grant beyond what CDC setup already uses (`SELECT` on `pg_replication_slots`, `EXECUTE` on `pg_current_wal_lsn`). If it fails, Spice logs a WARN with the cause, keeps loading the dataset, and tries again every minute.
+If a consumer still holds the previous slot (for example, an instance of the previous release that has not stopped yet), Spice leaves it in place, logs that at INFO, and drops it the next time the dataset starts while nothing uses it. If the drop fails, Spice logs a WARN with the cause and the `pg_drop_replication_slot` statement, keeps loading the dataset, and tries again at the next start. Dropping needs the `REPLICATION` attribute the CDC role already has.
 
-Only the instance that runs the dataset's change stream (the writer) looks up its previous slot, so the WARN and the gauge cover that one slot. Replicas do not open the source change stream and do not check theirs. If more than one instance replicated this dataset before the upgrade, each left its own previous slot: list them with the `pg_replication_slots` query above and check every inactive `spice_` slot, not only the one the WARN names, before you drop them.
+Only the instance that runs the dataset's change stream (the writer) drops its previous slot. Replicas do not open the source change stream. If more than one instance replicated this dataset before the upgrade, each left its own previous slot: list the inactive `spice_` slots with the `pg_replication_slots` query above and drop the ones no instance uses.
 
-Drop the slot once you will **not** roll back to the previous release:
-
-```sql
-SELECT pg_drop_replication_slot('<slot_name>');
-```
-
-Do **not** drop a slot while `pg_replication_slots.active` is `true`: a consumer still needs it.
-
-Spice does not drop this slot itself yet, because a rollback resumes from it. Releasing it automatically after the retention period, after which a rollback re-reads the source instead, is tracked in [#16763](https://github.com/spiceai/spiceai/issues/16763).
-
-**Explicit `pg_replication_slot`:** every copy shares that slot, so nothing is left behind and Spice reports nothing. Rolling back after the upgraded copy has acknowledged past the previous copy's position forces a full re-read of the source (`rebuild_cause=acknowledged_past`).
+**Explicit `pg_replication_slot`:** every copy shares that slot, so nothing is left behind and nothing is dropped. Rolling back after the upgraded copy has acknowledged past the previous copy's position forces a full re-read of the source (`rebuild_cause=acknowledged_past`).
 
 ### Cap source WAL retained by idle slots
 
@@ -465,7 +453,7 @@ Set `max_slot_wal_keep_size` on the source so an abandoned slot cannot fill the 
 max_slot_wal_keep_size = 4GB
 ```
 
-This is a safety net, not a substitute for dropping the previous slot once you will not roll back.
+This is a safety net for slots no instance uses, such as one left by a removed replica.
 
 ### Rebooting a replica
 
@@ -512,7 +500,6 @@ Dropping or renaming columns in use by Spice will require rebuilding the acceler
 | Error: *`replication slot "..." already exists`* on startup                | Another Spice replica is using the same slot name. Set `pg_replication_slot` uniquely, or ensure `SPICE_INSTANCE_ID` differs between replicas.                          |
 | Error mentioning *permission denied for database* during setup             | The role needs `CREATE` on the database, or you need to pre-create the publication/slot yourself.                                                                       |
 | `pg_replication_slots.active` is `true` but the accelerator isn't updating | Check the Spice logs for schema-mismatch errors. The replication task will still hold the slot even after a failure — restart Spice after fixing the schema to advance. |
-| `wal` on the source disk growing forever                                   | An abandoned slot — drop it with `pg_drop_replication_slot`. After an upgrade, check the logs for a "replication slot … is inactive and retains" WARN and the `dataset_postgres_replication_inactive_slot_retained_wal_bytes` gauge; drop that slot once you will not roll back. Set `max_slot_wal_keep_size` so an unnoticed slot cannot fill the disk. On a shared slot, also check the logs for a "shared replication member detached" WARN: one failed/removed dataset holds the slot's `confirmed_flush_lsn` until spiced restarts. |
 | `UPDATE`s on Arrow-engine dataset don't replace rows                       | Configure a `primary_key` so Arrow can use its hash index for upserts, or switch to `cayenne`, `sqlite`, or `postgres`.                                       |
 | Error: *`received Value::Unchanged (TOASTed column omitted) during Update`* | The table has a large (TOASTed) column that an `UPDATE` didn't modify, and the old tuple isn't available to recover its value. Run `ALTER TABLE ... REPLICA IDENTITY FULL;` on the source — Spice then fills unchanged TOASTed columns from the old tuple on every update.                              |
 | Logged *`TRUNCATE from postgres replication queued for accelerator`*       | Informational. A source `TRUNCATE` is being applied — the accelerated table will be emptied.                                                                            |
@@ -542,3 +529,4 @@ If you are already running Kafka for other reasons, the Debezium path still work
 - [PostgreSQL: Logical Replication](https://www.postgresql.org/docs/current/logical-replication.html)
 - [`pgwire-replication` crate](https://crates.io/crates/pgwire-replication) — the Rust client Spice uses internally
 - Spice [`refresh_mode`](../../crates/spicepod/src/acceleration/mod.rs) reference
+
