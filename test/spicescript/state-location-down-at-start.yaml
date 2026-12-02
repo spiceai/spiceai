@@ -1,5 +1,5 @@
 name: state-location-down-at-start
-duration: 72s
+duration: 66s
 description: >
   With `runtime.params.cayenne_vnext` enabled, a Cayenne dataset reads its
   metastore from `runtime.state.location` while its accelerator initializes.
@@ -66,7 +66,10 @@ steps:
   - kill-spiced: {}
   - stop-source: lake
   - start: { wait: false }
-  - sleep: 10s
+  # Its first initialization has failed and its load is retrying (the third
+  # start's dispatch). A change that arrives before that is #17008.
+  - assert-log: { count: { 'Loading datasets: 1 tasks dispatched': '>=3' } }
+    eventually: 60s
   - edit-spicepod:
       datasets:
         items: { acceleration: { refresh_sql: 'SELECT * FROM items WHERE id <= 10' } }
