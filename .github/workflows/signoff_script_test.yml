@@ -18,6 +18,8 @@ on:
       - 'scripts/test_signoff_coverage.py'
       - 'scripts/signoff-batch'
       - 'scripts/test_signoff_batch.py'
+      - 'scripts/signoff-amber'
+      - 'scripts/test_signoff_amber.sh'
       - 'Makefile'
       - '.config/nextest.toml'
       - '.github/workflows/signoff_script_test.yml'
@@ -31,6 +33,8 @@ on:
       - 'scripts/test_signoff_coverage.py'
       - 'scripts/signoff-batch'
       - 'scripts/test_signoff_batch.py'
+      - 'scripts/signoff-amber'
+      - 'scripts/test_signoff_amber.sh'
       - 'Makefile'
       - '.config/nextest.toml'
       - '.github/workflows/signoff_script_test.yml'
@@ -66,10 +70,10 @@ jobs:
   test-commit-status:
     environment: secret-free
     name: Unit tests for signoff commit statuses
-    # GitHub-hosted on purpose: a sub-second test must not queue behind the
+    # GitHub-hosted on purpose: these short tests must not queue behind the
     # saturated self-hosted pool this workflow exists to keep honest.
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 10
     permissions:
       contents: read
     steps:
@@ -80,6 +84,14 @@ jobs:
 
       - name: Run tests
         run: bash scripts/test_signoff_status.sh
+
+      # In this job rather than one of its own, to add no runner job. A stub
+      # amber-cli runs each "box" command in a temp directory, a stub gh records
+      # status posts, and Git URL rewriting serves the "GitHub" remote from a
+      # local bare repository: no Amber service, no network, no status posted.
+      # Its runner half needs Linux (flock, getent, GNU tail), as in a box.
+      - name: Run signoff-amber tests
+        run: bash scripts/test_signoff_amber.sh
 
   test-attestation-refresh:
     environment: secret-free
