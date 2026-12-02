@@ -1206,6 +1206,7 @@ mod tests {
     /// A directory that does not exist yet resolves through a symbolic link in its
     /// existing ancestors, so the state location and the instance directory compare
     /// equal however either is spelled.
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_missing_directory_resolves_through_symlinked_ancestors() {
         let root = tempfile::tempdir().expect("tempdir");
