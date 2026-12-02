@@ -12,7 +12,7 @@ version.workspace = true
 autotests = false
 
 [dependencies]
-llama-cpp-src = { git = "https://github.com/spiceai/llama.cpp", rev = "26a5ef73ef4961c082191556fa19604cd7dfe630" } # branch: lukim/merge-v1.1.0 (TEMPORARY: spiceai/llama.cpp#49, upstream v1.1.0 merged into spiceai-v1.1.0, and two fixes)
+llama-cpp-src = { git = "https://github.com/spiceai/llama.cpp", rev = "75f065a6a4942bef1b1bf5bdef459102c98204e1" } # branch: spiceai-v1.1.0 (tag v1.1.0-spiceai.1, the merge of spiceai/llama.cpp#49: upstream v1.1.0)
 snafu.workspace = true
 tracing.workspace = true
 

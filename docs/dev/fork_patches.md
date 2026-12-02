@@ -124,7 +124,7 @@ own section below — a count here would be one more thing to keep true by hand.
 | [docx-rs](#docx-rs) | `81faaf2187185b097710b9ee589bf039efdd74de` | `jeadie/render-zip-upgrade` |
 | [graph-rs-sdk](#graph-rs-sdk) | `25bc483efc3200df7a4f5426c176cddb18a84ad9` | `spiceai` |
 | [iceberg-rust](#iceberg-rust) | `9aaad84db93327729964c647345a91da0d1d5943` | `spiceai-0.11.0-df-55` |
-| [llama.cpp](#llamacpp) | `26a5ef73ef4961c082191556fa19604cd7dfe630` | `lukim/merge-v1.1.0` (TEMPORARY: spiceai/llama.cpp#49) |
+| [llama.cpp](#llamacpp) | `75f065a6a4942bef1b1bf5bdef459102c98204e1` | `spiceai-v1.1.0` |
 | [mistral.rs](#mistralrs-and-text-embeddings-inference) | `aaf0209ec2a5dd1f61c5dedde20726ff04ac35a0` | `spiceai` |
 | [model2vec-rs](#model2vec-rs) | `55fef28a3556895b20204634b788f7c836b610bc` | `spiceai` |
 | [orc-rust](#orc-rust) | `d9632e7ae973456c81c660c04e5f55cc86489bcb` | `spiceai-0.9` |
@@ -881,9 +881,9 @@ rather than by taking them. A re-cut cannot lose what the fork does not carry.
 Upstream [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp). The fork carries
 upstream releases with the Spice patches below: each `spiceai-<release>` branch is the previous
 Spice branch with the upstream release tag merged in, and the pin is its tagged tip,
-`<release>-spiceai.<n>`, or a commit on it that no tag names yet: today `26a5ef73ef`, the head of spiceai/llama.cpp#49,
-which merges upstream `v1.1.0` (b12774) into `spiceai-v1.1.0` and adds the all-reduce check and the row gather below,
-a branch made at `56b7381094`, the tip of
+`<release>-spiceai.<n>`, or a commit on it that no tag names yet: today `v1.1.0-spiceai.1` (`75f065a6a4`), the merge of
+spiceai/llama.cpp#49, which merged upstream `v1.1.0` (b12774) into `spiceai-v1.1.0` and added the all-reduce check and the
+row gather below, a branch made at `56b7381094`, the tip of
 `spiceai-b12600` (the merge of spiceai/llama.cpp#48). `spiceai-b12600` is `spiceai-v1.0.0` with upstream `b12600`
 merged in (spiceai/llama.cpp#46, #47), and `spiceai-v1.0.0` is `spiceai-b11999` with upstream `v1.0.0` merged in
 (spiceai/llama.cpp#38). Where a release has what a patch did, the branch takes upstream's. Since `v1.1.0` that covers the
