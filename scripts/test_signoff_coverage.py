@@ -346,6 +346,22 @@ inherits = "dev"
         self.assertEqual(verdict["verdict"], "failure")
         self.assertTrue(verdict["description"].startswith("Runner out of disk after"), verdict)
 
+    def test_signalled_verdict_is_incomplete_and_attests_nothing(self):
+        # A run stopped by a signal judged nothing: its verdict file must say so,
+        # and attest must post nothing from it, not a failure and not a success.
+        self.write("crates/probe/src/lib.rs", "#[test] fn right_rows() { assert_eq!(1, 1); }\n")
+        self.commit()
+        result = self.signoff(env={"SIGNOFF_SIGNALLED": "1"}, command="cmd_verify",
+                              args=("--verdict-file", str(self.root / "verdict")))
+        self.assertEqual(result.returncode, 1, result.stdout)
+        verdict = self.verdict("verdict")
+        self.assertEqual(verdict["verdict"], "incomplete")
+        self.assertIn("the run was signalled", verdict["message"])
+        result = self.signoff(command="cmd_attest", args=(str(self.root / "verdict"), "--via", "amber"))
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("no status posted", result.stdout)
+        self.assertFalse((self.root / "status").exists(), result.stdout)
+
     @unittest.skipIf(os.geteuid() == 0, "root ignores directory permissions")
     def test_unwritable_verdict_file_stops_before_the_checks(self):
         # An earlier success at the same path must not survive a run that cannot

@@ -47,7 +47,9 @@ mode=json
 case "${1:-}" in --json) shift ;; --human) mode=human; shift ;; esac
 json() { jq -cn "$@"; }
 case "$1 ${2:-}" in
-  "template ls") json '{ok:true,data:{templates:[{name:"claude-code"},{name:"claude-code-build-128"}]}}' ;;
+  "template ls")
+    if [[ -n "${STUB_NO_BUILD_TEMPLATE:-}" ]]; then json '{ok:true,data:{templates:[{name:"claude-code"}]}}'
+    else json '{ok:true,data:{templates:[{name:"claude-code"},{name:"claude-code-build-128"}]}}'; fi ;;
   "box ls")
     if [[ -e "$W/box.exists" ]]; then json '{ok:true,data:{boxes:[{id:"box_test"}]}}'
     else json '{ok:true,data:{boxes:[]}}'; fi ;;
@@ -79,10 +81,30 @@ case "$1 ${2:-}" in
       set -m; "${run[@]}" >/dev/null 2>&1 & echo $! >"$W/runs/$id.pid"; set +m
       json --arg r "$id" '{ok:true,data:{run:$r}}'
     elif [[ "$mode" == human ]]; then
+      # A stream that hangs without a word: the first follow, when asked.
+      if [[ -n "${STUB_HANG_FIRST_FOLLOW:-}" && "$*" == *--pid* && ! -e "$W/hung" ]]; then
+        touch "$W/hung"; exec sleep 900
+      fi
       # Like the service: when this client goes, so does what it streamed.
-      set -m; "${run[@]}" & c=$!; set +m
+      # Output is relayed line by line to note when the stream was last active;
+      # stderr through a FIFO, since an Amber box has no /dev/fd for `>(…)`.
+      mkfifo "$W/err.$$"
+      (while IFS= read -r l; do printf '%s\n' "$l" >&2; : >"$W/active.$$"; done <"$W/err.$$") &
+      set -m
+      { "${run[@]}" 2>"$W/err.$$" | while IFS= read -r l; do printf '%s\n' "$l"; : >"$W/active.$$"; done; } & c=$!
+      set +m
       trap 'kill -- "-$c" 2>/dev/null; exit 143' TERM INT HUP
-      wait "$c"; exit $?
+      : >"$W/active.$$"
+      # Like the service, with STUB_IDLE_SECONDS: a stream silent that long is
+      # closed, and its command killed (exit 125).
+      while kill -0 "$c" 2>/dev/null; do
+        sleep 0.5
+        if [[ -n "${STUB_IDLE_SECONDS:-}" ]] \
+          && (( $(date +%s) - $(stat -c %Y "$W/active.$$" 2>/dev/null || date +%s) >= STUB_IDLE_SECONDS )); then
+          kill -- "-$c" 2>/dev/null; rm -f "$W/active.$$" "$W/err.$$"; exit 125
+        fi
+      done
+      wait "$c"; rc=$?; rm -f "$W/active.$$" "$W/err.$$"; exit "$rc"
     else
       out=$("${run[@]}" 2>"$W/stderr.$$"); code=$?
       json --arg o "$out" --arg e "$(cat "$W/stderr.$$")" --argjson c "$code" \
@@ -107,6 +129,11 @@ esac
 exit 0
 STUB
 chmod +x "$W/bin/amber-cli" "$W/bin/gh"
+# What the runner would provision, stubbed, so no runner touches the network.
+printf '#!/bin/sh\n[ "$1 $2" = "nextest --version" ] && { echo "cargo-nextest 0.9.89"; exit 0; }\nexit 0\n' >"$W/bin/cargo"
+printf '#!/bin/sh\necho "\tlibodbc.so (libc6,x86-64) => /usr/lib/libodbc.so"\n' >"$W/bin/ldconfig"
+printf '#!/bin/sh\nexit 0\n' >"$W/bin/getent"
+chmod +x "$W/bin/cargo" "$W/bin/ldconfig" "$W/bin/getent"
 : >"$W/key"
 
 export STUB_W="$W" PATH="$W/bin:$PATH" HOME="$W/home"
@@ -192,23 +219,32 @@ check "status there labels the machine's run as such" "$(holds grep -q "Last run
 DIR="$W/repo" driver status
 check "status in the run's worktree labels it as this worktree's" "$(holds grep -q "Last run from this worktree" "$W/out")" "$(cat "$W/out")"
 
-# Two launches of the same commit in the same second: separate records.
+# Two launches of the same commit in the same second: separate records. Their
+# runners stop at the disk preflight, before the lease, checkout or network.
 reset_logs
-(cd "$W/repo" && bash "$subject" --detach >"$W/l1" 2>&1 & cd "$W/repo" && bash "$subject" --detach >"$W/l2" 2>&1 & wait)
+(export SIGNOFF_AMBER_MIN_DISK_GIB=999999
+ cd "$W/repo" && bash "$subject" --detach >"$W/l1" 2>&1 & cd "$W/repo" && bash "$subject" --detach >"$W/l2" 2>&1 & wait)
 id1=$(sed -n 's/^✓ Started sign-off run \([^ ]*\).*/\1/p' "$W/l1"); id2=$(sed -n 's/^✓ Started sign-off run \([^ ]*\).*/\1/p' "$W/l2")
 check "two launches of one commit get separate run ids" "$(( ${#id1} == 0 || ${#id2} == 0 ))" "$(cat "$W/l1" "$W/l2")"
 check "…that differ (${id1##*-} vs ${id2##*-})" "$(holds [ "$id1" != "$id2" ])" "$id1 / $id2"
-pkill -f "$W/box" 2>/dev/null; sleep 1
+for id in "$id1" "$id2"; do
+  for _ in $(seq 1 50); do [[ -z "$id" || -e "$W/box/.spiceai-signoff/runs/$id/exit" ]] && break; sleep 0.2; done
+done
+check "…and neither got past the disk preflight" \
+  "$(holds_not grep -qs "Checked out" "$W/box/.spiceai-signoff/runs/$id1/log" "$W/box/.spiceai-signoff/runs/$id2/log")" \
+  "$(cat "$W/box/.spiceai-signoff/runs/$id1/log" 2>&1)"
+
+# status where the service has no build template and there is no box.
+rm -f "$W/box.exists"; reset_logs
+STUB_NO_BUILD_TEMPLATE=1 DIR="$W/repo" driver status; rc=$?
+if [ "$rc" -eq 0 ] && grep -q "none yet" "$W/out"; then ok=0; else ok=1; fi
+check "status with no box and no build template says none yet" "$ok" "rc=$rc $(cat "$W/out")"
+touch "$W/box.exists"
 
 echo "runner:"
 if ! command -v flock >/dev/null || ! command -v getent >/dev/null; then
   echo "  skipped: needs Linux (flock, getent)"
 else
-  # Stubs for what the runner provisions, so it touches no network.
-  printf '#!/bin/sh\n[ "$1 $2" = "nextest --version" ] && { echo "cargo-nextest 0.9.89"; exit 0; }\nexit 0\n' >"$W/bin/cargo"
-  printf '#!/bin/sh\necho "	libodbc.so (libc6,x86-64) => /usr/lib/libodbc.so"\n' >"$W/bin/ldconfig"
-  printf '#!/bin/sh\nexit 0\n' >"$W/bin/getent"
-  chmod +x "$W/bin/cargo" "$W/bin/ldconfig" "$W/bin/getent"
   export SIGNOFF_AMBER_MIN_DISK_GIB=0
 
   # The follow uses GNU tail (--pid), as in the box.
@@ -270,13 +306,62 @@ else
   # The lease outlives a runner that dies while its checks still run.
   s=$(commit_signoff "touch '$W/checks-started'; sleep 30")
   rm -f "$W/checks-started"
-  env HOME="$W/box" bash "$W/runner.sh" R6 "$url" feature "$s" skip >/dev/null 2>&1 & a=$!
+  # Its own process group, so the cleanup below ends this run's checks and
+  # nothing else on the machine.
+  set -m; env HOME="$W/box" bash "$W/runner.sh" R6 "$url" feature "$s" skip >/dev/null 2>&1 & a=$!; set +m
   for _ in $(seq 1 100); do [[ -e "$W/checks-started" ]] && break; sleep 0.2; done
   kill -9 "$a"; wait "$a" 2>/dev/null
   env HOME="$W/box" SIGNOFF_AMBER_NO_WAIT=1 bash "$W/runner.sh" R7 "$url" feature "$s" skip >/dev/null 2>&1; rc=$?
   check "a runner killed mid-check still holds the lease (the next run is refused)" "$(( rc != 75 ))" \
     "rc=$rc; $(tail -2 "$W/box/.spiceai-signoff/runs/R7/log" 2>&1)"
-  pkill -f "sleep 30" 2>/dev/null
+  kill -- "-$a" 2>/dev/null
+
+  # --- following: drops, silence, hangs, and a second follower -------------
+  # live_run ID LINES DELAY [PAUSE_AFTER PAUSE]: a run in the box that appends
+  # "line N" to its log, optionally pausing once, then writes its exit file.
+  live_run() {
+    local id=$1 n=$2 d=$3 pa=${4:-0} ps=${5:-0} rd="$W/box/.spiceai-signoff/runs/$1"
+    fake_run "$id" "$sha" success no
+    : >"$rd/log"
+    bash -c 'rd=$1; for i in $(seq 1 "$2"); do echo "line $i" >>"$rd/log"; [ "$i" = "$4" ] && sleep "$5"; sleep "$3"; done; echo 0 >"$rd/exit"' \
+      _ "$rd" "$n" "$d" "$pa" "$ps" &
+    echo $! >"$rd/pid"
+  }
+  exact() { # exact ID N: the local copy is line 1..N, byte for byte
+    seq 1 "$2" | sed 's/^/line /' | cmp -s - "$XDG_STATE_HOME/spiceai-signoff-amber/runs/$1/log"
+  }
+  follows() { grep -c -- '--pid' "$W/amber.log"; }
+  export SIGNOFF_AMBER_KEEPALIVE_SECONDS=1 STUB_IDLE_SECONDS=3
+
+  reset_logs; live_run F1 20 0.5
+  (cd "$W/repo" && exec bash "$subject" attach F1 >"$W/out" 2>&1) & f=$!
+  for t in 3 3; do sleep "$t"; pkill -f "amber-cli --human box exec box_test --timeout [0-9]* -- bash -c" 2>/dev/null; done
+  wait "$f"; rc=$?
+  check "the log survives two dropped streams, byte for byte" "$(holds exact F1 20)" \
+    "$(cat "$XDG_STATE_HOME/spiceai-signoff-amber/runs/F1/log" | tr '\n' ' ')"
+  if [ "$rc" -eq 0 ] && [ "$(posts)" -eq 1 ]; then ok=0; else ok=1; fi
+  check "…and the run is attested once" "$ok" "rc=$rc posts=$(posts)"
+
+  reset_logs; live_run F2 6 0.1 3 8
+  (cd "$W/repo" && exec bash "$subject" attach F2 >"$W/out" 2>&1); rc=$?
+  check "a keepalive holds one stream through 8 s of silence (the stub closes silent streams at 3 s)" \
+    "$(holds [ "$(follows)" -eq 1 ])" "$(follows) follow streams"
+  check "…and the log is exact" "$(holds exact F2 6)" "$(cat "$XDG_STATE_HOME/spiceai-signoff-amber/runs/F2/log" | tr '\n' ' ')"
+
+  reset_logs; rm -f "$W/hung"; live_run F3 16 0.5
+  (cd "$W/repo" && STUB_HANG_FIRST_FOLLOW=1 exec bash "$subject" attach F3 >"$W/out" 2>&1); rc=$?
+  check "a stream that hangs silently is replaced by the watchdog" "$(holds grep -q "reconnecting" "$W/out")" "$(cat "$W/out")"
+  check "…the log is exact" "$(holds exact F3 16)" "$(cat "$XDG_STATE_HOME/spiceai-signoff-amber/runs/F3/log" | tr '\n' ' ')"
+  check "…and the hung client is gone" "$(holds_not pgrep -f "^sleep 900")" "$(pgrep -fl "sleep 900")"
+
+  reset_logs; live_run F4 16 0.5
+  (cd "$W/repo" && exec bash "$subject" attach F4 >"$W/out" 2>&1) & f=$!
+  for _ in $(seq 1 50); do [[ -e "$XDG_STATE_HOME/spiceai-signoff-amber/runs/F4/follow.lock/pid" ]] && break; sleep 0.2; done
+  (cd "$W/repo" && exec bash "$subject" attach F4 >"$W/out2" 2>&1); rc=$?
+  check "a second follower of one run is refused" "$(holds grep -q "already being followed" "$W/out2")" "rc=$rc $(cat "$W/out2")"
+  wait "$f"
+  check "…and the first one's log is exact" "$(holds exact F4 16)" "$(cat "$XDG_STATE_HOME/spiceai-signoff-amber/runs/F4/log" | tr '\n' ' ')"
+  unset SIGNOFF_AMBER_KEEPALIVE_SECONDS STUB_IDLE_SECONDS
 fi
 
 echo

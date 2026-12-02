@@ -63,7 +63,9 @@ readonly MAX_RECONNECTS=20
 # Amber closes an exec stream that has sent nothing for 120 s, and kills the
 # command with it. The follow writes a newline to stderr this often, which the
 # Mac discards, so a quiet build (one long crate) does not end the stream.
-readonly KEEPALIVE_SECONDS=30
+# SIGNOFF_AMBER_KEEPALIVE_SECONDS is for the tests, which shorten it; it is not
+# a setting anyone needs to tune.
+readonly KEEPALIVE_SECONDS="${SIGNOFF_AMBER_KEEPALIVE_SECONDS:-30}"
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
@@ -137,6 +139,7 @@ find_box() {
     echo "$box"
     return
   fi
+  [[ "$mode" != "lookup" ]] || return 0
   local template="${SIGNOFF_AMBER_TEMPLATE:-}"
   if [[ -z "$template" ]]; then
     # The build templates differ by service and are named for their size
@@ -147,7 +150,6 @@ find_box() {
     [[ -n "$template" ]] \
       || fail "no claude-code-build-* template on this Amber service — set SIGNOFF_AMBER_TEMPLATE (list them with: ${AMBER_CLI} template ls)"
   fi
-  [[ "$mode" != "lookup" ]] || return 0
   info "No box labeled ${BOX_LABEL} yet — creating one from template ${template}…"
   answer=$(amber_json box create --template "$template" --name "$BOX_NAME" --label "$BOX_LABEL" \
     --network public --idempotency-key "spiceai-signoff-box-$(id -un)") || true
@@ -474,13 +476,14 @@ follow() {
         # client noticing (half-open), so when neither has moved for three
         # keepalives, end the client and reconnect from the local offset.
         last_sig="" quiet=0
+        local step=$(( KEEPALIVE_SECONDS < 10 ? KEEPALIVE_SECONDS : 10 ))
         while kill -0 "$cli" 2>/dev/null; do
-          sleep 10
+          sleep "$step"
           sig="$(wc -c <"$local_log" | tr -d ' ')/$(wc -c <"$stream_err" | tr -d ' ')"
           if [[ "$sig" != "$last_sig" ]]; then
             last_sig="$sig" quiet=0
           else
-            quiet=$((quiet + 10))
+            quiet=$((quiet + step))
             if (( quiet >= 3 * KEEPALIVE_SECONDS )); then
               info "(no output or keepalive from the box for ${quiet}s — reconnecting)"
               kill "$cli" 2>/dev/null || true
@@ -579,7 +582,7 @@ cmd_run() {
   load_door
   local box home id rec runner answer amber_run
   box=$(find_box)
-  home=$(box_sh "$box" 'printf %s "$HOME"')
+  home=$(box_sh "$box" 'mkdir -p "$HOME/.spiceai-signoff" && printf %s "$HOME"')
   # The random part keeps two launches in the same second, for the same
   # commit, from sharing a record here or a run directory in the box.
   id="$(date -u +%Y%m%dT%H%M%SZ)-${sha:0:12}-$(od -An -N3 -tx1 /dev/urandom | tr -d ' \n')"
@@ -592,12 +595,14 @@ cmd_run() {
   cp "${script_dir}/signoff" "$rec/signoff"
   runner="$rec/runner.sh"
   runner_script >"$runner"
-  amber_json box cp-in "$box" "$runner" "/tmp/spiceai-signoff-runner-${id}.sh" --mode 755 >/dev/null \
+  # In the box's state directory, not its shared /tmp: one file per run id.
+  local box_runner="${home}/${BOX_STATE}/runner-${id}.sh"
+  amber_json box cp-in "$box" "$runner" "$box_runner" --mode 755 >/dev/null \
     || fail "could not copy the runner into box ${box}"
 
   answer=$(amber_json box exec "$box" --detach --timeout $((TIMEOUT_MINUTES * 60)) \
     --env "SIGNOFF_ACTOR=${actor}" --env "SIGNOFF_AMBER_NO_WAIT=${SIGNOFF_AMBER_NO_WAIT}" -- \
-    bash "/tmp/spiceai-signoff-runner-${id}.sh" "$id" "$url" "$branch" "$sha" "$skip") || true
+    bash "$box_runner" "$id" "$url" "$branch" "$sha" "$skip") || true
   [[ "$(jq -r '.ok' <<<"$answer")" == "true" ]] \
     || fail "could not start the run in ${box}: $(jq -r '.error.message' <<<"$answer")"
   amber_run=$(jq -r '.data.run' <<<"$answer")
@@ -629,6 +634,20 @@ cmd_attach() {
   [[ -f "$(record_dir "$id")/meta" ]] || fail "no run ${id} recorded on this machine"
   command -v jq >/dev/null || fail "jq not found — install it (brew install jq)"
   load_door
+  # One follower per run: two would both resume from the same offset and
+  # append the same bytes to the local log. mkdir is the atomic test-and-set; a
+  # lock whose follower is gone is taken over.
+  local lock
+  lock="$(record_dir "$id")/follow.lock"
+  if ! mkdir "$lock" 2>/dev/null; then
+    local holder
+    holder=$(cat "$lock/pid" 2>/dev/null || true)
+    if [[ -n "$holder" ]] && kill -0 "$holder" 2>/dev/null; then
+      fail "run ${id} is already being followed (pid ${holder}) — one follower per run"
+    fi
+    rm -rf "$lock" && mkdir "$lock" 2>/dev/null || fail "could not take over the follow lock for run ${id}"
+  fi
+  echo $$ >"$lock/pid"
   # Show the run as follow() copies it down: the last lines so far, then new ones.
   local log display
   log="$(record_dir "$id")/log"
@@ -637,12 +656,13 @@ cmd_attach() {
   display=$!
   # Ctrl-C, a closed terminal or a kill ends this machine's stream client and
   # display, never the run.
-  trap 'kill "$display" ${FOLLOW_CLI:-} 2>/dev/null; wait 2>/dev/null; echo; info "Stopped following. The run continues: scripts/signoff-amber attach '"$id"'"; exit 130' INT TERM HUP
+  trap 'kill "$display" ${FOLLOW_CLI:-} 2>/dev/null; wait 2>/dev/null; rm -rf "'"$lock"'"; echo; info "Stopped following. The run continues: scripts/signoff-amber attach '"$id"'"; exit 130' INT TERM HUP
   local rc=0
   follow "$id" || rc=$?
   trap - INT TERM HUP
   sleep 1
   kill "$display" 2>/dev/null || true
+  rm -rf "$lock"
   # Only a run that finished (wrote its exit file) has a verdict to post. A
   # stopped, timed-out or never-started run posts nothing, whatever a killed
   # child may have left in the verdict file.
