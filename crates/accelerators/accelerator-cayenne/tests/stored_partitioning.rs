@@ -594,6 +594,69 @@ async fn partitioning_unpartitioned_data_is_refused() {
     );
 }
 
+/// The same refusal when the stored rows are in data files rather than inline rows:
+/// with inline rows off, the insert writes its rows straight to a file of the
+/// current snapshot.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn partitioning_unpartitioned_file_data_is_refused() {
+    const FILES: &[(&str, &str)] = &[("cayenne_inline_max_rows", "0")];
+    let dir = tempfile::tempdir().expect("dir");
+    {
+        let ctx = SessionContext::new();
+        let table = table_configured(
+            &ctx,
+            dir.path(),
+            &[],
+            RefreshMode::Append,
+            SettingsRebuild::Allowed,
+            Setup {
+                params: FILES,
+                ..Setup::default()
+            },
+        )
+        .await
+        .expect("table");
+        ctx.register_table("t", table).expect("register");
+        ctx.sql("INSERT INTO t VALUES (1, 0, 0), (2, 1, 0)")
+            .await
+            .expect("plan")
+            .collect()
+            .await
+            .expect("insert");
+        assert_eq!(ids(&ctx).await, [1, 2], "the rows are stored");
+    }
+
+    let ctx = SessionContext::new();
+    let reopened = table_configured(
+        &ctx,
+        dir.path(),
+        &["w"],
+        RefreshMode::Append,
+        SettingsRebuild::Allowed,
+        Setup {
+            params: FILES,
+            ..Setup::default()
+        },
+    )
+    .await;
+    let error = match reopened {
+        Err(error) => error,
+        Ok(table) => {
+            ctx.register_table("t", table).expect("register");
+            panic!(
+                "unpartitioned data in files opened as a partitioned table, which returns ids {:?} instead of [1, 2]",
+                ids(&ctx).await
+            );
+        }
+    };
+    assert!(
+        error.contains(
+            "dataset t (cayenne): its acceleration data was written without 'partition_by', but the dataset now sets 'partition_by: [w]'"
+        ),
+        "{error}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unpartitioning_partitioned_data_is_refused() {
     let dir = tempfile::tempdir().expect("dir");
