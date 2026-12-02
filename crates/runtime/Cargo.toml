@@ -503,6 +503,11 @@ path = "tests/metrics.rs"
 name = "cayenne_runtime_tuning"
 path = "tests/cayenne_runtime_tuning.rs"
 
+# Runs in `make nextest`, which must not load `integration` (see `rate_control`).
+[[test]]
+name = "cayenne_retention_null_time"
+path = "tests/cayenne_retention_null_time.rs"
+
 # Installs a counting `#[global_allocator]` to compare the results cache's
 # reported size with the heap it holds.
 [[test]]
