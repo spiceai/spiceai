@@ -670,11 +670,14 @@ impl ChangeSinkBackend for GatedBackend {
 }
 
 fn gated_sink() -> (Arc<GatedBackend>, ChangeSink, ChangeBatch) {
-    gated_sink_coalescing(false)
+    gated_sink_coalescing(false, 2)
 }
 
+/// A gated sink whose backend reports `coalesces_while_publishing`, admitting
+/// up to `capacity` queued commands.
 fn gated_sink_coalescing(
     coalesces_while_publishing: bool,
+    capacity: usize,
 ) -> (Arc<GatedBackend>, ChangeSink, ChangeBatch) {
     let backend = Arc::new(GatedBackend {
         started: Arc::new(Notify::new()),
@@ -685,7 +688,12 @@ fn gated_sink_coalescing(
         applied_rows: parking_lot::Mutex::new(Vec::new()),
     });
     let selected: Arc<dyn ChangeSinkBackend> = Arc::<GatedBackend>::clone(&backend);
-    let sink = ChangeSink::new(selected, SessionContext::new(), &Handle::current(), 8);
+    let sink = ChangeSink::new(
+        selected,
+        SessionContext::new(),
+        &Handle::current(),
+        capacity,
+    );
     let schema = scope_schema();
     let batch = ChangeBatch::append(Arc::clone(&schema), vec![scope_row(&schema, "A", "B", 7)])
         .expect("valid append");
@@ -760,7 +768,8 @@ async fn callback_survives_cancelled_close_waiter() {
 /// no coalescing age, and every write is published.
 #[tokio::test]
 async fn writes_arriving_while_a_publication_is_in_flight_join_one_burst() {
-    let (backend, sink, _) = gated_sink_coalescing(true);
+    // Room for the two writes queued behind the held publication.
+    let (backend, sink, _) = gated_sink_coalescing(true, 4);
     let schema = scope_schema();
     let ingress = scoped_lane(Duration::ZERO);
     let submit = |scope, id| {
