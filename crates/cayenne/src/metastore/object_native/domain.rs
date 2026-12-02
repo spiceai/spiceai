@@ -595,6 +595,12 @@ pub(super) fn replay_state(opened: Opened) -> CatalogResult<Replayed> {
     })
 }
 
+/// Batches the head may list above its floor while a checkpoint uploads beside
+/// the commits; past this a commit waits for the upload. Far below the head's
+/// own bound (`HeadLogConfig::max_listed_batches`), which a checkpoint that
+/// never lands would otherwise exhaust.
+const MAX_BATCHES_BEHIND_CHECKPOINT_UPLOAD: usize = 32;
+
 impl Inner {
     /// Checkpoint at the newest sealed batch once enough batches are listed. The
     /// root is the floor state with every record up to that batch end applied.
@@ -604,9 +610,13 @@ impl Inner {
         }
         // A staged checkpoint uploads beside the commits. Its floor is recorded
         // once the upload has finished, and publishes with the next commit;
-        // until then no other checkpoint starts.
+        // until then no other checkpoint starts. The head lists a bounded number
+        // of batches above its floor, so once an upload falls this far behind,
+        // the commit waits for it rather than let the index run out.
         if let Some((at, upload)) = self.checkpoint_upload.take() {
-            if !upload.is_finished() {
+            if !upload.is_finished()
+                && self.batches_above_floor() < MAX_BATCHES_BEHIND_CHECKPOINT_UPLOAD
+            {
                 self.checkpoint_upload = Some((at, upload));
                 return Ok(());
             }
@@ -655,6 +665,17 @@ impl Inner {
             .map_err(invalid)?;
         self.checkpoint_upload = Some((at, tokio::spawn(upload)));
         Ok(())
+    }
+
+    /// How many batches the head lists above the newest floor this writer has
+    /// recorded or staged.
+    fn batches_above_floor(&self) -> usize {
+        let Head::Writer(writer) = &self.head else {
+            return 0;
+        };
+        let head = &writer.state().head;
+        let floor = head.floor.max(self.staged_checkpoint);
+        head.batches.iter().filter(|&&end| end > floor).count()
     }
 
     /// Delete the objects below the floor that no reader can still need, on a
@@ -1159,6 +1180,11 @@ impl Inner {
 
         // Runtime.
         stored.vortex_config.scan_concurrency = new_vc.scan_concurrency;
+        // A copy an earlier build created with the in-memory CDC tier takes the
+        // configured durability, so its CDC rows become visible only once
+        // committed. Rows that build sealed are durable inline rows, which the
+        // table serves whatever its durability.
+        stored.vortex_config.cdc_durability = new_vc.cdc_durability;
         stored
             .vortex_config
             .cold_tier_location
