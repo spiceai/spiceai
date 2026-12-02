@@ -308,10 +308,10 @@ pub(crate) async fn post(
         "ai_chat",
         input = %input
     );
+    crate::task_history::correlation::record_task_history_trace_id(&span, &context);
     span.in_scope(
         || tracing::info!(target: "task_history", model = %model, api = "messages", "labels"),
     );
-    crate::task_history::correlation::record_task_history_trace_id(&span, &context);
 
     let span_clone = span.clone();
     async move {

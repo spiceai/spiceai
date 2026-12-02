@@ -125,6 +125,14 @@ fn pinned_request() -> RequestContext {
         .build()
 }
 
+/// A pinned request whose exchange already returned another id, so its tasks
+/// keep the SDK's trace and declare the pinned id instead of joining it.
+fn declaring_request() -> RequestContext {
+    let request = pinned_request();
+    request.propagate_trace_id(Arc::from("0af7651916cd43dd8448eb211c80319c"));
+    request
+}
+
 #[test]
 fn an_event_becomes_a_record_with_its_severity_scope_body_and_typed_fields() {
     let records = exported_by(false, || {
@@ -194,9 +202,9 @@ fn trace_contexts(records: &[SdkLogRecord]) -> Vec<Option<(TraceId, SpanId)>> {
         .collect()
 }
 
-/// The id a client pinned is the one its query's records carry — not the
-/// OpenTelemetry span's own trace id — so the records, the response's
-/// `spice-trace-id`, and the `runtime.task_history` row all agree.
+/// The id a client pinned is the one its query's records carry, so the
+/// records, the response's `spice-trace-id`, and the `runtime.task_history`
+/// row all agree.
 ///
 /// `query.rs` creates the task span and the trace span as siblings and
 /// instruments the query with the task span inside the trace span, so the
@@ -207,8 +215,8 @@ fn a_record_in_a_query_carries_the_pinned_trace_id_and_the_task_span_id() {
     let mut task_span_id = SpanId::INVALID;
     let records = exported_by(true, || {
         let task = tracing::info_span!(target: "task_history", "sql_query");
-        task_span_id = task.context().span().span_context().span_id();
         let trace = correlation::begin_task_trace(&task, &pinned_request());
+        task_span_id = task.context().span().span_context().span_id();
         trace.in_scope(|| {
             task.in_scope(|| {
                 tracing::warn!(target: "data_components", "connection reset by peer");
@@ -271,15 +279,15 @@ fn pinned_trace_id() -> TraceId {
 }
 
 /// A record logged while the query executes carries the id the client pinned,
-/// like one logged while it is planned. Regression test for #15357, where it
-/// carried the trace id the SDK generated for the task span, which the
-/// `runtime.task_history` row replaces with the pinned one.
+/// like one logged while it is planned, also when the task keeps the trace id
+/// the SDK generated and its `runtime.task_history` row is rewritten to the
+/// pinned one. Regression test for #15357.
 #[test]
 fn a_record_logged_while_the_query_executes_carries_the_pinned_trace_id() {
     let mut task_span_id = SpanId::INVALID;
     let records = exported_by(true, || {
         let task = tracing::info_span!(target: "task_history", "sql_query");
-        let _trace = correlation::begin_task_trace(&task, &pinned_request());
+        let _trace = correlation::begin_task_trace(&task, &declaring_request());
         task_span_id = task.context().span().span_context().span_id();
         on_query_runtime(&task, || {
             tracing::debug!(target: "data_components::http::provider", "Pagination page 0: 1 rows fetched, total so far: 1");
@@ -330,7 +338,7 @@ fn a_record_in_a_task_the_query_started_carries_the_pinned_trace_id() {
 fn a_nested_query_finishing_first_leaves_the_parent_its_pinned_trace_id() {
     let mut task_span_id = SpanId::INVALID;
     let records = exported_by(true, || {
-        let request = pinned_request();
+        let request = declaring_request();
         let task = tracing::info_span!(target: "task_history", "sql_query");
         let _trace = correlation::begin_task_trace(&task, &request);
         task_span_id = task.context().span().span_context().span_id();
@@ -350,7 +358,7 @@ fn a_nested_query_finishing_first_leaves_the_parent_its_pinned_trace_id() {
 }
 
 /// The tasks other than a query that take a pinned id — chat, NSQL, responses,
-/// decisions — declare it the same way, and their records carry it.
+/// decisions — take it the same way, and their records carry it.
 #[test]
 fn a_record_in_another_task_that_took_a_pinned_id_carries_it() {
     let mut task_span_id = SpanId::INVALID;
@@ -376,7 +384,7 @@ fn a_record_in_another_task_that_took_a_pinned_id_carries_it() {
 fn a_pinned_trace_id_is_kept_while_its_task_is_open() {
     exported_by(true, || {
         let task = tracing::info_span!(target: "task_history", "sql_query");
-        let trace = correlation::begin_task_trace(&task, &pinned_request());
+        let trace = correlation::begin_task_trace(&task, &declaring_request());
         let task_trace_id = task.context().span().span_context().trace_id();
         assert_ne!(
             task_trace_id,

@@ -49,7 +49,7 @@ use opentelemetry::{
 use opentelemetry_sdk::trace::{IdGenerator, RandomIdGenerator};
 use runtime_request_context::RequestContext;
 use tracing::Span;
-use tracing_opentelemetry::OpenTelemetrySpanExt;
+use tracing_opentelemetry::{OpenTelemetrySpanExt, SetParentError};
 use tracing_subscriber::{Registry, registry::LookupSpan};
 
 /// Name of the span created by [`begin_task_trace`]. It is what prefixes each
@@ -74,9 +74,9 @@ pub fn is_task_trace_span(metadata: &tracing::Metadata<'_>) -> bool {
     metadata.target() == TRACE_SPAN_TARGET && metadata.name() == TRACE_SPAN_NAME
 }
 
-/// Puts `task_span` on the task's trace id — recording a client-pinned one, or
-/// joining a trace already returned to the client — then returns the span that
-/// carries the same id onto the log.
+/// Puts `task_span` on the task's trace id — joining the trace a client pinned
+/// or one already returned to the client, or recording a pinned id it cannot
+/// join — then returns the span that carries the same id onto the log.
 ///
 /// Enter the returned span around the whole task — planning, execution, and
 /// result streaming — so a failure raised at any point in that window is
@@ -121,16 +121,23 @@ pub fn begin_task_trace(task_span: &Span, request_context: &RequestContext) -> S
 /// already is the span's trace id, and re-declaring it would make the exporter
 /// rewrite every row of the trace to the value it already holds.
 ///
-/// The exporter writes `span`'s row under the pinned id, with the rows of its
-/// trace written before it, which include those of the tasks it started. Until
-/// `span` closes, [`task_history_trace_id`] gives the pinned id for that trace
-/// too.
+/// Call it before `span` is first entered or its OpenTelemetry context is read.
+/// A task at the root of its request's task tree then joins the pinned trace
+/// (see [`join_pinned_trace`]), so its
+/// row and the rows under it already carry the id and nothing is rewritten.
+///
+/// Otherwise the exporter writes `span`'s row under the pinned id, with the
+/// rows of its trace written before it, which include those of the tasks it
+/// started. Until `span` closes, [`task_history_trace_id`] gives the pinned id
+/// for that trace too.
 ///
 /// This should not be used for any span within a HTTP API that has [HTTP Spans](https://opentelemetry.io/docs/specs/semconv/http/http-spans/) created, as they are incompatible (both the `span` input and the span created for the HTTP handler will have the same `parent_span_id`, even though the `input` span would become a child of the HTTP span)
 pub fn record_task_history_trace_id(span: &Span, request_context: &RequestContext) {
     let Some(trace_id) = request_context.client_trace_id() else {
         return;
     };
+
+    join_pinned_trace(span, request_context, trace_id);
 
     match same_trace_parent_span(request_context, trace_id) {
         Some(parent_span_id) => {
@@ -149,9 +156,10 @@ pub fn record_task_history_trace_id(span: &Span, request_context: &RequestContex
 /// [`record_task_history_trace_id`] is open, and otherwise `trace_id` itself.
 ///
 /// For a record that can see only the OpenTelemetry context of the task it is
-/// logged in. A client-pinned id is applied when the row is written (see
-/// `TaskSpan::write`), so the span keeps the trace id the SDK generated, and the
-/// pinned id is the one the rows of that task and the tasks it started name.
+/// logged in. A task that joined the pinned trace already has the pinned id. A
+/// task that could not join keeps the trace id the SDK generated, and the
+/// pinned id is applied when its row is written (see `TaskSpan::write`), so it
+/// is the one the rows of that task and the tasks it started name.
 #[must_use]
 pub fn task_history_trace_id(trace_id: TraceId) -> TraceId {
     PINNED_TRACES
@@ -204,8 +212,8 @@ fn declare_pinned_trace(span: &Span, pinned: &str) {
     else {
         return;
     };
-    // This starts the span, after which its parent cannot be set. A pinned id
-    // never sets it: `join_propagated_trace` is for an unpinned request.
+    // This starts the span, after which its parent cannot be set; a root task
+    // joined the pinned trace before this, in `join_pinned_trace`.
     let trace_id = span.context().span().span_context().trace_id();
     if trace_id == TraceId::INVALID || trace_id == pinned {
         return;
@@ -244,7 +252,8 @@ fn mint_trace_id() -> Arc<str> {
     Arc::from(RandomIdGenerator::default().new_trace_id().to_string())
 }
 
-/// The span [`join_propagated_trace`] anchors a joined trace on.
+/// The span [`join_propagated_trace`] and [`join_pinned_trace`] anchor a joined
+/// trace on when the client named no span of that trace.
 ///
 /// A span context is only valid with *both* ids, so joining a trace costs a
 /// span id even though no span answers to it. A constant rather than a fresh
@@ -259,25 +268,20 @@ pub const TRACE_JOIN_ANCHOR: SpanId = SpanId::from_bytes(*b"spictrac");
 /// Puts `task_span` in the trace whose id an earlier RPC of this exchange
 /// already returned to the client, so the row it writes carries that id.
 ///
-/// Joining the trace — rather than declaring the id as an override the way a
-/// client-pinned one is — is what keeps this free. An override is reconciled
-/// after the fact by `TaskSpan::write`, which scans `runtime.task_history` for
-/// every row already written under the id being replaced and rewrites them;
-/// that is a scan per query on a path every Flight SQL query takes. A joined
-/// trace is simply the span's own id, correct at write time, and child spans
-/// (`ballista_stage` rows) inherit it for free.
+/// Joining the trace — rather than declaring the id as an override — is what
+/// keeps this free. An override is reconciled after the fact by
+/// `TaskSpan::write`, which scans `runtime.task_history` for every row already
+/// written under the id being replaced and rewrites them; that is a scan per
+/// query. A joined trace is simply the span's own id, correct at write time,
+/// and child spans (`ballista_stage` rows) inherit it for free.
 ///
-/// A client-pinned id wins over a different propagated one. When both agree,
-/// join the trace with its matching W3C parent, if present, so neither the id
-/// nor the caller's parent needs reconciliation after export.
+/// A client-pinned id is joined by [`join_pinned_trace`] instead.
 ///
 /// No-op when the task-history layer is not installed — there is no `OTel`
 /// span to place, and [`resolve_trace_id`] falls back to the propagated id
 /// directly for the log.
 fn join_propagated_trace(task_span: &Span, request_context: &RequestContext) {
-    if let Some(pinned) = request_context.client_trace_id()
-        && request_context.propagated_trace_id() != Some(pinned)
-    {
+    if request_context.client_trace_id().is_some() {
         return;
     }
     // Only the request's first task anchors itself. A nested task — a cache
@@ -293,22 +297,76 @@ fn join_propagated_trace(task_span: &Span, request_context: &RequestContext) {
         tracing::warn!("Ignoring malformed propagated trace id '{propagated}'");
         return;
     };
+    join_trace(task_span, trace_id, TRACE_JOIN_ANCHOR);
+}
 
+/// Puts `task_span` in the trace the client pinned, as a child of the
+/// client's `traceparent` span when that names the same trace, so its row and
+/// the rows of every task under it are written under the pinned id and there is
+/// no override to reconcile.
+///
+/// Only a task at the root of its request's task tree joins. A nested task is
+/// already in the trace through the task above it, and setting its parent would
+/// replace the real one. Nor does a task join when an earlier RPC of this
+/// exchange returned a different id: the client may already hold that one, so
+/// the task keeps a trace of its own and the pinned id is applied as an
+/// override.
+///
+/// The span must not have been entered, nor its OpenTelemetry context read:
+/// either starts it, and a started span keeps its parent. Such a task falls
+/// back to the override.
+fn join_pinned_trace(task_span: &Span, request_context: &RequestContext, pinned: &str) {
+    if request_context
+        .propagated_trace_id()
+        .is_some_and(|propagated| propagated.as_ref() != pinned)
+        || !is_task_root(task_span)
+    {
+        return;
+    }
+    let Some(trace_id) = runtime_request_context::normalize_trace_id(pinned)
+        .and_then(|pinned| TraceId::from_hex(&pinned).ok())
+    else {
+        return;
+    };
+    let parent = same_trace_parent_span(request_context, pinned).unwrap_or(TRACE_JOIN_ANCHOR);
+    join_trace(task_span, trace_id, parent);
+}
+
+/// Whether no span enclosing `task_span` records a `task_history` row.
+fn is_task_root(task_span: &Span) -> bool {
+    task_span
+        .with_subscriber(|(id, dispatch)| {
+            dispatch
+                .downcast_ref::<Registry>()
+                .and_then(|registry| registry.span(id))
+                .is_some_and(|task| {
+                    task.scope()
+                        .skip(1)
+                        .all(|ancestor| ancestor.metadata().target() != "task_history")
+                })
+        })
+        .unwrap_or(false)
+}
+
+/// Makes `task_span` a child of span `parent` in trace `trace_id`.
+fn join_trace(task_span: &Span, trace_id: TraceId, parent: SpanId) {
     let parent = Context::new().with_remote_span_context(SpanContext::new(
         trace_id,
-        same_trace_parent_span(request_context, propagated).unwrap_or(TRACE_JOIN_ANCHOR),
+        parent,
+        // Whatever the caller's flags say: an unsampled task writes no row.
         TraceFlags::SAMPLED,
         true,
         TraceState::default(),
     ));
 
-    if let Err(e) = task_span.set_parent(parent) {
-        // Expected whenever there is no row to place: with
-        // `runtime.task_history.enabled: false` the layer is absent, and the
-        // span may be filtered out. Not a warning — it would be one per query
-        // in a supported configuration, and the log still gets the id from
-        // `resolve_trace_id`.
-        tracing::debug!("Not recording task under trace {propagated}: {e}");
+    // The other errors are expected whenever there is no row to place: with
+    // `runtime.task_history.enabled: false` the layer is absent, and the span
+    // may be filtered out. The log still gets the id from `resolve_trace_id`.
+    if matches!(
+        task_span.set_parent(parent),
+        Err(SetParentError::AlreadyStarted)
+    ) {
+        tracing::debug!("Not joining trace {trace_id}: the task span already started");
     }
 }
 
@@ -368,10 +426,11 @@ mod tests {
 
     const PINNED: &str = "4bf92f3577b34da6a3ce929d0e0e4736";
 
-    /// Real SDK spans prove that joining a ticket preserves nested parents,
-    /// including when a matching client pin supplies the root's W3C parent.
+    /// Real SDK spans prove that a root task joins a client-pinned or
+    /// propagated trace, under the client's W3C parent when it names the same
+    /// trace, and that a nested task keeps its real parent.
     #[test]
-    fn propagated_traces_keep_nested_parents_and_client_precedence() {
+    fn a_root_task_joins_its_trace_and_a_nested_task_keeps_its_parent() {
         use opentelemetry::trace::TracerProvider;
         use opentelemetry_sdk::{
             error::OTelSdkResult,
@@ -395,13 +454,22 @@ mod tests {
 
         let pinned = TraceId::from_hex(PINNED).expect("valid trace id");
         let caller = SpanId::from_hex("b7ad6b7169203331").expect("valid parent id");
-        // A root that joins the propagated trace has a parent; one that does not, none.
-        for (pin, propagated, root_parent) in [
-            (Some(PINNED), Some(PINNED), caller),
-            (Some(PINNED), Some(PROPAGATED), SpanId::INVALID),
-            (Some(PINNED), None, SpanId::INVALID),
-            (None, Some(PINNED), TRACE_JOIN_ANCHOR),
-            (None, None, SpanId::INVALID),
+        // A root that joins the pinned or propagated trace has a parent; one that
+        // does not, none. The `traceparent` span is the parent only when it is
+        // in the trace joined.
+        for (pin, traceparent, propagated, root_parent) in [
+            (Some(PINNED), Some(PINNED), Some(PINNED), caller),
+            (
+                Some(PINNED),
+                Some(PINNED),
+                Some(PROPAGATED),
+                SpanId::INVALID,
+            ),
+            (Some(PINNED), Some(PINNED), None, caller),
+            (Some(PINNED), Some(PROPAGATED), None, TRACE_JOIN_ANCHOR),
+            (Some(PINNED), None, None, TRACE_JOIN_ANCHOR),
+            (None, None, Some(PINNED), TRACE_JOIN_ANCHOR),
+            (None, None, None, SpanId::INVALID),
         ] {
             let spans = Arc::new(std::sync::Mutex::new(Vec::new()));
             let provider = SdkTracerProvider::builder()
@@ -416,9 +484,9 @@ mod tests {
             );
             let mut builder = RequestContextBuilder::new(Protocol::FlightSQL)
                 .with_client_trace_id(pin.map(Arc::from));
-            if pin.is_some() {
+            if let Some(traceparent) = traceparent {
                 builder = builder.with_trace_parent(Some(TraceParent {
-                    trace_id: pinned,
+                    trace_id: TraceId::from_hex(traceparent).expect("valid trace id"),
                     span_id: caller,
                     trace_flags: TraceFlags::SAMPLED,
                 }));
@@ -645,9 +713,9 @@ mod tests {
         assert_eq!(&*resolve_trace_id(&ctx, &Span::none()), &*published);
     }
 
-    /// A pinned id is returned as-is and deliberately *not* recorded as
-    /// propagated: it keeps the override path, which is what also writes the
-    /// caller's `traceparent` span to the row as the task's parent.
+    /// A pinned id is returned as-is and not recorded as propagated: it is
+    /// already the request's settled id, and the task that runs the query
+    /// joins it itself.
     #[test]
     fn publish_returns_a_pinned_id_without_adopting_it() {
         let ctx = pinned();

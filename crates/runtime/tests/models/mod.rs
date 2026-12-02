@@ -55,6 +55,7 @@ mod s3_vectors;
 pub(crate) mod search;
 mod spice_tool_turns;
 mod tools;
+mod trace_id;
 mod vector_search_top_k;
 
 mod nsql {

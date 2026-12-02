@@ -389,8 +389,9 @@ impl TaskHistoryExporter {
         }
         let trace_id: Arc<str> = span.span_context.trace_id().to_string().into();
         let span_id: Arc<str> = span.span_context.span_id().to_string().into();
-        // A task that joined a trace whose id was handed to the client by an
-        // earlier RPC is anchored on `TRACE_JOIN_ANCHOR`, which names no task.
+        // A task that joined a trace the client holds, without a span of that
+        // trace to be the child of, is anchored on `TRACE_JOIN_ANCHOR`, which
+        // names no task.
         // Reporting it as the parent would point the column at a row that is
         // never written, and `spice trace` — which roots its tree on a null
         // parent — would not show the query at all. Such a task *is* the trace
