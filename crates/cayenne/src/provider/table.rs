@@ -572,17 +572,25 @@ const MAX_PK_SELECTIVE_RANGE_SPAN: i64 = 32;
 /// `MoR` exceeds the bound and falls through to the post-decode deletion filter.
 const MAX_VORTEX_KEY_DELETE_PUSHDOWN: usize = 2048;
 
-/// Whether a scan pushes the keys its tombstones hide into its scan filters as
-/// `pk NOT IN (...)` (see `vortex_key_delete_pushdown_filter`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TombstonePushdown {
-    /// Push them, so listing and Vortex skip the files and chunks they cover.
-    Apply,
-    /// Leave every hidden row to the deletion filters. A rewrite reads every
-    /// file anyway, and its filters' `rows_deleted` counts are the yield its
-    /// reclaim records (see [`super::deletion_yield`]): a file pruned from the
-    /// scan would remove rows that no filter counts.
-    Skip,
+/// What a scan planned from a scan view is for, which decides whether it
+/// pushes the keys its tombstones hide into its scan filters as
+/// `pk NOT IN (...)` (see `vortex_key_delete_pushdown_filter`) and whether it
+/// stops at a read deadline.
+#[derive(Debug, Clone)]
+enum ViewScanFor {
+    /// A query. Pushes the hidden keys, so listing and Vortex skip the files
+    /// and chunks they cover, and stops at `read_deadline` when the table
+    /// serves another instance's writes (see
+    /// [`crate::provider::scan::ReadDeadline`]).
+    Query {
+        read_deadline: Option<crate::provider::scan::ReadDeadline>,
+    },
+    /// A rewrite, which runs only on the instance that writes the table and
+    /// is not limited. Leaves every hidden row to the deletion filters: a
+    /// rewrite reads every file anyway, and its filters' `rows_deleted` counts
+    /// are the yield its reclaim records (see [`super::deletion_yield`]): a
+    /// file pruned from the scan would remove rows that no filter counts.
+    Rewrite,
 }
 
 /// Result of a Cayenne CDC append write.
@@ -2270,12 +2278,6 @@ struct ScanView {
     /// [`ScanViewCache::try_serve_latest`]). Errs towards `false`, which only
     /// keeps the ordinary lag reuse.
     captured_nothing: bool,
-    /// When the state this view holds was last known current: for a table
-    /// that serves another instance's writes, when the read of the dataset
-    /// head was sent; otherwise when the capture started. A scan of such a
-    /// table reads its files until this plus the data-file retention (see
-    /// [`crate::provider::scan::ReadDeadline`]).
-    captured_at: Instant,
 }
 
 /// A completed, cached scan view plus its identity and ordering metadata. Held by
@@ -30635,7 +30637,7 @@ impl CayenneTableProvider {
                 &[],
                 None,
                 scan_view,
-                TombstonePushdown::Skip,
+                ViewScanFor::Rewrite,
             )
             .await?)
     }
@@ -35178,6 +35180,7 @@ impl CayenneTableProvider {
         &self,
         plan: Arc<dyn ExecutionPlan>,
         scan_guard: Arc<SnapshotScanRef>,
+        read_deadline: Option<crate::provider::scan::ReadDeadline>,
         maintained_aggregate_epoch: Option<u64>,
         lookup_index: Option<super::lookup_index::LookupIndexExplain>,
     ) -> Arc<dyn ExecutionPlan> {
@@ -35193,14 +35196,16 @@ impl CayenneTableProvider {
                 )
                 .with_optimizer_column_overlay(overlay)
                 .with_table_name(table_name)
-                .with_lookup_index(lookup_index),
+                .with_lookup_index(lookup_index)
+                .with_read_deadline(read_deadline),
             )
         } else {
             Arc::new(
                 CayenneAccelerationExec::with_guard(plan, scan_guard)
                     .with_optimizer_column_overlay(overlay)
                     .with_table_name(table_name)
-                    .with_lookup_index(lookup_index),
+                    .with_lookup_index(lookup_index)
+                    .with_read_deadline(read_deadline),
             )
         }
     }
@@ -40187,7 +40192,6 @@ impl CayenneTableProvider {
         &self,
         raw: RawScanInput,
         structural_version: u64,
-        captured_at: Instant,
     ) -> datafusion_common::Result<ScanView> {
         #[cfg(test)]
         {
@@ -40218,7 +40222,6 @@ impl CayenneTableProvider {
             union_tombstones,
             structural_version,
             captured_nothing,
-            captured_at,
         })
     }
 
@@ -40440,7 +40443,7 @@ impl CayenneTableProvider {
             // unit-test path): build inline and wrap the ready result, publishing
             // it before `build_permit` drops at the end of this scope.
             let result = self
-                .build_scan_view(raw, structural_version, captured_at)
+                .build_scan_view(raw, structural_version)
                 .map(Arc::new)
                 .map_err(Arc::new);
             if let Ok(view) = &result {
@@ -40451,17 +40454,15 @@ impl CayenneTableProvider {
             return futures::future::ready(result).boxed().shared();
         };
         let build = async move {
-            task::spawn_blocking(move || {
-                provider.build_scan_view(raw, structural_version, captured_at)
-            })
-            .await
-            .map_err(|join_error| {
-                Arc::new(datafusion_common::DataFusionError::Execution(format!(
-                    "scan-view build task failed to join: {join_error}"
-                )))
-            })?
-            .map(Arc::new)
-            .map_err(Arc::new)
+            task::spawn_blocking(move || provider.build_scan_view(raw, structural_version))
+                .await
+                .map_err(|join_error| {
+                    Arc::new(datafusion_common::DataFusionError::Execution(format!(
+                        "scan-view build task failed to join: {join_error}"
+                    )))
+                })?
+                .map(Arc::new)
+                .map_err(Arc::new)
         }
         .boxed()
         .shared();
@@ -40582,14 +40583,18 @@ impl CayenneTableProvider {
             return Ok(view);
         }
         // Stamped before the read is sent: the view holds at least every
-        // commit the head named by then.
+        // commit the head named by then. The suspend-counting reading taken
+        // with it bounds how long the view's files are kept (see
+        // `ReadDeadline`); taken here, not converted from `sent_at` later,
+        // so a suspend during the read itself counts.
         let confirmed_at = if let Some(reload_guard) = reload_guard {
             let sent_at = Instant::now();
+            let sent_at_boot_ns = crate::boot_clock::now_ns();
             self.confirm_head()
                 .await
                 .map_err(|error| DataFusionError::External(Box::new(error)))?;
             drop(reload_guard);
-            Some(sent_at)
+            Some((sent_at, sent_at_boot_ns))
         } else {
             None
         };
@@ -40606,7 +40611,23 @@ impl CayenneTableProvider {
             // capture read: freshness checks compare it with when a scan asked,
             // and a stamp taken after the capture would let a write that
             // completed in between pass for already included.
-            let captured_at = confirmed_at.unwrap_or_else(Instant::now);
+            let captured_at = confirmed_at.map_or_else(Instant::now, |(sent_at, _)| sent_at);
+            // When the captured files were known current: when a head read
+            // that this capture follows was sent, or, on the instance that
+            // writes the table, now, its own state being the head. A capture
+            // of a table that serves another instance's writes without a head
+            // read proves nothing.
+            let files_current_at = match confirmed_at {
+                Some((_, sent_at_boot_ns)) => sent_at_boot_ns,
+                None if !self.serves_from_writer() => crate::boot_clock::now_ns(),
+                None => None,
+            };
+            // Every view returned below matches this capture's key, so its
+            // files are the captured files.
+            let current = |view: Arc<ScanView>| {
+                view.raw.scan_guard.files_current_at(files_current_at);
+                view
+            };
             let order_before = self.scan_input_version.load(Ordering::Acquire);
             let (structural_version, raw) = match self
                 .structural_version
@@ -40661,7 +40682,7 @@ impl CayenneTableProvider {
             // Another scan may have published while we captured — serve it
             // without taking the in-flight mutex.
             if let Some(view) = self.scan_view_cache.serve_if_key(&key, order, captured_at) {
-                return Ok(view);
+                return Ok(current(view));
             }
 
             // Dedup or spawn under the in-flight lock; await AFTER releasing it.
@@ -40709,7 +40730,7 @@ impl CayenneTableProvider {
             };
 
             return match action {
-                ScanViewAction::Serve(view) => Ok(view),
+                ScanViewAction::Serve(view) => Ok(current(view)),
                 ScanViewAction::Await {
                     build,
                     key,
@@ -40733,7 +40754,7 @@ impl CayenneTableProvider {
                         captured_at,
                         Arc::clone(&view),
                     );
-                    Ok(view)
+                    Ok(current(view))
                 }
             };
         }
@@ -49342,7 +49363,7 @@ impl CayenneTableProvider {
         filters: &[Expr],
         limit: Option<usize>,
         scan_view: Arc<ScanView>,
-        tombstone_pushdown: TombstonePushdown,
+        scan_for: ViewScanFor,
     ) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
         let warm_files = scan_view.raw.warm_files.clone();
         let mem_tier_any_rows = scan_view.raw.mem_tier_shards.iter().any(|s| !s.is_empty());
@@ -49464,7 +49485,11 @@ impl CayenneTableProvider {
         let effective_filters = rewritten_scan_filters(filters, retention_keep_filter.as_ref());
         let mut scan_filters_owned = effective_filters.unwrap_or_else(|| filters.to_vec());
         let mem_tier_pruning_filters = scan_filters_owned.clone();
-        if tombstone_pushdown == TombstonePushdown::Apply
+        let (push_tombstones, read_deadline) = match scan_for {
+            ViewScanFor::Query { read_deadline } => (true, read_deadline),
+            ViewScanFor::Rewrite => (false, None),
+        };
+        if push_tombstones
             && let Some(tombstone_filter) = self.vortex_key_delete_pushdown_filter(
                 &deletion_snapshot,
                 cold_files.as_ref().and_then(|files| {
@@ -49872,6 +49897,7 @@ impl CayenneTableProvider {
             return Ok(self.wrap_scan_plan_with_cayenne_metadata(
                 plan,
                 scan_guard,
+                read_deadline,
                 maintained_aggregate_epoch,
                 lookup_index_explain,
             ));
@@ -49880,6 +49906,7 @@ impl CayenneTableProvider {
         Ok(self.wrap_scan_plan_with_cayenne_metadata(
             plan,
             scan_guard,
+            read_deadline,
             maintained_aggregate_epoch,
             lookup_index_explain,
         ))
@@ -49944,19 +49971,17 @@ impl TableProvider for CayenneTableProvider {
         let scan_view = self.scan_view_confirming_head(reuse, confirm_head).await?;
         // A table that serves another instance's writes reads files that
         // instance reclaims on its own schedule, so its scans stop at the
-        // retention counted from when the view's head read was sent. The
-        // writer's own scans are not limited: its views are reused until a
-        // write replaces them, and its sweep is its own.
-        if self.serves_from_writer() {
-            scan_view
-                .raw
-                .scan_guard
-                .limit_reads(crate::provider::scan::ReadDeadline::new(
-                    scan_view.captured_at,
-                    crate::metastore_layout::data_file_retention(),
-                    Arc::from(self.table_metadata.table_name.as_str()),
-                ));
-        }
+        // retention counted from the latest head read that found the view's
+        // files current. The writer's own scans are not limited: its views
+        // are reused until a write replaces them, and its sweep is its own.
+        // Decided for this scan alone: the view may be cached across a change
+        // of role, and a scan planned earlier keeps the deadline it got.
+        let read_deadline = self.serves_from_writer().then(|| {
+            crate::provider::scan::ReadDeadline::new(
+                crate::metastore_layout::data_file_retention(),
+                Arc::from(self.table_metadata.table_name.as_str()),
+            )
+        });
         let captured_schema = Arc::clone(&scan_view.raw.read_schema);
         #[cfg(test)]
         {
@@ -49972,7 +49997,7 @@ impl TableProvider for CayenneTableProvider {
                 filters,
                 limit,
                 scan_view,
-                TombstonePushdown::Apply,
+                ViewScanFor::Query { read_deadline },
             )
             .await?;
         if captured_schema.as_ref() == planned_schema.as_ref() {
@@ -79647,9 +79672,7 @@ mod tests {
         upsert(11).await;
         provider.checkpoint_mem_tier().await.expect("checkpoint");
 
-        let view = provider
-            .build_scan_view(build, 0, Instant::now())
-            .expect("build");
+        let view = provider.build_scan_view(build, 0).expect("build");
         let mut rows: Vec<(i64, i64)> = view
             .visible_segments
             .iter()
@@ -83571,11 +83594,7 @@ mod tests {
         // rest of the test (as an in-flight scan's plan would).
         let held: Arc<ScanView> = {
             let raw = provider.capture_raw_scan_input().await.expect("capture");
-            Arc::new(
-                provider
-                    .build_scan_view(raw, 0, Instant::now())
-                    .expect("build"),
-            )
+            Arc::new(provider.build_scan_view(raw, 0).expect("build"))
         };
         assert_eq!(
             collect_segment_pairs(&held.visible_segments),
@@ -91444,6 +91463,7 @@ mod tests {
     mod object_native_index_run_reload;
     mod object_native_scan_consistency;
     mod repeated_keys;
+    mod replica_read_deadline;
     mod scan_deletes_across_compaction;
     mod update_visibility;
 }

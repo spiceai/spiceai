@@ -329,8 +329,9 @@ fn dataset_infos(
 
 /// The instance that writes `ds`'s acceleration, by instance ID: the one the
 /// shared location names for an acceleration several instances share, and
-/// this instance for any other. `None` for a dataset that is not accelerated,
-/// or whose shared writer is not known yet.
+/// this instance for one it alone writes. `None` for a dataset that is not
+/// accelerated, whose acceleration is not built yet (so whether it is shared
+/// is not known), or whose shared writer is not known yet.
 fn dataset_writer(df: &DataFusion, ds: &Dataset) -> Option<String> {
     ds.acceleration.as_ref().filter(|a| a.enabled)?;
     match df.runtime_status().dataset_writer(&ds.name) {
@@ -338,6 +339,7 @@ fn dataset_writer(df: &DataFusion, ds: &Dataset) -> Option<String> {
         runtime_status::WriterKnown::NotShared => {
             Some(util::instance_id::instance_id().to_string())
         }
+        runtime_status::WriterKnown::Unknown => None,
     }
 }
 

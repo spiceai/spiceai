@@ -310,7 +310,7 @@ mapping's own keys winning: `params: { $merge: '${sources.lake.params}',
 file_format: parquet }`.
 
 **Placeholders**: `${sources.<name>.<field>}`, `${matrix.<key>}`,
-`${variant.name}`, `${instance.name}`, `${instance.id}` (its `SPICE_INSTANCE_ID`; `${instances.<name>.id}` names another instance's), `${instance.dir}`, `${instance.port}`
+`${variant.name}`, `${instance.name}`, `${instance.id}` (its `SPICE_INSTANCE_ID`; `${instances.<name>.id}` names another instance's: with several `--spiced` targets a bare variant name means that variant on the same target, and `<target>/<variant>`, such as `${instances.release/a.id}`, names any target's), `${instance.dir}`, `${instance.port}`
 (a free port for the script's own use), `${instance.http_port}` (the port
 `spiced` serves HTTP on, for a container that posts to it),
 `${instance.flight_port}` (the port it serves Flight on, for a

@@ -22,6 +22,17 @@ limitations under the License.
 /// count suspend. Values are capped at `u64::MAX - 1` to reserve `u64::MAX` for
 /// gates without a deadline.
 pub(crate) fn now_ns() -> Option<u64> {
+    #[cfg(test)]
+    {
+        test_clock::adjust(real_now_ns())
+    }
+    #[cfg(not(test))]
+    {
+        real_now_ns()
+    }
+}
+
+fn real_now_ns() -> Option<u64> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         native_now_ns().map(|reading| reading.min(u64::MAX - 1))
@@ -35,6 +46,57 @@ pub(crate) fn now_ns() -> Option<u64> {
                 .unwrap_or(u64::MAX - 1)
                 .min(u64::MAX - 1),
         )
+    }
+}
+
+/// Test-only override of [`now_ns`] on the current thread: the real reading
+/// moved ahead, as a host suspend moves it while `Instant` stands still, or no
+/// reading at all, as when the native clock cannot be read.
+#[cfg(test)]
+pub(crate) mod test_clock {
+    use std::cell::Cell;
+    use std::time::Duration;
+
+    #[derive(Clone, Copy)]
+    enum Override {
+        Ahead(u64),
+        Unreadable,
+    }
+
+    thread_local! {
+        static OVERRIDE: Cell<Option<Override>> = const { Cell::new(None) };
+    }
+
+    /// Restores the real clock on this thread when dropped.
+    pub(crate) struct Restore;
+
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            OVERRIDE.with(|cell| cell.set(None));
+        }
+    }
+
+    /// Move this thread's boot clock `by` ahead of the native reading.
+    pub(crate) fn suspend_for(by: Duration) -> Restore {
+        let ahead = u64::try_from(by.as_nanos()).unwrap_or(u64::MAX);
+        OVERRIDE.with(|cell| cell.set(Some(Override::Ahead(ahead))));
+        Restore
+    }
+
+    /// Make this thread's boot clock unreadable.
+    pub(crate) fn unreadable() -> Restore {
+        OVERRIDE.with(|cell| cell.set(Some(Override::Unreadable)));
+        Restore
+    }
+
+    pub(super) fn adjust(real: Option<u64>) -> Option<u64> {
+        match OVERRIDE.with(Cell::get) {
+            None => real,
+            Some(Override::Unreadable) => None,
+            Some(Override::Ahead(ahead)) => {
+                real.map(|real| real.saturating_add(ahead).min(u64::MAX - 1))
+            }
+        }
     }
 }
 

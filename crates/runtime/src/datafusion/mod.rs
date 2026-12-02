@@ -5325,6 +5325,8 @@ impl DataFusion {
                     }),
                 }
             });
+        } else {
+            self.runtime_status().set_dataset_not_shared(&dataset.name);
         }
         if replica {
             // Never polled: the refresh that would consume it does not start.

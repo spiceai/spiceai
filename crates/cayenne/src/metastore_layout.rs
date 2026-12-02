@@ -75,7 +75,42 @@ pub fn data_file_retention() -> std::time::Duration {
             .filter(|secs| *secs > 0)
             .map_or(DATA_FILE_RETENTION, std::time::Duration::from_secs)
     });
+    #[cfg(test)]
+    if let Some(retention) = test_retention::get() {
+        return retention;
+    }
     *RETENTION
+}
+
+/// Test-only override of [`data_file_retention`] on the current thread, so a
+/// unit test can see a scan outlive it within its run time.
+#[cfg(test)]
+pub(crate) mod test_retention {
+    use std::cell::Cell;
+    use std::time::Duration;
+
+    thread_local! {
+        static OVERRIDE: Cell<Option<Duration>> = const { Cell::new(None) };
+    }
+
+    /// Restores the fixed retention on this thread when dropped.
+    pub(crate) struct Restore;
+
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            OVERRIDE.with(|cell| cell.set(None));
+        }
+    }
+
+    /// Shorten the retention to `retention` on this thread.
+    pub(crate) fn set(retention: Duration) -> Restore {
+        OVERRIDE.with(|cell| cell.set(Some(retention)));
+        Restore
+    }
+
+    pub(super) fn get() -> Option<Duration> {
+        OVERRIDE.with(Cell::get)
+    }
 }
 
 /// How long the writer waits, after it first observes that a commit removed a
