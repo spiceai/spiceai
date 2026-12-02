@@ -1,5 +1,5 @@
 name: cayenne-vnext
-duration: 13s
+duration: 9s
 tags: [long]
 description: >
   `runtime.params.cayenne_vnext: enabled` puts every Cayenne dataset on the

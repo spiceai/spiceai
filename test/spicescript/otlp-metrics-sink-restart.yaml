@@ -1,5 +1,5 @@
 name: otlp-metrics-sink-restart
-duration: 9s
+duration: 6s
 description: >
   A `sink` dataset that stores an OpenTelemetry metric in a Cayenne file
   acceleration (its refresh mode resolves to `disabled`) serves its stored data

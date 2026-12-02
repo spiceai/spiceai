@@ -1,5 +1,5 @@
 name: object-native-caching-disabled
-duration: 11s
+duration: 10s
 description: >
   Two instances run one Spicepod against one state location with
   `runtime.params.cayenne_vnext` enabled. A `refresh_mode: caching` dataset is
