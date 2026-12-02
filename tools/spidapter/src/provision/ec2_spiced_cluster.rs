@@ -60,8 +60,7 @@ const SCHEDULER_STATE_LOCATION: &str = "file:///data/scheduler-state";
 const MAX_USER_DATA_BYTES: usize = 16 * 1024;
 /// Boot, Docker install and image pull come before `spiced` starts.
 const MIN_READY_WAIT: Duration = Duration::from_mins(15);
-/// Docker's `x86_64` static release. Nodes install it from download.docker.com,
-/// because the Ubuntu package mirror can be slow enough to outlast `MIN_READY_WAIT`.
+/// Docker's `x86_64` static release, which every node installs at boot.
 const DOCKER_STATIC_VERSION: &str = "29.10.1";
 const DOCKER_STATIC_SHA256: &str =
     "061642059fa7f2ed9b2f04a327a951cff4249585cf04b2661c2a6539197c9962";
@@ -713,7 +712,8 @@ set -euxo pipefail
 shutdown -h +{max_lifetime}
 
 # mdadm and openssl ship with the Ubuntu AMI.
-curl -fsSL --retry 5 -o /tmp/docker.tgz \
+curl -fsSL --connect-timeout 15 --speed-limit 1024 --speed-time 30 --retry 5 --retry-all-errors \
+  -o /tmp/docker.tgz \
   https://download.docker.com/linux/static/stable/x86_64/docker-{docker_version}.tgz
 echo '{docker_sha256}  /tmp/docker.tgz' | sha256sum -c -
 tar -xzf /tmp/docker.tgz -C /usr/local/bin --strip-components=1
