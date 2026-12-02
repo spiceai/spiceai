@@ -916,8 +916,15 @@ async fn queries(turns: &mut Turns) {
 
 async fn writes(turns: &mut Turns) {
     const FLUSH_ROWS: usize = 32_768;
-    const APPEND_ROWS: usize = 16_384;
-    const APPENDS: usize = 4;
+    // Each append is one 8,192-row batch, which an append into a table that
+    // holds rows publishes as one segment, so one file: segments are capped at
+    // the target file size (8 MiB below) and one batch of this schema fills
+    // one. The compaction trigger then fires on the last append's publish and
+    // the pass merges exactly the appended files. A larger append publishes in
+    // several segments, so the trigger can fire mid-append and the pass carry
+    // the append's later files uncompacted.
+    const APPEND_ROWS: usize = 8_192;
+    const APPENDS: usize = 8;
     const FLUSHES_PER_TABLE: usize = 100;
     let samples = env_usize("JSON_KEY_SAMPLES", 1_000);
     let phases = std::env::var("JSON_KEY_WRITES").unwrap_or_default();
@@ -1081,10 +1088,10 @@ async fn writes(turns: &mut Turns) {
         );
     }
     if compact_samples > 0 {
-        report(&label, "4 appends + compaction wall", &mut compact_wall);
+        report(&label, &format!("{APPENDS} appends + compaction wall"), &mut compact_wall);
         report(
             &label,
-            "4 appends + compaction process CPU",
+            &format!("{APPENDS} appends + compaction process CPU"),
             &mut compact_cpu,
         );
         println!(
