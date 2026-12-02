@@ -1001,8 +1001,16 @@ impl ClusterService for ClusterServiceImpl {
             for table_ref in super::partition::accelerated_tables(app).keys() {
                 // A dataset that failed to load has no table to encode its
                 // partitions against, and this executor cannot load them
-                // either; the readiness gate above skips it the same way.
-                if super::partition::dataset_failed_to_load(&status, table_ref) {
+                // either; the readiness gate above skips it the same way. A
+                // dataset in `Error` whose table is still registered keeps
+                // its assignments.
+                if super::partition::dataset_failed_to_load(
+                    &status,
+                    self.datafusion.as_ref(),
+                    table_ref,
+                )
+                .await
+                {
                     continue;
                 }
                 let Some(metadata) = partition_store.get_cached_table_metadata(table_ref) else {
@@ -3091,5 +3099,93 @@ mod tests {
         for (got, want) in decoded.iter().zip(batches.iter()) {
             assert_eq!(got, want);
         }
+    }
+
+    /// An executor's initial allocation returns its stored assignments of a
+    /// dataset in `Error` whose table is still registered (a failed refresh,
+    /// for example), and leaves out those of a dataset that never registered
+    /// (its load was refused), whose partitions cannot be encoded.
+    #[tokio::test]
+    async fn initial_allocation_leaves_out_only_a_dataset_with_no_table() {
+        use runtime_cluster::metadata::{PartitionMetadata, TablePartitionMetadata};
+        let serving = TableReference::bare("serving");
+        let refused = TableReference::bare("refused");
+        let mut builder = AppBuilder::new("test");
+        for table in [&serving, &refused] {
+            let mut dataset = Dataset::new("memory:data", table.table());
+            dataset.acceleration = Some(spicepod::acceleration::Acceleration {
+                enabled: true,
+                partition_by: vec![spicepod::partitioning::PartitionedBy {
+                    name: "region".to_string(),
+                    expression: "region".to_string(),
+                }],
+                ..spicepod::acceleration::Acceleration::default()
+            });
+            builder = builder.with_dataset(dataset);
+        }
+        let service = make_test_service_with(Some(Arc::new(builder.build())), Secrets::new()).await;
+
+        let schema = Arc::new(Schema::new(vec![Field::new("region", DataType::Utf8, true)]));
+        service
+            .datafusion
+            .ctx
+            .register_table(
+                serving.clone(),
+                Arc::new(MemTable::try_new(schema, vec![vec![]]).expect("table")),
+            )
+            .expect("register table");
+        let store = service.executor_registry.accelerations_partition_store();
+        for table in [&serving, &refused] {
+            service.datafusion.runtime_status().update_dataset(
+                table,
+                runtime_status::ComponentStatus::Error(Some("refresh failed".to_string())),
+            );
+            store
+                .initialize_metadata(table, vec!["region".to_string()])
+                .await
+                .expect("initialize metadata");
+            let mut metadata = TablePartitionMetadata::new(table, 1000, vec!["region".to_string()]);
+            let mut partition = PartitionMetadata::new(
+                [("region".to_string(), Some("east".to_string()))]
+                    .into_iter()
+                    .collect(),
+            );
+            partition.assign_to("exec1".to_string(), 1000);
+            metadata.add_partition(partition);
+            store
+                .write_metadata(table, metadata)
+                .await
+                .expect("write metadata");
+        }
+        store.refresh().await.expect("refresh");
+
+        let response = service
+            .allocate_initial_partitions(Request::new(AllocateInitialPartitionsRequest {
+                executor_url: "http://127.0.0.1:1".to_string(),
+                executor_id: "exec1".to_string(),
+                process_id: "ffffffff-ffff-7fff-bfff-ffffffffffff".to_string(),
+            }))
+            .await
+            .expect("initial allocation succeeds")
+            .into_inner();
+
+        let expected = runtime_cluster::metadata::partition_value_to_bytes(
+            [("region".to_string(), Some("east".to_string()))]
+                .into_iter()
+                .collect(),
+            &serving,
+            service.datafusion.as_ref(),
+        )
+        .await
+        .expect("encode");
+        assert_eq!(
+            response.table_partitions.keys().collect::<Vec<_>>(),
+            vec!["serving"],
+            "{response:?}"
+        );
+        assert_eq!(
+            response.table_partitions["serving"].items,
+            vec![expected.to_vec()]
+        );
     }
 }
