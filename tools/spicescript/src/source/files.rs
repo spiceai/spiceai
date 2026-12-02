@@ -56,7 +56,7 @@ impl Source for Files {
         None
     }
 
-    async fn create_namespace(&self, namespace: &str) -> Result<super::Namespace> {
+    async fn create_namespace(&self, namespace: &str, _shared: &str) -> Result<super::Namespace> {
         let dir = self.dir(namespace);
         std::fs::create_dir_all(&dir)?;
         let mut extra = serde_json::Map::new();

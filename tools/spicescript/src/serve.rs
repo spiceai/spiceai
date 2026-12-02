@@ -103,7 +103,9 @@ pub async fn serve(args: ObjectStoreArgs) -> Result<()> {
     let pid = std::process::id();
     let staging = std::env::temp_dir().join(format!("testoperator-object-store-{pid}"));
     let store = ObjectStore::start("store", &format!("serve-{pid}"), staging, args.latency).await?;
-    let namespace = store.create_namespace(&args.bucket).await?;
+    let namespace = store
+        .create_namespace(&args.bucket, crate::source::SHARED_NAMESPACE)
+        .await?;
     let field = |name: &str| {
         namespace.extra[name]
             .as_str()

@@ -66,6 +66,10 @@ pub struct TextResult {
     pub rows: Vec<Vec<Option<String>>>,
 }
 
+/// The namespace of a `shared: true` source, and of an object store's shared
+/// bucket, when one `--spiced` target runs.
+pub const SHARED_NAMESPACE: &str = "shared";
+
 #[async_trait]
 pub trait Source: Send + Sync {
     /// The source's container; `None` for a source with no server (files).
@@ -95,8 +99,11 @@ pub trait Source: Send + Sync {
     /// Creates an isolated namespace and returns the connector `params` a
     /// spicepod needs to read it, exposed as `${sources.<name>.params}`, and
     /// other facts about it (a directory, a bucket) exposed as
-    /// `${sources.<name>.<field>}`.
-    async fn create_namespace(&self, namespace: &str) -> Result<Namespace>;
+    /// `${sources.<name>.<field>}`. `shared` names the namespace of the
+    /// instances that share state, for a source that also serves such state
+    /// (an object store's shared bucket): the same for every instance of one
+    /// `--spiced` target, and different for each target.
+    async fn create_namespace(&self, namespace: &str, shared: &str) -> Result<Namespace>;
 
     async fn exec(&self, namespace: &str, sql: &str) -> Result<()>;
 
