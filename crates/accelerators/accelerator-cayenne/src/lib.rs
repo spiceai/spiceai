@@ -4680,22 +4680,21 @@ impl DataAccelerator for CayenneAccelerator {
             }) as Box<dyn std::error::Error + Send + Sync>
         })?;
 
-        // The key the table upserts on: `primary_key`, or else the source's own
-        // primary key. The cluster refusal below checks this key, so a key
-        // inferred from the source is refused the same as a declared one.
-        let primary_keys = effective_primary_key(source, &cmd);
-
         if self.cluster_partition_logs(source)
             && let Some(acceleration) = source.acceleration()
             && runtime_acceleration::acceleration_source::resolved_refresh_mode(
                 source,
                 acceleration,
             ) == RefreshMode::Append
+            && let Some(primary_key) = &acceleration.primary_key
         {
-            let key_columns = &primary_keys;
+            let key_columns = primary_key
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>();
             if let Some(column) =
                 cayenne::CayennePartitionCreator::partition_column_outside_primary_key(
-                    key_columns,
+                    &key_columns,
                     &partition_by,
                 )
                 && let Some(first_key_column) = key_columns.first()
@@ -4801,9 +4800,20 @@ impl DataAccelerator for CayenneAccelerator {
             tracing::warn!("{}", retention_period_never_reclaimed_warning(&table_name));
         }
 
-        // `primary_keys` (above) and on_conflict are used by both partitioned and
-        // non-partitioned paths; on_conflict comes from options populated by
-        // create_accelerator_table.
+        // Extract primary keys and on_conflict once, used by both partitioned and non-partitioned paths.
+        // Uses explicit user config if provided, otherwise falls back to federated table constraints
+        // (e.g. DynamoDB partition key) and on_conflict from options populated by create_accelerator_table.
+        let primary_keys = source
+            .acceleration()
+            .and_then(|a| a.primary_key.as_ref())
+            .map(|pk| {
+                pk.iter()
+                    .map(std::string::ToString::to_string)
+                    .collect::<Vec<_>>()
+            })
+            .filter(|pk| !pk.is_empty())
+            .unwrap_or_else(|| get_primary_keys_from_constraints(&cmd.constraints, &arrow_schema));
+
         let on_conflict = cmd
             .options
             .get("on_conflict")
@@ -5765,34 +5775,6 @@ fn setting_under_vnext_refusal(dataset: &str, setting: UnsupportedSetting) -> St
         {fix}, or set `runtime.params.cayenne_vnext: disabled`. \
         See: https://spiceai.org/docs/components/data-accelerators/cayenne"
     )
-}
-
-/// The primary key a Cayenne table upserts on: the acceleration's
-/// `primary_key` when it names columns, otherwise the primary key the source
-/// declares (for example a `PostgreSQL` `PRIMARY KEY` or a `DynamoDB`
-/// partition key), which reaches table creation as `cmd.constraints`.
-///
-/// The constraints index `cmd.schema`, the schema before unsupported columns
-/// are transformed or dropped, so the names are taken from it.
-fn effective_primary_key(
-    source: &dyn AccelerationSource,
-    cmd: &CreateExternalTable,
-) -> Vec<String> {
-    source
-        .acceleration()
-        .and_then(|a| a.primary_key.as_ref())
-        .map(|pk| {
-            pk.iter()
-                .map(std::string::ToString::to_string)
-                .collect::<Vec<_>>()
-        })
-        .filter(|pk| !pk.is_empty())
-        .unwrap_or_else(|| {
-            get_primary_keys_from_constraints(
-                &cmd.constraints,
-                &Arc::new(cmd.schema.as_arrow().clone()),
-            )
-        })
 }
 
 fn cluster_movable_key_refusal(

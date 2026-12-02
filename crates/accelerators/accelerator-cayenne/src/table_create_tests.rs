@@ -713,7 +713,6 @@ async fn cluster_accelerator(
 async fn create_cluster_append_table(
     accelerator: Arc<CayenneAccelerator>,
     source: &TestAccelerationSource,
-    constraints: Option<&datafusion::common::Constraints>,
 ) -> Result<Arc<dyn TableProvider>, data_accelerator_api::Error> {
     let registry = AcceleratorEngineRegistry::new();
     registry
@@ -729,7 +728,7 @@ async fn create_cluster_append_table(
         .create_accelerator_table(
             TableReference::bare(source.name().to_string()),
             schema(),
-            constraints,
+            None,
             source.acceleration().expect("acceleration"),
             source.secrets(),
             Some(source),
@@ -749,51 +748,40 @@ fn cluster_movable_key_append_error_text() {
 
 #[tokio::test]
 async fn cluster_movable_key_append_is_refused_on_executor_and_scheduler() {
-    use datafusion::common::{Constraint, Constraints};
     use runtime_component::ClusterRole;
-    // The key is declared as `primary_key`, or only by the source (a
-    // `PostgreSQL` `PRIMARY KEY` on `id`, column 0), which the table infers.
-    let source_key = Constraints::new_unverified(vec![Constraint::PrimaryKey(vec![0])]);
     for role in [ClusterRole::Executor, ClusterRole::Scheduler] {
-        for key_from_source in [false, true] {
-            let base = tempfile::tempdir().expect("directory");
-            let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-            let mut source = cluster_source(base.path(), Mode::File, RefreshMode::Append);
-            let mut acceleration = source.acceleration().expect("acceleration").clone();
-            acceleration.primary_key =
-                (!key_from_source).then(|| ColumnReference::new(vec!["id".into()]));
-            acceleration.partition_by = vec![spicepod::partitioning::PartitionedBy {
-                name: "value_partition".into(),
-                expression: "v".into(),
-            }];
-            source.set_acceleration(acceleration);
-            let accelerator = cluster_accelerator(&store, role.clone(), "refused-append").await;
-            let error = create_cluster_append_table(
-                accelerator,
-                &source,
-                key_from_source.then_some(&source_key),
-            )
+        let base = tempfile::tempdir().expect("directory");
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let mut source = cluster_source(base.path(), Mode::File, RefreshMode::Append);
+        let mut acceleration = source.acceleration().expect("acceleration").clone();
+        acceleration.primary_key = Some(ColumnReference::new(vec!["id".into()]));
+        acceleration.partition_by = vec![spicepod::partitioning::PartitionedBy {
+            name: "value_partition".into(),
+            expression: "v".into(),
+        }];
+        source.set_acceleration(acceleration);
+        let accelerator = cluster_accelerator(&store, role, "refused-append").await;
+        let error = create_cluster_append_table(accelerator, &source)
             .await
             .expect_err("movable-key cluster append must refuse table creation");
-            assert!(
-                !error.is_retriable(),
-                "{role:?} key_from_source={key_from_source}: configuration refusal must not retry"
-            );
-            let expected = crate::cluster_movable_key_refusal("cluster_orders", "v", "id", "id");
-            // Registry adds context; the structured Cayenne error remains in its source chain.
-            let mut cause: &(dyn std::error::Error + 'static) = &error;
-            while let Some(source) = cause.source() {
-                cause = source;
-            }
-            assert!(
-                matches!(
-                    cause.downcast_ref::<crate::Error>(),
-                    Some(crate::Error::ClusterMovableKeyAppend { .. })
-                ),
-                "{role:?} key_from_source={key_from_source}: {error}"
-            );
-            assert_eq!(cause.to_string(), expected);
+        assert!(
+            !error.is_retriable(),
+            "configuration refusal must not retry"
+        );
+        let expected = crate::cluster_movable_key_refusal("cluster_orders", "v", "id", "id");
+        // Registry adds context; the structured Cayenne error remains in its source chain.
+        let mut cause: &(dyn std::error::Error + 'static) = &error;
+        while let Some(source) = cause.source() {
+            cause = source;
         }
+        assert!(
+            matches!(
+                cause.downcast_ref::<crate::Error>(),
+                Some(crate::Error::ClusterMovableKeyAppend { .. })
+            ),
+            "{error}"
+        );
+        assert_eq!(cause.to_string(), expected);
     }
 }
 
@@ -806,7 +794,6 @@ async fn cluster_movable_key_append_unaffected_configurations_load() {
             "changes",
             "no-key",
             "key-expression",
-            "source-key-expression",
             "composite-key",
             "single",
             "sqlite",
@@ -825,13 +812,13 @@ async fn cluster_movable_key_append_unaffected_configurations_load() {
                 _ => RefreshMode::Append,
             });
             acceleration.primary_key = match case {
-                "no-key" | "source-key-expression" => None,
+                "no-key" => None,
                 "composite-key" => Some(ColumnReference::new(vec!["id".into(), "v".into()])),
                 _ => Some(ColumnReference::new(vec!["id".into()])),
             };
             acceleration.partition_by = vec![spicepod::partitioning::PartitionedBy {
                 name: "value_partition".into(),
-                expression: if matches!(case, "key-expression" | "source-key-expression") {
+                expression: if case == "key-expression" {
                     "bucket(2, id)"
                 } else {
                     "v"
@@ -851,17 +838,9 @@ async fn cluster_movable_key_append_unaffected_configurations_load() {
             } else {
                 cluster_accelerator(&store, role.clone(), "accepted-append").await
             };
-            // The source declares `id` (column 0) its primary key.
-            let source_key = datafusion::common::Constraints::new_unverified(vec![
-                datafusion::common::Constraint::PrimaryKey(vec![0]),
-            ]);
-            let table = create_cluster_append_table(
-                Arc::clone(&accelerator),
-                &source,
-                (case == "source-key-expression").then_some(&source_key),
-            )
-            .await
-            .unwrap_or_else(|error| panic!("{role:?} {case}: {error}"));
+            let table = create_cluster_append_table(Arc::clone(&accelerator), &source)
+                .await
+                .unwrap_or_else(|error| panic!("{role:?} {case}: {error}"));
             assert_eq!(
                 table.schema().fields(),
                 schema().fields(),
