@@ -15565,8 +15565,11 @@ impl CayenneTableProvider {
     /// base+delta `UnionExec` collapses `num_rows` to `Absent` (a stat-less
     /// branch poisons the union sum); it is used only as a fallback — a present,
     /// filter-aware child `num_rows` still wins. `total_byte_size` is left
-    /// `Absent`. Columns not present in the aggregate map to
-    /// `ColumnStatistics::new_unknown()`.
+    /// `Absent`. A table column the scan returns as a dictionary
+    /// ([`json_shred::JsonKeyColumn::table_column_dictionary`]) maps to the
+    /// column's own statistics, as dictionary values
+    /// ([`json_shred::dictionary_column_statistics`]). Other columns not present
+    /// in the aggregate map to `ColumnStatistics::new_unknown()`.
     ///
     /// Returns `None` when the aggregate is cold or its column count does not
     /// match the table schema, leaving the scan to report child stats unchanged.
@@ -15591,10 +15594,16 @@ impl CayenneTableProvider {
             .fields()
             .iter()
             .map(|field| {
-                by_name
-                    .get(field.name().as_str())
+                if let Some(stats) = by_name.get(field.name().as_str()) {
+                    return Self::column_statistics_to_inexact((*stats).clone());
+                }
+                json_shred::dictionary_column_source(field.name())
+                    .and_then(|column| by_name.get(column))
                     .map_or_else(ColumnStatistics::new_unknown, |stats| {
-                        Self::column_statistics_to_inexact((*stats).clone())
+                        json_shred::dictionary_column_statistics(
+                            &Self::column_statistics_to_inexact((*stats).clone()),
+                            field.data_type(),
+                        )
                     })
             })
             .collect();
