@@ -41,7 +41,7 @@ spicepod:
       sql: >-
         SELECT q.term, s.id FROM (VALUES ('fox'), ('dog')) AS q(term)
         CROSS JOIN LATERAL text_search(docs, q.term) s
-      acceleration: { enabled: true, engine: arrow }
+      acceleration: { enabled: true, engine: cayenne }
 
 defaults:
   # A cluster buckets each acceleration on this column (--cluster).
