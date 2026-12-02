@@ -14013,14 +14013,11 @@ impl CayenneTableProvider {
                 None => Arc::clone(self.context.file_format()),
             },
         };
-        // In a remote object-native location every request is a round trip on
-        // the write's path to its commit, so a small file goes out as one PUT. A
-        // `file://` data path pays no round trip and keeps multipart; that
-        // includes one in a local state location, where `is_local()` is false.
-        // Datasets outside the location (S3 Express) keep their uploads.
-        let write_format = if self.dataset_storage.as_ref().is_some_and(|storage| {
-            storage.in_location() && !storage.recorded_authority().starts_with("file:")
-        }) {
+        let write_format = if self
+            .dataset_storage
+            .as_ref()
+            .is_some_and(|storage| storage.uploads_small_files_in_one_put())
+        {
             Arc::new(write_format.with_file_upload(FileUpload::SinglePutWhenSmall))
         } else {
             write_format

@@ -371,6 +371,15 @@ impl DatasetStorage {
         &self.url
     }
 
+    /// Whether a small data file of this dataset goes up in one PUT. In a remote
+    /// object-native location every request is a round trip on the write's path to
+    /// its commit; a `file://` data path pays none and keeps multipart, and so do
+    /// datasets outside the location (S3 Express).
+    #[must_use]
+    pub(crate) fn uploads_small_files_in_one_put(&self) -> bool {
+        self.in_location && !self.recorded_authority.starts_with("file:")
+    }
+
     /// `scheme://host` of the recorded table path (`s3://bucket`, `file://`): which
     /// storage service the dataset's data lives in.
     #[must_use]
@@ -886,6 +895,28 @@ mod tests {
             crate::catalog::DataWriteGate::open(),
         )
         .expect("storage")
+    }
+
+    #[test]
+    fn only_a_remote_dataset_in_the_location_uploads_small_files_in_one_put() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let placed = "cayenne/v1/datasets/orders-0190c2c4-0000-7000-8000-000000000000/data";
+        let cases = [
+            (format!("s3://bucket/state/{placed}"), true),
+            (format!("file:///var/spice/{placed}"), false),
+            (
+                "s3://bucket--use1-az4--x-s3/express/data".to_string(),
+                false,
+            ),
+            ("s3://bucket/elsewhere/data".to_string(), false),
+        ];
+        for (path, one_put) in cases {
+            assert_eq!(
+                storage(&path, &store).uploads_small_files_in_one_put(),
+                one_put,
+                "{path}"
+            );
+        }
     }
 
     #[test]
