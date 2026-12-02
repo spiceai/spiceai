@@ -1039,11 +1039,22 @@ impl Runtime {
 
             let mut bootstrap = bootstrap_status.lock().await;
             if bootstrap.needs_reinitialization() {
-                let Some(result) = self
-                    .initialize_datasets_accelerators(std::slice::from_ref(&ds))
-                    .await
-                    .remove(&ds.name)
-                else {
+                // Initialization takes a load permit, as a catalog table's first one does,
+                // so a recovery stays inside `runtime.dataset_load_parallelism`. The permit
+                // is released before the load below takes its own.
+                let result = {
+                    let Ok(_init_permit) = load_semaphore.acquire().await else {
+                        return Err(RetryError::permanent(
+                            crate::Error::UnableToInitializeDataConnector {
+                                source: "The dataset load semaphore is closed".into(),
+                            },
+                        ));
+                    };
+                    self.initialize_datasets_accelerators(std::slice::from_ref(&ds))
+                        .await
+                        .remove(&ds.name)
+                };
+                let Some(result) = result else {
                     return Err(RetryError::permanent(
                         crate::Error::UnableToInitializeDataConnector {
                             source: "Missing accelerator bootstrap result".into(),
@@ -1054,10 +1065,6 @@ impl Runtime {
                     // Initialization leaves a reader's restore pending, as at startup.
                     Ok(initialized) => *bootstrap = initialized.restore_once().await,
                     Err(err) => {
-                        // The failed `initialize_accelerator` revoked the owner this
-                        // attempt held. Keep an owned reinitialization intent, so the
-                        // next attempt initializes again rather than loading with the
-                        // revoked bootstrap.
                         // An initialization failure is retried as at startup: only while
                         // the store cannot be reached. One the store's recovery reveals,
                         // such as a configuration error or refused credentials, is final.
@@ -1066,6 +1073,10 @@ impl Runtime {
                         {
                             return Err(RetryError::permanent(err));
                         }
+                        // The failed `initialize_accelerator` revoked the owner this
+                        // attempt held. Keep an owned reinitialization intent, so the
+                        // next attempt initializes again rather than loading with the
+                        // revoked bootstrap.
                         if !bootstrap.needs_reinitialization() {
                             *bootstrap = self.df.awaiting_accelerator_reinitialization(&ds.name);
                         }

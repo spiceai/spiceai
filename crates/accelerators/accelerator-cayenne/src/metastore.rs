@@ -997,7 +997,10 @@ impl CayenneAccelerator {
 
 /// The folder of `.spice/data` holding this instance's own object-native catalog
 /// and data files, which no other instance reads.
-const INSTANCE_STATE_DIR: &str = "instance";
+/// Its name starts with a `.`, which no dataset's default data directory under
+/// `.spice/data` can (a dataset name's `.` and `/` become `_` there), so a caching
+/// dataset of any name keeps its own directory apart from this catalog.
+const INSTANCE_STATE_DIR: &str = ".instance";
 
 /// Whether `source` is a `refresh_mode: caching` population, which under
 /// `runtime.params.cayenne_vnext` each instance fills from its own misses and keeps
@@ -1010,11 +1013,11 @@ pub(super) fn caches_locally(source: &dyn AccelerationSource) -> bool {
 }
 
 /// The location holding `source`'s object-native catalog and data files: this
-/// instance's `.spice/data/instance/` directory for a caching population
+/// instance's `.spice/data/.instance/` directory for a caching population
 /// ([`caches_locally`]), and the shared state location
 /// ([`effective_state_location`]) for any other acceleration.
 /// Refuses a `runtime.state.location` that is this instance's own state directory
-/// (`.spice/data/instance/`), where the shared catalog and the instance's caching
+/// (`.spice/data/.instance/`), where the shared catalog and the instance's caching
 /// catalog would be the same catalog, opened by two writers with different access.
 async fn ensure_state_location_is_shared(source: &dyn AccelerationSource) -> Result<()> {
     let shared = effective_state_location(&source.app())?;
@@ -1045,27 +1048,57 @@ async fn ensure_state_location_is_shared(source: &dyn AccelerationSource) -> Res
 /// `path` with every symbolic link resolved, including when `path` does not exist
 /// yet: the deepest ancestor that exists is resolved, and the rest of `path` is
 /// appended to it, so two spellings of one directory compare equal before it is
-/// created. Any failure other than a missing directory is returned.
+/// created. A component that is a symbolic link to a target that does not exist yet
+/// (a dangling link) resolves through its target. Any failure other than a missing
+/// directory is returned, and so is a chain of more than 40 links.
 async fn resolved_path(path: &Path) -> std::io::Result<PathBuf> {
-    let mut missing = Vec::new();
-    let mut existing = path;
-    loop {
-        match tokio::fs::canonicalize(existing).await {
-            Ok(resolved) => {
-                return Ok(missing
+    const MAX_LINKS: usize = 40;
+    let mut path = path.to_path_buf();
+    let mut links = 0;
+    'resolve: loop {
+        let mut missing = Vec::new();
+        let mut existing = path.as_path();
+        loop {
+            match tokio::fs::canonicalize(existing).await {
+                Ok(resolved) => {
+                    return Ok(missing
+                        .iter()
+                        .rev()
+                        .fold(resolved, |resolved, component| resolved.join(component)));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+            // A dangling link: follow it, then resolve the target with the rest of the
+            // path appended.
+            if let Ok(metadata) = tokio::fs::symlink_metadata(existing).await
+                && metadata.file_type().is_symlink()
+            {
+                links += 1;
+                if links > MAX_LINKS {
+                    return Err(std::io::Error::other(format!(
+                        "more than {MAX_LINKS} symbolic links resolving '{}'",
+                        path.display()
+                    )));
+                }
+                let target = tokio::fs::read_link(existing).await?;
+                let target = match existing.parent() {
+                    Some(parent) if target.is_relative() => parent.join(target),
+                    _ => target,
+                };
+                path = missing
                     .iter()
                     .rev()
-                    .fold(resolved, |resolved, component| resolved.join(component)));
+                    .fold(target, |target, component| target.join(component));
+                continue 'resolve;
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
-        match (existing.parent(), existing.file_name()) {
-            (Some(parent), Some(name)) => {
-                missing.push(name.to_os_string());
-                existing = parent;
+            match (existing.parent(), existing.file_name()) {
+                (Some(parent), Some(name)) => {
+                    missing.push(name.to_os_string());
+                    existing = parent;
+                }
+                _ => return Ok(path),
             }
-            _ => return Ok(path.to_path_buf()),
         }
     }
 }
@@ -1214,10 +1247,10 @@ mod tests {
         std::fs::create_dir(&real).expect("create the real directory");
         let link = root.path().join("link");
         std::os::unix::fs::symlink(&real, &link).expect("symlink");
-        let through_link = resolved_path(&link.join(".spice/data/instance"))
+        let through_link = resolved_path(&link.join(".spice/data/.instance"))
             .await
             .expect("resolve through the link");
-        let direct = resolved_path(&real.join(".spice/data/instance"))
+        let direct = resolved_path(&real.join(".spice/data/.instance"))
             .await
             .expect("resolve directly");
         assert_eq!(through_link, direct);
@@ -1226,8 +1259,26 @@ mod tests {
             "the compared directory does not exist: {}",
             through_link.display()
         );
+        // A dangling link to the directory, before it exists, resolves to it too.
+        let dangling = root.path().join("dangling");
+        std::os::unix::fs::symlink(real.join(".spice/data/.instance"), &dangling)
+            .expect("dangling symlink");
+        assert_eq!(
+            resolved_path(&dangling).await.expect("resolve the dangling link"),
+            direct
+        );
+        assert_eq!(
+            resolved_path(&dangling.join("cayenne"))
+                .await
+                .expect("resolve beneath the dangling link"),
+            direct.join("cayenne")
+        );
+        // A link that points at itself is an error, not a loop.
+        let looped = root.path().join("looped");
+        std::os::unix::fs::symlink(&looped, &looped).expect("self link");
+        assert!(resolved_path(&looped.join("x")).await.is_err());
         assert_ne!(
-            resolved_path(&real.join(".spice/data/instance"))
+            resolved_path(&real.join(".spice/data/.instance"))
                 .await
                 .expect("resolve instance"),
             resolved_path(&real.join(".spice/data/other"))
@@ -1239,8 +1290,8 @@ mod tests {
     #[test]
     fn the_instance_state_location_refusal_names_the_location_and_the_fix() {
         assert_eq!(
-            instance_state_location_refusal("file:///srv/app/.spice/data/instance/"),
-            "`runtime.state.location` is 'file:///srv/app/.spice/data/instance/', which is this instance's own state directory, where it keeps its `refresh_mode: caching` datasets. Set `runtime.state.location` to another directory, such as the default `.spice/data`. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+            instance_state_location_refusal("file:///srv/app/.spice/data/.instance/"),
+            "`runtime.state.location` is 'file:///srv/app/.spice/data/.instance/', which is this instance's own state directory, where it keeps its `refresh_mode: caching` datasets. Set `runtime.state.location` to another directory, such as the default `.spice/data`. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
         );
     }
 

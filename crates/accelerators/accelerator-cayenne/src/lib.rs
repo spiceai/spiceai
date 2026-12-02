@@ -534,7 +534,7 @@ pub struct CayenneAccelerator {
     native_catalog: Arc<OnceCell<Arc<cayenne::metastore::object_native::ObjectNativeCatalog>>>,
     /// This instance's own object-native catalog, which no other instance reads:
     /// under `runtime.params.cayenne_vnext`, `refresh_mode: caching` populations
-    /// live here, in `.spice/data/instance/`, rather than in the shared location
+    /// live here, in `.spice/data/.instance/`, rather than in the shared location
     /// (see [`metastore::object_native_location`]).
     instance_catalog: Arc<OnceCell<Arc<cayenne::metastore::object_native::ObjectNativeCatalog>>>,
     /// Datasets already told that they stay on SQLite under `cayenne_vnext`, so
@@ -4044,7 +4044,9 @@ impl DataAccelerator for CayenneAccelerator {
         &self,
         source: &dyn AccelerationSource,
     ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
-        if !source.is_file_accelerated() {
+        // A caching population is in this instance's own catalog, which no other
+        // instance reads.
+        if !source.is_file_accelerated() || metastore::caches_locally(source) {
             return Ok(false);
         }
         let catalog = self.catalog_for_source(source).await?;
@@ -5631,8 +5633,7 @@ fn setting_under_vnext_refusal(dataset: &str, setting: UnsupportedSetting) -> St
     let (what, fix) = match setting {
         UnsupportedSetting::RefreshMode(mode) => (
             format!("`acceleration.refresh_mode: {mode}`"),
-            "Set `refresh_mode` to `full`, `append`, `changes`, `caching`, or `disabled`"
-                .to_string(),
+            "Set `refresh_mode` to `full`, `append`, `changes`, or `caching`".to_string(),
         ),
         UnsupportedSetting::Param(param) => (
             format!("`acceleration.params.{param}`"),
@@ -7217,7 +7218,7 @@ mod tests {
             .expect_err("`refresh_mode: snapshot` is refused under the flag");
         assert_eq!(
             error.to_string(),
-            "Failed to load dataset 'orders' (cayenne): `acceleration.refresh_mode: snapshot` is not supported yet with `runtime.params.cayenne_vnext` enabled. Set `refresh_mode` to `full`, `append`, `changes`, `caching`, or `disabled`, or set `runtime.params.cayenne_vnext: disabled`. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+            "Failed to load dataset 'orders' (cayenne): `acceleration.refresh_mode: snapshot` is not supported yet with `runtime.params.cayenne_vnext` enabled. Set `refresh_mode` to `full`, `append`, `changes`, or `caching`, or set `runtime.params.cayenne_vnext: disabled`. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
         );
     }
 
@@ -7255,7 +7256,7 @@ mod tests {
             let shared = effective_state_location(&source.app()).expect("shared location");
             if local {
                 assert!(
-                    location.location.ends_with("/.spice/data/instance/"),
+                    location.location.ends_with("/.spice/data/.instance/"),
                     "a caching population is in this instance's directory, not '{}'",
                     location.location
                 );

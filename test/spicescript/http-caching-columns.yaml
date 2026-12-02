@@ -9,7 +9,7 @@ description: >
   past the TTL is answered from the stale rows inside the stale-if-error
   window, and with an unbounded window however old they are. With
   `runtime.params.cayenne_vnext` enabled, the cached rows are the
-  instance's own, in its `.spice/data/instance/` directory and not in the
+  instance's own, in its `.spice/data/.instance/` directory and not in the
   state location: they survive a restart, and an instance that loses its
   disk fetches them again.
 
@@ -45,6 +45,13 @@ spicepod:
       params: *api
       columns: *cols
       acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: caching, params: { caching_ttl: 2s, caching_stale_if_error: 1h } }
+    # Named like the directory that holds caching datasets under the flag, which
+    # must not collide with a dataset's own directory.
+    - from: ${sources.api.url}/v1
+      name: instance
+      params: *api
+      columns: *cols
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: caching, params: { caching_ttl: 10m } }
     - from: ${sources.api.url}/v1
       name: forever
       params: *api
@@ -58,6 +65,7 @@ steps:
   - source-exec:
       api:
         - "{ path: /v1/items, headers: { content-type: application/json }, body: '[{\"rank\": 1, \"query\": \"a\"}, {\"rank\": 2, \"query\": \"b\"}]' }"
+        - "{ path: /v1/inst, headers: { content-type: application/json }, body: '[{\"rank\": 1, \"query\": \"i\"}]' }"
         - "{ path: /v1/s, headers: { content-type: application/json }, body: '[{\"rank\": 1, \"query\": \"s\"}]' }"
         - "{ path: /v1/f, headers: { content-type: application/json }, body: '[{\"rank\": 1, \"query\": \"f\"}]' }"
   - start: {}
@@ -65,6 +73,8 @@ steps:
   # One request, read through different response predicates: one fetch.
   - query: SELECT rank, query FROM d WHERE request_path = '/items' AND rank = 1
     expect: { rows: [['1', a]] }
+  - query: SELECT rank, query FROM instance WHERE request_path = '/inst' AND rank = 1
+    expect: { rows: [['1', i]] }
   - query: SELECT count(*) AS n FROM d
     expect: { rows: [['2']] }
     eventually: 10s
@@ -114,7 +124,7 @@ steps:
     expect: { rows: [['2']] }
 
   # Under the flag they are the instance's own, never in the state location.
-  - assert-files: { contains: ['^\.spice/data/instance/cayenne/v1/catalog/head$'], lacks: ['^state/cayenne/'] }
+  - assert-files: { contains: ['^\.spice/data/\.instance/cayenne/v1/catalog/head$'], lacks: ['^state/cayenne/'] }
     only: [object-native, object-native-s3]
     cluster: false
   - assert-objects: { source: lake, prefix: state/_spice/ }

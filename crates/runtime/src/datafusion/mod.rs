@@ -5619,6 +5619,11 @@ impl DataFusion {
         else {
             return Ok(None);
         };
+        // A schema recorded for an acceleration no refresh loaded (a `sink`) is not a load
+        // to reconcile with: the source's schema is the one the refresh loads.
+        if !cp.exists().await {
+            return Ok(None);
+        }
         let Some(existing_schema) = cp.get_schema().await.ok().flatten() else {
             return Ok(None);
         };

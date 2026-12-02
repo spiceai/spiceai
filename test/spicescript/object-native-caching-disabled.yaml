@@ -89,7 +89,7 @@ steps:
   - source-query: { api: count /v1/items }
     expect: { rows: [['1']] }
   # The population is the instance's own: none of it is in the shared location.
-  - assert-files: { contains: ['^\.spice/data/instance/cayenne/v1/catalog/head$'] }
+  - assert-files: { contains: ['^\.spice/data/\.instance/cayenne/v1/catalog/head$'] }
   # The bucket is the live state location, and holds no caching data.
   - assert-objects: { source: lake, prefix: state/_spice/ }
     only: a

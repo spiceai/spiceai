@@ -80,7 +80,8 @@ steps:
   - assert-log: { contains: ["Dataset 'requests' keeps the SQLite Cayenne metastore"], lacks: ['ignores `cayenne_file_path`'] }
     only: sqlite
   # Switched to a source with `refresh_mode: full`, the dataset loads the source:
-  # the schema the sink recorded, widened above, is not a load. This reopens the
+  # the schema the sink recorded, widened above, is not a load, even to
+  # `on_schema_change: fail`, which refuses a change from a loaded schema. This reopens the
   # SQLite record, so the flag is disabled again; the object-native metastore
   # refuses a changed `from` on its own.
   - stop: {}
@@ -89,7 +90,7 @@ steps:
       patch:
         spicepod: { runtime: { params: { cayenne_vnext: disabled } } }
         datasets:
-          requests: { from: 'postgres:public.requests', params: '${sources.src.params}', access: read, acceleration: { refresh_mode: full } }
+          requests: { from: 'postgres:public.requests', params: '${sources.src.params}', access: read, on_schema_change: fail, acceleration: { refresh_mode: full } }
     only: sqlite
   - query: SELECT region, value FROM requests
     eventually: 20s
