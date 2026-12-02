@@ -957,6 +957,9 @@ pub struct OutcomeCheck {
     /// How many iterations must have had each outcome, at least.
     pub min_ok: u64,
     pub min_failed: u64,
+    /// How many iterations must have been answered with an unknown outcome
+    /// and found present: writes the writer made but never answered.
+    pub min_unknown_present: u64,
 }
 
 /// A numeric column a background query samples.
@@ -2632,12 +2635,14 @@ fn parse_step(index: usize, step: Value, base: &Path) -> Result<Step> {
                             };
                             let min_ok = min(&mut o, "min-ok")?;
                             let min_failed = min(&mut o, "min-failed")?;
+                            let min_unknown_present = min(&mut o, "min-unknown-present")?;
                             o.finish()?;
                             Some(OutcomeCheck {
                                 query,
                                 unknown,
                                 min_ok,
                                 min_failed,
+                                min_unknown_present,
                             })
                         }
                     };

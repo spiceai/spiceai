@@ -31,7 +31,11 @@ matrix:
 
 variants:
   a: {}
-  b: {}
+  # B writes `aa1`. It waits after running each forwarded write before it
+  # answers, so a write in flight when B is stopped was made but not answered.
+  b:
+    env:
+      SPICE_TEST_FORWARD_REPLY_DELAY_MS: '3000'
   c: {}
 
 spicepod:
@@ -295,7 +299,7 @@ steps:
     expect: { rows: [['0']] }
     eventually: 120s
     only: c
-  - sleep: 5s
+  - sleep: 15s
     only: c
   # Every acknowledged write is present; every refused one is absent; a write
   # whose outcome is unknown may be either, but was never reported as safe to
@@ -311,6 +315,9 @@ steps:
         unknown: "is unknown: Spice could not confirm whether it was saved"
         min-ok: 20
         min-failed: 1
+        # A write B made while it waited to answer: its client was told the
+        # outcome is unknown, and the write is there.
+        min-unknown-present: 1
     only: c
   # No write landed twice.
   - query: SELECT count(*) - count(DISTINCT k) AS dup FROM aa1 WHERE k > 1000000

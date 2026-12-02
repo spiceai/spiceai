@@ -105,6 +105,22 @@ pub enum Error {
         "Failed to write {subject} (cayenne): another Spice instance writes it, and a write authenticated by a TLS client certificate cannot be sent there, so the change was not sent. Send the write with an API key, or to the instance that writes the dataset."
     ))]
     CertificateIdentity { subject: String },
+
+    /// The writer saved the change, and its result could not be returned.
+    #[snafu(display(
+        "The change to {subject} (cayenne) was saved, but its result could not be returned, so do not retry it. Cause: {cause}"
+    ))]
+    ResultLost { subject: String, cause: String },
+
+    /// The request was cancelled, or ran out of time, before it was sent.
+    #[snafu(display(
+        "Failed to write {subject} (cayenne): {reason} before the change was sent to its writer, so it was not made."
+    ))]
+    Interrupted { subject: String, reason: String },
+
+    /// The statement reads or writes a table the request may not access.
+    #[snafu(display("Failed to execute query: Error during planning: table {table} not found"))]
+    TableAccessDisallowed { table: String },
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -115,7 +131,11 @@ impl Error {
     pub fn not_sent(&self) -> bool {
         matches!(
             self,
-            Self::NotSent { .. } | Self::SplitWriters { .. } | Self::CertificateIdentity { .. }
+            Self::NotSent { .. }
+                | Self::SplitWriters { .. }
+                | Self::CertificateIdentity { .. }
+                | Self::Interrupted { .. }
+                | Self::TableAccessDisallowed { .. }
         )
     }
 
@@ -125,9 +145,11 @@ impl Error {
         match self {
             Self::NotSent { .. } => http::StatusCode::SERVICE_UNAVAILABLE,
             Self::OutcomeUnknown { .. } => http::StatusCode::GATEWAY_TIMEOUT,
-            Self::SplitWriters { .. } | Self::CertificateIdentity { .. } => {
-                http::StatusCode::BAD_REQUEST
-            }
+            Self::SplitWriters { .. }
+            | Self::CertificateIdentity { .. }
+            | Self::TableAccessDisallowed { .. } => http::StatusCode::BAD_REQUEST,
+            Self::ResultLost { .. } => http::StatusCode::INTERNAL_SERVER_ERROR,
+            Self::Interrupted { .. } => http::StatusCode::REQUEST_TIMEOUT,
             Self::Writer { code, .. } => code.http_status(),
         }
     }
@@ -143,6 +165,9 @@ impl Error {
             Self::SplitWriters { .. } | Self::CertificateIdentity { .. } => {
                 tonic::Status::failed_precondition(message)
             }
+            Self::TableAccessDisallowed { .. } => tonic::Status::invalid_argument(message),
+            Self::ResultLost { .. } => tonic::Status::internal(message),
+            Self::Interrupted { .. } => tonic::Status::cancelled(message),
             Self::Writer { code, .. } => code.to_status(message),
         }
     }
@@ -393,24 +418,48 @@ fn may_write(sql: &str) -> bool {
         .any(|w| word.eq_ignore_ascii_case(w))
 }
 
-/// The dataset a single SQL statement writes, when it is a write.
-async fn statement_target(df: &DataFusion, sql: &str) -> Option<TableReference> {
+/// The dataset a single SQL statement writes, and its plan, when it is a
+/// write.
+async fn statement_target(
+    df: &DataFusion,
+    sql: &str,
+) -> Option<(TableReference, datafusion::logical_expr::LogicalPlan)> {
     if !may_write(sql) {
         return None;
     }
     let plan = df.ctx.state().create_logical_plan(sql).await.ok()?;
-    crate::datafusion::query::extract_dml_target_table(&plan)
+    let target = crate::datafusion::query::extract_dml_target_table(&plan)?;
+    Some((target, plan))
 }
 
 /// Forward a single SQL statement when it writes a dataset another instance
 /// writes. `None` when it runs here.
+/// `allowlist` is the request's table allowlist, when it has one: every table
+/// the statement reads or writes must pass it before the statement is sent,
+/// since the writer runs it without one.
 pub(crate) async fn forward_statement(
     df: &Arc<DataFusion>,
     sql: &str,
     parameters: Option<&ParamValues>,
+    allowlist: Option<&runtime_query_engine::allowlist::ResolvedTableAwareAllowlist>,
 ) -> Option<Result<Vec<RecordBatch>>> {
     let context = runs_here(df).await?;
-    let target = statement_target(df, sql).await?;
+    let (target, plan) = statement_target(df, sql).await?;
+    if let Some(allowlist) = allowlist {
+        use ::cache::AsTableRefs as _;
+        if let Some(table) = plan
+            .as_table_refs()
+            .iter()
+            .find(|t| !allowlist.table_is_allowed(t))
+        {
+            return Some(
+                TableAccessDisallowedSnafu {
+                    table: table.to_string(),
+                }
+                .fail(),
+            );
+        }
+    }
     forward_sql(df, &context, sql, parameters, vec![target]).await
 }
 
@@ -457,22 +506,67 @@ async fn forward_sql(
             );
         }
     };
-    let reply = match send_until(df, context, writer, &datasets, &request, &payload, deadline).await
-    {
+    let dispatched = std::sync::atomic::AtomicBool::new(false);
+    let sent = send_until(df, context, writer, &datasets, &request, &payload, deadline, &dispatched);
+    let reply = match bounded(context, &datasets, sent, &dispatched).await {
         Ok(Some(reply)) => reply,
         // This instance took writing over; the statement runs here.
         Ok(None) => return None,
         Err(error) => return Some(Err(error)),
     };
-    let batches = decode_batches(&reply.batches).unwrap_or_else(|cause| {
-        // The writer saved the change; only its result could not be read.
-        tracing::warn!(
-            "{} (cayenne) was changed by its writer, whose result for the change could not be read, so the client gets no rows back. Cause: {cause}",
-            capitalize(&subject(&datasets))
+    // The writer saved the change; a result it could not send, or that cannot
+    // be read here, is reported as lost, never as an empty success.
+    if let Some(cause) = reply.message {
+        return Some(
+            ResultLostSnafu {
+                subject: subject(&datasets),
+                cause,
+            }
+            .fail(),
         );
-        Vec::new()
-    });
-    Some(Ok(batches))
+    }
+    Some(decode_batches(&reply.batches).map_err(|cause| Error::ResultLost {
+        subject: subject(&datasets),
+        cause,
+    }))
+}
+
+/// Run `send` under the request's cancellation and `runtime.query.timeout`: an
+/// interruption before anything may have reached the writer means nothing
+/// was made; after, the outcome is unknown.
+async fn bounded<T>(
+    context: &RequestContext,
+    datasets: &[TableReference],
+    send: impl std::future::Future<Output = Result<T>>,
+    dispatched: &std::sync::atomic::AtomicBool,
+) -> Result<T> {
+    let timeout = async {
+        match context.query_timeout() {
+            Some(timeout) => tokio::time::sleep(timeout).await,
+            None => std::future::pending().await,
+        }
+    };
+    let reason = tokio::select! {
+        result = send => return result,
+        () = context.cancellation_token().cancelled() => "the request was cancelled",
+        () = timeout => "the request reached runtime.query.timeout",
+    };
+    if dispatched.load(std::sync::atomic::Ordering::Acquire) {
+        tracing::warn!(
+            "{} (cayenne): {reason} while a change sent to its writer awaited its answer, so the client is told its outcome is unknown.",
+            capitalize(&subject(datasets))
+        );
+        OutcomeUnknownSnafu {
+            subject: subject(datasets),
+        }
+        .fail()
+    } else {
+        InterruptedSnafu {
+            subject: subject(datasets),
+            reason,
+        }
+        .fail()
+    }
 }
 
 fn capitalize(text: &str) -> String {
@@ -512,7 +606,9 @@ pub(crate) async fn forward_cdc(
         avro_schema: avro_schema.map(str::to_string),
         ..Request::new(&datasets)
     };
-    let reply = match send_until(df, &context, writer, &datasets, &request, body, deadline).await {
+    let dispatched = std::sync::atomic::AtomicBool::new(false);
+    let sent = send_until(df, &context, writer, &datasets, &request, body, deadline, &dispatched);
+    let reply = match bounded(&context, &datasets, sent, &dispatched).await {
         Ok(Some(reply)) => reply,
         Ok(None) => return None,
         Err(error) => return Some(Err(error)),
@@ -598,6 +694,8 @@ enum Outcome {
     /// The receiver ran the request and it failed.
     #[default]
     Failed,
+    /// The receiver ran the request and cannot tell whether it was saved.
+    Unknown,
 }
 
 fn frame(header: &[u8], payload: &[u8]) -> Vec<u8> {
@@ -627,6 +725,7 @@ async fn send_until(
     request: &Request,
     payload: &[u8],
     deadline: tokio::time::Instant,
+    dispatched: &std::sync::atomic::AtomicBool,
 ) -> Result<Option<Reply>> {
     let credential = match forwardable_credential(context) {
         Some(credential) => Some(credential),
@@ -644,9 +743,21 @@ async fn send_until(
     })?;
     let body = frame(&header, payload);
     loop {
-        let reply = send(&writer, datasets, credential.as_deref(), &body).await?;
+        let reply = send(&writer, datasets, credential.as_deref(), &body, dispatched).await?;
         match reply.outcome {
             Outcome::Done => return Ok(Some(reply)),
+            Outcome::Unknown => {
+                tracing::warn!(
+                    "{} (cayenne): its writer '{}' could not confirm whether a change sent to it was saved, so the client is told its outcome is unknown. Cause: {}",
+                    capitalize(&subject(datasets)),
+                    writer.id,
+                    reply.message.as_deref().unwrap_or_default()
+                );
+                return OutcomeUnknownSnafu {
+                    subject: subject(datasets),
+                }
+                .fail();
+            }
             Outcome::Failed => {
                 return WriterSnafu {
                     message: reply.message.unwrap_or_default(),
@@ -705,6 +816,7 @@ async fn send(
     datasets: &[TableReference],
     credential: Option<&str>,
     body: &[u8],
+    dispatched: &std::sync::atomic::AtomicBool,
 ) -> Result<Reply> {
     let not_sent = |cause: String| Error::NotSent {
         subject: subject(datasets),
@@ -742,6 +854,8 @@ async fn send(
         .connect()
         .await
         .map_err(|e| not_sent(format!("connecting to its writer '{}' at '{url}' failed: {e}", writer.id)))?;
+    // From here on the request may reach the writer.
+    dispatched.store(true, std::sync::atomic::Ordering::Release);
     let mut client = FlightServiceClient::new(channel)
         .max_decoding_message_size(MAX_MESSAGE_BYTES)
         .max_encoding_message_size(MAX_MESSAGE_BYTES);
@@ -893,6 +1007,11 @@ pub(crate) async fn handle(body: &[u8]) -> std::result::Result<Vec<arrow_flight:
         .iter()
         .map(|d| TableReference::parse_str(d))
         .collect();
+    if datasets.is_empty() {
+        return Err(tonic::Status::invalid_argument(
+            "a forwarded write must name the datasets it writes",
+        ));
+    }
     let writes_all = datasets
         .iter()
         .all(|table| shared_role(&df, table).is_some_and(|shared| shared.writes_here()));
@@ -906,14 +1025,47 @@ pub(crate) async fn handle(body: &[u8]) -> std::result::Result<Vec<arrow_flight:
     let reply_message = if let Some(sql) = &request.sql {
         run_sql(&df, &context, sql, request.parameters, payload).await
     } else if let Some(dataset) = &request.cdc_dataset {
-        run_cdc(dataset, &request, payload).await
+        // Change events write the dataset they name, which must be one this
+        // instance just found it writes, for a caller that may write.
+        let target = resolved(&TableReference::parse_str(dataset));
+        if !datasets.iter().any(|table| resolved(table) == target) {
+            return Err(tonic::Status::invalid_argument(
+                "a forwarded change names a dataset its request does not",
+            ));
+        }
+        if crate::flight::is_auth_read_only(&context) {
+            Reply {
+                version: FORMAT_VERSION,
+                outcome: Outcome::Failed,
+                message: Some("API key does not allow write access".to_string()),
+                code: Some(ReplyCode::PermissionDenied),
+                ..Reply::default()
+            }
+        } else {
+            run_cdc(dataset, &request, payload).await
+        }
     } else {
         return Err(tonic::Status::invalid_argument(
             "forwarded write carries neither SQL nor change events",
         ));
     };
+    if let Some(delay) = *TEST_REPLY_DELAY {
+        tokio::time::sleep(delay).await;
+    }
     Ok(reply(reply_message))
 }
+
+/// Delays each forwarded write's answer after it ran, for end-to-end tests
+/// that stop the writer between running a write and answering it. Not a
+/// setting.
+const TEST_REPLY_DELAY_ENV: &str = "SPICE_TEST_FORWARD_REPLY_DELAY_MS";
+
+static TEST_REPLY_DELAY: std::sync::LazyLock<Option<Duration>> = std::sync::LazyLock::new(|| {
+    std::env::var(TEST_REPLY_DELAY_ENV)
+        .ok()
+        .and_then(|ms| ms.parse().ok())
+        .map(Duration::from_millis)
+});
 
 fn reply(mut reply: Reply) -> Vec<arrow_flight::Result> {
     reply.version = FORMAT_VERSION;
@@ -1044,8 +1196,14 @@ async fn run_cdc(dataset: &str, request: &Request, payload: &[u8]) -> Reply {
                 IngestError::NotRegistered { .. } | IngestError::ChannelClosed { .. } => {
                     ReplyCode::Unavailable
                 }
+                // Queued for the apply, which may still commit it.
                 IngestError::ApplyFailed { .. } | IngestError::ApplyTimeout { .. } => {
-                    ReplyCode::Failed
+                    return Reply {
+                        version: FORMAT_VERSION,
+                        outcome: Outcome::Unknown,
+                        message: Some(error.to_string()),
+                        ..Reply::default()
+                    };
                 }
             };
             Reply {

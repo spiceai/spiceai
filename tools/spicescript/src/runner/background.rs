@@ -560,6 +560,11 @@ fn check_outcomes(
         failed + unknown_present + unknown_absent,
         check.min_failed
     );
+    ensure!(
+        unknown_present >= check.min_unknown_present,
+        "only {unknown_present} iterations had an unknown outcome and were present, fewer than {}",
+        check.min_unknown_present
+    );
     Ok(format!(
         "outcomes: {ok} acknowledged and present, {failed} refused and absent, {unknown_present} unknown and present, {unknown_absent} unknown and absent"
     ))

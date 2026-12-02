@@ -745,10 +745,18 @@ impl Query {
         // read-only caller's write is refused here, as it would be there.
         if !self.read_only
             && let QueryMethod::Text {
-                sql, parameters, ..
+                sql,
+                parameters,
+                table_allowlist,
+                ..
             } = &self.sql
-            && let Some(forwarded) =
-                crate::forward::forward_statement(&self.df, sql, parameters.as_ref()).await
+            && let Some(forwarded) = crate::forward::forward_statement(
+                &self.df,
+                sql,
+                parameters.as_ref(),
+                table_allowlist.as_ref(),
+            )
+            .await
         {
             return forwarded_result(forwarded);
         }

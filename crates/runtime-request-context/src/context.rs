@@ -397,19 +397,24 @@ impl RequestContext {
     }
 
     /// The credential the caller presented, as an `authorization` header value
-    /// another Spice instance verifies the same way: the `authorization`
-    /// header as received, or else the `X-API-Key` header as a bearer token
-    /// (an API key is its own bearer token). `None` when the caller presented
+    /// another Spice instance verifies the same way: the one this instance's
+    /// authentication used for the request's protocol. Over HTTP a non-empty
+    /// `X-API-Key` comes first, as API-key authentication checks it first, and
+    /// is sent as a bearer token (an API key is its own bearer token); Flight
+    /// reads only the `authorization` header. `None` when the caller presented
     /// neither, as with no `runtime.auth`, or when its identity is its TLS
     /// client certificate.
     #[must_use]
     pub fn forwardable_credential(&self) -> Option<String> {
-        self.authorization_header.clone().or_else(|| {
-            self.api_key_header
-                .as_deref()
-                .filter(|key| !key.is_empty())
-                .map(|key| format!("Bearer {key}"))
-        })
+        let api_key = self
+            .api_key_header
+            .as_deref()
+            .filter(|key| !key.is_empty())
+            .map(|key| format!("Bearer {key}"));
+        match self.protocol() {
+            Protocol::Http => api_key.or_else(|| self.authorization_header.clone()),
+            _ => self.authorization_header.clone(),
+        }
     }
 
     #[must_use]
@@ -888,6 +893,39 @@ mod tests {
             rx.await.expect("spawned task reported its context"),
             CacheNamespace::Public
         );
+    }
+
+    /// The credential a forwarded write presents is the one this instance's
+    /// authentication used: over HTTP `X-API-Key` before `Authorization`, as
+    /// API-key authentication checks them; over Flight only `authorization`.
+    #[test]
+    fn forwardable_credential_follows_each_protocols_authentication() {
+        let mut headers = http::HeaderMap::new();
+        headers.insert("x-api-key", "header-key".parse().expect("header value"));
+        headers.insert(
+            http::header::AUTHORIZATION,
+            "Bearer bearer-key".parse().expect("header value"),
+        );
+        let over = |protocol| {
+            RequestContextBuilder::new(protocol)
+                .from_headers(&headers)
+                .build()
+                .forwardable_credential()
+        };
+        assert_eq!(over(Protocol::Http).as_deref(), Some("Bearer header-key"));
+        assert_eq!(over(Protocol::Flight).as_deref(), Some("Bearer bearer-key"));
+        assert_eq!(over(Protocol::FlightSQL).as_deref(), Some("Bearer bearer-key"));
+
+        let mut key_only = http::HeaderMap::new();
+        key_only.insert("x-api-key", "header-key".parse().expect("header value"));
+        let http = RequestContextBuilder::new(Protocol::Http)
+            .from_headers(&key_only)
+            .build();
+        assert_eq!(http.forwardable_credential().as_deref(), Some("Bearer header-key"));
+        let none = RequestContextBuilder::new(Protocol::Http)
+            .from_headers(&http::HeaderMap::new())
+            .build();
+        assert_eq!(none.forwardable_credential(), None);
     }
 
     const PINNED_TRACE_ID: &str = "4bf92f3577b34da6a3ce929d0e0e4736";
