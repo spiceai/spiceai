@@ -22,7 +22,7 @@ limitations under the License.
 //! parsed by hand from a [`Value`] rather than with an externally tagged serde
 //! enum, because an externally tagged enum cannot carry sibling keys.
 
-use std::{collections::BTreeMap, num::NonZeroU64, path::Path, time::Duration};
+use std::{collections::BTreeMap, num::NonZeroU64, path::Path, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use clap::ValueEnum as _;
@@ -506,6 +506,10 @@ pub enum Action {
         rows: Vec<Vec<Value>>,
         /// Rows a source query returns instead: (source, SQL).
         from_source: Option<(String, String)>,
+        /// The columns to write, in order. `None` writes the dataset's own schema, read
+        /// with `GetSchema`; a dataset with no schema yet (a `sink` before its first
+        /// write) needs them.
+        columns: Option<arrow::datatypes::SchemaRef>,
         /// Send the same rows this many times; with `expect-error`, one of
         /// them must be refused.
         times: usize,
@@ -2048,12 +2052,14 @@ fn parse_step(index: usize, step: Value, base: &Path) -> Result<Step> {
             let times = inner
                 .parse("times", "`times` must be a number")?
                 .unwrap_or(1);
+            let columns = inner.take("columns").map(flight_put_columns).transpose()?;
             inner.finish()?;
             let (expect_error, error_contains) = opts.expected_error("expect-error")?;
             Action::FlightPut {
                 dataset,
                 rows,
                 from_source,
+                columns,
                 times,
                 key: api_key_choice(opts.string("api-key")?),
                 expect_error,
@@ -3129,6 +3135,33 @@ fn patch(arg: &Value) -> Result<Option<VariantSpec>> {
 }
 
 /// The one `key: value` entry of a mapping such as `<source>: <sql>`.
+/// `flight-put`'s `columns`: a list of `{ <name>: <Arrow type> }`, such as `[{ id: Int64 }]`.
+fn flight_put_columns(value: Value) -> Result<arrow::datatypes::SchemaRef> {
+    const SHAPE: &str =
+        "`columns` is a list of `{ <name>: <Arrow type> }`, such as `[{ id: Int64 }]`";
+    let Value::Array(columns) = value else {
+        bail!("{SHAPE}");
+    };
+    let fields = columns
+        .into_iter()
+        .map(|column| {
+            let Value::Object(m) = column else {
+                bail!("{SHAPE}");
+            };
+            let (name, data_type) = single_entry(m, SHAPE)?;
+            let Value::String(data_type) = data_type else {
+                bail!("{SHAPE}");
+            };
+            let data_type = data_type
+                .parse::<arrow::datatypes::DataType>()
+                .with_context(|| format!("column `{name}`: `{data_type}` is not an Arrow type"))?;
+            Ok(arrow::datatypes::Field::new(name, data_type, true))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    ensure!(!fields.is_empty(), "{SHAPE}");
+    Ok(Arc::new(arrow::datatypes::Schema::new(fields)))
+}
+
 fn single_entry(map: Map<String, Value>, error: &str) -> Result<(String, Value)> {
     let [entry] = map
         .into_iter()
