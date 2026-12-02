@@ -1128,7 +1128,8 @@
       "key": "query: SELECT count(*) AS n, sum(e.v) AS total FROM events e JOIN marks m ON e.batch = m.batch JOIN acked k ON m.lsn <= k.lsn WHERE k.at = 'cut'",
       "kind": "error",
       "signature": "still failing after <n> attempts over <duration>: Spice rejected the query: Query execution failed. Acceleration not ready; loading initial data for events: Acceleration not ready; loading initial data for events",
-      "group": "cayenne"
+      "group": "cayenne",
+      "may-pass": true
     },
     {
       "run": "object-native-replicas-takeover[src=postgres]",
@@ -1136,7 +1137,8 @@
       "key": "query: SELECT batch, count(*) AS n, count(DISTINCT id) AS ids, sum(v) AS total FROM events GROUP BY batch ORDER BY batch #2",
       "kind": "error",
       "signature": "still failing after <n> attempts over <duration>: Spice rejected the query: Query execution failed. Acceleration not ready; loading initial data for events: Acceleration not ready; loading initial data for events",
-      "group": "cayenne"
+      "group": "cayenne",
+      "may-pass": true
     },
     {
       "run": "object-native-replicas-takeover[src=postgres]",

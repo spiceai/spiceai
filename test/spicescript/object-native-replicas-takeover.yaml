@@ -285,7 +285,9 @@ steps:
   # once A's lease lapses and resumes the slot from the last commit.
   # Expected to fail for now (recordings/expected-failures.json): A only learns
   # it lost the lease once it reaches the location again, so it keeps the slot
-  # and B cannot stream until then (#16757); and A, demoted, cannot replace its
+  # and B cannot stream until then (#16757). B's checks are may-pass: whether B
+  # is still loading when they run depends on timing, and in 1 of 4 runs it
+  # was not. And A, demoted, cannot replace its
   # writer table, so it serves the rows it applied but never committed beside
   # B's.
   - pause-source: cut
