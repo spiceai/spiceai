@@ -35246,10 +35246,15 @@ impl CayenneTableProvider {
     /// (projected) schema, the branch is returned unwrapped. Correctness still
     /// holds because the post-scan `FilterExec` then survives and filters it;
     /// only the redundant-filter optimization is skipped for that scan.
+    ///
+    /// The predicate is built with the querying session's `execution_props`, so
+    /// scalar functions in it read that session's config options when they run,
+    /// as they do in the post-scan `FilterExec`.
     fn wrap_memory_branch_with_scan_filters(
         &self,
         plan: Arc<dyn ExecutionPlan>,
         filters: &[Expr],
+        execution_props: &ExecutionProps,
     ) -> Arc<dyn ExecutionPlan> {
         if filters.is_empty() {
             return plan;
@@ -35259,7 +35264,6 @@ impl CayenneTableProvider {
         let Ok(df_schema) = DFSchema::try_from(arrow_schema.as_ref().clone()) else {
             return plan;
         };
-        let execution_props = ExecutionProps::new();
 
         let Some(predicate) = conjunction(filters.iter().cloned()) else {
             return plan;
@@ -35268,7 +35272,7 @@ impl CayenneTableProvider {
         match datafusion_physical_expr::create_physical_expr(
             &predicate,
             &df_schema,
-            &execution_props,
+            execution_props,
             &datafusion::logical_expr::physical_planning_context::PhysicalPlanningContext::default(
             ),
         )
@@ -49610,7 +49614,11 @@ impl CayenneTableProvider {
                 // does not support filter pushdown on its own). The user filters
                 // are evaluated by a real FilterExec, so every returned inline
                 // row matches the predicate — correct under active inline CDC.
-                Some(self.wrap_memory_branch_with_scan_filters(inline_exec, filters))
+                Some(self.wrap_memory_branch_with_scan_filters(
+                    inline_exec,
+                    filters,
+                    state.execution_props(),
+                ))
             }
         };
 
@@ -49635,7 +49643,13 @@ impl CayenneTableProvider {
                 &read_schema,
                 &file_statistics_schema,
             )?
-            .map(|mem_exec| self.wrap_memory_branch_with_scan_filters(mem_exec, filters));
+            .map(|mem_exec| {
+                self.wrap_memory_branch_with_scan_filters(
+                    mem_exec,
+                    filters,
+                    state.execution_props(),
+                )
+            });
         if lookup_index_explain.is_none() {
             lookup_index_explain = mem_index_resolution.map(|(_, explain)| explain);
         }
@@ -86209,6 +86223,167 @@ mod tests {
         assert!(
             collect_id_value_pairs_from_batches(&none_rows).is_empty(),
             "a non-matching predicate must return no inline rows"
+        );
+    }
+
+    datafusion::common::extensions_options! {
+        /// Session config that [`SessionTargetId`] reads when it runs.
+        struct SessionTarget {
+            id: usize, default = 0
+        }
+    }
+
+    impl datafusion::common::config::ConfigExtension for SessionTarget {
+        const PREFIX: &'static str = "cayenne_test_session_target";
+    }
+
+    /// `session_target_id()`: the `id` of the [`SessionTarget`] in the config the
+    /// function runs with, or NULL when that config has none.
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    struct SessionTargetId {
+        signature: datafusion_expr::Signature,
+    }
+
+    impl datafusion_expr::ScalarUDFImpl for SessionTargetId {
+        fn name(&self) -> &'static str {
+            "session_target_id"
+        }
+
+        fn signature(&self) -> &datafusion_expr::Signature {
+            &self.signature
+        }
+
+        fn return_type(
+            &self,
+            _arg_types: &[arrow::datatypes::DataType],
+        ) -> datafusion_common::Result<arrow::datatypes::DataType> {
+            Ok(arrow::datatypes::DataType::Int64)
+        }
+
+        fn invoke_with_args(
+            &self,
+            args: datafusion_expr::ScalarFunctionArgs,
+        ) -> datafusion_common::Result<datafusion_expr::ColumnarValue> {
+            let id = args
+                .config_options
+                .extensions
+                .get::<SessionTarget>()
+                .and_then(|target| i64::try_from(target.id).ok());
+            Ok(datafusion_expr::ColumnarValue::Scalar(
+                datafusion_common::ScalarValue::Int64(id),
+            ))
+        }
+    }
+
+    /// A session whose config holds `SessionTarget { id }`, and the scan filter
+    /// `id = session_target_id()`.
+    fn session_target_ctx_and_filter(id: usize) -> (SessionContext, Expr) {
+        let mut config = datafusion::prelude::SessionConfig::new();
+        config.options_mut().extensions.insert(SessionTarget { id });
+        let udf = datafusion_expr::ScalarUDF::new_from_impl(SessionTargetId {
+            signature: datafusion_expr::Signature::exact(
+                vec![],
+                datafusion_expr::Volatility::Volatile,
+            ),
+        });
+        let filter = datafusion_expr::col("id").eq(udf.call(vec![]));
+        (SessionContext::new_with_config(config), filter)
+    }
+
+    /// Scan `provider` through `ctx` with `filters` pushed into the scan, and
+    /// return the sorted ids.
+    async fn scan_ids_with_filters(
+        provider: &CayenneTableProvider,
+        ctx: &SessionContext,
+        filters: &[Expr],
+    ) -> Vec<i64> {
+        use arrow::array::Int64Array;
+        let plan = provider
+            .scan(&ctx.state(), Some(&vec![0]), filters, None)
+            .await
+            .expect("scan plan");
+        let batches = datafusion::physical_plan::collect(plan, ctx.task_ctx())
+            .await
+            .expect("collect rows");
+        let mut ids = Vec::new();
+        for batch in &batches {
+            let col = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("id column");
+            ids.extend(col.values().iter().copied());
+        }
+        ids.sort_unstable();
+        ids
+    }
+
+    /// A scan filter on the inline branch runs with the querying session's
+    /// config options, so a function in it reads that session's values.
+    #[tokio::test]
+    async fn test_inline_scan_filter_reads_session_config() {
+        let (ctx, filter) = session_target_ctx_and_filter(3);
+        let (provider, _catalog, _tmp) =
+            create_inline_enabled_upsert_table("inline_session_config_filter", ctx.runtime_env())
+                .await;
+        let schema = Arc::clone(&provider.table_metadata.schema);
+        for (id, value) in [(1_i64, 10_i64), (2, 20), (3, 30), (4, 40), (5, 50)] {
+            insert_batch(
+                &provider,
+                id_value_batch(Arc::clone(&schema), &[id], &[value]),
+            )
+            .await;
+        }
+        assert!(
+            provider.cached_inlined_row_count() >= 5,
+            "precondition: all five rows must be live in the inline memtable, got {}",
+            provider.cached_inlined_row_count()
+        );
+
+        assert_eq!(
+            scan_ids_with_filters(&provider, &ctx, &[filter]).await,
+            vec![3],
+            "the inline branch must evaluate session_target_id() with the session's config"
+        );
+    }
+
+    /// A scan filter on the in-memory CDC tier runs with the querying session's
+    /// config options, so a function in it reads that session's values.
+    #[tokio::test]
+    async fn test_mem_tier_scan_filter_reads_session_config() {
+        use arrow::datatypes::{DataType, Field, Schema};
+
+        let (ctx, filter) = session_target_ctx_and_filter(3);
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let vortex_config = VortexConfig {
+            cdc_durability: crate::metadata::CdcDurability::Memory,
+            cdc_mem_tier_min_flush_bytes: 0,
+            ..VortexConfig::default()
+        };
+        let (provider, _temp_dir) = create_cayenne_table_with_config(
+            "mem_tier_session_config_filter",
+            schema,
+            vortex_config,
+            vec!["id".to_string()],
+            ctx.runtime_env(),
+        )
+        .await;
+        let rows = int64_id_batch(&[1, 2, 3, 4, 5]);
+        let bytes = rows.get_array_memory_size() as u64;
+        provider
+            .append_to_mem_tier(vec![rows], &OnConflictDeletions::default(), bytes, 0)
+            .await
+            .expect("append to the RAM tier");
+        assert_eq!(
+            provider.mem_tier.total_rows(),
+            5,
+            "precondition: all five rows must be in the RAM tier"
+        );
+
+        assert_eq!(
+            scan_ids_with_filters(&provider, &ctx, &[filter]).await,
+            vec![3],
+            "the RAM-tier branch must evaluate session_target_id() with the session's config"
         );
     }
 
