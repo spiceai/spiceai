@@ -1181,10 +1181,13 @@ impl Inner {
         // Runtime.
         stored.vortex_config.scan_concurrency = new_vc.scan_concurrency;
         // A copy an earlier build created with the in-memory CDC tier takes the
-        // configured durability, so its CDC rows become visible only once
-        // committed. Rows that build sealed are durable inline rows, which the
-        // table serves whatever its durability.
-        stored.vortex_config.cdc_durability = new_vc.cdc_durability;
+        // configured durability when its writer opens it, so its CDC rows become
+        // visible only once committed. A replica applies no change and commits
+        // nothing, so it keeps the stored one; it takes the configured one when
+        // it reopens as the writer.
+        if matches!(self.head, Head::Writer(_)) {
+            stored.vortex_config.cdc_durability = new_vc.cdc_durability;
+        }
         stored
             .vortex_config
             .cold_tier_location
