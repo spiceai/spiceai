@@ -2706,3 +2706,151 @@ async fn a_key_update_refuses_a_key_stored_in_another_partition_sqlite() {
 async fn a_key_update_refuses_a_key_stored_in_another_partition_object_native() {
     check_key_update_across_partitions("enabled").await;
 }
+
+/// Create `source`'s table from a source that reports `source_schema` and
+/// `constraints`, through the runtime registry.
+async fn create_table_from_source(
+    source: &TestAccelerationSource,
+    source_schema: SchemaRef,
+    constraints: &datafusion::common::Constraints,
+) -> Result<Arc<dyn TableProvider>, data_accelerator_api::Error> {
+    let accelerator = Arc::new(CayenneAccelerator::new());
+    let registry = AcceleratorEngineRegistry::new();
+    registry
+        .register_accelerator_engine(
+            Engine::Cayenne,
+            Arc::clone(&accelerator) as Arc<dyn DataAccelerator>,
+        )
+        .await;
+    accelerator.init(source).await.expect("init");
+    registry
+        .create_accelerator_table(
+            TableReference::bare(source.name().to_string()),
+            source_schema,
+            Some(constraints),
+            source.acceleration().expect("acceleration"),
+            source.secrets(),
+            Some(source),
+            Arc::new(SessionContext::new()),
+        )
+        .await
+}
+
+/// An append dataset that keeps only its supported columns
+/// (`unsupported_type_action: ignore`).
+fn ignoring_unsupported_columns(base: &Path) -> TestAccelerationSource {
+    let mut source = dataset(base, "keyed_orders", "disabled", Mode::File);
+    let mut acceleration = source.acceleration().expect("acceleration").clone();
+    acceleration.refresh_mode = Some(RefreshMode::Append);
+    acceleration
+        .params
+        .insert("unsupported_type_action".to_string(), "ignore".to_string());
+    source.set_acceleration(acceleration);
+    source
+}
+
+/// Append `(id, v)` rows to `table`.
+async fn append_rows(table: &Arc<dyn TableProvider>, rows: &[(i64, i64)]) {
+    try_append_rows(table, rows).await.expect("append");
+}
+
+async fn try_append_rows(
+    table: &Arc<dyn TableProvider>,
+    rows: &[(i64, i64)],
+) -> datafusion::error::Result<()> {
+    let batch = RecordBatch::try_new(
+        schema(),
+        vec![
+            Arc::new(Int64Array::from(
+                rows.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            )),
+            Arc::new(Int64Array::from(
+                rows.iter().map(|(_, v)| *v).collect::<Vec<_>>(),
+            )),
+        ],
+    )
+    .expect("batch");
+    let ctx = SessionContext::new();
+    let input = MemorySourceConfig::try_new_exec(&[vec![batch]], schema(), None).expect("input");
+    let plan = table
+        .insert_into(&ctx.state(), input, InsertOp::Append)
+        .await?;
+    collect(plan, ctx.task_ctx()).await.map(drop)
+}
+
+/// A source declares its key by position in the schema it reports. When
+/// `unsupported_type_action: ignore` drops an unsupported column ahead of the
+/// key, the table still upserts on the key column, not on the column that
+/// moved into the key's position.
+#[tokio::test]
+async fn a_source_key_after_a_dropped_column_keys_the_table_on_that_column() {
+    use datafusion::common::{Constraint, Constraints};
+    let base = tempfile::tempdir().expect("temp dir");
+    let source = ignoring_unsupported_columns(base.path());
+    let source_schema = Arc::new(Schema::new(vec![
+        Field::new(
+            "elapsed",
+            DataType::Duration(arrow::datatypes::TimeUnit::Second),
+            true,
+        ),
+        Field::new("id", DataType::Int64, false),
+        Field::new("v", DataType::Int64, false),
+    ]));
+    // `id` is column 1 of the source's schema.
+    let source_key = Constraints::new_unverified(vec![Constraint::PrimaryKey(vec![1])]);
+    let table = create_table_from_source(&source, source_schema, &source_key)
+        .await
+        .expect("create the table");
+    assert_eq!(
+        table
+            .schema()
+            .fields()
+            .iter()
+            .map(|field| field.name().as_str())
+            .collect::<Vec<_>>(),
+        vec!["id", "v"],
+        "the unsupported column is dropped"
+    );
+    assert_eq!(
+        table.constraints(),
+        Some(&Constraints::new_unverified(vec![Constraint::PrimaryKey(
+            vec![0]
+        )])),
+        "the table's key is `id`"
+    );
+
+    append_rows(&table, &[(1, 10), (2, 20)]).await;
+    append_rows(&table, &[(1, 30)]).await;
+    // Keyed on `id`, the second append replaces row 1; keyed on `v`, it would
+    // add a second row 1.
+    assert_eq!(cluster_rows(&table).await, vec![(1, 30), (2, 20)]);
+}
+
+/// When `unsupported_type_action: ignore` drops the key column itself, the
+/// table has no column to upsert on, and its creation is refused.
+#[tokio::test]
+async fn a_source_key_on_a_dropped_column_is_refused() {
+    use datafusion::common::{Constraint, Constraints};
+    let base = tempfile::tempdir().expect("temp dir");
+    let source = ignoring_unsupported_columns(base.path());
+    let source_schema = Arc::new(Schema::new(vec![
+        Field::new(
+            "elapsed",
+            DataType::Duration(arrow::datatypes::TimeUnit::Second),
+            false,
+        ),
+        Field::new("id", DataType::Int64, false),
+        Field::new("v", DataType::Int64, false),
+    ]));
+    // The source's key is `elapsed`, column 0, which the table drops.
+    let source_key = Constraints::new_unverified(vec![Constraint::PrimaryKey(vec![0])]);
+    let Err(error) = create_table_from_source(&source, source_schema, &source_key).await else {
+        panic!("a table whose key column is dropped must not be created");
+    };
+    assert!(
+        error
+            .to_string()
+            .contains("Primary key column 'elapsed' not found in schema"),
+        "{error}"
+    );
+}
