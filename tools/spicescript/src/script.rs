@@ -1303,10 +1303,17 @@ impl Script {
             .remove("steps")
             .context("A script needs `steps`")?;
         expand_shared_variants(&mut root, shared)?;
+        // The script's own text holds its steps; the expanded tree holds what a
+        // named variant from the variants file brings in.
+        let names_shared_state = {
+            let expanded = root.to_string();
+            [text, expanded.as_str()]
+                .iter()
+                .any(|source| source.contains(".shared_bucket") || source.contains("${instances."))
+        };
         let has_tags = root.as_object().is_some_and(|map| map.contains_key("tags"));
         let mut script: Script = serde_json::from_value(root)?;
-        script.names_shared_state =
-            text.contains(".shared_bucket") || text.contains("${instances.");
+        script.names_shared_state = names_shared_state;
         if has_tags {
             check_tags_on_one_line(text)?;
         }
@@ -4258,6 +4265,33 @@ steps:
             let mut script = Script::parse(text).expect("parses");
             assert!(!script.select(&selection), "{}", selection.describe());
         }
+    }
+
+    /// A `.shared_bucket` a named variant brings in from the variants file
+    /// makes the script share state, as the same patch written inline does.
+    #[test]
+    fn a_named_variant_can_make_a_script_share_state() {
+        let shared = SharedVariants::parse(
+            "replica: { spicepod: { runtime: { state: { location: 's3://${sources.lake.shared_bucket}/state/' } } } }\n",
+            "variants.yaml".into(),
+        )
+        .expect("the variants file parses");
+        let named = "name: s\nspicepod: {}\nvariants: { a: replica }\nsteps: [{ start: {} }]\n";
+        let inline = "name: s\nspicepod: {}\nvariants: { a: { spicepod: { runtime: { state: { location: 's3://${sources.lake.shared_bucket}/state/' } } } } }\nsteps: [{ start: {} }]\n";
+        let alone = "name: s\nspicepod: {}\nvariants: { a: {} }\nsteps: [{ start: {} }]\n";
+        let shares_state = |text: &str| {
+            Script::parse_in(text, Path::new("."), &shared)
+                .expect("script parses")
+                .shares_state_across_instances()
+        };
+        assert_eq!(
+            (
+                shares_state(named),
+                shares_state(inline),
+                shares_state(alone)
+            ),
+            (true, true, false)
+        );
     }
 
     #[test]
