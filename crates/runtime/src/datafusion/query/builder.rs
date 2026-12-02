@@ -236,6 +236,7 @@ impl QueryBuilder {
         // cache warming skips it so replay does not inflate query_count.
         // `runtime.task_history.enabled` only controls what a built tracker reports.
         let tracker = self.emit_tracker.then(|| QueryTracker {
+            accelerator_engine: self.df.accelerator_engine.clone(),
             task_history_enabled: self.df.task_history_enabled,
             log_errors: self.df.query_error_logging,
             captured_output_enabled: self.df.task_history_captured_output,

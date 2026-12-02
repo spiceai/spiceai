@@ -333,6 +333,7 @@ pub struct DataFusionBuilder {
     config: SessionConfig,
     status: Arc<status::RuntimeStatus>,
     accelerator_engine_registry: Arc<AcceleratorEngineRegistry>,
+    accelerator_engine: Option<Arc<dyn data_accelerator_api::DataAccelerator>>,
     memory_limit: Option<u64>,
     target_partitions: Option<usize>,
     role: Role,
@@ -439,6 +440,16 @@ pub(crate) fn registered_spark_scalar_functions()
 }
 
 impl DataFusionBuilder {
+    /// Supplies the engine resolved from the registry for lifecycle and budget calls.
+    #[must_use]
+    pub fn accelerator_engine(
+        mut self,
+        engine: Option<Arc<dyn data_accelerator_api::DataAccelerator>>,
+    ) -> Self {
+        self.accelerator_engine = engine;
+        self
+    }
+
     /// Creates a new `DataFusionBuilder` with the runtime defaults.
     ///
     /// # Panics
@@ -461,6 +472,7 @@ impl DataFusionBuilder {
             config: df_config,
             status,
             accelerator_engine_registry,
+            accelerator_engine: None,
             memory_limit: None,
             target_partitions: None,
             role: Role::default(),
@@ -1447,6 +1459,7 @@ impl DataFusionBuilder {
             ),
             dataset_placements: dashmap::DashMap::new(),
             accelerator_engine_registry: self.accelerator_engine_registry,
+            accelerator_engine: self.accelerator_engine,
             writer_role_changes,
             writer_role_changes_rx: parking_lot::Mutex::new(Some(writer_role_changes_rx)),
             acceleration_refresh_semaphore: self.accelerated_refresh_semaphore,

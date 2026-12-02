@@ -6226,6 +6226,7 @@ mod tests {
         let request_context = Arc::new(RequestContextBuilder::new(Protocol::Internal).build());
         let query_id = Arc::<str>::from(uuid::Uuid::new_v4().to_string());
         let tracker = QueryTracker {
+            accelerator_engine: None,
             task_history_enabled: false,
             log_errors: spicepod::component::runtime::QueryErrorLogging::None,
             captured_output_enabled: false,
@@ -6287,6 +6288,7 @@ mod tests {
         let request_context = Arc::new(RequestContextBuilder::new(Protocol::Internal).build());
         let query_id = Arc::<str>::from(uuid::Uuid::new_v4().to_string());
         let tracker = QueryTracker {
+            accelerator_engine: None,
             task_history_enabled: false,
             log_errors: spicepod::component::runtime::QueryErrorLogging::None,
             captured_output_enabled: false,
@@ -6355,6 +6357,7 @@ mod tests {
         let request_context = Arc::new(RequestContextBuilder::new(Protocol::Internal).build());
         let query_id = Arc::<str>::from(uuid::Uuid::new_v4().to_string());
         let tracker = QueryTracker {
+            accelerator_engine: None,
             task_history_enabled: false,
             log_errors: spicepod::component::runtime::QueryErrorLogging::None,
             captured_output_enabled: false,
@@ -6488,6 +6491,7 @@ mod tests {
             .expect("batch")
         };
         let tracker = QueryTracker {
+            accelerator_engine: None,
             task_history_enabled: true,
             log_errors: spicepod::component::runtime::QueryErrorLogging::None,
             captured_output_enabled: true,

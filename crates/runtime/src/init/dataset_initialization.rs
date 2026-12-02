@@ -968,6 +968,39 @@ mod tests {
 
     #[async_trait]
     impl DataAccelerator for FlakyInitAccelerator {
+        fn configure(&self, _: &std::collections::HashMap<String, String>) {}
+        fn install_budgets(&self, _: &data_accelerator_api::EngineBudgets) {}
+        fn inline_buffer_defaults(&self) -> (u64, u64) {
+            (0, 0)
+        }
+        fn set_compaction_runtime(
+            &self,
+            _: tokio::runtime::Handle,
+            _: Option<Arc<datafusion::execution::runtime_env::RuntimeEnv>>,
+        ) {
+        }
+        fn mem_tier_pool_account_bytes(&self) -> Option<usize> {
+            None
+        }
+        fn update_mem_tier_total(&self, _: u64) {}
+        fn begin_shutdown(&self) {}
+        async fn drain(&self, _: std::time::Duration) -> data_accelerator_api::DrainOutcome {
+            data_accelerator_api::DrainOutcome {
+                drained: true,
+                remaining: 0,
+            }
+        }
+        fn in_flight_tasks(&self) -> usize {
+            0
+        }
+        fn reset_shutdown(&self) {}
+        fn record_query(
+            &self,
+            _: &mut dyn Iterator<Item = &datafusion::common::TableReference>,
+            _: f64,
+        ) {
+        }
+
         async fn stored_data_is_shared(
             &self,
             source: &dyn data_accelerator_api::AccelerationSource,

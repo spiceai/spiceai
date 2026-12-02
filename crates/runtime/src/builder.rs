@@ -71,7 +71,7 @@ const CAYENNE_OPTIMIZER_RULES_PARAM: &str = "cayenne_optimizer_rules";
 
 /// Process-global `SQLite` metastore pragma tuning keys (cache, mmap, busy
 /// timeout, WAL autocheckpoint, `auto_vacuum`). Consumed once at startup in
-/// `build_internal`; declared here so they're part of the recognized
+/// the accelerator; declared here so they're part of the recognized
 /// `runtime.params` vocabulary and don't false-warn as unknown.
 const CAYENNE_METASTORE_CACHE_MB_PARAM: &str = "cayenne_metastore_cache_mb";
 const CAYENNE_METASTORE_MMAP_MB_PARAM: &str = "cayenne_metastore_mmap_mb";
@@ -345,12 +345,6 @@ impl RuntimeBuilder {
             Ok(()) | Err(datafusion::common::runtime::IoWaitHookError::AlreadySet) => {}
         }
 
-        // Cayenne compaction shutdown state is process-global. Reset it when a
-        // fresh Runtime is built so embedded/test runtimes created after a prior
-        // shutdown can start maintenance passes again, including when dedicated
-        // thread pools are disabled and no compaction runtime handle is injected.
-        cayenne::reset_compaction_shutdown();
-
         // Resolve the effective spicepod runtime config: config override > app > default.
         let spicepod_rt = self.runtime_config.runtime.clone().unwrap_or_else(|| {
             self.app
@@ -380,6 +374,17 @@ impl RuntimeBuilder {
         self.accelerator_engine_registry
             .register_all(&accelerator_configs)
             .await;
+        let accelerator_engine = self
+            .accelerator_engine_registry
+            .get_accelerator_engine(runtime_acceleration::Engine::Cayenne)
+            .await;
+        // Cayenne compaction shutdown state is process-global. Reset it when a
+        // fresh Runtime is built so embedded/test runtimes created after a prior
+        // shutdown can start maintenance passes again, including when dedicated
+        // thread pools are disabled and no compaction runtime handle is injected.
+        if let Some(engine) = &accelerator_engine {
+            engine.reset_shutdown();
+        }
         dataconnector::register_all().await;
         catalogconnector::register_all().await;
         document_parse::register_all().await;
@@ -446,76 +451,8 @@ impl RuntimeBuilder {
         install_segment_cache(cayenne_segment_cache_mb, cayenne_configured);
         let cayenne_filter_propagation = parse_cayenne_filter_propagation(&spicepod_rt.params);
 
-        // Process-global SQLite metastore pragma tuning (cache, mmap, busy
-        // timeout, WAL autocheckpoint, auto_vacuum). Applied once at startup;
-        // connections opened afterward pick up the values. Unset params keep the
-        // defaults on `SqliteMetastoreConfig`.
-        {
-            let mut metastore_cfg = cayenne::SqliteMetastoreConfig::default();
-            if let Some(v) =
-                parse_usize_runtime_param(&spicepod_rt.params, CAYENNE_METASTORE_CACHE_MB_PARAM)
-            {
-                metastore_cfg.cache_size_mb = v;
-            }
-            if let Some(v) =
-                parse_usize_runtime_param(&spicepod_rt.params, CAYENNE_METASTORE_MMAP_MB_PARAM)
-            {
-                metastore_cfg.mmap_size_bytes = i64::try_from(v.saturating_mul(1024 * 1024))
-                    .unwrap_or(metastore_cfg.mmap_size_bytes);
-            }
-            if let Some(v) = parse_usize_runtime_param(
-                &spicepod_rt.params,
-                CAYENNE_METASTORE_BUSY_TIMEOUT_MS_PARAM,
-            ) {
-                metastore_cfg.busy_timeout_ms =
-                    u64::try_from(v).unwrap_or(metastore_cfg.busy_timeout_ms);
-            }
-            if let Some(v) = parse_usize_runtime_param(
-                &spicepod_rt.params,
-                CAYENNE_METASTORE_WAL_AUTOCHECKPOINT_PAGES_PARAM,
-            ) {
-                metastore_cfg.wal_autocheckpoint_pages =
-                    u32::try_from(v).unwrap_or(metastore_cfg.wal_autocheckpoint_pages);
-            }
-            if let Some(v) = parse_usize_runtime_param(
-                &spicepod_rt.params,
-                CAYENNE_METASTORE_WAL_TRUNCATE_THRESHOLD_MB_PARAM,
-            ) {
-                metastore_cfg.wal_truncate_threshold_bytes =
-                    u64::try_from(v.saturating_mul(1024 * 1024))
-                        .unwrap_or(metastore_cfg.wal_truncate_threshold_bytes);
-            }
-            if let Some(av) = spicepod_rt.params.get(CAYENNE_METASTORE_AUTO_VACUUM_PARAM) {
-                let mode = match av.to_lowercase().as_str() {
-                    "none" => Some(cayenne::SqliteAutoVacuum::None),
-                    "incremental" => Some(cayenne::SqliteAutoVacuum::Incremental),
-                    "full" => Some(cayenne::SqliteAutoVacuum::Full),
-                    other => {
-                        tracing::warn!(
-                            "Invalid `cayenne_metastore_auto_vacuum` value '{other}'; expected none|incremental|full. Keeping the default, so metastore page reclamation is unchanged. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
-                        );
-                        None
-                    }
-                };
-                // Like every sibling tunable in this block, an unusable value
-                // leaves `metastore_cfg` on the value it already holds — one
-                // source for the default, which cannot drift when it moves.
-                if let Some(mode) = mode {
-                    metastore_cfg.auto_vacuum = mode;
-                }
-                log_applied_cayenne_param(
-                    CAYENNE_METASTORE_AUTO_VACUUM_PARAM,
-                    mode.map(|_| av.to_lowercase()),
-                );
-            }
-            if let Some(v) = parse_usize_runtime_param(
-                &spicepod_rt.params,
-                CAYENNE_METASTORE_INCREMENTAL_VACUUM_PAGES_PARAM,
-            ) {
-                metastore_cfg.incremental_vacuum_pages =
-                    u32::try_from(v).unwrap_or(metastore_cfg.incremental_vacuum_pages);
-            }
-            cayenne::set_sqlite_metastore_config(metastore_cfg);
+        if let Some(engine) = &accelerator_engine {
+            engine.configure(&spicepod_rt.params);
         }
 
         let cayenne_filter_propagation_enabled =
@@ -547,8 +484,13 @@ impl RuntimeBuilder {
         // CDC base already reserves, or in full on the standard base, which reserves
         // no such slice — so the query pool + the in-memory tier + the per-table
         // caches stay within host RAM as the table count grows.
-        let cayenne_reservation_bytes =
-            estimate_cayenne_reservation_bytes(self.app.as_ref(), &spicepod_rt.params);
+        let cayenne_reservation_bytes = estimate_cayenne_reservation_bytes(
+            self.app.as_ref(),
+            &spicepod_rt.params,
+            accelerator_engine
+                .as_ref()
+                .map_or((0, 0), |engine| engine.inline_buffer_defaults()),
+        );
 
         let caching = Runtime::init_caching(Some(&spicepod_rt.caching));
         // Invalid `warmup` + `cache_key_type: sql` is rejected when the spicepod
@@ -752,6 +694,7 @@ impl RuntimeBuilder {
             Arc::clone(&self.accelerator_engine_registry),
             io_runtime.clone(),
         )
+        .accelerator_engine(accelerator_engine.clone())
         .memory_limit(memory_limit)
         .target_partitions(target_partitions)
         .role(role)
@@ -1581,6 +1524,7 @@ pub(crate) fn cayenne_write_profile(
 fn estimate_cayenne_reservation_bytes(
     app: Option<&Arc<app::App>>,
     runtime_params: &HashMap<String, String>,
+    inline_defaults: (u64, u64),
 ) -> u64 {
     const MIB: u64 = 1024 * 1024;
     const GIB: u64 = 1024 * MIB;
@@ -1621,17 +1565,13 @@ fn estimate_cayenne_reservation_bytes(
         // `cayenne_`-prefixed aliases) and its unset defaults are mirrored here.
         if profile.inlines_small_writes {
             let inline_entry =
-                parse_u64(&params, &["cayenne_inline_max_bytes", "inline_max_bytes"]).unwrap_or(
-                    u64::try_from(cayenne::metadata::DEFAULT_INLINE_MAX_BYTES).unwrap_or(u64::MAX),
-                );
+                parse_u64(&params, &["cayenne_inline_max_bytes", "inline_max_bytes"])
+                    .unwrap_or(inline_defaults.0);
             let inline_buffer = parse_u64(
                 &params,
                 &["cayenne_inline_max_buffer_bytes", "inline_max_buffer_bytes"],
             )
-            .unwrap_or(
-                u64::try_from(cayenne::metadata::DEFAULT_INLINE_MAX_BUFFER_BYTES)
-                    .unwrap_or(u64::MAX),
-            );
+            .unwrap_or(inline_defaults.1);
             total = total
                 .saturating_add(inline_entry)
                 .saturating_add(inline_buffer);
@@ -1915,6 +1855,12 @@ fn task_history_output_preview(
 
 #[cfg(test)]
 mod test {
+    fn inline_buffer_defaults() -> (u64, u64) {
+        (
+            u64::try_from(cayenne::metadata::DEFAULT_INLINE_MAX_BYTES).unwrap_or(u64::MAX),
+            u64::try_from(cayenne::metadata::DEFAULT_INLINE_MAX_BUFFER_BYTES).unwrap_or(u64::MAX),
+        )
+    }
 
     #[test]
     fn sql_results_cache_warmup_requires_plan_key_type() {
@@ -2016,7 +1962,11 @@ mod test {
                 .build(),
         );
         assert_eq!(
-            estimate_cayenne_reservation_bytes(Some(&app), &HashMap::new()),
+            estimate_cayenne_reservation_bytes(
+                Some(&app),
+                &HashMap::new(),
+                inline_buffer_defaults()
+            ),
             0,
             "a pod with no Cayenne table reserves nothing, segment cache included"
         );
@@ -2066,7 +2016,11 @@ mod test {
     /// estimate, which reads it between the two reads here, matches one of them.
     fn assert_cayenne_reservation(app: &Arc<app::App>, write_path: u64) {
         let cache_before = vortex_datafusion::process_segment_cache_capacity_bytes().unwrap_or(0);
-        let estimate = estimate_cayenne_reservation_bytes(Some(app), &HashMap::new());
+        let estimate = estimate_cayenne_reservation_bytes(
+            Some(app),
+            &HashMap::new(),
+            inline_buffer_defaults(),
+        );
         let cache_after = vortex_datafusion::process_segment_cache_capacity_bytes().unwrap_or(0);
         assert!(
             estimate == write_path + cache_before || estimate == write_path + cache_after,
@@ -2088,7 +2042,11 @@ mod test {
             "a `from: cayenne` catalog must be recognized"
         );
         assert!(
-            estimate_cayenne_reservation_bytes(Some(&app), &HashMap::new()) > 0
+            estimate_cayenne_reservation_bytes(
+                Some(&app),
+                &HashMap::new(),
+                inline_buffer_defaults()
+            ) > 0
                 || vortex_datafusion::process_segment_cache_capacity_bytes().is_none(),
             "a catalog-only pod reserves the shared cache when one is installed"
         );
@@ -2859,8 +2817,16 @@ mod test {
             // The catalog's own accelerator params reach the budget, so a per-table
             // cap the catalog sets is the cap the reservation is sized against.
             assert_eq!(
-                estimate_cayenne_reservation_bytes(Some(&catalog), &HashMap::new()),
-                estimate_cayenne_reservation_bytes(Some(&dataset), &HashMap::new()),
+                estimate_cayenne_reservation_bytes(
+                    Some(&catalog),
+                    &HashMap::new(),
+                    inline_buffer_defaults()
+                ),
+                estimate_cayenne_reservation_bytes(
+                    Some(&dataset),
+                    &HashMap::new(),
+                    inline_buffer_defaults()
+                ),
                 "{mode:?}"
             );
         }
@@ -2880,7 +2846,11 @@ mod test {
             "mode: memory never writes a Vortex file for compaction to consolidate"
         );
         assert!(
-            estimate_cayenne_reservation_bytes(Some(&memory), &HashMap::new()) > 0,
+            estimate_cayenne_reservation_bytes(
+                Some(&memory),
+                &HashMap::new(),
+                inline_buffer_defaults()
+            ) > 0,
             "a catalog-only pod holds off-pool Cayenne caches, so the query pool must be reduced for them"
         );
 
@@ -2897,7 +2867,11 @@ mod test {
         let plain = catalog_test_app(test_catalog(None));
         assert!(!cayenne_workload(Some(&plain)).is_configured());
         assert_eq!(
-            estimate_cayenne_reservation_bytes(Some(&plain), &HashMap::new()),
+            estimate_cayenne_reservation_bytes(
+                Some(&plain),
+                &HashMap::new(),
+                inline_buffer_defaults()
+            ),
             0
         );
     }
@@ -3075,6 +3049,9 @@ mod test {
             Arc::new(AcceleratorEngineRegistry::default()),
             Handle::current(),
         )
+        .accelerator_engine(Some(Arc::new(
+            accelerator_cayenne::CayenneAccelerator::new(),
+        )))
         .cayenne_workload(workload)
         .build();
 

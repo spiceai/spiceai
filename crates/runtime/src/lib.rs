@@ -2450,7 +2450,9 @@ impl Runtime {
         // Stop new Cayenne compaction-runtime passes as soon as shutdown begins.
         // In-flight passes remain counted and are drained below before the
         // dedicated compaction runtime itself can be dropped.
-        cayenne::begin_compaction_shutdown();
+        if let Some(engine) = &self.df.accelerator_engine {
+            engine.begin_shutdown();
+        }
 
         let start_time = Instant::now();
 
@@ -2515,20 +2517,23 @@ impl Runtime {
         // Clean up DataFusion first as there could be datasets loading and accessing registries below.
         self.df.shutdown().await;
 
-        let in_flight = cayenne::in_flight_compaction_tasks();
-        if in_flight > 0 {
-            let compaction_timeout = CAYENNE_COMPACTION_SHUTDOWN_TIMEOUT;
-            tracing::debug!(
-                in_flight,
-                ?compaction_timeout,
-                "Waiting for in-flight Cayenne compaction passes before dropping compaction runtime"
-            );
-            if !cayenne::drain_compaction_tasks(compaction_timeout).await {
-                tracing::warn!(
-                    remaining = cayenne::in_flight_compaction_tasks(),
+        if let Some(engine) = &self.df.accelerator_engine {
+            let in_flight = engine.in_flight_tasks();
+            if in_flight > 0 {
+                let compaction_timeout = CAYENNE_COMPACTION_SHUTDOWN_TIMEOUT;
+                tracing::debug!(
+                    in_flight,
                     ?compaction_timeout,
-                    "Timed out waiting for Cayenne compaction passes during shutdown"
+                    "Waiting for in-flight Cayenne compaction passes before dropping compaction runtime"
                 );
+                let outcome = engine.drain(compaction_timeout).await;
+                if !outcome.drained {
+                    tracing::warn!(
+                        remaining = outcome.remaining,
+                        ?compaction_timeout,
+                        "Timed out waiting for Cayenne compaction passes during shutdown"
+                    );
+                }
             }
         }
 

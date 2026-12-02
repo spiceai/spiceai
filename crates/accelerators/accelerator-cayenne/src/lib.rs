@@ -757,6 +757,40 @@ pub fn register_cayenne_telemetry() {
         .build();
 }
 
+const CAYENNE_METASTORE_CACHE_MB_PARAM: &str = "cayenne_metastore_cache_mb";
+const CAYENNE_METASTORE_MMAP_MB_PARAM: &str = "cayenne_metastore_mmap_mb";
+const CAYENNE_METASTORE_BUSY_TIMEOUT_MS_PARAM: &str = "cayenne_metastore_busy_timeout_ms";
+const CAYENNE_METASTORE_WAL_AUTOCHECKPOINT_PAGES_PARAM: &str =
+    "cayenne_metastore_wal_autocheckpoint_pages";
+const CAYENNE_METASTORE_WAL_TRUNCATE_THRESHOLD_MB_PARAM: &str =
+    "cayenne_metastore_wal_truncate_threshold_mb";
+const CAYENNE_METASTORE_AUTO_VACUUM_PARAM: &str = "cayenne_metastore_auto_vacuum";
+const CAYENNE_METASTORE_INCREMENTAL_VACUUM_PAGES_PARAM: &str =
+    "cayenne_metastore_incremental_vacuum_pages";
+
+fn log_applied_cayenne_param<V: std::fmt::Display>(key: &str, value: Option<V>) {
+    if let Some(value) = value {
+        tracing::info!(target: "runtime::builder", "Cayenne runtime tunable applied: runtime.params.{key}={value}");
+    }
+}
+
+fn parse_usize_runtime_param(params: &HashMap<String, String>, key: &str) -> Option<usize> {
+    let raw = params.get(key)?;
+    if raw.eq_ignore_ascii_case("usize::MAX") || raw.eq_ignore_ascii_case("max") {
+        return Some(usize::MAX);
+    }
+
+    match raw.parse::<usize>() {
+        Ok(value) => Some(value),
+        Err(e) => {
+            tracing::warn!(target: "runtime::builder",
+                "runtime.params.{key}={raw:?} is not a valid usize ({e}); using default"
+            );
+            None
+        }
+    }
+}
+
 impl Default for CayenneAccelerator {
     fn default() -> Self {
         Self::new()
@@ -4050,6 +4084,268 @@ const PARAMETERS: &[ParameterSpec] = &concat_arrays::<
 
 #[async_trait]
 impl DataAccelerator for CayenneAccelerator {
+    fn install_budgets(&self, budgets: &data_accelerator_api::EngineBudgets) {
+        // These process-global limits must be ready for a Cayenne table added
+        // through DDL. Only announce them at startup when the initial Spicepod
+        // actually configures a Cayenne workload.
+        let cayenne_configured = budgets.cayenne_configured;
+
+        // Cap the aggregate number of concurrent Vortex encode shards across ALL
+        // Cayenne tables. Per-table `cayenne_write_concurrency` is sized in
+        // isolation — its unset default is conservative, but it can be raised per
+        // table — so without this a fleet of tables writing at once would sum their
+        // per-table shard counts and oversubscribe the machine. CPU-bound encode
+        // past the core count buys no throughput, only contention.
+        //
+        // The ceiling is the core count MINUS a query reserve (a quarter of the
+        // cores, at least 2, never reducing the budget below 1): encode shards
+        // run on the same runtime as OLAP query threads, and an HTAP burst that
+        // takes every core measurably starves concurrent scans (the validated
+        // #11170 mechanism — lowering write fan-out yielded 3-11x OLAP latency
+        // wins from CPU-contention relief alone). Compaction is unaffected: it
+        // has its own dedicated runtime and memory carve-out.
+        let encode_budget = budgets.encode_budget;
+        cayenne::set_global_encode_concurrency(encode_budget);
+        if cayenne_configured {
+            tracing::info!(target: "runtime::datafusion",
+                encode_budget,
+                "Cayenne global encode-concurrency budget active (caps aggregate write-encode shards across all tables)"
+            );
+        }
+
+        // Install the process-global query-admission governor so the per-table
+        // adaptive CDC controller can SHED concurrent analytical queries when a
+        // memory-mode table is behind its freshness/lag SLO AND CPU is the
+        // contended resource — handing cores back to the CDC apply — then restore
+        // them when it catches up. Reuses the SAME count-based admission semaphore
+        // the query path acquires from (deadlock-safe: it admits whole queries, not
+        // partitions). A no-op when admission is unbounded
+        // (`runtime.query.max_concurrent_queries` unset → no semaphore).
+        if let Some((semaphore, max)) = &budgets.query_admission {
+            // No queries run at install time, so `available_permits()` is the pool's
+            // full capacity (`max_concurrent_queries`).
+            let max = *max;
+            cayenne::set_query_admission_governor(Arc::clone(semaphore), max);
+            if cayenne_configured {
+                tracing::info!(target: "runtime::datafusion",
+                    max_concurrent_queries = max,
+                    "Cayenne adaptive query-admission throttle active (controller sheds concurrent queries when CDC is behind its freshness/lag SLO under CPU contention)"
+                );
+            }
+        }
+
+        // Install the cgroup-aware memory budget the dynamic auto-tuner uses to
+        // compute memory pressure (so the control loop closes on memory, not just
+        // ingest/query behavior). Mirrors the encode budget: injected here so the
+        // cayenne crate needs no runtime-specific resource detection of its own.
+        // Read from the value captured at build time rather than re-probing:
+        // `get_total_memory` rebuilds a sysinfo System on every call.
+        let memory_budget = budgets.memory_budget;
+        cayenne::set_global_memory_budget(memory_budget);
+        if cayenne_configured {
+            tracing::info!(target: "runtime::datafusion",
+                memory_budget,
+                "Cayenne dynamic-tuning memory budget active (cgroup-aware)"
+            );
+        }
+
+        // Install the process-global in-memory CDC tier byte budget: the hard
+        // aggregate RAM ceiling for `cdc_durability: memory` across ALL Cayenne
+        // tables. Per-table `cayenne_cdc_mem_tier_max_bytes` is sized in
+        // isolation; without this global cap a fleet of memory-mode tables would
+        // sum their per-table caps and blow the box (the no-global-cap lesson,
+        // applied to memory). An over-budget append spills to durable Vortex (and,
+        // under sustained overload, falls back to the durable path) rather than
+        // growing the tier. File-mode tables never touch this budget.
+        //
+        // CRITICAL: this budget is COORDINATED with the query + compaction memory
+        // pools (sized in `DataFusionBuilder::build`). The tier lives off-pool, so
+        // sizing it from total RAM in isolation summed with the off-pool tier and
+        // the in-pool query/compaction budgets to >100% of host — the SF1000
+        // process OOM (RSS 242 GiB on a 256 GiB box). `mem_tier_budget_bytes` is
+        // instead the host RAM left after the query pool, the compaction pool, and
+        // a headroom reserve, so the off-pool tier and the on-pool
+        // query/compaction budgets are coordinated against host RAM (see
+        // `coordinated_mem_tier_budget` for the exact bound and its precondition).
+        // The per-table caps and the spill/durable fallbacks stay the OOM
+        // backstops; the dynamic re-partition sampler below may later resize this
+        // budget within the same envelope.
+        //
+        // It belongs with the other process-global budgets rather than with the
+        // compaction runtime because the tier is independent of compaction: a
+        // `mode: memory` table holds its whole dataset in the tier and never
+        // produces a file to compact, so pairing the two would leave exactly that
+        // pod's tier uncapped — with the query pool already shrunk to make room
+        // for it. `mem_tier_budget_bytes` is `None` when no configured table can
+        // reach the tier (and for a non-Cayenne deployment): nothing to bound, so
+        // nothing is installed and no tuning warning is emitted.
+        // Aggregate ceiling on the PK keyset caches. Each table derives its own
+        // from `pk_keyset_cache_mb` — ~1/32 of memory, clamped 256 MiB–8 GiB —
+        // with no view of its siblings, so a seven-table CDC pod on a 96 GiB host
+        // grants 21 GiB in total that no single table can ever exceed. Measured
+        // at SF-1000: ~14.5 GiB resident in keysets and not one over-budget
+        // event, because every table was correctly inside its own limit.
+        //
+        // 1/16 of the coordinated total, the same order as one table's own
+        // ceiling: generous enough that a single-table pod is unaffected (it
+        // clamps to its own figure anyway) while a fleet shares one bound
+        // instead of multiplying it. Over the ceiling a table degrades to its
+        // bloom, which is the fallback an over-budget table already takes.
+        let pk_keyset_budget_bytes = budgets.pk_keyset_budget_bytes;
+        cayenne::set_global_pk_keyset_bytes(pk_keyset_budget_bytes);
+        if cayenne_configured {
+            tracing::info!(target: "runtime::datafusion",
+                pk_keyset_budget_bytes,
+                total_memory = budgets.memory_budget,
+                "Cayenne global PK keyset byte budget active (bounds the SUM of per-table keyset caches, which are sized independently)"
+            );
+        }
+
+        if let Some(mem_tier_budget_bytes) = budgets.mem_tier_budget_bytes {
+            cayenne::set_global_mem_tier_bytes(mem_tier_budget_bytes);
+            // Mirror mem-tier `used` into the query MemoryPool so operators and
+            // the planner see CDC RAM as reserved (visibility). Hard bound stays
+            // the byte budget + spill path; the account is infallible resize.
+            // Install AFTER the budget so the seed reads used=0.
+            cayenne::set_global_mem_tier_pool_account(&budgets.query_memory_pool);
+            tracing::info!(target: "runtime::datafusion",
+                mem_tier_budget_bytes,
+                query_memory_pool_bytes = budgets.query_memory_pool_bytes,
+                compaction_memory_bytes = budgets.compaction_memory_bytes.unwrap_or(0),
+                total_memory = budgets.memory_budget,
+                "Cayenne global in-memory CDC tier byte budget active (coordinated with the query + compaction pools so their sum stays within host RAM)"
+            );
+        }
+    }
+
+    // Connections opened after configuration pick up these process-global SQLite
+    // pragmas; unset parameters retain SqliteMetastoreConfig's defaults.
+    fn configure(&self, runtime_params: &HashMap<String, String>) {
+        let mut metastore_cfg = cayenne::SqliteMetastoreConfig::default();
+        if let Some(v) = parse_usize_runtime_param(runtime_params, CAYENNE_METASTORE_CACHE_MB_PARAM)
+        {
+            metastore_cfg.cache_size_mb = v;
+        }
+        if let Some(v) = parse_usize_runtime_param(runtime_params, CAYENNE_METASTORE_MMAP_MB_PARAM)
+        {
+            metastore_cfg.mmap_size_bytes = i64::try_from(v.saturating_mul(1024 * 1024))
+                .unwrap_or(metastore_cfg.mmap_size_bytes);
+        }
+        if let Some(v) =
+            parse_usize_runtime_param(runtime_params, CAYENNE_METASTORE_BUSY_TIMEOUT_MS_PARAM)
+        {
+            metastore_cfg.busy_timeout_ms =
+                u64::try_from(v).unwrap_or(metastore_cfg.busy_timeout_ms);
+        }
+        if let Some(v) = parse_usize_runtime_param(
+            runtime_params,
+            CAYENNE_METASTORE_WAL_AUTOCHECKPOINT_PAGES_PARAM,
+        ) {
+            metastore_cfg.wal_autocheckpoint_pages =
+                u32::try_from(v).unwrap_or(metastore_cfg.wal_autocheckpoint_pages);
+        }
+        if let Some(v) = parse_usize_runtime_param(
+            runtime_params,
+            CAYENNE_METASTORE_WAL_TRUNCATE_THRESHOLD_MB_PARAM,
+        ) {
+            metastore_cfg.wal_truncate_threshold_bytes =
+                u64::try_from(v.saturating_mul(1024 * 1024))
+                    .unwrap_or(metastore_cfg.wal_truncate_threshold_bytes);
+        }
+        if let Some(av) = runtime_params.get(CAYENNE_METASTORE_AUTO_VACUUM_PARAM) {
+            let mode = match av.to_lowercase().as_str() {
+                "none" => Some(cayenne::SqliteAutoVacuum::None),
+                "incremental" => Some(cayenne::SqliteAutoVacuum::Incremental),
+                "full" => Some(cayenne::SqliteAutoVacuum::Full),
+                other => {
+                    tracing::warn!(target: "runtime::builder",
+                        "Invalid `cayenne_metastore_auto_vacuum` value '{other}'; expected none|incremental|full. Keeping the default, so metastore page reclamation is unchanged. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+                    );
+                    None
+                }
+            };
+            // Like every sibling tunable in this block, an unusable value
+            // leaves `metastore_cfg` on the value it already holds — one
+            // source for the default, which cannot drift when it moves.
+            if let Some(mode) = mode {
+                metastore_cfg.auto_vacuum = mode;
+            }
+            log_applied_cayenne_param(
+                CAYENNE_METASTORE_AUTO_VACUUM_PARAM,
+                mode.map(|_| av.to_lowercase()),
+            );
+        }
+        if let Some(v) = parse_usize_runtime_param(
+            runtime_params,
+            CAYENNE_METASTORE_INCREMENTAL_VACUUM_PAGES_PARAM,
+        ) {
+            metastore_cfg.incremental_vacuum_pages =
+                u32::try_from(v).unwrap_or(metastore_cfg.incremental_vacuum_pages);
+        }
+        cayenne::set_sqlite_metastore_config(metastore_cfg);
+    }
+
+    fn inline_buffer_defaults(&self) -> (u64, u64) {
+        (
+            u64::try_from(cayenne::metadata::DEFAULT_INLINE_MAX_BYTES).unwrap_or(u64::MAX),
+            u64::try_from(cayenne::metadata::DEFAULT_INLINE_MAX_BUFFER_BYTES).unwrap_or(u64::MAX),
+        )
+    }
+
+    fn set_compaction_runtime(&self, handle: tokio::runtime::Handle, env: Option<Arc<RuntimeEnv>>) {
+        cayenne::set_compaction_runtime_handle(handle);
+        if let Some(env) = env {
+            cayenne::set_compaction_runtime_env(env);
+        }
+    }
+
+    fn mem_tier_pool_account_bytes(&self) -> Option<usize> {
+        cayenne::global_mem_tier_pool_account_bytes()
+    }
+
+    fn update_mem_tier_total(&self, bytes: u64) {
+        cayenne::update_global_mem_tier_total(bytes);
+    }
+
+    fn begin_shutdown(&self) {
+        cayenne::begin_compaction_shutdown();
+    }
+
+    async fn drain(&self, timeout: Duration) -> data_accelerator_api::DrainOutcome {
+        let drained = cayenne::drain_compaction_tasks(timeout).await;
+        data_accelerator_api::DrainOutcome {
+            drained,
+            remaining: if drained {
+                0
+            } else {
+                cayenne::in_flight_compaction_tasks()
+            },
+        }
+    }
+
+    fn in_flight_tasks(&self) -> usize {
+        cayenne::in_flight_compaction_tasks()
+    }
+
+    fn reset_shutdown(&self) {
+        cayenne::reset_compaction_shutdown();
+    }
+
+    fn record_query(
+        &self,
+        tables: &mut dyn Iterator<Item = &datafusion::common::TableReference>,
+        latency_ms: f64,
+    ) {
+        let mut touched_cayenne = false;
+        for table in tables {
+            touched_cayenne |= cayenne::record_query_latency(table.table(), latency_ms);
+        }
+        // A query touching several Cayenne tables contributes one unit of throughput.
+        if touched_cayenne {
+            cayenne::record_global_query(latency_ms);
+        }
+    }
+
     async fn stored_data_is_shared(
         &self,
         source: &dyn AccelerationSource,

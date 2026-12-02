@@ -31,6 +31,7 @@ use runtime_metrics::query as metrics;
 
 #[derive(Clone)]
 pub(crate) struct QueryTracker {
+    pub(crate) accelerator_engine: Option<Arc<dyn data_accelerator_api::DataAccelerator>>,
     /// Whether this query's detail row is written to `runtime.task_history`.
     /// Metrics are recorded either way; when `false` the tracker skips only the
     /// work that table consumes: the events and the captured-output preview.
@@ -145,17 +146,8 @@ impl QueryTracker {
         // tuning (the safe direction).
         if self.error_message.is_none() {
             let latency_ms = query_duration.as_secs_f64() * 1000.0;
-            let mut touched_cayenne = false;
-            for ds in self.datasets.iter() {
-                touched_cayenne |= cayenne::record_query_latency(ds.table(), latency_ms);
-            }
-            // QPH is system-wide: count each Cayenne-touching query exactly ONCE
-            // (a join over several datasets is one unit of throughput, not N), so
-            // record it globally outside the per-dataset loop. Skipped when the
-            // query touched no Cayenne table — those queries can't move QPH that a
-            // Cayenne controller could influence.
-            if touched_cayenne {
-                cayenne::record_global_query(latency_ms);
+            if let Some(engine) = &self.accelerator_engine {
+                engine.record_query(&mut self.datasets.iter(), latency_ms);
             }
         }
 
@@ -350,6 +342,7 @@ mod tests {
 
         let request_context = RequestContextBuilder::new(Protocol::Internal).build();
         let tracker = QueryTracker {
+            accelerator_engine: None,
             task_history_enabled: false,
             log_errors,
             captured_output_enabled: false,

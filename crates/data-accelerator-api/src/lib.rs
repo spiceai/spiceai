@@ -562,9 +562,40 @@ pub struct WriterRole {
     pub writer: tokio::sync::watch::Receiver<Option<Arc<str>>>,
 }
 
+/// Process-global engine limits computed by the runtime, including their startup diagnostics.
+pub struct EngineBudgets {
+    pub encode_budget: usize,
+    pub query_admission: Option<(Arc<tokio::sync::Semaphore>, usize)>,
+    pub memory_budget: u64,
+    pub pk_keyset_budget_bytes: u64,
+    pub mem_tier_budget_bytes: Option<u64>,
+    pub query_memory_pool: Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
+    pub query_memory_pool_bytes: u64,
+    pub compaction_memory_bytes: Option<u64>,
+    pub cayenne_configured: bool,
+}
+
+/// Result of waiting for the engine's maintenance passes to drain.
+pub struct DrainOutcome {
+    pub drained: bool,
+    pub remaining: usize,
+}
+
 /// A `DataAccelerator` knows how to read, write and create new tables.
 #[async_trait]
 pub trait DataAccelerator: Send + Sync {
+    fn configure(&self, runtime_params: &HashMap<String, String>);
+    fn install_budgets(&self, budgets: &EngineBudgets);
+    fn inline_buffer_defaults(&self) -> (u64, u64);
+    fn set_compaction_runtime(&self, handle: tokio::runtime::Handle, env: Option<Arc<RuntimeEnv>>);
+    fn mem_tier_pool_account_bytes(&self) -> Option<usize>;
+    fn update_mem_tier_total(&self, bytes: u64);
+    fn begin_shutdown(&self);
+    async fn drain(&self, timeout: std::time::Duration) -> DrainOutcome;
+    fn in_flight_tasks(&self) -> usize;
+    fn reset_shutdown(&self);
+    fn record_query(&self, tables: &mut dyn Iterator<Item = &TableReference>, latency_ms: f64);
+
     fn as_any(&self) -> &dyn Any;
 
     /// Binds engine-specific change capabilities to the composed write target.
