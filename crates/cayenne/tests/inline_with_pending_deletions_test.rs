@@ -292,7 +292,7 @@ test_on_data_store!(test_upsert_file_conflict_inlines_impl);
 
 async fn test_inlined_upsert_survives_restart_impl(fixture: TestFixture) -> TestResult<()> {
     let schema = utf8_pk_schema();
-    let (table, _ctx) = setup_table(
+    let (table, ctx) = setup_table(
         &fixture,
         "restart_tbl",
         Arc::clone(&schema),
@@ -328,7 +328,11 @@ async fn test_inlined_upsert_survives_restart_impl(fixture: TestFixture) -> Test
     let connection_string = fixture.connection_string();
 
     // ---- Restart ----
+    // A real restart stops this instance; in-process, its background
+    // maintenance would otherwise race the reopened catalog for the head.
+    table.drain_in_flight_maintenance().await?;
     drop(table);
+    drop(ctx);
 
     let catalog2 = common::fixture_catalog(connection_string.clone()).await?;
     catalog2.init().await?;
