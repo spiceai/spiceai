@@ -1072,10 +1072,12 @@ mod tests {
     fn nova_high_reasoning_omits_incompatible_inference_parameters() {
         // Regression test for #15665: Nova 2 Lite rejects these fields with high reasoning.
         let chat = converse("us.amazon.nova-2-lite-v1:0");
-        let mut req = CreateChatCompletionRequest::default();
-        req.model = "us.amazon.nova-2-lite-v1:0".to_string();
-        req.reasoning_effort = Some(async_openai::types::chat::ReasoningEffort::High);
-        req.stop = Some(StopConfiguration::String("done".to_string()));
+        let req = CreateChatCompletionRequest {
+            model: "us.amazon.nova-2-lite-v1:0".to_string(),
+            reasoning_effort: Some(async_openai::types::chat::ReasoningEffort::High),
+            stop: Some(StopConfiguration::String("done".to_string())),
+            ..Default::default()
+        };
 
         let reasoning = chat
             .reasoning_request(&req)
@@ -1093,12 +1095,14 @@ mod tests {
     #[test]
     fn nova_medium_reasoning_keeps_inference_parameters() {
         let chat = converse("us.amazon.nova-2-lite-v1:0");
-        let mut req = CreateChatCompletionRequest::default();
-        req.model = "us.amazon.nova-2-lite-v1:0".to_string();
-        req.reasoning_effort = Some(async_openai::types::chat::ReasoningEffort::Medium);
-        req.max_completion_tokens = Some(1024);
-        req.temperature = Some(0.5);
-        req.top_p = Some(0.9);
+        let req = CreateChatCompletionRequest {
+            model: "us.amazon.nova-2-lite-v1:0".to_string(),
+            reasoning_effort: Some(async_openai::types::chat::ReasoningEffort::Medium),
+            max_completion_tokens: Some(1024),
+            temperature: Some(0.5),
+            top_p: Some(0.9),
+            ..Default::default()
+        };
 
         let reasoning = chat
             .reasoning_request(&req)
@@ -1114,9 +1118,11 @@ mod tests {
 
     #[test]
     fn inference_cfg_rejects_max_tokens_that_exceed_bedrock_limit_type() {
-        let mut req = CreateChatCompletionRequest::default();
-        req.model = "us.amazon.nova-2-lite-v1:0".to_string();
-        req.max_completion_tokens = Some(2_147_483_648);
+        let req = CreateChatCompletionRequest {
+            model: "us.amazon.nova-2-lite-v1:0".to_string(),
+            max_completion_tokens: Some(2_147_483_648),
+            ..Default::default()
+        };
 
         let error = BedrockConverse::inference_cfg(&req, None)
             .expect_err("a token limit above the Bedrock integer range should be rejected");
