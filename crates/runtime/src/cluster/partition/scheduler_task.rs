@@ -198,8 +198,12 @@ impl PartitionAssignmentTask {
         // safe: the next periodic tick will retry.
         let app_snapshot = service.app.read().await.clone();
         if let Some(app) = app_snapshot
-            && let Some(not_ready) =
-                super::first_unready_accelerated_table(&app, self.df.as_ref()).await
+            && let Some(not_ready) = super::first_unready_accelerated_table(
+                &app,
+                self.df.as_ref(),
+                &self.df.runtime_status(),
+            )
+            .await
         {
             tracing::debug!(
                 table = %not_ready,

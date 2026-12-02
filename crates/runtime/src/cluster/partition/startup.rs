@@ -125,15 +125,27 @@ pub fn validate_partition_keys(app: &App) -> Result<()> {
 /// — e.g. `allocate_initial_partitions` and `PartitionAssignmentTask::
 /// run_assignment_cycle`. During the scheduler's own `load_datasets()`
 /// startup window the answer is `Some(table)`; the caller should defer.
+///
+/// A dataset whose load failed (status `Error`, for example a configuration
+/// the accelerator refuses) is not waited for: it registers nothing until it
+/// loads, and waiting would keep every other dataset's partitions unassigned.
+/// Each assignment cycle discovers its partitions once it has loaded.
 pub async fn first_unready_accelerated_table(
     app: &Arc<App>,
     df: &dyn QueryEngine,
+    status: &crate::status::RuntimeStatus,
 ) -> Option<TableReference> {
     // Collect without holding any external lock — the caller is expected to
     // pass an already-snapshotted `Arc<App>` so we don't hold an async
     // RwLock guard across the get_table awaits.
     let table_refs: Vec<TableReference> = accelerated_tables(app).into_keys().collect();
     for table_ref in table_refs {
+        if matches!(
+            status.get_dataset_status(&table_ref),
+            Some(crate::status::ComponentStatus::Error(_))
+        ) {
+            continue;
+        }
         if df.get_table(&table_ref).await.is_none() {
             return Some(table_ref);
         }

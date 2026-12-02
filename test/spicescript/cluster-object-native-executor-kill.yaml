@@ -154,11 +154,13 @@ steps:
     when: { refresh: changes }
 
   # Configuration refusal on the scheduler and executors, with a key-derived
-  # partition expression beside it. A rejected dataset must not stop the process.
+  # partition expression beside it. A rejected dataset must not stop the
+  # process, nor keep the scheduler from assigning the other dataset's
+  # partitions.
   - source-exec:
       src: |
-        CREATE TABLE append_refusal_source (id bigint PRIMARY KEY, region text NOT NULL);
-        INSERT INTO append_refusal_source VALUES (1, 'east'), (2, 'west');
+        CREATE TABLE append_refusal_source (id bigint PRIMARY KEY, region text NOT NULL, ts timestamptz NOT NULL);
+        INSERT INTO append_refusal_source VALUES (1, 'east', '2031-01-01 00:00Z'), (2, 'west', '2031-01-01 00:01Z');
     when: { refresh: append }
   - stop: {}
     when: { refresh: append }
@@ -180,6 +182,8 @@ steps:
             - from: postgres:public.append_refusal_source
               name: append_keyed
               params: ${sources.src.params}
+              time_column: ts
+              time_format: timestamptz
               acceleration:
                 enabled: true
                 engine: cayenne

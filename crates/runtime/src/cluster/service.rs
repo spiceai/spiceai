@@ -285,7 +285,12 @@ impl ClusterServiceImpl {
     async fn first_unready_accelerated_table(&self) -> Option<TableReference> {
         let app = self.app.read().await.clone();
         let app = app?;
-        super::partition::first_unready_accelerated_table(&app, self.datafusion.as_ref()).await
+        super::partition::first_unready_accelerated_table(
+            &app,
+            self.datafusion.as_ref(),
+            &self.datafusion.runtime_status(),
+        )
+        .await
     }
 
     /// Whether the app declares any accelerated, partitioned table. When it does
