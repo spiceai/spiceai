@@ -564,7 +564,8 @@ mod tests {
         assert_eq!(
             format!(
                 "{:#}",
-                report("b", &failed, Duration::from_secs(1), None, None).expect_err("nothing measured")
+                report("b", &failed, Duration::from_secs(1), None, None)
+                    .expect_err("nothing measured")
             ),
             "background 'b' had no successful iteration: all 3 failed with allowed errors, so it measured nothing"
         );
