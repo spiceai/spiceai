@@ -285,7 +285,10 @@ fn route_now(df: &DataFusion, datasets: &[TableReference]) -> Result<RouteNow> {
                 "this instance is taking its writing over".to_string(),
             ));
         }
-        let writer = shared.role.writer.borrow().clone();
+        let writer = shared.role.writer.borrow().clone().map(|id| WriterInstance {
+            endpoint: shared.role.endpoints.get(&id),
+            id,
+        });
         match writer {
             Some(writer) if &*writer.id != own => {
                 if writer.endpoint.is_none() {

@@ -42,6 +42,8 @@ const LEASE: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Deserialize)]
 struct Trace {
+    #[serde(default)]
+    kind: String,
     run: String,
     family: String,
     actions: Vec<String>,
@@ -211,24 +213,38 @@ impl Replay {
     /// Every running process that does not hold the lease reads it, so its
     /// lapse clock starts at this version.
     async fn observe(&mut self, writer: usize) -> TestResult {
-        // A process whose identity the lease names renews it on reading it
-        // (a restarted instance resumes its previous run's lease), which the
-        // model does at its next acquisition: it does not observe.
-        let holder = self.stored_lease().await?.holder_identity;
         for i in 0..self.processes.len() {
-            if i == writer
-                || self.processes[i].stopped
-                || self.processes[i].epoch != 0
-                || holder == format!("i{i}")
-            {
-                continue;
+            if i != writer {
+                self.observe_one(i).await?;
             }
-            let role = self.acquire(i).await?;
-            require(matches!(role, Role::Standby { .. }), || {
-                format!("instance {i} observing the lease got {role:?}")
-            })?;
         }
         Ok(())
+    }
+
+    /// Process `i`, when running without the lease, reads it, so its lapse
+    /// clock starts at this version.
+    ///
+    /// A read is an acquisition, which takes over a lease the process has
+    /// already watched lapse; the model does that only at its `Acquire`. So a
+    /// step that writes no lease (a restart) observes only the process it
+    /// started, whose watch begins at its first read.
+    async fn observe_one(&mut self, i: usize) -> TestResult {
+        // A process whose identity the lease names renews it on reading it
+        // (a restarted instance resumes its previous run's lease), and the
+        // instance a handoff names takes it over on its first read; the model
+        // does both at the instance's next acquisition, so neither observes.
+        let holder = self.stored_lease().await?.holder_identity;
+        if self.processes[i].stopped
+            || self.processes[i].epoch != 0
+            || holder == format!("i{i}")
+            || self.handed_to == Some(i)
+        {
+            return Ok(());
+        }
+        let role = self.acquire(i).await?;
+        require(matches!(role, Role::Standby { .. }), || {
+            format!("instance {i} observing the lease got {role:?}")
+        })
     }
 
     async fn stored_lease(&self) -> TestResult<LeaseRecord> {
@@ -536,7 +552,7 @@ impl Replay {
             }
             StandbyStepKind::Restart { instance: i } => {
                 self.start(i);
-                self.observe(usize::MAX).await?;
+                self.observe_one(i).await?;
             }
         }
         // What a fresh reader sees: exactly the accepted commits, which are
@@ -625,6 +641,59 @@ async fn standby_traces_replay_through_the_lease_and_head_log() {
     );
 }
 
+/// The walk files add takeover and commit sequences beyond the witnesses:
+/// every walk takes steps, most run long, and across each run's walks the
+/// model accepts at least one head takeover and one commit. A walk that
+/// stopped on a disabled pick would pass the replay while exercising nothing.
+#[test]
+fn standby_walks_carry_takeover_and_commit_sequences() {
+    for (file, text) in [
+        (
+            "standby-retake-walk.jsonl",
+            include_str!("traces/standby-retake-walk.jsonl"),
+        ),
+        (
+            "standby-handoff-walk.jsonl",
+            include_str!("traces/standby-handoff-walk.jsonl"),
+        ),
+    ] {
+        let mut runs = std::collections::BTreeMap::<String, (usize, usize, usize, usize)>::new();
+        let mut lengths = Vec::new();
+        for trace in traces(text) {
+            assert_eq!(trace.kind, "walk", "{file}: a non-walk line");
+            let steps = cayenne_metastore_model::standby_steps(&trace.run, &trace.actions)
+                .unwrap_or_else(|| panic!("{file}: {:?} does not step the model", trace.actions));
+            let (walks, long, takeovers, commits) = runs.entry(trace.run.clone()).or_default();
+            *walks += 1;
+            if trace.actions.len() >= MEANINGFUL_WALK {
+                *long += 1;
+            }
+            for step in &steps {
+                match step.kind {
+                    StandbyStepKind::Takeover { accepted: true, .. } => *takeovers += 1,
+                    StandbyStepKind::Commit {
+                        outcome: StandbyCommitOutcome::Accepted,
+                        ..
+                    } => *commits += 1,
+                    _ => {}
+                }
+            }
+            lengths.push(trace.actions.len());
+        }
+        assert!(!runs.is_empty(), "{file}: no walks");
+        for (run, (walks, long, takeovers, commits)) in &runs {
+            assert!(
+                *walks >= 20 && long * 4 >= walks * 3 && *takeovers > 0 && *commits > 0,
+                "{file} {run}: {walks} walks, {long} of at least {MEANINGFUL_WALK} actions, {takeovers} accepted takeovers, {commits} accepted commits; walk lengths {lengths:?}"
+            );
+        }
+        println!("WALKS {file}: {runs:?}; lengths {lengths:?}");
+    }
+}
+
+/// Actions a walk needs to count toward the walk-coverage guard.
+const MEANINGFUL_WALK: usize = 10;
+
 #[tokio::test(start_paused = true)]
 async fn two_generations_drift_and_one_generation_does_not() {
     let traces = traces(include_str!("traces/standby-split-generations.jsonl"));
@@ -643,6 +712,7 @@ async fn two_generations_drift_and_one_generation_does_not() {
         // implementation's rule each retake advances the lease first.
         let safe_run = trace.run.replace("-split-generations", "");
         let safe = Trace {
+            kind: trace.kind.clone(),
             run: safe_run,
             family: trace.family.clone(),
             actions: trace.actions.clone(),

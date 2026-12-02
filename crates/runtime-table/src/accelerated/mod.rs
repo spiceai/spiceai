@@ -229,15 +229,6 @@ pub enum Error {
     FailedToWriteData { source: DataFusionError },
 
     #[snafu(display(
-        "Failed to apply retention_sql to accelerated dataset {dataset_name} after refresh data was written: {}. The accelerated dataset may contain rows that should have been retained away.",
-        format_datafusion_error(source)
-    ))]
-    FailedToApplyRetentionSql {
-        dataset_name: String,
-        source: DataFusionError,
-    },
-
-    #[snafu(display(
         "The accelerated table does not support delete operations. Use a different acceleration engine which supports delete operations. For details, visit: https://spiceai.org/docs/components/data-accelerators"
     ))]
     AcceleratedTableDoesntSupportDelete {},
@@ -814,6 +805,24 @@ impl Builder {
         self
     }
 
+    /// Whether the cluster's executors load and refresh this table rather than
+    /// this instance: on a cluster scheduler, which starts no refresh for it.
+    #[must_use]
+    pub fn loaded_by_executors(&self) -> bool {
+        matches!(self.cluster_role, Some(ClusterRole::Scheduler))
+    }
+
+    /// Record that this table's acceleration is not shared with other
+    /// instances through one location, so this instance alone writes it.
+    /// Records nothing when the executors load it ([`Self::loaded_by_executors`]):
+    /// this instance then writes nothing, and its writer stays unknown.
+    pub fn record_not_shared(&self) {
+        if !self.loaded_by_executors() {
+            self.runtime_status
+                .set_dataset_not_shared(&self.dataset_name);
+        }
+    }
+
     /// The acceleration is shared with other instances through one location,
     /// and this instance is its writer or a replica (see
     /// `DataAccelerator::writer_role`).
@@ -1193,6 +1202,7 @@ impl Builder {
     /// a time column, or a refresh SQL that does not plan against the schema.
     pub async fn build(self) -> AcceleratedTableBuilderResult<AcceleratedTable> {
         let replica = self.is_replica();
+        let loaded_by_executors = self.loaded_by_executors();
         if self.refresh.mode != RefreshMode::Changes && self.changes_stream.is_some() {
             return ExpectedChangesModeForChangesStreamSnafu.fail();
         }
@@ -1349,7 +1359,6 @@ impl Builder {
             WriteMode::WriteThrough
         };
         let refresh_mode = self.refresh.mode;
-        let write_retention_sql_delete_expr = self.refresh.write_retention_sql_delete_expr.clone();
         let change_sink = if matches!(
             refresh_mode,
             RefreshMode::Changes | RefreshMode::Append | RefreshMode::Caching
@@ -1530,9 +1539,7 @@ impl Builder {
             None
         };
 
-        let (refresh_handle, refresh_trigger) = if replica
-            || matches!(self.cluster_role, Some(ClusterRole::Scheduler))
-        {
+        let (refresh_handle, refresh_trigger) = if replica || loaded_by_executors {
             // A replica starts no refresh: the instance that writes the
             // acceleration refreshes it, and the replica is ready once that
             // instance has loaded it (see `wait_for_writer_load`).
@@ -1645,7 +1652,7 @@ impl Builder {
                     Some(keep) => Some(keep),
                     None => fallback_retention::FallbackRetentionKeep::from_configured(
                         self.retention.as_ref(),
-                        write_retention_sql_delete_expr,
+                        None,
                     )
                     .ok()
                     .flatten(),
@@ -3471,11 +3478,12 @@ const RETENTION_DOCS_URL: &str = "https://spiceai.org/docs/components/data-accel
 /// reached through a different missing setting, so [`Self::message`] states that impact
 /// once and each variant supplies its own cause and fix.
 ///
-/// The impact stops at "nothing deletes on a schedule" deliberately. Two callers install
-/// something that still evicts: `create_accelerated_table` copies `retention_sql` into
-/// `refresh.write_retention_sql_delete_expr` for Arrow engines *before* building this, so
+/// The impact stops at "nothing deletes on a schedule" deliberately. Something else may
+/// still evict: Cayenne applies `retention_sql` from its post-write maintenance, shortly
+/// after each commit, so its
 /// refreshes go on deleting matching rows while `Unscheduled` or `TimeColumnUnset` refuses;
-/// and caching mode derives a policy after it (see [`RetentionBuilder::build_unreported`]).
+/// and caching mode derives a policy after this builder (see
+/// [`RetentionBuilder::build_unreported`]).
 /// A claim about the table being unbounded is therefore not this builder's to make.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RetentionRefusal {
@@ -3687,6 +3695,52 @@ mod tests {
         assert!(
             completion.closed_without_a_refresh(),
             "the scheduler closes the signal without recording a refresh"
+        );
+    }
+
+    /// A cluster scheduler starts no refresh for an accelerated table, so it
+    /// does not write it: an acceleration not shared through a location
+    /// records no writer there, while off the scheduler this instance is the
+    /// writer.
+    #[test]
+    fn a_scheduler_records_no_writer_for_an_unshared_acceleration() {
+        let writer_on = |cluster_role: Option<ClusterRole>| {
+            let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+            let table = || {
+                Arc::new(
+                    data_components::arrow::write::MemTable::try_new(
+                        Arc::clone(&schema),
+                        vec![vec![]],
+                    )
+                    .expect("table builds"),
+                )
+            };
+            let runtime_status = status::RuntimeStatus::new();
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .expect("runtime builds");
+            let mut builder = Builder::new(
+                Arc::clone(&runtime_status),
+                TableReference::bare("test"),
+                Arc::new(FederatedTable::new_unchecked(table())),
+                "mem_table".to_string(),
+                table() as Arc<dyn TableProvider>,
+                refresh::Refresh::new(RefreshMode::Full),
+                runtime.handle().clone(),
+            );
+            builder.cluster_role(cluster_role);
+            builder.record_not_shared();
+            runtime_status.dataset_writer(&TableReference::bare("test"))
+        };
+        assert_eq!(
+            writer_on(Some(ClusterRole::Scheduler)),
+            status::WriterKnown::Unknown,
+            "a scheduler, which starts no refresh, must not report itself as the writer"
+        );
+        assert_eq!(writer_on(None), status::WriterKnown::NotShared);
+        assert_eq!(
+            writer_on(Some(ClusterRole::Executor)),
+            status::WriterKnown::NotShared
         );
     }
 

@@ -331,6 +331,16 @@ records are exactly the accepted commits, the source changes 1..=n each once.
 A process that started after the lease was last written must watch it for a
 whole lease before taking it over, which the model does not distinguish; the
 replay then advances the clock by one lease and counts the wait.
+After each lease write every other running instance without the lease reads
+it, so its lapse clock starts there; a restart writes no lease, so only the
+restarted process reads it. A read is an acquisition, so an instance that would
+take the lease over on it (its own previous run's, or the handoff target) does
+not observe: the model takes it over at that instance's next `Acquire`.
+
+The driver's walks pick among the transitions the model accepts, so each runs
+its 40 steps unless none is enabled. `standby_walks_carry_takeover_and_commit_sequences`
+requires each walk run to hold at least 20 walks, three quarters of them of 10
+or more actions, and at least one accepted takeover and one accepted commit.
 
 For the control's counterexample the replay runs the implementation's rule
 (the invariant holds) and then a takeover at the head's next generation with

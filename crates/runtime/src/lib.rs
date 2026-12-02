@@ -2504,18 +2504,18 @@ impl Runtime {
         // finish draining or anything else stops: they resume ingesting at
         // their next renewal instead of after a lease lapses.
         let drain_then_hand_over = async {
-            let unfinished = data_components::cdc::drain_shutdown(shutdown_timeout).await;
-            if tokio::time::timeout(
+            let (unfinished, hand_over_gave_up_after) = drain_then_hand_over(
+                start_time,
                 shutdown_timeout,
+                data_components::cdc::drain_shutdown(shutdown_timeout),
                 self.df
                     .accelerator_engine_registry()
                     .release_writer_leases(),
             )
-            .await
-            .is_err()
-            {
+            .await;
+            if let Some(allowed) = hand_over_gave_up_after {
                 tracing::warn!(
-                    "Shutdown waited {shutdown_timeout:?} to hand writing of shared accelerations to other instances and gave up; they take those datasets over once their writer leases lapse"
+                    "Shutdown gave up handing writing of shared accelerations to other instances after {allowed:?}, what remained of its {shutdown_timeout:?} wait once change-data-capture sources had recorded their progress; the other instances take those datasets over only once their writer leases lapse"
                 );
             }
             unfinished
@@ -2695,5 +2695,79 @@ pub(crate) fn log_refused_components(app: &App, previous: Option<&App>) {
             continue;
         }
         tracing::error!("{}", refused.message());
+    }
+}
+
+/// Waits for change-data-capture sources to record how far their accelerations
+/// were advanced (`drain`), then hands writing of shared accelerations to other
+/// instances (`hand_over`), giving the hand-over only what remains of
+/// `shutdown_timeout` since `start`. Returns the number of sources that did not
+/// finish, and how long the hand-over was allowed if it did not finish in it.
+async fn drain_then_hand_over(
+    start: Instant,
+    shutdown_timeout: Duration,
+    drain: impl Future<Output = usize>,
+    hand_over: impl Future<Output = ()>,
+) -> (usize, Option<Duration>) {
+    let unfinished = drain.await;
+    let allowed = shutdown_timeout.saturating_sub(start.elapsed());
+    let gave_up = tokio::time::timeout(allowed, hand_over).await.is_err();
+    (unfinished, gave_up.then_some(allowed))
+}
+
+#[cfg(test)]
+mod shutdown_budget_tests {
+    use super::drain_then_hand_over;
+    use std::time::Duration;
+    use tokio::time::Instant;
+
+    const TIMEOUT: Duration = Duration::from_secs(30);
+
+    /// Waits `drain_for`, then runs a hand-over that never finishes, and
+    /// returns the hand-over's reported allowance and the phase's total time.
+    async fn run(drain_for: Duration) -> (Option<Duration>, Duration) {
+        let start = Instant::now();
+        let drain = async {
+            tokio::time::sleep(drain_for).await;
+            0
+        };
+        let (unfinished, allowed) =
+            drain_then_hand_over(start, TIMEOUT, drain, std::future::pending()).await;
+        assert_eq!(unfinished, 0);
+        (allowed, start.elapsed())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_hand_over_gets_what_the_drain_left() {
+        let (allowed, total) = run(Duration::from_secs(10)).await;
+        assert_eq!(allowed, Some(Duration::from_secs(20)));
+        assert_eq!(total, TIMEOUT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_drain_that_spends_the_budget_leaves_the_hand_over_none() {
+        let (allowed, total) = run(TIMEOUT).await;
+        assert_eq!(allowed, Some(Duration::ZERO));
+        assert_eq!(total, TIMEOUT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_drain_over_budget_leaves_the_hand_over_none() {
+        let (allowed, total) = run(TIMEOUT + Duration::from_secs(5)).await;
+        assert_eq!(allowed, Some(Duration::ZERO));
+        assert_eq!(total, TIMEOUT + Duration::from_secs(5));
+    }
+
+    /// A hand-over that finishes at once still runs when the drain spent the
+    /// whole budget, and reports no give-up.
+    #[tokio::test(start_paused = true)]
+    async fn a_ready_hand_over_finishes_after_a_spent_budget() {
+        let start = Instant::now();
+        let drain = async {
+            tokio::time::sleep(TIMEOUT).await;
+            0
+        };
+        let (_, allowed) = drain_then_hand_over(start, TIMEOUT, drain, async {}).await;
+        assert_eq!(allowed, None);
     }
 }

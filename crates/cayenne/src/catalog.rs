@@ -35,6 +35,14 @@ use std::sync::Arc;
 #[expect(missing_docs)]
 #[derive(Debug, Snafu)]
 pub enum CatalogError {
+    /// The state location did not answer a read: a transport failure or a
+    /// server error, as opposed to an answer that cannot be applied.
+    #[snafu(display("{message}"))]
+    LocationUnreachable {
+        /// What the store reported.
+        message: String,
+    },
+
     /// Database error
     #[snafu(display("Database error: {message}"))]
     Database {
@@ -343,9 +351,10 @@ pub struct SnapshotSequenceCommit {
 /// the metastore log that decides it, so the table sees a change of writer at
 /// once. See [`MetadataCatalog::data_write_gate`].
 ///
-/// Under a writer lease the gate also closes by itself at the lease's
-/// deadline ([`Self::hold_until`]): an instance that cannot renew its lease
-/// sends no data write once another instance could judge the lease lapsed and
+/// Under a writer lease the gate closes a twelfth of the lease early on a
+/// clock that counts through host suspend ([`Self::hold_until_boot_ns`]): an
+/// instance that cannot renew its lease sends no data write once another
+/// instance could judge the lease lapsed and
 /// take over, even if it never learns it was replaced.
 ///
 /// Each time the instance becomes the writer again the gate's generation
@@ -367,8 +376,9 @@ struct GateState {
     /// writer: allowing them again keeps the generation.
     suspended: std::sync::atomic::AtomicBool,
     generation: std::sync::atomic::AtomicU64,
-    /// Writes are refused from this instant on, as nanoseconds since
-    /// [`gate_clock_epoch`]; `u64::MAX` for no deadline.
+    /// Writes are refused from this boot-clock deadline on, a twelfth of the
+    /// lease early; the clock counts through host suspend on Linux and macOS.
+    /// `u64::MAX` means no deadline.
     valid_until_ns: std::sync::atomic::AtomicU64,
     /// Whether writes are allowed, for whoever waits for a change of writer.
     changes: tokio::sync::watch::Sender<bool>,
@@ -421,7 +431,7 @@ impl DataWriteGate {
         self.state.changes.subscribe()
     }
 
-    /// Whether a write may be sent now.
+    /// Whether a write may be sent now. Fails closed if the boot clock cannot be read.
     #[must_use]
     pub fn allows(&self) -> bool {
         // The generation is read after `allowed`, which `set` publishes after
@@ -438,74 +448,64 @@ impl DataWriteGate {
                         .generation
                         .load(std::sync::atomic::Ordering::Acquire)
             })
-            && gate_clock_ns(std::time::Instant::now())
-                < self
+            && crate::boot_clock::now_ns().is_some_and(|now| {
+                now < self
                     .state
                     .valid_until_ns
                     .load(std::sync::atomic::Ordering::Acquire)
+            })
     }
 
-    /// Refuse writes from `deadline` on, until a later call moves it: the
-    /// instant a writer lease could lapse unless renewed.
-    pub fn hold_until(&self, deadline: std::time::Instant) {
-        self.state.valid_until_ns.store(
-            gate_clock_ns(deadline),
-            std::sync::atomic::Ordering::Release,
-        );
+    /// Refuse writes from `deadline` on, in [`crate::boot_clock::now_ns`]
+    /// nanoseconds, until a later call moves it. A writer lease closes the gate
+    /// a twelfth early to cover clock rate differences, counting host suspend.
+    /// `u64::MAX` means no deadline.
+    pub fn hold_until_boot_ns(&self, deadline: u64) {
+        self.state
+            .valid_until_ns
+            .store(deadline, std::sync::atomic::Ordering::Release);
     }
 
     /// Allow or refuse writes from now on. Allowing them again after a refusal
     /// starts a new generation, unless the refusal was a [`Self::suspend`].
     pub fn set(&self, allows: bool) {
         use std::sync::atomic::Ordering;
-        if allows {
-            let suspended = self.state.suspended.swap(false, Ordering::AcqRel);
-            if !self.state.allowed.load(Ordering::Acquire) && !suspended {
-                self.state.generation.fetch_add(1, Ordering::AcqRel);
+        // Every transition runs under the watch's lock, so a suspension that
+        // read the gate open cannot land after a close and turn it resumable.
+        self.state.changes.send_if_modified(|published| {
+            if allows {
+                let suspended = self.state.suspended.swap(false, Ordering::AcqRel);
+                if !self.state.allowed.load(Ordering::Acquire) && !suspended {
+                    self.state.generation.fetch_add(1, Ordering::AcqRel);
+                }
+                self.state.allowed.store(true, Ordering::Release);
+            } else {
+                self.state.suspended.store(false, Ordering::Release);
+                self.state.allowed.store(false, Ordering::Release);
             }
-            self.state.allowed.store(true, Ordering::Release);
-            self.state
-                .changes
-                .send_if_modified(|allowed| !std::mem::replace(allowed, true));
-        } else {
-            self.state.suspended.store(false, Ordering::Release);
-            self.state.allowed.store(false, Ordering::Release);
-            self.state
-                .changes
-                .send_if_modified(|allowed| std::mem::replace(allowed, false));
-        }
+            std::mem::replace(published, allows) != allows
+        });
     }
 
     /// Refuse writes until [`Self::set`] allows them again, without ending
     /// the current writer's generation: for a writer whose lease could have
     /// lapsed but that may yet renew it, which proves no other instance wrote
     /// meanwhile, so the tables it opened may write on. A refusal that ends
-    /// the writer's generation ([`Self::set`]`(false)`) overrides it.
+    /// the writer's generation ([`Self::set`]`(false)`) overrides it, in
+    /// whichever order the two run.
     pub fn suspend(&self) {
         use std::sync::atomic::Ordering;
-        if !self.state.allowed.load(Ordering::Acquire) {
-            return;
-        }
-        self.state.suspended.store(true, Ordering::Release);
-        self.state.allowed.store(false, Ordering::Release);
-        self.state
-            .changes
-            .send_if_modified(|allowed| std::mem::replace(allowed, false));
+        self.state.changes.send_if_modified(|published| {
+            if !self.state.allowed.load(Ordering::Acquire) {
+                return false;
+            }
+            #[cfg(test)]
+            gate_tests::run_suspend_hook();
+            self.state.suspended.store(true, Ordering::Release);
+            self.state.allowed.store(false, Ordering::Release);
+            std::mem::replace(published, false)
+        });
     }
-}
-
-/// Process-local origin of [`GateState::valid_until_ns`].
-fn gate_clock_epoch() -> std::time::Instant {
-    static EPOCH: std::sync::LazyLock<std::time::Instant> =
-        std::sync::LazyLock::new(std::time::Instant::now);
-    *EPOCH
-}
-
-/// `at` as nanoseconds since [`gate_clock_epoch`]; an instant before the epoch
-/// counts as the epoch.
-fn gate_clock_ns(at: std::time::Instant) -> u64 {
-    u64::try_from(at.saturating_duration_since(gate_clock_epoch()).as_nanos())
-        .unwrap_or(u64::MAX - 1)
 }
 
 /// The durable effects of one mem-tier seal or checkpoint.
@@ -833,6 +833,18 @@ pub async fn commit_at_acknowledgement_for(
     catalog.commit_pending_for(table_id).await
 }
 
+/// What [`MetadataCatalog::follow_commits`] found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FollowedCommits {
+    /// The revision of the committed state, which changes whenever it does.
+    pub revision: u64,
+    /// When the writer prepared the oldest commit after the caller's
+    /// `served_revision`, as Unix milliseconds on the writer's clock; `None`
+    /// when the caller serves every commit read (or this instance alone
+    /// writes the metastore).
+    pub oldest_unserved_ms: Option<u64>,
+}
+
 /// Trait for metadata catalog operations.
 ///
 /// This trait provides the core operations needed to manage a Cayenne catalog,
@@ -904,7 +916,16 @@ pub trait MetadataCatalog: Send + Sync {
     ///
     /// No default: a wrapper must forward it, or its replica never sees new
     /// commits.
-    async fn follow_commits(&self, table_id: &str) -> CatalogResult<u64>;
+    ///
+    /// # Errors
+    ///
+    /// [`CatalogError::LocationUnreachable`] when the location did not answer
+    /// the read; any other error when what it answered cannot be applied.
+    async fn follow_commits(
+        &self,
+        table_id: &str,
+        served_revision: u64,
+    ) -> CatalogResult<FollowedCommits>;
 
     /// Whether this instance may write `table_id`'s data to its location: open
     /// while it writes the table, closed while another instance does. Every
@@ -2031,5 +2052,94 @@ mod after_commit_tests {
             ),
             "(committed, not committed): nothing is published before the record commits"
         );
+    }
+}
+
+#[cfg(test)]
+mod gate_tests {
+    use super::DataWriteGate;
+    use std::cell::RefCell;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    thread_local! {
+        /// Runs once inside [`DataWriteGate::suspend`], after it has seen the
+        /// gate allow writes, to force an interleaving with another transition.
+        static SUSPEND_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    }
+
+    pub(super) fn run_suspend_hook() {
+        if let Some(hook) = SUSPEND_HOOK.with(|hook| hook.borrow_mut().take()) {
+            hook();
+        }
+    }
+
+    /// A terminal close that lands while a suspension is in flight still ends
+    /// the writer's generation: once the instance writes again, a table bound
+    /// before the close refuses writes, whatever order the two ran in.
+    #[test]
+    fn a_close_racing_a_suspension_still_ends_the_generation() {
+        let gate = DataWriteGate::open();
+        let old_table = gate.for_table();
+        assert!(old_table.allows(), "the table writes before the close");
+
+        let closer = gate.clone();
+        let (closed_tx, closed_rx) = mpsc::channel();
+        let (start_tx, start_rx) = mpsc::channel::<()>();
+        let close = std::thread::spawn(move || {
+            start_rx.recv().expect("the suspension reaches its hook");
+            closer.set(false);
+            // The hook stops listening once it times out.
+            let _ = closed_tx.send(());
+        });
+        SUSPEND_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                start_tx.send(()).expect("the closer waits for the hook");
+                // A gate that serializes its transitions holds the close back
+                // until the suspension is done, so this wait times out; one
+                // that does not lets the close land between the suspension's
+                // read and its store.
+                let _ = closed_rx.recv_timeout(Duration::from_millis(500));
+            }));
+        });
+        gate.suspend();
+        close.join().expect("the close finishes");
+
+        gate.set(true);
+        assert!(gate.allows(), "the instance writes again");
+        assert!(
+            !old_table.allows(),
+            "a table bound before the terminal close must not write again"
+        );
+        assert!(
+            gate.for_table().allows(),
+            "a table opened after the instance writes again may write"
+        );
+    }
+
+    /// A suspension keeps the generation: a renewal that lands resumes the
+    /// tables opened before it.
+    #[test]
+    fn a_suspension_keeps_the_generation() {
+        let gate = DataWriteGate::open();
+        let table = gate.for_table();
+        gate.suspend();
+        assert!(!table.allows(), "a suspended gate refuses writes");
+        assert!(!*gate.watch().borrow(), "a suspension is published");
+        gate.set(true);
+        assert!(table.allows(), "the table writes on after the renewal");
+        assert!(*gate.watch().borrow(), "the resumption is published");
+    }
+
+    /// A suspension of a closed gate is no-op: it does not turn the close into
+    /// a resumable suspension.
+    #[test]
+    fn a_suspension_after_a_close_does_not_resume_the_generation() {
+        let gate = DataWriteGate::open();
+        let table = gate.for_table();
+        gate.set(false);
+        gate.suspend();
+        gate.set(true);
+        assert!(!table.allows(), "the close ended the generation");
     }
 }

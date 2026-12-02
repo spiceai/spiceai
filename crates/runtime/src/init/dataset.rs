@@ -1365,6 +1365,21 @@ impl Runtime {
         None
     }
 
+    /// Whether registration may meet a schema that differs from the
+    /// acceleration's, so recreate policies reach `handle_schema_difference`,
+    /// which evolves in place, refuses to remove a copy in the shared state
+    /// location, or recreates an instance-local table. Deferring instead would
+    /// keep a shared dataset loaded rather than report its schema-change refusal.
+    fn allows_schema_mismatch(ds: &Dataset, connector: &dyn DataConnector) -> bool {
+        ds.acceleration.as_ref().is_some_and(|a| {
+            crate::schema_evolution::recreates_on_schema_mismatch(
+                a,
+                ds.on_schema_change,
+                connector.resolve_refresh_mode(a.refresh_mode),
+            )
+        })
+    }
+
     /// Resolves `ds`'s source provider, or registers `ds` against its existing
     /// acceleration instead: at once for a dataset
     /// [served from its acceleration](Self::serves_existing_acceleration), or when the
@@ -1671,19 +1686,7 @@ impl Runtime {
             return Err(refuse_permanently(&ds, &self.status, &spaced_tracer, &err));
         }
 
-        // Bypass the deferred-mismatch gate when the dataset recreates on a schema change, so
-        // create_accelerated_table drops + recreates the table with the new schema instead of
-        // deferring. `recreates_on_schema_mismatch` is the single source of truth for the exact
-        // conditions (`file_update` with refreshes enabled, or `on_schema_change:
-        // drop_and_recreate` + `refresh_mode: full` on a recreate-capable engine); sharing it
-        // keeps this gate and the recreate decision in create_accelerated_table aligned.
-        let allow_schema_mismatch = ds.acceleration.as_ref().is_some_and(|a| {
-            crate::schema_evolution::recreates_on_schema_mismatch(
-                a,
-                ds.on_schema_change,
-                data_connector.resolve_refresh_mode(a.refresh_mode),
-            )
-        });
+        let allow_schema_mismatch = Self::allows_schema_mismatch(&ds, &*data_connector);
 
         // Test dataset connectivity by attempting to get a read provider.
         // Acquire the load semaphore (if provided) to limit concurrent source queries.
@@ -2052,7 +2055,7 @@ impl Runtime {
                         )
                         .await
                     {
-                        Ok(()) => {
+                        Ok(loaded) => {
                             // Mark again now the swap has happened. The mark above
                             // stops results read before the reload from being served,
                             // but a query that started after it and read the
@@ -2062,8 +2065,12 @@ impl Runtime {
                             // holds the previous table, so the plans are cleared again too.
                             self.df.clear_cached_plans().await;
                             self.invalidate_cached_results_for(&ds.name).await;
-                            self.status
-                                .update_dataset(&ds.name, status::ComponentStatus::Ready);
+                            // A replacement that has not loaded yet publishes
+                            // `Ready` itself once it has, as on initial load.
+                            if loaded {
+                                self.status
+                                    .update_dataset(&ds.name, status::ComponentStatus::Ready);
+                            }
                             return None;
                         }
                         // The reason is the only thing that distinguishes a swap
@@ -2263,34 +2270,23 @@ impl Runtime {
         connector: Arc<dyn DataConnector>,
         bootstrap: AcceleratorBootstrap,
         cause: ReloadCause,
-    ) -> Result<()> {
-        let read_table = connector
-            .read_provider(&RuntimeConnectorContext::for_dataset(&ds), &ds)
-            .await
-            .map_err(|_| {
-                UnableToLoadDatasetConnectorSnafu {
-                    dataset: ds.name.clone(),
-                }
-                .build()
-            })?;
-        // Same recreate-bypass as the initial-load gate. Previously this honored only
-        // `file_update`, so a reloaded `on_schema_change: drop_and_recreate` dataset would not
-        // recreate on an incompatible source change; the shared helper fixes that.
-        let allow_schema_mismatch = ds.acceleration.as_ref().is_some_and(|a| {
-            crate::schema_evolution::recreates_on_schema_mismatch(
-                a,
-                ds.on_schema_change,
-                connector.resolve_refresh_mode(a.refresh_mode),
+    ) -> Result<bool> {
+        // The source is resolved exactly as on initial load, so the replacement is
+        // the definition the acceleration was built with (a change of writer opens
+        // the copy another instance built), and a source that cannot be read
+        // leaves the replacement serving that copy.
+        let resolved_refresh_mode =
+            connector.resolve_refresh_mode(ds.acceleration.as_ref().and_then(|a| a.refresh_mode));
+        let allow_schema_mismatch = Self::allows_schema_mismatch(&ds, &*connector);
+        let (ds, federated_table) = self
+            .federated_table_or_existing_acceleration(
+                ds,
+                &connector,
+                resolved_refresh_mode,
+                allow_schema_mismatch,
+                false,
             )
-        });
-        let federated_table = FederatedTable::new(
-            Arc::new(ds.spec.clone()),
-            read_table,
-            ConnectorRefreshSource::new_arc(Arc::clone(&connector), Arc::clone(&ds)),
-            self.status.shutdown_token(),
-            allow_schema_mismatch,
-        )
-        .await;
+            .await?;
 
         // Remove the schedule if the dataset has one, to prevent scheduling while the dataset is being updated.
         Arc::clone(&self)
@@ -2320,6 +2316,21 @@ impl Runtime {
             })?;
 
         let refresher = accelerated_table.table().refresher();
+
+        if cause == ReloadCause::WriterChanged {
+            // A change of writer reopens the committed state the registered
+            // table serves, so a replacement of a loaded acceleration is loaded
+            // too and answers queries at once, rather than refusing them until
+            // it resumes. One that has not loaded is not ready until its own
+            // load completes, which publishes `Ready`: the flag is set before
+            // that status, so reading it after this status cannot lose it.
+            if self.registered_acceleration_loaded(&ds.name).await {
+                refresher.set_initial_load_completed(true);
+            } else {
+                self.status
+                    .update_dataset(&ds.name, status::ComponentStatus::Refreshing);
+            }
+        }
 
         // Wait for the accelerated table to be ready. A change of writer opens
         // the committed state the location already holds, so its replacement
@@ -2357,7 +2368,25 @@ impl Runtime {
         .initialize()
         .await?;
 
-        Ok(())
+        // A configuration reload has waited for its initial load above.
+        Ok(cause == ReloadCause::Configuration || refresher.initial_load_completed())
+    }
+
+    /// Whether the acceleration registered for `dataset` has completed its
+    /// initial load, so its scans are answered rather than refused.
+    async fn registered_acceleration_loaded(&self, dataset: &TableReference) -> bool {
+        let Ok(table) = self
+            .df
+            .get_accelerated_table_provider(&dataset.to_string())
+            .await
+        else {
+            return false;
+        };
+        spice_table::find_layer::<runtime_table::accelerated::AcceleratedTable>(
+            table.as_ref(),
+            spice_table::LayerWalk::Read,
+        )
+        .is_some_and(|accelerated| accelerated.refresher().initial_load_completed())
     }
 
     /// Resolve a deferral schema for `ds` without contacting the
@@ -6333,6 +6362,13 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
 
     #[async_trait::async_trait]
     impl data_accelerator_api::DataAccelerator for RecordingAccelerator {
+        async fn stored_data_is_shared(
+            &self,
+            _source: &dyn data_accelerator_api::AccelerationSource,
+        ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+            Ok(false)
+        }
+
         async fn writer_role(
             &self,
             _source: &dyn data_accelerator_api::AccelerationSource,

@@ -70,12 +70,67 @@ impl Domain {
         let was_writer = matches!(inner.head, Head::Writer(_)) && inner.stop.is_none();
         self.data_writes.set(false);
         inner.become_writer(Some(generation)).await?;
+        self.name_unit_writer();
         Ok(!was_writer)
+    }
+
+    /// Report `writer` as the instance that writes the log, by the identity
+    /// its lease names; `None` while it is not known.
+    pub(super) fn name_writer(&self, writer: Option<Arc<str>>) {
+        self.writer.send_if_modified(|current| {
+            let changed = *current != writer;
+            *current = writer;
+            changed
+        });
+    }
+
+    /// Name this instance for a unit renewal or takeover only while the unit
+    /// is accepted here. The check shares the watch value's lock with decline's
+    /// removal of this identity, so a renewal cannot restore it after decline.
+    pub(super) fn name_unit_writer(&self) {
+        let Some(unit) = &self.unit else {
+            return;
+        };
+        self.writer.send_if_modified(|current| {
+            if unit.declined() {
+                return false;
+            }
+            let own = Some(Arc::from(unit.identity()));
+            let changed = *current != own;
+            *current = own;
+            changed
+        });
+    }
+
+    /// Stop naming this instance as the writer of the log: it no longer
+    /// writes it, and while its unit is declined no renewal reads the lease
+    /// to name the instance that does, so status would otherwise keep naming
+    /// this one. Another instance named as the writer stays named.
+    pub(super) fn forget_own_writer(&self) {
+        let Some(unit) = &self.unit else {
+            return;
+        };
+        let own = unit.identity();
+        self.writer.send_if_modified(|current| {
+            let named = current.as_deref() == Some(own);
+            if named {
+                *current = None;
+            }
+            named
+        });
+    }
+
+    /// Follow which instance writes the log, by the identity its unit's lease
+    /// names: this instance's own while it writes the log. `None` for a log
+    /// without a writer lease.
+    pub(super) fn writer_identity(&self) -> Option<tokio::sync::watch::Receiver<Option<Arc<str>>>> {
+        self.unit.as_ref().map(|_| self.writer.subscribe())
     }
 
     /// Another instance, `holder` when the lease names it, holds the unit:
     /// follow its commits as a replica.
     pub(super) async fn step_down(&self, holder: Option<&str>) {
+        self.name_writer(holder.map(Arc::from));
         let mut inner = self.inner.take().await;
         if !matches!(inner.head, Head::Writer(_)) {
             return;
@@ -97,9 +152,12 @@ impl Domain {
     pub(super) async fn hand_over(&self, to: Option<&str>) {
         let mut inner = self.inner.take().await;
         if !matches!(inner.head, Head::Writer(_)) {
+            drop(inner);
+            self.forget_own_writer();
             return;
         }
         self.data_writes.set(false);
+        self.name_writer(to.map(Arc::from));
         if let Err(error) = inner.flush().await {
             tracing::warn!(
                 "{} could not save its latest changes before handing writing over, so the next writer resumes its source from the last saved change. Cause: {error}",
@@ -186,6 +244,9 @@ impl Domain {
             unit.end_alone(self, &prefix).await;
             return Err(error);
         }
+        // This operation writes this member alone even while another member
+        // keeps the shared unit declined.
+        self.name_writer(Some(Arc::from(unit.identity())));
         Ok(true)
     }
 
@@ -226,7 +287,11 @@ impl Domain {
             .commit_now(Action::new(Kind::Prepare(proto::Prepare {
                 txn: txn.to_string(),
                 footprint: footprint.clone(),
-                actions: Record { actions: batch }.encode_to_vec(),
+                actions: Record {
+                    committed_unix_ms: 0,
+                    actions: batch,
+                }
+                .encode_to_vec(),
             })))
             .await?;
         Ok(footprint)
@@ -359,7 +424,8 @@ impl Domain {
         {
             return Err(inner.stopped(stop));
         }
-        inner.follow().await?;
+        let served = inner.revision;
+        inner.follow(served).await?;
         Ok(inner)
     }
 
@@ -410,18 +476,23 @@ impl Domain {
         };
         let mut config = config;
         let mut generation = None;
-        let mut valid_until = None;
+        let mut valid_until_boot_ns = None;
+        let writer = tokio::sync::watch::Sender::new(None);
         if let Some(unit) = &unit {
             config.access = match unit.open_as(&prefix).await? {
                 OpenAs::Writer {
                     generation: at,
-                    valid_until: until,
+                    valid_until_boot_ns: until,
                 } => {
                     generation = Some(at);
-                    valid_until = Some(until);
+                    valid_until_boot_ns = Some(until);
+                    writer.send_replace(Some(Arc::from(unit.identity())));
                     Access::Writer
                 }
-                OpenAs::Replica => Access::Replica,
+                OpenAs::Replica { holder } => {
+                    writer.send_replace(holder);
+                    Access::Replica
+                }
             };
         }
         // A leased log's writes open when its unit is complete.
@@ -429,8 +500,8 @@ impl Domain {
             (Access::Writer, None) => crate::catalog::DataWriteGate::open(),
             _ => crate::catalog::DataWriteGate::closed(),
         };
-        if let Some(until) = valid_until {
-            data_writes.hold_until(until);
+        if let Some(until) = valid_until_boot_ns {
+            data_writes.hold_until_boot_ns(until);
         }
         let (inner, opened) = Inner::open(
             store,
@@ -456,6 +527,7 @@ impl Domain {
             data_writes,
             unit,
             name: Arc::from(dataset),
+            writer,
             declined: std::sync::atomic::AtomicBool::new(false),
             inner: Arc::new(StateSlot {
                 available: Notify::new(),
@@ -640,7 +712,10 @@ impl Inner {
         self.ensure_accepting()?;
         let mut actions = actions;
         self.stamp(&mut actions);
-        let record = Record { actions };
+        let record = Record {
+            committed_unix_ms: 0,
+            actions,
+        };
         // Applied without a copy of the state. A refused record is a guard this
         // catalog's own checks should have caught, and leaves the state partly
         // changed, so the log stops until the process restarts.
@@ -1030,11 +1105,9 @@ impl Inner {
                 configured: configured_location.unwrap_or_else(|| "<unset>".to_string()),
             });
         }
-        // The writer owns the table's layout and schema: a replica opens the
-        // table as the writer stored it, and this instance's settings (sort
-        // columns tuned from the queries it has seen, say) apply once it
-        // writes the table.
-        if matches!(self.head, Head::Replica(_)) {
+        // Replicas serve the writer's stored settings and schema. Taking the
+        // writer lease reloads the dataset and applies this instance's options.
+        if !matches!(self.head, Head::Writer(_)) {
             return Ok(stored.table_id);
         }
         let original_config = serde_json::to_string(&stored.vortex_config).map_err(invalid)?;
@@ -1102,7 +1175,7 @@ impl Inner {
                     table_id: stored.table_id.clone(),
                     schema: Some(schema),
                 })));
-                if plan.changes_decimal_scale() {
+                if plan.reinterprets_stored_bounds() {
                     batch.extend([
                         actions::clear_table_stats(&stored.table_id),
                         actions::remove_file_stats(&stored.table_id, proto::Select::All, &[]),
@@ -1420,6 +1493,7 @@ impl Inner {
                 ),
                 head,
                 revision: 0,
+                followed_revisions: std::collections::VecDeque::new(),
                 reread: false,
                 data_writes: crate::catalog::DataWriteGate::closed(),
                 stop,
@@ -1462,23 +1536,35 @@ impl Inner {
 
     /// On a replica, apply the commits the writer made since this log last
     /// read its head: one conditional GET when nothing changed. Returns the
-    /// log's revision afterwards. The writer's own state is always current.
-    pub(super) async fn follow(&mut self) -> CatalogResult<u64> {
+    /// log's revision afterwards, and when the writer built the oldest record
+    /// after revision `served` to commit it. The writer's own state is current
+    /// while its data-write gate is open; once the gate has closed, see
+    /// [`Self::confirm_writer_current`].
+    pub(super) async fn follow(
+        &mut self,
+        served: u64,
+    ) -> CatalogResult<crate::catalog::FollowedCommits> {
+        if matches!(self.head, Head::Writer(_)) {
+            return self.confirm_writer_current(served).await;
+        }
         let Head::Replica(reader) = &mut self.head else {
-            return Ok(self.revision);
+            return Ok(self.followed(served));
         };
         let poll = if self.reread {
             Poll::Reopen
         } else {
-            reader.poll().await.map_err(invalid)?
+            reader.poll().await.map_err(super::read_failure)?
         };
         match poll {
             Poll::Unchanged => {}
             Poll::Records(entries) => {
                 if entries.is_empty() {
-                    return Ok(self.revision);
+                    return Ok(self.followed(served));
                 }
+                let oldest =
+                    Self::oldest_committed(&entries).unwrap_or_else(|| reader.published_ms());
                 self.revision += 1;
+                self.note_followed_revision(oldest);
                 // Applied to a copy, so the state published for reads holds
                 // either none of the batch or all of it.
                 let mut state = self.reader.state.clone();
@@ -1496,7 +1582,81 @@ impl Inner {
                 self.reread = false;
             }
         }
-        Ok(self.revision)
+        Ok(self.followed(served))
+    }
+
+    /// A writer's state is current while its data-write gate is open: no other
+    /// instance takes the log over before the gate closes, a margin ahead of
+    /// the lease. Once it has closed (the lease lapsed before a renewal, or was
+    /// handed back) another instance may have taken over and committed, so the
+    /// writer reads the shared head: unchanged, its state is still current;
+    /// changed, it reads what committed and serves it as a replica until it
+    /// holds the lease again. A head it cannot read fails the query rather
+    /// than answer from a state it could not confirm.
+    async fn confirm_writer_current(
+        &mut self,
+        served: u64,
+    ) -> CatalogResult<crate::catalog::FollowedCommits> {
+        let Head::Writer(writer) = &self.head else {
+            return Ok(self.followed(served));
+        };
+        if self.data_writes.allows() {
+            return Ok(self.followed(served));
+        }
+        let Some(head) = writer.changed_head().await.map_err(super::read_failure)? else {
+            return Ok(self.followed(served));
+        };
+        let taken_over = head.lease > writer.state().head.lease;
+        self.reload_committed().await?;
+        if taken_over {
+            tracing::info!("{}", super::handed_over_message(&self.dataset, None));
+        }
+        Ok(self.followed(served))
+    }
+
+    /// When the writer built the oldest of `entries` to commit it, among records
+    /// whose writers recorded that time.
+    fn oldest_committed(entries: &[object_store_occ::headlog::RecordWithCommit]) -> Option<u64> {
+        let mut oldest = None;
+        for entry in entries {
+            for payload in Group::decode(entry.record.payload.clone()).ok()?.payloads {
+                let record = Record::decode(payload).ok()?;
+                if record.committed_unix_ms > 0 {
+                    oldest = Some(oldest.map_or(record.committed_unix_ms, |ms: u64| {
+                        ms.min(record.committed_unix_ms)
+                    }));
+                }
+            }
+        }
+        oldest
+    }
+
+    /// Remember when the writer built the current revision's oldest record to
+    /// commit it, at `oldest_ms`.
+    fn note_followed_revision(&mut self, oldest_ms: u64) {
+        if self.followed_revisions.len() >= super::FOLLOWED_REVISIONS_KEPT {
+            self.followed_revisions.pop_front();
+        }
+        self.followed_revisions
+            .push_back((self.revision, oldest_ms));
+    }
+
+    /// The revision, and when the writer built the oldest unserved record to
+    /// commit it, for a table serving revision `served`.
+    fn followed(&self, served: u64) -> crate::catalog::FollowedCommits {
+        let oldest_unserved_ms = if served == self.revision {
+            None
+        } else {
+            self.followed_revisions
+                .iter()
+                .find(|(revision, _)| *revision > served)
+                .or_else(|| self.followed_revisions.back())
+                .map(|(_, ms)| *ms)
+        };
+        crate::catalog::FollowedCommits {
+            revision: self.revision,
+            oldest_unserved_ms,
+        }
     }
 
     /// Read the committed log again from its head and follow it from there as
@@ -1505,10 +1665,16 @@ impl Inner {
         let (reader, opened) =
             Reader::open(Arc::clone(&self.reader.store), self.reader.prefix.clone())
                 .await
-                .map_err(invalid)?;
+                .map_err(super::read_failure)?;
+        // The records after the floor carry their commit times. Commits folded
+        // into the checkpoint are older, so a lag measured from these is a
+        // lower bound.
+        let oldest =
+            Self::oldest_committed(&opened.records).unwrap_or_else(|| reader.published_ms());
         let replayed = replay_state(opened)?;
         self.replace_state(replayed.state);
         self.revision += 1;
+        self.note_followed_revision(oldest);
         self.floor_state = replayed.floor_state;
         self.since_floor = replayed.since_floor;
         self.head = Head::Replica(Box::new(reader));

@@ -777,6 +777,21 @@ impl ObjectNativeCatalog {
         self.for_key(key).sidecar_value(key).await
     }
 
+    /// The bookkeeping value under `key`, recording `make()` first when there
+    /// is none and this instance writes the log that holds it, so concurrent
+    /// callers all get the one value recorded first. `None` on a replica while
+    /// the writer has recorded none.
+    /// # Errors
+    /// Returns an error when the catalog must be reopened, or the commit is
+    /// not accepted.
+    pub async fn sidecar_value_or_record(
+        &self,
+        key: &str,
+        make: impl FnOnce() -> Vec<u8>,
+    ) -> CatalogResult<Option<Vec<u8>>> {
+        self.for_key(key).sidecar_value_or_record(key, make).await
+    }
+
     /// The counters kept under `key` by [`Self::advance_sidecar_counters`], by name.
     /// # Errors
     /// Returns an error when the catalog must be reopened.
@@ -1045,7 +1060,7 @@ impl ObjectNativeCatalog {
             if self.registry.data_writes.allows() {
                 return Ok(());
             }
-            self.registry.follow_commits("").await?;
+            self.registry.follow_commits("", 0).await?;
             self.open_new_dataset_logs().await?;
             if self.routes.read().by_name.contains_key(name) {
                 return Ok(());
@@ -1106,22 +1121,12 @@ impl ObjectNativeCatalog {
             .map(|domain| domain.data_writes.watch())
     }
 
-    /// Follow which instance writes dataset `name` and where it is reached, as
-    /// its writer lease names them: this instance while it holds the lease.
-    /// `None` for a dataset no log holds, or whose log has no writer lease (it
-    /// is not shared); the value is `None` until the lease has been read, and
-    /// while it names no holder or was handed to an instance that has not
-    /// taken it yet.
+    /// Where each other instance sharing the location is reached, as the
+    /// writer leases it holds name it; `None` when no log has a writer lease
+    /// (the location is not shared).
     #[must_use]
-    pub fn writer_instance(
-        &self,
-        name: &str,
-    ) -> Option<tokio::sync::watch::Receiver<Option<crate::WriterInstance>>> {
-        self.routes
-            .read()
-            .datasets
-            .get(name)
-            .and_then(|domain| domain.unit.as_ref().map(|unit| unit.writer()))
+    pub fn instance_endpoints(&self) -> Option<Arc<util::instance_id::InstanceEndpoints>> {
+        self.units.as_ref().map(|units| units.endpoints())
     }
 
     /// Hand back every writer lease this instance holds, at a commit boundary,
@@ -1132,6 +1137,24 @@ impl ObjectNativeCatalog {
         if let Some(units) = &self.units {
             units.release_all().await;
         }
+    }
+
+    /// Follow which instance writes dataset `name`, by the identity its write
+    /// unit's lease names: this instance's own while it writes the dataset.
+    /// `None` for a dataset that is not open, or whose log has no writer
+    /// lease; the value is `None` until the lease has been read, while it
+    /// names no holder, and once this instance stops writing a dataset whose
+    /// unit it declined.
+    #[must_use]
+    pub fn writer_identity(
+        &self,
+        name: &str,
+    ) -> Option<tokio::sync::watch::Receiver<Option<Arc<str>>>> {
+        self.routes
+            .read()
+            .datasets
+            .get(name)
+            .and_then(|domain| domain.writer_identity())
     }
     /// The prefix of the dataset folders (`…/cayenne/v1/datasets`) in [`Self::store`].
     #[must_use]

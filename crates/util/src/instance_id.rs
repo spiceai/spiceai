@@ -54,6 +54,33 @@ pub struct WriterInstance {
     pub endpoint: Option<std::sync::Arc<str>>,
 }
 
+/// Where each instance sharing a state location is reached, as the writer
+/// leases it holds name it: by instance ID, its Flight endpoint URL.
+#[derive(Debug, Default)]
+pub struct InstanceEndpoints {
+    by_id: std::sync::RwLock<std::collections::HashMap<String, std::sync::Arc<str>>>,
+}
+
+impl InstanceEndpoints {
+    /// Record that instance `id` is reached at `endpoint`, replacing what was
+    /// recorded for it: a restarted instance may be reached elsewhere.
+    pub fn record(&self, id: &str, endpoint: &str) {
+        let Ok(mut by_id) = self.by_id.write() else {
+            return;
+        };
+        if by_id.get(id).is_some_and(|known| &**known == endpoint) {
+            return;
+        }
+        by_id.insert(id.to_string(), std::sync::Arc::from(endpoint));
+    }
+
+    /// Where instance `id` is reached, when a lease it holds named it.
+    #[must_use]
+    pub fn get(&self, id: &str) -> Option<std::sync::Arc<str>> {
+        self.by_id.read().ok()?.get(id).cloned()
+    }
+}
+
 static ENDPOINT: OnceLock<String> = OnceLock::new();
 
 /// Records where other instances reach this one: its Flight endpoint, as a

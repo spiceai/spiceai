@@ -3217,7 +3217,9 @@ mod tests {
                 if state
                     .scalar_functions()
                     .get(name)
-                    .is_some_and(|registered| **registered == *udf)
+                    .is_some_and(|registered| {
+                        crate::datafusion::output_reservation::runs(registered, &udf)
+                    })
                 {
                     resolved_to_spark.insert(format!("scalar {name}"));
                 }
