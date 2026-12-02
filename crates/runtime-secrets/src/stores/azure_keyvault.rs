@@ -722,6 +722,18 @@ impl AzureKeyVault {
             "Fetching Azure Key Vault secret"
         );
 
+        let prefixed = format!("{SPICE_KEY_PREFIX_HYPHEN}{}", to_vault_name(logical_key));
+        let primary = to_vault_name(logical_key);
+        // A name Key Vault cannot hold (for example `db.password`, a Kubernetes
+        // data key) is not in this vault; asking would get HTTP 400, an error.
+        let candidates: Vec<&str> = [prefixed.as_str(), primary.as_str()]
+            .into_iter()
+            .filter(|name| is_vault_secret_name(name))
+            .collect();
+        if candidates.is_empty() {
+            return Ok((None, self.negative_ttl));
+        }
+
         let client = self
             .client()
             .await
@@ -730,13 +742,10 @@ impl AzureKeyVault {
                 source,
             })?;
 
-        let prefixed = format!("{SPICE_KEY_PREFIX_HYPHEN}{}", to_vault_name(logical_key));
-        let primary = to_vault_name(logical_key);
-
         // Prefer the spice-prefixed variant so Spice-owned secrets can coexist
         // with other application secrets in the same vault. A 404 on the
         // prefixed name falls through to the plain name.
-        for candidate in [prefixed.as_str(), primary.as_str()] {
+        for candidate in candidates {
             match get_secret_value(client, candidate).await {
                 Ok(Some(value)) => {
                     return Ok((Some(value), self.cache_ttl));
@@ -809,6 +818,11 @@ async fn get_secret_value(
 /// name (which only allows `[A-Za-z0-9-]`).
 fn to_vault_name(key: &str) -> String {
     key.replace('_', "-")
+}
+
+/// Key Vault secret names are 1 to 127 letters, digits and `-`.
+fn is_vault_secret_name(name: &str) -> bool {
+    (1..=127).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
 /// Resolves the full vault URL from the selector and optional `endpoint`
@@ -1331,6 +1345,21 @@ mod tests {
             "spice-openai-api-key"
         );
         assert_eq!(to_vault_name("already-hyphenated"), "already-hyphenated");
+    }
+
+    /// A key Key Vault cannot hold is not found, with no credentials and no
+    /// request: the store has none configured here.
+    #[tokio::test]
+    async fn a_key_that_cannot_be_a_vault_secret_name_is_not_found_without_a_request() {
+        let store = AzureKeyVault::new("test-vault").expect("valid");
+        for key in ["db.password", "tls.crt"] {
+            assert!(
+                store.get_secret(key).await.expect("lookup ok").is_none(),
+                "{key}"
+            );
+        }
+        assert!(is_vault_secret_name("spice-db-password"));
+        assert!(!is_vault_secret_name(&"a".repeat(128)));
     }
 
     /// Seeds the per-key cache and verifies lookups never touch the network.

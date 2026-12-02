@@ -1920,7 +1920,7 @@
           "General"
         ],
         "summary": "Generate Package",
-        "description": "This endpoint generates a zip package from a specified GitHub source.",
+        "description": "Deprecated: removed in v2.6. Build the package from a checkout of the repository instead.\n\nThis endpoint generates a zip package from a specified GitHub source. A package holds at most\n10,000 files and 1 GiB, is built within 5 minutes, and one package is built at a time.",
         "operationId": "generate_package",
         "requestBody": {
           "description": "Parameters required to generate a package",
@@ -1967,6 +1967,17 @@
               }
             }
           },
+          "422": {
+            "description": "The package is over its budget (10,000 files, 1 GiB), or GitHub lists only part of the repository's files",
+            "content": {
+              "application/json": {
+                "schema": {},
+                "example": {
+                  "error": "Failed to generate the package from 'github:org/repo/abc123/spicepod.yaml': its files total more than 1 GiB, the most a package may hold, and dataset 'trips' ('file:data/trips/') alone adds 1.4 GiB. Reference fewer or smaller files in that dataset. See https://spiceai.org/docs/api/http/packages"
+                }
+              }
+            }
+          },
           "500": {
             "description": "Internal server error",
             "content": {
@@ -1977,8 +1988,31 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Another package is being built on this runtime; retry after `Retry-After` seconds",
+            "content": {
+              "application/json": {
+                "schema": {},
+                "example": {
+                  "error": "Failed to generate the package from 'github:org/repo/abc123/spicepod.yaml': another package is being built on this runtime, and only one is built at a time. Retry after 30 seconds. See https://spiceai.org/docs/api/http/packages"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "The package build did not finish within 5 minutes",
+            "content": {
+              "application/json": {
+                "schema": {},
+                "example": {
+                  "error": "Failed to generate the package from 'github:org/repo/abc123/spicepod.yaml': downloading its files from GitHub did not finish within 5 minutes, the most a package build may take. Reference fewer or smaller files, or retry if GitHub is slow. See https://spiceai.org/docs/api/http/packages"
+                }
+              }
+            }
           }
-        }
+        },
+        "deprecated": true
       }
     },
     "/v1/ready": {
@@ -13762,8 +13796,9 @@
               "integer",
               "null"
             ],
-            "description": "Number of documents to return for each dataset",
-            "minimum": 0
+            "description": "Number of documents to return for each dataset, from 1 to 10000 (default 3). A response can therefore hold up to 10,000 rows for each dataset searched.",
+            "maximum": 10000,
+            "minimum": 1
           },
           "text": {
             "type": "string",

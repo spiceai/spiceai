@@ -23,5 +23,22 @@
       "aarch64-apple-darwin": "1eca0934ec7bf12d8b9a8303335e1fff8bcc0767476947a50d3357858eded222",
       "x86_64-apple-darwin": "2526753e4f10ce8a0c9c45ba634e59d7c07e4aace9a21304a0fa86fb089b7039"
     }
+  },
+  "sccache": {
+    "version": "v0.9.1",
+    "url": "https://github.com/mozilla/sccache/releases/download/{version}/sccache-{version}-{target}.tar.gz",
+    "sha256": {
+      "x86_64-unknown-linux-musl": "911f611db54e48dc50c32232462a99848824be5ba0f6f52cc33903712cd78715"
+    }
+  },
+  "pdfium": {
+    "crate": "liteparse-pdfium-sys",
+    "crate_version": "1.3.0",
+    "tag": "chromium/7897",
+    "url": "https://github.com/run-llama/pdfium-binaries/releases/download/{tag}/{asset}.tgz",
+    "sha256": {
+      "pdfium-linux-x64": "af96f21fd8e9d53955013dad1d17b003d0120025e787b7ce611a685d57287594",
+      "pdfium-linux-arm64": "e81ec447dd00097eb2fc26cff88be53ea321495711a43af9ea7b50bebdea9226"
+    }
   }
 }
