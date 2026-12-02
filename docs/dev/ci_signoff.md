@@ -943,7 +943,7 @@ Required checks in the merge queue (the `trunk` ruleset):
 - `Rust Lint`
 - `Build and Test`
 - `Integration Tests (part 1/2/3)`
-- `ADBC Integration Tests`
+- `ADBC Integration Tests` (the shared spicescript shards, reported by E2E Test CI)
 - `Check Rust Licenses`
 - `E2E Test CI` (a summary "gate" job over the whole E2E matrix)
 - `Verify Verus proofs` (one context for every crate that carries Verus proofs —

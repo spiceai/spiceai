@@ -46,13 +46,9 @@ use datafusion_physical_plan::metrics::Time;
 use datafusion_physical_plan::repartition::BatchPartitioner;
 use futures::SinkExt;
 use futures::StreamExt;
-use futures::stream::FuturesUnordered;
 use object_store::Error as ObjectStoreError;
-use object_store::MultipartUpload;
 use object_store::ObjectStore;
 use object_store::ObjectStoreExt;
-use object_store::PutPayload;
-use object_store::UploadPart;
 use object_store::path::Path;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
@@ -63,7 +59,6 @@ use vortex::expr::stats::Stat;
 use vortex::file::VortexWriteOptions;
 use vortex::file::WriteOptionsSessionExt;
 use vortex::file::WriteSummary;
-use vortex::io::IoBuf;
 use vortex::io::VortexWrite;
 use vortex::layout::LayoutStrategy;
 use vortex::session::VortexSession;
@@ -72,6 +67,8 @@ use vortex_utils::aliases::hash_set::HashSet;
 use crate::persistent::cache::CachedVortexMetadata;
 use crate::persistent::cache::cache_footer;
 use crate::persistent::cache::synthetic_object_meta;
+use crate::persistent::upload::FileUpload;
+use crate::persistent::upload::StagedObjectWrite;
 
 /// How [`VortexSink`] fans a single input stream into N concurrent file writers.
 ///
@@ -433,163 +430,6 @@ struct ActiveFileWriter {
     task: JoinHandle<DFResult<StagedFile>>,
 }
 
-/// Size of each multipart part a [`StagedObjectWrite`] uploads.
-const STAGED_PART_SIZE: usize = 16 * 1024 * 1024;
-/// Parts a [`StagedObjectWrite`] keeps in flight before it waits for one to land.
-const STAGED_MAX_PARTS_IN_FLIGHT: usize = 8;
-
-/// A [`VortexWrite`] that uploads a file through a multipart upload but never
-/// publishes it on its own.
-///
-/// Unlike `ObjectStoreWrite`, `shutdown` only stages the file: every byte is
-/// uploaded as a part, and the object becomes visible only when
-/// [`Self::publish`] completes the upload. Until then nothing is exposed at the
-/// destination, so an existing object there (an overwritten single-file
-/// destination) stays intact. Staging also releases the write buffer, so a
-/// held staged file costs only its upload handle, not its bytes.
-///
-/// An upload that is never published is aborted: explicitly by
-/// [`Self::abort`], or on drop (a cancelled writer task, an early return) by an
-/// abort spawned on the current Tokio runtime.
-struct StagedObjectWrite {
-    upload: Option<Box<dyn MultipartUpload>>,
-    buffer: Vec<u8>,
-    in_flight: FuturesUnordered<UploadPart>,
-}
-
-impl StagedObjectWrite {
-    async fn new(object_store: &Arc<dyn ObjectStore>, path: &Path) -> DFResult<Self> {
-        let upload = object_store.put_multipart(path).await.map_err(|e| {
-            exec_datafusion_err!("Failed to start the multipart upload for '{path}': {e}")
-        })?;
-        Ok(Self {
-            upload: Some(upload),
-            buffer: Vec::new(),
-            in_flight: FuturesUnordered::new(),
-        })
-    }
-
-    fn upload(&mut self) -> std::io::Result<&mut Box<dyn MultipartUpload>> {
-        self.upload
-            .as_mut()
-            .ok_or_else(|| std::io::Error::other("Vortex staged upload was already finished"))
-    }
-
-    /// Queue every full [`STAGED_PART_SIZE`] chunk of the buffer as a part of
-    /// exactly that size, keeping the remainder buffered: stores such as
-    /// Cloudflare R2 require every part but the last to be the same size.
-    async fn upload_full_parts(&mut self) -> std::io::Result<()> {
-        while self.buffer.len() >= STAGED_PART_SIZE {
-            let rest = self.buffer.split_off(STAGED_PART_SIZE);
-            let part = std::mem::replace(&mut self.buffer, rest);
-            self.upload_part(part).await?;
-        }
-        Ok(())
-    }
-
-    /// Queue `part` as the next part, then wait while too many parts are in
-    /// flight.
-    async fn upload_part(&mut self, part: Vec<u8>) -> std::io::Result<()> {
-        if !part.is_empty() {
-            let upload = self.upload()?.put_part(PutPayload::from(part));
-            self.in_flight.push(upload);
-        }
-        while self.in_flight.len() >= STAGED_MAX_PARTS_IN_FLIGHT {
-            if let Some(result) = self.in_flight.next().await {
-                result?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Upload every buffered byte (the remainder as the final, shorter part)
-    /// and wait for all parts to land.
-    async fn stage(&mut self) -> std::io::Result<()> {
-        self.upload_full_parts().await?;
-        let last = std::mem::take(&mut self.buffer);
-        self.upload_part(last).await?;
-        while let Some(result) = self.in_flight.next().await {
-            result?;
-        }
-        self.buffer = Vec::new();
-        Ok(())
-    }
-
-    /// Complete the upload, making the staged file visible at its path.
-    ///
-    /// The handle stays in `self.upload` until `complete` succeeds, so a
-    /// failed complete is aborted here and a cancelled one is aborted by
-    /// [`Drop`]; neither leaves the staged upload behind.
-    async fn publish(mut self) -> object_store::Result<()> {
-        let Some(upload) = self.upload.as_mut() else {
-            return Ok(());
-        };
-        match upload.complete().await {
-            Ok(_) => {
-                self.upload = None;
-                Ok(())
-            }
-            Err(e) => {
-                if let Some(mut upload) = self.upload.take()
-                    && let Err(abort_err) = upload.abort().await
-                {
-                    tracing::warn!(error = %abort_err, "Failed to abort a Vortex sink upload whose publish failed");
-                }
-                Err(e)
-            }
-        }
-    }
-
-    /// Abort the upload so none of it is ever published. The handle stays in
-    /// `self.upload` while the abort runs, so a cancelled abort is retried by
-    /// [`Drop`].
-    async fn abort(mut self) -> object_store::Result<()> {
-        // Drop any part still uploading before aborting the upload it belongs to.
-        self.in_flight = FuturesUnordered::new();
-        let Some(upload) = self.upload.as_mut() else {
-            return Ok(());
-        };
-        let result = upload.abort().await;
-        self.upload = None;
-        result
-    }
-}
-
-impl Drop for StagedObjectWrite {
-    fn drop(&mut self) {
-        let Some(mut upload) = self.upload.take() else {
-            return;
-        };
-        self.in_flight = FuturesUnordered::new();
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn(async move {
-                if let Err(e) = upload.abort().await {
-                    tracing::warn!(error = %e, "Failed to abort an unpublished Vortex sink upload");
-                }
-            });
-        }
-    }
-}
-
-impl VortexWrite for StagedObjectWrite {
-    async fn write_all<B: IoBuf>(&mut self, buffer: B) -> std::io::Result<B> {
-        self.buffer.extend_from_slice(buffer.as_slice());
-        self.upload_full_parts().await?;
-        Ok(buffer)
-    }
-
-    async fn flush(&mut self) -> std::io::Result<()> {
-        // Parts must be at least 5 MiB on S3 (except the last), so only full
-        // parts leave the buffer before `shutdown`.
-        self.upload_full_parts().await
-    }
-
-    /// Stages the file; see [`StagedObjectWrite::publish`].
-    async fn shutdown(&mut self) -> std::io::Result<()> {
-        self.stage().await
-    }
-}
-
 /// A fully written, staged output file that is not yet visible at `path`.
 struct StagedFile {
     path: Path,
@@ -672,7 +512,7 @@ async fn publish_concurrently(
     object_store: &Arc<dyn ObjectStore>,
     files: Vec<StagedFile>,
 ) -> DFResult<Vec<(Path, WriteSummary)>> {
-    let results: Vec<(Path, WriteSummary, object_store::Result<()>)> =
+    let results: Vec<(Path, WriteSummary, std::io::Result<()>)> =
         futures::stream::iter(files.into_iter().map(|file| async move {
             let StagedFile {
                 path,
@@ -716,6 +556,8 @@ pub(super) struct FileWriterConfig {
     pub(super) session: VortexSession,
     /// Replaces the writer's default layout strategy when set.
     pub(super) strategy: Option<Arc<dyn LayoutStrategy>>,
+    /// How each file reaches the object store.
+    pub(super) upload: FileUpload,
 }
 
 impl FileWriterConfig {
@@ -1751,7 +1593,12 @@ fn start_file_writer(
     let path_for_task = path.clone();
 
     let task = tokio::spawn(async move {
-        let mut object_writer = StagedObjectWrite::new(&object_store, &path_for_task).await?;
+        let mut object_writer =
+            StagedObjectWrite::new(object_store, path_for_task.clone(), writer.upload)
+                .await
+                .map_err(|e| {
+                    exec_datafusion_err!("Failed to start the upload for '{}': {e}", path_for_task)
+                })?;
 
         let array_session = writer.session.clone();
         let stream = receiver.map(move |rb| {
@@ -1770,10 +1617,11 @@ fn start_file_writer(
 
         // Stage, but do not publish: the file stays invisible until the whole
         // write succeeds (see `publish_staged_files`).
-        object_writer.stage().await.map_err(|e| {
-            exec_datafusion_err!("Failed to stage Vortex file '{}': {e}", path_for_task)
-        })?;
-
+        VortexWrite::shutdown(&mut object_writer)
+            .await
+            .map_err(|e| {
+                exec_datafusion_err!("Failed to stage Vortex file '{}': {e}", path_for_task)
+            })?;
         Ok(StagedFile {
             path: path_for_task,
             summary,
@@ -1989,6 +1837,8 @@ mod tests {
     use crate::persistent::sink::run_sort_supports;
     use crate::persistent::sink::sort_scratch_bytes_per_row;
     use crate::persistent::sink::write_record_batch_stream_to_files;
+    use crate::persistent::upload::FileUpload;
+    use crate::persistent::upload::recording_store::RecordingStore as UploadRecordingStore;
 
     /// A file the sink writes records each numeric column's sum in its statistics, exactly,
     /// and a string column, which has no sum, keeps its bounds.
@@ -3549,6 +3399,27 @@ mod tests {
         shard_spec: ShardSpec,
         memory_pool: &Arc<dyn MemoryPool>,
     ) -> datafusion_common::Result<Vec<(Path, WriteSummary)>> {
+        run_sharded_write_uploading(
+            store,
+            schema,
+            data,
+            target_file_size,
+            shard_spec,
+            memory_pool,
+            FileUpload::Multipart,
+        )
+        .await
+    }
+
+    async fn run_sharded_write_uploading(
+        store: Arc<dyn object_store::ObjectStore>,
+        schema: SchemaRef,
+        data: SendableRecordBatchStream,
+        target_file_size: Option<u64>,
+        shard_spec: ShardSpec,
+        memory_pool: &Arc<dyn MemoryPool>,
+        upload: FileUpload,
+    ) -> datafusion_common::Result<Vec<(Path, WriteSummary)>> {
         let session = VortexSession::default();
         let dtype = super::writer_dtype(&session, &schema)?;
         let base = ListingTableUrl::parse("file:///table/")
@@ -3557,6 +3428,7 @@ mod tests {
             super::FileWriterConfig {
                 session,
                 strategy: None,
+                upload,
             },
             store,
             dtype,
@@ -4998,6 +4870,127 @@ mod tests {
         Ok(())
     }
 
+    /// With single-PUT uploads, each small file of a sharded write is one PUT
+    /// and no multipart request, and the files hold every row written.
+    #[tokio::test]
+    async fn test_single_put_upload_sends_each_small_file_as_one_put() -> anyhow::Result<()> {
+        use object_store::ObjectStore as _;
+        use object_store::ObjectStoreExt as _;
+
+        let schema = one_col_schema();
+        let store = Arc::new(UploadRecordingStore::default());
+        let batches: Vec<RecordBatch> = (0i64..12)
+            .map(|i| one_col_batch(&schema, vec![i; 16]))
+            .collect();
+        let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+        let results = run_sharded_write_uploading(
+            Arc::clone(&store) as Arc<dyn object_store::ObjectStore>,
+            Arc::clone(&schema),
+            batches_to_stream(Arc::clone(&schema), batches),
+            None,
+            ShardSpec::RoundRobin(4),
+            &pool,
+            FileUpload::SinglePutWhenSmall,
+        )
+        .await?;
+
+        assert_eq!(results.len(), 4, "one file per shard");
+        for (path, _) in &results {
+            let requests = store.requests_for(path.as_ref());
+            assert!(
+                matches!(requests.as_slice(), [put] if put.starts_with("put ")),
+                "{path} is one PUT: {requests:?}"
+            );
+        }
+        assert_eq!(
+            store.requests().len(),
+            results.len(),
+            "no request but one PUT per file: {:?}",
+            store.requests()
+        );
+
+        // The files decode to every row written.
+        let ctx = TestSessionContext::default();
+        let stored = store
+            .inner
+            .list(Some(&"table".into()))
+            .try_collect::<Vec<_>>()
+            .await?;
+        assert_eq!(stored.len(), results.len());
+        for meta in stored {
+            let bytes = store.inner.get(&meta.location).await?.bytes().await?;
+            ctx.store.put(&meta.location, bytes.into()).await?;
+        }
+        let got = ctx
+            .session
+            .sql("SELECT count(*), sum(a) FROM '/table/'")
+            .await?
+            .collect()
+            .await?;
+        let value = |column: usize| {
+            got[0]
+                .column(column)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("Int64 aggregate")
+                .value(0)
+        };
+        assert_eq!((value(0), value(1)), (12 * 16, 16 * (0..12).sum::<i64>()));
+
+        Ok(())
+    }
+
+    /// A single-PUT file whose PUT fails fails the write, and the write leaves
+    /// no file of any shard behind. The store refuses only single PUTs, so the
+    /// write fails only if its files go out as single PUTs.
+    #[tokio::test]
+    async fn test_failed_single_put_fails_the_write_and_leaves_no_file() -> anyhow::Result<()> {
+        use object_store::ObjectStore as _;
+
+        let schema = one_col_schema();
+        let store = Arc::new(UploadRecordingStore::refusing_puts_containing("_p002_"));
+        let batches: Vec<RecordBatch> = (0i64..12)
+            .map(|i| one_col_batch(&schema, vec![i; 16]))
+            .collect();
+        let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+
+        // `WriteSummary` is not `Debug`, so match rather than `expect_err`.
+        let err = match run_sharded_write_uploading(
+            Arc::clone(&store) as Arc<dyn object_store::ObjectStore>,
+            Arc::clone(&schema),
+            batches_to_stream(Arc::clone(&schema), batches),
+            None,
+            ShardSpec::RoundRobin(4),
+            &pool,
+            FileUpload::SinglePutWhenSmall,
+        )
+        .await
+        {
+            Ok(_) => panic!("a failing PUT must fail the whole write"),
+            Err(e) => e,
+        };
+        let msg = err.to_string();
+        assert!(
+            msg.contains("the put is refused"),
+            "expected the PUT's error, got: {msg}"
+        );
+        let remaining = store
+            .inner
+            .list(Some(&"table".into()))
+            .try_collect::<Vec<_>>()
+            .await?;
+        assert!(
+            remaining.is_empty(),
+            "a failed write leaves no file, found {:?}",
+            remaining
+                .iter()
+                .map(|meta| meta.location.to_string())
+                .collect::<Vec<_>>()
+        );
+
+        Ok(())
+    }
+
     #[tokio::test]
     async fn test_hash_sharding_handles_null_keys() -> anyhow::Result<()> {
         let ctx = TestSessionContext::default();
@@ -5329,6 +5322,7 @@ mod tests {
             super::FileWriterConfig {
                 session,
                 strategy: None,
+                upload: FileUpload::Multipart,
             },
             store,
             dtype,
@@ -5624,7 +5618,10 @@ mod tests {
         )
         .await
         {
-            Ok(files) => anyhow::bail!("a failed sibling must fail the write, wrote {files:?}"),
+            Ok(files) => anyhow::bail!(
+                "a failed sibling must fail the write, wrote {} files",
+                files.len()
+            ),
             Err(e) => e,
         };
         assert!(
@@ -5655,26 +5652,26 @@ mod tests {
         Ok(())
     }
 
-    /// Bytes reach the multipart upload in parts of exactly
-    /// `STAGED_PART_SIZE`, whatever the write sizes, with only the final part
-    /// shorter.
+    /// Bytes reach the multipart upload in parts of exactly the part size,
+    /// whatever the write sizes, with only the final part shorter.
     #[tokio::test]
     async fn test_staged_write_uploads_equal_non_final_parts() -> anyhow::Result<()> {
-        const MIB: usize = 1024 * 1024;
+        use vortex::io::VortexWrite as _;
+        const PART: usize = crate::persistent::upload::PART_SIZE;
         let (store, events) = recording_store(None);
         let path = Path::from("parts.vortex");
-        let mut write = super::StagedObjectWrite::new(&store, &path).await?;
-        for size in [10 * MIB, 10 * MIB, 18 * MIB, 6 * MIB] {
+        let mut write =
+            super::StagedObjectWrite::new(Arc::clone(&store), path.clone(), FileUpload::Multipart)
+                .await?;
+        // Irregular write sizes, none a multiple of the part size.
+        for size in [PART * 5 / 8, PART * 5 / 8, PART * 9 / 8, PART * 3 / 8] {
             write.write_all(vec![7_u8; size]).await?;
             write.flush().await?;
         }
         write.shutdown().await?;
         write.publish().await?;
-        assert_eq!(
-            events.part_sizes(),
-            vec![super::STAGED_PART_SIZE, super::STAGED_PART_SIZE, 12 * MIB]
-        );
-        assert_eq!(store.head(&path).await?.size, 44 * MIB as u64);
+        assert_eq!(events.part_sizes(), vec![PART, PART, PART * 3 / 4]);
+        assert_eq!(store.head(&path).await?.size, (PART * 11 / 4) as u64);
         Ok(())
     }
 

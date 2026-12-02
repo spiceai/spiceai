@@ -461,6 +461,7 @@ impl ListingTableConnector for S3 {
                     };
                 }
 
+                let source = self.params.redact_error_source(source);
                 if self.params.get("auth").expose().ok() == Some("iam_role") {
                     let err = Error::InvalidIAMRoleAuthentication { source };
 
@@ -481,7 +482,7 @@ impl ListingTableConnector for S3 {
             error => DataConnectorError::UnableToConnectInternal {
                 dataconnector: format!("{self}"),
                 connector_component: ConnectorComponent::from(dataset),
-                source: error.into(),
+                source: self.params.redact_error_source(error.into()),
             },
         }
     }
@@ -611,6 +612,104 @@ mod tests {
         assert!(
             !message.contains("client_timeout"),
             "non-timeout error must not be reported as a timeout, got: {message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn handle_object_store_error_redacts_s3_403_access_key() {
+        const KEY: &str = "AKIAMINREPRO0000TEST";
+        let params = create_test_parameters(vec![
+            ("key".to_string(), KEY.to_string().into()),
+            (
+                "secret".to_string(),
+                "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+                    .to_string()
+                    .into(),
+            ),
+        ])
+        .await;
+        let connector = create_test_connector(params);
+        let dataset = create_test_dataset("s3://spiceai-demo-datasets/tpch/nation/").await;
+
+        let body = format!(
+            "Server returned non-2xx status code: 403 Forbidden: \
+             <?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+             <Error><Code>InvalidAccessKeyId</Code>\
+             <Message>The AWS Access Key Id you provided does not exist in our records.</Message>\
+             <AWSAccessKeyId>{KEY}</AWSAccessKeyId></Error>"
+        );
+        let error = object_store::Error::Generic {
+            store: "S3",
+            source: body.into(),
+        };
+
+        let message = connector
+            .handle_object_store_error(&dataset, error)
+            .to_string();
+        assert!(
+            !message.contains(KEY),
+            "resolved S3 access key leaked in dataset error: {message}"
+        );
+        assert!(
+            !message.contains("wJalrXUtnFEMI"),
+            "resolved S3 secret leaked in dataset error: {message}"
+        );
+        assert!(
+            message.contains("InvalidAccessKeyId") || message.contains("403"),
+            "redacted error should still name the S3 failure: {message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn handle_object_store_error_redacts_s3_403_signature() {
+        const KEY: &str = "AKIAMINREPRO0000TEST";
+        const SIGNATURE: &str = "7a9c3e1f0b2d4e6a8c0e1f3b5d7a9c1e2f4b6d8a";
+        let params = create_test_parameters(vec![
+            ("key".to_string(), KEY.to_string().into()),
+            (
+                "secret".to_string(),
+                "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+                    .to_string()
+                    .into(),
+            ),
+        ])
+        .await;
+        let connector = create_test_connector(params);
+        let dataset = create_test_dataset("s3://spiceai-demo-datasets/tpch/nation/").await;
+
+        let body = format!(
+            "Server returned non-2xx status code: 403 Forbidden: \
+             <?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+             <Error><Code>SignatureDoesNotMatch</Code>\
+             <Message>The request signature we calculated does not match the signature you provided. Check your key and signing method.</Message>\
+             <AWSAccessKeyId>{KEY}</AWSAccessKeyId>\
+             <StringToSign>AWS4-HMAC-SHA256\n20261130T031900Z</StringToSign>\
+             <CanonicalRequest>GET\n/tpch/nation/</CanonicalRequest>\
+             <SignatureProvided>{SIGNATURE}</SignatureProvided></Error>"
+        );
+        let error = object_store::Error::Generic {
+            store: "S3",
+            source: body.into(),
+        };
+
+        let message = connector
+            .handle_object_store_error(&dataset, error)
+            .to_string();
+        assert!(
+            !message.contains(KEY),
+            "resolved S3 access key leaked in dataset error: {message}"
+        );
+        assert!(
+            !message.contains(SIGNATURE),
+            "S3 SignatureProvided leaked in dataset error: {message}"
+        );
+        assert!(
+            !message.contains("wJalrXUtnFEMI"),
+            "resolved S3 secret leaked in dataset error: {message}"
+        );
+        assert!(
+            message.contains("SignatureDoesNotMatch") || message.contains("403"),
+            "redacted error should still name the S3 failure: {message}"
         );
     }
 
