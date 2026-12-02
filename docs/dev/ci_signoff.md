@@ -539,7 +539,7 @@ make signoff-amber                      # the pushed HEAD; follows the run, then
 scripts/signoff-amber --detach          # start it and return
 scripts/signoff-amber --targeted        # also run the targeted pre-lint and unit tests
 scripts/signoff-amber attach [ID]       # follow this worktree's last run (or ID), then attest
-scripts/signoff-amber status            # the box, who holds its lease, the last run
+scripts/signoff-amber status            # the boxes, who holds each lease, the last run
 scripts/signoff-amber stop [ID]         # stop this worktree's last run (or ID); posts nothing
 ```
 
@@ -552,30 +552,42 @@ runs. If your Amber service has no template that large, use
 
 How it works:
 
-1. **One box, not one per folder.** The script talks to `amber-cli` directly
-   and uses the box labeled `role=spiceai-signoff`. On first use it creates that
-   box from the service's largest `claude-code-build-*` template
+1. **A pool of boxes, not one per folder.** The script talks to `amber-cli`
+   directly and runs in the boxes labeled `role=spiceai-signoff`. It creates them
+   from the service's largest `claude-code-build-*` template
    (`SIGNOFF_AMBER_TEMPLATE` overrides). The folder-level `amber` command makes a
-   box per directory and copies the folder up, so the script never uses it. Set
-   `SIGNOFF_AMBER_BOX=<id>` to use a box you already have. Every worktree, and
-   every machine on the same Amber account, shares the one box.
+   box per directory and copies the folder up, so the script never uses it.
+   Every worktree, and every machine on the same Amber account, shares the pool.
+   - **Which box a branch uses.** Each branch ranks the pool's boxes by a hash of
+     the branch and the box (rendezvous hashing). It runs in the first box whose
+     lease is free, so a branch keeps going back to the same box, where its
+     build is warm, and different branches spread over the boxes.
+   - **When every box is busy,** the pool adds a box if it may grow, or the run
+     waits for the branch's first box. A new box's first run builds from cold,
+     about 1¾ hours on 4 vCPU against about 15 minutes warm.
+   - **How large it may grow.** By default (`SIGNOFF_AMBER_BOXES=auto`) the pool
+     may grow by the account's spare boxes: the account's box limit less every
+     box it has. So it never takes a box you use for something else.
+     `SIGNOFF_AMBER_BOXES=N` caps it at N boxes. `SIGNOFF_AMBER_BOX=<id>` runs
+     everything in one box you already have.
 2. **The full gate only, by default.** As on the Remote Sign-off workflow, the
    targeted `make lint-rust PACKAGES=…` and `make nextest-packages` steps are
    off. The full gate checks everything they check; they only report a failure
    in the changed crates sooner. They cost a second build of those crates under
    their own feature set, which in a shared box also costs disk. `--targeted`
    turns them back on.
-3. **One warm checkout.** Every run checks out the pushed SHA in
-   `~/spiceai-signoff` in the box and keeps `target/` between runs. Switching
+3. **One warm checkout per box.** Every run checks out the pushed SHA in
+   `~/spiceai-signoff` in its box and keeps `target/` between runs. Switching
    between branches adds no disk, since rebuilt crates replace their old
    outputs. It does cost rebuild time when the branches differ in a large crate
    such as `runtime`.
-4. **A lease.** A run takes an exclusive `flock` in the box before it touches the
+4. **A lease per box.** A run takes an exclusive `flock` in its box before it touches the
    checkout. The checks hold it too, so it stays held for as long as anything
-   that can touch the checkout is alive, even if the run's own shell dies. A
-   second run, from any worktree, waits for it (`--no-wait` refuses instead), and
-   `status` names the holder. `stop` ends a run and everything it started, which
-   releases the lease.
+   that can touch the checkout is alive, even if the run's own shell dies. A run
+   that finds its box held goes to the next free box in its order. A run that
+   waits for a box (every box busy, the pool at its limit) does so on that box's
+   lease (`--no-wait` refuses instead). `status` names each box's holder. `stop`
+   ends a run and everything it started, which releases the lease.
 5. **Detached.** The run is started with `amber box exec --detach`, so it does not
    depend on your terminal or the connection. The script follows the run's log
    file and, if the stream drops, reconnects from the byte it reached. Amber

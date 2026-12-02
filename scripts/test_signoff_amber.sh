@@ -16,6 +16,13 @@
 
 set -uo pipefail
 
+# The stubs below run under the `bash` on PATH and need bash 4+ (the tool itself
+# runs on macOS's bash 3.2). With only /bin/bash 3.2 there, run `brew install bash`.
+if (( $(bash -c 'echo "${BASH_VERSINFO[0]}"') < 4 )); then
+  echo "test_signoff_amber.sh needs bash 4 or newer first on PATH (found $(bash -c 'echo "$BASH_VERSION"')); scripts/signoff-amber itself runs on 3.2" >&2
+  exit 2
+fi
+
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 subject="$script_dir/signoff-amber"
 signoff="$script_dir/signoff"
@@ -32,7 +39,8 @@ check() { # check NAME CONDITION-RESULT(0/1) DETAIL
 W="$(mktemp -d)"
 # Children started in the background (fake detached runs) are ended with the suite.
 trap 'pkill -f "$W" 2>/dev/null; rm -rf "$W"' EXIT
-mkdir -p "$W/bin" "$W/box" "$W/home" "$W/runs"
+mkdir -p "$W/bin" "$W/box" "$W/boxes" "$W/home" "$W/runs"
+: >"$W/boxes.list"; : >"$W/keys"
 
 # --- stubs -----------------------------------------------------------------------
 
@@ -50,11 +58,27 @@ case "$1 ${2:-}" in
   "template ls")
     if [[ -n "${STUB_NO_BUILD_TEMPLATE:-}" ]]; then json '{ok:true,data:{templates:[{name:"claude-code"}]}}'
     else json '{ok:true,data:{templates:[{name:"claude-code"},{name:"claude-code-build-128"}]}}'; fi ;;
+  # The account's boxes: the pool (labeled) in $W/boxes.list, plus
+  # STUB_OTHER_BOXES unlabeled ones, out of STUB_BOX_LIMIT.
+  "status ")
+    n=$(grep -c . "$W/boxes.list" 2>/dev/null || true)
+    json --argjson c "$(( ${n:-0} + ${STUB_OTHER_BOXES:-0} ))" --argjson l "${STUB_BOX_LIMIT:-6}" \
+      '{ok:true,data:{service:"up",boxes:{count:$c,limit:$l}}}' ;;
   "box ls")
-    if [[ -e "$W/box.exists" ]]; then json '{ok:true,data:{boxes:[{id:"box_test"}]}}'
-    else json '{ok:true,data:{boxes:[]}}'; fi ;;
-  "box get") json '{ok:true,data:{id:"box_test",state:"running",template:"t",vcpus:4,memory_mib:16384}}' ;;
-  "box create") touch "$W/box.exists"; json '{ok:true,data:{id:"box_test"}}' ;;
+    json --rawfile ids "$W/boxes.list" '{ok:true,data:{boxes:[$ids | split("\n")[] | select(length>0) | {id:.}]}}' ;;
+  "box get") json --arg id "$3" '{ok:true,data:{id:$id,state:"running",template:"t",vcpus:4,memory_mib:16384}}' ;;
+  "box create")
+    key=""; for ((i = 3; i <= $#; i++)); do [[ "${!i}" == --idempotency-key ]] && { j=$((i + 1)); key="${!j}"; }; done
+    id=$(sed -n "s/^${key} //p" "$W/keys" 2>/dev/null)
+    if [[ -z "$id" ]]; then
+      n=$(grep -c . "$W/boxes.list" 2>/dev/null || true)
+      if (( ${n:-0} + ${STUB_OTHER_BOXES:-0} >= ${STUB_BOX_LIMIT:-6} )); then
+        json '{ok:false,error:{code:"limit_reached",message:"the account is at its box limit"}}'; exit 1
+      fi
+      if (( ${n:-0} == 0 )); then id=box_test; else id="box_$(( n + 1 ))"; fi
+      echo "$key $id" >>"$W/keys"; echo "$id" >>"$W/boxes.list"
+    fi
+    json --arg id "$id" '{ok:true,data:{id:$id}}' ;;
   "box cp-in")
     cp "$4" "$5"; [[ "${6:-}" != --mode ]] || chmod "$7" "$5"; json '{ok:true}' ;;
   "box cp-out")
@@ -63,6 +87,7 @@ case "$1 ${2:-}" in
     pid=$(cat "$W/runs/$4.pid" 2>/dev/null) && kill -- "-$pid" 2>/dev/null
     echo "✓ $4 stopped" ;;
   "box exec")
+    box_id="$3"
     shift 3
     detach=0; envs=()
     while [[ $# -gt 0 && "$1" != -- ]]; do
@@ -74,7 +99,10 @@ case "$1 ${2:-}" in
       esac
     done
     shift
-    run=(env "HOME=$W/box" "${envs[@]}" "$@")
+    # box_test lives in $W/box; every other box in a home of its own.
+    if [[ "$box_id" == box_test ]]; then home="$W/box"; else home="$W/boxes/$box_id"; fi
+    mkdir -p "$home"
+    run=(env "HOME=$home" "${envs[@]}" "$@")
     if (( detach )); then
       id="run_$RANDOM$RANDOM"
       # Its own process group, so `box stop` ends it and everything it started.
@@ -189,7 +217,7 @@ DIR="$W/repo" driver status; rc=$?
 check "status on an account with no box creates none" \
   "$(( rc != 0 || $(grep -c 'box create' "$W/amber.log") != 0 ))" "rc=$rc $(cat "$W/out")"
 check "…and says there is none yet" "$(holds grep -q "none yet" "$W/out")" "$(cat "$W/out")"
-touch "$W/box.exists"
+grep -qx box_test "$W/boxes.list" 2>/dev/null || echo box_test >>"$W/boxes.list"
 
 reset_logs; fake_run 20260101T000000Z-aaaaaaaaaaaa-000001
 DIR="$W/repo" driver attach 20260101T000000Z-aaaaaaaaaaaa-000001
@@ -236,11 +264,11 @@ check "…and neither got past the disk preflight" \
   "$(cat "$W/box/.spiceai-signoff/runs/$id1/log" 2>&1)"
 
 # status where the service has no build template and there is no box.
-rm -f "$W/box.exists"; reset_logs
+: >"$W/boxes.list"; : >"$W/keys"; reset_logs
 STUB_NO_BUILD_TEMPLATE=1 DIR="$W/repo" driver status; rc=$?
 if [ "$rc" -eq 0 ] && grep -q "none yet" "$W/out"; then ok=0; else ok=1; fi
 check "status with no box and no build template says none yet" "$ok" "rc=$rc $(cat "$W/out")"
-touch "$W/box.exists"
+grep -qx box_test "$W/boxes.list" 2>/dev/null || echo box_test >>"$W/boxes.list"
 
 # The follow lock: a kernel lock on the run's follow.flock, released by the
 # kernel when its holder goes. Finished runs, so no GNU tail is needed.
@@ -418,6 +446,91 @@ else
   wait "$f"
   check "…and the first one's log is exact" "$(holds exact F4 16)" "$(cat "$XDG_STATE_HOME/spiceai-signoff-amber/runs/F4/log" | tr '\n' ' ')"
   unset SIGNOFF_AMBER_KEEPALIVE_SECONDS STUB_IDLE_SECONDS
+
+  # --- the pool: which box a branch's run goes to -------------------------
+  # The expected order is rendezvous hashing computed independently (Python's
+  # hashlib), not by the driver's own code.
+  rank() {
+    python3 -c 'import hashlib, sys
+b = sys.argv[1]
+print("\n".join(sorted(sys.argv[2:], key=lambda x: hashlib.sha256(f"{b}\n{x}".encode()).hexdigest()[:16], reverse=True)))' "$@"
+  }
+  pool_setup() {
+    : >"$W/boxes.list"; : >"$W/keys"
+    local b
+    for b in "$@"; do echo "$b" >>"$W/boxes.list"; mkdir -p "$W/boxes/$b/.spiceai-signoff"; done
+  }
+  holders=()
+  hold() { # hold BOX: a run holds the box's lease until release
+    local h="$W/boxes/$1/.spiceai-signoff"
+    mkdir -p "$h"; echo "run held-by-test: $1" >"$h/lease.holder"
+    # Its own process group: killing flock alone would leave its `sleep`
+    # holding the lock.
+    set -m; flock "$h/lease" sleep 300 & holders+=($!); set +m
+    for _ in $(seq 1 50); do ! flock -n "$h/lease" true && break; sleep 0.1; done
+  }
+  release() {
+    local p
+    for p in "${holders[@]}"; do kill -- "-$p" 2>/dev/null; done
+    wait "${holders[@]}" 2>/dev/null; holders=()
+  }
+  # launch BRANCH: start a run for a new branch and print the box it went to.
+  # Its runner stops at the disk preflight, so nothing builds or waits.
+  launch() {
+    (cd "$W/repo" && git checkout -q -B "$1" && git push -q origin "$1" \
+      && SIGNOFF_AMBER_MIN_DISK_GIB=999999 bash "$subject" --detach) >"$W/launch.out" 2>&1
+    sed -n 's/^✓ Started sign-off run .* in box \([^ ]*\) .*/\1/p' "$W/launch.out"
+  }
+
+  pool_setup box_a box_b box_c
+  want=$(rank p1 box_a box_b box_c | head -1); got=$(launch p1); again=$(launch p1)
+  check "a branch goes to its first choice of box" "$(holds [ "$got" = "$want" ])" "want $want, got $got: $(tail -2 "$W/launch.out")"
+  check "…and back to the same box next time" "$(holds [ "$again" = "$got" ])" "first $got, then $again"
+
+  ok=0; seen=""
+  for br in s1 s2 s3 s4 s5 s6; do
+    want=$(rank "$br" box_a box_b box_c | head -1); got=$(launch "$br")
+    [ "$got" = "$want" ] || { ok=1; echo "    $br: want $want, got $got"; }
+    seen="$seen $got"
+  done
+  check "branches follow their own first choices" "$ok" ""
+  distinct=$(printf '%s\n' $seen | sort -u | grep -c .)
+  check "…which spread them over the boxes" "$(holds [ "$distinct" -ge 2 ])" "boxes used:$seen"
+
+  order=$(rank p3 box_a box_b box_c); first=$(sed -n 1p <<<"$order"); second=$(sed -n 2p <<<"$order")
+  hold "$first"; got=$(launch p3); release
+  check "a busy first choice passes the run to the next free box" "$(holds [ "$got" = "$second" ])" "first $first busy, want $second, got $got"
+
+  reset_logs
+  hold box_a; hold box_b; hold box_c
+  got=$(STUB_BOX_LIMIT=6 launch p4)
+  check "with every box busy and room on the account, a box is added" \
+    "$(holds [ "$got" = box_4 ])" "got $got; $(tail -3 "$W/launch.out")"
+  check "…under a key for that box, so racing launches add one box" "$(holds grep -q -- '-4 box_4$' "$W/keys")" "$(cat "$W/keys")"
+
+  hold box_4
+  want=$(rank p5 box_a box_b box_c box_4 | head -1)
+  got=$(STUB_BOX_LIMIT=4 launch p5)
+  if [ "$got" = "$want" ] && grep -q "queueing on $want" "$W/launch.out" && [ "$(grep -c . "$W/boxes.list")" -eq 4 ]; then ok=0; else ok=1; fi
+  check "at the account's limit, a run queues on its first choice instead" "$ok" "want $want, got $got; $(tail -2 "$W/launch.out")"
+
+  got=$(STUB_BOX_LIMIT=6 STUB_OTHER_BOXES=2 launch p6)
+  if [ "$(grep -c . "$W/boxes.list")" -eq 4 ] && grep -q "queueing" "$W/launch.out"; then ok=0; else ok=1; fi
+  check "boxes the account uses for other things are not taken" "$ok" "$(cat "$W/boxes.list" | tr '\n' ' '); $(tail -1 "$W/launch.out")"
+
+  got=$(STUB_BOX_LIMIT=6 SIGNOFF_AMBER_BOXES=4 launch p7)
+  if [ "$(grep -c . "$W/boxes.list")" -eq 4 ] && grep -q "queueing" "$W/launch.out"; then ok=0; else ok=1; fi
+  check "SIGNOFF_AMBER_BOXES caps the pool" "$ok" "$(cat "$W/boxes.list" | tr '\n' ' '); $(tail -1 "$W/launch.out")"
+  release
+
+  got=$(SIGNOFF_AMBER_BOX=box_c launch p8)
+  check "SIGNOFF_AMBER_BOX pins the box" "$(holds [ "$got" = box_c ])" "got $got"
+
+  hold box_b
+  (cd "$W/repo" && bash "$subject" status) >"$W/out" 2>&1
+  if grep -q "Boxes: 4 (up to " "$W/out" && grep -q "box_b: .*lease: run held-by-test: box_b" "$W/out" && grep -q "box_a: .*lease: free" "$W/out"; then ok=0; else ok=1; fi
+  check "status lists every box with its lease" "$ok" "$(cat "$W/out")"
+  release
 fi
 
 echo
