@@ -161,6 +161,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU64, AtomicUsize,
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::OnceCell;
 use tokio::task;
+use vortex_datafusion::FileUpload;
 use vortex_datafusion::VortexFormat;
 use vortex_datafusion::VortexSource;
 use vortex_datafusion::WriteShardConfig;
@@ -14090,6 +14091,15 @@ impl CayenneTableProvider {
                 Some(config) => Arc::new(self.context.file_format().with_write_shard(config)),
                 None => Arc::clone(self.context.file_format()),
             },
+        };
+        let write_format = if self
+            .dataset_storage
+            .as_ref()
+            .is_some_and(|storage| storage.uploads_small_files_in_one_put())
+        {
+            Arc::new(write_format.with_file_upload(FileUpload::SinglePutWhenSmall))
+        } else {
+            write_format
         };
         let index_observer = self.lookup_index.as_ref().map(|state| {
             // A rewrite replaces files: it indexes every row before it is
