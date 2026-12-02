@@ -20,7 +20,10 @@ limitations under the License.
 
 use super::{Domain, invalid, registry::ObjectNativeCatalog};
 use crate::{
-    catalog::{CatalogResult, MemTierDurableCommit, MetadataCatalog, SnapshotSequenceCommit},
+    catalog::{
+        CatalogResult, ColdTombstoneKeep, MemTierDurableCommit, MetadataCatalog,
+        SnapshotSequenceCommit,
+    },
     metadata::{
         ColdTierFile, CreateTableOptions, DeleteFile, IndexRunRecord, InlinedData,
         InlinedDataStats, InlinedDelete, PartitionMetadata, SnapshotFile, SnapshotFileStatistics,
@@ -629,15 +632,10 @@ impl MetadataCatalog for ObjectNativeCatalog {
         table_id: &str,
         new_snapshot_id: &str,
         cold_files: &[ColdTierFile],
-        retain_tombstones_above: Option<i64>,
+        keep: ColdTombstoneKeep<'_>,
     ) -> CatalogResult<()> {
         self.for_table(table_id)
-            .commit_overwrite_to_cold(
-                table_id,
-                new_snapshot_id,
-                cold_files,
-                retain_tombstones_above,
-            )
+            .commit_overwrite_to_cold(table_id, new_snapshot_id, cold_files, keep)
             .await
     }
     async fn swap_cold_tier_files(

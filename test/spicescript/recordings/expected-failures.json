@@ -2093,6 +2093,10 @@
       "key": "assert-status: {\"dataset\":\"slow\",\"ready\":false}",
       "kind": "status",
       "signature": "expected ready=false, saw status=Ready ready=true message=",
+      "also": [
+        "expected ready=false, saw status=Refreshing ready=true message="
+      ],
+      "varies": true,
       "group": "other",
       "may-pass": true
     },

@@ -952,6 +952,16 @@ impl Spiced {
     /// Runs a statement over Flight SQL `ExecuteUpdate`, returning the count
     /// of rows it reports affected.
     pub async fn flight_update(&self, sql: &str, key: &Key) -> Result<i64> {
+        let mut client = self.flight_sql_client(key).await?;
+        Ok(client.execute_update(sql.to_string(), None).await?)
+    }
+
+    /// A Flight SQL client, connected and (with a key) authenticated, for
+    /// several statements on one connection.
+    pub async fn flight_sql_client(
+        &self,
+        key: &Key,
+    ) -> Result<arrow_flight::sql::client::FlightSqlServiceClient<tonic::transport::Channel>> {
         use arrow_flight::sql::client::FlightSqlServiceClient;
         let channel =
             tonic::transport::Endpoint::from_shared(format!("http://127.0.0.1:{}", self.flight))?
@@ -967,7 +977,7 @@ impl Spiced {
         if let Some(key) = key {
             client.handshake("spicescript", &key).await?;
         }
-        Ok(client.execute_update(sql.to_string(), None).await?)
+        Ok(client)
     }
 
     /// Runs `sql` as a Flight SQL prepared statement with `parameters` bound,
@@ -1023,6 +1033,7 @@ impl Spiced {
                     serde_json::Value::Number(n) if n.is_i64() => arrow::datatypes::DataType::Int64,
                     serde_json::Value::Number(_) => arrow::datatypes::DataType::Float64,
                     serde_json::Value::Bool(_) => arrow::datatypes::DataType::Boolean,
+                    serde_json::Value::Object(_) => arrow::datatypes::DataType::Binary,
                     serde_json::Value::Null => arrow::datatypes::DataType::Null,
                     _ => arrow::datatypes::DataType::Utf8,
                 };
@@ -1030,7 +1041,30 @@ impl Spiced {
                     Some(arrow::datatypes::DataType::Null) | None => from_value,
                     Some(declared) => declared,
                 };
-                let column: ArrayRef = if text.is_none() {
+                let column: ArrayRef = if let Some(binary) = value.as_object() {
+                    ensure!(
+                        binary.len() == 1,
+                        "a binary parameter has only a `binary` key"
+                    );
+                    let hex = binary
+                        .get("binary")
+                        .and_then(serde_json::Value::as_str)
+                        .context("a binary parameter is {binary: <hex string>}")?;
+                    let bytes = hex::decode(hex).context("invalid hexadecimal binary parameter")?;
+                    let raw: ArrayRef =
+                        Arc::new(arrow::array::BinaryArray::from(vec![bytes.as_slice()]));
+                    ensure!(
+                        matches!(
+                            target,
+                            arrow::datatypes::DataType::Binary
+                                | arrow::datatypes::DataType::LargeBinary
+                                | arrow::datatypes::DataType::BinaryView
+                        ),
+                        "binary parameter {} has incompatible declared type {target}",
+                        i + 1
+                    );
+                    arrow::compute::cast(&raw, &target)?
+                } else if text.is_none() {
                     arrow::array::new_null_array(&target, 1)
                 } else {
                     let raw: ArrayRef = Arc::new(StringArray::from(vec![text]));

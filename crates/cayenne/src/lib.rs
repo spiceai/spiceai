@@ -127,7 +127,7 @@ pub mod stats;
 pub mod stats_aggregate;
 
 pub use catalog::MetadataCatalog;
-pub use catalog::{CatalogError, CatalogResult};
+pub use catalog::{CatalogError, CatalogResult, ColdTombstoneKeep};
 pub use catalog_provider::{
     CayenneCatalogProvider, CayenneCatalogProviderConfig, CayenneSchemaProvider,
 };
@@ -141,7 +141,9 @@ pub use metadata::{
     CdcDurability, DataFile, DeleteFile, InlinedData, InlinedDataStats, InlinedDelete,
     ObjectStoreConfig, PartitionMetadata, StorageClass, TableMetadata, TableStatistics,
 };
-pub use metastore::sqlite::{SqliteAutoVacuum, SqliteMetastoreConfig, set_sqlite_metastore_config};
+pub use metastore::sqlite::{
+    SqliteAutoVacuum, SqliteMetastoreConfig, set_sqlite_metastore_config, sqlite_metastore_config,
+};
 #[cfg(feature = "partition-table-provider")]
 pub use partition_creator::{CayennePartitionCreator, partition_column_labels};
 pub use provider::RebuildableWrite;
