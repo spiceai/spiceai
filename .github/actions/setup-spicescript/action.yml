@@ -98,6 +98,9 @@ runs:
         unzip -o "$RUNNER_TEMP/duckdb.zip" -d "$RUNNER_TEMP/duckdb"
         echo "$RUNNER_TEMP/duckdb" >> "$GITHUB_PATH"
 
+    - name: Install SQLite CLI and ADBC driver
+      uses: $/.github/actions/setup-sqlite-adbc
+
     # The search and embedding scripts download a Hub model at startup. Without
     # a token they share the pool's anonymous per-IP quota, and a rate limit fails
     # every one of them at once as "model 'potion' … failed to load".

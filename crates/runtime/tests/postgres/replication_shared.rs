@@ -2257,21 +2257,22 @@ async fn a_quiet_dataset_resumes_across_a_restart_rather_than_rebuilding()
     Ok(())
 }
 
-/// Regression for #14523: a graceful shutdown records the position the slot was
-/// acknowledged to on a quiet dataset's behalf, so the next start resumes.
+/// Regression for #14523: a graceful shutdown records the position the slot
+/// credited a quiet dataset with, so the next start resumes from it.
 ///
-/// Between two carry-forwards (`watermark_flush_interval` apart — see the test
-/// above) the slot's acknowledgement runs ahead of the recorded position, and the
-/// pump's final flush at shutdown is what closes that gap. It only closes it if
-/// the process waits for it: the runtime signals shutdown and, without
-/// `drain_shutdown`, is gone before the pump has noticed, leaving the recorded
-/// position behind the acknowledged one — which the next start reads as changes
-/// acknowledged but never applied, and answers with a full re-read.
+/// An idle member is credited to the server's WAL end by keepalives, which route
+/// no envelope; the recorded position follows on `watermark_flush_interval`, and
+/// the pump's final flush at shutdown is what records the credit made since the
+/// last one. It only runs if the process waits for it: the runtime signals
+/// shutdown and, without `drain_shutdown`, is gone before the pump has noticed.
+/// The slot is never acknowledged past a member's recorded position, so a lost
+/// final flush no longer costs a rebuild, but it leaves the recorded position
+/// behind what was applied, and the slot holding WAL it no longer needs.
 ///
-/// The flush interval is set far beyond the test's length, and the drift is
+/// The flush interval is set far beyond the test's length, and the credit is
 /// built from WAL that reaches no member, so nothing wakes the position writer
-/// and only the shutdown flush can carry the position forward; the assertion is
-/// on what was recorded, not on timing.
+/// and only the shutdown flush can record it; the assertion is on what was
+/// recorded, not on timing.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_graceful_shutdown_records_the_acknowledged_position_so_a_restart_resumes()
 -> Result<(), anyhow::Error> {
@@ -2303,17 +2304,16 @@ async fn a_graceful_shutdown_records_the_acknowledged_position_so_a_restart_resu
         .recorded_lsn()
         .ok_or_else(|| anyhow::anyhow!("the member must record a position while attached"))?;
 
-    // Drive the slot's acknowledgement past that position with WAL from a table
-    // outside the publication. It reaches no member, so no member commits and
-    // nothing wakes the position writer; the slot moves only through keepalive
-    // crediting. A second published table would not do: each of its commits wakes
-    // the writer, every writer pass also carries idle members forward
-    // (`publish_idle_positions`), and the quiet table's recorded position would
-    // follow the slot instead of drifting behind it.
+    // Stream WAL past that position from a table outside the publication. It
+    // reaches no member, so no member commits and nothing wakes the position
+    // writer; the quiet member moves only through keepalive crediting. A second
+    // published table would not do: each of its commits wakes the writer, every
+    // writer pass also carries idle members forward (`publish_idle_positions`),
+    // and the quiet table's position would be recorded before the shutdown.
     create_table(&source, "unpublished", &[]).await?;
 
     let deadline = std::time::Instant::now() + Duration::from_mins(1);
-    let mut drifted = false;
+    let mut streamed: Option<(u64, i64)> = None;
     let mut churn_id = 0;
     while std::time::Instant::now() < deadline {
         churn_id += 1;
@@ -2323,23 +2323,49 @@ async fn a_graceful_shutdown_records_the_acknowledged_position_so_a_restart_resu
                 &[&churn_id],
             )
             .await?;
-        // Strictly past: an acknowledgement equal to the recorded position is
-        // not the `AcknowledgedPast` state this test exists to construct.
-        if slot_acked_strictly_past(&source, &lsn_text(recorded)).await? {
-            drifted = true;
+        streamed = walsender_sent_past(&source, &lsn_text(recorded)).await?;
+        if streamed.is_some() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
-    anyhow::ensure!(
-        drifted,
-        "the test could not reach the state it exists to cover: the slot never acknowledged past \
-         the quiet table's recorded position, so no drift was constructed"
-    );
+    let (sent, sent_at_ms) = streamed.ok_or_else(|| {
+        anyhow::anyhow!(
+            "the test could not reach the state it exists to cover: the server never streamed \
+             WAL past the quiet table's recorded position, so there was nothing to credit"
+        )
+    })?;
+
+    // A keepalive carries the server's sent position and its clock, read in that
+    // order, and the pump credits idle members from it before it emits the
+    // heartbeat stamped with that clock. A heartbeat stamped after the moment the
+    // sent position was seen past `sent` therefore proves the quiet member has
+    // been credited to at least `sent`.
+    let credit_deadline = std::time::Instant::now() + Duration::from_mins(1);
+    loop {
+        let envelope = next_envelope(&mut quiet, "quiet heartbeat").await?;
+        let stamped_ms = envelope.source_commit_ts_ms();
+        envelope.commit().await?;
+        if stamped_ms.is_some_and(|ms| ms > sent_at_ms) {
+            break;
+        }
+        anyhow::ensure!(
+            std::time::Instant::now() < credit_deadline,
+            "no heartbeat stamped after {sent_at_ms} ms arrived, so the quiet member was never \
+             shown to be credited past its recorded position"
+        );
+    }
     anyhow::ensure!(
         store.recorded_lsn() == Some(recorded),
         "the recorded position moved before shutdown, so this test would pass for the wrong \
          reason: the flush interval is {far_off:?} and only the shutdown flush should move it"
+    );
+    let (_, acknowledged) = slot_acked_past(&source, &lsn_text(recorded)).await?;
+    anyhow::ensure!(
+        !slot_acked_strictly_past(&source, &lsn_text(recorded)).await?,
+        "the slot is acknowledged to {acknowledged}, past the recorded {}: a restart would find \
+         changes acknowledged but never recorded as applied, and rebuild",
+        lsn_text(recorded)
     );
 
     // --- 2. Shut down the way the runtime does: signal, then wait for every
@@ -2353,18 +2379,22 @@ async fn a_graceful_shutdown_records_the_acknowledged_position_so_a_restart_resu
     let recorded_after = store
         .recorded_lsn()
         .ok_or_else(|| anyhow::anyhow!("the position must still be recorded after shutdown"))?;
-    let (_, acknowledged) = slot_acked_past(&source, &lsn_text(recorded)).await?;
-    let acknowledged_past_recorded =
-        slot_acked_strictly_past(&source, &lsn_text(recorded_after)).await?;
     anyhow::ensure!(
-        !acknowledged_past_recorded,
-        "the slot is acknowledged to {acknowledged}, past the recorded {}: the shutdown flush \
-         did not carry the quiet table's position forward before the drain completed",
+        recorded_after >= sent,
+        "the shutdown recorded {} for the quiet table, behind the {} it had been credited to: the \
+         shutdown flush did not record the credit before the drain completed",
+        lsn_text(recorded_after),
+        lsn_text(sent)
+    );
+    let (_, acknowledged) = slot_acked_past(&source, &lsn_text(recorded_after)).await?;
+    anyhow::ensure!(
+        !slot_acked_strictly_past(&source, &lsn_text(recorded_after)).await?,
+        "the slot is acknowledged to {acknowledged}, past the recorded {}",
         lsn_text(recorded_after)
     );
 
-    // --- 3. Restart against what was recorded: the slot is acknowledged to it,
-    // so there is nothing to rebuild for. ---
+    // --- 3. Restart against what was recorded: the slot is acknowledged no
+    // further than it, so there is nothing to rebuild for. ---
     drop(quiet);
     wait_for_walsender_count(&source, 0).await?;
     let mut restarted = start_replication_stream(input_with_contents(
@@ -2376,8 +2406,8 @@ async fn a_graceful_shutdown_records_the_acknowledged_position_so_a_restart_resu
     let envelope = next_envelope(&mut restarted, "first envelope after the restart").await?;
     anyhow::ensure!(
         !envelope.history_unavailable(),
-        "a quiet dataset was asked to rebuild after a graceful shutdown: the position the slot \
-         was acknowledged to on its behalf must be recorded before the process exits"
+        "a quiet dataset was asked to rebuild after a graceful shutdown: the slot must not be \
+         acknowledged past the position recorded for it"
     );
     envelope.commit().await?;
 
@@ -2388,6 +2418,29 @@ async fn a_graceful_shutdown_records_the_acknowledged_position_so_a_restart_resu
         .simple_query(&format!("DROP PUBLICATION IF EXISTS {PUBLICATION}"))
         .await?;
     Ok(())
+}
+
+/// The walsender streaming [`SLOT`] has sent WAL strictly past `lsn`: returns the
+/// sent position and the server's clock, in milliseconds since the Unix epoch, at
+/// which it was read, or `None` while it has not.
+async fn walsender_sent_past(
+    client: &tokio_postgres::Client,
+    lsn: &str,
+) -> Result<Option<(u64, i64)>, anyhow::Error> {
+    let row = client
+        .query_opt(
+            "SELECT (r.sent_lsn - '0/0'::pg_lsn)::bigint, \
+                    floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint \
+             FROM pg_stat_replication r \
+             JOIN pg_replication_slots s ON s.active_pid = r.pid \
+             WHERE s.slot_name = $2 AND r.sent_lsn > $1::text::pg_lsn",
+            &[&lsn, &SLOT],
+        )
+        .await?;
+    row.map(|row| -> Result<(u64, i64), anyhow::Error> {
+        Ok((u64::try_from(row.get::<_, i64>(0))?, row.get(1)))
+    })
+    .transpose()
 }
 
 /// Regression for #11289 variant 2: a dataset removed from the Spicepod, whose

@@ -1,0 +1,38 @@
+name: adbc-errors
+duration: 1s
+description: >
+  ADBC configuration errors leave the affected dataset in Error and name
+  the cause, while a valid SQLite dataset beside them continues to serve.
+sources:
+  src: { kind: sqlite }
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: adbc-errors
+  datasets:
+    - { from: 'adbc:healthy', name: healthy, params: '${sources.src.adbc_params}' }
+    - { from: 'adbc:nonexistent_table', name: missing_table, params: '${sources.src.adbc_params}' }
+    - from: adbc:healthy
+      name: in_memory
+      params: { $merge: '${sources.src.adbc_params}', adbc_uri: ':memory:' }
+    - from: adbc:healthy
+      name: missing_driver
+      params: { adbc_uri: '${sources.src.path}' }
+    - from: adbc:healthy
+      name: invalid_driver
+      params: { adbc_driver: nonexistent_driver_xyz, adbc_uri: '${sources.src.path}' }
+    - from: adbc:healthy
+      name: invalid_uri
+      params: { $merge: '${sources.src.adbc_params}', adbc_uri: '${instance.dir}/no-such-directory/db.sqlite' }
+steps:
+  - source-exec:
+      src: CREATE TABLE healthy (id INTEGER); INSERT INTO healthy VALUES (1), (2);
+  - start: { ready: false }
+  - assert-status: { dataset: healthy, status: Ready }
+  - query: SELECT * FROM healthy ORDER BY id
+    expect: { oracle: src }
+  - assert-status: { dataset: missing_table, status: Error, message-contains: 'Failed to load the dataset missing_table (adbc). NotFound: GetTableSchema: no such table: main.nonexistent_table' }
+  - assert-status: { dataset: in_memory, status: Error, message-contains: "In-memory database URIs (e.g., ':memory:') are not supported because each pooled connection creates an isolated database, leading to data inconsistency" }
+  - assert-status: { dataset: missing_driver, status: Error, message-contains: 'Missing required parameter: adbc_driver' }
+  - assert-status: { dataset: invalid_driver, status: Error, message-contains: "Failed to load ADBC driver 'nonexistent_driver_xyz'" }
+  - assert-status: { dataset: invalid_uri, status: Error, message-contains: "IO: failed to open '***':" }

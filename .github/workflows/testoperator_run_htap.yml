@@ -585,25 +585,35 @@ jobs:
       # (substituted by the "Scope the Cayenne datalake tier to this run" step), so this drops
       # exactly this run's objects, never those of a run still in flight; the
       # hand-tuned `-cold` configs use fixed `cayenne-cold-sf*` prefixes, dropped after their own
-      # runs. `mc` + the `spice-minio` alias come from the Install MinIO step above. Runs on
+      # runs. The `-vnext-s3` configs keep their `runtime.state` under
+      # `s3://benchmarks/cayenne-object-native-state/<run id>-<attempt>/` (testoperator resolves both), dropped
+      # the same way. `mc` + the `spice-minio` alias come from the Install MinIO step above. Runs on
       # failure/cancel too so a crashed run leaves no orphans.
-      - name: Clean up Cayenne datalake-tier S3 objects
+      - name: Clean up Cayenne datalake-tier and state S3 objects
         if: always()
         env:
           SPICEPOD: ${{ steps.set_spicepod_path.outputs.SPICEPOD_PATH }}
         run: |
-          if ! grep -q 'cayenne_datalake_location' "${SPICEPOD}" 2>/dev/null; then
-            echo "No datalake tier in ${SPICEPOD:-<unset>}; nothing to clean."
-            exit 0
+          # An empty id would widen each recursive delete to every run's objects.
+          : "${GITHUB_RUN_ID:?}" "${GITHUB_RUN_ATTEMPT:?}"
+          prefixes=()
+          if grep -q 'cayenne_datalake_location' "${SPICEPOD}" 2>/dev/null; then
+            prefixes+=("cayenne-datalake/${GITHUB_RUN_ID}")
           fi
-          if ! command -v mc >/dev/null 2>&1; then
-            echo "mc client not found; skipping datalake-tier S3 cleanup."
-            exit 0
+          if grep -qF "location: s3://benchmarks/cayenne-object-native-state/\${env:GITHUB_RUN_ID}-\${env:GITHUB_RUN_ATTEMPT}/" "${SPICEPOD}" 2>/dev/null; then
+            prefixes+=("cayenne-object-native-state/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}")
           fi
-          prefixes=("cayenne-datalake/${GITHUB_RUN_ID}")
           case "${SPICEPOD}" in
             *-cold*) prefixes+=(cayenne-cold-sf1000 cayenne-cold-sf10) ;;
           esac
+          if [ "${#prefixes[@]}" -eq 0 ]; then
+            echo "No datalake tier or S3 state in ${SPICEPOD:-<unset>}; nothing to clean."
+            exit 0
+          fi
+          if ! command -v mc >/dev/null 2>&1; then
+            echo "mc client not found; skipping datalake-tier and state S3 cleanup."
+            exit 0
+          fi
           # Non-fatal: a cleanup miss must never fail the benchmark run, so every mc call is guarded
           # with `|| true`. We print a one-line size/count summary per prefix (mc du) before deleting.
           for prefix in "${prefixes[@]}"; do
