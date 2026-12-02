@@ -175,6 +175,13 @@ struct Inner {
     since_floor: Vec<(u64, Vec<Record>)>,
     /// The commit of the last checkpoint staged; its floor publishes with the next commit.
     staged_checkpoint: u64,
+    /// The checkpoint uploading beside the commits, and its commit. Its floor
+    /// is recorded at the first commit after the upload finishes, so no commit
+    /// waits for the upload.
+    checkpoint_upload: Option<(
+        u64,
+        tokio::task::JoinHandle<object_store_occ::headlog::Result<()>>,
+    )>,
     /// Changes accepted and visible on this node but not yet committed, one
     /// buffer per set of tables they touch, oldest first. A buffer commits as one
     /// record at an acknowledgement point for one of its tables, or with the

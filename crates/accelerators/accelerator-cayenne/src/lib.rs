@@ -2498,7 +2498,7 @@ impl CayenneAccelerator {
             // and disk footprint, at identical convergence); `file` remains
             // the explicit conservative opt-out.
             let mut cdc_durability_explicit = false;
-            if workload.in_state_location {
+            if workload.placement == autotune::DataPlacement::StateLocation {
                 // In the state location a CDC row is visible once its commit lands
                 // there, on the writer as on every replica: every apply commits
                 // before its rows are served or its source position acknowledged,
@@ -3315,11 +3315,16 @@ impl CayenneAccelerator {
         // object store; if S3 Express params linger while mode is memory, treat
         // them as inactive so we don't fail with a missing object-store error.
         let is_s3_express = !memory_mode && s3::is_s3_express_data_path(source);
-        let in_state_location = !memory_mode
+        let placement = if !memory_mode
             && catalog
                 .as_any()
                 .downcast_ref::<cayenne::metastore::object_native::ObjectNativeCatalog>()
-                .is_some();
+                .is_some()
+        {
+            autotune::DataPlacement::StateLocation
+        } else {
+            autotune::DataPlacement::DataPath
+        };
         let workload = build_workload_profile(
             source,
             acceleration,
@@ -3327,7 +3332,7 @@ impl CayenneAccelerator {
             &primary_keys,
             on_conflict.as_ref(),
         )
-        .in_state_location(in_state_location);
+        .with_placement(placement);
         let mut vortex_config = Self::get_vortex_config_with_footer_cache(
             table_name,
             source,

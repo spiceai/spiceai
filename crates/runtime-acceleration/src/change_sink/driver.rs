@@ -635,6 +635,14 @@ impl Owner {
                 .checked_add(limits.max_age)
         });
         let mut linger = None;
+        // While the previous write's publication is in flight, its commit holds
+        // the backend, so a burst applied now would only wait to commit on its
+        // own. Inputs that arrive meanwhile join this burst instead, and it
+        // commits them together once the previous one lands.
+        let mut in_flight = self
+            .pending
+            .clone()
+            .filter(|publication| !publication.is_ready());
         let reason = loop {
             if burst.is_full() {
                 break if limits.is_some_and(|limits| burst.len() >= limits.max_inputs.max(1)) {
@@ -652,24 +660,41 @@ impl Owner {
                     if *self.closing.borrow() {
                         break "shutdown";
                     }
-                    if limits.is_none_or(|limits| limits.max_age.is_zero()) {
-                        break "buffer_drained";
-                    }
-                    let Some(deadline) = deadline else {
-                        break "deadline";
-                    };
-                    if Instant::now() >= deadline {
-                        break "deadline";
-                    }
-                    linger.get_or_insert_with(Instant::now);
-                    tokio::select! {
-                        biased;
-                        _ = self.closing.changed() => break "shutdown",
-                        () = tokio::time::sleep_until(deadline.into()) => break "deadline",
-                        command = self.receiver.recv() => match command {
-                            Some(command) => command,
-                            None => break "channel_closed",
-                        },
+                    if let Some(publication) = in_flight.clone() {
+                        linger.get_or_insert_with(Instant::now);
+                        tokio::select! {
+                            biased;
+                            _ = self.closing.changed() => break "shutdown",
+                            // Its result is the settle's to report.
+                            _ = publication.wait() => {
+                                in_flight = None;
+                                continue;
+                            }
+                            command = self.receiver.recv() => match command {
+                                Some(command) => command,
+                                None => break "channel_closed",
+                            },
+                        }
+                    } else {
+                        if limits.is_none_or(|limits| limits.max_age.is_zero()) {
+                            break "buffer_drained";
+                        }
+                        let Some(deadline) = deadline else {
+                            break "deadline";
+                        };
+                        if Instant::now() >= deadline {
+                            break "deadline";
+                        }
+                        linger.get_or_insert_with(Instant::now);
+                        tokio::select! {
+                            biased;
+                            _ = self.closing.changed() => break "shutdown",
+                            () = tokio::time::sleep_until(deadline.into()) => break "deadline",
+                            command = self.receiver.recv() => match command {
+                                Some(command) => command,
+                                None => break "channel_closed",
+                            },
+                        }
                     }
                 }
             };

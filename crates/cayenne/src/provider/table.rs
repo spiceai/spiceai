@@ -184,6 +184,13 @@ use vortex_datafusion::VortexRuntimeAccessPlanProvider;
 use vortex_datafusion::VortexWriteObserver;
 
 const POST_WRITE_MAINTENANCE_DEBOUNCE: Duration = Duration::from_millis(100);
+/// The post-write maintenance debounce of a table in the state location. Each
+/// pass that persists statistics commits a record to the dataset's log, and the
+/// log takes one commit at a time, so on a steady change stream a 100 ms
+/// debounce adds a statistics commit after nearly every change and delays the
+/// next change's commit behind it. A longer debounce folds the statistics of
+/// the changes in between into one commit.
+const POST_WRITE_MAINTENANCE_DEBOUNCE_IN_LOCATION: Duration = Duration::from_secs(1);
 /// First wait of a post-write manifest rebuild retried because
 /// `compaction_lock` was held; doubles up to the maximum below.
 const MANIFEST_REBUILD_RETRY_INITIAL_BACKOFF: Duration = Duration::from_millis(10);
@@ -27592,8 +27599,13 @@ impl CayenneTableProvider {
     }
 
     async fn run_post_write_maintenance_loop(self) {
+        let debounce = if self.data_in_object_native_location() {
+            POST_WRITE_MAINTENANCE_DEBOUNCE_IN_LOCATION
+        } else {
+            POST_WRITE_MAINTENANCE_DEBOUNCE
+        };
         loop {
-            tokio::time::sleep(POST_WRITE_MAINTENANCE_DEBOUNCE).await;
+            tokio::time::sleep(debounce).await;
 
             let state = self.post_write_maintenance.take_state();
 

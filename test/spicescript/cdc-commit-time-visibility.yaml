@@ -6,8 +6,9 @@ description: >
   location and one Postgres source, with Cayenne's default settings. Once the
   writer answers with a change, the replica answers with it too on its next
   query, and still does right after the writer is killed, before it takes the
-  dataset over; after the takeover it serves every row once. Every answer is
-  checked against the source.
+  dataset over; after the takeover it serves every row once. A dataset that
+  sets `cayenne_cdc_durability` loads with a warning that the parameter no
+  longer applies. Every answer is checked against the source.
 
 sources:
   # One database for both instances: they share its replication slot.
@@ -44,6 +45,16 @@ spicepod:
         mode: file
         refresh_mode: changes
         primary_key: o_id
+    # Sets the retired parameter: ignored, with a warning on each instance.
+    - from: postgres:public.regions
+      name: regions
+      params: ${sources.src.params}
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: full
+        params: { cayenne_cdc_durability: memory }
 
 defaults:
   # The instances work together, so they run side by side; each answers from
@@ -57,6 +68,8 @@ steps:
       src: |
         CREATE TABLE orders (o_id bigint PRIMARY KEY, o_status char(1), o_v bigint);
         INSERT INTO orders SELECT i, 'O', i FROM generate_series(1, 1000) AS i;
+        CREATE TABLE regions (r_id bigint PRIMARY KEY, r_name text);
+        INSERT INTO regions VALUES (1, 'east'), (2, 'west');
     only: a
 
   # A starts first and writes the dataset; B serves it as a replica.
@@ -70,6 +83,10 @@ steps:
   - query: SELECT count(*) AS n, sum(o_v) AS s FROM orders
     eventually: 60s
     only: b
+  - assert-log: { contains: "Dataset 'regions' .cayenne. ignores `cayenne_cdc_durability`, which no longer applies. Remove it." }
+    eventually: 30s
+  - query: SELECT r_id, r_name FROM regions ORDER BY r_id
+    eventually: 60s
 
   # A applies a change (no delete, which would commit at once). Once A answers
   # with it, the change is committed, so B's next query answers with it too,

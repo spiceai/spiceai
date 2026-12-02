@@ -465,11 +465,21 @@ pub(crate) struct WorkloadProfile {
     /// index, and sort metadata are useful adaptive warm-start signals even when
     /// rough sizing is unavailable.
     pub inferred_metadata: InferredMetadata,
-    /// The table's data and commits are in `runtime.state.location` (the
-    /// object-native metastore). There a CDC row becomes visible when its commit
-    /// lands in the location, on the writer as on every replica, so the table
-    /// never holds uncommitted rows in the in-memory CDC tier.
-    pub in_state_location: bool,
+    /// Where the table's data and commits are.
+    pub placement: DataPlacement,
+}
+
+/// Where a table's data and commits are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum DataPlacement {
+    /// At its data path, with the SQLite metastore.
+    #[default]
+    DataPath,
+    /// In `runtime.state.location`, with the object-native metastore. There a
+    /// CDC row becomes visible when its commit lands in the location, on the
+    /// writer as on every replica, so the table never holds uncommitted rows in
+    /// the in-memory CDC tier.
+    StateLocation,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -526,15 +536,14 @@ impl WorkloadProfile {
             row_count: inferred.row_count,
             table_bytes: inferred.table_bytes,
             inferred_metadata: InferredMetadata::from_schema(inferred),
-            in_state_location: false,
+            placement: DataPlacement::DataPath,
         }
     }
 
-    /// This profile for a table whose data and commits are, or are not, in
-    /// `runtime.state.location` (see [`Self::in_state_location`]).
+    /// This profile for a table whose data and commits are at `placement`.
     #[must_use]
-    pub fn in_state_location(mut self, in_state_location: bool) -> Self {
-        self.in_state_location = in_state_location;
+    pub fn with_placement(mut self, placement: DataPlacement) -> Self {
+        self.placement = placement;
         self
     }
 
@@ -796,6 +805,7 @@ mod tests {
             row_count: Some(rows),
             table_bytes: None,
             inferred_metadata: InferredMetadata::Present,
+            placement: DataPlacement::DataPath,
         };
 
         // A small upsert table sizes the keyset DOWN to what it needs (saving
@@ -1105,6 +1115,7 @@ mod tests {
                 row_count: Some(5_000_000_000),
                 table_bytes: Some(2_000_000_000_000),
                 inferred_metadata: InferredMetadata::Present,
+                placement: DataPlacement::DataPath,
             },
         ];
 

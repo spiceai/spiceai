@@ -447,7 +447,11 @@ impl CayenneAccelerator {
             return;
         };
         let dataset = source.name().to_string();
-        if self.vnext_notices.lock().insert(format!("{dataset}\0{param}")) {
+        if self
+            .vnext_notices
+            .lock()
+            .insert(format!("{dataset}\0{param}"))
+        {
             // The accelerator crate's own target is below the default log level;
             // this line is for the operator.
             tracing::warn!(

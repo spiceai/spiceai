@@ -599,6 +599,23 @@ impl Inner {
     /// Checkpoint at the newest sealed batch once enough batches are listed. The
     /// root is the floor state with every record up to that batch end applied.
     pub(super) async fn maybe_checkpoint(&mut self) -> CatalogResult<()> {
+        if !matches!(self.head, Head::Writer(_)) {
+            return Ok(());
+        }
+        // A staged checkpoint uploads beside the commits. Its floor is recorded
+        // once the upload has finished, and publishes with the next commit;
+        // until then no other checkpoint starts.
+        if let Some((at, upload)) = self.checkpoint_upload.take() {
+            if !upload.is_finished() {
+                self.checkpoint_upload = Some((at, upload));
+                return Ok(());
+            }
+            upload.await.map_err(invalid)?.map_err(invalid)?;
+            self.writer_mut()?.record_checkpoint(at).map_err(invalid)?;
+            self.staged_checkpoint = at;
+            self.collect();
+            return Ok(());
+        }
         let Head::Writer(writer) = &self.head else {
             return Ok(());
         };
@@ -632,12 +649,11 @@ impl Inner {
             }
         }
         let root = cayenne_metastore_actions::state_as_root(&self.floor_state).encode_to_vec();
-        self.writer_mut()?
-            .publish_checkpoint(at, root.into())
-            .await
+        let upload = self
+            .writer_mut()?
+            .stage_checkpoint(at, root.into())
             .map_err(invalid)?;
-        self.staged_checkpoint = at;
-        self.collect();
+        self.checkpoint_upload = Some((at, tokio::spawn(upload)));
         Ok(())
     }
 
@@ -1475,6 +1491,7 @@ impl Inner {
                 floor_state,
                 since_floor,
                 staged_checkpoint: 0,
+                checkpoint_upload: None,
                 pending: Vec::new(),
                 immediate,
             },
@@ -1556,6 +1573,8 @@ impl Inner {
         self.revision += 1;
         self.floor_state = replayed.floor_state;
         self.since_floor = replayed.since_floor;
+        // An upload staged from the replaced floor state is not recorded.
+        self.checkpoint_upload = None;
         self.head = Head::Replica(Box::new(reader));
         Ok(())
     }
