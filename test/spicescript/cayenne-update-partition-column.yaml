@@ -3,7 +3,9 @@ duration: 5s
 description: >
   Partitioned Cayenne refuses SQL UPDATEs that change partition columns, with
   or without a primary key and on either metastore. Unpartitioned tables
-  apply the updates. Refused statements leave all rows unchanged.
+  apply the updates. Every keyed variant refuses an UPDATE that gives a row a
+  key another row keeps, in another partition when partitioned. Refused
+  statements leave all rows unchanged.
 
 sources:
   src: { kind: postgres }
@@ -13,6 +15,13 @@ matrix:
 
 variants:
   plain: { when: { key: primary-key }, datasets: { ev: { acceleration: { primary_key: id } } } }
+  object-native-plain:
+    when: { key: primary-key }
+    spicepod:
+      runtime:
+        params: { cayenne_vnext: enabled }
+        state: { location: 'file://${instance.dir}/state/' }
+    datasets: { ev: { acceleration: { primary_key: id } } }
   partitioned: { when: { key: primary-key }, datasets: { ev: { acceleration: { primary_key: id, partition_by: [region] } } } }
   object-native-partitioned:
     when: { key: primary-key }
@@ -58,14 +67,24 @@ steps:
   - query: SELECT id, region, v FROM ev
     oracle-sql: SELECT id, region, v FROM model
 
+  # SQL primary keys cannot collide with a row in any other partition.
+  # The unchanged PostgreSQL model is the independent row oracle.
+  - spice-exec: "UPDATE ev SET id = 3 WHERE id = 1"
+    only: [plain, object-native-plain, partitioned, object-native-partitioned]
+    expect-error: "Failed to update dataset 'ev': the new 'id' of 1 row matches a key already stored, so nothing was changed."
+  - query: SELECT id, region, v FROM ev
+    oracle-sql: SELECT id, region, v FROM model
+  - query: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM ev
+    oracle-sql: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM model
+
   # One row to a partition that exists, then rows to one that does not yet.
   - spice-exec: "UPDATE ev SET region = 'eu' WHERE id = 1"
-    only: [plain, plain-keyless]
+    only: [plain, object-native-plain, plain-keyless]
   - spice-exec: "UPDATE ev SET region = 'eu' WHERE id = 1"
-    except: [plain, plain-keyless]
+    except: [plain, object-native-plain, plain-keyless]
     expect-error: "cannot run an UPDATE that changes 'region'"
   - source-exec: { src: "UPDATE model SET region = 'eu' WHERE id = 1" }
-    only: [plain, plain-keyless]
+    only: [plain, object-native-plain, plain-keyless]
   - query: SELECT id, region, v FROM ev
     oracle-sql: SELECT id, region, v FROM model
   - query: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM ev
@@ -75,28 +94,28 @@ steps:
   - query: SELECT id, v FROM ev WHERE region = 'us'
     oracle-sql: SELECT id, v FROM model WHERE region = 'us'
   - spice-exec: "UPDATE ev SET region = 'sa', v = v + 1 WHERE region = 'eu'"
-    only: [plain, plain-keyless]
+    only: [plain, object-native-plain, plain-keyless]
   - spice-exec: "UPDATE ev SET region = 'sa', v = v + 1 WHERE region = 'eu'"
-    except: [plain, plain-keyless]
+    except: [plain, object-native-plain, plain-keyless]
     expect-error: "cannot run an UPDATE that changes 'region'"
   - source-exec: { src: "UPDATE model SET region = 'sa', v = v + 1 WHERE region = 'eu'" }
-    only: [plain, plain-keyless]
+    only: [plain, object-native-plain, plain-keyless]
   - query: SELECT id, region, v FROM ev
     oracle-sql: SELECT id, region, v FROM model
   - query: SELECT id, v FROM ev WHERE region = 'sa'
     oracle-sql: SELECT id, v FROM model WHERE region = 'sa'
-    only: [plain, plain-keyless]
+    only: [plain, object-native-plain, plain-keyless]
   - query: SELECT id, v FROM ev WHERE region = 'sa'
     oracle-sql: SELECT id, v FROM model WHERE region = 'sa'
-    except: [plain, plain-keyless]
+    except: [plain, object-native-plain, plain-keyless]
     expect-empty: true
   - query: SELECT id, v FROM ev WHERE region = 'eu'
     oracle-sql: SELECT id, v FROM model WHERE region = 'eu'
-    only: [plain, plain-keyless]
+    only: [plain, object-native-plain, plain-keyless]
     expect-empty: true
   - query: SELECT id, v FROM ev WHERE region = 'eu'
     oracle-sql: SELECT id, v FROM model WHERE region = 'eu'
-    except: [plain, plain-keyless]
+    except: [plain, object-native-plain, plain-keyless]
   - query: SELECT region, count(*) AS n FROM ev GROUP BY region
     oracle-sql: SELECT region, count(*) AS n FROM model GROUP BY region
 
