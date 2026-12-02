@@ -37,7 +37,8 @@ pub(super) const PART_SIZE: usize = 16 * 1024 * 1024;
 #[cfg(test)]
 pub(super) const PART_SIZE: usize = 64 * 1024;
 
-/// Parts uploading at once; bounds a writer's buffered bytes to this many parts.
+/// Parts uploading at once. Besides the caller's input, a writer holds at most
+/// one more part-sized buffer: the tail it fills, or a part waiting for a slot.
 const MAX_PARTS_IN_FLIGHT: usize = 8;
 
 /// The object-store writer of one file, as [`FileUpload`] selects.
