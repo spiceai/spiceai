@@ -241,7 +241,7 @@ steps:
   # B writes fewer units than its share, so it asks A for them one at a time,
   # through the location, until the nine units are split five and four. No
   # instance is killed.
-  - source-query: { lake: "lease-holders state/cayenne/v1" }
+  - source-query: { lake: "lease-holders ${sources.lake.shared_bucket} state/cayenne/v1" }
     expect: { rows: [['5'], ['4']] }
     eventually: 240s
     only: a
@@ -317,7 +317,7 @@ steps:
   # C joins and takes its share: three units each.
   - start: {}
     only: c
-  - source-query: { lake: "lease-holders state/cayenne/v1" }
+  - source-query: { lake: "lease-holders ${sources.lake.shared_bucket} state/cayenne/v1" }
     expect: { rows: [['3'], ['3'], ['3']] }
     eventually: 300s
     only: a
@@ -369,7 +369,7 @@ steps:
     only: b
   - stop: {}
     only: c
-  - source-query: { lake: "lease-holders state/cayenne/v1" }
+  - source-query: { lake: "lease-holders ${sources.lake.shared_bucket} state/cayenne/v1" }
     expect: { rows: [['5'], ['4']] }
     eventually: 240s
     only: a
@@ -388,7 +388,7 @@ steps:
   # C starts again and takes its share back.
   - start: {}
     only: c
-  - source-query: { lake: "lease-holders state/cayenne/v1" }
+  - source-query: { lake: "lease-holders ${sources.lake.shared_bucket} state/cayenne/v1" }
     expect: { rows: [['3'], ['3'], ['3']] }
     eventually: 300s
     only: a
@@ -415,7 +415,7 @@ steps:
   # A reaches the location again, follows B and C, and asks for its share back.
   - source-exec: { lake: proxy-enable }
     only: a
-  - source-query: { lake: "lease-holders state/cayenne/v1" }
+  - source-query: { lake: "lease-holders ${sources.lake.shared_bucket} state/cayenne/v1" }
     expect: { rows: [['3'], ['3'], ['3']] }
     eventually: 300s
     only: a

@@ -245,16 +245,17 @@ impl ObjectStore {
 
 impl ObjectStore {
     /// How many write units each instance holds in the Cayenne state
-    /// location at `prefix` of the shared bucket, from every lease object (a
+    /// location at `prefix` of `bucket` (a script passes
+    /// `${sources.<name>.shared_bucket}`, its target's shared bucket), from every lease object (a
     /// JSON file in a `leases/` folder, not a handoff request) except the name
     /// registry's (under `catalog/`), as [`count_lease_holders`] counts them.
     /// One row per holder, the largest count first, as `writes`. Read straight
     /// from the bucket, so it shares no code with Spice.
-    async fn lease_holders(&self, prefix: &str) -> Result<TextResult> {
+    async fn lease_holders(&self, bucket: &str, prefix: &str) -> Result<TextResult> {
         let prefix = prefix.trim_end_matches('/');
         let registry = format!("{prefix}/catalog/");
         let mut records = Vec::new();
-        for key in self.keys(SHARED_BUCKET, prefix).await? {
+        for key in self.keys(bucket, prefix).await? {
             let in_leases = key.split('/').rev().nth(1) == Some("leases");
             if !in_leases
                 || !std::path::Path::new(&key)
@@ -271,7 +272,7 @@ impl ObjectStore {
                 "s3",
                 "cp",
                 "--quiet",
-                &format!("s3://{SHARED_BUCKET}/{key}"),
+                &format!("s3://{bucket}/{key}"),
                 &local_text,
             ])
             .await
@@ -827,9 +828,9 @@ impl Source for ObjectStore {
 
     async fn query(&self, _namespace: &str, sql: &str) -> Result<TextResult> {
         match sql.split_whitespace().collect::<Vec<_>>().as_slice() {
-            ["lease-holders", prefix] => self.lease_holders(prefix).await,
+            ["lease-holders", bucket, prefix] => self.lease_holders(bucket, prefix).await,
             _ => bail!(
-                "an object store answers only `lease-holders <prefix>`, not `{sql}`; mirror its rows into a database"
+                "an object store answers only `lease-holders <bucket> <prefix>`, not `{sql}`; mirror its rows into a database"
             ),
         }
     }
