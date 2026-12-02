@@ -117,6 +117,9 @@ steps:
   - assert-files: { contains: ['^\.spice/data/instance/cayenne/v1/catalog/head$'], lacks: ['^state/cayenne/'] }
     only: [object-native, object-native-s3]
     cluster: false
+  - assert-objects: { source: lake, prefix: state/_spice/ }
+    only: object-native-s3
+    cluster: false
   - assert-objects: { source: lake, prefix: state/cayenne/, max: 0 }
     only: object-native-s3
     cluster: false

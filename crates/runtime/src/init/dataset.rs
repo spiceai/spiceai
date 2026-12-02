@@ -1012,7 +1012,11 @@ impl Runtime {
             _ => None,
         });
 
-        let retry_strategy = FibonacciBackoffBuilder::new().max_retries(None).build();
+        // Capped at 300 s, jitter included.
+        let retry_strategy = FibonacciBackoffBuilder::new()
+            .max_retries(None)
+            .max_duration(Some(Duration::from_secs(300)))
+            .build();
         let bootstrap_status = tokio::sync::Mutex::new(bootstrap_status);
         let _ = retry(retry_strategy, || async {
             if self.status.is_shutdown() {
@@ -1054,10 +1058,11 @@ impl Runtime {
                         // attempt held. Keep an owned reinitialization intent, so the
                         // next attempt initializes again rather than loading with the
                         // revoked bootstrap.
-                        // A store that refuses the request now, as one whose credentials
-                        // changed while it was unreachable, does not accept it on a retry.
+                        // An initialization failure is retried as at startup: only while
+                        // the store cannot be reached. One the store's recovery reveals,
+                        // such as a configuration error or refused credentials, is final.
                         if matches!(err, Error::AcceleratorInitializationFailed { .. })
-                            && runtime_acceleration::is_refused_object_store_request(&err)
+                            && !retries_initialization(&err)
                         {
                             return Err(RetryError::permanent(err));
                         }

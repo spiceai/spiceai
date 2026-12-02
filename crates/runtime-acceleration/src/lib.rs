@@ -48,32 +48,27 @@ pub use snapshot::{SnapshotDownloadInfo, SnapshotPoll, SnapshotPollOutcome};
 /// configuration is not, so that failure is reported at once.
 #[must_use]
 pub fn is_transient_object_store_failure(error: &(dyn std::error::Error + 'static)) -> bool {
-    std::iter::successors(Some(error), |error| error.source())
-        .find_map(|error| error.downcast_ref::<object_store::Error>())
-        .is_some_and(|error| {
-            matches!(
-                error,
-                object_store::Error::Generic { .. } | object_store::Error::JoinError { .. }
-            )
-        })
+    !is_denied_io(error)
+        && std::iter::successors(Some(error), |error| error.source())
+            .find_map(|error| error.downcast_ref::<object_store::Error>())
+            .is_some_and(|error| {
+                matches!(
+                    error,
+                    object_store::Error::Generic { .. } | object_store::Error::JoinError { .. }
+                )
+            })
 }
 
-/// Whether `error`, or an error that caused it, is an object store refusing a request
-/// that no retry changes: the credentials, the permissions, the configuration, or the
-/// path. A missing, existing, or conflicting object is not one.
-#[must_use]
-pub fn is_refused_object_store_request(error: &(dyn std::error::Error + 'static)) -> bool {
+/// Whether `error`, or an error that caused it, is a local file operation the
+/// filesystem refused: a directory without write permission, or a read-only
+/// filesystem. A local store reports one as a generic store error.
+fn is_denied_io(error: &(dyn std::error::Error + 'static)) -> bool {
     std::iter::successors(Some(error), |error| error.source())
-        .find_map(|error| error.downcast_ref::<object_store::Error>())
-        .is_some_and(|error| {
+        .filter_map(|error| error.downcast_ref::<std::io::Error>())
+        .any(|error| {
             matches!(
-                error,
-                object_store::Error::PermissionDenied { .. }
-                    | object_store::Error::Unauthenticated { .. }
-                    | object_store::Error::UnknownConfigurationKey { .. }
-                    | object_store::Error::InvalidPath { .. }
-                    | object_store::Error::NotSupported { .. }
-                    | object_store::Error::NotImplemented { .. }
+                error.kind(),
+                std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
             )
         })
 }
@@ -264,3 +259,80 @@ impl BootstrapStatus {
     }
 }
 pub mod dataupdate;
+
+#[cfg(test)]
+mod store_failure_tests {
+    use super::is_transient_object_store_failure;
+
+    fn generic(source: impl std::error::Error + Send + Sync + 'static) -> object_store::Error {
+        object_store::Error::Generic {
+            store: "test",
+            source: Box::new(source),
+        }
+    }
+
+    /// The startup retry covers a store that cannot be reached, and nothing a
+    /// retry cannot change: refused credentials, permissions, configuration or
+    /// path, or a local directory the filesystem refuses to write, which a local
+    /// store reports as `Generic`.
+    #[test]
+    fn only_an_unreachable_store_is_transient() {
+        let io = |kind| std::io::Error::new(kind, "test");
+        let cases: Vec<(&str, object_store::Error, bool)> = vec![
+            (
+                "connection refused",
+                generic(io(std::io::ErrorKind::ConnectionRefused)),
+                true,
+            ),
+            ("timed out", generic(io(std::io::ErrorKind::TimedOut)), true),
+            (
+                "local permission denied",
+                generic(io(std::io::ErrorKind::PermissionDenied)),
+                false,
+            ),
+            (
+                "read-only filesystem",
+                generic(io(std::io::ErrorKind::ReadOnlyFilesystem)),
+                false,
+            ),
+            (
+                "permission denied",
+                object_store::Error::PermissionDenied {
+                    path: "p".to_string(),
+                    source: Box::new(io(std::io::ErrorKind::Other)),
+                },
+                false,
+            ),
+            (
+                "unauthenticated",
+                object_store::Error::Unauthenticated {
+                    path: "p".to_string(),
+                    source: Box::new(io(std::io::ErrorKind::Other)),
+                },
+                false,
+            ),
+            (
+                "not found",
+                object_store::Error::NotFound {
+                    path: "p".to_string(),
+                    source: Box::new(io(std::io::ErrorKind::NotFound)),
+                },
+                false,
+            ),
+        ];
+        for (name, error, transient) in cases {
+            // As the accelerator reports it: the store error is a source, not the error.
+            let wrapped: Box<dyn std::error::Error + Send + Sync> =
+                format!("Acceleration initialization failed: {error}").into();
+            assert!(
+                !is_transient_object_store_failure(wrapped.as_ref()),
+                "a message alone carries no store error: {name}"
+            );
+            assert_eq!(
+                is_transient_object_store_failure(&error),
+                transient,
+                "{name}"
+            );
+        }
+    }
+}

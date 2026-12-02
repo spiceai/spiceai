@@ -14,8 +14,9 @@ description: >
 sources:
   # One mock API per instance, so each instance's requests are counted apart.
   api: { kind: mock-http }
-  # Its shared bucket holds the state location both instances use.
-  lake: { kind: rustfs }
+  # One bucket for both instances: it holds the state location they share, and
+  # `assert-objects` reads the same bucket.
+  lake: { kind: rustfs, shared: true }
 
 variants:
   a: {}
@@ -29,7 +30,7 @@ spicepod:
     caching: { sql_results: { enabled: false } }
     params: { cayenne_vnext: enabled }
     state:
-      location: s3://${sources.lake.shared_bucket}/state/
+      location: s3://${sources.lake.bucket}/state/
       params:
         s3_endpoint: ${sources.lake.endpoint}
         s3_region: us-east-1
@@ -89,7 +90,10 @@ steps:
     expect: { rows: [['1']] }
   # The population is the instance's own: none of it is in the shared location.
   - assert-files: { contains: ['^\.spice/data/instance/cayenne/v1/catalog/head$'] }
-  - assert-objects: { source: lake, prefix: state/cayenne/v1/catalog, max: 0 }
+  # The bucket is the live state location, and holds no caching data.
+  - assert-objects: { source: lake, prefix: state/_spice/ }
+    only: a
+  - assert-objects: { source: lake, prefix: state/cayenne/v1/datasets/, contains: cached, max: 0 }
     only: a
 
   # `kept` is never refreshed: its rows are the data points ingested on the
@@ -104,6 +108,11 @@ steps:
   - query: SELECT region, value, time_unix_nano FROM kept ORDER BY time_unix_nano
     expect: { rows: [[us, '1.5', '1700000000000000000'], [eu, '2.5', '1700000001000000000']] }
     eventually: 30s
+    only: a
+  # The sink's data is in the shared location, beside no caching data.
+  - assert-objects: { source: lake, prefix: state/cayenne/v1/datasets/, contains: kept }
+    only: a
+  - assert-objects: { source: lake, prefix: state/cayenne/v1/datasets/, contains: cached, max: 0 }
     only: a
   - query: SELECT region, value, time_unix_nano FROM kept ORDER BY time_unix_nano
     expect: { rows: [[us, '1.5', '1700000000000000000'], [eu, '2.5', '1700000001000000000']] }
