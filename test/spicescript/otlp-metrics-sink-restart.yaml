@@ -1,5 +1,5 @@
 name: otlp-metrics-sink-restart
-duration: 6s
+duration: 8s
 description: >
   A `sink` dataset that stores an OpenTelemetry metric in a Cayenne file
   acceleration (its refresh mode resolves to `disabled`) serves its stored data
@@ -44,6 +44,13 @@ steps:
       headers: { content-type: application/json }
       body: '{"resourceMetrics":[{"resource":{"attributes":[]},"scopeMetrics":[{"scope":{},"metrics":[{"name":"requests","gauge":{"dataPoints":[{"timeUnixNano":"1700000000000000000","asDouble":1.5,"attributes":[{"key":"region","value":{"stringValue":"us"}}]},{"timeUnixNano":"1700000001000000000","asDouble":2.5,"attributes":[{"key":"region","value":{"stringValue":"eu"}}]}]}}]}]}]}'
     expect: { status: 200 }
+  - query: SELECT region, value, time_unix_nano FROM requests ORDER BY time_unix_nano
+    expect: { rows: &first [[us, '1.5', '1700000000000000000'], [eu, '2.5', '1700000001000000000']] }
+    eventually: 10s
+  # No export after the restart: the stored data points are served at once.
+  - restart: {}
+  - query: SELECT region, value, time_unix_nano FROM requests ORDER BY time_unix_nano
+    expect: { rows: *first }
   # A new dimension widens the acceleration; the recorded schema follows it and
   # stays a schema, not a load.
   - http:
@@ -57,10 +64,6 @@ steps:
     eventually: 10s
   - query: SELECT region, tenant FROM requests ORDER BY time_unix_nano
     expect: { rows: [[us, null], [eu, null], [ap, acme]] }
-  # No export after the restart: the stored data points are served at once.
-  - restart: {}
-  - query: SELECT region, value, time_unix_nano FROM requests ORDER BY time_unix_nano
-    expect: { rows: *points }
   - restart: {}
   - query: SELECT region, value, time_unix_nano FROM requests ORDER BY time_unix_nano
     expect: { rows: *points }
