@@ -2012,20 +2012,51 @@ async fn an_unmoved_key_write_excludes_writes_to_probed_partitions_until_it_comm
         let blocked: Arc<parking_lot::Mutex<Option<tokio::task::JoinHandle<()>>>> = Arc::default();
         let slot = Arc::clone(&blocked);
         let write_target = Arc::clone(&probed);
+        let statement_table = Arc::clone(&table);
+        let coordinator = spice_table::find_concrete::<
+            runtime_table_partition::provider::PartitionTableProvider,
+        >(table.as_ref(), spice_table::LayerWalk::Write)
+        .expect("partitioned table")
+        .write_coordinator();
         crate::partitioned_insert_strategy::AFTER_PARTITION_KEY_PROBE
             .lock()
             .push((
                 child_table_id(&probed),
                 Box::pin(async move {
-                    let mut write = tokio::spawn(insert_into_partition(write_target, 1, 20));
-                    // Asserting that something does not happen needs a bound: the
-                    // write must still be waiting when the statement goes on.
-                    assert!(
-                        tokio::time::timeout(std::time::Duration::from_millis(300), &mut write)
+                    let lock_target = Arc::clone(&write_target);
+                    let mut acquire = Box::pin(tokio::task::unconstrained(async move {
+                        lock_target
+                            .downcast_ref::<cayenne::CayenneTableProvider>()
+                            .expect("child")
+                            .hold_write_lock()
                             .await
-                            .is_err(),
-                        "a write to a probed partition published before the statement committed"
+                    }));
+                    // Polling the actual child lock to Pending establishes
+                    // arrival in its wait queue; scheduling a task alone does
+                    // not establish that it has attempted the lock.
+                    assert!(
+                        matches!(futures::poll!(&mut acquire), std::task::Poll::Pending),
+                        "a probed partition's lock was free after the probe"
                     );
+                    // Queued behind the statement, the write gets the lock
+                    // only once the statement has released it. The statement
+                    // holds the table's write coordinator until its write has
+                    // committed, and that write waits on tasks of its own, so a
+                    // lock released before then is seen here, before this task
+                    // yields, with the coordinator still taken.
+                    let write = tokio::spawn(async move {
+                        let lock = acquire.await;
+                        assert!(
+                            coordinator.try_lock().is_ok(),
+                            "a write to a probed partition acquired its lock before the statement committed"
+                        );
+                        assert!(
+                            cluster_rows(&statement_table).await.contains(&(1, 10)),
+                            "the statement's row is not visible once it has released the probed partition"
+                        );
+                        drop(lock);
+                        insert_into_partition(write_target, 1, 20).await;
+                    });
                     *slot.lock() = Some(write);
                 }),
             ));
