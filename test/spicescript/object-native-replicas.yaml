@@ -1,5 +1,6 @@
 name: object-native-replicas
-duration: 83s
+duration: 625s
+tags: [long]
 description: >
   Three instances run the same Spicepod against one state location and one
   Postgres source. The first to start writes every dataset; each that joins

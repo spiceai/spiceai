@@ -114,8 +114,8 @@ impl Source for DuckLake {
         self.catalog.container()
     }
 
-    async fn create_namespace(&self, namespace: &str, shared: &str) -> Result<Namespace> {
-        self.catalog.create_namespace(namespace, shared).await?;
+    async fn create_namespace(&self, namespace: &str) -> Result<Namespace> {
+        self.catalog.create_namespace(namespace).await?;
         std::fs::create_dir_all(self.data_dir(namespace))?;
         self.duckdb(namespace, "SELECT 1", "", true)
             .await

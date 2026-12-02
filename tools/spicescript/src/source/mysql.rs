@@ -134,7 +134,7 @@ impl Source for Mysql {
         Ok(())
     }
 
-    async fn create_namespace(&self, namespace: &str, _shared: &str) -> Result<super::Namespace> {
+    async fn create_namespace(&self, namespace: &str) -> Result<super::Namespace> {
         self.mysql(None, &["-e", &format!("CREATE DATABASE `{namespace}`")])
             .await
             .with_context(|| format!("Failed to create database '{namespace}'"))?;

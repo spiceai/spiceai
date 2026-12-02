@@ -204,7 +204,7 @@ impl Source for Iceberg {
         self.store.remove_network().await
     }
 
-    async fn create_namespace(&self, namespace: &str, _shared: &str) -> Result<Namespace> {
+    async fn create_namespace(&self, namespace: &str) -> Result<Namespace> {
         self.duckdb(
             None,
             &format!("CREATE SCHEMA IF NOT EXISTS lake.{namespace}"),

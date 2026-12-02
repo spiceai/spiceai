@@ -18,8 +18,8 @@ limitations under the License.
 //! ([`data_components::postgres_replication::shared`]): the `old_*` arms mirror
 //! the pre-change mutex-`HashMap` `AckTable` (eager `recompute` on every
 //! commit/credit, one shared mutex taken per op) and the `new_*` arms mirror the
-//! per-member cache-line-isolated `AckSlot` design (lock-free `advance_monotonic`
-//! calls on the member's own atomics; the slot-level floor recomputed lazily under a
+//! per-member cache-line-isolated `AckSlot` design (a lock-free `advance_monotonic`
+//! on the member's own atomic; the slot-level floor recomputed lazily under a
 //! read lock at each boundary). The ack internals are crate-private, so — exactly
 //! like `shared_pump_bench` — both arms are mirrored here; the `new_*` code is a
 //! line-faithful copy of the real `AckSlot`/`advance_monotonic`/sweep so there is
@@ -28,7 +28,9 @@ limitations under the License.
 //! Groups (all at 7 members — the CH-benCHmark shared-slot width):
 //! 1. `ack/commit_uncontended` — one committer, no contention.
 //! 2. `ack/commit_contended` — 7 committer threads + 1 pump thread, wall time.
-//! 3. `ack/boundary_flush_lsn` — the per-boundary floor recompute/sweep.
+//! 3. `ack/boundary_flush_lsn` — the per-boundary floor recompute/sweep, and
+//!    the slot acknowledgement sweep (that floor, capped by each member's
+//!    durably recorded position).
 //! 4. `ack/checkpoint_drain` — O(committers) sequential vs O(1) folded drain.
 //!
 //! ## Converting bench deltas into projected run savings
@@ -177,32 +179,41 @@ const STREAMING: u8 = 0b100;
 #[repr(align(64))]
 struct NewSlot {
     committed: AtomicU64,
-    flush: AtomicU64,
     delivered: AtomicU64,
     state: AtomicU8,
+    recorded: AtomicU64,
 }
 
 impl NewSlot {
     fn streaming() -> Arc<Self> {
         Arc::new(Self {
             committed: AtomicU64::new(0),
-            flush: AtomicU64::new(0),
             delivered: AtomicU64::new(0),
             state: AtomicU8::new(LIVE | STREAMING),
+            recorded: AtomicU64::new(0),
         })
     }
     fn committed(&self) -> u64 {
         self.committed.load(Ordering::Acquire)
     }
-    fn flush_lsn(&self) -> u64 {
-        self.committed().min(self.flush.load(Ordering::Acquire))
+    fn acknowledgeable(&self) -> u64 {
+        let committed = self.committed();
+        match self.recorded() {
+            0 => committed,
+            recorded => committed.min(recorded),
+        }
+    }
+    fn recorded(&self) -> u64 {
+        self.recorded.load(Ordering::Acquire)
+    }
+    fn note_recorded(&self, lsn: u64) {
+        advance_monotonic(&self.recorded, lsn);
     }
     fn delivered(&self) -> u64 {
         self.delivered.load(Ordering::Acquire)
     }
     fn commit(&self, lsn: u64) {
         advance_monotonic(&self.committed, lsn);
-        advance_monotonic(&self.flush, lsn);
     }
     fn deliver(&self, lsn: u64) {
         advance_monotonic(&self.delivered, lsn);
@@ -215,6 +226,7 @@ impl NewSlot {
 struct NewAck {
     members: RwLock<HashMap<MemberKey, Arc<NewSlot>>>,
     shared_flush: AtomicU64,
+    acknowledged: AtomicU64,
 }
 
 impl NewAck {
@@ -226,6 +238,7 @@ impl NewAck {
         Self {
             members: RwLock::new(members),
             shared_flush: AtomicU64::new(0),
+            acknowledged: AtomicU64::new(0),
         }
     }
 
@@ -250,12 +263,27 @@ impl NewAck {
             .read()
             .expect("lock")
             .values()
-            .map(|slot| slot.flush_lsn())
+            .map(|slot| slot.committed())
             .min();
         if let Some(floor) = floor {
             advance_monotonic(&self.shared_flush, floor);
         }
         self.shared_flush.load(Ordering::Acquire)
+    }
+
+    fn acknowledged_lsn(&self) -> u64 {
+        let applied = self.flush_lsn();
+        let floor = self
+            .members
+            .read()
+            .expect("lock")
+            .values()
+            .map(|slot| slot.acknowledgeable())
+            .min();
+        if let Some(floor) = floor {
+            advance_monotonic(&self.acknowledged, floor.min(applied));
+        }
+        self.acknowledged.load(Ordering::Acquire)
     }
 }
 
@@ -430,10 +458,18 @@ fn bench_boundary_flush_lsn(c: &mut Criterion) {
 
     let new = NewAck::with_streaming(MEMBERS);
     for (i, k) in keys(MEMBERS).iter().enumerate() {
-        new.slot(k).commit(100 + i as u64);
+        let slot = new.slot(k);
+        slot.commit(100 + i as u64);
+        // Recorded behind committed, as between applied-position writer
+        // passes, so the acknowledgement sweep takes the recorded side.
+        slot.note_recorded(90 + i as u64);
     }
     group.bench_function("new_readlock_sweep", |b| {
         b.iter(|| std::hint::black_box(new.flush_lsn()));
+    });
+    // The slot acknowledgement: the applied sweep plus the recorded sweep.
+    group.bench_function("new_acknowledged_sweep", |b| {
+        b.iter(|| std::hint::black_box(new.acknowledged_lsn()));
     });
 
     group.finish();

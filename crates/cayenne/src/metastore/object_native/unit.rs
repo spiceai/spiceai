@@ -810,7 +810,31 @@ impl UnitLease {
         let prefixes: Vec<String> = self.prefixes.lock().iter().cloned().collect();
         // Read every lease before taking any, so an instance writing one of
         // the datasets on its own is never left waiting for another.
+        if let Some((prefix, holder)) = self.member_held_elsewhere(&prefixes).await? {
+            self.release_member_leases(None).await;
+            return Ok(Some((prefix, holder)));
+        }
         for prefix in &prefixes {
+            if let Some(holder) = self.take_member_lease(prefix).await? {
+                // Taken by another instance since the read.
+                self.release_member_leases(None).await;
+                return Ok(Some((prefix.clone(), holder)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The first of `prefixes` whose own lease another instance holds, with
+    /// that holder. Reads every member's lease, not only up to the first held
+    /// elsewhere, so each lease's lapse is timed from the same read: members
+    /// whose holder stopped together lapse together, rather than one lease
+    /// after another.
+    async fn member_held_elsewhere(
+        &self,
+        prefixes: &[String],
+    ) -> CatalogResult<Option<(String, Option<String>)>> {
+        let mut first = None;
+        for prefix in prefixes {
             let path = stored_prefix(prefix).join("leases").join("writer.json");
             let elsewhere = self
                 .member_lease(prefix)
@@ -822,19 +846,13 @@ impl UnitLease {
                         self.subject()
                     ))
                 })?;
-            if let Some(holder) = elsewhere {
-                self.release_member_leases(None).await;
-                return Ok(Some((prefix.clone(), holder)));
+            if let Some(holder) = elsewhere
+                && first.is_none()
+            {
+                first = Some((prefix.clone(), holder));
             }
         }
-        for prefix in &prefixes {
-            if let Some(holder) = self.take_member_lease(prefix).await? {
-                // Taken by another instance since the read.
-                self.release_member_leases(None).await;
-                return Ok(Some((prefix.clone(), holder)));
-            }
-        }
-        Ok(None)
+        Ok(first)
     }
 
     /// Release, or hand to `to`, every member's own lease this process wrote.
@@ -1056,6 +1074,15 @@ impl UnitLease {
                     member.step_down(holder.as_deref()).await;
                 }
                 self.release_member_leases(None).await;
+                // Time the members' own leases while standing by, so they
+                // lapse with the unit's lease when its holder stops, rather
+                // than one lease after this instance takes the unit's lease.
+                if self.shared {
+                    let prefixes: Vec<String> = self.prefixes.lock().iter().cloned().collect();
+                    if let Err(error) = self.member_held_elsewhere(&prefixes).await {
+                        tracing::debug!("{error}");
+                    }
+                }
             }
             Found::Holder {
                 generation,
@@ -1734,6 +1761,97 @@ mod tests {
                 (Some(51), true, Some(51))
             );
             let _ = (own, first_shared, second_shared);
+        }
+
+        /// A standby takes a shared unit over within one lease of its holder's
+        /// last renewal, members included: it times the members' own leases
+        /// while it stands by, not only once it holds the unit's lease.
+        #[tokio::test]
+        async fn a_standby_takes_a_lapsed_shared_unit_over_within_one_lease() {
+            const SHORT: std::time::Duration = std::time::Duration::from_millis(600);
+            let leased = |identity: &'static str| NativeCatalogConfig {
+                access: Access::Leased(LeaseSettings {
+                    duration: SHORT,
+                    identity: Some(identity),
+                }),
+                ..NativeCatalogConfig::default()
+            };
+            let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+            let groups = WriteUnits::default().with_consumer("s", &["a", "b"]);
+            let instance = |identity: &'static str| {
+                Units::new(
+                    Arc::clone(&store),
+                    Path::from("leases"),
+                    LeaseSettings {
+                        duration: SHORT,
+                        identity: Some(identity),
+                    },
+                    groups.clone(),
+                )
+            };
+            let open_as =
+                |units: Arc<Units>, identity: &'static str, dataset: &'static str, create: bool| {
+                    let store = Arc::clone(&store);
+                    async move {
+                        let opened = if create {
+                            Domain::create_with_config(
+                                store,
+                                Path::from(dataset),
+                                leased(identity),
+                                true,
+                                None,
+                                dataset,
+                                Some(&units),
+                            )
+                            .await
+                        } else {
+                            Domain::open_with_config(
+                                store,
+                                Path::from(dataset),
+                                leased(identity),
+                                true,
+                                None,
+                                dataset,
+                                Some(&units),
+                            )
+                            .await
+                        };
+                        let domain = Arc::new(opened.expect("open the dataset log"));
+                        domain.join_unit().await;
+                        domain
+                    }
+                };
+            let x = instance("x");
+            let y = instance("y");
+            let x_a = open_as(Arc::clone(&x), "x", "a", true).await;
+            let x_b = open_as(Arc::clone(&x), "x", "b", true).await;
+            keep(&x_a).await;
+            assert!(
+                x_a.data_writes.allows() && x_b.data_writes.allows(),
+                "x writes the unit"
+            );
+            let y_a = open_as(Arc::clone(&y), "y", "a", false).await;
+            let y_b = open_as(Arc::clone(&y), "y", "b", false).await;
+            keep(&y_a).await;
+            assert!(!y_a.data_writes.allows(), "y stands by while x renews");
+            // X renews once more, then stops for good, as an instance that
+            // lost the location does.
+            keep(&x_a).await;
+            let stopped = std::time::Instant::now();
+            drop((x_a, x_b, x));
+            let taken = loop {
+                tokio::time::sleep(SHORT / 6).await;
+                keep(&y_a).await;
+                if y_a.data_writes.allows() && y_b.data_writes.allows() {
+                    break stopped.elapsed();
+                }
+                assert!(stopped.elapsed() < SHORT * 6, "y never took the unit over");
+            };
+            assert!(
+                taken < SHORT + SHORT / 2,
+                "y took the unit over {taken:?} after x stopped, with a lease of {SHORT:?}"
+            );
+            let _ = y;
         }
     }
 }

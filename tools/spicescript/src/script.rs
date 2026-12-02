@@ -106,6 +106,12 @@ pub struct Script {
     /// [`Script::select`]).
     #[serde(skip)]
     pub left_out: LeftOut,
+    /// The script names state its instances share: a `shared: true` source's
+    /// namespace, an object store's `.shared_bucket`, or another instance's
+    /// `${instances.<name>.id}`. Such a script runs one `--spiced` target at a
+    /// time (see [`Script::shares_state_across_instances`]).
+    #[serde(skip)]
+    pub names_shared_state: bool,
 }
 
 /// `--matrix` and `--variant`: the matrix values and variants a run keeps.
@@ -1151,6 +1157,15 @@ pub enum Timing {
 }
 
 impl Script {
+    /// Whether the script's instances act on shared state: they share a
+    /// source's namespace, an object store's shared bucket, or name each
+    /// other's instance ids, as replicas of one acceleration do. Instances of
+    /// two `--spiced` targets would then join one replica set, so such a
+    /// script runs one target at a time.
+    pub fn shares_state_across_instances(&self) -> bool {
+        self.names_shared_state || self.sources.values().any(|source| source.shared)
+    }
+
     /// Loads a script file. It must record its run time (`duration`), unless
     /// `duration_optional` (a run that records durations, which is how a new
     /// script gets one).
@@ -1290,6 +1305,8 @@ impl Script {
         expand_shared_variants(&mut root, shared)?;
         let has_tags = root.as_object().is_some_and(|map| map.contains_key("tags"));
         let mut script: Script = serde_json::from_value(root)?;
+        script.names_shared_state =
+            text.contains(".shared_bucket") || text.contains("${instances.");
         if has_tags {
             check_tags_on_one_line(text)?;
         }

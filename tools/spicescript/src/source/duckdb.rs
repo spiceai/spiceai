@@ -83,7 +83,7 @@ impl Source for DuckDb {
         None
     }
 
-    async fn create_namespace(&self, namespace: &str, _shared: &str) -> Result<Namespace> {
+    async fn create_namespace(&self, namespace: &str) -> Result<Namespace> {
         self.run(namespace, "SELECT 1", false).await?;
         let path = std::fs::canonicalize(self.path(namespace))?;
         let mut result = Namespace::params(json!({ "duckdb_open": path }));

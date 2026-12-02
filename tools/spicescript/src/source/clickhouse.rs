@@ -83,7 +83,7 @@ impl Source for ClickHouse {
         Some(&self.container)
     }
 
-    async fn create_namespace(&self, namespace: &str, _shared: &str) -> Result<super::Namespace> {
+    async fn create_namespace(&self, namespace: &str) -> Result<super::Namespace> {
         let create = format!("CREATE DATABASE {namespace}");
         let cmd = Self::client("default", &create);
         let cmd: Vec<&str> = cmd.iter().map(String::as_str).collect();
