@@ -173,6 +173,19 @@ checkout="$HOME/spiceai-signoff"
 mkdir -p "$run_dir"
 echo $$ >"$run_dir/pid"
 
+# Download Debian packages as this user and unpack them under DEST, without
+# root: apt's lists and cache live under $HOME, and dpkg -x only extracts.
+unpack_debs() {
+  local dest="$1" pkg; shift
+  local apt_dir="$HOME/.cache/signoff-apt"
+  local -a apt_opts=(-o "Dir::State::Lists=${apt_dir}/lists" -o "Dir::Cache=${apt_dir}/cache" -o Debug::NoLocking=1)
+  mkdir -p "${apt_dir}/lists/partial" "${apt_dir}/cache/archives/partial" "${apt_dir}/debs/$$" "$dest" || return 1
+  { apt-get -qq "${apt_opts[@]}" update \
+      && (cd "${apt_dir}/debs/$$" && apt-get -qq "${apt_opts[@]}" download "$@"); } >/dev/null 2>&1 || return 1
+  for pkg in "${apt_dir}/debs/$$"/*.deb; do dpkg -x "$pkg" "$dest" || return 1; done
+  rm -rf "${apt_dir:?}/debs/$$"
+}
+
 run() {
   # The box's environment carries the service's model-gateway settings
   # (ANTHROPIC_API_KEY, ANTHROPIC_BASE_URL) into every command. Nothing in the
@@ -183,7 +196,7 @@ run() {
   # Nothing here needs root: some Amber services run commands with "no new
   # privileges", so sudo cannot work at all.
   local tool
-  for tool in git flock make cargo python3 curl tar unshare getent; do
+  for tool in git flock make cargo python3 curl tar getent apt-get dpkg; do
     command -v "$tool" >/dev/null || { echo "✗ the box has no ${tool}"; return 1; }
   done
 
@@ -253,13 +266,8 @@ run() {
     odbc_lib="$odbc/usr/lib/$(gcc -print-multiarch 2>/dev/null || echo x86_64-linux-gnu)"
     if [[ ! -e "$odbc_lib/libodbc.so" || ! -e "$odbc_lib/libltdl.so.7" ]]; then
       echo "Unpacking unixodbc into ${odbc}…"
-      local apt_dir="$HOME/.cache/signoff-apt" pkg
-      local -a apt_opts=(-o "Dir::State::Lists=${apt_dir}/lists" -o "Dir::Cache=${apt_dir}/cache" -o Debug::NoLocking=1)
-      mkdir -p "${apt_dir}/lists/partial" "${apt_dir}/cache/archives/partial" "${apt_dir}/debs" "$odbc"
-      { apt-get -qq "${apt_opts[@]}" update \
-          && (cd "${apt_dir}/debs" && apt-get -qq "${apt_opts[@]}" download libodbc2 unixodbc-dev libltdl7); } >/dev/null 2>&1 \
+      unpack_debs "$odbc" libodbc2 unixodbc-dev libltdl7 \
         || { echo "✗ could not download unixodbc (needed to link the ODBC connector)"; return 1; }
-      for pkg in "${apt_dir}"/debs/*.deb; do dpkg -x "$pkg" "$odbc" || return 1; done
     fi
     [[ -e "$odbc_lib/libodbc.so" && -e "$odbc_lib/libltdl.so.7" ]] \
       || { echo "✗ libodbc.so is not in ${odbc_lib} after unpacking"; return 1; }
@@ -272,20 +280,23 @@ run() {
   # resolver answers NXDOMAIN and glibc's /etc/hosts lookup does not match the
   # trailing dot, so those tests fail for the box's reasons, not the branch's.
   #
-  # /etc/hosts is not writable without root, so the checks run in a mount
-  # namespace where a copy with `localhost.` is bound over it. The outer user
-  # namespace (mapped to root) is only for the mount; the inner one maps back
-  # to this user's uid, so tests see the same uid and permissions as outside
-  # (a mode-000 file stays unreadable).
+  # /etc/hosts is not writable without root, so the checks run with
+  # nss_wrapper preloaded, reading hosts from a copy that adds `localhost.`;
+  # names not in it still go to the resolver. Not a user namespace: there, a
+  # root-owned file shows as owned by `nobody`, and tests that check ownership
+  # fail for the box's reasons.
   local -a wrap=()
   if ! getent ahosts localhost. >/dev/null 2>&1; then
-    local hosts="$state/hosts"
+    local nss="$HOME/.local/nsswrap" nss_lib hosts="$state/hosts"
+    nss_lib=$(find "$nss" -name 'libnss_wrapper.so' 2>/dev/null | head -n 1)
+    if [[ -z "$nss_lib" ]]; then
+      unpack_debs "$nss" libnss-wrapper || { echo "✗ could not download nss_wrapper (needed to resolve localhost.)"; return 1; }
+      nss_lib=$(find "$nss" -name 'libnss_wrapper.so' | head -n 1)
+    fi
     { cat /etc/hosts; printf '127.0.0.1 localhost.\n::1 localhost.\n'; } >"$hosts" || return 1
-    wrap=(unshare --user --map-root-user --mount bash -c
-      'mount --bind "$1" /etc/hosts && shift && exec unshare --user --map-user="$1" --map-group="$2" -- "${@:3}"'
-      _ "$hosts" "$(id -u)" "$(id -g)")
+    wrap=(env "LD_PRELOAD=${nss_lib}" "NSS_WRAPPER_HOSTS=${hosts}")
     "${wrap[@]}" getent ahosts localhost. >/dev/null 2>&1 \
-      || { echo "✗ localhost. does not resolve in the box, even in a namespace with its own /etc/hosts"; return 1; }
+      || { echo "✗ localhost. does not resolve in the box, even with nss_wrapper"; return 1; }
   fi
 
   # As the Remote Sign-off and PR workflows set it. Incremental caches are
