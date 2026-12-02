@@ -3131,6 +3131,14 @@ pub struct CayenneTableProvider {
     /// ([`Self::confirm_head`]); `u64::MAX` until it has. Shared across all
     /// clones for the same table.
     loaded_revision: Arc<AtomicU64>,
+    /// When the latest head confirmation that found the location unreachable
+    /// gave up, and its error; `None` once a later one ends otherwise. A query
+    /// that arrived before it gave up fails with it rather than make an
+    /// attempt of its own (see
+    /// [`Self::scan_view_confirming_head`]). Written and read under
+    /// `write_lock`. Shared across all clones for the same table.
+    failed_head_confirmation:
+        Arc<parking_lot::Mutex<Option<(Instant, crate::dataset_storage::QueryReadError)>>>,
     /// How long a replica's scan view serves queries, in nanoseconds: zero
     /// (strict) unless set ([`Self::set_replica_view_lag`]). Shared across all
     /// clones for the same table.
@@ -13089,6 +13097,7 @@ impl CayenneTableProvider {
             table_writes,
             last_query_ns: Arc::new(AtomicU64::new(u64::MAX)),
             loaded_revision: Arc::new(AtomicU64::new(u64::MAX)),
+            failed_head_confirmation: Arc::new(parking_lot::Mutex::new(None)),
             replica_view_lag_ns: Arc::new(AtomicU64::new(0)),
             oldest_unserved_commit_ms: Arc::new(AtomicU64::new(u64::MAX)),
             object_store_config,
@@ -15600,6 +15609,7 @@ impl CayenneTableProvider {
             table_writes: self.table_writes.clone(),
             last_query_ns: Arc::clone(&self.last_query_ns),
             loaded_revision: Arc::clone(&self.loaded_revision),
+            failed_head_confirmation: Arc::clone(&self.failed_head_confirmation),
             replica_view_lag_ns: Arc::clone(&self.replica_view_lag_ns),
             oldest_unserved_commit_ms: Arc::clone(&self.oldest_unserved_commit_ms),
             object_store_config: self.object_store_config.clone(),
@@ -40544,7 +40554,9 @@ impl CayenneTableProvider {
     /// and is stamped with the time that confirmation was sent, so a
     /// [`ScanViewReuse::WithinLag`] reuse measures freshness against the
     /// writer's commits. The confirmation runs under the build admission, so
-    /// the queries queued behind a build share it. Only the query path and the
+    /// the queries queued behind a build share it, and a confirmation that
+    /// finds the location unreachable fails the queries that arrived before
+    /// it gave up. Only the query path and the
     /// replica's background refresh confirm: maintenance does not run on a
     /// replica, and may hold `write_lock`, which a reload takes.
     async fn scan_view_confirming_head(
@@ -40576,7 +40588,23 @@ impl CayenneTableProvider {
         // A reload takes `write_lock`, which a rewrite holds while it waits
         // for build admission: take it first, in the same order.
         let reload_guard = if confirm_head {
-            Some(self.write_lock.lock().await)
+            let guard = self.write_lock.lock().await;
+            // A confirmation that found the location unreachable after this
+            // query arrived answers this query too: its read went unanswered
+            // across the query's arrival, so queries queued behind it fail
+            // together instead of each waiting out an attempt of its own in
+            // turn. Failing serves no rows, so sharing a failure can never
+            // serve a stale view. A success is shared only as the view it
+            // built, under the reuse check below, which requires the
+            // confirmation to have been sent after the query arrived.
+            if let Some((gave_up_at, error)) = self.failed_head_confirmation.lock().as_ref()
+                && *gave_up_at >= requested_at
+            {
+                return Err(DataFusionError::External(Box::new(Error::QueryRead {
+                    source: error.clone(),
+                })));
+            }
+            Some(guard)
         } else {
             None
         };
@@ -40594,9 +40622,15 @@ impl CayenneTableProvider {
         let confirmed_at = if let Some(reload_guard) = reload_guard {
             let sent_at = Instant::now();
             let sent_at_boot_ns = crate::boot_clock::now_ns();
-            self.confirm_head()
-                .await
-                .map_err(|error| DataFusionError::External(Box::new(error)))?;
+            let confirmed = self.confirm_head().await;
+            *self.failed_head_confirmation.lock() = match &confirmed {
+                Err(Error::QueryRead {
+                    source:
+                        source @ crate::dataset_storage::QueryReadError::LocationUnreachable { .. },
+                }) => Some((Instant::now(), source.clone())),
+                _ => None,
+            };
+            confirmed.map_err(|error| DataFusionError::External(Box::new(error)))?;
             drop(reload_guard);
             Some((sent_at, sent_at_boot_ns))
         } else {
