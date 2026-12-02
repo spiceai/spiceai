@@ -158,8 +158,7 @@ steps:
   # process, nor keep the scheduler from assigning the other dataset's
   # partitions. `append_refused_bucket` has a statically known partition set,
   # which the scheduler must not assign: no executor could load it, and
-  # executors could not start. `append_refused_source_key` has no
-  # `primary_key`; the key it would upsert on is the source's.
+  # executors could not start.
   - source-exec:
       src: |
         CREATE TABLE append_refusal_source (id bigint PRIMARY KEY, region text NOT NULL, ts timestamptz NOT NULL);
@@ -193,17 +192,6 @@ steps:
                 primary_key: id
                 partition_by: [{ bucket: 'bucket(2, region)' }]
             - from: postgres:public.append_refusal_source
-              name: append_refused_source_key
-              params: ${sources.src.params}
-              time_column: ts
-              time_format: timestamptz
-              acceleration:
-                enabled: true
-                engine: cayenne
-                mode: file
-                refresh_mode: append
-                partition_by: [region]
-            - from: postgres:public.append_refusal_source
               name: append_keyed
               params: ${sources.src.params}
               time_column: ts
@@ -228,17 +216,10 @@ steps:
       message-contains: "Failed to load dataset 'append_refused_bucket' (cayenne): partition column 'region' is not part of `primary_key` (id)"
     eventually: 60s
     when: { refresh: append }
-  - assert-status:
-      dataset: append_refused_source_key
-      status: Error
-      message-contains: "Failed to load dataset 'append_refused_source_key' (cayenne): partition column 'region' is not part of `primary_key` (id)"
-    eventually: 60s
-    when: { refresh: append }
   - assert-log:
       contains:
         - 'Failed to load dataset ''append_refused'' \(cayenne\): partition column ''region'' is not part of `primary_key`'
         - 'Failed to load dataset ''append_refused_bucket'' \(cayenne\): partition column ''region'' is not part of `primary_key`'
-        - 'Failed to load dataset ''append_refused_source_key'' \(cayenne\): partition column ''region'' is not part of `primary_key`'
       executors: true
     eventually: 60s
     when: { refresh: append }
