@@ -996,6 +996,7 @@ fn handle_query_error(e: query::Error) -> Status {
         query::Error::QueryCancelled { .. } => Status::cancelled(e.to_string()),
         query::Error::QueryTimedOut { .. } => Status::deadline_exceeded(e.to_string()),
         query::Error::NotCached => Status::failed_precondition(e.to_string()),
+        query::Error::Forward { source } => source.to_status(),
         _ => to_tonic_err(e),
     }
 }
@@ -1015,6 +1016,7 @@ pub(crate) fn transaction_error_to_status(error: query::TransactionError) -> Sta
         TransactionError::Publish(message) => {
             Status::internal(format!("transaction publish failed: {message}"))
         }
+        TransactionError::Forward(error) => error.to_status(),
     }
 }
 

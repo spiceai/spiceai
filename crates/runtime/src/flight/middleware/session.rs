@@ -100,6 +100,19 @@ where
         let principal_stable_id =
             principal.and_then(|principal| principal.stable_id().map(Cow::into_owned));
 
+        // A forwarded write presents the API key a session token stands for:
+        // the token is known only to this instance (`crate::forward`).
+        if authenticated
+            && !self.df.shared_writers.is_empty()
+            && let Some(request_context) = req.extensions().get::<Arc<RequestContext>>()
+            && let Some(token) = request_context
+                .authorization_header()
+                .and_then(|header| header.strip_prefix("Bearer "))
+            && let Some(api_key) = self.session_store.validate_session(token)
+        {
+            request_context.insert_extension(crate::forward::SessionCredential(api_key));
+        }
+
         if (authenticated || !self.auth_configured)
             && let Some(request_context) = req.extensions().get::<Arc<RequestContext>>()
             && let Some(session) = self.session_store.get_or_create_session_from_http(

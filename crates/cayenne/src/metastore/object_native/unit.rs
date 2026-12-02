@@ -128,6 +128,10 @@ pub(super) struct Units {
     leases: Path,
     settings: LeaseSettings,
     identity: Arc<str>,
+    /// Where other instances reach this one, named in the leases it writes;
+    /// `None` for [`util::instance_id::instance_endpoint`] as it is when a
+    /// unit is first used.
+    endpoint: Option<Arc<str>>,
     groups: WriteUnits,
     by_key: Mutex<HashMap<String, Weak<UnitLease>>>,
     /// Set by a graceful shutdown: no unit is acquired or renewed again.
@@ -148,11 +152,13 @@ impl Units {
                 .identity
                 .unwrap_or_else(util::instance_id::instance_id),
         );
+        let endpoint = settings.endpoint.map(Arc::from);
         Arc::new(Self {
             store,
             leases,
             settings,
             identity,
+            endpoint,
             groups,
             by_key: Mutex::new(HashMap::new()),
             closing: AtomicBool::new(false),
@@ -188,7 +194,12 @@ impl Units {
         if let Some(unit) = by_key.get(&key).and_then(Weak::upgrade) {
             return unit;
         }
-        let holder = Holder::new(Arc::clone(&self.identity), uuid::Uuid::now_v7().to_string());
+        let holder = Holder::new(Arc::clone(&self.identity), uuid::Uuid::now_v7().to_string())
+            .with_endpoint(
+                self.endpoint
+                    .clone()
+                    .or_else(|| util::instance_id::instance_endpoint().map(Arc::from)),
+            );
         let request = request_path(&path);
         let unit = Arc::new(UnitLease {
             units: Arc::downgrade(self),
@@ -206,6 +217,7 @@ impl Units {
             members: Mutex::new(Vec::new()),
             held: tokio::sync::Mutex::new(Held::default()),
             holder: Mutex::new(None),
+            writer: tokio::sync::watch::Sender::new(None),
             handled_request: Mutex::new(None),
             last_handoff: Mutex::new(None),
             keeper: AtomicBool::new(false),
@@ -425,6 +437,9 @@ pub(super) struct UnitLease {
     held: tokio::sync::Mutex<Held>,
     /// The instance that held the lease when it was last read.
     holder: Mutex<Option<String>>,
+    /// The instance that writes the unit and where it is reached, as the lease
+    /// was last read: what a write this instance cannot make is sent to.
+    writer: tokio::sync::watch::Sender<Option<crate::WriterInstance>>,
     /// The version of the last handoff request this process answered.
     handled_request: Mutex<Option<UpdateVersion>>,
     /// When this process last handed the unit over.
@@ -446,6 +461,7 @@ enum Found {
     },
     Standby {
         holder: Option<String>,
+        endpoint: Option<String>,
     },
 }
 
@@ -469,6 +485,33 @@ impl UnitLease {
 
     fn identity(&self) -> &str {
         self.lease.holder().identity()
+    }
+
+    /// Record the holder the lease names, and where it is reached.
+    fn set_holder(&self, holder: Option<String>, endpoint: Option<String>) {
+        let writer = holder.as_deref().map(|id| crate::WriterInstance {
+            id: Arc::from(id),
+            endpoint: endpoint.map(Arc::from),
+        });
+        *self.holder.lock() = holder;
+        self.writer.send_if_modified(|current| {
+            let changed = *current != writer;
+            *current = writer;
+            changed
+        });
+    }
+
+    /// Record that this instance holds the lease.
+    fn set_holder_self(&self) {
+        self.set_holder(
+            Some(self.identity().to_string()),
+            self.lease.holder().endpoint().map(str::to_string),
+        );
+    }
+
+    /// Follow the instance that writes the unit, and where it is reached.
+    pub(super) fn writer(&self) -> tokio::sync::watch::Receiver<Option<crate::WriterInstance>> {
+        self.writer.subscribe()
     }
 
     /// How often the keeper runs.
@@ -549,14 +592,24 @@ impl UnitLease {
                 let Some(generation) = advanced else {
                     held.generation = 0;
                     *self.deadline.lock() = None;
-                    return Ok(Found::Standby { holder: None });
+                    return Ok(Found::Standby {
+                        holder: None,
+                        endpoint: None,
+                    });
                 };
                 (generation, true)
             }
-            Role::Standby { holder, .. } => {
+            Role::Standby {
+                holder,
+                holder_endpoint,
+                ..
+            } => {
                 held.generation = 0;
                 *self.deadline.lock() = None;
-                return Ok(Found::Standby { holder });
+                return Ok(Found::Standby {
+                    holder,
+                    endpoint: holder_endpoint,
+                });
             }
             Role::Unsupported => {
                 return Err(invalid(format!(
@@ -622,13 +675,13 @@ impl UnitLease {
         } else {
             match self.find(&mut held, Some(prefix)).await? {
                 Found::Holder { generation, .. } => generation,
-                Found::Standby { holder } => {
-                    *self.holder.lock() = holder;
+                Found::Standby { holder, endpoint } => {
+                    self.set_holder(holder, endpoint);
                     return Ok(OpenAs::Replica);
                 }
             }
         };
-        *self.holder.lock() = Some(self.identity().to_string());
+        self.set_holder_self();
         if !self.take_member_leases().await? {
             return Ok(OpenAs::Replica);
         }
@@ -1006,8 +1059,8 @@ impl UnitLease {
             return;
         }
         match found {
-            Found::Standby { holder } => {
-                self.holder.lock().clone_from(&holder);
+            Found::Standby { holder, endpoint } => {
+                self.set_holder(holder.clone(), endpoint);
                 for member in self.members() {
                     member.step_down(holder.as_deref()).await;
                 }
@@ -1018,7 +1071,7 @@ impl UnitLease {
                 fresh,
                 valid_until,
             } => {
-                *self.holder.lock() = Some(self.identity().to_string());
+                self.set_holder_self();
                 match self.take_member_leases().await {
                     Ok(true) => {
                         if self.member_held_elsewhere.swap(false, Ordering::AcqRel) {
@@ -1225,7 +1278,8 @@ impl UnitLease {
             .release_to(self.store.as_ref(), &self.path, to)
             .await
         {
-            Ok(_) => *self.holder.lock() = to.map(str::to_string),
+            // A handed-over lease is written by nobody until `to` takes it.
+            Ok(_) => self.set_holder(to.map(str::to_string), None),
             Err(error) => {
                 tracing::debug!("Failed to hand back writer lease {}: {error}", self.path);
             }
@@ -1288,6 +1342,7 @@ mod tests {
                 access: Access::Leased(LeaseSettings {
                     duration: LEASE,
                     identity: Some(identity),
+                    endpoint: None,
                 }),
                 ..NativeCatalogConfig::default()
             }
@@ -1304,6 +1359,7 @@ mod tests {
                 LeaseSettings {
                     duration: LEASE,
                     identity: Some(identity),
+                    endpoint: None,
                 },
                 groups,
             )

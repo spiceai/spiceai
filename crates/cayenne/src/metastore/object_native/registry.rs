@@ -1106,6 +1106,24 @@ impl ObjectNativeCatalog {
             .map(|domain| domain.data_writes.watch())
     }
 
+    /// Follow which instance writes dataset `name` and where it is reached, as
+    /// its writer lease names them: this instance while it holds the lease.
+    /// `None` for a dataset no log holds, or whose log has no writer lease (it
+    /// is not shared); the value is `None` until the lease has been read, and
+    /// while it names no holder or was handed to an instance that has not
+    /// taken it yet.
+    #[must_use]
+    pub fn writer_instance(
+        &self,
+        name: &str,
+    ) -> Option<tokio::sync::watch::Receiver<Option<crate::WriterInstance>>> {
+        self.routes
+            .read()
+            .datasets
+            .get(name)
+            .and_then(|domain| domain.unit.as_ref().map(|unit| unit.writer()))
+    }
+
     /// Hand back every writer lease this instance holds, at a commit boundary,
     /// so other instances take its datasets over at once; nothing is acquired
     /// or renewed afterwards. For a graceful shutdown, before anything else

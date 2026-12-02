@@ -615,6 +615,8 @@ pub enum Action {
         id: String,
         /// Failures matching one of these do not fail the step.
         allow: Vec<regex::Regex>,
+        /// Check each iteration's outcome against the rows it wrote.
+        outcomes: Option<OutcomeCheck>,
     },
     /// Runs the `spice` CLI against the instance's runtime, in the instance's
     /// directory, with `input` on its standard input.
@@ -902,6 +904,21 @@ pub struct BackgroundStep {
     /// iteration; `stop-background` prints the samples' count, P99, P99.9 and
     /// maximum, and fails when one reached `below`.
     pub measure: Option<Measure>,
+}
+
+/// How a background writer's answers must match what it wrote: every
+/// iteration that succeeded is in `query`'s `round` column, every one that
+/// failed with an error other than `unknown` is not, and one whose error
+/// matches `unknown` may be either.
+#[derive(Debug, Clone)]
+pub struct OutcomeCheck {
+    /// Answers one `round` column: the iterations whose writes are present.
+    pub query: String,
+    /// An error that leaves the write's outcome unknown.
+    pub unknown: regex::Regex,
+    /// How many iterations must have had each outcome, at least.
+    pub min_ok: u64,
+    pub min_failed: u64,
 }
 
 /// A numeric column a background query samples.
@@ -2401,20 +2418,58 @@ fn parse_step(index: usize, step: Value, base: &Path) -> Result<Step> {
             })
         }
         "stop-background" => {
-            let (id, allow) = match arg {
-                Value::String(id) => (id, Vec::new()),
+            let (id, allow, outcomes) = match arg {
+                Value::String(id) => (id, Vec::new(), None),
                 Value::Object(m) => {
                     let mut inner = Opts(m);
                     let id = inner
                         .string("id")?
                         .context("`stop-background` needs an `id`")?;
                     let allow = one_or_many(inner.take("allow"), "allow", "a pattern or a list")?;
+                    let outcomes = match inner.take("outcomes") {
+                        None => None,
+                        Some(v) => {
+                            let mut o = Opts::of_mapping(
+                                v,
+                                "`outcomes` takes a mapping with `query` and `unknown`",
+                            )?;
+                            let query = o.string("query")?.context("`outcomes` needs a `query`")?;
+                            let unknown = o
+                                .string("unknown")?
+                                .context("`outcomes` needs an `unknown` pattern")?;
+                            let unknown = regex::Regex::new(&unknown)
+                                .with_context(|| format!("bad `unknown` pattern {unknown:?}"))?;
+                            let min = |o: &mut Opts, key: &str| -> Result<u64> {
+                                Ok(o.take(key)
+                                    .map(|v| {
+                                        v.as_u64().with_context(|| {
+                                            format!("`{key}` must be a whole number")
+                                        })
+                                    })
+                                    .transpose()?
+                                    .unwrap_or(0))
+                            };
+                            let min_ok = min(&mut o, "min-ok")?;
+                            let min_failed = min(&mut o, "min-failed")?;
+                            o.finish()?;
+                            Some(OutcomeCheck {
+                                query,
+                                unknown,
+                                min_ok,
+                                min_failed,
+                            })
+                        }
+                    };
                     inner.finish()?;
-                    (id, compile_patterns("allow", &allow)?)
+                    (id, compile_patterns("allow", &allow)?, outcomes)
                 }
                 _ => bail!("`stop-background` takes an id"),
             };
-            Action::StopBackground { id, allow }
+            Action::StopBackground {
+                id,
+                allow,
+                outcomes,
+            }
         }
         "http" => {
             let mut inner = Opts::of_mapping(arg, "`http` takes a mapping with a `path`")?;

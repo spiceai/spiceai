@@ -116,6 +116,37 @@ pub(crate) async fn post(Path(name): Path<String>, headers: HeaderMap, body: Byt
             .and_then(|v| v.to_str().ok())
             .map(ToString::to_string);
 
+        // Another instance writes the dataset: send the request there.
+        let context = runtime_request_context::RequestContext::current(
+            runtime_request_context::AsyncMarker::new().await,
+        );
+        let df = crate::datafusion::request_context_extension::get_current_datafusion(&context);
+        if let Some(forwarded) = crate::forward::forward_cdc(
+            &df,
+            &name,
+            content_type,
+            avro_schema.as_deref(),
+            &body,
+        )
+        .await
+        {
+            return match forwarded {
+                Ok(reply) => (
+                    StatusCode::OK,
+                    Json(CdcIngestResponse {
+                        applied: reply.applied,
+                        dataset: name,
+                    }),
+                )
+                    .into_response(),
+                Err(error) => (
+                    error.http_status(),
+                    Json(json!({ "message": error.to_string() })),
+                )
+                    .into_response(),
+            };
+        }
+
         match cdc_ingest::ingest_http_body(&name, content_type, &body, avro_schema).await {
             Ok(applied) => (
                 StatusCode::OK,

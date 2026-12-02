@@ -109,6 +109,9 @@ pub struct LeaseSettings {
     /// The instance identity the lease names; `None` for this process's
     /// [`util::instance_id::instance_id`]. Tests give each instance its own.
     pub identity: Option<&'static str>,
+    /// Where other instances reach this one while it writes, named in its
+    /// leases; `None` for [`util::instance_id::instance_endpoint`].
+    pub endpoint: Option<&'static str>,
 }
 
 impl Default for LeaseSettings {
@@ -116,6 +119,7 @@ impl Default for LeaseSettings {
         Self {
             duration: std::time::Duration::from_secs(30),
             identity: None,
+            endpoint: None,
         }
     }
 }

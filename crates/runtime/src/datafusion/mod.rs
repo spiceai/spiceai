@@ -1548,6 +1548,11 @@ pub struct DataFusion {
     writer_role_changes: tokio::sync::mpsc::UnboundedSender<TableReference>,
     writer_role_changes_rx:
         parking_lot::Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<TableReference>>>,
+    /// The writer role of each loaded dataset whose acceleration is shared with
+    /// other instances through the state location, by dataset name: whether
+    /// this instance writes it, and which instance does. A write this instance
+    /// cannot make is forwarded to that instance (see `crate::forward`).
+    pub(crate) shared_writers: dashmap::DashMap<TableReference, crate::forward::SharedWriter>,
     // Controls the parallelism of accelerated table refreshes
     acceleration_refresh_semaphore: Option<Arc<Semaphore>>,
     // Bounds concurrently-executing query plans — ordinary queries + DDL/DML +
@@ -4038,6 +4043,7 @@ impl DataFusion {
     }
 
     async fn deregister_drained_table(&self, dataset_name: &TableReference) -> Result<()> {
+        self.shared_writers.remove(dataset_name);
         if self.ctx.table_exist(dataset_name.clone()).unwrap_or(false)
             && let Err(e) = self.ctx.deregister_table(dataset_name.clone())
         {
@@ -5183,7 +5189,20 @@ impl DataFusion {
             Some(engine) => engine.writer_role(dataset).await,
             None => None,
         };
-        let replica = writer_role.as_ref().is_some_and(|role| !*role.borrow());
+        let replica = writer_role
+            .as_ref()
+            .is_some_and(|role| !*role.writes.borrow());
+        if let Some(role) = &writer_role {
+            self.shared_writers.insert(
+                dataset.name.clone(),
+                crate::forward::SharedWriter {
+                    role: role.clone(),
+                    built_as_writer: !replica,
+                },
+            );
+        } else {
+            self.shared_writers.remove(&dataset.name);
+        }
         if let Some(role) = &writer_role {
             // The writer records its completed initial load in the location;
             // a replica is ready from then on.
@@ -5195,7 +5214,7 @@ impl DataFusion {
                 let name = dataset.name.clone();
                 runtime_table::accelerated::SharedAcceleration::Writer {
                     initial_load,
-                    writes: role.clone(),
+                    writes: role.writes.clone(),
                     reload: Arc::new(move || {
                         let _ = reloads.send(name.clone());
                     }),
@@ -8381,11 +8400,12 @@ const WRITER_ROLE_RELOAD_RETRY: Duration = Duration::from_secs(15);
 /// be reached, say), it asks again, and a reload that replaces the table ends
 /// it.
 async fn watch_writer_role(
-    mut role: data_accelerator_api::WriterRole,
+    role: data_accelerator_api::WriterRole,
     built_as_writer: bool,
     dataset: TableReference,
     reloads: tokio::sync::mpsc::UnboundedSender<TableReference>,
 ) {
+    let mut role = role.writes;
     loop {
         if *role.borrow_and_update() == built_as_writer {
             if role.changed().await.is_err() {

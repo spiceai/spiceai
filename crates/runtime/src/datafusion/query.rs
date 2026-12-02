@@ -134,6 +134,10 @@ pub enum Error {
     #[snafu(display("Failed to execute query: {}", format_datafusion_error(source)))]
     UnableToExecuteQuery { source: DataFusionError },
 
+    /// A write sent to the instance that writes its dataset (`crate::forward`).
+    #[snafu(display("{source}"))]
+    Forward { source: crate::forward::Error },
+
     #[snafu(display("Failed to access query results cache: {source}"))]
     FailedToAccessCache { source: ::cache::Error },
 
@@ -737,6 +741,17 @@ impl Query {
     ///
     /// Panics when running under test if no cache key is computed for the query.
     pub async fn run(mut self) -> Result<QueryResult> {
+        // A write to a dataset another instance writes is sent there. A
+        // read-only caller's write is refused here, as it would be there.
+        if !self.read_only
+            && let QueryMethod::Text {
+                sql, parameters, ..
+            } = &self.sql
+            && let Some(forwarded) =
+                crate::forward::forward_statement(&self.df, sql, parameters.as_ref()).await
+        {
+            return forwarded_result(forwarded);
+        }
         let request_context = RequestContext::current(AsyncMarker::new().await);
         if self.serialized_plan_cache_key.is_some()
             && request_context.cache_control().cache_key_type()
@@ -3546,11 +3561,24 @@ fn reconcile_stream_nullability(
     ))
 }
 
+/// The answer to a statement forwarded to the instance that writes its
+/// dataset: its result batches, or the forward's error.
+fn forwarded_result(forwarded: crate::forward::Result<Vec<RecordBatch>>) -> Result<QueryResult> {
+    let batches = forwarded.map_err(|source| Error::Forward { source })?;
+    let schema = batches.first().map_or_else(
+        || Arc::new(arrow::datatypes::Schema::empty()),
+        RecordBatch::schema,
+    );
+    let stream = datafusion::physical_plan::memory::MemoryStream::try_new(batches, schema, None)
+        .map_err(|source| Error::UnableToCreateMemoryStream { source })?;
+    Ok(QueryResult::new(Box::pin(stream), CacheStatus::CacheDisabled))
+}
+
 /// Extract the target table reference from a DML logical plan.
 ///
 /// Handles both standard `DataFusion` `LogicalPlan::Dml` nodes and generic
 /// `datafusion_dml::DmlExtensionNode` values.
-fn extract_dml_target_table(plan: &LogicalPlan) -> Option<TableReference> {
+pub(crate) fn extract_dml_target_table(plan: &LogicalPlan) -> Option<TableReference> {
     match plan {
         LogicalPlan::Dml(dml) => Some(dml.table_name.clone()),
         LogicalPlan::Extension(ext) => {

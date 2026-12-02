@@ -42,6 +42,9 @@ enum ActionType {
     /// Body: JSON `{"query_id": "<uuid>"}`.
     /// Response: JSON `{"query_id": "...", "cancelled": bool}`.
     CancelQuery,
+    /// A write another Spice instance forwards to this one, which writes its
+    /// dataset (`crate::forward`). Internal: not listed.
+    ForwardWrite,
     Unknown,
 }
 
@@ -64,6 +67,7 @@ impl ActionType {
             "CreatePreparedStatement" => ActionType::CreatePreparedStatement,
             "ClosePreparedStatement" => ActionType::ClosePreparedStatement,
             "CancelQuery" => ActionType::CancelQuery,
+            crate::forward::ACTION => ActionType::ForwardWrite,
             _ => ActionType::Unknown,
         }
     }
@@ -77,6 +81,7 @@ impl ActionType {
             ActionType::GetAsyncQueryResult => async_actions::action_types::GET_ASYNC_QUERY_RESULT,
             ActionType::CancelAsyncQuery => async_actions::action_types::CANCEL_ASYNC_QUERY,
             ActionType::CancelQuery => "CancelQuery",
+            ActionType::ForwardWrite => crate::forward::ACTION,
             ActionType::Unknown => "Unknown",
         }
     }
@@ -211,6 +216,11 @@ pub(crate) async fn do_action(
             tracing::trace!("do_action: CancelQuery");
             let body = handle_cancel_query(&request.get_ref().body).await?;
             futures::stream::iter(vec![Ok(arrow_flight::Result { body: body.into() })])
+        }
+        ActionType::ForwardWrite => {
+            tracing::trace!("do_action: ForwardWrite");
+            let results = crate::forward::handle(&request.get_ref().body).await?;
+            futures::stream::iter(results.into_iter().map(Ok).collect::<Vec<_>>())
         }
         ActionType::Unknown => return Err(Status::invalid_argument("Unknown action type")),
     };

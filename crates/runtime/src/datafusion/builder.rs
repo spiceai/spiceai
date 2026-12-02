@@ -1449,6 +1449,7 @@ impl DataFusionBuilder {
             accelerator_engine_registry: self.accelerator_engine_registry,
             writer_role_changes,
             writer_role_changes_rx: parking_lot::Mutex::new(Some(writer_role_changes_rx)),
+            shared_writers: dashmap::DashMap::new(),
             acceleration_refresh_semaphore: self.accelerated_refresh_semaphore,
             query_admission_semaphore: self.query_admission_semaphore,
             query_admission_limit: self.query_admission_limit,

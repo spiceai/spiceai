@@ -447,6 +447,9 @@ fn transaction_error_to_response(error: TransactionError) -> Response {
             format!("transaction publish failed: {message}"),
             SqlErrorKind::General,
         ),
+        TransactionError::Forward(error) => {
+            sql_error_response(error.to_string(), SqlErrorKind::Forwarded(error.http_status()))
+        }
     }
 }
 
@@ -478,6 +481,9 @@ enum SqlErrorKind {
     /// requests than `max_request_partitions` allows: the query is the client's to
     /// change.
     RefusedRequests,
+    /// A write forwarded to the instance that writes the dataset, answered with
+    /// the status that outcome carries (see `crate::forward`).
+    Forwarded(StatusCode),
 }
 
 impl SqlErrorKind {
@@ -489,6 +495,7 @@ impl SqlErrorKind {
             return Self::RefusedRequests;
         }
         match e {
+            QueryError::Forward { source } => Self::Forwarded(source.http_status()),
             QueryError::QueryCancelled { .. } => Self::Cancellation,
             QueryError::QueryTimedOut { .. } => Self::Timeout,
             QueryError::NotCached => Self::NotCached,
@@ -563,6 +570,7 @@ fn sql_error_response(message: String, kind: SqlErrorKind) -> Response {
             )
                 .into_response();
         }
+        SqlErrorKind::Forwarded(status) => status,
         SqlErrorKind::General => status_for_sql_error(&message),
     };
     (status, message).into_response()

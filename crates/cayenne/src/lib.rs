@@ -136,6 +136,7 @@ pub use cte_materialization::{
     MATERIALIZED_CTE_NODE_NAME,
 };
 pub use definition::DatasetDefinition;
+pub use util::instance_id::WriterInstance;
 pub use metadata::{
     CdcDurability, DataFile, DeleteFile, InlinedData, InlinedDataStats, InlinedDelete,
     ObjectStoreConfig, PartitionMetadata, StorageClass, TableMetadata, TableStatistics,

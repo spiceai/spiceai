@@ -79,6 +79,7 @@ impl Instance {
                 access: Access::Leased(LeaseSettings {
                     duration: lease,
                     identity: Some(identity),
+                    endpoint: None,
                 }),
                 ..NativeCatalogConfig::default()
             },
@@ -1721,6 +1722,7 @@ impl Node {
                 access: Access::Leased(LeaseSettings {
                     duration: LEASE,
                     identity: Some(identity),
+                    endpoint: None,
                 }),
                 ..NativeCatalogConfig::default()
             },

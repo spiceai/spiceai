@@ -21,7 +21,7 @@ limitations under the License.
 //! two runs of one instance. [`process_id`] tells runs apart: a feature that
 //! records which process holds shared state pairs the identity with it.
 
-use std::sync::LazyLock;
+use std::sync::{LazyLock, OnceLock};
 
 /// The environment variable that sets the instance identity.
 pub const SPICE_INSTANCE_ID: &str = "SPICE_INSTANCE_ID";
@@ -42,6 +42,32 @@ static INSTANCE_ID: LazyLock<String> = LazyLock::new(|| {
 #[must_use]
 pub fn instance_id() -> &'static str {
     &INSTANCE_ID
+}
+
+/// The instance that writes state shared through a location, as its writer
+/// lease names it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WriterInstance {
+    /// Its instance ID (`SPICE_INSTANCE_ID`).
+    pub id: std::sync::Arc<str>,
+    /// Where it is reached (its Flight endpoint URL), when its lease names one.
+    pub endpoint: Option<std::sync::Arc<str>>,
+}
+
+static ENDPOINT: OnceLock<String> = OnceLock::new();
+
+/// Records where other instances reach this one: its Flight endpoint, as a
+/// URL (`http://10.0.0.5:50051`). Set once, at startup, before any shared
+/// state is opened; returns `false` when it was already set.
+pub fn set_instance_endpoint(endpoint: String) -> bool {
+    ENDPOINT.set(endpoint).is_ok()
+}
+
+/// Where other instances reach this one, when it was set
+/// ([`set_instance_endpoint`]).
+#[must_use]
+pub fn instance_endpoint() -> Option<&'static str> {
+    ENDPOINT.get().map(String::as_str)
 }
 
 static PROCESS_ID: LazyLock<uuid::Uuid> = LazyLock::new(uuid::Uuid::now_v7);

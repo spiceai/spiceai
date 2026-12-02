@@ -24,7 +24,7 @@ use std::time::Instant;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde_json::Value;
 
-use crate::script::{BackgroundStep, BackgroundWork};
+use crate::script::{BackgroundStep, BackgroundWork, OutcomeCheck};
 
 use super::{Background, BackgroundStats, Instance, Sources, namespace, one_line};
 
@@ -64,8 +64,10 @@ pub(super) fn start_background(
     };
     let sql = instance.sql(&sql.replace("${round}", ROUND))?;
     let endpoint = format!("{}/v1/sql", instance.spiced.http_endpoint());
+    let http = instance.spiced.http_client();
     let mut tasks = Vec::new();
     for _ in 0..spec.concurrency {
+        let client = http.clone();
         let (halt, stats, round, sql, target, endpoint, every, expect, measure) = (
             Arc::clone(&halt),
             Arc::clone(&stats),
@@ -78,7 +80,6 @@ pub(super) fn start_background(
             spec.measure.as_ref().map(|measure| measure.column.clone()),
         );
         tasks.push(tokio::spawn(async move {
-            let client = reqwest::Client::new();
             while !halt.load(Ordering::Relaxed) {
                 let n = round.fetch_add(1, Ordering::Relaxed) + 1;
                 let sql = sql.replace(ROUND, &n.to_string());
@@ -116,8 +117,13 @@ pub(super) fn start_background(
                     let mut stats = stats.lock();
                     stats.iterations += 1;
                     stats.latencies.push(began.elapsed());
-                    if let Err(e) = outcome {
-                        stats.errors.push((chrono::Utc::now(), format!("{e:#}")));
+                    match outcome {
+                        Ok(()) => stats.outcomes.push((n, None)),
+                        Err(e) => {
+                            let e = format!("{e:#}");
+                            stats.outcomes.push((n, Some(e.clone())));
+                            stats.errors.push((chrono::Utc::now(), e));
+                        }
                     }
                 }
                 if let Some(every) = every {
@@ -207,6 +213,7 @@ pub(super) async fn stop_background(
     instance: &mut Instance,
     id: &str,
     allow: &[regex::Regex],
+    outcomes: Option<&OutcomeCheck>,
 ) -> Result<String> {
     let background = instance
         .background
@@ -288,10 +295,97 @@ pub(super) async fn stop_background(
             );
         }
     }
-    Ok(format!(
+    let summary = format!(
         "{} iterations, {} allowed errors, p99 {:.0}ms{measured}{common}",
         stats.iterations,
         stats.errors.len(),
         p99.as_secs_f64() * 1000.0
+    );
+    let recorded = stats.outcomes.clone();
+    drop(stats);
+    let Some(check) = outcomes else {
+        return Ok(summary);
+    };
+    let present = present_rounds(instance, &check.query).await?;
+    Ok(format!(
+        "{summary}; {}",
+        check_outcomes(&recorded, &present, check)?
+    ))
+}
+
+/// The `round` column of `query`'s answer, asked through `/v1/sql`.
+async fn present_rounds(instance: &Instance, query: &str) -> Result<std::collections::BTreeSet<u64>> {
+    let sql = instance.sql(query)?;
+    let endpoint = format!("{}/v1/sql", instance.spiced.http_endpoint());
+    let response = instance
+        .spiced
+        .http_client()
+        .post(&endpoint)
+        .header("Content-Type", "text/plain")
+        .body(sql)
+        .send()
+        .await?;
+    let code = response.status();
+    let body = response.text().await?;
+    ensure!(code.is_success(), "{code}: {}", one_line(&body, 300));
+    let rows: Vec<serde_json::Map<String, Value>> = serde_json::from_str(&body)
+        .with_context(|| format!("not a JSON row array: {}", one_line(&body, 200)))?;
+    rows.iter()
+        .map(|row| match row.get("round") {
+            Some(Value::Number(n)) => n.as_u64().context("`round` is not a whole number"),
+            Some(Value::String(s)) => s.parse().context("`round` is not a whole number"),
+            other => bail!("the outcomes query answered no `round` column: {other:?}"),
+        })
+        .collect()
+}
+
+/// Every acknowledged round present, every round that failed definitely
+/// absent, and nothing present that no iteration wrote.
+fn check_outcomes(
+    recorded: &[(u64, Option<String>)],
+    present: &std::collections::BTreeSet<u64>,
+    check: &OutcomeCheck,
+) -> Result<String> {
+    let (mut ok, mut failed, mut unknown_present, mut unknown_absent) = (0u64, 0u64, 0u64, 0u64);
+    let mut attempted = std::collections::BTreeSet::new();
+    for (round, error) in recorded {
+        attempted.insert(*round);
+        match error {
+            None => {
+                ensure!(
+                    present.contains(round),
+                    "round {round} was acknowledged, but its write is missing"
+                );
+                ok += 1;
+            }
+            Some(e) if check.unknown.is_match(e) => {
+                if present.contains(round) {
+                    unknown_present += 1;
+                } else {
+                    unknown_absent += 1;
+                }
+            }
+            Some(e) => {
+                ensure!(
+                    !present.contains(round),
+                    "round {round} failed with an error that says nothing was saved, but its write is present: {}",
+                    one_line(e, 300)
+                );
+                failed += 1;
+            }
+        }
+    }
+    if let Some(stray) = present.iter().find(|r| !attempted.contains(r)) {
+        bail!("round {stray} is present, but no iteration wrote it");
+    }
+    ensure!(ok >= check.min_ok, "only {ok} iterations succeeded, fewer than {}", check.min_ok);
+    ensure!(
+        failed + unknown_present + unknown_absent >= check.min_failed,
+        "only {} iterations failed, fewer than {}",
+        failed + unknown_present + unknown_absent,
+        check.min_failed
+    );
+    Ok(format!(
+        "outcomes: {ok} acknowledged and present, {failed} refused and absent, {unknown_present} unknown and present, {unknown_absent} unknown and absent"
     ))
 }

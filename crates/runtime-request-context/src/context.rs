@@ -88,6 +88,9 @@ pub struct RequestContext {
     /// The raw `authorization` header value from the incoming request, if present.
     /// Used to forward credentials when proxying requests (e.g. scheduler → executor).
     authorization_header: Option<String>,
+    /// The raw `X-API-Key` header value from the incoming request, if present,
+    /// for [`Self::forwardable_credential`].
+    api_key_header: Option<String>,
     /// Cancellation token for cooperative cancellation of work performed on behalf
     /// of this request (query execution, search, LLM tool loops, etc.).
     ///
@@ -393,6 +396,22 @@ impl RequestContext {
         self.authorization_header.as_deref()
     }
 
+    /// The credential the caller presented, as an `authorization` header value
+    /// another Spice instance verifies the same way: the `authorization`
+    /// header as received, or else the `X-API-Key` header as a bearer token
+    /// (an API key is its own bearer token). `None` when the caller presented
+    /// neither, as with no `runtime.auth`, or when its identity is its TLS
+    /// client certificate.
+    #[must_use]
+    pub fn forwardable_credential(&self) -> Option<String> {
+        self.authorization_header.clone().or_else(|| {
+            self.api_key_header
+                .as_deref()
+                .filter(|key| !key.is_empty())
+                .map(|key| format!("Bearer {key}"))
+        })
+    }
+
     #[must_use]
     pub fn scoped_client_supplied_cache_key(&self) -> Option<String> {
         self.client_supplied_cache_key.as_deref().map(|cache_key| {
@@ -524,6 +543,7 @@ pub struct RequestContextBuilder {
     trace_parent: Option<TraceParent>,
     client_trace_id: Option<Arc<str>>,
     authorization_header: Option<String>,
+    api_key_header: Option<String>,
     cancellation_token: Option<CancellationToken>,
     query_timeout: Option<std::time::Duration>,
 }
@@ -543,6 +563,7 @@ impl RequestContextBuilder {
             trace_parent: None,
             client_trace_id: None,
             authorization_header: None,
+            api_key_header: None,
             cancellation_token: None,
             query_timeout: None,
         }
@@ -585,6 +606,10 @@ impl RequestContextBuilder {
 
         self.authorization_header = headers
             .get(http::header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        self.api_key_header = headers
+            .get("x-api-key")
             .and_then(|v| v.to_str().ok())
             .map(str::to_string);
 
@@ -798,6 +823,7 @@ impl RequestContextBuilder {
             trace_joined: AtomicBool::new(false),
             nested_query_level: AtomicI16::new(0),
             authorization_header: self.authorization_header,
+            api_key_header: self.api_key_header,
             cancellation_token: self.cancellation_token.unwrap_or_default(),
             query_timeout,
         }

@@ -87,6 +87,40 @@ pub enum TransactionError {
     Conflict { table: String },
     /// The staged writes failed to publish at COMMIT.
     Publish(String),
+    /// The body was sent to the instance that writes its datasets, and did not
+    /// succeed there, or could not be sent (`crate::forward`).
+    Forward(crate::forward::Error),
+}
+
+/// The message and the forwarded-reply class of `error`, for a transaction run
+/// on behalf of another instance (`crate::forward`).
+pub(crate) fn describe(error: &TransactionError) -> (String, crate::forward::ReplyCode) {
+    use crate::forward::ReplyCode;
+    match error {
+        TransactionError::Rejected(message) => (message.clone(), ReplyCode::Invalid),
+        TransactionError::Plan(e) => (e.to_string(), ReplyCode::Invalid),
+        TransactionError::Stream(e) => (e.to_string(), ReplyCode::Failed),
+        TransactionError::Query(e) => {
+            let message = e.to_string();
+            let code = if message.contains("read-only SQL context") {
+                ReplyCode::PermissionDenied
+            } else {
+                ReplyCode::Failed
+            };
+            (message, code)
+        }
+        TransactionError::Conflict { table } => (
+            format!(
+                "transaction write conflict on '{table}': a participant table changed since the transaction started; retry"
+            ),
+            ReplyCode::Conflict,
+        ),
+        TransactionError::Publish(message) => (
+            format!("transaction publish failed: {message}"),
+            ReplyCode::Failed,
+        ),
+        TransactionError::Forward(error) => (error.to_string(), ReplyCode::Failed),
+    }
 }
 
 /// Whether `sql` can be a `BEGIN … COMMIT` body, judged from its first word.
@@ -205,7 +239,18 @@ pub async fn run_transaction(
     // write targets, capture their begin tokens, and install the transaction on
     // the request context. A body with no write is a plain read-only transaction.
     let parameters = normalize_transaction_parameters(parameters);
-    let handle = prepare_transaction(df, statements, parameters.as_ref()).await?;
+    let handle = match prepare_transaction(df, statements, parameters.as_ref(), read_only).await? {
+        Prepared::Here(handle) => handle,
+        Prepared::Forwarded(result) => {
+            let batches = result.map_err(TransactionError::Forward)?;
+            let reservation = MemoryConsumer::new("transaction_result")
+                .register(&df.ctx.runtime_env().memory_pool);
+            return Ok(TransactionOutcome {
+                result: Some((batches, CacheStatus::CacheDisabled)),
+                reservation,
+            });
+        }
+    };
 
     let mut last: Option<(Vec<RecordBatch>, CacheStatus)> = None;
     let reservation =
@@ -332,7 +377,8 @@ async fn prepare_transaction(
     df: &Arc<DataFusion>,
     inner_sqls: &[String],
     parameters: Option<&ParamValues>,
-) -> Result<Option<TransactionHandle>, TransactionError> {
+    read_only: bool,
+) -> Result<Prepared, TransactionError> {
     let session = df.ctx.state();
     let mut write_refs: Vec<TableReference> = Vec::new();
     let mut read_refs: Vec<TableReference> = Vec::new();
@@ -376,7 +422,18 @@ async fn prepare_transaction(
 
     if write_refs.is_empty() {
         // No write: a read-only transaction has nothing to serialize or publish.
-        return Ok(None);
+        return Ok(Prepared::Here(None));
+    }
+
+    // Datasets another instance writes: the whole body runs there, where its
+    // gate reads that instance's own state. A read-only caller's body is
+    // refused here, as it would be there.
+    if !read_only
+        && let Some(result) =
+            crate::forward::forward_transaction(df, inner_sqls, parameters, write_refs.clone())
+                .await
+    {
+        return Ok(Prepared::Forwarded(result));
     }
 
     let txn = CayenneTransaction::new();
@@ -414,7 +471,15 @@ async fn prepare_transaction(
     }
 
     RequestContext::current(AsyncMarker::new().await).insert_extension(txn.clone());
-    Ok(Some(TransactionHandle { txn, written }))
+    Ok(Prepared::Here(Some(TransactionHandle { txn, written })))
+}
+
+/// How a transaction body proceeds after preparation.
+enum Prepared {
+    /// It runs here; `None` for a body that writes nothing.
+    Here(Option<TransactionHandle>),
+    /// It was sent to the instance that writes its datasets, with this result.
+    Forwarded(crate::forward::Result<Vec<RecordBatch>>),
 }
 
 /// Resolve a table reference to its non-partitioned, accelerator-only Cayenne

@@ -587,6 +587,8 @@ struct BackgroundStats {
     errors: Vec<(chrono::DateTime<chrono::Utc>, String)>,
     /// The `measure` column's value in each answer.
     measured: Vec<f64>,
+    /// Each iteration's round and its error, if it failed.
+    outcomes: Vec<(u64, Option<String>)>,
 }
 
 impl Instance {

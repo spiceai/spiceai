@@ -297,6 +297,12 @@ impl Spiced {
     }
 
     /// Presents `key` on every request this client makes from now on.
+    /// The HTTP client requests to this `spiced` go through, presenting the
+    /// script's API key when it has one.
+    pub fn http_client(&self) -> reqwest::Client {
+        self.http_client.clone()
+    }
+
     pub fn set_api_key(&mut self, key: Option<String>) -> Result<()> {
         let mut headers = reqwest::header::HeaderMap::new();
         if let Some(key) = &key {

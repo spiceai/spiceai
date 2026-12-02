@@ -972,8 +972,12 @@ async fn run_step(
                 started.elapsed().as_secs_f64()
             ));
         }
-        Action::StopBackground { id, allow } => {
-            let shown = stop_background(instance, id, allow).await?;
+        Action::StopBackground {
+            id,
+            allow,
+            outcomes,
+        } => {
+            let shown = stop_background(instance, id, allow, outcomes.as_ref()).await?;
             return Ok(format!(
                 " ({:.1}s) {shown}",
                 started.elapsed().as_secs_f64()

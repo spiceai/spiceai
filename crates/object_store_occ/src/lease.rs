@@ -81,6 +81,7 @@ pub fn next_generation(previous: u64) -> u64 {
 pub struct Holder {
     identity: Arc<str>,
     process: Arc<str>,
+    endpoint: Option<Arc<str>>,
 }
 
 impl Holder {
@@ -89,7 +90,21 @@ impl Holder {
         Self {
             identity: identity.into(),
             process: process.into(),
+            endpoint: None,
         }
+    }
+
+    /// The same holder, naming `endpoint` in the leases it writes: where other
+    /// instances reach it while it holds them.
+    #[must_use]
+    pub fn with_endpoint(self, endpoint: Option<Arc<str>>) -> Self {
+        Self { endpoint, ..self }
+    }
+
+    /// Where other instances reach this holder, when it names one.
+    #[must_use]
+    pub fn endpoint(&self) -> Option<&str> {
+        self.endpoint.as_deref()
     }
 
     /// The instance identity, stable across restarts.
@@ -122,6 +137,11 @@ pub struct LeaseRecord {
     /// duration as usual. Absent from a lease nobody was handed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handoff_to: Option<String>,
+    /// Where other instances reach the holder while it holds the lease (its
+    /// Flight endpoint), so they can send it the writes it alone may make.
+    /// Absent when the holder names none; readers that predate it ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holder_endpoint: Option<String>,
 }
 
 impl LeaseRecord {
@@ -272,6 +292,9 @@ pub enum Plan {
     /// Another instance holds a live lease.
     Standby {
         holder: Option<String>,
+        /// Where `holder` is reached, when it writes now: `None` for a lease
+        /// handed to an instance that has not taken it over yet.
+        holder_endpoint: Option<String>,
         lease_duration: Duration,
     },
 }
@@ -319,9 +342,14 @@ pub fn plan(
             previous_generation: record.map_or(0, |record| record.generation),
         }
     } else {
-        // A lease handed to another instance is that instance's to take.
+        // A lease handed to another instance is that instance's to take, and
+        // nobody writes under it until that instance does.
         Plan::Standby {
             holder: handed_to.map(str::to_string).or(previous_holder),
+            holder_endpoint: match handed_to {
+                Some(_) => None,
+                None => record.and_then(|record| record.holder_endpoint.clone()),
+            },
             lease_duration,
         }
     }
@@ -335,6 +363,8 @@ pub enum Role {
     /// Another instance holds a live lease.
     Standby {
         holder: Option<String>,
+        /// Where `holder` is reached; see [`Plan::Standby`].
+        holder_endpoint: Option<String>,
         lease_duration: Duration,
     },
     /// The store cannot write conditionally, so no lease can be held.
@@ -559,10 +589,12 @@ impl Lease {
             ) {
                 Plan::Standby {
                     holder,
+                    holder_endpoint,
                     lease_duration,
                 } => {
                     return Ok(Attempt::Done(Role::Standby {
                         holder,
+                        holder_endpoint,
                         lease_duration,
                     }));
                 }
@@ -638,6 +670,7 @@ impl Lease {
             // Every write met a conflicting one. Stand by and look again later.
             Err(RetryOnConflictError::ConflictsExhausted { .. }) => Ok(Role::Standby {
                 holder: None,
+                holder_endpoint: None,
                 lease_duration: self.duration,
             }),
             Err(RetryOnConflictError::Failed(err)) => Err(err),
@@ -710,15 +743,19 @@ impl Lease {
             return Ok(false);
         };
         let released = match to {
+            // A released or handed-over lease names no endpoint: its holder
+            // writes nothing under it any more.
             None => LeaseRecord {
                 lease_duration_ms: 0,
                 renew_time_ms: self.next_renew_time_ms(),
                 handoff_to: None,
+                holder_endpoint: None,
                 ..record
             },
             Some(to) => LeaseRecord {
                 renew_time_ms: self.next_renew_time_ms(),
                 handoff_to: Some(to.to_string()),
+                holder_endpoint: None,
                 ..record
             },
         };
@@ -824,6 +861,7 @@ impl Lease {
             acquire_time_ms,
             renew_time_ms,
             handoff_to: None,
+            holder_endpoint: self.holder.endpoint().map(str::to_string),
         }
     }
 
@@ -1012,6 +1050,7 @@ mod tests {
             acquire_time_ms: 1_000,
             renew_time_ms: 2_000,
             handoff_to: None,
+            holder_endpoint: None,
         }
     }
 
@@ -1067,6 +1106,7 @@ mod tests {
             ),
             Plan::Standby {
                 holder: Some("b".to_string()),
+                holder_endpoint: None,
                 lease_duration: Duration::from_mins(2),
             }
         );
@@ -1136,6 +1176,7 @@ mod tests {
             ),
             Plan::Standby {
                 holder: None,
+                holder_endpoint: None,
                 lease_duration: duration,
             }
         );
@@ -1153,6 +1194,7 @@ mod tests {
     fn a_lease_handed_to_us_is_taken_over_at_once_and_only_by_us() {
         let handed = LeaseRecord {
             handoff_to: Some("b".to_string()),
+            holder_endpoint: None,
             ..record("a", 4, Duration::from_secs(30))
         };
         // The instance it was handed to takes it over without waiting.
@@ -1182,6 +1224,7 @@ mod tests {
                 ),
                 Plan::Standby {
                     holder: Some("b".to_string()),
+                    holder_endpoint: None,
                     lease_duration: Duration::from_secs(30),
                 },
                 "{other}"
@@ -1340,6 +1383,7 @@ mod tests {
             acquire(&b, &store).await,
             Role::Standby {
                 holder: Some("a".to_string()),
+                holder_endpoint: None,
                 lease_duration: Duration::from_secs(30),
             }
         );

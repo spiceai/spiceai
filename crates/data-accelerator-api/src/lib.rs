@@ -551,8 +551,16 @@ impl AcceleratorEngineRegistry {
     }
 }
 
-/// Whether this instance writes an acceleration; see [`DataAccelerator::writer_role`].
-pub type WriterRole = tokio::sync::watch::Receiver<bool>;
+/// Which instance writes an acceleration shared with other instances; see
+/// [`DataAccelerator::writer_role`].
+#[derive(Clone, Debug)]
+pub struct WriterRole {
+    /// `true` while this instance writes the acceleration.
+    pub writes: tokio::sync::watch::Receiver<bool>,
+    /// The instance that writes it and where it is reached, as its writer
+    /// lease names them; `None` while not known.
+    pub writer: tokio::sync::watch::Receiver<Option<util::instance_id::WriterInstance>>,
+}
 
 /// A `DataAccelerator` knows how to read, write and create new tables.
 #[async_trait]

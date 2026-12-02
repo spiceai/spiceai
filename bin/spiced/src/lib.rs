@@ -924,6 +924,25 @@ pub async fn run(
     .await
     .context(UnableToInitializeTlsSnafu)?;
 
+    // Where other instances reach this one to send it the writes only it may
+    // make, to accelerations shared through `runtime.state.location`. Recorded
+    // before any dataset opens, so every writer lease it takes names it.
+    {
+        let df = rt.datafusion();
+        let flight_tls = if is_executor {
+            df.cluster_config.tls_enabled()
+        } else {
+            tls_config.is_some()
+        };
+        if let Some(endpoint) = runtime::forward::instance_endpoint(
+            args.runtime.flight_bind_address,
+            flight_tls,
+            df.cluster_config.node_advertise_address(),
+        ) {
+            util::instance_id::set_instance_endpoint(endpoint);
+        }
+    }
+
     // Wire SIGHUP -> tls_control.reload_all() once. Both public and
     // cluster TLS register on the same `TlsControl`, so a single signal
     // pickup rotates everything atomically.
