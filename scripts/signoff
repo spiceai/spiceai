@@ -1688,12 +1688,17 @@ make_target_exists() {
 # fail. Saying so now, naming the remedy, is strictly better than saying it
 # after the build.
 preflight_make_targets() {
-  local target
+  local target targets
   local -a missing=()
 
+  # A here-string, not process substitution: `<(…)` needs /dev/fd, which some
+  # sandboxes (Amber boxes) do not have. Like the process substitution before
+  # it, this does not act on signoff_make_targets' exit status.
+  targets=$(signoff_make_targets || true)
   while IFS= read -r target; do
+    [[ -n "$target" ]] || continue
     make_target_exists "$target" || missing+=("$target")
-  done < <(signoff_make_targets)
+  done <<<"$targets"
 
   if (( ${#missing[@]} == 0 )); then
     debug "every sign-off make target resolves in this branch's Makefile"

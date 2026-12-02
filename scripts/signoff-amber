@@ -174,13 +174,10 @@ mkdir -p "$run_dir"
 echo $$ >"$run_dir/pid"
 
 run() {
-  # The box has no /dev/fd, and scripts/signoff uses process substitution.
-  if [[ ! -e /dev/fd/0 ]]; then
-    sudo -n ln -sfn /proc/self/fd /dev/fd \
-      || { echo "✗ /dev/fd is missing and sudo could not link it"; return 1; }
-  fi
+  # Nothing here needs root: some Amber services run commands with "no new
+  # privileges", so sudo cannot work at all.
   local tool
-  for tool in git flock make cargo python3 curl tar; do
+  for tool in git flock make cargo python3 curl tar unshare getent; do
     command -v "$tool" >/dev/null || { echo "✗ the box has no ${tool}"; return 1; }
   done
 
@@ -213,6 +210,15 @@ run() {
   git checkout -q --detach --force "$sha" && git clean -ffdq || return 1
   echo "Checked out $(git log --oneline -1)"
 
+  # The box has no /dev/fd, which bash process substitution (`<(…)`) needs.
+  # scripts/signoff stopped using it in the same change that added
+  # --verdict-file; an older commit's copy would die partway with a bare
+  # `/dev/fd/63` error, so refuse before verify, with no verdict.
+  if [[ ! -e /dev/fd/0 ]] && grep -q '<(' scripts/signoff; then
+    echo "✗ this commit's scripts/signoff uses process substitution, which needs /dev/fd, and the box has none — merge trunk, then sign off again"
+    return 1
+  fi
+
   # cargo-nextest, at the version CI installs (.github/actions/setup-nextest).
   # Provisioned here, before verify starts: a missing tool must end the run with
   # no verdict, never as a `failure` posted on the commit.
@@ -231,24 +237,49 @@ run() {
     || { echo "✗ cargo-nextest is not runnable"; return 1; }
 
   # The ODBC connector links libodbc (spiced's integration test binary needs
-  # it), and the box image has none. Same packages as the Linux CI build
-  # (.github/actions/build-release-binaries).
+  # it), and the box image has none. The packages the Linux CI build installs
+  # (.github/actions/build-release-binaries), unpacked under $HOME instead of
+  # installed, since there is no root: the linker finds them through
+  # LIBRARY_PATH, and the test binaries through LD_LIBRARY_PATH.
   if ! ldconfig -p 2>/dev/null | grep -q 'libodbc\.so '; then
-    echo "Installing unixodbc…"
-    { sudo -n apt-get update -qq && sudo -n DEBIAN_FRONTEND=noninteractive apt-get install -y -qq unixodbc unixodbc-dev; } >/dev/null \
-      || { echo "✗ could not install unixodbc (needed to link the ODBC connector)"; return 1; }
+    local odbc="$HOME/.local/odbc" odbc_lib
+    odbc_lib="$odbc/usr/lib/$(gcc -print-multiarch 2>/dev/null || echo x86_64-linux-gnu)"
+    if [[ ! -e "$odbc_lib/libodbc.so" || ! -e "$odbc_lib/libltdl.so.7" ]]; then
+      echo "Unpacking unixodbc into ${odbc}…"
+      local apt_dir="$HOME/.cache/signoff-apt" pkg
+      local -a apt_opts=(-o "Dir::State::Lists=${apt_dir}/lists" -o "Dir::Cache=${apt_dir}/cache" -o Debug::NoLocking=1)
+      mkdir -p "${apt_dir}/lists/partial" "${apt_dir}/cache/archives/partial" "${apt_dir}/debs" "$odbc"
+      { apt-get -qq "${apt_opts[@]}" update \
+          && (cd "${apt_dir}/debs" && apt-get -qq "${apt_opts[@]}" download libodbc2 unixodbc-dev libltdl7); } >/dev/null 2>&1 \
+        || { echo "✗ could not download unixodbc (needed to link the ODBC connector)"; return 1; }
+      for pkg in "${apt_dir}"/debs/*.deb; do dpkg -x "$pkg" "$odbc" || return 1; done
+    fi
+    [[ -e "$odbc_lib/libodbc.so" && -e "$odbc_lib/libltdl.so.7" ]] \
+      || { echo "✗ libodbc.so is not in ${odbc_lib} after unpacking"; return 1; }
+    export LIBRARY_PATH="${odbc_lib}${LIBRARY_PATH:+:$LIBRARY_PATH}"
+    export LD_LIBRARY_PATH="${odbc_lib}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
   fi
-  ldconfig -p 2>/dev/null | grep -q 'libodbc\.so ' || { echo "✗ libodbc.so is not installed in the box"; return 1; }
 
   # Unit tests reach their local servers as `localhost.` (the fully qualified
   # name). macOS and systemd-resolved answer it with loopback; in the box the
   # resolver answers NXDOMAIN and glibc's /etc/hosts lookup does not match the
   # trailing dot, so those tests fail for the box's reasons, not the branch's.
+  #
+  # /etc/hosts is not writable without root, so the checks run in a mount
+  # namespace where a copy with `localhost.` is bound over it. The outer user
+  # namespace (mapped to root) is only for the mount; the inner one maps back
+  # to this user's uid, so tests see the same uid and permissions as outside
+  # (a mode-000 file stays unreadable).
+  local -a wrap=()
   if ! getent ahosts localhost. >/dev/null 2>&1; then
-    printf '127.0.0.1 localhost.\n::1 localhost.\n' | sudo -n tee -a /etc/hosts >/dev/null \
-      || { echo "✗ localhost. does not resolve, and sudo could not add it to /etc/hosts"; return 1; }
+    local hosts="$state/hosts"
+    { cat /etc/hosts; printf '127.0.0.1 localhost.\n::1 localhost.\n'; } >"$hosts" || return 1
+    wrap=(unshare --user --map-root-user --mount bash -c
+      'mount --bind "$1" /etc/hosts && shift && exec unshare --user --map-user="$1" --map-group="$2" -- "${@:3}"'
+      _ "$hosts" "$(id -u)" "$(id -g)")
+    "${wrap[@]}" getent ahosts localhost. >/dev/null 2>&1 \
+      || { echo "✗ localhost. does not resolve in the box, even in a namespace with its own /etc/hosts"; return 1; }
   fi
-  getent ahosts localhost. >/dev/null 2>&1 || { echo "✗ localhost. does not resolve in the box"; return 1; }
 
   # As the Remote Sign-off and PR workflows set it. Incremental caches are
   # most of a gate's target dir (30 of 49 GB measured mid-gate), which the
@@ -264,7 +295,7 @@ run() {
   fi
   local start=$SECONDS rc
   # Without fd 9: a daemon the build leaves behind must not keep the lease.
-  scripts/signoff "${args[@]}" 9>&-
+  "${wrap[@]}" scripts/signoff "${args[@]}" 9>&-
   rc=$?
   if (( ! has_verdict_file )); then
     # A branch based before `verify --verdict-file` existed: take the verdict
