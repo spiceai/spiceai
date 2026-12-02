@@ -65,6 +65,8 @@ fn output_bytes_for(name: &str) -> Option<OutputBytes> {
         "array_resize" => Some(array_resize_bytes),
         "range" => Some(range_bytes::<false>),
         "generate_series" => Some(range_bytes::<true>),
+        "replace" => Some(replace_bytes),
+        "space" => Some(space_bytes),
         _ => None,
     }
 }
@@ -96,6 +98,19 @@ pub(crate) fn reserve_argument_sized_outputs(state: &mut SessionState, pool: &Ar
         // `register_udf` only fails for a function whose name is invalid,
         // which the function being replaced already passed.
         let _ = state.register_udf(Arc::new(ScalarUDF::new_from_impl(udf)));
+    }
+}
+
+/// Whether `registered` runs `udf`, also when it is wrapped to reserve its
+/// output.
+#[cfg(test)]
+pub(crate) fn runs(registered: &ScalarUDF, udf: &ScalarUDF) -> bool {
+    match (registered.inner().as_ref() as &dyn Any).downcast_ref::<ReservedOutput>() {
+        Some(reserved) => reserved
+            .inner
+            .as_ref()
+            .dyn_eq(udf.inner().as_ref() as &dyn Any),
+        None => registered == udf,
     }
 }
 
@@ -299,22 +314,22 @@ impl<'a> Ints<'a> {
     }
 }
 
-/// The byte length of a string argument, read row by row.
-enum StrLens<'a> {
-    Scalar(Option<usize>),
+/// A string argument, read row by row; a scalar applies to every row.
+enum Strs<'a> {
+    Scalar(Option<&'a str>),
     Utf8(&'a StringArray),
     LargeUtf8(&'a LargeStringArray),
     Utf8View(&'a StringViewArray),
 }
 
-impl<'a> StrLens<'a> {
+impl<'a> Strs<'a> {
     fn new(arg: &'a ColumnarValue) -> Option<Self> {
         match arg {
             ColumnarValue::Scalar(
                 ScalarValue::Utf8(value)
                 | ScalarValue::LargeUtf8(value)
                 | ScalarValue::Utf8View(value),
-            ) => Some(Self::Scalar(value.as_ref().map(String::len))),
+            ) => Some(Self::Scalar(value.as_deref())),
             ColumnarValue::Array(array) => match array.data_type() {
                 DataType::Utf8 => Some(Self::Utf8(array.as_string::<i32>())),
                 DataType::LargeUtf8 => Some(Self::LargeUtf8(array.as_string::<i64>())),
@@ -325,14 +340,18 @@ impl<'a> StrLens<'a> {
         }
     }
 
-    fn get(&self, row: usize) -> u128 {
-        let len = match self {
-            Self::Scalar(len) => *len,
-            Self::Utf8(array) => array.is_valid(row).then(|| array.value(row).len()),
-            Self::LargeUtf8(array) => array.is_valid(row).then(|| array.value(row).len()),
-            Self::Utf8View(array) => array.is_valid(row).then(|| array.value(row).len()),
-        };
-        len.map_or(0, |len| len as u128)
+    fn get(&self, row: usize) -> Option<&'a str> {
+        match self {
+            Self::Scalar(value) => *value,
+            Self::Utf8(array) => array.is_valid(row).then(|| array.value(row)),
+            Self::LargeUtf8(array) => array.is_valid(row).then(|| array.value(row)),
+            Self::Utf8View(array) => array.is_valid(row).then(|| array.value(row)),
+        }
+    }
+
+    /// The byte length of the value at `row`; null is 0.
+    fn byte_len(&self, row: usize) -> u128 {
+        self.get(row).map_or(0, |value| value.len() as u128)
     }
 }
 
@@ -348,10 +367,49 @@ fn value_width(data_type: &DataType) -> u128 {
 /// `repeat(string, n)`: the string's bytes `n` times.
 fn repeat_bytes(args: &[ColumnarValue], rows: usize) -> u128 {
     let [string, count] = args else { return 0 };
-    let (Some(string), Some(count)) = (StrLens::new(string), Ints::new(count)) else {
+    let (Some(string), Some(count)) = (Strs::new(string), Ints::new(count)) else {
         return 0;
     };
-    sum_rows(rows, |row| string.get(row).saturating_mul(count.count(row)))
+    sum_rows(rows, |row| {
+        string.byte_len(row).saturating_mul(count.count(row))
+    })
+}
+
+/// `replace(string, from, to)`: the string with each occurrence of `from`
+/// written as `to`. Only a `to` longer than `from` makes the output longer than
+/// the string, so only then are the occurrences counted.
+fn replace_bytes(args: &[ColumnarValue], rows: usize) -> u128 {
+    let [string, from, to] = args else { return 0 };
+    let (Some(string), Some(from), Some(to)) = (Strs::new(string), Strs::new(from), Strs::new(to))
+    else {
+        return 0;
+    };
+    sum_rows(rows, |row| {
+        let (Some(string), Some(from), Some(to)) = (string.get(row), from.get(row), to.get(row))
+        else {
+            return 0;
+        };
+        if from.is_empty() || to.len() <= from.len() {
+            return 0;
+        }
+        let occurrences = string.matches(from).count() as u128;
+        (string.len() as u128)
+            .saturating_add(occurrences.saturating_mul((to.len() - from.len()) as u128))
+    })
+}
+
+/// `space(n)`: `n` spaces. A dictionary input is built once per dictionary
+/// value.
+fn space_bytes(args: &[ColumnarValue], rows: usize) -> u128 {
+    let [count] = args else { return 0 };
+    if let ColumnarValue::Array(array) = count
+        && let Some(dictionary) = array.as_any_dictionary_opt()
+    {
+        let values = ColumnarValue::Array(Arc::clone(dictionary.values()));
+        let len = dictionary.values().len();
+        return Ints::new(&values).map_or(0, |values| sum_rows(len, |row| values.count(row)));
+    }
+    Ints::new(count).map_or(0, |count| sum_rows(rows, |row| count.count(row)))
 }
 
 /// `lpad`/`rpad(string, n[, fill])`: the functions allocate `n` bytes for each
@@ -756,6 +814,24 @@ mod tests {
                      TIMESTAMP '2024-01-01T02:30:00', INTERVAL '1 millisecond')) {one_row}"
                 ),
             ),
+            (
+                "replace",
+                format!(
+                    "SELECT length(replace(repeat('a', 16384 + v - v), 'a', repeat('b', 4096))) \
+                     {one_row}"
+                ),
+            ),
+            (
+                "space",
+                format!("SELECT length(space(CAST(67108864 + v - v AS INT))) {one_row}"),
+            ),
+            (
+                "space",
+                format!(
+                    "SELECT length(space(arrow_cast(CAST(67108864 + v - v AS INT), \
+                     'Dictionary(Int32, Int32)'))) {one_row}"
+                ),
+            ),
             ("repeat", "SELECT length(repeat('a', 67108864))".to_string()),
         ];
         for (function, sql) in cases {
@@ -795,6 +871,32 @@ mod tests {
                     .collect::<Vec<_>>()
             })
             .collect())
+    }
+
+    /// `replace` and `space` calls whose output fits the pool return it: what they
+    /// reserve is never more than they allocate.
+    #[tokio::test]
+    async fn replace_and_space_under_the_limit_return_their_output() {
+        let df = session();
+        let one_row = "FROM (SELECT value AS v FROM generate_series(1, 1)) t";
+        // 1,024 occurrences of `a` written as 12 KiB each, plus 1,024 `b`s:
+        // 12 MiB and 1 KiB, under the 16 MiB pool.
+        let replace = format!(
+            "SELECT length(replace(repeat('ab', 1024 + v - v), 'a', repeat('c', 12288))) {one_row}"
+        );
+        assert_eq!(
+            pad_lengths(&df, &replace)
+                .await
+                .expect("replace under the limit"),
+            vec![1024 * 12288 + 1024]
+        );
+        let space = format!("SELECT length(space(CAST(12582912 + v - v AS INT))) {one_row}");
+        assert_eq!(
+            pad_lengths(&df, &space)
+                .await
+                .expect("space under the limit"),
+            vec![12_582_912]
+        );
     }
 
     /// An empty fill only truncates, but the functions still allocate the
