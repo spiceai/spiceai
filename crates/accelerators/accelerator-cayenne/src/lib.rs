@@ -21,7 +21,10 @@ pub(crate) mod autotune;
 mod change_sink;
 mod imds;
 mod metastore;
-use metastore::{effective_state_location, location_datasets_url, object_native_data_unsupported};
+use metastore::{
+    effective_state_location, location_datasets_url, object_native_data_unsupported,
+    object_native_location,
+};
 mod native_sidecar;
 pub mod partitioned_insert_strategy;
 pub mod s3;
@@ -529,6 +532,11 @@ pub struct CayenneAccelerator {
     /// `runtime.params.cayenne_vnext: enabled`, new datasets go here while
     /// datasets already in the SQL metastore stay there.
     native_catalog: Arc<OnceCell<Arc<cayenne::metastore::object_native::ObjectNativeCatalog>>>,
+    /// This instance's own object-native catalog, which no other instance reads:
+    /// under `runtime.params.cayenne_vnext`, `refresh_mode: caching` populations
+    /// live here, in `.spice/data/.instance/`, rather than in the shared location
+    /// (see [`metastore::object_native_location`]).
+    instance_catalog: Arc<OnceCell<Arc<cayenne::metastore::object_native::ObjectNativeCatalog>>>,
     /// Datasets already told that they stay on SQLite under `cayenne_vnext`, so
     /// the line is logged once per dataset, not on every metastore lookup.
     vnext_notices: parking_lot::Mutex<HashSet<String>>,
@@ -1743,6 +1751,7 @@ impl CayenneAccelerator {
         Self {
             catalogs: parking_lot::Mutex::new(HashMap::new()),
             native_catalog: Arc::new(OnceCell::new()),
+            instance_catalog: Arc::new(OnceCell::new()),
             vnext_notices: parking_lot::Mutex::new(HashSet::new()),
             memory_catalog: Arc::new(OnceCell::new()),
             instance_id: CAYENNE_ACCELERATOR_INSTANCE_COUNTER
@@ -4035,7 +4044,9 @@ impl DataAccelerator for CayenneAccelerator {
         &self,
         source: &dyn AccelerationSource,
     ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
-        if !source.is_file_accelerated() {
+        // A caching population is in this instance's own catalog, which no other
+        // instance reads.
+        if !source.is_file_accelerated() || metastore::caches_locally(source) {
             return Ok(false);
         }
         let catalog = self.catalog_for_source(source).await?;
@@ -4051,7 +4062,11 @@ impl DataAccelerator for CayenneAccelerator {
         source: &dyn AccelerationSource,
     ) -> Option<data_accelerator_api::WriterRole> {
         // Only an acceleration in the object-native location is shared with
-        // other instances; any other is written by this instance alone.
+        // other instances; any other, including a caching population, is written
+        // by this instance alone.
+        if metastore::caches_locally(source) {
+            return None;
+        }
         self.native_catalog
             .get()
             .and_then(|catalog| catalog.writer_watch(&source.name().to_string()))
@@ -4062,8 +4077,9 @@ impl DataAccelerator for CayenneAccelerator {
         source: &dyn AccelerationSource,
     ) -> Result<Option<String>, Box<dyn std::error::Error + Send + Sync>> {
         // Only a file-mode acceleration placed in the object-native metastore is
-        // shared through the state location.
-        if !source.is_file_accelerated() {
+        // shared through the state location. A caching population is this
+        // instance's own.
+        if !source.is_file_accelerated() || metastore::caches_locally(source) {
             return Ok(None);
         }
         let metadata_dir = Self::resolve_metadata_dir(source.acceleration());
@@ -5617,7 +5633,7 @@ fn setting_under_vnext_refusal(dataset: &str, setting: UnsupportedSetting) -> St
     let (what, fix) = match setting {
         UnsupportedSetting::RefreshMode(mode) => (
             format!("`acceleration.refresh_mode: {mode}`"),
-            "Set `refresh_mode` to `full`, `append`, or `changes`".to_string(),
+            "Set `refresh_mode` to `full`, `append`, `changes`, or `caching`".to_string(),
         ),
         UnsupportedSetting::Param(param) => (
             format!("`acceleration.params.{param}`"),
@@ -5761,7 +5777,7 @@ impl CayenneAccelerator {
             )),
         };
         ensure_setting_supported(table_name, object_native_data_unsupported(source))?;
-        let datasets_url = url::Url::parse(&effective_state_location(&source.app())?.location)
+        let datasets_url = url::Url::parse(&object_native_location(source)?.location)
             .ok()
             .and_then(|location| location_datasets_url(&location, native.datasets_prefix()))
             .ok_or_else(refusal)?;
@@ -5815,8 +5831,8 @@ impl CayenneAccelerator {
             &source.name().to_string(),
             object_native_data_unsupported(source),
         )?;
-        let in_object_store = url::Url::parse(&effective_state_location(&source.app())?.location)
-            .is_ok_and(|location| {
+        let in_object_store =
+            url::Url::parse(&object_native_location(source)?.location).is_ok_and(|location| {
                 location_datasets_url(&location, &object_store::path::Path::default()).is_some()
             });
         ensure!(
@@ -7189,21 +7205,66 @@ mod tests {
                 .expect_err("the setting is refused under the flag");
             assert_eq!(error.to_string(), expected, "param {param}");
         }
-        let mut caching = data_path_source("enabled", &[]);
-        caching.set_acceleration(Acceleration {
+        let mut snapshot = data_path_source("enabled", &[]);
+        snapshot.set_acceleration(Acceleration {
             engine: Engine::Cayenne,
             mode: Mode::File,
-            refresh_mode: Some(RefreshMode::Caching),
+            refresh_mode: Some(RefreshMode::Snapshot),
             ..Default::default()
         });
         let error = accelerator
-            .metastore_type_for(&caching, "/nonexistent/metadata")
+            .metastore_type_for(&snapshot, "/nonexistent/metadata")
             .await
-            .expect_err("`refresh_mode: caching` is refused under the flag");
+            .expect_err("`refresh_mode: snapshot` is refused under the flag");
         assert_eq!(
             error.to_string(),
-            "Failed to load dataset 'orders' (cayenne): `acceleration.refresh_mode: caching` is not supported yet with `runtime.params.cayenne_vnext` enabled. Set `refresh_mode` to `full`, `append`, or `changes`, or set `runtime.params.cayenne_vnext: disabled`. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+            "Failed to load dataset 'orders' (cayenne): `acceleration.refresh_mode: snapshot` is not supported yet with `runtime.params.cayenne_vnext` enabled. Set `refresh_mode` to `full`, `append`, `changes`, or `caching`, or set `runtime.params.cayenne_vnext: disabled`. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
         );
+    }
+
+    /// With `runtime.params.cayenne_vnext` enabled, every refresh mode but `snapshot`
+    /// is supported in the object-native metastore, and only a caching population
+    /// is kept in this instance's own catalog rather than the shared location.
+    #[test]
+    fn caching_and_disabled_are_supported_under_the_flag() {
+        for (mode, supported, local) in [
+            (RefreshMode::Full, true, false),
+            (RefreshMode::Append, true, false),
+            (RefreshMode::Changes, true, false),
+            (RefreshMode::Disabled, true, false),
+            (RefreshMode::Caching, true, true),
+            (RefreshMode::Snapshot, false, false),
+        ] {
+            let mut source = data_path_source("enabled", &[]);
+            source.set_acceleration(Acceleration {
+                engine: Engine::Cayenne,
+                mode: Mode::File,
+                refresh_mode: Some(mode),
+                ..Default::default()
+            });
+            assert_eq!(
+                object_native_data_unsupported(&source).is_none(),
+                supported,
+                "refresh mode {mode:?}"
+            );
+            assert_eq!(
+                metastore::caches_locally(&source),
+                local,
+                "refresh mode {mode:?}"
+            );
+            let location = object_native_location(&source).expect("location");
+            let shared = effective_state_location(&source.app()).expect("shared location");
+            if local {
+                assert!(
+                    location.location.ends_with("/.spice/data/.instance/"),
+                    "a caching population is in this instance's directory, not '{}'",
+                    location.location
+                );
+                assert_ne!(location.location, shared.location);
+            } else {
+                assert_eq!(location.location, shared.location, "refresh mode {mode:?}");
+            }
+        }
     }
 
     /// With `runtime.params.cayenne_vnext` off, an object-store data path fails to

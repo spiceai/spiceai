@@ -1,5 +1,5 @@
 name: postgres-catalog-cdc
-duration: 24s
+duration: 27s
 description: >
   A PostgreSQL catalog accelerated by change capture accelerates every table it
   can key (a primary key, a replica identity index, or FULL) on one shared
@@ -7,10 +7,16 @@ description: >
   keyless), views and excluded tables, and follows inserts, updates and deletes
   as PostgreSQL applies them, across a restart with changes made while Spice was
   down. A memory acceleration releases its slot at shutdown and a file one keeps
-  it; a file acceleration whose slot is gone is rebuilt from the source.
+  it; a file acceleration whose slot is gone is rebuilt from the source. On the
+  object-native metastore (`runtime.params.cayenne_vnext`) the same holds with
+  the state location in a local directory or an S3 store, and a catalog
+  accelerated on SQLite that restarts with the flag enabled reloads into the
+  object-native metastore with the changes made while it was down.
 
 sources:
   src: { kind: postgres }
+  # The state location of the file_object_native_s3 variant.
+  lake: { kind: rustfs }
 
 variants:
   memory: {}
@@ -18,6 +24,24 @@ variants:
   # `file` with the prototype object-native Cayenne metastore.
   # Named with underscores: the variant names the catalog, which queries use unquoted.
   file_object_native: { catalogs: { '*': { acceleration: { mode: file } } }, spicepod: { runtime: { params: { cayenne_vnext: enabled } } } }
+  # The same with the state location in an S3 store (`object-native-s3` in variants.yaml).
+  file_object_native_s3:
+    catalogs: { '*': { acceleration: { mode: file } } }
+    spicepod:
+      runtime:
+        params: { cayenne_vnext: enabled }
+        state:
+          location: s3://${sources.lake.bucket}/state/
+          params:
+            s3_endpoint: ${sources.lake.endpoint}
+            s3_region: us-east-1
+            s3_auth: key
+            s3_key: ${sources.lake.key}
+            s3_secret: ${sources.lake.secret}
+            allow_http: 'true'
+  # `file` on SQLite, upgraded to the object-native metastore at the restart
+  # after changes made while Spice was down.
+  file_upgraded: { catalogs: { '*': { acceleration: { mode: file } } } }
 
 spicepod:
   version: v1
@@ -114,32 +138,46 @@ steps:
     only: memory
   - source-query: { src: "SELECT count(*) FROM pg_replication_slots WHERE database = current_database()" }
     expect: { rows: [["1"]] }
-    only: [file, file_object_native]
+    only: [file, file_object_native, file_object_native_s3, file_upgraded]
   - source-exec:
       src: |
         INSERT INTO orders VALUES (400, 1, 1, 'while down');
         UPDATE orders SET note = 'changed while down' WHERE id = 1;
         DELETE FROM orders WHERE id = 2;
   - start: {}
+    except: file_upgraded
+  - start: { patch: { spicepod: { runtime: { params: { cayenne_vnext: enabled } } } } }
+    only: file_upgraded
   - query: SELECT * FROM pg_${variant.name}.public.orders
     oracle-sql: SELECT * FROM orders
     eventually: 60s
+  - query: SELECT * FROM pg_${variant.name}.public.ri_using_index
+    oracle-sql: SELECT * FROM ri_using_index
+    eventually: 60s
+  - query: SELECT * FROM pg_${variant.name}.public.items
+    oracle-sql: SELECT * FROM items
+    eventually: 60s
   - source-query: { src: "SELECT count(*) FROM pg_replication_slots WHERE database = current_database()" }
     expect: { rows: [["1"]] }
+  # The upgraded catalog's tables are now in the object-native metastore.
+  - assert-files: { contains: ['^\.spice/data/cayenne/v1/catalog/head$'] }
+    only: [file_object_native, file_upgraded]
+  - assert-objects: { source: lake, prefix: state/cayenne/v1/catalog/head }
+    only: file_object_native_s3
 
   # The slot of a file acceleration disappears while Spice is down: the next
   # start rebuilds from the source and serves its rows, not the stale ones.
   - stop: {}
-    only: [file, file_object_native]
+    only: [file, file_object_native, file_object_native_s3, file_upgraded]
   - source-exec:
       src: >
         SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots
         WHERE database = current_database();
         UPDATE orders SET qty = 99 WHERE id <= 10;
         DELETE FROM orders WHERE id BETWEEN 200 AND 210
-    only: [file, file_object_native]
+    only: [file, file_object_native, file_object_native_s3, file_upgraded]
   - start: {}
-    only: [file, file_object_native]
+    only: [file, file_object_native, file_object_native_s3, file_upgraded]
   - query: SELECT * FROM pg_${variant.name}.public.orders
     oracle-sql: SELECT * FROM orders
     eventually: 60s

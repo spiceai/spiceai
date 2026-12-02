@@ -480,6 +480,14 @@ impl std::fmt::Debug for AcceleratedCatalogProvider {
     }
 }
 
+/// The startup warning for a catalog whose acceleration `mode` starts empty on every
+/// start (`memory`, `file_create`).
+fn volatile_acceleration_warning(catalog: &str, mode: &str) -> String {
+    format!(
+        "Catalog '{catalog}': acceleration `mode: {mode}` does not persist across restarts, so the acceleration starts empty and every table re-runs its initial snapshot from the source on every start. Set `acceleration.mode: file` to keep the acceleration across restarts and resume from the replication slot instead. Docs: {DOCS_URL}"
+    )
+}
+
 impl AcceleratedCatalogProvider {
     #[must_use]
     pub fn new(
@@ -504,17 +512,10 @@ impl AcceleratedCatalogProvider {
         // it is easy to configure by accident and its cost is invisible until a
         // restart, so state it once at startup rather than letting an operator
         // discover it as apparent data loss.
-        //
-        // The message names `cayenne_cdc_durability` too, because that is the
-        // setting operators reach for when they mean "buffer writes in RAM":
-        // `mode` decides whether the acceleration exists on disk at all, while
-        // `cayenne_cdc_durability` only defers the durable write of a file-backed
-        // one. Choosing `mode: memory` for the throughput of the second is the
-        // most likely way to arrive here by accident.
         if !acceleration.is_durable() {
             tracing::warn!(
-                "Catalog '{}': acceleration `mode: {acceleration_mode}` does not persist across restarts -- nothing is written to disk, so the acceleration starts empty and every table re-runs its initial snapshot from the source on every start. Set `acceleration.mode: file` with `acceleration.params.cayenne_file_path` to keep the acceleration across restarts and resume from the replication slot instead. If the goal was to keep CDC writes off the disk hot path rather than to discard them, use a file mode with `acceleration.params.cayenne_cdc_durability: memory`, which buffers in RAM but still drains to durable storage. Docs: {DOCS_URL}",
-                catalog.name,
+                "{}",
+                volatile_acceleration_warning(&catalog.name, &acceleration_mode.to_string())
             );
         }
 
@@ -1493,6 +1494,22 @@ mod tests {
             message.contains("picked up on the periodic catalog refresh"),
             "discovery-scope note: {message}"
         );
+    }
+
+    /// The warning names the catalog, the mode, and the one setting that keeps the
+    /// acceleration, and no removed or placement param.
+    #[test]
+    fn volatile_acceleration_warning_names_the_catalog_mode_and_fix() {
+        let message = volatile_acceleration_warning("pg", "memory");
+        assert_eq!(
+            message,
+            format!(
+                "Catalog 'pg': acceleration `mode: memory` does not persist across restarts, so the acceleration starts empty and every table re-runs its initial snapshot from the source on every start. Set `acceleration.mode: file` to keep the acceleration across restarts and resume from the replication slot instead. Docs: {DOCS_URL}"
+            )
+        );
+        for removed in ["cayenne_file_path", "cayenne_cdc_durability"] {
+            assert!(!message.contains(removed), "{message}");
+        }
     }
 
     #[test]

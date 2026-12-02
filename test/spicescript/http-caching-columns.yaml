@@ -1,5 +1,5 @@
 name: http-caching-columns
-duration: 7s
+duration: 23s
 description: >
   Cayenne `refresh_mode: caching` over an HTTP API whose JSON responses are
   decomposed into named columns: reads of one request that differ only in
@@ -8,16 +8,20 @@ description: >
   replaces the request's rows rather than being added beside them; a 503
   past the TTL is answered from the stale rows inside the stale-if-error
   window, and with an unbounded window however old they are. With
-  `runtime.params.cayenne_vnext` enabled, a caching dataset fails to load
-  with a message naming the fix.
+  `runtime.params.cayenne_vnext` enabled, the cached rows are the
+  instance's own, in its `.spice/data/.instance/` directory and not in the
+  state location: they survive a restart, and an instance that loses its
+  disk fetches them again.
 
 sources:
   api: { kind: mock-http }
+  # The state location of the object-native-s3 variant.
+  lake: { kind: rustfs }
 
-# The spicepod as written. `refresh_mode: caching` fails to load with
-# `runtime.params.cayenne_vnext` enabled, so there is no object-native variant.
 variants:
   as-written: federated
+  object-native: object-native
+  object-native-s3: object-native-s3
 
 spicepod:
   version: v1
@@ -41,6 +45,13 @@ spicepod:
       params: *api
       columns: *cols
       acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: caching, params: { caching_ttl: 2s, caching_stale_if_error: 1h } }
+    # Named like the directory that holds caching datasets under the flag, which
+    # must not collide with a dataset's own directory.
+    - from: ${sources.api.url}/v1
+      name: instance
+      params: *api
+      columns: *cols
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: caching, params: { caching_ttl: 10m } }
     - from: ${sources.api.url}/v1
       name: forever
       params: *api
@@ -54,6 +65,7 @@ steps:
   - source-exec:
       api:
         - "{ path: /v1/items, headers: { content-type: application/json }, body: '[{\"rank\": 1, \"query\": \"a\"}, {\"rank\": 2, \"query\": \"b\"}]' }"
+        - "{ path: /v1/inst, headers: { content-type: application/json }, body: '[{\"rank\": 1, \"query\": \"i\"}]' }"
         - "{ path: /v1/s, headers: { content-type: application/json }, body: '[{\"rank\": 1, \"query\": \"s\"}]' }"
         - "{ path: /v1/f, headers: { content-type: application/json }, body: '[{\"rank\": 1, \"query\": \"f\"}]' }"
   - start: {}
@@ -61,6 +73,8 @@ steps:
   # One request, read through different response predicates: one fetch.
   - query: SELECT rank, query FROM d WHERE request_path = '/items' AND rank = 1
     expect: { rows: [['1', a]] }
+  - query: SELECT rank, query FROM instance WHERE request_path = '/inst' AND rank = 1
+    expect: { rows: [['1', i]] }
   - query: SELECT count(*) AS n FROM d
     expect: { rows: [['2']] }
     eventually: 10s
@@ -102,14 +116,30 @@ steps:
   - source-query: { api: count /v1/s }
     expect: { rows: [['2']] }
 
-  # `refresh_mode: caching` is not supported with `runtime.params.cayenne_vnext`
-  # enabled yet, so the dataset fails to load with a message naming the fix
-  # rather than moving to the object-native metastore (#16308). A cluster keeps
-  # SQLite under the flag, so this runs on a single node only.
-  - restart:
-      ready: false
-      patch: { spicepod: { runtime: { params: { cayenne_vnext: enabled } } } }
+  # The cached rows survive a restart and are served without a request.
+  - restart: {}
+  - query: SELECT rank, query FROM d WHERE request_path = '/items' ORDER BY rank
+    expect: { rows: [['1', a], ['2', b], ['3', c]] }
+  - source-query: { api: count /v1/items }
+    expect: { rows: [['2']] }
+
+  # Under the flag they are the instance's own, never in the state location.
+  - assert-files: { contains: ['^\.spice/data/\.instance/cayenne/v1/catalog/head$'], lacks: ['^state/cayenne/'] }
+    only: [object-native, object-native-s3]
     cluster: false
-  - assert-status: { dataset: d, status: Error, message-contains: "Failed to load dataset 'd' (cayenne): `acceleration.refresh_mode: caching` is not supported yet with `runtime.params.cayenne_vnext` enabled. Set `refresh_mode` to `full`, `append`, or `changes`, or set `runtime.params.cayenne_vnext: disabled`." }
-    eventually: 30s
+  - assert-objects: { source: lake, prefix: state/_spice/ }
+    only: object-native-s3
     cluster: false
+  - assert-objects: { source: lake, prefix: state/cayenne/, max: 0 }
+    only: object-native-s3
+    cluster: false
+
+  # An instance that loses its disk fetches them again. The local state
+  # location stands for storage the instance keeps.
+  - kill-spiced: {}
+  - wipe-instance-dir: { keep: [state] }
+  - start: {}
+  - query: SELECT rank, query FROM d WHERE request_path = '/items' ORDER BY rank
+    expect: { rows: [['1', a], ['2', b], ['3', c]] }
+  - source-query: { api: count /v1/items }
+    expect: { rows: [['3']] }

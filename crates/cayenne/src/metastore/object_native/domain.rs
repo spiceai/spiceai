@@ -98,11 +98,12 @@ impl WriterLease {
                 },
             )
             .await
-            .map_err(|error| {
-                invalid(format!(
-                    "{} could not read or write its writer lease: {error}",
+            .map_err(|error| CatalogError::InvalidOperation {
+                message: format!(
+                    "{} could not read or write its writer lease:",
                     subject(dataset)
-                ))
+                ),
+                source: Box::new(error),
             })?;
         Ok(match role {
             object_store_occ::lease::Role::Holder { acquired, .. } => LeaseRole::Holder {

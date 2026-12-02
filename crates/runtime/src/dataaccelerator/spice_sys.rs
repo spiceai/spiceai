@@ -81,6 +81,19 @@ async fn accelerator_for(
         .await
 }
 
+/// Whether this instance writes `dataset`'s acceleration shared through a location:
+/// `Some(true)` for the writer, `Some(false)` for a replica, `None` when it is not
+/// shared or its writer is not known yet.
+pub async fn writes_shared_acceleration(
+    dataset: &crate::component::dataset::Dataset,
+) -> Option<bool> {
+    let registry = dataset.runtime.accelerator_engine_registry();
+    let accelerator = accelerator_for(dataset, &registry).await?;
+    let role = accelerator.writer_role(dataset).await?;
+    let writes = *role.borrow();
+    Some(writes)
+}
+
 /// The identity of the location `dataset`'s acceleration is shared through,
 /// when it is (see `DataAccelerator::shared_location_id`).
 ///
