@@ -220,6 +220,16 @@ run() {
   echo "$(cargo nextest --version 2>/dev/null | head -n 1)" | grep -q . \
     || { echo "✗ cargo-nextest is not runnable"; return 1; }
 
+  # The ODBC connector links libodbc (spiced's integration test binary needs
+  # it), and the box image has none. Same packages as the Linux CI build
+  # (.github/actions/build-release-binaries).
+  if ! ldconfig -p 2>/dev/null | grep -q 'libodbc\.so '; then
+    echo "Installing unixodbc…"
+    { sudo -n apt-get update -qq && sudo -n DEBIAN_FRONTEND=noninteractive apt-get install -y -qq unixodbc unixodbc-dev; } >/dev/null \
+      || { echo "✗ could not install unixodbc (needed to link the ODBC connector)"; return 1; }
+  fi
+  ldconfig -p 2>/dev/null | grep -q 'libodbc\.so ' || { echo "✗ libodbc.so is not installed in the box"; return 1; }
+
   # Unit tests reach their local servers as `localhost.` (the fully qualified
   # name). macOS and systemd-resolved answer it with loopback; in the box the
   # resolver answers NXDOMAIN and glibc's /etc/hosts lookup does not match the
