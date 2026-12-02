@@ -2190,7 +2190,14 @@ impl Query {
                 let cached_plan_key = Self::shared_plans_cache_key(&self.df, sql, &request_context);
                 let cached_plan = match cached_plan_key.as_ref() {
                     Some(key) => match self.df.plans_cache_provider() {
-                        Some(plans) => plans.get_raw_key(&key.as_u64()).await,
+                        Some(plans) => {
+                            plans
+                                .get_raw_key_validated(
+                                    &key.as_u64(),
+                                    &crate::datafusion::plan_matches_scanned_tables,
+                                )
+                                .await
+                        }
                         None => None,
                     },
                     None => None,
