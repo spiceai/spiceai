@@ -15602,6 +15602,7 @@ impl CayenneTableProvider {
                     .map_or_else(ColumnStatistics::new_unknown, |stats| {
                         json_shred::dictionary_column_statistics(
                             &Self::column_statistics_to_inexact((*stats).clone()),
+                            &table_stats.num_rows,
                             field.data_type(),
                         )
                     })

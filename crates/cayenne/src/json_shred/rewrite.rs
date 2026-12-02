@@ -1336,7 +1336,11 @@ impl TableProvider for JsonKeyScanTable {
                     .get(key.source())
                     .filter(|_| key.is_table_column())
                     .map_or_else(ColumnStatistics::new_unknown, |column| {
-                        super::dictionary_column_statistics(column, key.field().data_type())
+                        super::dictionary_column_statistics(
+                            column,
+                            &statistics.num_rows,
+                            key.field().data_type(),
+                        )
                     })
             })
             .collect();

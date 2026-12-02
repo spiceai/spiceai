@@ -235,16 +235,20 @@ pub fn dictionary_column_source(name: &str) -> Option<&str> {
 
 /// The statistics of a column's values returned as a dictionary of
 /// `dictionary_type` whose values are of the column's type, from `stats`, the
-/// column's own. Packing values into a dictionary changes none of them, so the
-/// dictionary has the column's NULL and distinct counts, at the same precision,
-/// its bounds as dictionary values (absent where a bound does not cast to one),
-/// and the column's size in bytes as an estimate of its own. Its sum is left
-/// absent, since a dictionary's values do not add as numbers. These are the
-/// statistics `DataFusion` gives the cast that packs the column into the
-/// dictionary.
+/// column's own, in a table of `num_rows` rows. Packing values into a dictionary
+/// changes none of them, so the dictionary has the column's NULL and distinct
+/// counts, its bounds as dictionary values (absent where a bound does not cast
+/// to one), and the column's size in bytes as an estimate of its own. Its sum is
+/// left absent, since a dictionary's values do not add as numbers. The counts
+/// and bounds keep their precision only where the dictionary's keys index every
+/// value a batch can hold ([`dictionary_keys_index_every_value`]): elsewhere
+/// packing a batch can fail, and exact statistics would let the optimizer answer
+/// a query from them that reading the column fails. These are the statistics
+/// `DataFusion` gives the cast that packs the column into the dictionary.
 #[must_use]
 pub(crate) fn dictionary_column_statistics(
     stats: &ColumnStatistics,
+    num_rows: &Precision<usize>,
     dictionary_type: &DataType,
 ) -> ColumnStatistics {
     let bound = |bound: &Precision<ScalarValue>| {
@@ -257,14 +261,62 @@ pub(crate) fn dictionary_column_statistics(
             })
             .unwrap_or(Precision::Absent)
     };
-    ColumnStatistics {
+    let statistics = ColumnStatistics {
         null_count: stats.null_count,
         distinct_count: stats.distinct_count,
         min_value: bound(&stats.min_value),
         max_value: bound(&stats.max_value),
         sum_value: Precision::Absent,
         byte_size: stats.byte_size.to_inexact(),
+    };
+    match dictionary_type {
+        DataType::Dictionary(key_type, values)
+            if !dictionary_keys_index_every_value(
+                key_type,
+                values,
+                num_rows,
+                &statistics.distinct_count,
+            ) =>
+        {
+            statistics.to_inexact()
+        }
+        _ => statistics,
     }
+}
+
+/// Whether packing a column into a dictionary with `key_type` keys and `values`
+/// values cannot run out of keys. A dictionary indexes as many distinct values
+/// as its key type has non-negative values, and packing fails on a batch with
+/// more. That cannot happen when the keys are 64 bits wide (no batch holds 2^63
+/// values); when they are 32 bits wide and the values `Utf8` or `Binary`, whose
+/// array holds at most 2^31 distinct values (every one but the empty value takes
+/// at least one of its at most `i32::MAX` bytes); or when the column's exact row
+/// count or exact distinct count is within the keys' range, since no batch holds
+/// more distinct values than the column. `DataFusion` applies the same rule to
+/// the cast.
+fn dictionary_keys_index_every_value(
+    key_type: &DataType,
+    values: &DataType,
+    num_rows: &Precision<usize>,
+    distinct_count: &Precision<usize>,
+) -> bool {
+    let indexed: u64 = match key_type {
+        DataType::Int8 => 1 << 7,
+        DataType::UInt8 => 1 << 8,
+        DataType::Int16 => 1 << 15,
+        DataType::UInt16 => 1 << 16,
+        DataType::Int32 => 1 << 31,
+        DataType::UInt32 => 1 << 32,
+        DataType::Int64 | DataType::UInt64 => return true,
+        _ => return false,
+    };
+    if indexed >= 1 << 31 && matches!(values, DataType::Utf8 | DataType::Binary) {
+        return true;
+    }
+    [num_rows, distinct_count].into_iter().any(|count| {
+        matches!(count, Precision::Exact(count)
+            if u64::try_from(*count).is_ok_and(|count| count <= indexed))
+    })
 }
 
 /// Version of the rules a JSON key column's values follow: [`top_level_value`],
@@ -1314,6 +1366,98 @@ mod tests {
         assert!(
             found_some > 5000,
             "only {found_some} values found: the documents exercise too little"
+        );
+    }
+
+    /// [`dictionary_column_statistics`] gives the statistics `DataFusion` gives
+    /// the cast that packs the column into the same dictionary: over key types
+    /// that index every value and ones that do not, values whose arrays bound
+    /// their distinct values and ones that do not, and exact, estimated and
+    /// absent row and distinct counts.
+    #[test]
+    fn dictionary_column_statistics_are_datafusions_for_the_cast() {
+        let counts = [
+            Precision::Absent,
+            Precision::Inexact(100),
+            Precision::Exact(100),
+            Precision::Exact(200),
+            Precision::Exact(70_000),
+        ];
+        let (mut exact, mut estimated) = (0_usize, 0_usize);
+        for values in [DataType::Utf8, DataType::Utf8View, DataType::LargeUtf8] {
+            let bound = |text: &str| {
+                ScalarValue::from(text)
+                    .cast_to(&values)
+                    .expect("a string casts to the column's type")
+            };
+            for key in [
+                DataType::Int8,
+                DataType::UInt8,
+                DataType::Int16,
+                DataType::UInt16,
+                DataType::Int32,
+                DataType::UInt32,
+                DataType::Int64,
+                DataType::UInt64,
+            ] {
+                let dictionary =
+                    DataType::Dictionary(Box::new(key.clone()), Box::new(values.clone()));
+                let input_schema = Schema::new(vec![Field::new("c", values.clone(), true)]);
+                let projection = ProjectionExprs::new(vec![ProjectionExpr::new(
+                    Arc::new(CastExpr::new(
+                        Arc::new(Column::new("c", 0)),
+                        dictionary.clone(),
+                        None,
+                    )),
+                    "d",
+                )]);
+                let output_schema = projection
+                    .project_schema(&input_schema)
+                    .expect("the cast projects");
+                for num_rows in counts {
+                    for distinct_count in counts {
+                        for null_count in [Precision::Exact(3), Precision::Inexact(3)] {
+                            let column = ColumnStatistics {
+                                null_count,
+                                distinct_count,
+                                min_value: null_count.map(|_| bound("a")),
+                                max_value: null_count.map(|_| bound("z")),
+                                sum_value: Precision::Absent,
+                                byte_size: Precision::Exact(4_096),
+                            };
+                            let mut datafusion = projection
+                                .project_statistics_with_input_schema(
+                                    datafusion::common::Statistics {
+                                        num_rows,
+                                        total_byte_size: Precision::Absent,
+                                        column_statistics: vec![column.clone()],
+                                    },
+                                    &input_schema,
+                                    &output_schema,
+                                )
+                                .expect("the cast's statistics project");
+                            let datafusion = datafusion.column_statistics.remove(0);
+                            let cayenne =
+                                dictionary_column_statistics(&column, &num_rows, &dictionary);
+                            assert_eq!(
+                                cayenne, datafusion,
+                                "{dictionary}: {num_rows:?} rows, {distinct_count:?} distinct, \
+                                 {null_count:?} NULLs"
+                            );
+                            match cayenne.null_count {
+                                Precision::Exact(_) => exact += 1,
+                                _ => estimated += 1,
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Half the cases come in with an estimated NULL count, which stays one.
+        assert_eq!(exact + estimated, 3 * 8 * 5 * 5 * 2);
+        assert!(
+            exact > 0 && estimated > exact,
+            "both outcomes compared: {exact} exact, {estimated} estimated"
         );
     }
 }

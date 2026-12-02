@@ -35,8 +35,14 @@ limitations under the License.
 //!
 //! A key of dictionaries and integer-like primitives packs into one integer
 //! (fork branch `autoresearch/dict-multi-group`); the fifth test pins that path
-//! and its group numbering, NULLs and partial emission. The last guards the
+//! and its group numbering, NULLs and partial emission. The next guards the
 //! fork's fix to the column-wise group values' partial emission.
+//!
+//! The fork keeps a column's statistics through a cast that packs it into a
+//! dictionary (branch `autoresearch/dict-cast-statistics`); the last test
+//! requires that they stay exact only where the dictionary's keys index every
+//! value, so a `COUNT` over a cast that runs out of keys fails rather than being
+//! answered from them.
 
 use std::sync::Arc;
 
@@ -520,5 +526,54 @@ fn kept_groups_stay_findable_after_emitting_the_first_groups() -> TestResult {
             kept.drain(..n);
         }
     }
+    Ok(())
+}
+
+/// A cast that packs a column into a dictionary fails on a batch with more
+/// distinct values than its keys index, and a `COUNT` over the cast fails too:
+/// the fork keeps the cast's statistics exact only where its keys index every
+/// value, so the optimizer answers the `COUNT` from them there and runs the cast
+/// elsewhere, rather than answering a query that must fail.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_count_over_a_dictionary_cast_that_runs_out_of_keys_fails() -> TestResult {
+    let schema = Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8, false)]));
+    let values: StringArray = (0..129).map(|value| Some(format!("v{value}"))).collect();
+    let batch = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(values)])?;
+    // One partition, so the scan returns the 129 values in one batch.
+    let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(1));
+    ctx.register_table("t", Arc::new(MemTable::try_new(schema, vec![vec![batch]])?))?;
+
+    // `Int8` keys index 128 values.
+    for sql in [
+        "SELECT COUNT(d) FROM (SELECT arrow_cast(s, 'Dictionary(Int8, Utf8)') AS d FROM t)",
+        "SELECT COUNT(u) FROM \
+         (SELECT arrow_cast(arrow_cast(s, 'Dictionary(Int8, Utf8)'), 'Utf8') AS u FROM t)",
+    ] {
+        match ctx.sql(sql).await?.collect().await {
+            Ok(batches) => {
+                return Err(format!(
+                    "{sql} answered {batches:?}, but Int8 keys index 128 of the 129 values"
+                )
+                .into());
+            }
+            Err(error) => assert!(
+                error
+                    .to_string()
+                    .contains("Dictionary key bigger than the key type"),
+                "{sql}: {error}"
+            ),
+        }
+    }
+
+    // `UInt8` keys index 256 values: the count is answered from the statistics.
+    let sql = "SELECT COUNT(d) FROM (SELECT arrow_cast(s, 'Dictionary(UInt8, Utf8)') AS d FROM t)";
+    let plan = ctx.sql(sql).await?.create_physical_plan().await?;
+    assert_eq!(
+        datafusion::physical_plan::displayable(plan.as_ref())
+            .indent(true)
+            .to_string(),
+        "ProjectionExec: expr=[129 as count(d)]\n  PlaceholderRowExec\n"
+    );
+    assert_eq!(sorted_rows(&ctx, sql).await?, vec!["129".to_string()]);
     Ok(())
 }
