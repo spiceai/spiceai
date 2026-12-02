@@ -32,6 +32,7 @@ use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::execution::context::SessionContext;
 use datafusion::logical_expr::dml::InsertOp;
 use datafusion::physical_plan::collect;
+use datafusion_table_providers::util::column_reference::ColumnReference;
 use object_store::ObjectStore;
 use object_store::memory::InMemory;
 use object_store::path::Path as StorePath;
@@ -706,6 +707,149 @@ async fn cluster_accelerator(
         "catalog installed once"
     );
     accelerator
+}
+
+/// Drive the runtime registry, including expression parsing and accelerator creation.
+async fn create_cluster_append_table(
+    accelerator: Arc<CayenneAccelerator>,
+    source: &TestAccelerationSource,
+) -> Result<Arc<dyn TableProvider>, data_accelerator_api::Error> {
+    let registry = AcceleratorEngineRegistry::new();
+    registry
+        .register_accelerator_engine(
+            Engine::Cayenne,
+            Arc::clone(&accelerator) as Arc<dyn DataAccelerator>,
+        )
+        .await;
+    accelerator.init(source).await.expect("init");
+    let ctx = SessionContext::new();
+    runtime_datafusion::udf::register_core_scalar_udfs(&ctx);
+    registry
+        .create_accelerator_table(
+            TableReference::bare(source.name().to_string()),
+            schema(),
+            None,
+            source.acceleration().expect("acceleration"),
+            source.secrets(),
+            Some(source),
+            Arc::new(ctx),
+        )
+        .await
+}
+
+#[test]
+fn cluster_movable_key_append_error_text() {
+    // Exact wording approved in refuse-spec.md / Enhancement #16979.
+    assert_eq!(
+        crate::cluster_movable_key_refusal("orders", "region", "id, tenant", "id"),
+        "Failed to load dataset 'orders' (cayenne): partition column 'region' is not part of `primary_key` (id, tenant), so in a Spice cluster a row whose 'region' changes would move to a partition another executor writes. Add 'region' to `primary_key`, or partition by an expression of the primary key columns, for example `bucket(4, id)`. See: https://spiceai.org/docs/features/data-acceleration/constraints"
+    );
+}
+
+#[tokio::test]
+async fn cluster_movable_key_append_is_refused_on_executor_and_scheduler() {
+    use runtime_component::ClusterRole;
+    for role in [ClusterRole::Executor, ClusterRole::Scheduler] {
+        let base = tempfile::tempdir().expect("directory");
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let mut source = cluster_source(base.path(), Mode::File, RefreshMode::Append);
+        let mut acceleration = source.acceleration().expect("acceleration").clone();
+        acceleration.primary_key = Some(ColumnReference::new(vec!["id".into()]));
+        acceleration.partition_by = vec![spicepod::partitioning::PartitionedBy {
+            name: "value_partition".into(),
+            expression: "v".into(),
+        }];
+        source.set_acceleration(acceleration);
+        let accelerator = cluster_accelerator(&store, role, "refused-append").await;
+        let error = create_cluster_append_table(accelerator, &source)
+            .await
+            .expect_err("movable-key cluster append must refuse table creation");
+        assert!(
+            !error.is_retriable(),
+            "configuration refusal must not retry"
+        );
+        let expected = crate::cluster_movable_key_refusal("cluster_orders", "v", "id", "id");
+        // Registry adds context; the structured Cayenne error remains in its source chain.
+        let mut cause: &(dyn std::error::Error + 'static) = &error;
+        while let Some(source) = cause.source() {
+            cause = source;
+        }
+        assert!(
+            matches!(
+                cause.downcast_ref::<crate::Error>(),
+                Some(crate::Error::ClusterMovableKeyAppend { .. })
+            ),
+            "{error}"
+        );
+        assert_eq!(cause.to_string(), expected);
+    }
+}
+
+#[tokio::test]
+async fn cluster_movable_key_append_unaffected_configurations_load() {
+    use runtime_component::ClusterRole;
+    for role in [ClusterRole::Executor, ClusterRole::Scheduler] {
+        for case in [
+            "full",
+            "changes",
+            "no-key",
+            "key-expression",
+            "composite-key",
+            "single",
+            "sqlite",
+        ] {
+            let base = tempfile::tempdir().expect("directory");
+            let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+            let mut source = if case == "sqlite" {
+                dataset(base.path(), "cluster_orders", "disabled", Mode::File)
+            } else {
+                cluster_source(base.path(), Mode::File, RefreshMode::Append)
+            };
+            let mut acceleration = source.acceleration().expect("acceleration").clone();
+            acceleration.refresh_mode = Some(match case {
+                "full" => RefreshMode::Full,
+                "changes" => RefreshMode::Changes,
+                _ => RefreshMode::Append,
+            });
+            acceleration.primary_key = match case {
+                "no-key" => None,
+                "composite-key" => Some(ColumnReference::new(vec!["id".into(), "v".into()])),
+                _ => Some(ColumnReference::new(vec!["id".into()])),
+            };
+            acceleration.partition_by = vec![spicepod::partitioning::PartitionedBy {
+                name: "value_partition".into(),
+                expression: if case == "key-expression" {
+                    "bucket(2, id)"
+                } else {
+                    "v"
+                }
+                .into(),
+            }];
+            source.set_acceleration(acceleration);
+            let accelerator = if case == "single" {
+                placed_accelerator(&store).await
+            } else if case == "sqlite" {
+                Arc::new(CayenneAccelerator::from_runtime_config(
+                    &data_accelerator_api::CayenneRuntimeConfig {
+                        cluster_role: Some(role.clone()),
+                        ..Default::default()
+                    },
+                ))
+            } else {
+                cluster_accelerator(&store, role.clone(), "accepted-append").await
+            };
+            let table = create_cluster_append_table(Arc::clone(&accelerator), &source)
+                .await
+                .unwrap_or_else(|error| panic!("{role:?} {case}: {error}"));
+            assert_eq!(
+                table.schema().fields(),
+                schema().fields(),
+                "{role:?} {case}"
+            );
+            assert_eq!(row_count(&table).await, 0, "{role:?} {case}");
+            accelerator.release_writer_leases().await;
+        }
+    }
 }
 
 async fn assign_ids(

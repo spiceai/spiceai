@@ -152,3 +152,57 @@ steps:
   - source-query: { src: "SELECT count(*) AS slots FROM pg_replication_slots WHERE database = current_database()" }
     expect: { rows: [['1']] }
     when: { refresh: changes }
+
+  # Configuration refusal on the scheduler and executors, with a key-derived
+  # partition expression beside it. A rejected dataset must not stop the process.
+  - source-exec:
+      src: |
+        CREATE TABLE append_refusal_source (id bigint PRIMARY KEY, region text NOT NULL);
+        INSERT INTO append_refusal_source VALUES (1, 'east'), (2, 'west');
+    when: { refresh: append }
+  - stop: {}
+    when: { refresh: append }
+  - start:
+      ready: false
+      patch:
+        spicepod:
+          datasets:
+            - from: postgres:public.append_refusal_source
+              name: append_refused
+              params: ${sources.src.params}
+              acceleration:
+                enabled: true
+                engine: cayenne
+                mode: file
+                refresh_mode: append
+                primary_key: id
+                partition_by: [region]
+            - from: postgres:public.append_refusal_source
+              name: append_keyed
+              params: ${sources.src.params}
+              acceleration:
+                enabled: true
+                engine: cayenne
+                mode: file
+                refresh_mode: append
+                primary_key: id
+                partition_by: [{ bucket: 'bucket(2, id)' }]
+    when: { refresh: append }
+  - assert-status:
+      dataset: append_refused
+      status: Error
+      message-contains: "Failed to load dataset 'append_refused' (cayenne): partition column 'region' is not part of `primary_key` (id), so in a Spice cluster a row whose 'region' changes would move to a partition another executor writes. Add 'region' to `primary_key`, or partition by an expression of the primary key columns, for example `bucket(4, id)`. See: https://spiceai.org/docs/features/data-acceleration/constraints"
+    eventually: 60s
+    when: { refresh: append }
+  - assert-log:
+      contains: ['Failed to load dataset ''append_refused'' \(cayenne\): partition column ''region'' is not part of `primary_key`']
+      executors: true
+    eventually: 60s
+    when: { refresh: append }
+  - assert-status: { dataset: append_keyed, status: Ready }
+    eventually: 90s
+    when: { refresh: append }
+  - query: SELECT id, region FROM append_keyed ORDER BY id
+    expect: { rows: [['1', east], ['2', west]] }
+    eventually: 90s
+    when: { refresh: append }

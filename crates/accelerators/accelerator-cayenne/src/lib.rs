@@ -114,6 +114,17 @@ pub enum Error {
     #[snafu(display("Acceleration not enabled for dataset: {dataset}"))]
     AccelerationNotEnabled { dataset: Arc<str> },
 
+    #[snafu(display(
+        "{}",
+        cluster_movable_key_refusal(dataset, column, key_columns, first_key_column)
+    ))]
+    ClusterMovableKeyAppend {
+        dataset: String,
+        column: String,
+        key_columns: String,
+        first_key_column: String,
+    },
+
     #[snafu(display("Invalid Cayenne acceleration configuration: {detail}"))]
     InvalidConfiguration { detail: Arc<str> },
 
@@ -4669,6 +4680,34 @@ impl DataAccelerator for CayenneAccelerator {
             }) as Box<dyn std::error::Error + Send + Sync>
         })?;
 
+        if self.cluster_partition_logs(source)
+            && let Some(acceleration) = source.acceleration()
+            && runtime_acceleration::acceleration_source::resolved_refresh_mode(
+                source,
+                acceleration,
+            ) == RefreshMode::Append
+            && let Some(primary_key) = &acceleration.primary_key
+        {
+            let key_columns = primary_key
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>();
+            if let Some(column) =
+                cayenne::CayennePartitionCreator::partition_column_outside_primary_key(
+                    &key_columns,
+                    &partition_by,
+                )
+                && let Some(first_key_column) = key_columns.first()
+            {
+                return Err(Box::new(Error::ClusterMovableKeyAppend {
+                    dataset: source.name().to_string(),
+                    column,
+                    first_key_column: first_key_column.clone(),
+                    key_columns: key_columns.join(", "),
+                }));
+            }
+        }
+
         if source.is_file_accelerated()
             && Self::vnext_enabled(source)?
             && matches!(
@@ -5082,6 +5121,7 @@ impl DataAccelerator for CayenneAccelerator {
             error.downcast_ref::<Error>(),
             Some(
                 Error::InvalidConfiguration { .. }
+                    | Error::ClusterMovableKeyAppend { .. }
                     | Error::InvalidScanConcurrency { .. }
                     | Error::UnsupportedDataTypes { .. }
                     | Error::PartitionByChanged { .. }
@@ -5734,6 +5774,17 @@ fn setting_under_vnext_refusal(dataset: &str, setting: UnsupportedSetting) -> St
         "Failed to load dataset '{dataset}' (cayenne): {what} is not supported yet with `runtime.params.cayenne_vnext` enabled. \
         {fix}, or set `runtime.params.cayenne_vnext: disabled`. \
         See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+    )
+}
+
+fn cluster_movable_key_refusal(
+    dataset: &str,
+    column: &str,
+    key_columns: &str,
+    first_key_column: &str,
+) -> String {
+    format!(
+        "Failed to load dataset '{dataset}' (cayenne): partition column '{column}' is not part of `primary_key` ({key_columns}), so in a Spice cluster a row whose '{column}' changes would move to a partition another executor writes. Add '{column}' to `primary_key`, or partition by an expression of the primary key columns, for example `bucket(4, {first_key_column})`. See: https://spiceai.org/docs/features/data-acceleration/constraints"
     )
 }
 

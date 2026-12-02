@@ -141,14 +141,28 @@ impl CayennePartitionCreator {
     /// Whether a primary key can occur in more than one partition.
     #[must_use]
     pub fn keys_can_move_partitions(&self) -> bool {
-        !self.primary_key.is_empty()
-            && self.partition_by.iter().any(|partition| {
-                partition
-                    .expression
-                    .column_refs()
-                    .iter()
-                    .any(|column| !self.primary_key.contains(&column.name))
-            })
+        Self::partition_column_outside_primary_key(&self.primary_key, &self.partition_by).is_some()
+    }
+
+    /// First partition expression's non-key column, if keys can move partitions.
+    /// Column names compare exactly, as they do when selecting the append sink.
+    #[must_use]
+    pub fn partition_column_outside_primary_key(
+        primary_key: &[String],
+        partition_by: &[PartitionedBy],
+    ) -> Option<String> {
+        if primary_key.is_empty() {
+            return None;
+        }
+        partition_by.iter().find_map(|partition| {
+            partition
+                .expression
+                .column_refs()
+                .into_iter()
+                .filter(|column| !primary_key.contains(&column.name))
+                .map(|column| column.name.clone())
+                .min()
+        })
     }
 
     /// Create a partition creator that runs no interval compaction and is not a
