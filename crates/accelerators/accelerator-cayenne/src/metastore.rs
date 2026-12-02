@@ -563,6 +563,23 @@ impl CayenneAccelerator {
         let secrets = source.secrets();
         let catalog = cell
             .get_or_try_init(move || async move {
+                // Datasets that share a change source's consumer are written
+                // by one instance together, so a consumer is never split. The
+                // consumer is named by the resolved slot, so it is decided
+                // before any store is opened.
+                let mut groups = cayenne::metastore::object_native::WriteUnits::default();
+                for dataset in &app.datasets {
+                    if let Some(consumer) =
+                        runtime_acceleration::acceleration::shared_change_consumer(
+                            dataset, &secrets,
+                        )
+                        .await
+                        .boxed()
+                        .context(AccelerationInitializationFailedSnafu)?
+                    {
+                        groups.insert(dataset.name.clone(), consumer);
+                    }
+                }
                 // One client for the location; the logs' requests and the data files'
                 // are measured apart.
                 let (store, prefix) = runtime_state_location::build_unmetered_object_store(
@@ -590,16 +607,6 @@ impl CayenneAccelerator {
                     ),
                     ..cayenne::metastore::object_native::NativeCatalogConfig::default()
                 };
-                // Datasets that share a change source's consumer are written
-                // by one instance together, so a consumer is never split.
-                let mut groups = cayenne::metastore::object_native::WriteUnits::default();
-                for dataset in &app.datasets {
-                    if let Some(consumer) =
-                        runtime_acceleration::acceleration::shared_change_consumer(dataset)
-                    {
-                        groups.insert(dataset.name.clone(), consumer);
-                    }
-                }
                 let native = cayenne::metastore::object_native::ObjectNativeCatalog::open_or_create_at_with_units(
                         runtime_state_location::metrics::metered(
                             store,

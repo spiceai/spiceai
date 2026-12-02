@@ -328,19 +328,15 @@ fn measured_value(body: &str, column: &str) -> Result<f64> {
     }
 }
 
-/// The value at quantile `q` of sorted `samples` (nearest rank).
-fn quantile(samples: &[f64], q: f64) -> f64 {
-    if samples.is_empty() {
-        return f64::NAN;
-    }
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        clippy::cast_precision_loss,
-        reason = "a rank within a sample count far below 2^52"
-    )]
-    let rank = ((samples.len() as f64) * q).ceil() as usize;
-    samples[rank.clamp(1, samples.len()) - 1]
+/// A percentile of a measured column's sorted `samples`, or why it is not
+/// reported: the same sample-count rule as latencies.
+fn measured_percentile(samples: &[f64], per_mille: usize) -> String {
+    super::timing::shown_with(
+        super::timing::percentile(samples, per_mille),
+        per_mille,
+        "samples",
+        |value| value.to_string(),
+    )
 }
 
 /// Stops a background task, waiting for each loop's iteration in flight, and
@@ -516,8 +512,8 @@ fn report(
             "; {}: n={}, p99 {}, p99.9 {}, max {max}",
             measure.column,
             samples.len(),
-            quantile(&samples, 0.99),
-            quantile(&samples, 0.999),
+            measured_percentile(&samples, 990),
+            measured_percentile(&samples, 999),
         );
         if let Some(below) = measure.below {
             ensure!(
@@ -589,6 +585,45 @@ mod tests {
                 "max 6.0ms (of 2 successful iterations, 2.0/s, paced at one per 500ms a loop)"
             ),
             "{shown}"
+        );
+    }
+
+    /// A measured column's tail percentiles follow the same sample-count rule
+    /// as latencies: ten samples beyond the percentile, so P99 needs 1,000 and
+    /// P99.9 10,000.
+    #[test]
+    fn a_measured_column_reports_a_percentile_only_with_ten_samples_beyond_it() {
+        let measure = crate::script::Measure {
+            column: "lag".into(),
+            below: None,
+        };
+        let stats = |n: u32| BackgroundStats {
+            iterations: 1,
+            latencies: vec![Duration::from_millis(1)],
+            errors: Vec::new(),
+            measured: (1..=n).map(f64::from).collect(),
+        };
+        let shown = |n| {
+            report("b", &stats(n), Duration::from_secs(1), None, Some(&measure))
+                .expect("measured")
+                .0
+        };
+        let few = shown(384);
+        assert!(
+            few.contains(
+                "; lag: n=384, p99 n/a (needs 1000 samples), p99.9 n/a (needs 10000 samples), max 384"
+            ),
+            "{few}"
+        );
+        let between = shown(1_000);
+        assert!(
+            between.contains("; lag: n=1000, p99 990, p99.9 n/a (needs 10000 samples), max 1000"),
+            "{between}"
+        );
+        let enough = shown(10_000);
+        assert!(
+            enough.contains("; lag: n=10000, p99 9900, p99.9 9990, max 10000"),
+            "{enough}"
         );
     }
 

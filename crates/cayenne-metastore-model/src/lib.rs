@@ -3302,15 +3302,23 @@ where
         let mut actions = Vec::new();
         let mut failed: Vec<&str> = Vec::new();
         for _ in 0..max_steps {
-            let mut enabled = vec![];
-            model.actions(&state, &mut enabled);
+            // A model may list an action its `next_state` then refuses (the
+            // standby model lists every action of every instance), so the walk
+            // picks among the transitions that step, and ends only where none
+            // does, rather than at the first refused pick.
+            let mut listed = vec![];
+            model.actions(&state, &mut listed);
+            let mut enabled: Vec<(M::Action, M::State)> = listed
+                .into_iter()
+                .filter_map(|action| {
+                    let after = model.next_state(&state, action.clone())?;
+                    Some((action, after))
+                })
+                .collect();
             if enabled.is_empty() {
                 break;
             }
-            let action = enabled[next(enabled.len())].clone();
-            let Some(after) = model.next_state(&state, action.clone()) else {
-                break;
-            };
+            let (action, after) = enabled.swap_remove(next(enabled.len()));
             state = after;
             actions.push(action);
             for p in &properties {
