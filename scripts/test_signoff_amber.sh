@@ -242,9 +242,48 @@ if [ "$rc" -eq 0 ] && grep -q "none yet" "$W/out"; then ok=0; else ok=1; fi
 check "status with no box and no build template says none yet" "$ok" "rc=$rc $(cat "$W/out")"
 touch "$W/box.exists"
 
+# The follow lock: a symlink to the follower's pid, so there is no moment when
+# a lock exists without its holder. Finished runs, so no GNU tail is needed.
+dead_pid() { sh -c 'echo $$'; }   # a pid that has exited by the time it is used
+lockdir() { echo "$XDG_STATE_HOME/spiceai-signoff-amber/runs/$1"; }
+
+reset_logs; fake_run 20260101T000010Z-aaaaaaaaaaaa-00000a
+sleep 300 & live=$!
+ln -s "$live" "$(lockdir 20260101T000010Z-aaaaaaaaaaaa-00000a)/follow.lock"
+DIR="$W/repo" driver attach 20260101T000010Z-aaaaaaaaaaaa-00000a; rc=$?
+if [ "$rc" -ne 0 ] && grep -q "already being followed (pid $live)" "$W/out" && [ "$(posts)" -eq 0 ]; then ok=0; else ok=1; fi
+check "a run whose follower is alive is not followed twice" "$ok" "rc=$rc posts=$(posts) $(cat "$W/out")"
+check "…and its lock is left alone" \
+  "$(holds [ "$(readlink "$(lockdir 20260101T000010Z-aaaaaaaaaaaa-00000a)/follow.lock")" = "$live" ])" \
+  "$(ls -l "$(lockdir 20260101T000010Z-aaaaaaaaaaaa-00000a)")"
+kill "$live" 2>/dev/null
+
+reset_logs; fake_run 20260101T000011Z-aaaaaaaaaaaa-00000b
+ln -s "$(dead_pid)" "$(lockdir 20260101T000011Z-aaaaaaaaaaaa-00000b)/follow.lock"
+DIR="$W/repo" driver attach 20260101T000011Z-aaaaaaaaaaaa-00000b; rc=$?
+if [ "$rc" -eq 0 ] && [ "$(posts)" -eq 1 ] && [ ! -e "$(lockdir 20260101T000011Z-aaaaaaaaaaaa-00000b)/follow.lock" ]; then ok=0; else ok=1; fi
+check "a lock whose follower is gone is taken over, and released after" "$ok" "rc=$rc posts=$(posts) $(cat "$W/out")"
+
+reset_logs; fake_run 20260101T000012Z-aaaaaaaaaaaa-00000c
+sleep 300 & live=$!
+ln -s "$(dead_pid)" "$(lockdir 20260101T000012Z-aaaaaaaaaaaa-00000c)/follow.lock"
+ln -s "$live" "$(lockdir 20260101T000012Z-aaaaaaaaaaaa-00000c)/follow.lock.takeover"
+DIR="$W/repo" driver attach 20260101T000012Z-aaaaaaaaaaaa-00000c; rc=$?
+if [ "$rc" -ne 0 ] && grep -q "taking over" "$W/out" && [ "$(posts)" -eq 0 ]; then ok=0; else ok=1; fi
+check "a takeover already under way is not raced" "$ok" "rc=$rc posts=$(posts) $(cat "$W/out")"
+kill "$live" 2>/dev/null
+
+reset_logs; fake_run 20260101T000013Z-aaaaaaaaaaaa-00000d
+mkdir "$(lockdir 20260101T000013Z-aaaaaaaaaaaa-00000d)/follow.lock"
+DIR="$W/repo" driver attach 20260101T000013Z-aaaaaaaaaaaa-00000d; rc=$?
+if [ "$rc" -eq 0 ] && [ "$(posts)" -eq 1 ]; then ok=0; else ok=1; fi
+check "an older lock directory with no holder is taken over" "$ok" "rc=$rc posts=$(posts) $(cat "$W/out")"
+
 echo "runner:"
-if ! command -v flock >/dev/null || ! command -v getent >/dev/null; then
-  echo "  skipped: needs Linux (flock, getent)"
+# Linux by name: the suite's own stubs are already on PATH (getent among
+# them), so probing for tools would let macOS in.
+if [[ "$(uname -s)" != Linux ]] || ! command -v flock >/dev/null; then
+  echo "  skipped: needs Linux (flock, GNU tail and stat)"
 else
   export SIGNOFF_AMBER_MIN_DISK_GIB=0
 
@@ -359,7 +398,7 @@ else
 
   reset_logs; live_run F4 16 0.5
   (cd "$W/repo" && exec bash "$subject" attach F4 >"$W/out" 2>&1) & f=$!
-  for _ in $(seq 1 50); do [[ -e "$XDG_STATE_HOME/spiceai-signoff-amber/runs/F4/follow.lock/pid" ]] && break; sleep 0.2; done
+  for _ in $(seq 1 50); do [[ -L "$XDG_STATE_HOME/spiceai-signoff-amber/runs/F4/follow.lock" ]] && break; sleep 0.2; done
   (cd "$W/repo" && exec bash "$subject" attach F4 >"$W/out2" 2>&1); rc=$?
   check "a second follower of one run is refused" "$(holds grep -q "already being followed" "$W/out2")" "rc=$rc $(cat "$W/out2")"
   wait "$f"

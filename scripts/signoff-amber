@@ -628,6 +628,44 @@ cmd_run() {
   cmd_attach "$id"
 }
 
+# The follow lock is a symlink whose target is the follower's pid: created in
+# one atomic step, so no reader ever sees a lock without its holder. A lock
+# whose holder is gone is taken over by one follower at a time, through a
+# second such symlink, and only after re-checking the holder under it.
+take_follow_lock() {
+  local lock="$1" id="$2" holder
+  ln -s "$$" "$lock" 2>/dev/null && return 0
+  holder=$(readlink "$lock" 2>/dev/null || true)
+  if [[ "$holder" =~ ^[0-9]+$ ]] && kill -0 "$holder" 2>/dev/null; then
+    fail "run ${id} is already being followed (pid ${holder}) — one follower per run"
+  fi
+  if ! ln -s "$$" "$lock.takeover" 2>/dev/null; then
+    holder=$(readlink "$lock.takeover" 2>/dev/null || true)
+    if [[ "$holder" =~ ^[0-9]+$ ]] && kill -0 "$holder" 2>/dev/null; then
+      fail "another follower is taking over run ${id} — try again"
+    fi
+    rm -f "$lock.takeover"
+    fail "cleared a takeover left by a follower that is gone — run attach again"
+  fi
+  # Re-checked under the takeover: another follower may have just taken it.
+  holder=$(readlink "$lock" 2>/dev/null || true)
+  if [[ "$holder" =~ ^[0-9]+$ ]] && kill -0 "$holder" 2>/dev/null; then
+    rm -f "$lock.takeover"
+    fail "run ${id} is already being followed (pid ${holder}) — one follower per run"
+  fi
+  rm -rf "$lock"
+  if ! ln -s "$$" "$lock" 2>/dev/null; then
+    rm -f "$lock.takeover"
+    fail "could not take over the follow lock for run ${id}"
+  fi
+  rm -f "$lock.takeover"
+}
+
+# Release the follow lock, only if this process holds it.
+release_follow_lock() {
+  [[ "$(readlink "$1" 2>/dev/null)" != "$$" ]] || rm -f "$1"
+}
+
 cmd_attach() {
   local id="${1:-}"
   [[ -n "$id" ]] || { id=$(last_id act) && warn_other_branch "$id"; }
@@ -635,19 +673,10 @@ cmd_attach() {
   command -v jq >/dev/null || fail "jq not found — install it (brew install jq)"
   load_door
   # One follower per run: two would both resume from the same offset and
-  # append the same bytes to the local log. mkdir is the atomic test-and-set; a
-  # lock whose follower is gone is taken over.
+  # append the same bytes to the local log.
   local lock
   lock="$(record_dir "$id")/follow.lock"
-  if ! mkdir "$lock" 2>/dev/null; then
-    local holder
-    holder=$(cat "$lock/pid" 2>/dev/null || true)
-    if [[ -n "$holder" ]] && kill -0 "$holder" 2>/dev/null; then
-      fail "run ${id} is already being followed (pid ${holder}) — one follower per run"
-    fi
-    rm -rf "$lock" && mkdir "$lock" 2>/dev/null || fail "could not take over the follow lock for run ${id}"
-  fi
-  echo $$ >"$lock/pid"
+  take_follow_lock "$lock" "$id"
   # Show the run as follow() copies it down: the last lines so far, then new ones.
   local log display
   log="$(record_dir "$id")/log"
@@ -656,13 +685,13 @@ cmd_attach() {
   display=$!
   # Ctrl-C, a closed terminal or a kill ends this machine's stream client and
   # display, never the run.
-  trap 'kill "$display" ${FOLLOW_CLI:-} 2>/dev/null; wait 2>/dev/null; rm -rf "'"$lock"'"; echo; info "Stopped following. The run continues: scripts/signoff-amber attach '"$id"'"; exit 130' INT TERM HUP
+  trap 'kill "$display" ${FOLLOW_CLI:-} 2>/dev/null; wait 2>/dev/null; release_follow_lock "'"$lock"'"; echo; info "Stopped following. The run continues: scripts/signoff-amber attach '"$id"'"; exit 130' INT TERM HUP
   local rc=0
   follow "$id" || rc=$?
   trap - INT TERM HUP
   sleep 1
   kill "$display" 2>/dev/null || true
-  rm -rf "$lock"
+  release_follow_lock "$lock"
   # Only a run that finished (wrote its exit file) has a verdict to post. A
   # stopped, timed-out or never-started run posts nothing, whatever a killed
   # child may have left in the verdict file.
