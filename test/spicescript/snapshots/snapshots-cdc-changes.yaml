@@ -1,5 +1,5 @@
 name: snapshots-cdc-changes
-duration: 60s
+duration: 32s
 description: >
   A snapshot of a Cayenne `refresh_mode: changes` dataset holds the changes the
   writer already serves, including those still in the in-memory tier
