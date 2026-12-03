@@ -88,6 +88,8 @@ pub(crate) mod deletion_strategy;
 pub(crate) mod deletion_yield;
 pub(crate) mod delta_encoding;
 pub(crate) mod fadvise_tier;
+pub(crate) mod file_aggregate_cache;
+pub(crate) mod file_aggregate_exec;
 pub(crate) mod file_digest;
 pub(crate) mod file_pruning;
 mod first_load_pk;

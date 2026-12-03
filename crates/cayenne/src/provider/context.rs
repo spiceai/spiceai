@@ -70,6 +70,9 @@ pub struct CayenneContext {
     /// The rows of this table's data files where expensive filter conjuncts
     /// that queries repeat are TRUE (see [`super::predicate_cache`]).
     predicate_cache: Arc<super::predicate_cache::PredicateCache>,
+    /// The partial aggregate states of this table's data files that repeated
+    /// aggregate queries reuse (see [`super::file_aggregate_cache`]).
+    file_aggregate_cache: Arc<super::file_aggregate_cache::FileAggregateCache>,
     /// Shared `RuntimeEnv` from the main Spice runtime.
     ///
     /// Cayenne uses this `RuntimeEnv` for all internal `SessionContext`
@@ -324,6 +327,7 @@ impl CayenneContext {
             upload_semaphore: Arc::new(Semaphore::new(config.upload_concurrency.max(1))),
             overwrite_inline_admission: Arc::new(Semaphore::new(1)),
             predicate_cache: Arc::default(),
+            file_aggregate_cache: Arc::default(),
             runtime_env,
             live_actuators,
             ingest_stats: Arc::new(IngestStats::new()),
@@ -455,6 +459,13 @@ impl CayenneContext {
     /// This table's predicate cache.
     pub(crate) fn predicate_cache(&self) -> &Arc<super::predicate_cache::PredicateCache> {
         &self.predicate_cache
+    }
+
+    /// This table's per-file aggregate cache.
+    pub(crate) fn file_aggregate_cache(
+        &self,
+    ) -> &Arc<super::file_aggregate_cache::FileAggregateCache> {
+        &self.file_aggregate_cache
     }
 
     /// Get the Vortex configuration.

@@ -971,7 +971,7 @@ fn visit(expr: &PhysicalExprRef, f: &mut impl FnMut(&PhysicalExprRef)) {
 /// Whether every node of `expr` is an expression kind whose value depends only
 /// on its inputs: dynamic filters, functions that are not immutable, and any
 /// kind not listed here are refused.
-fn is_deterministic(expr: &PhysicalExprRef) -> bool {
+pub(crate) fn is_deterministic(expr: &PhysicalExprRef) -> bool {
     let mut deterministic = true;
     visit(expr, &mut |node| {
         let known = node.is::<Column>()
