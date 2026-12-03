@@ -7,7 +7,7 @@ description: >
   on the partition expression returns every matching row. Under change capture
   a rebuild would lose changes, so the dataset is refused with a message naming
   both expressions, and restoring the original expression serves the stored
-  rows again.
+  rows again. An edit to whitespace outside quotes is no change.
 
 sources:
   src: { kind: postgres }
@@ -42,6 +42,15 @@ steps:
   - query: SELECT count(*) AS n FROM t WHERE id IN (5, 17, 42, 77, 123, 199)
     expect: { rows: [['6']] }
     eventually: 60s
+
+  # Whitespace outside quotes is not a change: the acceleration is neither
+  # refused nor rebuilt, and keeps serving its rows.
+  - restart:
+      patch: { datasets: { t: { acceleration: { partition_by: ['bucket(8,id)'] } } } }
+  - assert-status: { dataset: t, status: Ready }
+  - assert-log: { lacks: ['cannot adopt in place', 'does not re-partition'] }
+  - query: SELECT count(*) AS n FROM t WHERE id IN (5, 17, 42, 77, 123, 199)
+    expect: { rows: [['6']] }
 
   # Same label (`expr0`), different expression: the stored partitions were
   # bucketed by the old one, so pruning them by the new one would skip rows.

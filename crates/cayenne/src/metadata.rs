@@ -786,6 +786,35 @@ mod scan_concurrency_serde {
     }
 }
 
+/// A `partition_by` expression as a table records and compares it: the configured
+/// text without ASCII whitespace outside single-quoted string literals and
+/// double-quoted identifiers, so `bucket(8, id)` and `bucket(8,id)` are the same
+/// expression. Literals and quoted identifiers are kept byte for byte, and nothing is
+/// case-folded, since their case matters. The text is normalized rather than parsed:
+/// a parsed expression's display can change between `DataFusion` releases, which would
+/// read every recorded expression as changed.
+#[must_use]
+pub fn normalize_partition_expression(expression: &str) -> String {
+    let mut normalized = String::with_capacity(expression.len());
+    let mut quote: Option<char> = None;
+    for c in expression.chars() {
+        match quote {
+            // A doubled quote inside a quoted run (`'it''s'`) closes and reopens it,
+            // which keeps both characters and stays quoted.
+            Some(open) => {
+                if c == open {
+                    quote = None;
+                }
+            }
+            None if c == '\'' || c == '"' => quote = Some(c),
+            None if c.is_ascii_whitespace() => continue,
+            None => {}
+        }
+        normalized.push(c);
+    }
+    normalized
+}
+
 /// Configuration for Vortex encodings to optimize compression and performance.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -1665,7 +1694,10 @@ impl Default for VortexConfig {
     reason = "these tests assert the defaults against the host the test process sees, which is the value the budget resolves to when nothing is configured"
 )]
 mod tests {
-    use super::{DeletionMode, PkConflictDetection, ScanConcurrency, VortexConfig};
+    use super::{
+        DeletionMode, PkConflictDetection, ScanConcurrency, VortexConfig,
+        normalize_partition_expression,
+    };
 
     #[test]
     fn test_deletion_mode_resolved() {
@@ -1690,6 +1722,43 @@ mod tests {
         assert_eq!(
             DeletionMode::Position.resolved(false),
             ResolvedDeletionMode::Position
+        );
+    }
+
+    /// Whitespace outside quotes is cosmetic; inside a string literal or a quoted
+    /// identifier it is part of the value, as is case everywhere.
+    #[test]
+    fn normalize_partition_expression_drops_only_unquoted_whitespace() {
+        for (expression, expected) in [
+            ("bucket(8, id)", "bucket(8,id)"),
+            ("  bucket( 8 ,\tid )\n", "bucket(8,id)"),
+            ("bucket(8,id)", "bucket(8,id)"),
+            ("bucket(3, id)", "bucket(3,id)"),
+            ("BUCKET(8, Id)", "BUCKET(8,Id)"),
+            (
+                "date_part('month', order_date)",
+                "date_part('month',order_date)",
+            ),
+            ("concat(a, ' x  y ')", "concat(a,' x  y ')"),
+            ("concat(a, 'it''s a', b)", "concat(a,'it''s a',b)"),
+            ("bucket(4, \"My Col\")", "bucket(4,\"My Col\")"),
+            ("bucket(4, \"a \"\" b\")", "bucket(4,\"a \"\" b\")"),
+            ("concat('a\"b', \" c'd \")", "concat('a\"b',\" c'd \")"),
+            ("", ""),
+        ] {
+            assert_eq!(
+                normalize_partition_expression(expression),
+                expected,
+                "{expression:?}"
+            );
+        }
+        assert_ne!(
+            normalize_partition_expression("concat(a, ' x')"),
+            normalize_partition_expression("concat(a, 'x')")
+        );
+        assert_ne!(
+            normalize_partition_expression("bucket(4, \"My Col\")"),
+            normalize_partition_expression("bucket(4, \"MyCol\")")
         );
     }
 

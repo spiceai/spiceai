@@ -3345,9 +3345,14 @@ impl CayenneAccelerator {
         // only under the same ones: partitions record only their labels, so a changed
         // expression under the same label would otherwise be pruned by an expression
         // its rows were not written with. Set on this table only, as above.
-        let partition_expressions = partition_expressions(acceleration);
-        vortex_config.partition_by =
-            (!partition_expressions.is_empty()).then_some(partition_expressions);
+        // Recorded normalized, so an edit to whitespace outside quotes is no change.
+        let configured_expressions = partition_expressions(acceleration);
+        vortex_config.partition_by = (!configured_expressions.is_empty()).then(|| {
+            configured_expressions
+                .iter()
+                .map(|expression| cayenne::metadata::normalize_partition_expression(expression))
+                .collect()
+        });
 
         // A copy in the state location records the definition it was built from,
         // and opens only for the same one (see `cayenne::DatasetDefinition`).
@@ -3380,6 +3385,7 @@ impl CayenneAccelerator {
         // goes through the durable local object store, so local and S3 run one code
         // path. With the flag off, local tables keep today's file I/O.
         let local_through_store = !memory_mode && Self::vnext_enabled(source)?;
+        let configured_data_dir = dir_path;
         let (dir_path, object_store) = if let Some(placement) = placement {
             (placement.base_path, Some(placement.store))
         } else if local_through_store && object_store.is_none() && !dir_path.starts_with("s3://") {
@@ -3584,23 +3590,24 @@ impl CayenneAccelerator {
             ) => {
                 return Err(Error::SettingsChangeRequiresRebuild { source });
             }
-            Err(cayenne::CatalogError::PartitionExpressionsChanged {
-                stored, requested, ..
-            }) => {
+            // Named as `ensure_stored_partitioning_matches` names them: the dataset's
+            // `partition_by` as written, its configured data directory and metastore.
+            Err(cayenne::CatalogError::PartitionExpressionsChanged { stored, .. }) => {
                 let dataset = Arc::from(source.name().to_string());
+                let configured = partition_expressions(acceleration);
                 if rebuild_held(acceleration) {
                     return Err(Error::PartitionByChangeHeld {
                         dataset,
                         stored,
-                        configured: requested,
+                        configured,
                     });
                 }
                 return Err(Error::PartitionByChanged {
                     dataset,
                     stored,
-                    configured: requested,
-                    data_dir: dir_path.clone(),
-                    metadata_dir: metadata_dir.clone(),
+                    configured,
+                    data_dir: configured_data_dir.to_string(),
+                    metadata_dir: Self::resolve_metadata_dir(acceleration),
                 });
             }
             Err(source) => {

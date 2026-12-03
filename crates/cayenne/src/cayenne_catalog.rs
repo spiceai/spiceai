@@ -1614,7 +1614,8 @@ impl CayenneCatalog {
     }
 
     /// Record `expressions` as the `partition_by` expressions `table_name` is written
-    /// with, when it has none recorded yet (a table written before they were). Recorded
+    /// with, normalized ([`crate::metadata::normalize_partition_expression`]), when it has none
+    /// recorded yet (a table written before they were). Recorded
     /// ones are never replaced here: a different expression is a change the next open
     /// compares ([`identity_setting_changes`]).
     ///
@@ -1637,7 +1638,12 @@ impl CayenneCatalog {
         if stored.vortex_config.partition_by.is_some() {
             return Ok(());
         }
-        stored.vortex_config.partition_by = Some(expressions.to_vec());
+        stored.vortex_config.partition_by = Some(
+            expressions
+                .iter()
+                .map(|expression| crate::metadata::normalize_partition_expression(expression))
+                .collect(),
+        );
         let vortex_config_json = serde_json::to_string(&stored.vortex_config).map_err(|e| {
             CatalogError::InvalidOperation {
                 message: format!(
@@ -7242,8 +7248,10 @@ pub(crate) fn identity_setting_changes(
 }
 
 /// The stored and requested `partition_by` expressions, when both are recorded and
-/// differ. A table with nothing recorded (written before the expressions were, or
-/// opened without them) is not a change: there is nothing to compare against.
+/// differ other than in whitespace outside quotes
+/// ([`crate::metadata::normalize_partition_expression`]). A table with nothing recorded (written
+/// before the expressions were, or opened without them) is not a change: there is
+/// nothing to compare against.
 fn changed_partition_expressions<'a>(
     stored: &'a TableMetadata,
     options: &'a CreateTableOptions,
@@ -7252,7 +7260,15 @@ fn changed_partition_expressions<'a>(
         stored.vortex_config.partition_by.as_deref(),
         options.vortex_config.partition_by.as_deref(),
     ) {
-        (Some(stored), Some(requested)) if stored != requested => Some((stored, requested)),
+        (Some(stored), Some(requested))
+            if stored.len() != requested.len()
+                || stored.iter().zip(requested).any(|(stored, requested)| {
+                    crate::metadata::normalize_partition_expression(stored)
+                        != crate::metadata::normalize_partition_expression(requested)
+                }) =>
+        {
+            Some((stored, requested))
+        }
         _ => None,
     }
 }
@@ -12641,6 +12657,13 @@ mod tests {
             identity_setting_changes(&stored, &same),
             [] as [SettingChange; 0]
         );
+        let respaced = requested_like(&stored, |options| {
+            options.vortex_config.partition_by = Some(partitioned_by(&["bucket( 8,id )"]));
+        });
+        assert_eq!(
+            identity_setting_changes(&stored, &respaced),
+            [] as [SettingChange; 0]
+        );
     }
 
     /// A table written before the expressions were recorded has nothing to compare
@@ -13512,7 +13535,7 @@ mod tests {
         );
         assert_eq!(recorded(&catalog).await, None);
 
-        // Recorded once; a later record keeps the first.
+        // Recorded once, normalized; a later record keeps the first.
         for expression in ["bucket(8, id)", "bucket(3, id)"] {
             catalog
                 .record_partition_expressions("partitioned", &[expression.to_string()])
@@ -13520,19 +13543,23 @@ mod tests {
                 .expect("record the expressions");
             assert_eq!(
                 recorded(&catalog).await,
-                Some(partitioned_by(&["bucket(8, id)"]))
+                Some(partitioned_by(&["bucket(8,id)"]))
             );
         }
-        assert_eq!(
-            catalog
-                .create_table(options(
-                    Some(partitioned_by(&["bucket(8, id)"])),
-                    SettingsChangeAction::KeepStored
-                ))
-                .await
-                .expect("the recorded expressions open"),
-            table_id
-        );
+        // The recorded expressions open, as written or respaced.
+        for expression in ["bucket(8, id)", "bucket(8,id)", " bucket( 8 , id ) "] {
+            assert_eq!(
+                catalog
+                    .create_table(options(
+                        Some(partitioned_by(&[expression])),
+                        SettingsChangeAction::KeepStored
+                    ))
+                    .await
+                    .expect("the recorded expressions open"),
+                table_id,
+                "{expression:?}"
+            );
+        }
 
         // A different expression is refused rather than kept, naming both.
         for settings_change in [
@@ -13550,7 +13577,7 @@ mod tests {
                 matches!(
                     &error,
                     CatalogError::PartitionExpressionsChanged { stored, requested, .. }
-                        if stored == &["bucket(8, id)"] && requested == &["bucket(3, id)"]
+                        if stored == &["bucket(8,id)"] && requested == &["bucket(3, id)"]
                 ),
                 "{settings_change:?}: {error:?}"
             );
@@ -13566,7 +13593,7 @@ mod tests {
             .expect_err("a changed expression requires a rebuild");
         assert_eq!(
             error.to_string(),
-            "the existing acceleration of dataset 'partitioned' was built with settings it cannot adopt in place (`partition_by`: ['bucket(8, id)'] -> ['bucket(3, id)'])"
+            "the existing acceleration of dataset 'partitioned' was built with settings it cannot adopt in place (`partition_by`: ['bucket(8,id)'] -> ['bucket(3, id)'])"
         );
 
         // An open without expressions keeps the recorded ones.
@@ -13579,7 +13606,7 @@ mod tests {
         );
         assert_eq!(
             recorded(&catalog).await,
-            Some(partitioned_by(&["bucket(8, id)"]))
+            Some(partitioned_by(&["bucket(8,id)"]))
         );
 
         let db_path = test_db.strip_prefix("sqlite://").unwrap_or(&test_db);
