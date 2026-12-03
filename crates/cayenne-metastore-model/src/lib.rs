@@ -111,14 +111,11 @@ const STRONGER_PROPERTIES: [&str; 2] = [
 ];
 
 /// Runs that model the current code and reproduce a known defect in it.
-const CURRENT_DEFECTS: [&str; 3] = [
+const CURRENT_DEFECTS: [&str; 2] = [
     "mem-tier-current-3-exhaust",
     // A writer cut off from the location keeps the source consumer until it
     // reaches the location again and learns it was demoted (#16757).
     "standby-partition-current",
-    // A demoted writer keeps serving the rows it applied but never committed
-    // beside the new writer's committed rows: duplicate rows.
-    "standby-demoted-keeps-buffer",
 ];
 
 /// Runs whose traces are replayed against the implementation: the trace files
@@ -884,6 +881,18 @@ pub fn runs() -> Vec<Run> {
             seed: None,
             failure: "new lease holder not blocked from the source consumer",
         },
+        // A writer that serves the changes it applied but has not committed:
+        // a read shows rows beyond the committed head.
+        Run {
+            name: "standby-serves-buffer",
+            family: "standby",
+            mode: "standby-serves-buffer",
+            bound: 0,
+            seed: None,
+            failure: "every instance reads only committed rows",
+        },
+        // It also keeps that buffer after demotion (#16931): once the new
+        // writer commits the same change, a read shows it twice.
         Run {
             name: "standby-demoted-keeps-buffer",
             family: "standby",

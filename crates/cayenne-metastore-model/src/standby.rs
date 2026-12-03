@@ -24,10 +24,12 @@
 //! generations instead, as a takeover at the head's next generation whatever
 //! the lease holds, and the head's generation then drifts from the lease's.
 //!
-//! Every instance serves reads: a writer from its local table, which includes
-//! the changes it applied but has not committed, and any other instance from
-//! the committed head. A writer discards that uncommitted buffer the moment it
-//! is demoted, so a former writer serves only committed rows.
+//! Every instance serves reads, and only committed rows: a writer from its
+//! local table up to its last commit, and any other instance from the
+//! committed head. A writer still holds the changes it applied but has not
+//! committed, and discards them the moment it is demoted. The `serves-buffer`
+//! control serves that buffer from the writer's table too, the visibility
+//! #16238 removed; `keeps-buffer` also keeps it after demotion.
 //!
 //! The `partition` modes cut one instance off from the location but not from
 //! the source: it cannot renew or commit, and it keeps the source's single
@@ -170,6 +172,10 @@ pub(crate) struct State {
     duplicate_read: bool,
     /// An instance without a writer generation read rows not in the head.
     uncommitted_read: bool,
+    /// A read showed rows beyond the committed head.
+    served_uncommitted: bool,
+    /// A writer served committed rows from its local table.
+    writer_served: bool,
     /// A writer read its own uncommitted change.
     writer_read: bool,
     /// An instance that discarded its buffer at demotion served a read.
@@ -249,16 +255,20 @@ impl Protocol {
             && n.epoch > 0
             && n.left == 0
     }
-    /// What instance `i` serves: a writer its local table (its committed
-    /// rows and its uncommitted buffer); any other instance the committed head,
-    /// plus whatever buffer it kept.
-    fn view(s: &State, i: usize) -> Vec<usize> {
+    /// What instance `i` serves: a writer its local table up to its last
+    /// commit; any other instance the committed head. `serves-buffer` adds a
+    /// writer's uncommitted buffer, and `keeps-buffer` the buffer a demoted
+    /// writer kept.
+    fn view(&self, s: &State, i: usize) -> Vec<usize> {
         let n = &s.instances[i];
+        let demoted = n.generation == 0 || n.base.is_none();
         let mut v = match n.base {
             Some(b) if n.generation != 0 => s.rows.get(..b.pos).unwrap_or(&s.rows).to_vec(),
             _ => s.rows.clone(),
         };
-        v.extend(&n.buffer);
+        if self.has("serves-buffer") || self.has("keeps-buffer") && demoted {
+            v.extend(&n.buffer);
+        }
         v
     }
     /// An action no tick may overtake: a due renewal, an acquisition of an
@@ -318,14 +328,16 @@ impl Protocol {
                 if s.instances[i].status != Status::Running || from_head && n.partitioned {
                     return None;
                 }
-                let v = Self::view(s, i);
+                let v = self.view(s, i);
                 if !Self::ingester(s, i) && Self::ingesting(s) {
                     next.standby_read = true;
                 }
                 next.bad_read |= s.rows != (1..=s.head.pos).collect::<Vec<_>>();
                 next.duplicate_read |= v != (1..=v.len()).collect::<Vec<_>>();
                 next.uncommitted_read |= from_head && v.len() > s.head.pos;
-                next.writer_read |= !from_head && !n.buffer.is_empty();
+                next.served_uncommitted |= v.len() > s.head.pos;
+                next.writer_served |= !from_head && !v.is_empty();
+                next.writer_read |= !from_head && v.len() > s.head.pos;
                 next.demoted_read |= from_head && n.discarded;
                 if from_head {
                     next.unreadable_file |= s.local_files.iter().any(|&(_, o)| o != i);
@@ -426,6 +438,8 @@ impl Model for Protocol {
             handed_write: false,
             duplicate_read: false,
             uncommitted_read: false,
+            served_uncommitted: false,
+            writer_served: false,
             writer_read: false,
             demoted_read: false,
             consumer: None,
@@ -980,12 +994,12 @@ impl Model for Protocol {
                 Action::Pause(i) => Event::on(i, "PAUSE").tone(Tone::Bad),
                 Action::Resume(i) => Event::on(i, "resume"),
                 Action::Serve(i) if before.instances[i].generation != 0 => {
-                    Event::on(i, format!("serve local rows {:?}", Self::view(&before, i)))
+                    Event::on(i, format!("serve local rows {:?}", self.view(&before, i)))
                         .tone(Tone::Actor)
                 }
                 Action::Serve(i) => Event::on(
                     head,
-                    format!("instance {i} serves {:?}", Self::view(&before, i)),
+                    format!("instance {i} serves {:?}", self.view(&before, i)),
                 )
                 .to(i)
                 .tone(Tone::Actor),
@@ -1110,7 +1124,7 @@ impl Model for Protocol {
                 |_, s: &State| !s.duplicate_read,
             ),
             Property::always(
-                "only a writer reads its uncommitted rows",
+                "an instance reading the head reads no row beyond it",
                 |_, s: &State| !s.uncommitted_read,
             ),
             Property::always(
@@ -1133,14 +1147,27 @@ impl Model for Protocol {
                 "all source changes acknowledged across a takeover",
                 |_, s: &State| s.acknowledged == CHANGES && s.fenced >= 2,
             ),
-            Property::sometimes("writer reads its uncommitted change", |_, s: &State| {
-                s.writer_read
-            }),
             Property::sometimes(
                 "demoted writer discards its buffer and serves committed rows",
                 |_, s: &State| s.demoted_read,
             ),
         ];
+        p.push(Property::always(
+            "every instance reads only committed rows",
+            |_, s: &State| !s.served_uncommitted,
+        ));
+        p.push(Property::sometimes(
+            "writer serves committed rows from its table",
+            |_, s: &State| s.writer_served,
+        ));
+        // The control that serves a writer's buffer must reach the read it
+        // breaks.
+        if self.has("serves-buffer") {
+            p.push(Property::sometimes(
+                "writer reads its uncommitted change",
+                |_, s: &State| s.writer_read,
+            ));
+        }
         if self.has("handoff") {
             p.extend([
                 Property::always(
