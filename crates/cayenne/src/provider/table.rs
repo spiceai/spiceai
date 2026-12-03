@@ -3311,6 +3311,10 @@ pub struct CayenneTableProvider {
     /// Highest delete sequence a prune has dropped from the in-memory deletion
     /// index, or 0. See [`Self::protected_merge_delete_fence`].
     pruned_delete_sequence: Arc<AtomicI64>,
+    /// This table's own inputs to its reclaims' yield, which its context's
+    /// shared yield cannot hold for sibling partitions (see
+    /// [`super::deletion_yield`]).
+    reclaim_yield_inputs: Arc<super::deletion_yield::ReclaimYieldInputs>,
     /// Table-scoped warning dedupe for protected snapshot ids that cannot
     /// provide a `UUIDv7` timestamp for age-triggered maintenance.
     protected_snapshot_age_warning_keys: Arc<ParkingMutex<BoundedFifoSet>>,
@@ -12760,6 +12764,10 @@ impl CayenneTableProvider {
             dataset_storage.as_ref(),
         )
         .await?;
+        let reclaim_yield_inputs = Arc::new(super::deletion_yield::ReclaimYieldInputs::default());
+        reclaim_yield_inputs.record_tombstones_loaded(
+            pk_deletion_snapshot_for_strategy(&pk_deletion_strategy).max_sequence_number(),
+        );
         let pk_deletion_mode =
             Self::resolve_pk_deletion_mode(&table_metadata, &context, dataset_storage.is_some());
 
@@ -13061,6 +13069,7 @@ impl CayenneTableProvider {
             )),
             protected_snapshots: Arc::new(ArcSwap::from_pointee(protected_snapshots)),
             pruned_delete_sequence: Arc::new(AtomicI64::new(0)),
+            reclaim_yield_inputs,
             protected_snapshot_age_warning_keys: Arc::new(ParkingMutex::new(
                 BoundedFifoSet::with_capacity(PROTECTED_SNAPSHOT_AGE_WARNING_KEY_LIMIT),
             )),
@@ -15657,6 +15666,7 @@ impl CayenneTableProvider {
             test_rewrite_post_capture_hook: Arc::clone(&self.test_rewrite_post_capture_hook),
             protected_snapshots: Arc::clone(&self.protected_snapshots),
             pruned_delete_sequence: Arc::clone(&self.pruned_delete_sequence),
+            reclaim_yield_inputs: Arc::clone(&self.reclaim_yield_inputs),
             protected_snapshot_age_warning_keys: Arc::clone(
                 &self.protected_snapshot_age_warning_keys,
             ),
@@ -24946,6 +24956,7 @@ impl CayenneTableProvider {
                 return Err(Error::DataFusion { source });
             }
         };
+        let with_deletes_for_metrics = Arc::clone(&with_deletes);
         let stream = match datafusion_physical_plan::execute_stream(with_deletes, state.task_ctx())
         {
             Ok(s) => s,
@@ -25178,6 +25189,10 @@ impl CayenneTableProvider {
 
             self.listing_table.store(new_listing_table);
             self.update_current_snapshot_id(&new_snapshot_id);
+            // As for a subset merge of protected snapshots: the tombstones stay, and
+            // the reclaim that takes them out counts the rows they hid here.
+            self.reclaim_yield_inputs
+                .record_rows_removed_before_reclaim(rows_deleted_by(&with_deletes_for_metrics));
             // An append-only table keeps the files this pass left unmerged on the trigger
             // counter, so the next trigger takes them on rather than waiting for as many new
             // files as the trigger asks for; every other table counts afresh.
@@ -30243,6 +30258,8 @@ impl CayenneTableProvider {
         self.run_test_pre_publish_hook().await;
         #[cfg(test)]
         self.run_test_pre_rewrite_commit_hook().await;
+        // Read before the fence: the check can walk the deletion index.
+        let held_tombstones_from_open = self.holds_tombstones_from_open();
         {
             let listing_guard = self.listing_fence.write().await;
             let snapshot_id_now = self.get_current_snapshot_id();
@@ -30391,7 +30408,11 @@ impl CayenneTableProvider {
             }
             let reclaimed =
                 held_before_clear.saturating_sub(self.pk_deletion_snapshot().delete_len());
-            self.record_reclaim_yield(&rewrite_plan, rewrite_position_deletes, reclaimed);
+            self.record_reclaim_yield(
+                &rewrite_plan,
+                rewrite_position_deletes || held_tombstones_from_open,
+                reclaimed,
+            );
 
             // [sound output_ordering attestation] This rewrite consolidated the
             // entire snapshot into a single globally-sorted, non-overlapping run
@@ -32835,6 +32856,7 @@ impl CayenneTableProvider {
         // spread every key across every output file and leave a predicate on the
         // key nothing to prune.
         let range_bounds = self.merge_range_bounds(&input_statistics, &merged_plan, write_shards);
+        let merged_plan_for_metrics = Arc::clone(&merged_plan);
         let stream = datafusion_physical_plan::execute_stream(merged_plan, state.task_ctx())?;
         let plan_build_ms = phase2_start.elapsed().as_millis();
 
@@ -33054,6 +33076,13 @@ impl CayenneTableProvider {
                 Arc::new(new_map)
             });
         }
+        // The merge left its superseded rows out but kept their tombstones, which
+        // may still hide rows in files it did not read: the reclaim that takes them
+        // out of the index counts these rows (see `super::deletion_yield`). Only
+        // once the merge is published: an overwrite that discarded it above removed
+        // the rows and the tombstones together.
+        self.reclaim_yield_inputs
+            .record_rows_removed_before_reclaim(rows_deleted_by(&merged_plan_for_metrics));
 
         // The merged-away inputs are now unreferenced by the catalog: RETIRE
         // them for event-anchored deferred deletion and sweep whatever earlier
@@ -33953,6 +33982,7 @@ impl CayenneTableProvider {
             // A writer recording a tombstone meanwhile only shrinks the difference,
             // which overstates the yield: the error is toward baking as before.
             let held_before_prune = self.pk_deletion_snapshot().delete_len();
+            let held_tombstones_from_open = self.holds_tombstones_from_open();
             // Boxed: the bake is one of the crate's largest futures (see
             // `snapshot_bytes_for_merge_budget`), and the prune's state need not grow it.
             Box::pin(self.prune_deletion_index_after_bake(
@@ -33964,8 +33994,23 @@ impl CayenneTableProvider {
             .await?;
             let reclaimed =
                 held_before_prune.saturating_sub(self.pk_deletion_snapshot().delete_len());
-            self.record_reclaim_yield(&bake_plan, bake_position_deletes, reclaimed);
+            let rows_counted = self.record_reclaim_yield(
+                &bake_plan,
+                bake_position_deletes || held_tombstones_from_open,
+                reclaimed,
+            );
             self.context.record_bake_prune(held_before_prune, reclaimed);
+            tracing::debug!(
+                target: "cayenne::compaction",
+                table = self.table_metadata.table_name.as_str(),
+                held_before_prune,
+                tombstones_reclaimed = reclaimed,
+                rows_removed = rows_deleted_by(&bake_plan),
+                rows_counted = ?rows_counted,
+                yield_per_thousand = self.context.deletion_index_yield_per_thousand(),
+                effective_trigger = self.context.effective_bake_deletion_index_trigger(),
+                "Seq-prefix bake recorded its deletion index yield"
+            );
         } else {
             // The prune was withheld: the bake pruned nothing.
             self.context
@@ -35633,6 +35678,7 @@ impl CayenneTableProvider {
 
         self.pk_deletion_strategy
             .refresh_from(&fresh_strategy, &self.table_metadata.table_name)?;
+        self.record_reloaded_tombstones(&fresh_strategy);
         self.refresh_deletion_memory_accounting();
         self.clear_cached_pk_keyset();
 
@@ -35989,22 +36035,77 @@ impl CayenneTableProvider {
         !self.pk_deletion_strategy.position_cache().load().is_empty()
     }
 
-    /// Record a reclaim's yield (see [`super::deletion_yield`]), unless its scan
-    /// ran with position deletes it could not count, in which case the yield
-    /// measured before it stands.
+    /// The newest delete sequence of the tombstones this table loaded from the
+    /// catalog, at open or by a reload, until the index was found to hold none at
+    /// or below it (see [`super::deletion_yield`]).
+    fn tombstones_from_open_through(&self) -> Option<i64> {
+        self.reclaim_yield_inputs.loaded_tombstones_through()
+    }
+
+    /// Rows this table's rewrites removed that its next reclaim counts.
+    #[cfg(test)]
+    fn rows_removed_before_reclaim(&self) -> u64 {
+        self.reclaim_yield_inputs.rows_removed_before_reclaim()
+    }
+
+    /// Whether the deletion index may still hold a tombstone loaded from the
+    /// catalog, whose rows a rewrite this process did not count may have removed
+    /// (see [`super::deletion_yield`]). Read before a reclaim takes tombstones out.
+    /// The walk stops at the first such tombstone, and once the index holds none,
+    /// the table stops tracking them and later calls do not walk.
+    fn holds_tombstones_from_open(&self) -> bool {
+        let Some(through) = self.tombstones_from_open_through() else {
+            return false;
+        };
+        if self
+            .pk_deletion_snapshot()
+            .holds_delete_at_or_below(through)
+        {
+            return true;
+        }
+        self.reclaim_yield_inputs
+            .forget_loaded_tombstones_through(through);
+        false
+    }
+
+    /// Track the tombstones a reload of the deletion index from the catalog
+    /// brought back. A prune drops tombstones from memory while their deletion
+    /// vectors stay in the catalog until the orphaned-vector sweep, so a reload
+    /// can return any at or below the newest a prune dropped, and the rows they
+    /// hid are already gone.
+    fn record_reloaded_tombstones(&self, reloaded: &PkDeletionStrategyWithCache) {
+        let pruned_through = self.pruned_delete_sequence.load(Ordering::Acquire);
+        if pruned_through <= 0 {
+            // No prune has dropped a tombstone, so none can return.
+            return;
+        }
+        self.reclaim_yield_inputs.record_tombstones_loaded(
+            pk_deletion_snapshot_for_strategy(reloaded)
+                .max_sequence_number()
+                .map(|newest| newest.min(pruned_through)),
+        );
+    }
+
+    /// Record a reclaim's yield (see [`super::deletion_yield`]), unless it cannot
+    /// be measured — its scan ran with position deletes it could not count, or it
+    /// took out tombstones loaded from the catalog — in which case the yield
+    /// measured before it stands. Returns the rows the yield counted, or `None`
+    /// when it recorded none.
     fn record_reclaim_yield(
         &self,
         plan: &Arc<dyn ExecutionPlan>,
-        position_deletes_applied: bool,
+        unmeasurable: bool,
         tombstones_reclaimed: usize,
-    ) {
-        if position_deletes_applied {
-            return;
-        }
-        self.context.record_deletion_index_yield(
+    ) -> Option<u64> {
+        let tombstones_reclaimed = u64::try_from(tombstones_reclaimed).unwrap_or(u64::MAX);
+        let rows_counted = self.reclaim_yield_inputs.rows_for_reclaim(
             rows_deleted_by(plan),
-            u64::try_from(tombstones_reclaimed).unwrap_or(u64::MAX),
-        );
+            tombstones_reclaimed,
+            unmeasurable,
+        )?;
+        self.context
+            .record_deletion_index_yield(rows_counted, tombstones_reclaimed);
+        Some(rows_counted)
     }
 
     /// Drop the position deletes that target files of `snapshot_ids` — snapshots
@@ -37121,6 +37222,7 @@ impl CayenneTableProvider {
 
         self.pk_deletion_strategy
             .refresh_from(&fresh_strategy, &self.table_metadata.table_name)?;
+        self.record_reloaded_tombstones(&fresh_strategy);
         self.clear_cached_pk_keyset();
 
         // Reload protected snapshots from the catalog.
@@ -37531,6 +37633,7 @@ impl CayenneTableProvider {
         let _fence = self.listing_fence.write().await;
         self.pk_deletion_strategy
             .refresh_from(&fresh_strategy, &self.table_metadata.table_name)?;
+        self.record_reloaded_tombstones(&fresh_strategy);
         self.refresh_deletion_memory_accounting();
         self.protected_snapshots
             .store(Arc::new(fresh_protected_snapshots));
@@ -69685,14 +69788,38 @@ mod tests {
         seqs: &[i64],
         vortex_config: VortexConfig,
     ) -> (CayenneTableProvider, TempDir, Vec<String>) {
+        build_seq_prefix_fixture_on_context(table_name, runtime_env, seqs, vortex_config, None)
+            .await
+    }
+
+    /// Like [`build_seq_prefix_fixture_with_config`], opened on `context` when
+    /// one is given, as sibling partitions share their parent's context.
+    async fn build_seq_prefix_fixture_on_context(
+        table_name: &str,
+        runtime_env: Arc<RuntimeEnv>,
+        seqs: &[i64],
+        vortex_config: VortexConfig,
+        context: Option<Arc<CayenneContext>>,
+    ) -> (CayenneTableProvider, TempDir, Vec<String>) {
         use arrow::datatypes::{DataType, Field, Schema};
-        let (provider, _catalog, tmp) =
-            create_cdc_upsert_table_with_vortex_config(table_name, runtime_env, vortex_config)
-                .await;
         let schema = Arc::new(Schema::new(vec![
             Field::new("id", DataType::Int64, false),
             Field::new("value", DataType::Int64, false),
         ]));
+        let (provider, _catalog, tmp) = create_cdc_table_with_schema_on_context(
+            table_name,
+            runtime_env,
+            Arc::clone(&schema),
+            vec!["id".to_string()],
+            vortex_config,
+            OnConflict::Upsert(
+                datafusion_table_providers::util::column_reference::ColumnReference::new(vec![
+                    "id".to_string(),
+                ]),
+            ),
+            context,
+        )
+        .await;
 
         // Hold the compaction lock across the WHOLE fixture (inserts → pin) so the
         // async write-driven lanes can never corrupt the synthetic state. Each CDC
@@ -69958,6 +70085,431 @@ mod tests {
             provider.context.effective_bake_deletion_index_trigger(),
             2 * configured
         );
+    }
+
+    /// A subset merge that already left out the row a tombstone hides keeps the
+    /// tombstone, so the bake that takes it out of the index finds no row left to
+    /// remove. The merge's row counts toward that bake's yield: the tombstone hid
+    /// a real row, and the table keeps its configured trigger.
+    #[tokio::test]
+    async fn a_bake_counts_rows_a_subset_merge_removed_before_it() {
+        let ctx = SessionContext::new();
+        let (provider, _tmp, _ids) = build_seq_prefix_fixture_with_config(
+            "bake_yield_after_subset",
+            ctx.runtime_env(),
+            &[10, 20, 30, 40, 50],
+            VortexConfig {
+                inline_max_rows: 0,
+                deletion_mode: crate::metadata::DeletionMode::Key,
+                // Arm the protected tier for the explicit subset merge below.
+                compaction_trigger_protected_snapshots: 2,
+                compaction_background_interval_ms: 3_600_000,
+                ..VortexConfig::default()
+            },
+        )
+        .await;
+        let configured = provider.context.bake_deletion_index_trigger();
+        install_int64_deletes(&provider, &[(0, 15)]);
+        assert!(
+            provider
+                .compact_protected_snapshots_subset(2)
+                .await
+                .expect("subset merge should not error"),
+            "the two oldest snapshots must merge"
+        );
+        assert_eq!(
+            provider.pk_deletion_snapshot().delete_len(),
+            1,
+            "the subset merge keeps the tombstone"
+        );
+        assert!(
+            provider
+                .bake_seq_prefix_protected_snapshots()
+                .await
+                .expect("bake should not error"),
+            "the merged prefix must bake"
+        );
+        assert_eq!(
+            provider.pk_deletion_snapshot().delete_len(),
+            0,
+            "the bake takes the tombstone out"
+        );
+        assert_eq!(
+            collect_id_value_pairs(&ctx, &provider, "bake_yield_after_subset").await,
+            vec![(1, 10), (2, 20), (3, 30), (4, 40)],
+        );
+        assert_eq!(
+            provider.context.effective_bake_deletion_index_trigger(),
+            configured
+        );
+    }
+
+    /// A bake that takes out tombstones the index held when the table opened
+    /// cannot count the rows a rewrite removed before then, so it records no
+    /// yield. Once it has taken them all out, the table stops tracking them, so
+    /// the next reclaim measures again.
+    #[tokio::test]
+    async fn a_bake_of_tombstones_from_open_keeps_its_trigger() {
+        let ctx = SessionContext::new();
+        let (provider, _tmp, _ids) = build_seq_prefix_fixture(
+            "bake_yield_from_open",
+            ctx.runtime_env(),
+            &[10, 20, 30, 40, 50],
+        )
+        .await;
+        let configured = provider.context.bake_deletion_index_trigger();
+        install_int64_deletes(&provider, &[(1_000, 15), (1_001, 15), (1_002, 15)]);
+        provider
+            .reclaim_yield_inputs
+            .record_tombstones_loaded(Some(15));
+        assert!(
+            provider
+                .bake_seq_prefix_protected_snapshots()
+                .await
+                .expect("bake should not error"),
+            "the older prefix {{0,1}} must bake"
+        );
+        assert_eq!(
+            provider.context.effective_bake_deletion_index_trigger(),
+            configured,
+            "a bake of tombstones from open records no yield"
+        );
+        assert!(
+            !provider.holds_tombstones_from_open(),
+            "the bake took out every tombstone from open"
+        );
+        assert_eq!(provider.tombstones_from_open_through(), None);
+    }
+
+    /// A table reopened over durable tombstones tracks them as tombstones from
+    /// open, up to the highest delete sequence it loaded.
+    #[tokio::test]
+    async fn a_reopened_table_tracks_its_tombstones_from_open() {
+        let ctx = SessionContext::new();
+        let runtime_env = ctx.runtime_env();
+        let config = VortexConfig {
+            inline_max_rows: 0,
+            deletion_mode: crate::metadata::DeletionMode::Key,
+            compaction_background_interval_ms: 0,
+            ..VortexConfig::default()
+        };
+        let (provider, catalog, _tmp) = create_cdc_upsert_table_with_vortex_config(
+            "yield_reopen_tombstones",
+            Arc::clone(&runtime_env),
+            config,
+        )
+        .await;
+        assert_eq!(provider.tombstones_from_open_through(), None);
+        let schema = Arc::clone(&provider.table_metadata.schema);
+        insert_batch(
+            &provider,
+            id_value_batch(Arc::clone(&schema), &[1, 2], &[10, 20]),
+        )
+        .await;
+        insert_batch(&provider, id_value_batch(schema, &[1], &[11])).await;
+        let held = provider.pk_deletion_snapshot().max_sequence_number();
+        assert!(held.is_some(), "precondition: the upsert left a tombstone");
+        drop(provider);
+
+        let reopened = CayenneTableProviderBuilder::new(catalog, runtime_env)
+            .open("yield_reopen_tombstones")
+            .await
+            .expect("reopen");
+        assert_eq!(scan_sorted_ids(&reopened).await, vec![1, 2]);
+        assert_eq!(reopened.tombstones_from_open_through(), held);
+    }
+
+    /// Sibling partitions share one context but each has its own deletion index,
+    /// so the rows one table's subset merge removed count toward that table's
+    /// next bake, not toward a sibling's bake that runs in between.
+    #[tokio::test]
+    async fn a_sibling_bake_does_not_count_the_rows_another_tables_merge_removed() {
+        let ctx = SessionContext::new();
+        let config = VortexConfig {
+            inline_max_rows: 0,
+            deletion_mode: crate::metadata::DeletionMode::Key,
+            // Arm the protected tier for the explicit subset merge below.
+            compaction_trigger_protected_snapshots: 2,
+            compaction_background_interval_ms: 3_600_000,
+            ..VortexConfig::default()
+        };
+        let (merged, _merged_tmp, _merged_ids) = build_seq_prefix_fixture_with_config(
+            "sibling_yield_merged",
+            ctx.runtime_env(),
+            &[10, 20, 30, 40, 50],
+            config.clone(),
+        )
+        .await;
+        let (sibling, _sibling_tmp, _sibling_ids) = build_seq_prefix_fixture_on_context(
+            "sibling_yield_futile",
+            ctx.runtime_env(),
+            &[10, 20, 30, 40, 50],
+            config,
+            Some(Arc::clone(&merged.context)),
+        )
+        .await;
+        let configured = merged.context.bake_deletion_index_trigger();
+
+        install_int64_deletes(&merged, &[(0, 15)]);
+        assert!(
+            merged
+                .compact_protected_snapshots_subset(2)
+                .await
+                .expect("subset merge should not error"),
+            "the two oldest snapshots must merge"
+        );
+
+        // The sibling's tombstones hide none of its rows.
+        install_int64_deletes(&sibling, &[(1_000, 15), (1_001, 15), (1_002, 15)]);
+        assert!(
+            sibling
+                .bake_seq_prefix_protected_snapshots()
+                .await
+                .expect("bake should not error"),
+            "the sibling's older prefix must bake"
+        );
+        assert_eq!(
+            sibling.context.effective_bake_deletion_index_trigger(),
+            configured * usize::try_from(super::super::deletion_yield::MAX_BACKOFF).expect("small"),
+            "a bake whose tombstones hid no row backs off fully"
+        );
+
+        assert!(
+            merged
+                .bake_seq_prefix_protected_snapshots()
+                .await
+                .expect("bake should not error"),
+            "the merged prefix must bake"
+        );
+        assert_eq!(
+            collect_id_value_pairs(&ctx, &merged, "sibling_yield_merged").await,
+            vec![(1, 10), (2, 20), (3, 30), (4, 40)],
+        );
+        assert_eq!(
+            merged.context.effective_bake_deletion_index_trigger(),
+            configured,
+            "the merge's removed row counts toward its own table's bake"
+        );
+    }
+
+    /// Opening a sibling partition on a table's context leaves that table's
+    /// tombstones from open tracked: each table loaded its own deletion index.
+    #[tokio::test]
+    async fn an_empty_sibling_opened_on_the_context_keeps_a_tables_tombstones_from_open() {
+        let ctx = SessionContext::new();
+        let runtime_env = ctx.runtime_env();
+        let config = VortexConfig {
+            inline_max_rows: 0,
+            deletion_mode: crate::metadata::DeletionMode::Key,
+            compaction_background_interval_ms: 0,
+            ..VortexConfig::default()
+        };
+        let (provider, catalog, _tmp) = create_cdc_upsert_table_with_vortex_config(
+            "yield_open_sibling",
+            Arc::clone(&runtime_env),
+            config.clone(),
+        )
+        .await;
+        let schema = Arc::clone(&provider.table_metadata.schema);
+        insert_batch(
+            &provider,
+            id_value_batch(Arc::clone(&schema), &[1, 2], &[10, 20]),
+        )
+        .await;
+        insert_batch(&provider, id_value_batch(Arc::clone(&schema), &[1], &[11])).await;
+        let held = provider.pk_deletion_snapshot().max_sequence_number();
+        assert!(held.is_some(), "precondition: the upsert left a tombstone");
+        drop(provider);
+
+        let reopened = CayenneTableProviderBuilder::new(catalog, Arc::clone(&runtime_env))
+            .open("yield_open_sibling")
+            .await
+            .expect("reopen");
+        assert_eq!(reopened.tombstones_from_open_through(), held);
+
+        let (sibling, _sibling_catalog, _sibling_tmp) = create_cdc_table_with_schema_on_context(
+            "yield_open_sibling_empty",
+            runtime_env,
+            schema,
+            vec!["id".to_string()],
+            config,
+            OnConflict::Upsert(
+                datafusion_table_providers::util::column_reference::ColumnReference::new(vec![
+                    "id".to_string(),
+                ]),
+            ),
+            Some(Arc::clone(&reopened.context)),
+        )
+        .await;
+        assert_eq!(sibling.tombstones_from_open_through(), None);
+        assert_eq!(
+            reopened.tombstones_from_open_through(),
+            held,
+            "an empty sibling's open must not clear this table's tombstones from open"
+        );
+    }
+
+    /// A subset merge whose output an overwrite discarded removed no row from the
+    /// table, so it carries none to the next reclaim.
+    #[tokio::test]
+    async fn a_subset_merge_discarded_by_an_overwrite_carries_no_rows() {
+        let ctx = SessionContext::new();
+        let (provider, _tmp, _ids) = build_seq_prefix_fixture_with_config(
+            "subset_discarded_yield",
+            ctx.runtime_env(),
+            &[10, 20, 30, 40, 50],
+            VortexConfig {
+                inline_max_rows: 0,
+                deletion_mode: crate::metadata::DeletionMode::Key,
+                // Arm the protected tier for the explicit subset merge below.
+                compaction_trigger_protected_snapshots: 2,
+                compaction_background_interval_ms: 3_600_000,
+                ..VortexConfig::default()
+            },
+        )
+        .await;
+        // The merge's inputs hold the row this tombstone hides.
+        install_int64_deletes(&provider, &[(0, 15)]);
+
+        // An overwrite publishes between the merge's catalog commit and its
+        // in-memory publish, as in
+        // `subset_compaction_discards_output_when_snapshot_replaced_mid_pass`.
+        let overwrite_snapshot_id = uuid::Uuid::now_v7().to_string();
+        std::fs::create_dir_all(provider.snapshot_dir_path_for(&overwrite_snapshot_id))
+            .expect("create empty overwrite snapshot dir");
+        let hook_fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        {
+            let provider_in_hook = provider.clone_for_write();
+            let overwrite_id = overwrite_snapshot_id.clone();
+            let fired = Arc::clone(&hook_fired);
+            *provider.test_pre_publish_hook.lock() = Some(Box::new(move || {
+                Box::pin(async move {
+                    provider_in_hook
+                        .publish_overwrite_snapshot(&overwrite_id, None, &HashMap::new())
+                        .await
+                        .expect("mid-pass overwrite publish");
+                    fired.store(true, Ordering::SeqCst);
+                })
+            }));
+        }
+
+        let merged = provider
+            .compact_protected_snapshots_subset(2)
+            .await
+            .expect("subset pass must not error when the guard fires");
+        assert!(
+            hook_fired.load(Ordering::SeqCst),
+            "the pass must reach the post-commit window"
+        );
+        assert!(!merged, "the overwrite discards the merge");
+        assert_eq!(
+            provider.rows_removed_before_reclaim(),
+            0,
+            "a discarded merge removed no row a reclaim could count"
+        );
+    }
+
+    /// A bake drops tombstones from the in-memory index while their deletion
+    /// vectors stay in the catalog, so a reload of the index brings them back.
+    /// The rows they hid were already removed, so the table tracks them as it
+    /// tracks the tombstones it opened with, and the reclaim that takes them out
+    /// again records no yield.
+    #[tokio::test]
+    async fn a_reload_tracks_the_pruned_tombstones_it_brings_back() {
+        let ctx = SessionContext::new();
+        let (provider, _catalog, _tmp) = create_cdc_upsert_table_with_vortex_config(
+            "yield_reload_tombstones",
+            ctx.runtime_env(),
+            VortexConfig {
+                inline_max_rows: 0,
+                deletion_mode: crate::metadata::DeletionMode::Key,
+                compaction_background_interval_ms: 0,
+                ..VortexConfig::default()
+            },
+        )
+        .await;
+        let schema = Arc::clone(&provider.table_metadata.schema);
+        insert_batch(
+            &provider,
+            id_value_batch(Arc::clone(&schema), &[1, 2], &[10, 20]),
+        )
+        .await;
+        insert_batch(&provider, id_value_batch(schema, &[1], &[11])).await;
+        // Settle the maintenance the writes scheduled, so nothing races the reload.
+        drain_post_write_maintenance(&provider).await;
+        let held = provider.pk_deletion_snapshot().max_sequence_number();
+        assert!(held.is_some(), "precondition: the upsert left a tombstone");
+        assert_eq!(
+            provider.tombstones_from_open_through(),
+            None,
+            "opened empty"
+        );
+
+        provider.prune_deletion_index_at_or_below(held.expect("checked above"));
+        assert_eq!(provider.pk_deletion_snapshot().delete_len(), 0);
+        provider
+            .refresh_deletion_cache()
+            .await
+            .expect("reload the deletion index");
+        assert_eq!(
+            provider.pk_deletion_snapshot().max_sequence_number(),
+            held,
+            "precondition: the reload brought the pruned tombstone back"
+        );
+        assert_eq!(provider.tombstones_from_open_through(), held);
+    }
+
+    /// Tombstones loaded at open can leave the index without a prune: an
+    /// overwrite clears them. The table stops tracking them once its index holds
+    /// none, so its next reclaim measures again.
+    #[tokio::test]
+    async fn a_table_stops_tracking_tombstones_from_open_its_index_no_longer_holds() {
+        let ctx = SessionContext::new();
+        let runtime_env = ctx.runtime_env();
+        let (provider, catalog, _tmp) = create_cdc_upsert_table_with_vortex_config(
+            "yield_forget_tombstones",
+            Arc::clone(&runtime_env),
+            VortexConfig {
+                inline_max_rows: 0,
+                deletion_mode: crate::metadata::DeletionMode::Key,
+                compaction_background_interval_ms: 0,
+                ..VortexConfig::default()
+            },
+        )
+        .await;
+        let schema = Arc::clone(&provider.table_metadata.schema);
+        insert_batch(
+            &provider,
+            id_value_batch(Arc::clone(&schema), &[1, 2], &[10, 20]),
+        )
+        .await;
+        insert_batch(&provider, id_value_batch(schema, &[1], &[11])).await;
+        drain_post_write_maintenance(&provider).await;
+        let held = provider.pk_deletion_snapshot().max_sequence_number();
+        assert!(held.is_some(), "precondition: the upsert left a tombstone");
+        drop(provider);
+
+        let reopened = CayenneTableProviderBuilder::new(catalog, runtime_env)
+            .open("yield_forget_tombstones")
+            .await
+            .expect("reopen");
+        assert_eq!(reopened.tombstones_from_open_through(), held);
+        assert!(reopened.holds_tombstones_from_open());
+
+        let overwrite_snapshot_id = uuid::Uuid::now_v7().to_string();
+        std::fs::create_dir_all(reopened.snapshot_dir_path_for(&overwrite_snapshot_id))
+            .expect("create empty overwrite snapshot dir");
+        reopened
+            .publish_overwrite_snapshot(&overwrite_snapshot_id, None, &HashMap::new())
+            .await
+            .expect("publish the overwrite");
+        assert_eq!(
+            reopened.pk_deletion_snapshot().delete_len(),
+            0,
+            "precondition: the overwrite cleared the index"
+        );
+        assert!(!reopened.holds_tombstones_from_open());
+        assert_eq!(reopened.tombstones_from_open_through(), None);
     }
 
     /// A reclaim on an `auto` table still on position deletes, whose tombstones
@@ -74246,6 +74798,29 @@ mod tests {
         vortex_config: VortexConfig,
         on_conflict: OnConflict,
     ) -> (CayenneTableProvider, Arc<dyn MetadataCatalog>, TempDir) {
+        create_cdc_table_with_schema_on_context(
+            table_name,
+            runtime_env,
+            schema,
+            primary_key,
+            vortex_config,
+            on_conflict,
+            None,
+        )
+        .await
+    }
+
+    /// Like [`create_cdc_table_with_schema`], opened on `context` when one is
+    /// given.
+    async fn create_cdc_table_with_schema_on_context(
+        table_name: &str,
+        runtime_env: Arc<RuntimeEnv>,
+        schema: SchemaRef,
+        primary_key: Vec<String>,
+        vortex_config: VortexConfig,
+        on_conflict: OnConflict,
+        context: Option<Arc<CayenneContext>>,
+    ) -> (CayenneTableProvider, Arc<dyn MetadataCatalog>, TempDir) {
         let temp_dir = tempfile::tempdir().expect("temp dir");
         let metadata_dir = format!("{}/metadata", temp_dir.path().to_str().expect("str path"));
         let data_dir = format!("{}/data", temp_dir.path().to_str().expect("str path"));
@@ -74266,10 +74841,11 @@ mod tests {
             vortex_config,
         };
 
-        let provider = CayenneTableProviderBuilder::new(Arc::clone(&catalog), runtime_env)
-            .create(options)
-            .await
-            .expect("table created");
+        let mut builder = CayenneTableProviderBuilder::new(Arc::clone(&catalog), runtime_env);
+        if let Some(context) = context {
+            builder = builder.with_context(context);
+        }
+        let provider = builder.create(options).await.expect("table created");
         (provider, catalog, temp_dir)
     }
 
