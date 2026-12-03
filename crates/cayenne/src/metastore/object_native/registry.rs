@@ -209,6 +209,10 @@ impl Routes {
     }
 }
 
+/// A log's tables as [`Routes::refresh`] takes them: each table's id, its
+/// name, and the names its partitions' child tables may take.
+type TableRoutes = Vec<(String, String, Vec<String>)>;
+
 /// Routes a partition log's tables to it each time its state changes
 /// ([`super::slot::StateSlot::routes`]). A partition log is opened, as a
 /// replica, as soon as its head exists, and the instance that creates the
@@ -221,7 +225,7 @@ pub(super) struct RouteHook {
     domain: std::sync::Weak<Domain>,
     /// What this hook last routed, so a state that changed only rows routes
     /// nothing.
-    routed: parking_lot::Mutex<Option<Vec<(String, String, Vec<String>)>>>,
+    last: parking_lot::Mutex<Option<TableRoutes>>,
 }
 
 impl RouteHook {
@@ -229,7 +233,7 @@ impl RouteHook {
         Self {
             routes: Arc::downgrade(routes),
             domain: Arc::downgrade(domain),
-            routed: parking_lot::Mutex::new(None),
+            last: parking_lot::Mutex::new(None),
         }
     }
 
@@ -239,15 +243,15 @@ impl RouteHook {
         self.route_tables(inner.table_routes());
     }
 
-    fn route_tables(&self, tables: Vec<(String, String, Vec<String>)>) {
-        let mut routed = self.routed.lock();
-        if routed.as_ref() == Some(&tables) {
+    fn route_tables(&self, tables: TableRoutes) {
+        let mut last = self.last.lock();
+        if last.as_ref() == Some(&tables) {
             return;
         }
-        let (Some(routes), Some(domain)) = (self.routes.upgrade(), self.domain.upgrade()) else {
+        let (Some(shared), Some(domain)) = (self.routes.upgrade(), self.domain.upgrade()) else {
             return;
         };
-        let mut routes = routes.write();
+        let mut routes = shared.write();
         // A log no longer open here (its dataset dropped) is routed no more.
         if routes
             .partitions
@@ -255,7 +259,7 @@ impl RouteHook {
             .is_some_and(|open| Arc::ptr_eq(open, &domain))
         {
             routes.refresh(&domain, tables.clone());
-            *routed = Some(tables);
+            *last = Some(tables);
         }
     }
 }
