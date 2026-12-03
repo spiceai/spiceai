@@ -9,7 +9,12 @@
 # per store in that job, so each store's server, endpoint, bucket prefix and
 # artifacts stay inside this process and cannot leak into the next store's run.
 #
-# Usage: ci_store.sh disk|minio|rustfs|spiceio
+# Usage: ci_store.sh disk|minio|rustfs|spiceio|spiceio-purge
+#
+# `spiceio-purge` removes what a spiceio run left on the shared NAS when that run
+# was cut off (cancelled or timed out) before its own cleanup finished. The
+# workflow runs it in an `always()` step; it does nothing when no run left a
+# purge pending.
 #
 # Reads from the job: RUNNER_OS, RUNNER_TEMP, WAL_RUN (unique per run attempt),
 # WAL_BUCKET, the AWS_* client settings, REDIS_PORT on Linux, and the
@@ -17,7 +22,12 @@
 # PATH and target/debug/examples/wal_test_driver already built.
 set -euo pipefail
 
-store=${1:?usage: ci_store.sh disk|minio|rustfs|spiceio}
+store=${1:?usage: ci_store.sh disk|minio|rustfs|spiceio|spiceio-purge}
+purge_only=false
+if [ "$store" = spiceio-purge ]; then
+  store=spiceio
+  purge_only=true
+fi
 case "$store" in
   disk | minio | rustfs) ;;
   spiceio)
@@ -28,11 +38,16 @@ case "$store" in
     fi
     ;;
   *)
-    echo "::error::Unknown WAL store '$store'; expected disk, minio, rustfs or spiceio."
+    echo "::error::Unknown WAL store '$store'; expected disk, minio, rustfs, spiceio or spiceio-purge."
     exit 2
     ;;
 esac
 : "${RUNNER_OS:?}" "${RUNNER_TEMP:?}" "${WAL_RUN:?}" "${WAL_BUCKET:?}"
+
+# Only the spiceio server gets the SMB password: unexported, it never reaches
+# cargo, the build scripts it runs, the tests or the harness.
+smb_pass=${SPICEIO_SMB_PASS-}
+unset SPICEIO_SMB_PASS
 
 driver=target/debug/examples/wal_test_driver
 artifacts=wal-e2e-artifacts/$store
@@ -42,8 +57,15 @@ dir=$RUNNER_TEMP/wal-$store
 container=wal-$store-$WAL_RUN
 server_pid=''
 server_log=$dir/server.log
+if [ "$purge_only" = true ]; then
+  # A fresh log: the cut-off run's log still names the address it listened on.
+  server_log=$dir/purge-server.log
+fi
 started_container=false
 endpoint=''
+# Present from spiceio's start until its objects are purged, so a run cut off in
+# between leaves the purge to `spiceio-purge`.
+purge_pending=$dir/purge-pending
 mkdir -p "$dir"
 
 cleanup() {
@@ -51,8 +73,10 @@ cleanup() {
   set +e
   # The WAL keeps no garbage collector, and the share is shared. spiceio keeps
   # its per-key lock records by design; only the objects are removed.
-  if [ "$store" = spiceio ] && [ -n "$endpoint" ]; then
-    if ! AWS_ENDPOINT=$endpoint "$driver" --purge "s3://$WAL_BUCKET/$prefix"; then
+  if [ "$store" = spiceio ] && [ -n "$endpoint" ] && [ -e "$purge_pending" ]; then
+    if AWS_ENDPOINT=$endpoint "$driver" --purge "s3://$WAL_BUCKET/$prefix"; then
+      rm -f "$purge_pending"
+    else
       echo "::error::Could not remove this run's objects under s3://$WAL_BUCKET/$prefix from the spiceio share."
       [ "$status" -ne 0 ] || status=1
     fi
@@ -66,7 +90,7 @@ cleanup() {
   fi
   if [ "$store" != disk ]; then
     mkdir -p "$artifacts"
-    cp "$server_log" "$artifacts/server.log" 2> /dev/null
+    cp "$server_log" "$artifacts/$(basename "$server_log")" 2> /dev/null
     if [ "$status" -ne 0 ]; then
       echo "::group::Last 200 lines of the $store log"
       tail -n 200 "$server_log" 2> /dev/null || echo "No $store log was captured."
@@ -76,6 +100,9 @@ cleanup() {
   exit "$status"
 }
 trap cleanup EXIT
+# A cancelled or timed-out step is signalled first; exiting runs the cleanup.
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 server_running() {
   if [ -n "$server_pid" ]; then
@@ -146,7 +173,11 @@ install_on_host() {
       fi
       # The build's version line names the commit it was built from, so a cached
       # copy of another build is never used.
-      if [ -n "$built" ] && [ -x "$built" ] && "$built" --version 2> /dev/null | grep -q "commit-id=$commit"; then
+      local cached_version=''
+      if [ -n "$built" ] && [ -x "$built" ]; then
+        cached_version=$("$built" --version 2> /dev/null) || cached_version=''
+      fi
+      if [[ "$cached_version" == *"commit-id=$commit"* ]]; then
         cp "$built" "$dir/minio"
         echo "Using the MinIO build cached at $built."
       else
@@ -265,6 +296,7 @@ start_spiceio() {
     SPICEIO_WRITE_BACK=0 \
     SPICEIO_SPILL_DIR=off \
     SPICEIO_LOG_FILE=$server_log \
+    SPICEIO_SMB_PASS=$smb_pass \
     "$dir/install/bin/spiceio" > "$dir/spiceio.out" 2>&1 &
   server_pid=$!
   # spiceio binds first and answers 503 until the share is connected, then logs
@@ -295,7 +327,18 @@ case "$store" in
     create_bucket
     ;;
   spiceio)
+    if [ "$purge_only" = true ]; then
+      if [ ! -e "$purge_pending" ]; then
+        echo "No spiceio run left objects to purge."
+        exit 0
+      fi
+      echo "A spiceio run was cut off before it purged its objects; purging them now."
+      start_spiceio
+      # cleanup purges and clears the marker.
+      exit 0
+    fi
     start_spiceio
+    : > "$purge_pending"
     ;;
 esac
 

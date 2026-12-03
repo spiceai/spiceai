@@ -258,6 +258,18 @@ jobs:
           SPICEIO_SMB_PASS: ${{ secrets.SMB_PASSWORD }}
           SPICEIO_SMB_SHARE: ai_platform_dev
         run: bash test/object_store_occ/ci_store.sh spiceio
+      # The WAL keeps no garbage collector, and the share is shared. The spiceio
+      # step purges its own objects; this removes them when that step was
+      # cancelled or timed out first, and does nothing otherwise.
+      - name: Remove this run's objects from the spiceio share
+        if: ${{ always() && steps.driver.outcome == 'success' && contains(matrix.stores, 'spiceio') }}
+        timeout-minutes: 10
+        env:
+          SPICEIO_SMB_SERVER: 192.168.3.148
+          SPICEIO_SMB_USER: runner
+          SPICEIO_SMB_PASS: ${{ secrets.SMB_PASSWORD }}
+          SPICEIO_SMB_SHARE: ai_platform_dev
+        run: bash test/object_store_occ/ci_store.sh spiceio-purge
 
       # Pull request and merge-queue checks keep no artifacts. To keep a failed
       # history, dispatch this workflow on the branch.
