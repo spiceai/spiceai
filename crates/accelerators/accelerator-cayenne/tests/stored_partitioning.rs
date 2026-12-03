@@ -128,11 +128,17 @@ async fn table_configured(
             datafusion_table_providers::util::column_reference::ColumnReference::try_from(key)
                 .expect("valid column reference")
         }),
+        // Named as a Spicepod names them: a column by itself, an expression `expr{i}`.
         partition_by: partition_by
             .iter()
-            .map(|column| spicepod::partitioning::PartitionedBy {
-                name: (*column).to_string(),
-                expression: (*column).to_string(),
+            .enumerate()
+            .map(|(i, expression)| spicepod::partitioning::PartitionedBy {
+                name: if expression.chars().all(|c| c.is_alphanumeric() || c == '_') {
+                    (*expression).to_string()
+                } else {
+                    format!("expr{i}")
+                },
+                expression: (*expression).to_string(),
             })
             .collect(),
         params: [
@@ -692,4 +698,144 @@ async fn a_held_repartitioning_is_refused_until_the_source_can_be_read() {
         .expect("the stored data reopens under its own partitioning");
     ctx.register_table("t", table).expect("register");
     assert_eq!(ids(&ctx).await, [1, 2]);
+}
+
+/// The `partition_by` expressions `t`'s stored table records, read from its metastore
+/// row.
+async fn recorded_partition_by(dir: &Path) -> Option<Vec<String>> {
+    let db = dir.join("metadata").join("cayenne.db");
+    tokio::task::spawn_blocking(move || {
+        let connection = rusqlite::Connection::open(db).expect("open the metastore");
+        let json: String = connection
+            .query_row(
+                "SELECT vortex_config_json FROM cayenne_table WHERE table_name = 't'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("t's stored configuration");
+        let config: serde_json::Value = serde_json::from_str(&json).expect("JSON");
+        config.get("partition_by").map(|expressions| {
+            serde_json::from_value(expressions.clone()).expect("a list of expressions")
+        })
+    })
+    .await
+    .expect("read the metastore")
+}
+
+/// Removes the recorded `partition_by` expressions from `t`'s stored table, as a table
+/// written before they were recorded has none.
+async fn forget_partition_by(dir: &Path) {
+    let db = dir.join("metadata").join("cayenne.db");
+    tokio::task::spawn_blocking(move || {
+        let connection = rusqlite::Connection::open(db).expect("open the metastore");
+        let json: String = connection
+            .query_row(
+                "SELECT vortex_config_json FROM cayenne_table WHERE table_name = 't'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("t's stored configuration");
+        let mut config: serde_json::Value = serde_json::from_str(&json).expect("JSON");
+        config
+            .as_object_mut()
+            .expect("a JSON object")
+            .remove("partition_by")
+            .expect("the expressions are recorded on create");
+        connection
+            .execute(
+                "UPDATE cayenne_table SET vortex_config_json = ?1 WHERE table_name = 't'",
+                [config.to_string()],
+            )
+            .expect("update t's stored configuration");
+    })
+    .await
+    .expect("write the metastore");
+}
+
+/// A partition records only its label, so `id % 2` and `id % 3` are both
+/// `expr0` there. A table written before its expressions were recorded takes the
+/// dataset's on its first open that its partitions match, and from then on a different
+/// expression under the same label is refused, or rebuilt under `refresh_mode: full`,
+/// rather than pruning its partitions by an expression they were not written with.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_table_without_recorded_expressions_records_them_on_open() {
+    let dir = tempfile::tempdir().expect("dir");
+    store(dir.path(), &["id % 2"]).await;
+    forget_partition_by(dir.path()).await;
+    assert_eq!(recorded_partition_by(dir.path()).await, None);
+
+    let ctx = SessionContext::new();
+    let reopened = table(&ctx, dir.path(), &["id % 2"], RefreshMode::Append)
+        .await
+        .expect("a table with nothing recorded opens");
+    ctx.register_table("t", reopened).expect("register");
+    assert_eq!(ids(&ctx).await, [1, 2]);
+    assert_eq!(
+        recorded_partition_by(dir.path()).await,
+        Some(vec!["id%2".to_string()]),
+        "the open records the dataset's expressions"
+    );
+
+    let error = table(
+        &SessionContext::new(),
+        dir.path(),
+        &["id % 3"],
+        RefreshMode::Append,
+    )
+    .await
+    .expect_err("a changed expression under the same label must not open");
+    assert!(
+        error.contains(
+            "dataset t (cayenne): its acceleration data was written partitioned by [id%2], but the dataset now sets 'partition_by: [id % 3]'"
+        ),
+        "{error}"
+    );
+
+    let error = table(
+        &SessionContext::new(),
+        dir.path(),
+        &["id % 3"],
+        RefreshMode::Full,
+    )
+    .await
+    .expect_err("a changed expression under the same label must not open");
+    assert_eq!(
+        error,
+        "the existing acceleration of dataset 't' was built with settings it cannot adopt in place (`partition_by`: ['id%2'] -> ['id%3'])"
+    );
+}
+
+/// An open refused because the stored partitions carry other labels records nothing:
+/// recording the partitioning it was refused for would refuse the one the data was
+/// written with too, which the refusal tells the operator to restore.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_open_refused_for_its_partitioning_records_nothing() {
+    let dir = tempfile::tempdir().expect("dir");
+    store(dir.path(), &["w"]).await;
+    forget_partition_by(dir.path()).await;
+
+    let error = table(
+        &SessionContext::new(),
+        dir.path(),
+        &["v"],
+        RefreshMode::Append,
+    )
+    .await
+    .expect_err("data partitioned by w must not open partitioned by v");
+    assert!(
+        error.contains("its acceleration data was written partitioned by [w]"),
+        "{error}"
+    );
+    assert_eq!(recorded_partition_by(dir.path()).await, None);
+
+    let ctx = SessionContext::new();
+    let restored = table(&ctx, dir.path(), &["w"], RefreshMode::Append)
+        .await
+        .expect("restoring the stored partitioning opens the table");
+    ctx.register_table("t", restored).expect("register");
+    assert_eq!(ids(&ctx).await, [1, 2]);
+    assert_eq!(
+        recorded_partition_by(dir.path()).await,
+        Some(vec!["w".to_string()])
+    );
 }
