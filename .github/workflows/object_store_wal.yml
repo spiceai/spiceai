@@ -271,14 +271,29 @@ jobs:
                 "$dir/go.tar.gz" https://go.dev/dl/go1.24.8.darwin-arm64.tar.gz
               tar -xzf "$dir/go.tar.gz" -C "$dir"
               commit=9e49d5e7a648f00e26f2246f4dc28e6b07f8c84a
-              GOBIN="$dir" GOMODCACHE="$dir/go-mod" GOCACHE="$dir/go-build" GOFLAGS=-modcacherw \
-                GOTOOLCHAIN=local CGO_ENABLED=0 "$dir/go/bin/go" install -tags kqueue -trimpath -ldflags "-s -w \
-                -X github.com/minio/minio/cmd.Version=2025-10-15T17:29:55Z \
-                -X github.com/minio/minio/cmd.ReleaseTag=RELEASE.2025-10-15T17-29-55Z \
-                -X github.com/minio/minio/cmd.CommitID=$commit \
-                -X github.com/minio/minio/cmd.ShortCommitID=${commit:0:12} \
-                -X github.com/minio/minio/cmd.CopyrightYear=2025" \
-                "github.com/minio/minio@$commit"
+              # `go install` fetches MinIO's modules from proxy.golang.org and fails on a
+              # single connection reset there; it does not retry. An attempt keeps the
+              # modules the earlier ones fetched, and Go checks each module against the
+              # checksum database, so a retry fetches only what is missing.
+              attempts=3
+              for attempt in $(seq 1 "$attempts"); do
+                if GOBIN="$dir" GOMODCACHE="$dir/go-mod" GOCACHE="$dir/go-build" GOFLAGS=-modcacherw \
+                  GOTOOLCHAIN=local CGO_ENABLED=0 "$dir/go/bin/go" install -tags kqueue -trimpath -ldflags "-s -w \
+                  -X github.com/minio/minio/cmd.Version=2025-10-15T17:29:55Z \
+                  -X github.com/minio/minio/cmd.ReleaseTag=RELEASE.2025-10-15T17-29-55Z \
+                  -X github.com/minio/minio/cmd.CommitID=$commit \
+                  -X github.com/minio/minio/cmd.ShortCommitID=${commit:0:12} \
+                  -X github.com/minio/minio/cmd.CopyrightYear=2025" \
+                  "github.com/minio/minio@$commit"; then
+                  break
+                fi
+                if [ "$attempt" -eq "$attempts" ]; then
+                  echo "::error::Failed to build MinIO after $attempts attempts; see the go output above."
+                  exit 1
+                fi
+                echo "::warning::Building MinIO failed (attempt $attempt of $attempts); retrying in $((attempt * 10))s."
+                sleep $((attempt * 10))
+              done
               # The toolchain and the module and build caches take over 2 GB on a
               # shared Mac.
               rm -rf "$dir/go" "$dir/go.tar.gz" "$dir/go-mod" "$dir/go-build"
