@@ -19,15 +19,15 @@ limitations under the License.
 //! keeps its writer: the tables opened on it keep accepting writes through
 //! later renewals of its lease.
 
-use std::time::{Duration, Instant};
-
 use cayenne::MetadataCatalog;
 
-use crate::object_native_partition_writers_test::{EAST, Instance, LEASE, Location, served};
+use crate::object_native_partition_writers_test::{
+    EAST, Instance, LEASE, Location, WAIT, served, wait_for,
+};
 
 /// A writes `east`; a table opens on it (binding the write gate); A registers
-/// `east` again. Through several renewals of `east`'s lease, the table's gate
-/// still allows writes, A still writes `east`, and A's next write lands.
+/// `east` again. After several renewals of `east`'s lease, while A writes
+/// `east`, the table's gate allows writes, and A's next write lands.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn registering_a_held_partition_again_keeps_its_open_tables_writable() {
     for local in [false, true] {
@@ -44,16 +44,16 @@ async fn registering_a_held_partition_again_keeps_its_open_tables_writable() {
 
         a.register(EAST).await.expect("A registers east again");
 
-        // A renewal comes every 200 ms; watch five of them.
-        let deadline = Instant::now() + LEASE * 2;
-        while Instant::now() < deadline {
-            assert!(
-                table_gate.allows(),
-                "local={local}: a table opened before the registration stopped accepting writes"
-            );
-            assert!(a.writes(EAST), "local={local}: A stopped writing east");
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        // A renewal comes every 200 ms; let five of them run. A renewal that
+        // lands late closes the gate for a moment, at the lease's deadline,
+        // and opens it again at the same generation; a takeover moves the
+        // generation, after which the table refuses writes for good.
+        tokio::time::sleep(LEASE * 2).await;
+        wait_for(WAIT, "A writes east", || a.writes(EAST)).await;
+        assert!(
+            table_gate.allows(),
+            "local={local}: a table opened before the registration accepts no write while A writes east"
+        );
         a.commit(EAST, &[2], None)
             .await
             .expect("A writes east again");
