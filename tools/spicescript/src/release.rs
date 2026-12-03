@@ -510,6 +510,8 @@ async fn scratch_dir(name: &str) -> Result<PathBuf> {
 async fn scratch_dir_in(base: &Path, name: &str) -> Result<PathBuf> {
     let parent = base.to_path_buf();
     let root = tokio::task::spawn_blocking(move || {
+        #[cfg(unix)]
+        ensure_others_cannot_replace(&parent)?;
         let mut builder = tempfile::Builder::new();
         builder.prefix("spicescript-");
         // tempfile leaves the mode to the umask unless it is given one.
@@ -534,6 +536,42 @@ async fn scratch_dir_in(base: &Path, name: &str) -> Result<PathBuf> {
         .await
         .with_context(|| format!("Failed to create {}", dir.display()))?;
     Ok(dir)
+}
+
+/// Fails when another user could rename or replace a directory on the way to
+/// `base`, and with it the binary checked there before it runs: every
+/// directory from the root down must belong to this user or root, and one that
+/// everyone may write must be sticky, as `/tmp` is.
+#[cfg(unix)]
+fn ensure_others_cannot_replace(base: &Path) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let resolved = std::fs::canonicalize(base).with_context(|| {
+        format!(
+            "Failed to resolve the temporary directory {}",
+            base.display()
+        )
+    })?;
+    let me = nix::unistd::geteuid().as_raw();
+    for dir in resolved.ancestors() {
+        let meta = std::fs::metadata(dir)
+            .with_context(|| format!("Failed to read the temporary directory {}", dir.display()))?;
+        let owner_trusted = meta.uid() == me || meta.uid() == 0;
+        let open_to_all = meta.mode() & 0o002 != 0 && meta.mode() & 0o1000 == 0;
+        ensure!(
+            owner_trusted && !open_to_all,
+            "Failed to unpack a base release under {}: {} {}, so another user could replace \
+             the binary spicescript checks before it runs it. Set RUNNER_TEMP (or TMPDIR) to a \
+             directory only you can write.",
+            base.display(),
+            dir.display(),
+            if owner_trusted {
+                "is writable by every user and not sticky"
+            } else {
+                "belongs to another user"
+            }
+        );
+    }
+    Ok(())
 }
 
 async fn download(version: &str, asset: &str, archive: &Path) -> Result<()> {
@@ -697,6 +735,36 @@ mod tests {
             std::fs::read(planted.join("spiced")).expect("planted file"),
             b"planted"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_scratch_directory_is_refused_under_a_directory_everyone_may_rename_in() {
+        use std::os::unix::fs::PermissionsExt;
+        let outer = tempfile::tempdir().expect("outer dir");
+        let base = outer.path().join("shared");
+        std::fs::create_dir(&base).expect("base dir");
+        for (mode, allowed) in [(0o777, false), (0o1777, true), (0o755, true), (0o700, true)] {
+            std::fs::set_permissions(&base, std::fs::Permissions::from_mode(mode)).expect("chmod");
+            let made = scratch_dir_in(&base, "spiced-1.2.3").await;
+            match (allowed, made) {
+                (true, Ok(dir)) => assert!(dir.starts_with(&base), "{}", dir.display()),
+                (false, Err(e)) => {
+                    let message = e.to_string();
+                    assert!(
+                        message.contains("is writable by every user and not sticky")
+                            && message.contains(&base.display().to_string()),
+                        "{message}"
+                    );
+                }
+                (allowed, made) => panic!("mode {mode:o}: allowed {allowed}, got {made:?}"),
+            }
+        }
+        let leftovers = std::fs::read_dir(&base)
+            .expect("read base")
+            .filter_map(Result::ok)
+            .count();
+        assert_eq!(leftovers, 3, "only the allowed modes created a directory");
     }
 
     #[test]

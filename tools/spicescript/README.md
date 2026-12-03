@@ -495,7 +495,9 @@ is verified:
 
 A cached archive is verified again each time, and `spiced` is unpacked from it
 into a new directory of the run's own under `RUNNER_TEMP` (or the system temporary
-directory), with a random name that only this run creates, readable by its user alone. An older cache, `~/.cache/spicescript/spiced-<version>/`, is never
+directory), with a random name that only this run creates, readable by its user alone.
+It refuses a temporary directory on a path another user could rename in: one that
+belongs to another user, or that every user may write without the sticky bit. An older cache, `~/.cache/spicescript/spiced-<version>/`, is never
 used. The binary's `--version` is checked too. The output names the release
 behind each `from:`, and each run the release it starts on:
 
