@@ -68,6 +68,13 @@ pub enum ModifyError<E> {
     /// Another writer changed the object before each of `attempts` attempts.
     Contention { key: String, attempts: usize },
     /// Reading or writing the object failed.
+    ///
+    /// A failed write ([`Error::ConditionalWrite`]) may still have landed: when
+    /// the connection drops after the request went out, a write the store
+    /// applied looks the same as one it never received. Calling `modify` again
+    /// re-reads the object and runs `change` on whatever is there, so it is safe
+    /// only when `change` recognizes its own earlier result in the value it is
+    /// given. Otherwise the change can apply twice.
     State(Error),
 }
 
@@ -199,7 +206,8 @@ where
     ///
     /// Returns [`ModifyError::Rejected`] with the error `change` returned,
     /// [`ModifyError::Contention`] when every attempt lost to another writer, and
-    /// [`ModifyError::State`] when a read or write failed.
+    /// [`ModifyError::State`] when a read or write failed. A write that failed
+    /// may still have landed; see [`ModifyError::State`].
     pub async fn modify<R, E, F>(
         &self,
         key: &str,

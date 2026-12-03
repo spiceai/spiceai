@@ -76,6 +76,11 @@ pub enum ConditionalWriteError {
     },
 
     /// The write failed for another reason: network, permissions, and so on.
+    ///
+    /// The write may still have landed: when the connection drops after the
+    /// request went out, the store may have applied it, and the object store
+    /// client does not retry a conditional write. Re-read the object to learn
+    /// the outcome before writing again.
     #[snafu(display("Failed to write '{path}': {source}"))]
     Store {
         path: String,
@@ -100,7 +105,8 @@ impl ConditionalWriteError {
 ///
 /// # Errors
 ///
-/// Returns [`ConditionalWriteError`] when the write did not land.
+/// Returns [`ConditionalWriteError`] when the write did not land, or when its
+/// outcome is unknown ([`ConditionalWriteError::Store`]).
 pub async fn conditional_put(
     store: &dyn ObjectStore,
     path: &Path,

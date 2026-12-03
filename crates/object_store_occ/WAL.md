@@ -219,8 +219,11 @@ every object under an `s3://` prefix; it refuses a bare bucket.
 changes to this crate, its harness, the workflow, the workspace manifest and
 lockfile, or the toolchain, in pull requests and in the merge queue. A pull
 request from a fork or from Dependabot runs no leg, since its code would run on
-those persistent runners before review; the merge queue runs them. Every leg
-runs in parallel, each with the mandatory SlateDB oracle:
+those persistent runners before review; the merge queue runs them. Each OS runs
+as one job on one runner, so a run waits for two runners rather than one per
+store. The job builds once, runs the in-process suites, then runs
+`test/object_store_occ/ci_store.sh` for each store in turn, each with the
+mandatory SlateDB oracle. A store that fails does not stop the stores after it:
 
 | Store | Linux | macOS |
 | --- | --- | --- |
@@ -229,17 +232,16 @@ runs in parallel, each with the mandatory SlateDB oracle:
 | RustFS 1.0.1 | `rustfs/rustfs` container | release binary |
 | spiceio | not available | built from spiceai/spiceio@35977eac |
 
-The local-directory legs also run the in-process suites above, and the
-object-store legs run `s3_integration`. Linux legs add Redis 7.4.11 in a
+Each object store also runs `s3_integration`. The Linux job adds Redis 7.4.11 in a
 health-checked service container; GitHub service containers are unavailable on
 macOS. spiceio fronts the CI NAS's SMB share through macOS CommonCrypto, so it
-has no Linux leg. It refuses conditional writes outside `SPICEIO_STRICT_PREFIXES`,
-so the leg sets one over its namespace, turns off write-back and the disk spill,
+is not tested on Linux. It refuses conditional writes outside `SPICEIO_STRICT_PREFIXES`,
+so the script sets one over its namespace, turns off write-back and the disk spill,
 and purges its objects at the end. spiceio keeps a permanent lock record for each
 key ever written under a strict prefix, so each run leaves about a thousand
-records in the share's `.spiceio-locks/`, which nothing may remove. The spiceio
-leg therefore runs only for changes to this crate, its harness or the workflow,
-and when the workflow is dispatched by hand. Dependency-only changes run the
-other legs. The spiceio leg needs the `SMB_PASSWORD` secret and does not run
-without it. Both oracles are test dependencies. This qualifies the
+records in the share's `.spiceio-locks/`, which nothing may remove. spiceio is
+therefore tested only for changes to this crate, its harness or the workflow,
+and when the workflow is dispatched by hand. Dependency-only changes test the
+other stores. spiceio needs the `SMB_PASSWORD` secret and is not tested without
+it. Both oracles are test dependencies. This qualifies the
 library path; it is not a Cayenne/runtime integration test.
