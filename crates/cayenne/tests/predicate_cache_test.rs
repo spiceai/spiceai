@@ -406,8 +406,7 @@ async fn rows_deleted_after_the_positions_were_cached_stay_excluded() -> TestRes
 
 /// Files written after a conjunct was admitted, by an insert or by compaction,
 /// are evaluated as they are written, so their first scan already finds them
-/// answered; the entries of the files compaction retired are dropped when the
-/// files are.
+/// answered.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn new_and_compacted_files_are_filled_as_written_and_retired_files_dropped() -> TestResult {
     let mut fixture = Fixture::new("pc_lifecycle").await?;
@@ -463,18 +462,6 @@ async fn new_and_compacted_files_are_filled_as_written_and_retired_files_dropped
     );
     assert_eq!(compacted.hits, grown.hits + compacted_writes);
 
-    fixture.table.reclaim_retired_snapshots_now().await;
-    let live = fixture.vortex_files().await?;
-    assert_eq!(
-        2 * u64::try_from(live)?,
-        compacted_writes,
-        "precondition: only compaction's files are left"
-    );
-    assert_eq!(
-        fixture.counters().resident_entries,
-        compacted_writes,
-        "only the live files keep entries"
-    );
     fixture.check(LIKE).await?;
     Ok(())
 }

@@ -1230,6 +1230,35 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn retiring_a_path_drops_the_entries_of_that_file_name() {
+        let cache = PredicateCache::default();
+        let conjunct = Arc::new(ConjunctKey {
+            conjunct: physical(&col("body").like(lit("%a%"))),
+            columns: Vec::new(),
+        });
+        {
+            let mut store = cache.store.lock();
+            for name in ["a.vortex", "b.vortex"] {
+                assert!(store.insert(entry(cache.id, name, &conjunct), positions(0..4)));
+            }
+            // Another table's file of the same name is not this table's to drop.
+            assert!(store.insert(entry(cache.id + 1_000_000, "a.vortex", &conjunct), positions(0..4)));
+        }
+        // A write staged the file; the snapshot directory holds it under the same name.
+        cache.retire([&Path::from("table/snapshot/a.vortex")]);
+        let names: Vec<String> = cache.entries().into_iter().map(|entry| entry.0).collect();
+        assert_eq!(names, vec!["b.vortex".to_string()]);
+        let mut store = cache.store.lock();
+        assert!(
+            store
+                .entries
+                .keys()
+                .any(|key| key.cache == cache.id + 1_000_000)
+        );
+        store.retain(|key| key.cache != cache.id + 1_000_000);
+    }
+
+    #[test]
     fn a_conjunct_is_admitted_on_its_second_scan() {
         let cache = PredicateCache::default();
         let schema = Arc::new(schema());
