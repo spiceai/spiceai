@@ -1,0 +1,95 @@
+name: snapshots-cdc-changes
+description: >
+  A snapshot of a Cayenne `refresh_mode: changes` dataset holds the changes the
+  writer already serves, including those still in the in-memory tier
+  (`cdc_durability: memory`, the default) or in a staged file write
+  (`cdc_durability: file`). The background checkpoint is held off, so the only
+  thing that can put the source changes into the snapshot is the snapshot
+  itself. With `on_change`, a snapshot created after the change must carry it:
+  a reader on empty storage, with the source down, serves the writer's rows.
+
+sources:
+  src: { kind: postgres }
+
+matrix:
+  durability: [memory, file]
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: snapshots-cdc-changes
+  snapshots:
+    enabled: true
+    location: file://${instance.dir}/snapshots/
+  datasets:
+    - from: postgres:public.t
+      name: t
+      params: ${sources.src.params}
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: changes
+        primary_key: id
+        snapshots: create_only
+        snapshots_trigger: time_interval
+        snapshots_trigger_threshold: 2s
+        snapshots_creation_policy: on_change
+        params:
+          cayenne_file_path: '${instance.dir}/data-1'
+          cayenne_metadata_dir: '${instance.dir}/meta-1'
+          cayenne_cdc_durability: '${matrix.durability}'
+          cayenne_cdc_mem_tier_checkpoint_interval_ms: '600000'
+          cayenne_cdc_mem_tier_max_age_ms: '600000'
+          cayenne_cdc_mem_tier_seal_age_ms: '600000'
+
+defaults:
+  expect: { oracle: src }
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE t (id int PRIMARY KEY, v text NOT NULL);
+        INSERT INTO t SELECT g, 'v' || g FROM generate_series(1, 200) AS g;
+  - start: {}
+  - query: SELECT id, v FROM t
+    eventually: 60s
+  # The snapshot of the initial load; `on_change` writes no more while nothing changes.
+  - assert-log:
+      count: { 'Snapshot created dataset=t\b': 1 }
+    eventually: 30s
+  - assert-log:
+      count: { 'Snapshot created dataset=t\b': 1 }
+    consistently: 5s
+
+  # Inserts, updates and deletes the writer serves once applied.
+  - source-exec:
+      src: |
+        INSERT INTO t SELECT g, 'new' || g FROM generate_series(201, 260) AS g;
+        UPDATE t SET v = 'changed' WHERE id <= 20;
+        DELETE FROM t WHERE id > 100 AND id <= 120;
+  - query: SELECT id, v FROM t
+    eventually: 60s
+    id: written
+  # A snapshot written after the change.
+  - assert-log:
+      count: { 'Snapshot created dataset=t\b': '>=2' }
+    eventually: 30s
+
+  # Empty local storage, source down: the reader serves what the writer served.
+  - stop: {}
+  - stop-source: src
+  - start:
+      ready: false
+      patch:
+        datasets:
+          t:
+            acceleration:
+              refresh_mode: snapshot
+              snapshots: bootstrap_only
+              params:
+                cayenne_file_path: '${instance.dir}/data-2'
+                cayenne_metadata_dir: '${instance.dir}/meta-2'
+  - query: SELECT id, v FROM t
+    expect: { same-as: written }
+    eventually: 60s
