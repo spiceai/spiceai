@@ -17,6 +17,13 @@ sources:
   src: { kind: postgres }
   # The state location of object-native-s3.
   lake: { kind: rustfs }
+  # A source that declares its primary key, for the refusal step.
+  ddb:
+    kind: docker
+    image: docker.io/localstack/localstack:4.9
+    ports: [4566]
+    env: { SERVICES: dynamodb, AWS_DEFAULT_REGION: us-east-1 }
+    ready: awslocal dynamodb list-tables
 
 matrix:
   refresh: [append, changes]
@@ -158,11 +165,26 @@ steps:
   # process, nor keep the scheduler from assigning the other dataset's
   # partitions. `append_refused_bucket` has a statically known partition set,
   # which the scheduler must not assign: no executor could load it, and
-  # executors could not start.
+  # executors could not start. `append_refused_source_key` has no
+  # `primary_key`, so it upserts on the key its DynamoDB source declares
+  # (`id`), which leaves out its partition column; `append_source_keyed`
+  # partitions the same source by an expression of that key and loads.
   - source-exec:
       src: |
         CREATE TABLE append_refusal_source (id bigint PRIMARY KEY, region text NOT NULL, ts timestamptz NOT NULL);
         INSERT INTO append_refusal_source VALUES (1, 'east', '2031-01-01 00:00Z'), (2, 'west', '2031-01-01 00:01Z');
+    when: { refresh: append }
+  - source-exec:
+      ddb: |
+        python3 - <<'PY'
+        import boto3
+        d = boto3.resource('dynamodb', endpoint_url='http://localhost:4566', region_name='us-east-1', aws_access_key_id='test', aws_secret_access_key='test')
+        t = d.create_table(TableName='append_refusal_${sources.ddb.namespace}', KeySchema=[{'AttributeName': 'id', 'KeyType': 'HASH'}],
+            AttributeDefinitions=[{'AttributeName': 'id', 'AttributeType': 'N'}], BillingMode='PAY_PER_REQUEST')
+        t.wait_until_exists()
+        t.put_item(Item={'id': 1, 'region': 'east', 'ts': 1924992000})
+        t.put_item(Item={'id': 2, 'region': 'west', 'ts': 1924992060})
+        PY
     when: { refresh: append }
   - stop: {}
     when: { refresh: append }
@@ -191,6 +213,33 @@ steps:
                 refresh_mode: append
                 primary_key: id
                 partition_by: [{ bucket: 'bucket(2, region)' }]
+            - from: dynamodb:append_refusal_${sources.ddb.namespace}
+              name: append_refused_source_key
+              params: &ddb_params
+                dynamodb_aws_region: us-east-1
+                dynamodb_aws_auth: key
+                dynamodb_aws_access_key_id: test
+                dynamodb_aws_secret_access_key: test
+                endpoint_url: http://127.0.0.1:${sources.ddb.port.4566}
+              time_column: ts
+              time_format: unix_seconds
+              acceleration:
+                enabled: true
+                engine: cayenne
+                mode: file
+                refresh_mode: append
+                partition_by: [region]
+            - from: dynamodb:append_refusal_${sources.ddb.namespace}
+              name: append_source_keyed
+              params: *ddb_params
+              time_column: ts
+              time_format: unix_seconds
+              acceleration:
+                enabled: true
+                engine: cayenne
+                mode: file
+                refresh_mode: append
+                partition_by: [{ bucket: 'bucket(2, id)' }]
             - from: postgres:public.append_refusal_source
               name: append_keyed
               params: ${sources.src.params}
@@ -216,10 +265,17 @@ steps:
       message-contains: "Failed to load dataset 'append_refused_bucket' (cayenne): partition column 'region' is not part of `primary_key` (id)"
     eventually: 60s
     when: { refresh: append }
+  - assert-status:
+      dataset: append_refused_source_key
+      status: Error
+      message-contains: "Failed to load dataset 'append_refused_source_key' (cayenne): partition column 'region' is not part of `primary_key` (id)"
+    eventually: 60s
+    when: { refresh: append }
   - assert-log:
       contains:
         - 'Failed to load dataset ''append_refused'' \(cayenne\): partition column ''region'' is not part of `primary_key`'
         - 'Failed to load dataset ''append_refused_bucket'' \(cayenne\): partition column ''region'' is not part of `primary_key`'
+        - 'Failed to load dataset ''append_refused_source_key'' \(cayenne\): partition column ''region'' is not part of `primary_key`'
       executors: true
     eventually: 60s
     when: { refresh: append }
@@ -227,6 +283,13 @@ steps:
     eventually: 90s
     when: { refresh: append }
   - query: SELECT id, region FROM append_keyed ORDER BY id
+    expect: { rows: [['1', east], ['2', west]] }
+    eventually: 90s
+    when: { refresh: append }
+  - assert-status: { dataset: append_source_keyed, status: Ready }
+    eventually: 90s
+    when: { refresh: append }
+  - query: SELECT id, region FROM append_source_keyed ORDER BY id
     expect: { rows: [['1', east], ['2', west]] }
     eventually: 90s
     when: { refresh: append }
