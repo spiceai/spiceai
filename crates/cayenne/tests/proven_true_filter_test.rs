@@ -211,7 +211,6 @@ fn cases() -> Vec<Case> {
         case("only_the_null_file", &format!("ts >= {}", ts_lit(3 * r))),
         case("eq", "k = 2"),
         case("in", "k IN (0, 1, 7)"),
-        case("not_in", "k NOT IN (5, 6)"),
         case(
             "and_inside_or",
             &format!("(k = 0 AND ts >= {}) OR sev = 'ERROR'", ts_lit(0)),
@@ -244,12 +243,19 @@ fn cases() -> Vec<Case> {
             (format!("ts >= {}", ts_lit(0)), true),
         ],
     };
+    // `DataFusion` rewrites a short `NOT IN` list as one inequality per value,
+    // and the scan receives each as a conjunct of its own.
+    let not_in = Case {
+        name: "not_in",
+        predicate: "k NOT IN (5, 6)".to_string(),
+        conjuncts: vec![("k <> 5".to_string(), true), ("k <> 6".to_string(), true)],
+    };
     let like = Case {
         name: "like_is_not_covered",
         predicate: "s LIKE 'b%'".to_string(),
         conjuncts: vec![("s LIKE 'b%'".to_string(), false)],
     };
-    cases.extend([between, residual, like]);
+    cases.extend([between, residual, not_in, like]);
     cases
 }
 
