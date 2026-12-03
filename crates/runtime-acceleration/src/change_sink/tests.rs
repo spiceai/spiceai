@@ -768,8 +768,9 @@ async fn callback_survives_cancelled_close_waiter() {
 /// no coalescing age, and every write is published.
 #[tokio::test]
 async fn writes_arriving_while_a_publication_is_in_flight_join_one_burst() {
-    // Room for the two writes queued behind the held publication.
-    let (backend, sink, _) = gated_sink_coalescing(true, 4);
+    // One queue slot: the third write can only be admitted once the owner has
+    // taken the second off the queue.
+    let (backend, sink, _) = gated_sink_coalescing(true, 1);
     let schema = scope_schema();
     let ingress = scoped_lane(Duration::ZERO);
     let submit = |scope, id| {
@@ -788,13 +789,14 @@ async fn writes_arriving_while_a_publication_is_in_flight_join_one_burst() {
         .await
         .expect("the first finalizer must start");
     let second = submit(("B", "west"), 2).await;
-    // Let the owner take the second write and run out of queued input before
-    // the third arrives, so only waiting on the publication can join them.
-    for _ in 0..16 {
-        tokio::task::yield_now().await;
-    }
-    let third = submit(("C", "west"), 3).await;
-    // Both are queued behind the held publication; none has been applied.
+    // Admitted only after the owner dequeued the second write, which then had
+    // no queued input left: only waiting on the publication can join them. The
+    // test runtime is single-threaded, so the owner cannot also see the third
+    // write in the same drain.
+    let third = tokio::time::timeout(WAIT, submit(("C", "west"), 3))
+        .await
+        .expect("the owner must dequeue the second write while the first publishes");
+    // Neither has been applied behind the held publication.
     assert_eq!(*backend.applied_rows.lock(), vec![1]);
     // Enough for a commit per write, so a sink that does not coalesce still
     // finishes and fails on the burst sizes below.
