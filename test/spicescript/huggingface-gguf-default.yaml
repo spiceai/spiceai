@@ -6,7 +6,9 @@ description: >
   unsloth's Qwen3-0.6B repository, at a pinned revision, offers 26
   quantizations from the 0.2 GB `UD-IQ1_S` to the 1.2 GB `BF16`. The log
   names the quantization it loads, with its size, and how to load another,
-  and the model answers from it.
+  and the model answers from it. Qwen3 reasons by default: a request with no
+  `reasoning_effort` keeps that default, `none` turns reasoning off, and a
+  level turns it on, as Qwen3's template has only an on/off switch.
 
 spicepod:
   version: v1
@@ -30,3 +32,29 @@ steps:
       status: 200
       json:
         - { pointer: /choices/0/message/content, equals: '144' }
+        - { pointer: /choices/0/finish_reason, equals: stop }
+        - { pointer: /choices/0/message/reasoning_content, exists: false }
+  # No `reasoning_effort`: the model's own default, which for Qwen3 is to reason.
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "qwen3", "messages": [{"role": "user", "content": "What is 12 times 12? Reply with only the number."}], "temperature": 0, "max_tokens": 1024}'
+    expect:
+      status: 200
+      json:
+        - { pointer: /choices/0/message/reasoning_content, matches: '\S' }
+        - { pointer: /choices/0/message/content, matches: '144' }
+        - { pointer: /choices/0/finish_reason, equals: stop }
+  # Qwen3's template takes any level as "reasoning on".
+  - http:
+      method: POST
+      path: /v1/chat/completions
+      headers: { content-type: application/json }
+      body: '{"model": "qwen3", "messages": [{"role": "user", "content": "What is 12 times 12? Reply with only the number."}], "temperature": 0, "reasoning_effort": "high", "max_tokens": 1024}'
+    expect:
+      status: 200
+      json:
+        - { pointer: /choices/0/message/reasoning_content, matches: '\S' }
+        - { pointer: /choices/0/message/content, matches: '144' }
+        - { pointer: /choices/0/finish_reason, equals: stop }
