@@ -206,13 +206,47 @@ pool_limit() {
 
 # Add a box to the pool described by LISTING and print its id. It takes the
 # lowest number no pool box is named for (box 1 is "spiceai-signoff", box N
-# "spiceai-signoff-N"). The idempotency key is the same on every machine that
-# sees the same pool in the same hour, so launches racing to add a box get one
-# box; a box deleted since cannot be handed back, because the pool it was
-# added to differs, and the answer is checked anyway. Returns 1 when Amber
-# cannot add a box now, 2 on a configuration error (already reported).
+# "spiceai-signoff-N").
+#
+# A pool that has a box grows by forking its oldest box: Amber copies the
+# box's disk on its server in seconds, so the new box starts with a warm
+# target/ (and the tools the runs installed) instead of a first run that builds
+# from cold for about 1¾ hours. Forking the same box every time also lets
+# racing launches agree on what to fork. The source is usually busy, since the
+# pool grows when every box is; its unfinished build is the runner's to discard
+# (see building-since). A fork Amber refuses falls back to a box from the
+# template.
+#
+# The idempotency key is the same on every machine that sees the same pool in
+# the same hour, so launches racing to add a box get one box; a box deleted
+# since cannot be handed back, because the pool it was added to differs, and
+# the answer is checked anyway. Returns 1 when Amber cannot add a box now, 2 on
+# a configuration error (already reported).
 create_pool_box() {
-  local listing="$1" template="${SIGNOFF_AMBER_TEMPLATE:-}" answer names n name key id
+  local listing="$1" template="${SIGNOFF_AMBER_TEMPLATE:-}" answer names n name key source id
+  names=$(jq -r '.data.boxes[]?.name // empty' <<<"$listing")
+  n=1
+  while :; do
+    name="$BOX_NAME"; (( n == 1 )) || name+="-${n}"
+    grep -qxF -- "$name" <<<"$names" || break
+    n=$((n + 1))
+  done
+  key="spiceai-signoff-$( { jq -r '[.data.boxes[]?.id] | sort | .[]' <<<"$listing"; echo "$name"; date -u +%Y%m%dT%H; } | sha256 | cut -c1-32)"
+
+  source=$(jq -r '[.data.boxes[]?] | sort_by(.created_at // "") | .[0].id // empty' <<<"$listing")
+  if [[ -n "$source" ]]; then
+    info "Adding sign-off box ${name}, a copy of ${source} (its build stays warm)…"
+    answer=$(amber_json box fork "$source" --name "$name" --label "$BOX_LABEL" --idempotency-key "${key}-fork") || true
+    if id=$(new_box_id "$name" "$listing" "$answer"); then
+      # The copy carries the source's reservation, if it had one; it would keep
+      # the new box looking busy until it lapsed. Best effort: it lapses anyway.
+      amber_json box exec "$id" --timeout 120 -- bash -c 'rm -rf "$HOME/.spiceai-signoff/reserved"' >/dev/null 2>&1 || true
+      echo "$id"
+      return 0
+    fi
+    info "Adding sign-off box ${name} from a template instead"
+  fi
+
   if [[ -z "$template" ]]; then
     # The build templates differ by service and are named for their size
     # (claude-code-build-4, claude-code-build-128); a gate needs the largest.
@@ -224,17 +258,16 @@ create_pool_box() {
       return 2
     fi
   fi
-  names=$(jq -r '.data.boxes[]?.name // empty' <<<"$listing")
-  n=1
-  while :; do
-    name="$BOX_NAME"; (( n == 1 )) || name+="-${n}"
-    grep -qxF -- "$name" <<<"$names" || break
-    n=$((n + 1))
-  done
-  key="spiceai-signoff-$( { jq -r '[.data.boxes[]?.id] | sort | .[]' <<<"$listing"; echo "$name"; date -u +%Y%m%dT%H; } | sha256 | cut -c1-32)"
   info "Adding sign-off box ${name} from template ${template}; its first run builds from cold…"
   answer=$(amber_json box create --template "$template" --name "$name" --label "$BOX_LABEL" \
     --network public --idempotency-key "$key") || true
+  new_box_id "$name" "$listing" "$answer"
+}
+
+# The id of the box Amber's ANSWER (to a create or a fork) made for NAME, when
+# it is a new box and not one already in LISTING. Else says why, and fails.
+new_box_id() {
+  local name="$1" listing="$2" answer="$3" id
   if [[ "$(jq -r '.ok' <<<"$answer" 2>/dev/null)" != "true" ]]; then
     info "could not add sign-off box ${name}: $(jq -r '[.error.message, .error.fix] | map(select(. != null and . != "")) | join(" — ")' <<<"$answer" 2>/dev/null || echo "$answer")"
     return 1
@@ -385,6 +418,23 @@ run() {
   printf 'run %s: %s @ %s since %s\n' "$id" "$branch" "${sha:0:12}" "$(date -u +%FT%TZ)" >"$state/lease.holder"
   drop_reservation
 
+  # A build that did not finish in this checkout may have left outputs cargo
+  # would take as fresh: a run killed mid-build, or this box forked from one
+  # that was building (Amber copies the disk as it is at that moment). Drop the
+  # cargo fingerprints written since that build began, so whatever it touched
+  # rebuilds; what earlier runs built stays warm. building-since marks a build
+  # from its start until verify returns.
+  if [[ -f "$state/building-since" ]]; then
+    local since
+    since=$(cat "$state/building-since")
+    echo "The last build in this checkout did not finish (it began ${since}); rebuilding what it touched"
+    if [[ -d "$checkout/target" ]]; then
+      # Files only: a unit's directory may be newer than its older files.
+      find "$checkout/target" -path '*/.fingerprint/*' -type f -newermt "$since" -delete \
+        || { echo "✗ could not drop the unfinished build's fingerprints in ${checkout}/target"; return 1; }
+    fi
+  fi
+
   echo "Box: $(nproc) vCPU, $(free -g | awk '/^Mem:/ {print $2}') GiB memory, $(df -h "$HOME" | awk 'NR==2 {print $4}') free"
   if [[ ! -d "$checkout/.git" ]]; then
     echo "Cloning ${url} (first run in this box)…"
@@ -489,8 +539,12 @@ run() {
   # still not check out over a build that is running. A process left behind
   # holding it shows as the holder in `status`; `scripts/signoff-amber stop`
   # ends the run and everything it started.
+  date -u +%FT%TZ >"$state/building-since" || return 1
   "${wrap[@]}" scripts/signoff "${args[@]}"
   rc=$?
+  # verify returned, so its build finished, passing or failing; cargo's own
+  # fingerprints describe it.
+  rm -f "$state/building-since"
   if (( ! has_verdict_file )); then
     # A branch based before `verify --verdict-file` existed: take the verdict
     # from the exit status. Anything but a clean pass or a signal is a failure,

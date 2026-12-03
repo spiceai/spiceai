@@ -94,6 +94,32 @@ case "$1 ${2:-}" in
       echo "$key $id" >>"$W/keys"; echo "$id" >>"$W/boxes.list"; echo "$id $name" >>"$W/names"
     fi
     json --arg id "$id" '{ok:true,data:{id:$id}}' ;;
+  # A copy of the source box's home, timestamps kept, as Amber copies a disk.
+  "box fork")
+    src="$3" key="" name=""
+    for ((i = 4; i <= $#; i++)); do
+      j=$((i + 1))
+      [[ "${!i}" != --idempotency-key ]] || key="${!j}"
+      [[ "${!i}" != --name ]] || name="${!j}"
+    done
+    if [[ -n "${STUB_FORK_FAIL:-}" ]]; then
+      json '{ok:false,error:{code:"fork_failed",message:"the box could not be copied"}}'; exit 1
+    fi
+    # A fork counts against the account's limit; a full server (host_full)
+    # refuses only a create, as seen on the service.
+    id=$(sed -n "s/^${key} //p" "$W/keys" 2>/dev/null)
+    if [[ -z "$id" ]]; then
+      n=$(grep -c . "$W/boxes.list" 2>/dev/null || true)
+      if (( ${n:-0} + ${STUB_OTHER_BOXES:-0} >= ${STUB_BOX_LIMIT:-6} )); then
+        json '{ok:false,error:{code:"limit_reached",message:"the account is at its box limit"}}'; exit 1
+      fi
+      id="box_$(( n + 1 ))"
+      if [[ "$src" == box_test ]]; then from="$W/box"; else from="$W/boxes/$src"; fi
+      mkdir -p "$W/boxes"; cp -a "$from" "$W/boxes/$id"
+      echo "$key $id" >>"$W/keys"; echo "$id" >>"$W/boxes.list"; echo "$id $name" >>"$W/names"
+      echo "$src $id" >>"$W/forks"
+    fi
+    json --arg id "$id" '{ok:true,data:{id:$id,state:"running"}}' ;;
   "box cp-in")
     cp "$4" "$5"; [[ "${6:-}" != --mode ]] || chmod "$7" "$5"; json '{ok:true}' ;;
   "box cp-out")
@@ -439,6 +465,25 @@ else
   check "a runner killed mid-check still holds the lease (the next run is refused)" "$(( rc != 75 ))" \
     "rc=$rc; $(tail -2 "$W/box/.spiceai-signoff/runs/R7/log" 2>&1)"
   kill -- "-$a" 2>/dev/null
+  check "a run killed mid-check leaves its build marked unfinished" \
+    "$(holds [ -s "$W/box/.spiceai-signoff/building-since" ])" "$(ls "$W/box/.spiceai-signoff")"
+
+  # A checkout whose last build did not finish (a killed run, or a box forked
+  # from one that was building): fingerprints written since it began are
+  # dropped, so what it touched rebuilds; older ones stay.
+  fp="$W/box/spiceai-signoff/target/debug/.fingerprint"
+  mkdir -p "$fp/old-unit" "$fp/new-unit"
+  touch -d '-2 hours' "$fp/old-unit/lib-old"; touch "$fp/new-unit/lib-new"
+  date -u -d '-30 minutes' +%FT%TZ >"$W/box/.spiceai-signoff/building-since"
+  # As in the repository: target/ is ignored, so the runner's clean keeps it.
+  printf 'target/\n' >"$W/repo/.gitignore"
+  s=$(commit_signoff 'exit 0'); runner R9 "$s"
+  if [ -e "$fp/old-unit/lib-old" ] && [ ! -e "$fp/new-unit/lib-new" ]; then ok=0; else ok=1; fi
+  check "an unfinished build's fingerprints are dropped, older ones kept" "$ok" "$(find "$fp" -type f | tr '\n' ' '); $(grep -i 'did not finish' "$W/box/.spiceai-signoff/runs/R9/log")"
+  check "…and a build that finished leaves no mark" "$(holds_not test -e "$W/box/.spiceai-signoff/building-since")" ""
+  touch "$fp/new-unit/lib-new"
+  runner R10 "$s"
+  check "after a finished build, the next run drops nothing" "$(holds test -e "$fp/new-unit/lib-new")" "$(grep -i 'did not finish' "$W/box/.spiceai-signoff/runs/R10/log")"
 
   # --- following: drops, silence, hangs, and a second follower -------------
   # live_run ID LINES DELAY [PAUSE_AFTER PAUSE]: a run in the box that appends
@@ -545,7 +590,7 @@ print("\n".join(sorted(sys.argv[2:], key=lambda x: hashlib.sha256(f"{b}\n{x}".en
 
   reset_logs
   hold box_a; hold box_b; hold box_c
-  got=$(STUB_BOX_LIMIT=6 SIGNOFF_AMBER_BOXES=4 launch p4)
+  got=$(STUB_FORK_FAIL=1 STUB_BOX_LIMIT=6 SIGNOFF_AMBER_BOXES=4 launch p4)
   check "with every box busy and room under the cap, a box is added" \
     "$(holds [ "$got" = box_4 ])" "got $got; $(tail -3 "$W/launch.out")"
   # The stub's boxes are named for their ids, so no pool name is taken yet.
@@ -584,7 +629,7 @@ print("\n".join(sorted(sys.argv[2:], key=lambda x: hashlib.sha256(f"{b}\n{x}".en
   got=$(STUB_BOX_LIMIT=2 STUB_OTHER_BOXES=1 launch d3)
   if [ "$(grep -c . "$W/boxes.list")" -eq 1 ] && grep -q "queueing on box_a" "$W/launch.out"; then ok=0; else ok=1; fi
   check "boxes the account uses for other things are not taken" "$ok" "$(tr '\n' ' ' <"$W/boxes.list"); $(tail -1 "$W/launch.out")"
-  got=$(STUB_BOX_LIMIT=6 STUB_HOST_FULL=1 launch d4)
+  got=$(STUB_BOX_LIMIT=6 STUB_HOST_FULL=1 STUB_FORK_FAIL=1 launch d4)
   if [ "$got" = box_a ] && [ "$(grep -c . "$W/boxes.list")" -eq 1 ] && grep -q "no room for a new box" "$W/launch.out" \
     && grep -q "no box could be added; queueing on box_a" "$W/launch.out"; then ok=0; else ok=1; fi
   check "a server with no room for a box queues the run, saying why" "$ok" "got $got; $(cat "$W/launch.out")"
@@ -653,9 +698,27 @@ print("\n".join(sorted(sys.argv[2:], key=lambda x: hashlib.sha256(f"{b}\n{x}".en
 
   # No build template: a configuration error ends the launch, not a queued run.
   pool_setup box_a; hold box_a
-  got=$(STUB_NO_BUILD_TEMPLATE=1 launch t1)
+  got=$(STUB_NO_BUILD_TEMPLATE=1 STUB_FORK_FAIL=1 launch t1)
   if [ -z "$got" ] && grep -q "no claude-code-build-\* template" "$W/launch.out" && ! grep -q queueing "$W/launch.out"; then ok=0; else ok=1; fi
-  check "a service with no build template ends the launch instead of queueing" "$ok" "got '$got'; $(cat "$W/launch.out")"
+  check "a service with no build template (and no fork) ends the launch instead of queueing" "$ok" "got '$got'; $(cat "$W/launch.out")"
+  release
+
+  # Growing by forking: the new box is a copy of the pool's oldest box.
+  pool_setup box_a box_b; : >"$W/forks"
+  echo warm >"$W/boxes/box_a/target-marker"
+  mkdir -p "$W/boxes/box_a/.spiceai-signoff/reserved"; echo someone-else >"$W/boxes/box_a/.spiceai-signoff/reserved/by"
+  hold box_a; hold box_b
+  br=""; for c in $(seq 1 40); do [ "$(rank "f$c" box_a box_b | head -1)" = box_b ] && { br="f$c"; break; }; done
+  got=$(SIGNOFF_AMBER_BOXES=3 launch "$br")
+  if [ "$got" = box_3 ] && grep -qx "box_a box_3" "$W/forks" && [ "$(cat "$W/boxes/box_3/target-marker" 2>/dev/null)" = warm ]; then ok=0; else ok=1; fi
+  check "with every box busy, the pool grows by forking its oldest box (not the branch's first choice)" "$ok" "got $got; forks: $(cat "$W/forks"); $(tail -3 "$W/launch.out")"
+  check "…without the copied reservation" "$(holds_not grep -q someone-else "$W/boxes/box_3/.spiceai-signoff/reserved/by")" "$(cat "$W/boxes/box_3/.spiceai-signoff/reserved/by" 2>&1)"
+  check "…and says the copy stays warm" "$(holds grep -q "a copy of box_a" "$W/launch.out")" "$(cat "$W/launch.out")"
+  release
+  pool_setup box_a; : >"$W/forks"; hold box_a
+  got=$(STUB_FORK_FAIL=1 launch g2)
+  if [ "$got" = box_2 ] && [ ! -s "$W/forks" ] && grep -q "the box could not be copied" "$W/launch.out" && grep -q "from template" "$W/launch.out"; then ok=0; else ok=1; fi
+  check "a fork Amber refuses falls back to a box from the template" "$ok" "got $got; $(cat "$W/launch.out")"
   release
 
   bash "$subject" --help >"$W/out" 2>&1

@@ -563,8 +563,14 @@ How it works:
      lease is free, so a branch keeps going back to the same box, where its
      build is warm, and different branches spread over the boxes.
    - **When every box is busy,** the pool adds a box if it may grow, or the run
-     waits for the branch's first box. A new box's first run builds from cold,
-     about 1¾ hours on 4 vCPU against about 15 minutes warm. When Amber cannot
+     waits for the branch's first box. The new box is a fork of the pool's
+     oldest box: Amber copies its disk in seconds, so the new box starts with a
+     warm build instead of building from cold (about 1¾ hours on 4 vCPU,
+     against about 15 minutes warm). The source is usually mid-build, so the
+     copy's first run drops the cargo fingerprints that unfinished build wrote,
+     and rebuilds what it touched; a run killed mid-build is handled the same
+     way. Only the first box, or a fork Amber refuses, comes from the template
+     and builds from cold. When Amber cannot
      add a box (the account's limit, or no room on its server), the run waits
      too, and says why. A box that does not answer is skipped, and the pool
      does not grow while one is down, since it may be back in a moment.
