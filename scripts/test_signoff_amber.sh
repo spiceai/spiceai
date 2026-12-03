@@ -64,22 +64,34 @@ case "$1 ${2:-}" in
     n=$(grep -c . "$W/boxes.list" 2>/dev/null || true)
     json --argjson c "$(( ${n:-0} + ${STUB_OTHER_BOXES:-0} ))" --argjson l "${STUB_BOX_LIMIT:-6}" \
       '{ok:true,data:{service:"up",boxes:{count:$c,limit:$l}}}' ;;
+  # Names come from $W/names ("ID NAME"; default: the id); creation times
+  # follow the order of $W/boxes.list, listed newest first as a check that the
+  # driver orders them itself.
   "box ls")
-    json --rawfile ids "$W/boxes.list" '{ok:true,data:{boxes:[$ids | split("\n")[] | select(length>0) | {id:.}]}}' ;;
+    touch "$W/names"
+    json --rawfile ids "$W/boxes.list" --rawfile names "$W/names" '
+      ($names | split("\n") | map(select(length>0) | split(" ") | {(.[0]): .[1]}) | add // {}) as $n
+      | {ok:true,data:{boxes:([$ids | split("\n")[] | select(length>0)] | to_entries
+          | map({id:.value, name:($n[.value] // .value), created_at:("2026-01-01T00:00:\(10 + .key)Z")}) | reverse)}}' ;;
   "box get") json --arg id "$3" '{ok:true,data:{id:$id,state:"running",template:"t",vcpus:4,memory_mib:16384}}' ;;
   "box create")
-    key=""; for ((i = 3; i <= $#; i++)); do [[ "${!i}" == --idempotency-key ]] && { j=$((i + 1)); key="${!j}"; }; done
+    key="" name=""
+    for ((i = 3; i <= $#; i++)); do
+      j=$((i + 1))
+      [[ "${!i}" != --idempotency-key ]] || key="${!j}"
+      [[ "${!i}" != --name ]] || name="${!j}"
+    done
     id=$(sed -n "s/^${key} //p" "$W/keys" 2>/dev/null)
     if [[ -z "$id" ]]; then
       n=$(grep -c . "$W/boxes.list" 2>/dev/null || true)
       if [[ -n "${STUB_HOST_FULL:-}" ]]; then
-        json '{ok:false,error:{code:"host_full",message:"this server has no room for a new box now",retryable:true}}'; exit 1
+        json '{ok:false,error:{code:"host_full",message:"this server has no room for a new box now",fix:"try again in a few minutes",retryable:true}}'; exit 1
       fi
       if (( ${n:-0} + ${STUB_OTHER_BOXES:-0} >= ${STUB_BOX_LIMIT:-6} )); then
         json '{ok:false,error:{code:"limit_reached",message:"the account is at its box limit"}}'; exit 1
       fi
       if (( ${n:-0} == 0 )); then id=box_test; else id="box_$(( n + 1 ))"; fi
-      echo "$key $id" >>"$W/keys"; echo "$id" >>"$W/boxes.list"
+      echo "$key $id" >>"$W/keys"; echo "$id" >>"$W/boxes.list"; echo "$id $name" >>"$W/names"
     fi
     json --arg id "$id" '{ok:true,data:{id:$id}}' ;;
   "box cp-in")
@@ -92,6 +104,9 @@ case "$1 ${2:-}" in
   "box exec")
     box_id="$3"
     shift 3
+    if [[ " ${STUB_UNREACHABLE:-} " == *" $box_id "* ]]; then
+      json '{ok:false,error:{code:"box_unreachable",message:"the box did not answer"}}'; exit 1
+    fi
     detach=0; envs=()
     while [[ $# -gt 0 && "$1" != -- ]]; do
       case "$1" in
@@ -109,7 +124,9 @@ case "$1 ${2:-}" in
     if (( detach )); then
       id="run_$RANDOM$RANDOM"
       # Its own process group, so `box stop` ends it and everything it started.
-      set -m; "${run[@]}" >/dev/null 2>&1 & echo $! >"$W/runs/$id.pid"; set +m
+      # STUB_DETACH_DELAY: the run starts that many seconds after this returns,
+      # as a slow box would.
+      set -m; (sleep "${STUB_DETACH_DELAY:-0}"; exec "${run[@]}") >/dev/null 2>&1 & echo $! >"$W/runs/$id.pid"; set +m
       json --arg r "$id" '{ok:true,data:{run:$r}}'
     elif [[ "$mode" == human ]]; then
       # A stream that hangs without a word: the first follow, when asked.
@@ -146,6 +163,28 @@ case "$1 ${2:-}" in
   *) echo "stub amber-cli: unexpected: $*" >&2; exit 64 ;;
 esac
 STUB
+
+# macOS has no flock(1). Box commands run here under the stub, so stand in for
+# it with the same kernel lock (flock(2), through perl): `flock [-n|-w SECS]
+# FILE|FD [COMMAND…]`. On Linux the suite uses the real one.
+if ! command -v flock >/dev/null; then
+  cat >"$W/bin/flock" <<'STUB'
+#!/usr/bin/perl
+use Fcntl qw(:flock);
+my ($nb, $wait) = (0, undef);
+while (@ARGV && $ARGV[0] =~ /^-/) { my $o = shift; if ($o eq '-n') { $nb = 1 } elsif ($o eq '-w') { $wait = shift } }
+my $target = shift; my $fh;
+if ($target =~ /^\d+$/) { open($fh, ">&=", $target) or exit 1 } else { open($fh, ">>", $target) or exit 1 }
+my $ok;
+if ($nb) { $ok = flock($fh, LOCK_EX | LOCK_NB) }
+elsif (defined $wait) { my $end = time + $wait; until ($ok = flock($fh, LOCK_EX | LOCK_NB)) { last if time >= $end; select(undef, undef, undef, 0.1) } }
+else { $ok = flock($fh, LOCK_EX) }
+exit 1 unless $ok;
+exit(system(@ARGV) >> 8) if @ARGV;
+exit 0;
+STUB
+  chmod +x "$W/bin/flock"
+fi
 
 cat >"$W/bin/gh" <<'STUB'
 #!/usr/bin/env bash
@@ -459,7 +498,7 @@ b = sys.argv[1]
 print("\n".join(sorted(sys.argv[2:], key=lambda x: hashlib.sha256(f"{b}\n{x}".encode()).hexdigest()[:16], reverse=True)))' "$@"
   }
   pool_setup() {
-    : >"$W/boxes.list"; : >"$W/keys"
+    : >"$W/boxes.list"; : >"$W/keys"; : >"$W/names"
     local b
     for b in "$@"; do echo "$b" >>"$W/boxes.list"; mkdir -p "$W/boxes/$b/.spiceai-signoff"; done
   }
@@ -509,7 +548,8 @@ print("\n".join(sorted(sys.argv[2:], key=lambda x: hashlib.sha256(f"{b}\n{x}".en
   got=$(STUB_BOX_LIMIT=6 SIGNOFF_AMBER_BOXES=4 launch p4)
   check "with every box busy and room under the cap, a box is added" \
     "$(holds [ "$got" = box_4 ])" "got $got; $(tail -3 "$W/launch.out")"
-  check "…under a key for that box, so racing launches add one box" "$(holds grep -q -- '-4 box_4$' "$W/keys")" "$(cat "$W/keys")"
+  # The stub's boxes are named for their ids, so no pool name is taken yet.
+  check "…under the lowest name not taken" "$(holds grep -qx 'box_4 spiceai-signoff' "$W/names")" "$(cat "$W/names")"
 
   hold box_4
   want=$(rank p5 box_a box_b box_c box_4 | head -1)
@@ -548,7 +588,78 @@ print("\n".join(sorted(sys.argv[2:], key=lambda x: hashlib.sha256(f"{b}\n{x}".en
   if [ "$got" = box_a ] && [ "$(grep -c . "$W/boxes.list")" -eq 1 ] && grep -q "no room for a new box" "$W/launch.out" \
     && grep -q "no box could be added; queueing on box_a" "$W/launch.out"; then ok=0; else ok=1; fi
   check "a server with no room for a box queues the run, saying why" "$ok" "got $got; $(cat "$W/launch.out")"
+  check "…with Amber's suggested fix" "$(holds grep -q "try again in a few minutes" "$W/launch.out")" "$(cat "$W/launch.out")"
   release
+
+  # A box that does not answer is neither free nor busy.
+  pool_setup box_a
+  got=$(STUB_UNREACHABLE=box_a STUB_BOX_LIMIT=6 launch u1)
+  if [ -z "$got" ] && [ "$(grep -c . "$W/boxes.list")" -eq 1 ] && grep -q "could not reach" "$W/launch.out"; then ok=0; else ok=1; fi
+  check "with its only box unreachable, a launch adds no box and starts nothing" "$ok" "got '$got'; $(tr '\n' ' ' <"$W/boxes.list"); $(cat "$W/launch.out")"
+  pool_setup box_a box_b; hold box_b
+  got=$(STUB_UNREACHABLE=box_a SIGNOFF_AMBER_BOXES=4 launch u2)
+  if [ "$got" = box_b ] && [ "$(grep -c . "$W/boxes.list")" -eq 2 ] && grep -q "queueing on box_b" "$W/launch.out"; then ok=0; else ok=1; fi
+  check "an unreachable box is not taken for busy: no box is added while it is down" "$ok" "got '$got'; $(tr '\n' ' ' <"$W/boxes.list"); $(tail -2 "$W/launch.out")"
+  release
+  pool_setup box_a box_b
+  (cd "$W/repo" && STUB_UNREACHABLE=box_a bash "$subject" status) >"$W/out" 2>&1; rc=$?
+  if [ "$rc" -eq 0 ] && grep -q "box_a: .*did not answer" "$W/out" && grep -q "box_b: .*lease: free" "$W/out"; then ok=0; else ok=1; fi
+  check "status lists the boxes after one it cannot reach" "$ok" "rc=$rc $(cat "$W/out")"
+
+  # Two launches a moment apart, both preferring box_a: the second must not
+  # pick box_a too while the first's run is still starting there.
+  pool_setup box_a box_b
+  firsts=()
+  for c in $(seq 1 40); do [ "$(rank "r$c" box_a box_b | head -1)" = box_a ] && firsts+=("r$c"); done
+  got1=$(STUB_DETACH_DELAY=4 launch "${firsts[0]}"); got2=$(launch "${firsts[1]}")
+  check "a box a launch has just chosen is not chosen by the next one" \
+    "$(holds [ "$got1" = box_a -a "$got2" = box_b ])" "first $got1, second $got2; $(tail -2 "$W/launch.out")"
+  sleep 5
+  got3=$(launch "${firsts[2]}")
+  check "…and is free again once that run has started and ended" "$(holds [ "$got3" = box_a ])" "got $got3; $(tail -2 "$W/launch.out")"
+  mkdir -p "$W/boxes/box_a/.spiceai-signoff/reserved"; touch -d '-10 minutes' "$W/boxes/box_a/.spiceai-signoff/reserved"
+  got4=$(launch "${firsts[3]}")
+  check "a launch that died after choosing a box holds it for minutes, not forever" "$(holds [ "$got4" = box_a ])" "got $got4; $(tail -2 "$W/launch.out")"
+
+  # Box 1 was deleted; box 2 is left and busy. The pool adds a new box, not a
+  # replay of box 2.
+  pool_setup box_x; echo "box_x spiceai-signoff-2" >"$W/names"
+  echo "spiceai-signoff-box-$(id -un)-2 box_x" >"$W/keys"
+  hold box_x
+  got=$(SIGNOFF_AMBER_BOXES=2 launch k1)
+  if [ -n "$got" ] && [ "$got" != box_x ] && [ "$(grep -c . "$W/boxes.list")" -eq 2 ] && grep -q "^$got spiceai-signoff$" "$W/names"; then ok=0; else ok=1; fi
+  check "after a box is deleted, the pool adds a new box under the lowest free name" "$ok" "got '$got'; $(tr '\n' ' ' <"$W/names"); $(tail -2 "$W/launch.out")"
+  release
+
+  # Two machines (different local users) adding box 2 to the same pool at once.
+  for u in alice bob; do
+    mkdir -p "$W/$u"
+    printf '#!/bin/sh\n[ "$1" = -un ] && { echo %s; exit 0; }\nexec /usr/bin/id "$@"\n' "$u" >"$W/$u/id"; chmod +x "$W/$u/id"
+  done
+  pool_setup box_a; hold box_a
+  got1=$(PATH="$W/alice:$PATH" SIGNOFF_AMBER_BOXES=2 launch m1)
+  sed -i "/^$got1\$/d" "$W/boxes.list"   # bob listed the pool before alice's box appeared
+  got2=$(PATH="$W/bob:$PATH" SIGNOFF_AMBER_BOXES=2 launch m2)
+  check "two machines adding the same box to the pool get one box" \
+    "$(holds [ -n "$got1" -a "$got2" = "$got1" ])" "alice $got1, bob $got2; keys: $(tr '\n' ' ' <"$W/keys")"
+  release
+
+  # SIGNOFF_AMBER_BOXES=1 with three boxes: runs use the oldest box only.
+  pool_setup box_a box_b box_c
+  ok=0; for br in o1 o2 o3 o4; do got=$(SIGNOFF_AMBER_BOXES=1 launch "$br"); [ "$got" = box_a ] || { ok=1; echo "    $br went to $got"; }; done
+  check "SIGNOFF_AMBER_BOXES=N runs in the oldest N boxes only" "$ok" ""
+  (cd "$W/repo" && SIGNOFF_AMBER_BOXES=1 bash "$subject" status) >"$W/out" 2>&1
+  check "…and status says so" "$(holds grep -q "using the oldest 1" "$W/out")" "$(cat "$W/out")"
+
+  # No build template: a configuration error ends the launch, not a queued run.
+  pool_setup box_a; hold box_a
+  got=$(STUB_NO_BUILD_TEMPLATE=1 launch t1)
+  if [ -z "$got" ] && grep -q "no claude-code-build-\* template" "$W/launch.out" && ! grep -q queueing "$W/launch.out"; then ok=0; else ok=1; fi
+  check "a service with no build template ends the launch instead of queueing" "$ok" "got '$got'; $(cat "$W/launch.out")"
+  release
+
+  bash "$subject" --help >"$W/out" 2>&1
+  check "--help prints the whole header" "$(holds grep -q '^Requires: git, gh' "$W/out")" "$(tail -3 "$W/out")"
 fi
 
 echo

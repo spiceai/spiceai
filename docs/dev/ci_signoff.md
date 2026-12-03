@@ -564,13 +564,17 @@ How it works:
      build is warm, and different branches spread over the boxes.
    - **When every box is busy,** the pool adds a box if it may grow, or the run
      waits for the branch's first box. A new box's first run builds from cold,
-     about 1¾ hours on 4 vCPU against about 15 minutes warm.
+     about 1¾ hours on 4 vCPU against about 15 minutes warm. When Amber cannot
+     add a box (the account's limit, or no room on its server), the run waits
+     too, and says why. A box that does not answer is skipped, and the pool
+     does not grow while one is down, since it may be back in a moment.
    - **How large it may grow.** By default (`SIGNOFF_AMBER_BOXES=auto`) the pool
      grows to two boxes, so two sign-offs run at once without taking every box
      the account allows. It grows only into the account's spare boxes (its box
      limit less every box it has), so it never takes a box you use for
      something else.
-     `SIGNOFF_AMBER_BOXES=N` caps it at N boxes. `SIGNOFF_AMBER_BOX=<id>` runs
+     `SIGNOFF_AMBER_BOXES=N` sets the pool to N boxes: runs use only the oldest
+     N, and it grows to N. `SIGNOFF_AMBER_BOX=<id>` runs
      everything in one box you already have.
 2. **The full gate only, by default.** As on the Remote Sign-off workflow, the
    targeted `make lint-rust PACKAGES=…` and `make nextest-packages` steps are
@@ -586,7 +590,9 @@ How it works:
 4. **A lease per box.** A run takes an exclusive `flock` in its box before it touches the
    checkout. The checks hold it too, so it stays held for as long as anything
    that can touch the checkout is alive, even if the run's own shell dies. A run
-   that finds its box held goes to the next free box in its order. A run that
+   that finds its box held goes to the next free box in its order. A launch
+   reserves the box it chose until its run takes the lease, so two launches a
+   moment apart do not both choose the same free box. A run that
    waits for a box (every box busy, the pool at its limit) does so on that box's
    lease (`--no-wait` refuses instead). `status` names each box's holder. `stop`
    ends a run and everything it started, which releases the lease.

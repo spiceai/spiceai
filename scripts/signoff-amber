@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
 # Copyright 2024-2026 The Spice.ai OSS Authors
 #
-# scripts/signoff-amber — run the sign-off checks in your own Amber box, then
+# scripts/signoff-amber — run the sign-off checks in your own Amber boxes, then
 # attest from this machine.
 #
-#   this Mac                                   your Amber box (one, labeled)
+#   this Mac                                   a box of your pool (labeled)
 #   ────────                                   ─────────────────────────────
 #   1. check HEAD is pushed
-#   2. find or create the box ───────────────▶ ~/spiceai-signoff  (one checkout,
-#   3. start a detached run  ───────────────▶   target/ stays warm across runs)
+#   2. choose the branch's box ──────────────▶ ~/spiceai-signoff  (one checkout
+#      (or add one to the pool)                  per box, target/ stays warm)
+#   3. start a detached run  ───────────────▶
 #                                              take the lease (flock), fetch,
 #                                              check out the pushed SHA,
 #                                              scripts/signoff verify --verdict-file
@@ -19,8 +20,10 @@
 #
 # The run is detached, so closing this terminal or losing the stream stops
 # nothing: `scripts/signoff-amber attach` follows it again and attests when it
-# ends. Only one run uses the box's checkout at a time; a second run waits for
-# the lease (or, with --no-wait, refuses).
+# ends. Only one run uses a box's checkout at a time. A branch goes back to the
+# same box when it is free, so its build stays warm; when every box is busy,
+# the pool adds a box (two by default), or the run waits for the branch's box
+# (or, with --no-wait, refuses).
 #
 # The box holds no GitHub credentials: it clones the public repository, and the
 # status is posted here, by you, naming where the checks ran.
@@ -31,13 +34,14 @@
 #   scripts/signoff-amber attach [ID]
 #                                   Follow a run (default: the last one), then attest
 #   scripts/signoff-amber stop [ID] Stop a run; posts nothing
-#   scripts/signoff-amber status    The box, who holds the lease, and the last run
+#   scripts/signoff-amber status    The pool's boxes, who holds each lease, and the last run
 #
 # Environment:
 #   SIGNOFF_AMBER_BOX       One box to use for every run. Default: a pool of boxes
 #                           labeled role=spiceai-signoff (see SIGNOFF_AMBER_BOXES)
-#   SIGNOFF_AMBER_BOXES     How many boxes the pool may grow to. Default: auto,
-#                           two, or fewer when the account has fewer to spare
+#   SIGNOFF_AMBER_BOXES     How many boxes the pool uses, oldest first, and may
+#                           grow to. Default: auto, two, or fewer when the
+#                           account has fewer to spare
 #   SIGNOFF_AMBER_TEMPLATE  Template for a new box (default: the service's
 #                           claude-code-build-* template with the largest size)
 #   SIGNOFF_AMBER_TIMEOUT_MINUTES
@@ -121,13 +125,21 @@ box_sh() {
   jq -r '.data.stdout' <<<"$answer"
 }
 
-# The boxes of the pool: those labeled BOX_LABEL, one id per line, oldest first.
-pool_boxes() {
+# The pool: the boxes labeled BOX_LABEL, as Amber's JSON listing.
+pool_listing() {
   local answer
   answer=$(amber_json box ls --label "$BOX_LABEL") || true
-  [[ "$(jq -r '.ok' <<<"$answer")" == "true" ]] \
-    || fail "could not list Amber boxes: $(jq -r '.error.message' <<<"$answer")"
-  jq -r '.data.boxes[]?.id' <<<"$answer"
+  [[ "$(jq -r '.ok' <<<"$answer" 2>/dev/null)" == "true" ]] \
+    || fail "could not list Amber boxes: $(jq -r '.error.message // "no answer"' <<<"$answer" 2>/dev/null || echo "$answer")"
+  printf '%s\n' "$answer"
+}
+
+# The pool's box ids from LISTING, oldest first; with SIGNOFF_AMBER_BOXES=N,
+# only the oldest N, so a smaller pool keeps to the boxes that are warmest.
+pool_ids() {
+  local want="${SIGNOFF_AMBER_BOXES:-auto}" n=1000000
+  [[ ! "$want" =~ ^[1-9][0-9]*$ ]] || n="$want"
+  jq -r --argjson n "$n" '[.data.boxes[]?] | sort_by(.created_at // "") | .[:$n][] | .id' <<<"$1"
 }
 
 # The pool's boxes in this branch's order of preference: rendezvous hashing, so
@@ -143,9 +155,30 @@ rank_boxes() {
 }
 sha256() { if command -v shasum >/dev/null; then shasum -a 256; else sha256sum; fi; }
 
-# "busy" when a run holds the box's lease, else "free".
+# Try to take BOX for launch ID. Prints "free" when this launch now holds the
+# box's reservation, "busy" when a run holds its lease or another launch has
+# just reserved it, or "unreachable" when Amber could not run the check.
+#
+# The reservation covers the seconds between choosing a box and the run taking
+# its lease (copying the runner in, starting it, its tool checks), so two
+# launches a moment apart do not both choose the same free box. The run drops
+# it when it takes the lease or ends; one left by a launch that died first
+# lapses after two minutes. A short flock makes the check and the claim one
+# step.
 box_lease() {
-  box_sh "$1" 'f="$HOME/.spiceai-signoff/lease"; if [ -e "$f" ] && ! flock -n "$f" true; then echo busy; else echo free; fi'
+  local answer
+  answer=$(amber_json box exec "$1" --timeout 120 -- bash -c '
+    s="$HOME/.spiceai-signoff"
+    mkdir -p "$s" && exec 7>>"$s/reserve.lock" && flock -w 30 7 || exit 3
+    if [ -e "$s/lease" ] && ! flock -n "$s/lease" true; then echo busy; exit 0; fi
+    if [ -d "$s/reserved" ] && [ -n "$(find "$s/reserved" -maxdepth 0 -mmin +2)" ]; then rm -rf "$s/reserved"; fi
+    if mkdir "$s/reserved" 2>/dev/null; then printf %s "$1" >"$s/reserved/by"; echo free; else echo busy; fi' _ "$2") || true
+  if [[ "$(jq -r '.ok' <<<"$answer" 2>/dev/null)" == "true" && "$(jq -r '.data.exit_code' <<<"$answer")" == "0" ]]; then
+    jq -r '.data.stdout' <<<"$answer"
+  else
+    info "could not reach sign-off box $1: $(jq -r '.error.message // .data.stderr // "no answer"' <<<"$answer" 2>/dev/null || echo "$answer")"
+    echo unreachable
+  fi
 }
 
 # How many boxes the pool may have: SIGNOFF_AMBER_BOXES, or by default (auto)
@@ -171,37 +204,56 @@ pool_limit() {
   echo $(( pool_size > reach ? pool_size : reach ))
 }
 
-# Create the pool's box number ORDINAL and print its id. The idempotency key
-# carries the ordinal, so two launches that both add box N get one box.
+# Add a box to the pool described by LISTING and print its id. It takes the
+# lowest number no pool box is named for (box 1 is "spiceai-signoff", box N
+# "spiceai-signoff-N"). The idempotency key is the same on every machine that
+# sees the same pool in the same hour, so launches racing to add a box get one
+# box; a box deleted since cannot be handed back, because the pool it was
+# added to differs, and the answer is checked anyway. Returns 1 when Amber
+# cannot add a box now, 2 on a configuration error (already reported).
 create_pool_box() {
-  local ordinal="$1" template="${SIGNOFF_AMBER_TEMPLATE:-}" answer key name
+  local listing="$1" template="${SIGNOFF_AMBER_TEMPLATE:-}" answer names n name key id
   if [[ -z "$template" ]]; then
     # The build templates differ by service and are named for their size
     # (claude-code-build-4, claude-code-build-128); a gate needs the largest.
     answer=$(amber_json template ls) || true
     template=$(jq -r '[.data.templates[]?.name // empty | select(test("^claude-code-build-[0-9]+$"))]
       | sort_by(sub("^claude-code-build-"; "") | tonumber) | last // empty' <<<"$answer")
-    [[ -n "$template" ]] \
-      || fail "no claude-code-build-* template on this Amber service — set SIGNOFF_AMBER_TEMPLATE (list them with: ${AMBER_CLI} template ls)"
+    if [[ -z "$template" ]]; then
+      info "✗ no claude-code-build-* template on this Amber service — set SIGNOFF_AMBER_TEMPLATE (list them with: ${AMBER_CLI} template ls)"
+      return 2
+    fi
   fi
-  key="spiceai-signoff-box-$(id -un)" name="$BOX_NAME"
-  (( ordinal == 1 )) || { key+="-${ordinal}"; name+="-${ordinal}"; }
-  info "Creating sign-off box ${ordinal} from template ${template}; its first run builds from cold…"
+  names=$(jq -r '.data.boxes[]?.name // empty' <<<"$listing")
+  n=1
+  while :; do
+    name="$BOX_NAME"; (( n == 1 )) || name+="-${n}"
+    grep -qxF -- "$name" <<<"$names" || break
+    n=$((n + 1))
+  done
+  key="spiceai-signoff-$( { jq -r '[.data.boxes[]?.id] | sort | .[]' <<<"$listing"; echo "$name"; date -u +%Y%m%dT%H; } | sha256 | cut -c1-32)"
+  info "Adding sign-off box ${name} from template ${template}; its first run builds from cold…"
   answer=$(amber_json box create --template "$template" --name "$name" --label "$BOX_LABEL" \
     --network public --idempotency-key "$key") || true
-  if [[ "$(jq -r '.ok' <<<"$answer")" != "true" ]]; then
-    info "could not create sign-off box ${ordinal}: $(jq -r '.error.message' <<<"$answer")"
+  if [[ "$(jq -r '.ok' <<<"$answer" 2>/dev/null)" != "true" ]]; then
+    info "could not add sign-off box ${name}: $(jq -r '[.error.message, .error.fix] | map(select(. != null and . != "")) | join(" — ")' <<<"$answer" 2>/dev/null || echo "$answer")"
     return 1
   fi
-  jq -r '.data.id' <<<"$answer"
+  id=$(jq -r '.data.id // empty' <<<"$answer")
+  if [[ -z "$id" ]] || jq -e --arg id "$id" '[.data.boxes[]?.id] | index($id)' <<<"$listing" >/dev/null; then
+    info "could not add sign-off box ${name}: Amber answered with box '${id}', which is not a new box"
+    return 1
+  fi
+  echo "$id"
 }
 
-# The box to run this branch in. SIGNOFF_AMBER_BOX pins one. Otherwise, the
-# branch's preferred box whose lease is free; if every box is busy, a new box
-# while the pool may grow; else queue on the branch's first preference, where
-# its build is warmest.
+# The box to run launch ID of this branch in. SIGNOFF_AMBER_BOX pins one.
+# Otherwise, the branch's preferred box that is free; if every box answers
+# busy, a new box while the pool may grow; else queue on the branch's first
+# preference that answers, where its build is warmest. A box that does not
+# answer is skipped, and the pool does not grow past it: it may be back soon.
 choose_box() {
-  local branch="$1" answer box
+  local branch="$1" id="$2" answer box rc
   if [[ -n "${SIGNOFF_AMBER_BOX:-}" ]]; then
     answer=$(amber_json box get "$SIGNOFF_AMBER_BOX") || true
     [[ "$(jq -r '.ok' <<<"$answer")" == "true" ]] \
@@ -209,37 +261,52 @@ choose_box() {
     echo "$SIGNOFF_AMBER_BOX"
     return
   fi
-  local -a pool=() ranked=()
-  local listed ordered
+  local -a pool=() ranked=() waiting=()
+  local listing ids ordered unreachable=0
   # Read loops over here-strings: macOS ships bash 3.2 (no `mapfile`), and an
   # Amber box has no /dev/fd (no `< <(…)`).
-  listed=$(pool_boxes) || exit 1
-  while IFS= read -r box; do [[ -z "$box" ]] || pool+=("$box"); done <<<"$listed"
+  listing=$(pool_listing) || exit 1
+  ids=$(pool_ids "$listing")
+  while IFS= read -r box; do [[ -z "$box" ]] || pool+=("$box"); done <<<"$ids"
   if (( ${#pool[@]} == 0 )); then
-    create_pool_box 1 || fail "could not create the sign-off box — reuse one you have with SIGNOFF_AMBER_BOX=<id> (list them with: ${AMBER_CLI} box ls)"
+    rc=0; box=$(create_pool_box "$listing") || rc=$?
+    (( rc == 0 )) || fail "could not create the sign-off box — reuse one you have with SIGNOFF_AMBER_BOX=<id> (list them with: ${AMBER_CLI} box ls)"
+    box_lease "$box" "$id" >/dev/null
+    echo "$box"
     return
   fi
   ordered=$(rank_boxes "$branch" "${pool[@]}")
   while IFS= read -r box; do ranked+=("$box"); done <<<"$ordered"
   for box in "${ranked[@]}"; do
-    if [[ "$(box_lease "$box")" == free ]]; then
-      echo "$box"
-      return
-    fi
+    case "$(box_lease "$box" "$id")" in
+      free) echo "$box"; return ;;
+      busy) waiting+=("$box") ;;
+      *) unreachable=$((unreachable + 1)) ;;
+    esac
   done
+  (( ${#waiting[@]} > 0 )) \
+    || fail "could not reach any of the ${#pool[@]} sign-off boxes — check them with: ${AMBER_CLI} box ls"
+  if (( unreachable > 0 )); then
+    info "Every sign-off box that answered is busy, and ${unreachable} did not answer, so none is added; queueing on ${waiting[0]}, this branch's first choice."
+    echo "${waiting[0]}"
+    return
+  fi
   local limit
   limit=$(pool_limit "${#pool[@]}")
   if (( ${#pool[@]} < limit )); then
-    if box=$(create_pool_box $(( ${#pool[@]} + 1 ))); then
+    rc=0; box=$(create_pool_box "$listing") || rc=$?
+    (( rc != 2 )) || exit 1
+    if (( rc == 0 )); then
+      box_lease "$box" "$id" >/dev/null
       echo "$box"
       return
     fi
     # create_pool_box said why (the account's limit, or no room on the server).
-    info "All ${#pool[@]} sign-off boxes are busy and no box could be added; queueing on ${ranked[0]}, this branch's first choice."
+    info "All ${#pool[@]} sign-off boxes are busy and no box could be added; queueing on ${waiting[0]}, this branch's first choice."
   else
-    info "All ${#pool[@]} sign-off boxes are busy (the pool is at its limit of ${limit}); queueing on ${ranked[0]}, this branch's first choice."
+    info "All ${#pool[@]} sign-off boxes are busy (the pool is at its limit of ${limit}); queueing on ${waiting[0]}, this branch's first choice."
   fi
-  echo "${ranked[0]}"
+  echo "${waiting[0]}"
 }
 
 # --- the run in the box ------------------------------------------------------
@@ -259,6 +326,13 @@ mkdir -p "$state/runs"
 # Exclusive: two launches must never share a run's pid, log, verdict or exit.
 mkdir "$run_dir" || { echo "✗ run directory ${run_dir} already exists — not starting"; exit 1; }
 echo $$ >"$run_dir/pid"
+
+# The launch reserved this box for this run until it takes the lease; drop the
+# reservation then, or when the run ends first. Only this run's own.
+drop_reservation() {
+  [[ "$(cat "$state/reserved/by" 2>/dev/null)" != "$id" ]] || rm -rf "$state/reserved"
+}
+trap drop_reservation EXIT
 
 # Download Debian packages as this user and unpack them under DEST, without
 # root: apt's lists and cache live under $HOME, and dpkg -x only extracts.
@@ -309,6 +383,7 @@ run() {
     flock 9
   fi
   printf 'run %s: %s @ %s since %s\n' "$id" "$branch" "${sha:0:12}" "$(date -u +%FT%TZ)" >"$state/lease.holder"
+  drop_reservation
 
   echo "Box: $(nproc) vCPU, $(free -g | awk '/^Mem:/ {print $2}') GiB memory, $(df -h "$HOME" | awk 'NR==2 {print $4}') free"
   if [[ ! -d "$checkout/.git" ]]; then
@@ -624,7 +699,7 @@ cmd_run() {
       --targeted) skip=""; shift ;;
       --no-wait) SIGNOFF_AMBER_NO_WAIT=1; shift ;;
       --detach) detach=1; shift ;;
-      -h|--help) sed -n '2,49p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+      -h|--help) awk 'NR > 1 && /^set -euo pipefail/ { exit } NR > 1' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
       *) fail "unknown option: $1 (see: scripts/signoff-amber --help)" ;;
     esac
   done
@@ -662,11 +737,11 @@ cmd_run() {
 
   load_door
   local box home id rec runner answer amber_run
-  box=$(choose_box "$branch")
-  home=$(box_sh "$box" 'mkdir -p "$HOME/.spiceai-signoff" && printf %s "$HOME"')
   # The random part keeps two launches in the same second, for the same
   # commit, from sharing a record here or a run directory in the box.
   id="$(date -u +%Y%m%dT%H%M%SZ)-${sha:0:12}-$(od -An -N3 -tx1 /dev/urandom | tr -d ' \n')"
+  box=$(choose_box "$branch" "$id")
+  home=$(box_sh "$box" 'mkdir -p "$HOME/.spiceai-signoff" && printf %s "$HOME"')
   rec=$(record_dir "$id")
   mkdir -p "${STATE_DIR}/runs"
   mkdir "$rec" || fail "run record ${rec} already exists — not starting a second run under the same id"
@@ -780,23 +855,32 @@ cmd_status() {
   command -v jq >/dev/null || fail "jq not found — install it (brew install jq)"
   load_door
   local -a pool=()
-  local box holder
+  local box holder answer total=0
   if [[ -n "${SIGNOFF_AMBER_BOX:-}" ]]; then
     pool=("$SIGNOFF_AMBER_BOX")
   else
     local listed
-    listed=$(pool_boxes) || exit 1
+    listed=$(pool_listing) || exit 1
+    total=$(jq '[.data.boxes[]?] | length' <<<"$listed")
+    listed=$(pool_ids "$listed")
     while IFS= read -r box; do [[ -z "$box" ]] || pool+=("$box"); done <<<"$listed"
   fi
   if (( ${#pool[@]} == 0 )); then
     echo "Boxes: none yet (the first sign-off creates one)"
   else
-    [[ -n "${SIGNOFF_AMBER_BOX:-}" ]] \
-      && echo "Box (SIGNOFF_AMBER_BOX):" \
-      || echo "Boxes: ${#pool[@]} (up to $(pool_limit "${#pool[@]}"))"
+    if [[ -n "${SIGNOFF_AMBER_BOX:-}" ]]; then
+      echo "Box (SIGNOFF_AMBER_BOX):"
+    elif (( total > ${#pool[@]} )); then
+      echo "Boxes: ${total}, using the oldest ${#pool[@]} (SIGNOFF_AMBER_BOXES=${SIGNOFF_AMBER_BOXES})"
+    else
+      echo "Boxes: ${#pool[@]} (up to $(pool_limit "${#pool[@]}"))"
+    fi
     for box in "${pool[@]}"; do
-      holder=$(box_sh "$box" 'f="$HOME/.spiceai-signoff"; if [ -f "$f/lease" ] && ! flock -n "$f/lease" true; then cat "$f/lease.holder"; else echo free; fi')
-      echo "  ${box}: $(amber_json box get "$box" | jq -r '.data | "\(.state), \(.vcpus) vCPU"'); lease: ${holder}"
+      # One box that does not answer must not hide the rest.
+      holder=$(box_sh "$box" 'f="$HOME/.spiceai-signoff"; if [ -f "$f/lease" ] && ! flock -n "$f/lease" true; then cat "$f/lease.holder"; else echo free; fi' 2>/dev/null) \
+        || holder="unknown (the box did not answer)"
+      answer=$(amber_json box get "$box" 2>/dev/null) || true
+      echo "  ${box}: $(jq -r 'if .ok then .data | "\(.state), \(.vcpus) vCPU" else "unreachable" end' <<<"$answer" 2>/dev/null || echo unreachable); lease: ${holder}"
     done
   fi
   if [[ -f "${STATE_DIR}/last" ]]; then
