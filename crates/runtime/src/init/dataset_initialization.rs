@@ -984,7 +984,6 @@ mod tests {
                 schema,
             )
         }
-        #[expect(clippy::too_many_arguments)]
         async fn merge_input(
             &self,
             _session: &datafusion::execution::SessionState,

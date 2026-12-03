@@ -19,6 +19,11 @@ limitations under the License.
 use datafusion::logical_expr::LogicalPlan;
 use datafusion_dml::MergeParams;
 
+/// Whether a table provider is one of the engine's tables, peeling the
+/// runtime's own wrapper layers; handed to the engine's logical rules.
+pub type TableProviderPredicate =
+    std::sync::Arc<dyn Fn(&dyn datafusion::catalog::TableProvider) -> bool + Send + Sync>;
+
 /// Sizing inputs for the engine's optimizer configuration, from the runtime's
 /// query settings and memory limit.
 #[derive(Clone, Copy, Debug)]

@@ -35,6 +35,9 @@ use spice_table::LayerWalk;
 use crate::catalog::MetadataSchema;
 use crate::store::AcceleratedStore;
 
+/// `schema` as one of the engine's metastore-backed catalog schemas.
+pub type MetadataSchemaLookup = fn(Arc<dyn SchemaProvider>) -> Option<Arc<dyn MetadataSchema>>;
+
 /// The engine's answers about values that may be its own.
 pub struct EngineHooks {
     /// The handle for `provider` when it is itself one of the engine's tables;
@@ -52,7 +55,7 @@ pub struct EngineHooks {
     /// runtime's refreshing and composed catalog wrappers.
     pub is_engine_catalog: fn(&dyn CatalogProvider) -> bool,
     /// `schema` as one of the engine's metastore-backed catalog schemas.
-    pub metadata_schema: fn(Arc<dyn SchemaProvider>) -> Option<Arc<dyn MetadataSchema>>,
+    pub metadata_schema: MetadataSchemaLookup,
     /// Whether `request_context` carries one of the engine's transactions.
     pub has_active_transaction: fn(&RequestContext) -> bool,
 }

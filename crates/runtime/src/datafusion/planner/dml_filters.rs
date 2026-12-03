@@ -47,9 +47,9 @@ pub fn extract_filters(plan: &LogicalPlan, table_name: &str) -> DFResult<Vec<Exp
 pub fn extract_update_assignments(
     plan: &LogicalPlan,
     table_name: &datafusion::common::TableReference,
-) -> DFResult<Vec<(String, Expr)>> {
+) -> Vec<(String, Expr)> {
     let LogicalPlan::Projection(proj) = plan else {
-        return Ok(Vec::new());
+        return Vec::new();
     };
 
     let mut assignments = Vec::new();
@@ -68,5 +68,5 @@ pub fn extract_update_assignments(
 
         assignments.push((col_name.clone(), alias.expr.as_ref().clone()));
     }
-    Ok(assignments)
+    assignments
 }

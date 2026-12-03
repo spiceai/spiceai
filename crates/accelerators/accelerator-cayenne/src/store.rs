@@ -40,6 +40,7 @@ pub struct CayenneStore(pub Arc<CayenneTableProvider>);
 impl CayenneStore {
     /// A handle on a write clone of `provider`, which is what every runtime
     /// write path has used to drive a Cayenne table.
+    #[must_use]
     pub fn for_write(provider: &CayenneTableProvider) -> Arc<dyn AcceleratedStore> {
         Arc::new(Self(Arc::new(provider.clone_for_write_operations())))
     }

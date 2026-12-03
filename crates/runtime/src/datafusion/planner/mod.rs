@@ -350,12 +350,11 @@ async fn plan_distributed_dml(
 ) -> DFResult<LogicalPlan> {
     let df_plan = plan_retaining_float_spellings(statement, session).await?;
 
-    if ctx.accelerator_engine.is_none() {
-        if let LogicalPlan::Dml(dml) = &df_plan {
-            if is_cayenne_table(session, &dml.table_name) {
-                return Err(data_accelerator_api::planning::engine_unavailable());
-            }
-        }
+    if ctx.accelerator_engine.is_none()
+        && let LogicalPlan::Dml(dml) = &df_plan
+        && is_cayenne_table(session, &dml.table_name)
+    {
+        return Err(data_accelerator_api::planning::engine_unavailable());
     }
     if !matches!(ctx.cluster_role, Some(ClusterRole::Scheduler)) {
         return Ok(df_plan);

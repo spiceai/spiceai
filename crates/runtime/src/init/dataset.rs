@@ -6378,7 +6378,6 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
                 schema,
             )
         }
-        #[expect(clippy::too_many_arguments)]
         async fn merge_input(
             &self,
             _session: &datafusion::execution::SessionState,

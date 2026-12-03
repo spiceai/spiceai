@@ -38,7 +38,11 @@ use cayenne::CayenneCteMaterializationPlanner;
 use data_accelerator_api::{CayenneOptimizerRules, LocalMergePlanInput};
 use datafusion::execution::SessionStateBuilder;
 use datafusion::optimizer::OptimizerRule;
-use planning::*;
+use planning::{
+    CayennePhysicalCodec, insert_cayenne_cross_join_reassociation_rule,
+    insert_cayenne_cte_materialization, insert_cayenne_filter_propagation_rule,
+    insert_cayenne_inlist_to_range_rewrite, insert_cayenne_push_down_semi_join,
+};
 
 use cayenne::optimizer_rules::{
     CayenneAntiJoinSortMergeRewriter, CayenneDynamicFilterSharing, CayenneJoinRewriter,
@@ -4112,7 +4116,6 @@ impl DataAccelerator for CayenneAccelerator {
     ) -> Arc<dyn datafusion_dml::CatalogDmlHandler> {
         Arc::new(cayenne::ddl::CayenneDmlHandler::new(catalog, schema))
     }
-    #[expect(clippy::too_many_arguments)]
     async fn merge_input(
         &self,
         session: &datafusion::execution::SessionState,
@@ -4147,7 +4150,7 @@ impl DataAccelerator for CayenneAccelerator {
         rules: &mut Vec<Arc<dyn OptimizerRule + Send + Sync>>,
         flags: CayenneOptimizerRules,
         cte: spicepod::component::runtime::CteMaterialization,
-        is_engine_table: Arc<dyn Fn(&dyn TableProvider) -> bool + Send + Sync>,
+        is_engine_table: data_accelerator_api::TableProviderPredicate,
     ) {
         if cte.is_auto() {
             insert_cayenne_cte_materialization(rules, Arc::clone(&is_engine_table));

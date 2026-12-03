@@ -70,6 +70,7 @@ pub mod store;
 pub use catalog::MetadataSchema;
 pub use planning::{
     CayenneOptimizerRules, EnginePhysicalCodec, LocalMergePlanInput, OptimizerConfigSettings,
+    TableProviderPredicate,
 };
 pub use store::{AcceleratedStore, EngineTransaction, StagedAppend, TransactionCommitError};
 
@@ -634,7 +635,7 @@ pub trait DataAccelerator: Send + Sync {
         rules: &mut Vec<Arc<dyn datafusion::optimizer::OptimizerRule + Send + Sync>>,
         flags: CayenneOptimizerRules,
         cte: spicepod::component::runtime::CteMaterialization,
-        is_engine_table: Arc<dyn Fn(&dyn TableProvider) -> bool + Send + Sync>,
+        is_engine_table: TableProviderPredicate,
     );
     fn install_physical_rules(
         &self,

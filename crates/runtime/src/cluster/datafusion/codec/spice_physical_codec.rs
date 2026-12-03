@@ -480,10 +480,10 @@ impl PhysicalExtensionCodec for SpicePhysicalCodec {
                 )),
             }
         } else {
-            if let Some(codec) = &self.engine_codec {
-                if codec.encode(node.as_ref(), buf)? {
-                    return Ok(());
-                }
+            if let Some(codec) = &self.engine_codec
+                && codec.encode(node.as_ref(), buf)?
+            {
+                return Ok(());
             }
             return self.inner.try_encode(node, buf, proto_converter);
         };

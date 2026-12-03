@@ -41,7 +41,7 @@ pub(super) fn plan_distributed_update(
     handler: Arc<dyn CatalogDmlHandler>,
 ) -> DFResult<LogicalPlan> {
     let filters = extract_filters(&dml.input, &dml.table_name.to_string())?;
-    let assignments = extract_update_assignments(&dml.input, &dml.table_name)?;
+    let assignments = extract_update_assignments(&dml.input, &dml.table_name);
 
     Ok(LogicalPlan::Extension(Extension {
         node: Arc::new(DmlExtensionNode::new(

@@ -23,13 +23,12 @@ use cayenne::{
         CayennePushDownSemiJoin, CayenneReassociateCrossJoin,
     },
 };
-use datafusion::catalog::TableProvider;
 use datafusion::optimizer::OptimizerRule;
 use std::sync::Arc;
 
 pub(super) fn insert_cayenne_cte_materialization(
     rules: &mut Vec<Arc<dyn OptimizerRule + Send + Sync>>,
-    is_engine_table: Arc<dyn Fn(&dyn TableProvider) -> bool + Send + Sync>,
+    is_engine_table: data_accelerator_api::TableProviderPredicate,
 ) {
     // Run first so the two inlined CTE copies are still identical, before
     // projection/filter pushdown specializes each reference.
@@ -50,7 +49,7 @@ pub(super) fn insert_cayenne_cte_materialization(
 
 pub(super) fn insert_cayenne_filter_propagation_rule(
     rules: &mut Vec<Arc<dyn OptimizerRule + Send + Sync>>,
-    is_engine_table: Arc<dyn Fn(&dyn TableProvider) -> bool + Send + Sync>,
+    is_engine_table: data_accelerator_api::TableProviderPredicate,
 ) {
     if !rules
         .iter()
@@ -78,7 +77,7 @@ pub(super) fn insert_cayenne_filter_propagation_rule(
 
 pub(super) fn insert_cayenne_cross_join_reassociation_rule(
     rules: &mut Vec<Arc<dyn OptimizerRule + Send + Sync>>,
-    is_engine_table: Arc<dyn Fn(&dyn TableProvider) -> bool + Send + Sync>,
+    is_engine_table: data_accelerator_api::TableProviderPredicate,
 ) {
     // Run after DataFusion has extracted join predicates from SQL `FROM`-order
     // cross joins, but before filter pushdown/physical planning consume the
@@ -112,7 +111,7 @@ pub(super) fn insert_cayenne_cross_join_reassociation_rule(
 
 pub(super) fn insert_cayenne_inlist_to_range_rewrite(
     rules: &mut Vec<Arc<dyn OptimizerRule + Send + Sync>>,
-    is_engine_table: Arc<dyn Fn(&dyn TableProvider) -> bool + Send + Sync>,
+    is_engine_table: data_accelerator_api::TableProviderPredicate,
 ) {
     // Run the IN-list → BETWEEN rewrite ahead of `simplify_expressions` so the
     // downstream simplifier can fold the resulting `Expr::Between` the same way
@@ -138,7 +137,7 @@ pub(super) fn insert_cayenne_inlist_to_range_rewrite(
 
 pub(super) fn insert_cayenne_push_down_semi_join(
     rules: &mut Vec<Arc<dyn OptimizerRule + Send + Sync>>,
-    is_engine_table: Arc<dyn Fn(&dyn TableProvider) -> bool + Send + Sync>,
+    is_engine_table: data_accelerator_api::TableProviderPredicate,
 ) {
     // Run after `decorrelate_predicate_subquery` has turned `col IN (subquery)`
     // into the `LeftSemi` join this rule pushes down, and before `push_down_filter`
