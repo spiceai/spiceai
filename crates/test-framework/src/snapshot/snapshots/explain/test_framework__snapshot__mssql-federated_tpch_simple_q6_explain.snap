@@ -12,6 +12,6 @@ description: "Query: tpch_simple_q6"
 | physical_plan | ProjectionExec: expr=[CAST(o_orderkey@0 AS Int64) + 1 as key]           |
 |               |   RepartitionExec: partitioning=RoundRobinBatch(32), input_partitions=1 |
 |               |     BytesProcessedExec                                                  |
-|               |       SqlServerExec sql=SELECT TOP 10 o_orderkey FROM orders            |
+|               |       SqlServerExec sql=SELECT TOP 10 "o_orderkey" FROM "orders"        |
 |               |                                                                         |
 +---------------+-------------------------------------------------------------------------+

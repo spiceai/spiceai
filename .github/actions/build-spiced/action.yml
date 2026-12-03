@@ -284,7 +284,7 @@ runs:
           FEATURES_FLAG="--features ${INPUT_FEATURES}"
         fi
 
-        cargo build --profile "${INPUT_RUST_PROFILE}" ${FEATURES_FLAG} -p spiced --target-dir "${RESOLVE_BUILD_PATHS_TARGET_DIR}"
+        cargo build --locked --profile "${INPUT_RUST_PROFILE}" ${FEATURES_FLAG} -p spiced --target-dir "${RESOLVE_BUILD_PATHS_TARGET_DIR}"
 
     - name: Build spice CLI
       if: inputs.build_cli == 'true'
@@ -299,7 +299,7 @@ runs:
         INPUT_RUST_PROFILE: ${{ inputs.rust_profile }}
         RESOLVE_BUILD_PATHS_TARGET_DIR: ${{ steps.resolve-build-paths.outputs.target_dir }}
       run: |
-        cargo build --profile "${INPUT_RUST_PROFILE}" -p spice --target-dir "${RESOLVE_BUILD_PATHS_TARGET_DIR}"
+        cargo build --locked --profile "${INPUT_RUST_PROFILE}" -p spice --target-dir "${RESOLVE_BUILD_PATHS_TARGET_DIR}"
 
     - name: Stage binaries
       shell: bash
