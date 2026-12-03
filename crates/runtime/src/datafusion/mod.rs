@@ -2516,9 +2516,9 @@ impl DataFusion {
 
     /// Returns the partition expression string for a table by querying the catalog provider.
     ///
-    /// Delegates to the catalog provider's [`PartitionAwareCatalog`] implementation,
-    /// which reads from the catalog's persistent metadata store (e.g. Cayenne's `SQLite`),
-    /// and returns a SQL partition expression as a string.
+    /// Asks the accelerator engine for the partition expression its catalog recorded
+    /// for the table in its persistent metadata store, and returns it as a SQL
+    /// partition expression string.
     ///
     /// This function does not parse or validate the returned string into a `DataFusion`
     /// [`Expr`]; callers that require a parsed expression must perform that parsing
@@ -8126,9 +8126,16 @@ fn strip_outer_parens(s: String) -> String {
 
 /// Resolves a table's partition expression for the engine's distributed DML,
 /// the same way [`DataFusion::get_table_partition_expr`] does.
-#[derive(Debug)]
 pub(crate) struct RuntimePartitionExprResolver {
     engine: Option<Arc<dyn data_accelerator_api::DataAccelerator>>,
+}
+
+impl std::fmt::Debug for RuntimePartitionExprResolver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RuntimePartitionExprResolver")
+            .field("engine", &self.engine.as_ref().map(|engine| engine.name()))
+            .finish()
+    }
 }
 
 impl RuntimePartitionExprResolver {

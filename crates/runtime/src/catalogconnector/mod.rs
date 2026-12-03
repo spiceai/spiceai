@@ -547,8 +547,6 @@ pub trait CatalogConnector: Send + Sync {
     }
 }
 
-pub use data_accelerator_api::PartitionAwareCatalog;
-
 fn redact_catalog_error(connector: &dyn CatalogConnector, err: Error) -> Error {
     match connector.parameters() {
         Some(params) => err.redact_secrets(params),
