@@ -229,11 +229,16 @@ choose_box() {
   done
   local limit
   limit=$(pool_limit "${#pool[@]}")
-  if (( ${#pool[@]} < limit )) && box=$(create_pool_box $(( ${#pool[@]} + 1 ))); then
-    echo "$box"
-    return
+  if (( ${#pool[@]} < limit )); then
+    if box=$(create_pool_box $(( ${#pool[@]} + 1 ))); then
+      echo "$box"
+      return
+    fi
+    # create_pool_box said why (the account's limit, or no room on the server).
+    info "All ${#pool[@]} sign-off boxes are busy and no box could be added; queueing on ${ranked[0]}, this branch's first choice."
+  else
+    info "All ${#pool[@]} sign-off boxes are busy (the pool is at its limit of ${limit}); queueing on ${ranked[0]}, this branch's first choice."
   fi
-  info "All ${#pool[@]} sign-off boxes are busy (the pool is at its limit of ${limit}); queueing on ${ranked[0]}, this branch's first choice."
   echo "${ranked[0]}"
 }
 

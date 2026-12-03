@@ -72,6 +72,9 @@ case "$1 ${2:-}" in
     id=$(sed -n "s/^${key} //p" "$W/keys" 2>/dev/null)
     if [[ -z "$id" ]]; then
       n=$(grep -c . "$W/boxes.list" 2>/dev/null || true)
+      if [[ -n "${STUB_HOST_FULL:-}" ]]; then
+        json '{ok:false,error:{code:"host_full",message:"this server has no room for a new box now",retryable:true}}'; exit 1
+      fi
       if (( ${n:-0} + ${STUB_OTHER_BOXES:-0} >= ${STUB_BOX_LIMIT:-6} )); then
         json '{ok:false,error:{code:"limit_reached",message:"the account is at its box limit"}}'; exit 1
       fi
@@ -541,6 +544,10 @@ print("\n".join(sorted(sys.argv[2:], key=lambda x: hashlib.sha256(f"{b}\n{x}".en
   got=$(STUB_BOX_LIMIT=2 STUB_OTHER_BOXES=1 launch d3)
   if [ "$(grep -c . "$W/boxes.list")" -eq 1 ] && grep -q "queueing on box_a" "$W/launch.out"; then ok=0; else ok=1; fi
   check "boxes the account uses for other things are not taken" "$ok" "$(tr '\n' ' ' <"$W/boxes.list"); $(tail -1 "$W/launch.out")"
+  got=$(STUB_BOX_LIMIT=6 STUB_HOST_FULL=1 launch d4)
+  if [ "$got" = box_a ] && [ "$(grep -c . "$W/boxes.list")" -eq 1 ] && grep -q "no room for a new box" "$W/launch.out" \
+    && grep -q "no box could be added; queueing on box_a" "$W/launch.out"; then ok=0; else ok=1; fi
+  check "a server with no room for a box queues the run, saying why" "$ok" "got $got; $(cat "$W/launch.out")"
   release
 fi
 
