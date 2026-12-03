@@ -2617,10 +2617,12 @@ mod tests {
              reaches this refusal can switch to it: {msg}"
         );
         assert!(
-            msg.contains("only once the dataset has created or loaded an acceleration snapshot")
-                && msg.contains("without one the restart reopens the stored table"),
-            "without a snapshot a `refresh_mode: changes` dataset has no checkpoint schema, so a \
-             `file_update` restart reopens the stored table instead of recreating it; promising the \
+            msg.contains(
+                "only when a dataset checkpoint records the schema the restart compares against"
+            ) && msg.contains("writes one only when it creates or loads an acceleration snapshot")
+                && msg.contains("Without a checkpoint the restart reopens the stored table"),
+            "without a checkpoint schema, which a `refresh_mode: changes` dataset writes only from a \
+             snapshot, a `file_update` restart reopens the stored table instead of recreating it; promising the \
              rebuild unconditionally sends the operator into a restart that does not apply the \
              change: {msg}"
         );
@@ -2676,7 +2678,7 @@ mod tests {
         );
         assert!(
             msg.contains("Under `mode: file` a restart reopens the stored table and refuses again"),
-            "a restart does not repair `mode: file` (or `mode: file_update` without a snapshot), and \
+            "a restart does not repair `mode: file` (or `mode: file_update` without a checkpoint), and \
              the operator must be told so or loops: {msg}"
         );
         assert!(
