@@ -126,7 +126,11 @@ impl JobStore {
     /// Takes over a queued job whose scheduler stopped: this store's node holds it from now on.
     /// The takeover lands only while the job is still queued and held as in `observed`, so of
     /// the schedulers that recover the same job one takes it over and the others get `None`.
-    pub async fn take_over_pending_job(&self, observed: &JobState) -> Result<Option<JobState>> {
+    pub async fn take_over_pending_job(
+        &self,
+        observed: &JobState,
+        submission_order: Option<u64>,
+    ) -> Result<Option<JobState>> {
         let node = self.node_id.clone();
         let (state, taken) = self
             .modify_job(&observed.job_id, |state| {
@@ -136,6 +140,9 @@ impl JobStore {
                     return Ok(false);
                 }
                 state.scheduler_node = Some(node.clone());
+                if submission_order.is_some() {
+                    state.submission_order = submission_order;
+                }
                 Ok(true)
             })
             .await?;

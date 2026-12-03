@@ -222,7 +222,11 @@ pub struct JobState {
     /// takes over the queued jobs of one that stopped starts them in this order, so jobs
     /// submitted within the same millisecond keep their submission order.
     ///
-    /// `None` for jobs persisted before this field existed; those order by `created_at_ms`.
+    /// A scheduler that takes a queued job over gives it a new order, so the record follows the
+    /// job's place in that scheduler's queue.
+    ///
+    /// `None` for jobs persisted before this field existed, or rewritten by a release that does
+    /// not know it; those order by `created_at_ms`, as before this field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub submission_order: Option<u64>,
     /// Object store version for conditional writes (e-tag tracking).
@@ -411,12 +415,16 @@ pub struct JobDriver {
     generation: u64,
 }
 
-/// Gets the current Unix timestamp in microseconds, or 0 if the system clock is before the
-/// Unix epoch.
+/// Gets the current Unix timestamp in microseconds, logging a warning if the system clock is
+/// before the Unix epoch and returning 0 as a fallback.
 pub(crate) fn now_us_or_zero() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| u64::try_from(d.as_micros()).unwrap_or(u64::MAX))
+    match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(d) => u64::try_from(d.as_micros()).unwrap_or(u64::MAX),
+        Err(e) => {
+            tracing::warn!(error = %e, "System time is before Unix epoch, using 0 for timestamp");
+            0
+        }
+    }
 }
 
 /// Gets the current Unix timestamp in milliseconds, logging a warning if the system

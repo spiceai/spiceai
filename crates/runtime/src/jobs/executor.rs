@@ -519,9 +519,16 @@ impl JobExecutor {
                         })
                 })
                 .collect();
-        // In the order the stopped scheduler admitted them: creation times alone tie for jobs
-        // submitted within the same millisecond.
-        orphaned.sort_by_key(|job| job.takeover_order());
+        // In the order the stopped scheduler queued them: creation times alone tie for jobs
+        // submitted within the same millisecond. The job id breaks any tie left, so the order
+        // never depends on the listing's.
+        orphaned.sort_by(|a, b| {
+            (a.takeover_order(), a.created_at_ms, &a.job_id).cmp(&(
+                b.takeover_order(),
+                b.created_at_ms,
+                &b.job_id,
+            ))
+        });
         for job in orphaned {
             let job_id = job.job_id.as_str();
             let owner = job.owner_scope().to_string();
@@ -542,14 +549,22 @@ impl JobExecutor {
                 }
                 continue;
             }
-            let Some(admission) = self.runner.budgets.take_over_pending(&owner, job_id) else {
+            let Some((admission, submission_order)) =
+                self.runner
+                    .budgets
+                    .take_over_pending(&owner, job_id, now_us_or_zero())
+            else {
                 tracing::debug!(
                     job_id,
                     "Not taking over the queued async query yet: its caller's queue here is full"
                 );
                 continue;
             };
-            match self.job_store.take_over_pending_job(job).await {
+            match self
+                .job_store
+                .take_over_pending_job(job, submission_order)
+                .await
+            {
                 Ok(Some(_)) => {
                     tracing::info!(
                         job_id,
@@ -2239,6 +2254,59 @@ mod tests {
             driver_of(&job_store, &second.job_id).await.as_deref(),
             Some("node-gone"),
             "the second admitted waits"
+        );
+    }
+
+    /// A queued query taken over waits behind the taking scheduler's own, and its record says so:
+    /// when that scheduler stops too, the next one starts them in the order it queued them, not
+    /// by when each was first submitted.
+    #[tokio::test]
+    async fn a_taken_over_query_keeps_its_place_through_a_second_takeover() {
+        let store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+        let first_gone = limited_executor(
+            Arc::new(JobStore::new(Arc::clone(&store), "test", "node-gone")),
+            QUEUE_ONLY,
+        );
+        let older = first_gone
+            .submit(select_one(), true, PUBLIC_JOB_OWNER.to_string())
+            .await
+            .expect("waits");
+
+        let second_store = Arc::new(JobStore::new(Arc::clone(&store), "test", "node-1"));
+        let second = limited_executor(Arc::clone(&second_store), QUEUE_TWO);
+        let own = second
+            .submit(select_one(), true, PUBLIC_JOB_OWNER.to_string())
+            .await
+            .expect("waits");
+        let jobs = second_store.list_jobs(None).await.expect("jobs listed");
+        second
+            .recover_queued(&jobs, &std::collections::HashSet::new())
+            .await;
+        let older = second_store.get_job(&older.job_id).await.expect("exists");
+        assert_eq!(older.scheduler_node.as_deref(), Some("node-1"));
+        assert!(
+            older.submission_order > own.submission_order,
+            "queued behind node-1's own: {:?} after {:?}",
+            older.submission_order,
+            own.submission_order
+        );
+
+        // node-1 stops; node-2, with room for one, takes over the one node-1 queued first.
+        let third_store = Arc::new(JobStore::new(Arc::clone(&store), "test", "node-2"));
+        let third = limited_executor(Arc::clone(&third_store), QUEUE_ONLY);
+        let jobs = third_store.list_jobs(None).await.expect("jobs listed");
+        third
+            .recover_queued(&jobs, &std::collections::HashSet::new())
+            .await;
+        assert_eq!(
+            driver_of(&third_store, &own.job_id).await.as_deref(),
+            Some("node-2"),
+            "node-1's own query was first in its queue"
+        );
+        assert_eq!(
+            driver_of(&third_store, &older.job_id).await.as_deref(),
+            Some("node-1"),
+            "the one node-1 took over waits"
         );
     }
 

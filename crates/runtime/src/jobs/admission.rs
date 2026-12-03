@@ -150,8 +150,9 @@ impl Caller {
 pub struct Budgets {
     limits: Limits,
     callers: parking_lot::Mutex<HashMap<String, Caller>>,
-    /// The last submission order [`Budgets::admit_ordered`] gave. Updated only while `callers`
-    /// is locked, so the orders follow the order queries were admitted in.
+    /// The last submission order this scheduler gave. Updated only through
+    /// [`Budgets::next_submission_order`], which takes the `callers` guard, so the orders follow
+    /// the order queries joined this scheduler's queues in.
     last_submission_order: AtomicU64,
 }
 
@@ -176,10 +177,9 @@ impl Budgets {
     /// a running slot is free and nothing waits ahead of it, waits when the queue has room, and
     /// is refused when the caller's stored results are at the budget or its queue is full.
     ///
-    /// Also returns the admitted query's submission order: `now_us`, or one more than the order
-    /// before it when that is not lower, so every query admitted here has a higher order than
-    /// the ones admitted before it. A scheduler that takes over this one's queued queries starts
-    /// them in this order.
+    /// Also returns the admitted query's submission order (see
+    /// [`Budgets::next_submission_order`]). A scheduler that takes over this one's queued
+    /// queries starts them in this order.
     pub fn admit_ordered(
         &self,
         owner: &str,
@@ -198,14 +198,17 @@ impl Budgets {
             }
         } else if caller.running.len() < limits.running && caller.pending.is_empty() {
             caller.running.insert(job_id.to_string(), 0);
-            return Ok((Admission::Run, self.next_submission_order(now_us)));
+            return Ok((Admission::Run, self.next_submission_order(&callers, now_us)));
         } else if caller.pending.len() >= limits.pending {
             Refusal::QueueFull {
                 pending: caller.pending.len(),
             }
         } else {
             caller.pending.push_back(job_id.to_string());
-            return Ok((Admission::Pending, self.next_submission_order(now_us)));
+            return Ok((
+                Admission::Pending,
+                self.next_submission_order(&callers, now_us),
+            ));
         };
         if caller.is_empty() {
             callers.remove(owner);
@@ -213,14 +216,25 @@ impl Budgets {
         Err(refusal)
     }
 
-    /// The next submission order: `now_us`, or one more than the last order when that is not
-    /// lower. Called with `callers` locked.
-    fn next_submission_order(&self, now_us: u64) -> u64 {
+    /// The next submission order, for a query joining this scheduler's queues at `now_us`
+    /// (microseconds since the Unix epoch): `now_us`, or one more than the last order when that
+    /// is not lower, so each is higher than every order this scheduler gave before it. Taking
+    /// the `callers` guard keeps the orders in the order queries join the queues.
+    ///
+    /// Orders compare across schedulers only as far as their clocks agree: after this
+    /// scheduler's clock steps back, its orders run ahead of real time until the clock catches
+    /// up. The budget, and the submission order it promises, belong to one scheduler.
+    fn next_submission_order(
+        &self,
+        _callers: &parking_lot::MutexGuard<'_, HashMap<String, Caller>>,
+        now_us: u64,
+    ) -> u64 {
         let next = |last: u64| now_us.max(last.saturating_add(1));
         match self
             .last_submission_order
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |last| Some(next(last)))
-        {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |last| {
+                Some(next(last))
+            }) {
             Ok(last) | Err(last) => next(last),
         }
     }
@@ -281,28 +295,42 @@ impl Budgets {
         false
     }
 
-    /// Admits `job_id`, a queued query taken over from a scheduler that stopped, behind this
-    /// scheduler's own queued queries, or to run when a slot is free and nothing waits. `None`
-    /// when the queue is full, so it stays where it is until a later sweep finds room.
-    pub fn take_over_pending(&self, owner: &str, job_id: &str) -> Option<Admission> {
+    /// Admits `job_id`, a queued query taken over from a scheduler that stopped, at `now_us`:
+    /// behind this scheduler's own queued queries, or to run when a slot is free and nothing
+    /// waits. `None` when the queue is full, so it stays where it is until a later sweep finds
+    /// room.
+    ///
+    /// Also returns its submission order here when it joins this scheduler's queues now, so its
+    /// record follows its place behind this scheduler's own queries; `None` when this scheduler
+    /// already holds it.
+    pub fn take_over_pending(
+        &self,
+        owner: &str,
+        job_id: &str,
+        now_us: u64,
+    ) -> Option<(Admission, Option<u64>)> {
         let limits = self.limits;
         let mut callers = self.callers.lock();
         let caller = callers.entry(owner.to_string()).or_default();
         if caller.running.contains_key(job_id) {
-            return Some(Admission::Run);
+            return Some((Admission::Run, None));
         }
         if caller.pending.iter().any(|queued| queued == job_id) {
-            return Some(Admission::Pending);
+            return Some((Admission::Pending, None));
         }
-        if caller.running.len() < limits.running && caller.pending.is_empty() {
+        let admission = if caller.running.len() < limits.running && caller.pending.is_empty() {
             caller.running.insert(job_id.to_string(), 0);
-            return Some(Admission::Run);
-        }
-        if caller.pending.len() < limits.pending {
+            Admission::Run
+        } else if caller.pending.len() < limits.pending {
             caller.pending.push_back(job_id.to_string());
-            return Some(Admission::Pending);
-        }
-        None
+            Admission::Pending
+        } else {
+            return None;
+        };
+        Some((
+            admission,
+            Some(self.next_submission_order(&callers, now_us)),
+        ))
     }
 
     /// Whether this scheduler holds `job_id` as running or queued for `owner`.
@@ -460,10 +488,15 @@ mod tests {
         assert_eq!(budgets.counts("o"), (2, 0));
         assert_eq!(budgets.admit("o", "b", 0), Ok(Admission::Pending));
         assert_eq!(
-            budgets.take_over_pending("o", "q1"),
-            Some(Admission::Pending)
+            budgets.take_over_pending("o", "q1", 0),
+            Some((Admission::Pending, Some(3)))
         );
-        assert_eq!(budgets.take_over_pending("o", "q2"), None);
+        assert_eq!(
+            budgets.take_over_pending("o", "q1", 0),
+            Some((Admission::Pending, None)),
+            "already held here: it keeps its order"
+        );
+        assert_eq!(budgets.take_over_pending("o", "q2", 0), None);
         assert_eq!(budgets.finish("o", "r1", None), vec!["b".to_string()]);
         assert_eq!(budgets.finish("o", "a", None), vec!["q1".to_string()]);
     }
