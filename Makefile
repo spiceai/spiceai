@@ -78,6 +78,12 @@ signoff:
 signoff-remote:
 	@./scripts/signoff remote
 
+# Sign-off in your own Amber box: run the checks there on the pushed HEAD, then
+# post the `signoff` status from this machine. See scripts/signoff-amber.
+.PHONY: signoff-amber
+signoff-amber:
+	@./scripts/signoff-amber
+
 .PHONY: test
 test:
 	@cargo test --locked --all --lib

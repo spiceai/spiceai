@@ -130,13 +130,21 @@ jobs:
           minio_secret_key: ${{ steps.rustfs.outputs.secret-access-key }}
           minio_session_token: ${{ steps.rustfs.outputs.session-token }}
 
+      # The lane's build compiles liteparse-pdfium-sys, whose build script downloads
+      # PDFium from a GitHub release without a retry; this puts the pinned archive
+      # where it looks first.
+      - name: Set up PDFium
+        if: needs.check_changes.outputs.relevant_changes == 'true'
+        uses: $/.github/actions/setup-pdfium
+
       # `chdb-rust`'s build script fetches libchdb into OUT_DIR and pins the
       # version it expects, so installing a copy here would be a second place to
       # keep that version right — and the stale one would win, because the build
-      # script prefers an existing library over downloading. That fetch is the
-      # only network step in this lane, so the build is retried and the run is
-      # not: the lane compares two engines' answers to the same SQL over the same
-      # data, where a mismatch is deterministic and a retry can only hide one.
+      # script prefers an existing library over downloading. With PDFium in place,
+      # that fetch is the only network step left in the build, so the build is
+      # retried and the run is not: the lane compares two engines' answers to the
+      # same SQL over the same data, where a mismatch is deterministic and a retry
+      # can only hide one.
       # Same reasoning as `retries = 0` in `.config/nextest.toml`.
       - name: Build the chDB result-correctness lane
         if: needs.check_changes.outputs.relevant_changes == 'true'
