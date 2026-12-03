@@ -264,7 +264,7 @@ mod tests {
             .with_dataset(dataset("orders", Some(unpartitioned(false))))
             .with_view(View::new("v".to_string()).with_acceleration(unpartitioned(false)))
             .build();
-        assert!(locally_accelerated_components(&app).is_empty());
+        assert_eq!(locally_accelerated_components(&app), Vec::<&str>::new());
         assert!(accelerated_tables(&Arc::new(app)).is_empty());
     }
 
