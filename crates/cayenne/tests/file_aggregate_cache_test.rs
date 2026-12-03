@@ -21,7 +21,13 @@ limitations under the License.
 //! The statements are a logs dashboard's: counts by severity, by time bucket,
 //! by service, by JSON attribute, a `LIKE` search, and a 99th percentile, each
 //! over a window `TIMESTAMP '<now>' - INTERVAL '15 minutes'` (the dashboard's
-//! `now()`, fixed so the oracle sees the same window). Every answer is compared
+//! `now()`, fixed so the oracle sees the same window). Beside them, statements
+//! that put every other function the cache admits through the same sequence:
+//! `sum`, `min`, `max`, `bool_and`, `bool_or` and `approx_distinct` (exact),
+//! `avg`, `stddev`, `var` and their population forms (within a relative 1e-9,
+//! since floating-point sums round with the order states are merged in) and
+//! `approx_median` (an estimate, within 20 ms); a group whose values are all
+//! NULL; and a filter no row passes, so every file's state is an empty one. Every answer is compared
 //! with the same SQL over a plain `DataFusion` `MemTable` holding the same rows:
 //! an oracle that shares neither the Vortex scan, the stored JSON key columns,
 //! nor the cache. Rows compare exactly and in order (each `ORDER BY` names a
@@ -37,8 +43,10 @@ use crate::common;
 
 use std::sync::{Arc, LazyLock};
 
-use arrow::array::{Array, RecordBatch, StringArray, TimestampNanosecondArray};
-use arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
+use arrow::array::{
+    Array, ArrayRef, AsArray, RecordBatch, StringArray, TimestampNanosecondArray,
+};
+use arrow::datatypes::{DataType, Field, Int64Type, Schema, SchemaRef, TimeUnit};
 use arrow::util::display::array_value_to_string;
 use cayenne::json_shred::CayenneJsonKeyRewrite;
 use cayenne::metadata::{CreateTableOptions, VortexConfig};
@@ -48,6 +56,7 @@ use common::{BackendType, TestFixture};
 use datafusion::datasource::{MemTable, TableProvider};
 use datafusion::execution::runtime_env::RuntimeEnv;
 use datafusion::execution::session_state::SessionStateBuilder;
+use datafusion::logical_expr::{Accumulator, Volatility, create_udaf};
 use datafusion::prelude::{SessionConfig, SessionContext, col, lit};
 use datafusion::scalar::ScalarValue;
 
@@ -114,6 +123,41 @@ const STATEMENTS: &[(&str, &str)] = &[
          FROM otel_logs WHERE timestamp > TIMESTAMP '{now}' - INTERVAL '15 minutes' \
          GROUP BY 1 ORDER BY p99_ms DESC",
     ),
+    (
+        "durations",
+        "SELECT service_name, count(d) AS n, sum(d) AS total, min(d) AS lo, max(d) AS hi, \
+         bool_and(d > 1) AS all_over_1, bool_or(d > 999) AS any_over_999, \
+         approx_distinct(d) AS distinct_d \
+         FROM (SELECT service_name, json_get_int(attributes, 'duration_ms') AS d FROM otel_logs \
+         WHERE timestamp > TIMESTAMP '{now}' - INTERVAL '15 minutes') \
+         GROUP BY 1 ORDER BY service_name NULLS FIRST",
+    ),
+    (
+        "moments",
+        "SELECT service_name, avg(d) AS mean, stddev(d) AS sd, stddev_pop(d) AS sd_pop, \
+         var(d) AS v, var_pop(d) AS v_pop, approx_median(d) AS median \
+         FROM (SELECT service_name, json_get_int(attributes, 'duration_ms') AS d FROM otel_logs \
+         WHERE timestamp > TIMESTAMP '{now}' - INTERVAL '15 minutes') \
+         GROUP BY 1 ORDER BY service_name NULLS FIRST",
+    ),
+    (
+        "nulls",
+        "SELECT severity_text, count(*) AS n, count(m) AS n_values, sum(m) AS total, \
+         min(m) AS lo, max(m) AS hi, avg(m) AS mean, bool_or(m > 0) AS any_positive \
+         FROM (SELECT severity_text, CASE WHEN severity_text = 'ERROR' THEN NULL \
+         ELSE json_get_int(attributes, 'duration_ms') END AS m FROM otel_logs \
+         WHERE timestamp > TIMESTAMP '{now}' - INTERVAL '15 minutes') \
+         GROUP BY 1 ORDER BY severity_text NULLS FIRST",
+    ),
+    (
+        "empty",
+        "SELECT count(*) AS n, count(d) AS n_values, sum(d) AS total, min(d) AS lo, \
+         max(d) AS hi, avg(d) AS mean, bool_and(d > 0) AS all_positive, \
+         approx_distinct(d) AS distinct_d \
+         FROM (SELECT json_get_int(attributes, 'duration_ms') AS d FROM otel_logs \
+         WHERE body LIKE '%no such text%' \
+         AND timestamp > TIMESTAMP '{now}' - INTERVAL '15 minutes')",
+    ),
 ];
 
 /// The statement whose answer is an estimate, compared within a tolerance.
@@ -122,8 +166,41 @@ const ESTIMATED: &str = "p99";
 /// How far the estimated 99th percentile may differ from the oracle's.
 const P99_TOLERANCE_MS: f64 = 20.0;
 
+/// How one column of an answer is compared with the oracle's.
+#[derive(Debug, Clone, Copy)]
+enum Tolerance {
+    /// The same rendered value.
+    Exact,
+    /// Both NULL, or numbers within this fraction of the oracle's.
+    Relative(f64),
+    /// Both NULL, or numbers within this distance of the oracle's.
+    Absolute(f64),
+}
+
+/// The statements compared column by column within a tolerance, with each
+/// column's tolerance: the service exactly, the floating-point moments within
+/// a relative 1e-9, the estimated median like the 99th percentile.
+const TOLERANT: &[(&str, &[Tolerance])] = &[(
+    "moments",
+    &[
+        Tolerance::Exact,
+        Tolerance::Relative(1e-9),
+        Tolerance::Relative(1e-9),
+        Tolerance::Relative(1e-9),
+        Tolerance::Relative(1e-9),
+        Tolerance::Relative(1e-9),
+        Tolerance::Absolute(P99_TOLERANCE_MS),
+    ],
+)];
+
+/// The statements whose answers hold a zero by design (a group of NULL values,
+/// a filter no row passes), exempt from the check that an answer holds no zero
+/// count; each still has to return rows, and the cache counters still have to
+/// show its files were filled and answered.
+const ZERO_BY_DESIGN: &[&str] = &["nulls", "empty"];
+
 /// The statements whose 15-minute window holds whole files to cache.
-const FIFTEEN_MINUTE_STATEMENTS: u64 = 7;
+const FIFTEEN_MINUTE_STATEMENTS: u64 = 11;
 
 fn schema() -> SchemaRef {
     Arc::new(Schema::new(vec![
@@ -397,8 +474,9 @@ impl Fixture {
             let expected = rendered(&oracle, &sql).await?;
             // The five-minute window holds no row until the fifth file lands;
             // every other statement must find rows.
-            let vacuous =
-                expected.is_empty() || expected.iter().any(|row| row.iter().any(|v| v == "0"));
+            let vacuous = expected.is_empty()
+                || (!ZERO_BY_DESIGN.contains(name)
+                    && expected.iter().any(|row| row.iter().any(|v| v == "0")));
             if vacuous && *name != "errors_5m" {
                 return Err(format!(
                     "{label}: {name} over the window ending {now} must find rows, so the comparison is not vacuous; the oracle answered {expected:?}"
@@ -407,6 +485,8 @@ impl Fixture {
             }
             if *name == ESTIMATED {
                 compare_estimates(label, name, &actual, &expected)?;
+            } else if let Some((_, tolerances)) = TOLERANT.iter().find(|(n, _)| n == name) {
+                compare_within(label, name, tolerances, &actual, &expected)?;
             } else if actual != expected {
                 let plan = rendered(&self.ctx, &format!("EXPLAIN {sql}")).await?;
                 return Err(format!(
@@ -481,6 +561,56 @@ fn compare_estimates(
                 "{label}: {name} estimated {value} for service {service}, the oracle {oracle}: more than {P99_TOLERANCE_MS} apart"
             )
             .into());
+        }
+    }
+    Ok(())
+}
+
+/// Each row of `actual` against the same row of `expected`, each column within
+/// its [`Tolerance`].
+fn compare_within(
+    label: &str,
+    name: &str,
+    tolerances: &[Tolerance],
+    actual: &[Vec<String>],
+    expected: &[Vec<String>],
+) -> TestResult {
+    if actual.len() != expected.len() {
+        return Err(format!(
+            "{label}: {name} answered {} rows, the oracle {}: {actual:?} vs {expected:?}",
+            actual.len(),
+            expected.len()
+        )
+        .into());
+    }
+    for (row, (got, want)) in actual.iter().zip(expected).enumerate() {
+        if got.len() != tolerances.len() || want.len() != tolerances.len() {
+            return Err(format!(
+                "{label}: {name} row {row} has {} columns, the oracle's {}, the tolerances {}",
+                got.len(),
+                want.len(),
+                tolerances.len()
+            )
+            .into());
+        }
+        for ((value, oracle), tolerance) in got.iter().zip(want).zip(tolerances) {
+            let close = match tolerance {
+                Tolerance::Exact => value == oracle,
+                _ if value == "NULL" || oracle == "NULL" => value == oracle,
+                Tolerance::Relative(fraction) => {
+                    let (value, oracle) = (value.parse::<f64>()?, oracle.parse::<f64>()?);
+                    (value - oracle).abs() <= fraction * oracle.abs()
+                }
+                Tolerance::Absolute(distance) => {
+                    (value.parse::<f64>()? - oracle.parse::<f64>()?).abs() <= *distance
+                }
+            };
+            if !close {
+                return Err(format!(
+                    "{label}: {name} row {row} answered {got:?}, the oracle {want:?}: {value} and {oracle} differ beyond {tolerance:?}"
+                )
+                .into());
+            }
         }
     }
     Ok(())
@@ -589,4 +719,82 @@ fn sliding_window_aggregates_match_the_oracle_object_native() -> Result<(), Stri
         BackendType::ObjectNative,
         sliding_window_aggregates_match_the_oracle,
     )
+}
+
+/// A `sum` over `Int64` built with [`create_udaf`], so a test can register it
+/// under the built-in's name with a volatility of its choosing.
+#[derive(Debug, Default)]
+struct Int64Sum(Option<i64>);
+
+impl Accumulator for Int64Sum {
+    fn update_batch(&mut self, values: &[ArrayRef]) -> datafusion::error::Result<()> {
+        if let Some(sum) = values
+            .first()
+            .and_then(|values| arrow::compute::sum(values.as_primitive::<Int64Type>()))
+        {
+            self.0 = Some(self.0.unwrap_or(0) + sum);
+        }
+        Ok(())
+    }
+
+    fn merge_batch(&mut self, states: &[ArrayRef]) -> datafusion::error::Result<()> {
+        self.update_batch(states)
+    }
+
+    fn state(&mut self) -> datafusion::error::Result<Vec<ScalarValue>> {
+        Ok(vec![ScalarValue::Int64(self.0)])
+    }
+
+    fn evaluate(&mut self) -> datafusion::error::Result<ScalarValue> {
+        Ok(ScalarValue::Int64(self.0))
+    }
+
+    fn size(&self) -> usize {
+        std::mem::size_of_val(self)
+    }
+}
+
+/// An aggregate that declares repeated evaluation may change its result is
+/// never answered from the cache: its partial aggregate is left unwrapped,
+/// while the same aggregate declared immutable is wrapped.
+async fn a_volatile_aggregate_is_not_cached(fixture: TestFixture) -> TestResult {
+    let mut table = Fixture::new(&fixture).await?;
+    for k in 0..4 {
+        table.insert(file_rows(k)?).await?;
+    }
+    let sql = format!(
+        "EXPLAIN SELECT service_name, sum(d) AS total \
+         FROM (SELECT service_name, json_get_int(attributes, 'duration_ms') AS d FROM otel_logs \
+         WHERE timestamp > TIMESTAMP '{}' - INTERVAL '15 minutes') GROUP BY 1",
+        at(25, 0)
+    );
+    for (volatility, wrapped) in [(Volatility::Immutable, true), (Volatility::Volatile, false)] {
+        table.ctx.register_udaf(create_udaf(
+            "sum",
+            vec![DataType::Int64],
+            Arc::new(DataType::Int64),
+            volatility,
+            Arc::new(|_| Ok(Box::new(Int64Sum::default()))),
+            Arc::new(vec![DataType::Int64]),
+        ));
+        let plan = rendered(&table.ctx, &sql)
+            .await?
+            .into_iter()
+            .map(|row| row.join(" | "))
+            .collect::<Vec<_>>()
+            .join("\n");
+        if plan.contains("CayenneFileAggregateExec") != wrapped {
+            return Err(format!(
+                "a {volatility:?} sum must {}be served by the per-file aggregate cache:\n{plan}",
+                if wrapped { "" } else { "not " }
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_volatile_aggregate_is_not_cached_sqlite() -> Result<(), String> {
+    common::run_with_backend_blocking(BackendType::Sqlite, a_volatile_aggregate_is_not_cached)
 }
