@@ -830,56 +830,63 @@
       "who": "object-native-s3",
       "key": "start: {\"ready-timeout\":\"60s\"}",
       "kind": "error",
-      "signature": "spiced not ready: a dataset is in Error: [{\"acceleration_enabled\":true,\"from\":\"mysql:orders\",\"name\":\"orders\",\"properties\":{\"search\":\"unsupported\",\"vector_search\":\"unsupported\"},\"replication_enabled\":false,\"status\":\"Ready\"},{\"acceleration_enabled\":true,\"error\":{\"category\":\"dataset\",\"code\":\"dataset.co",
-      "group": "cdc-mysql"
+      "signature": "spiced not ready: a dataset is in Error: [{\"acceleration_enabled\":true,\"from\":\"mysql:orders\",\"name\":\"orders\",\"properties\":{\"search\":\"unsupported\",\"vector_search\":\"unsupported\"},\"replication_enabled\":false,\"status\":\"Ready\",\"writer\":\"<instance>\"},{\"acceleration_enabled\":true,\"error\":{\"category\":\"datas",
+      "group": "cdc-mysql",
+      "pattern": "spiced not ready: a dataset is in Error: .*\"code\":\"dataset\\.connection\".*cannot resume mysql binlog for customers: layout/schema drift"
     },
     {
       "run": "mysql-cdc-parity",
       "who": "object-native-s3-latency",
       "key": "start: {\"ready-timeout\":\"60s\"}",
       "kind": "error",
-      "signature": "spiced not ready: a dataset is in Error: [{\"acceleration_enabled\":true,\"from\":\"mysql:orders\",\"name\":\"orders\",\"properties\":{\"search\":\"unsupported\",\"vector_search\":\"unsupported\"},\"replication_enabled\":false,\"status\":\"Ready\"},{\"acceleration_enabled\":true,\"error\":{\"category\":\"dataset\",\"code\":\"dataset.co",
-      "group": "cdc-mysql"
-    },
-    {
-      "run": "mysql-cdc-parity",
-      "who": "sqlite-key",
-      "key": "restart: {}",
-      "kind": "error",
-      "signature": "spiced not ready: a dataset is in Error: [{\"acceleration_enabled\":true,\"from\":\"mysql:orders\",\"name\":\"orders\",\"properties\":{\"search\":\"unsupported\",\"vector_search\":\"unsupported\"},\"replication_enabled\":false,\"status\":\"Ready\"},{\"acceleration_enabled\":true,\"error\":{\"category\":\"dataset\",\"code\":\"dataset.co",
-      "group": "cdc-mysql"
-    },
-    {
-      "run": "mysql-cdc-parity",
-      "who": "sqlite-position",
-      "key": "restart: {}",
-      "kind": "error",
-      "signature": "spiced not ready: a dataset is in Error: [{\"acceleration_enabled\":true,\"from\":\"mysql:orders\",\"name\":\"orders\",\"properties\":{\"search\":\"unsupported\",\"vector_search\":\"unsupported\"},\"replication_enabled\":false,\"status\":\"Ready\"},{\"acceleration_enabled\":true,\"error\":{\"category\":\"dataset\",\"code\":\"dataset.co",
-      "group": "cdc-mysql"
-    },
-    {
-      "run": "mysql-cdc-parity",
-      "who": "object-native-key",
-      "key": "restart: {}",
-      "kind": "error",
-      "signature": "spiced not ready: a dataset is in Error: [{\"acceleration_enabled\":true,\"from\":\"mysql:orders\",\"name\":\"orders\",\"properties\":{\"search\":\"unsupported\",\"vector_search\":\"unsupported\"},\"replication_enabled\":false,\"status\":\"Ready\"},{\"acceleration_enabled\":true,\"error\":{\"category\":\"dataset\",\"code\":\"dataset.co",
-      "group": "cdc-mysql"
-    },
-    {
-      "run": "mysql-cdc-parity",
-      "who": "object-native-position",
-      "key": "restart: {}",
-      "kind": "error",
-      "signature": "spiced not ready: a dataset is in Error: [{\"acceleration_enabled\":true,\"from\":\"mysql:orders\",\"name\":\"orders\",\"properties\":{\"search\":\"unsupported\",\"vector_search\":\"unsupported\"},\"replication_enabled\":false,\"status\":\"Ready\"},{\"acceleration_enabled\":true,\"error\":{\"category\":\"dataset\",\"code\":\"dataset.co",
-      "group": "cdc-mysql"
+      "signature": "spiced not ready: a dataset is in Error: [{\"acceleration_enabled\":true,\"from\":\"mysql:orders\",\"name\":\"orders\",\"properties\":{\"search\":\"unsupported\",\"vector_search\":\"unsupported\"},\"replication_enabled\":false,\"status\":\"Ready\",\"writer\":\"<instance>\"},{\"acceleration_enabled\":true,\"error\":{\"category\":\"datas",
+      "group": "cdc-mysql",
+      "pattern": "spiced not ready: a dataset is in Error: .*\"code\":\"dataset\\.connection\".*cannot resume mysql binlog for customers: layout/schema drift"
     },
     {
       "run": "mysql-cdc-parity",
       "who": "object-native",
       "key": "restart: {}",
       "kind": "error",
-      "signature": "spiced not ready: a dataset is in Error: [{\"acceleration_enabled\":true,\"from\":\"mysql:orders\",\"name\":\"orders\",\"properties\":{\"search\":\"unsupported\",\"vector_search\":\"unsupported\"},\"replication_enabled\":false,\"status\":\"Ready\"},{\"acceleration_enabled\":true,\"error\":{\"category\":\"dataset\",\"code\":\"dataset.co",
-      "group": "cdc-mysql"
+      "signature": "spiced not ready: a dataset is in Error: [{\"acceleration_enabled\":true,\"from\":\"mysql:orders\",\"name\":\"orders\",\"properties\":{\"search\":\"unsupported\",\"vector_search\":\"unsupported\"},\"replication_enabled\":false,\"status\":\"Ready\",\"writer\":\"<instance>\"},{\"acceleration_enabled\":true,\"error\":{\"category\":\"datas",
+      "group": "cdc-mysql",
+      "pattern": "spiced not ready: a dataset is in Error: .*\"code\":\"dataset\\.connection\".*cannot resume mysql binlog for customers: layout/schema drift"
+    },
+    {
+      "run": "mysql-cdc-parity",
+      "who": "object-native-key",
+      "key": "restart: {}",
+      "kind": "error",
+      "signature": "spiced not ready: a dataset is in Error: [{\"acceleration_enabled\":true,\"from\":\"mysql:orders\",\"name\":\"orders\",\"properties\":{\"search\":\"unsupported\",\"vector_search\":\"unsupported\"},\"replication_enabled\":false,\"status\":\"Ready\",\"writer\":\"<instance>\"},{\"acceleration_enabled\":true,\"error\":{\"category\":\"datas",
+      "group": "cdc-mysql",
+      "pattern": "spiced not ready: a dataset is in Error: .*\"code\":\"dataset\\.connection\".*cannot resume mysql binlog for customers: layout/schema drift"
+    },
+    {
+      "run": "mysql-cdc-parity",
+      "who": "object-native-position",
+      "key": "restart: {}",
+      "kind": "error",
+      "signature": "spiced not ready: a dataset is in Error: [{\"acceleration_enabled\":true,\"from\":\"mysql:orders\",\"name\":\"orders\",\"properties\":{\"search\":\"unsupported\",\"vector_search\":\"unsupported\"},\"replication_enabled\":false,\"status\":\"Ready\",\"writer\":\"<instance>\"},{\"acceleration_enabled\":true,\"error\":{\"category\":\"datas",
+      "group": "cdc-mysql",
+      "pattern": "spiced not ready: a dataset is in Error: .*\"code\":\"dataset\\.connection\".*cannot resume mysql binlog for customers: layout/schema drift"
+    },
+    {
+      "run": "mysql-cdc-parity",
+      "who": "sqlite-key",
+      "key": "restart: {}",
+      "kind": "error",
+      "signature": "spiced not ready: a dataset is in Error: [{\"acceleration_enabled\":true,\"from\":\"mysql:orders\",\"name\":\"orders\",\"properties\":{\"search\":\"unsupported\",\"vector_search\":\"unsupported\"},\"replication_enabled\":false,\"status\":\"Ready\",\"writer\":\"<instance>\"},{\"acceleration_enabled\":true,\"error\":{\"category\":\"datas",
+      "group": "cdc-mysql",
+      "pattern": "spiced not ready: a dataset is in Error: .*\"code\":\"dataset\\.connection\".*cannot resume mysql binlog for customers: layout/schema drift"
+    },
+    {
+      "run": "mysql-cdc-parity",
+      "who": "sqlite-position",
+      "key": "restart: {}",
+      "kind": "error",
+      "signature": "spiced not ready: a dataset is in Error: [{\"acceleration_enabled\":true,\"from\":\"mysql:orders\",\"name\":\"orders\",\"properties\":{\"search\":\"unsupported\",\"vector_search\":\"unsupported\"},\"replication_enabled\":false,\"status\":\"Ready\",\"writer\":\"<instance>\"},{\"acceleration_enabled\":true,\"error\":{\"category\":\"datas",
+      "group": "cdc-mysql",
+      "pattern": "spiced not ready: a dataset is in Error: .*\"code\":\"dataset\\.connection\".*cannot resume mysql binlog for customers: layout/schema drift"
     }
   ],
   "mysql-cdc-shared-binlog": [
@@ -1092,35 +1099,35 @@
     {
       "run": "object-native-replicas-takeover[src=debezium]",
       "who": "b",
-      "key": "query: SELECT count(*) AS n, count(DISTINCT id) AS ids, sum(v) AS total, sum(id * v) AS weighted FROM events",
+      "key": "query: SELECT count(*) - count(DISTINCT id) AS duplicate_rows FROM events",
       "kind": "wrong-answer",
-      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: DataMismatch { column: \"n\", row_number: 1, expected: \"\\\"17796\\\"\", actual: \"\\\"18255\\\"\" }",
+      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: DataMismatch { column: \"duplicate_rows\", row_number: 1, expected: \"\\\"0\\\"\", actual: \"\\\"<duplicates>\\\"\" }",
       "group": "cayenne",
       "may-pass": true,
       "varies": true,
-      "pattern": "answer differs from the expected one: DataMismatch \\{ column: \"n\", row_number: [0-9]+,"
+      "pattern": "answer differs from the expected one: DataMismatch \\{ column: \"duplicate_rows\", row_number: [0-9]+, expected: \"\\\\\"0\\\\\"\", actual: \"\\\\\"[1-9][0-9]*\\\\\"\" \\}"
     },
     {
       "run": "object-native-replicas-takeover[src=debezium]",
       "who": "b",
-      "key": "query: SELECT count(*) AS n, count(DISTINCT id) AS ids, sum(v) AS total, sum(id * v) AS weighted FROM events #2",
+      "key": "query: SELECT count(*) - count(DISTINCT id) AS duplicate_rows FROM events #2",
       "kind": "wrong-answer",
-      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: DataMismatch { column: \"n\", row_number: 1, expected: \"\\\"17023\\\"\", actual: \"\\\"17449\\\"\" }",
+      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: DataMismatch { column: \"duplicate_rows\", row_number: 1, expected: \"\\\"0\\\"\", actual: \"\\\"<duplicates>\\\"\" }",
       "group": "cayenne",
       "may-pass": true,
       "varies": true,
-      "pattern": "answer differs from the expected one: DataMismatch \\{ column: \"n\", row_number: [0-9]+,"
+      "pattern": "answer differs from the expected one: DataMismatch \\{ column: \"duplicate_rows\", row_number: [0-9]+, expected: \"\\\\\"0\\\\\"\", actual: \"\\\\\"[1-9][0-9]*\\\\\"\" \\}"
     },
     {
       "run": "object-native-replicas-takeover[src=debezium]",
       "who": "a",
-      "key": "query: SELECT count(*) AS n, count(DISTINCT id) AS ids, sum(v) AS total, sum(id * v) AS weighted FROM events #3",
+      "key": "query: SELECT count(*) - count(DISTINCT id) AS duplicate_rows FROM events #3",
       "kind": "wrong-answer",
-      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: DataMismatch { column: \"n\", row_number: 1, expected: \"\\\"17023\\\"\", actual: \"\\\"17449\\\"\" }",
+      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: DataMismatch { column: \"duplicate_rows\", row_number: 1, expected: \"\\\"0\\\"\", actual: \"\\\"<duplicates>\\\"\" }",
       "group": "cayenne",
       "may-pass": true,
       "varies": true,
-      "pattern": "answer differs from the expected one: DataMismatch \\{ column: \"n\", row_number: [0-9]+,"
+      "pattern": "answer differs from the expected one: DataMismatch \\{ column: \"duplicate_rows\", row_number: [0-9]+, expected: \"\\\\\"0\\\\\"\", actual: \"\\\\\"[1-9][0-9]*\\\\\"\" \\}"
     },
     {
       "run": "object-native-replicas-takeover[src=postgres]",
@@ -1143,13 +1150,13 @@
     {
       "run": "object-native-replicas-takeover[src=postgres]",
       "who": "a",
-      "key": "query: SELECT batch, count(*) AS n, count(DISTINCT id) AS ids, sum(v) AS total FROM events GROUP BY batch ORDER BY batch #4",
+      "key": "query: SELECT batch, count(*) - count(DISTINCT id) AS duplicate_rows FROM events GROUP BY batch ORDER BY batch",
       "kind": "wrong-answer",
-      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: DataMismatch { column: \"n\", row_number: 5, expected: \"\\\"1000\\\"\", actual: \"\\\"2000\\\"\" }",
+      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: DataMismatch { column: \"duplicate_rows\", row_number: 5, expected: \"\\\"0\\\"\", actual: \"\\\"<duplicates>\\\"\" }",
       "group": "cayenne",
       "may-pass": true,
       "varies": true,
-      "pattern": "answer differs from the expected one: DataMismatch \\{ column: \"n\", row_number: [0-9]+,"
+      "pattern": "answer differs from the expected one: DataMismatch \\{ column: \"duplicate_rows\", row_number: [0-9]+, expected: \"\\\\\"0\\\\\"\", actual: \"\\\\\"[1-9][0-9]*\\\\\"\" \\}"
     }
   ],
   "postgres-cdc-atomicity": [
