@@ -282,7 +282,7 @@ request rather than in batches.
 
 ## Writer-lease traces
 
-`standby-retake.jsonl` holds the 6 witnesses of `standby-retake`,
+`standby-retake.jsonl` holds the 8 witnesses of `standby-retake`,
 `standby-retake-walk.jsonl` 20 walks of it (seed 42, 40 steps), and
 `standby-split-generations.jsonl` the counterexample of the control
 `standby-retake-split-generations` for "a head takeover carries its lease's
