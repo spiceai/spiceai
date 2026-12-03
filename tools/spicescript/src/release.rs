@@ -510,8 +510,9 @@ async fn scratch_dir(name: &str) -> Result<PathBuf> {
 async fn scratch_dir_in(base: &Path, name: &str) -> Result<PathBuf> {
     let parent = base.to_path_buf();
     let root = tokio::task::spawn_blocking(move || {
+        // The checked path, symlinks resolved, is the one used from here on.
         #[cfg(unix)]
-        ensure_others_cannot_replace(&parent)?;
+        let parent = ensure_others_cannot_replace(&parent)?;
         let mut builder = tempfile::Builder::new();
         builder.prefix("spicescript-");
         // tempfile leaves the mode to the umask unless it is given one.
@@ -538,12 +539,14 @@ async fn scratch_dir_in(base: &Path, name: &str) -> Result<PathBuf> {
     Ok(dir)
 }
 
-/// Fails when another user could rename or replace a directory on the way to
-/// `base`, and with it the binary checked there before it runs: every
-/// directory from the root down must belong to this user or root, and one that
-/// everyone may write must be sticky, as `/tmp` is.
+/// `base` with its symlinks resolved, or an error when another user could
+/// rename or replace a directory on that path, and with it the binary checked
+/// there before it runs: every directory from the root down must belong to
+/// this user or root, and one that other users may write must be sticky, as
+/// `/tmp` is. ACLs are not read: a grant on this path is the owner's choice to
+/// trust that user.
 #[cfg(unix)]
-fn ensure_others_cannot_replace(base: &Path) -> Result<()> {
+fn ensure_others_cannot_replace(base: &Path) -> Result<PathBuf> {
     use std::os::unix::fs::MetadataExt;
     let resolved = std::fs::canonicalize(base).with_context(|| {
         format!(
@@ -556,22 +559,22 @@ fn ensure_others_cannot_replace(base: &Path) -> Result<()> {
         let meta = std::fs::metadata(dir)
             .with_context(|| format!("Failed to read the temporary directory {}", dir.display()))?;
         let owner_trusted = meta.uid() == me || meta.uid() == 0;
-        let open_to_all = meta.mode() & 0o002 != 0 && meta.mode() & 0o1000 == 0;
+        let open_to_others = meta.mode() & 0o022 != 0 && meta.mode() & 0o1000 == 0;
         ensure!(
-            owner_trusted && !open_to_all,
+            owner_trusted && !open_to_others,
             "Failed to unpack a base release under {}: {} {}, so another user could replace \
              the binary spicescript checks before it runs it. Set RUNNER_TEMP (or TMPDIR) to a \
              directory only you can write.",
             base.display(),
             dir.display(),
             if owner_trusted {
-                "is writable by every user and not sticky"
+                "is writable by other users and not sticky"
             } else {
                 "belongs to another user"
             }
         );
     }
-    Ok(())
+    Ok(resolved)
 }
 
 async fn download(version: &str, asset: &str, archive: &Path) -> Result<()> {
@@ -691,9 +694,10 @@ mod tests {
     #[tokio::test]
     async fn a_scratch_directory_is_new_private_and_never_one_planted_before_it() {
         let base = tempfile::tempdir().expect("base dir");
+        // Scratch directories are made on the resolved path (macOS `/var` is a link).
+        let base_path = std::fs::canonicalize(base.path()).expect("canonical base");
         let name = "spiced-1.2.3";
-        let planted = base
-            .path()
+        let planted = base_path
             .join(format!("spicescript-{}", std::process::id()))
             .join(name);
         std::fs::create_dir_all(&planted).expect("planted dir");
@@ -720,7 +724,7 @@ mod tests {
                 dir.display()
             );
             let root = dir.parent().expect("a parent");
-            assert!(root.starts_with(base.path()), "{}", root.display());
+            assert!(root.starts_with(&base_path), "{}", root.display());
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
@@ -744,15 +748,23 @@ mod tests {
         let outer = tempfile::tempdir().expect("outer dir");
         let base = outer.path().join("shared");
         std::fs::create_dir(&base).expect("base dir");
-        for (mode, allowed) in [(0o777, false), (0o1777, true), (0o755, true), (0o700, true)] {
+        let resolved = std::fs::canonicalize(&base).expect("canonical base");
+        for (mode, allowed) in [
+            (0o777, false),
+            (0o775, false),
+            (0o1777, true),
+            (0o1775, true),
+            (0o755, true),
+            (0o700, true),
+        ] {
             std::fs::set_permissions(&base, std::fs::Permissions::from_mode(mode)).expect("chmod");
             let made = scratch_dir_in(&base, "spiced-1.2.3").await;
             match (allowed, made) {
-                (true, Ok(dir)) => assert!(dir.starts_with(&base), "{}", dir.display()),
+                (true, Ok(dir)) => assert!(dir.starts_with(&resolved), "{}", dir.display()),
                 (false, Err(e)) => {
                     let message = e.to_string();
                     assert!(
-                        message.contains("is writable by every user and not sticky")
+                        message.contains("is writable by other users and not sticky")
                             && message.contains(&base.display().to_string()),
                         "{message}"
                     );
@@ -764,7 +776,28 @@ mod tests {
             .expect("read base")
             .filter_map(Result::ok)
             .count();
-        assert_eq!(leftovers, 3, "only the allowed modes created a directory");
+        assert_eq!(leftovers, 4, "only the allowed modes created a directory");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_scratch_directory_is_made_on_the_path_that_was_checked() {
+        let outer = tempfile::tempdir().expect("outer dir");
+        let real = outer.path().join("real");
+        std::fs::create_dir(&real).expect("real dir");
+        let link = outer.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).expect("symlink");
+        let dir = scratch_dir_in(&link, "spiced-1.2.3")
+            .await
+            .expect("scratch dir");
+        let real = std::fs::canonicalize(&real).expect("canonical real dir");
+        assert!(
+            dir.starts_with(&real),
+            "{} is under {}",
+            dir.display(),
+            real.display()
+        );
+        assert!(!dir.starts_with(&link), "{} names the link", dir.display());
     }
 
     #[test]
