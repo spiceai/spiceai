@@ -99,7 +99,9 @@ use futures::future::{BoxFuture, Shared};
 use object_store::path::Path;
 use parking_lot::Mutex;
 use roaring::RoaringTreemap;
-use vortex_datafusion::{VortexAccessPlan, VortexConjunctEvaluator, VortexRuntimeAccessPlanProvider};
+use vortex_datafusion::{
+    VortexAccessPlan, VortexConjunctEvaluator, VortexRuntimeAccessPlanProvider,
+};
 use vortex_scan::selection::Selection;
 
 /// Bytes of cached positions every table together may hold.
@@ -544,15 +546,12 @@ impl PredicateCacheScan {
     /// A scan view for a query whose filters are `filters`, or `None` when no
     /// filter can hold a conjunct worth caching, so the scan registers nothing.
     pub(crate) fn for_filters(cache: &Arc<PredicateCache>, filters: &[Expr]) -> Option<Arc<Self>> {
-        filters
-            .iter()
-            .any(may_hold_cacheable_conjunct)
-            .then(|| {
-                Arc::new(Self {
-                    cache: Arc::clone(cache),
-                    admitted: OnceLock::new(),
-                })
+        filters.iter().any(may_hold_cacheable_conjunct).then(|| {
+            Arc::new(Self {
+                cache: Arc::clone(cache),
+                admitted: OnceLock::new(),
             })
+        })
     }
 
     /// The runtime access plan provider for one file branch of the scan, whose
@@ -599,8 +598,7 @@ impl VortexRuntimeAccessPlanProvider for PredicateCacheAccessPlanProvider {
         let mut selection: Option<RoaringTreemap> = None;
         let mut decided = Vec::with_capacity(admitted.len());
         for conjunct in admitted.iter() {
-            let Some(positions) = self.scan.cache.positions(file, conjunct, evaluator).await
-            else {
+            let Some(positions) = self.scan.cache.positions(file, conjunct, evaluator).await else {
                 continue;
             };
             selection = Some(match selection {
@@ -753,9 +751,11 @@ fn is_deterministic(expr: &PhysicalExprRef) -> bool {
             || node.is::<InListExpr>()
             || node.is::<CaseExpr>()
             || node.is::<NegativeExpr>()
-            || node.downcast_ref::<ScalarFunctionExpr>().is_some_and(|function| {
-                function.fun().signature().volatility == Volatility::Immutable
-            });
+            || node
+                .downcast_ref::<ScalarFunctionExpr>()
+                .is_some_and(|function| {
+                    function.fun().signature().volatility == Volatility::Immutable
+                });
         if !known || node.is::<DynamicFilterPhysicalExpr>() || node.is_volatile_node() {
             deterministic = false;
         }
@@ -915,9 +915,7 @@ pub(crate) mod tests {
         // A column the files do not store (a partition column) is not readable
         // from a file.
         let other = Schema::new(vec![Field::new("ts", DataType::Int64, true)]);
-        assert!(
-            cacheable_columns(&physical(&col("body").like(lit("%x%"))), &other).is_none()
-        );
+        assert!(cacheable_columns(&physical(&col("body").like(lit("%x%"))), &other).is_none());
     }
 
     #[test]

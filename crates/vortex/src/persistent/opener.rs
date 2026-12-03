@@ -3082,8 +3082,7 @@ mod tests {
     async fn every_byte_split_reads_its_rows_of_a_whole_file_selection() -> anyhow::Result<()> {
         let object_store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
         let file_path = "decided.vortex";
-        let data_size =
-            write_chunked_ascending(object_store.clone(), file_path, 16, 4_096).await?;
+        let data_size = write_chunked_ascending(object_store.clone(), file_path, 16, 4_096).await?;
         let table_schema = TableSchema::from(Arc::new(Schema::new(vec![
             Field::new("a", DataType::Int32, false),
             Field::new("p", DataType::Utf8, false),
@@ -3097,8 +3096,15 @@ mod tests {
         );
 
         let scanned = a_per_split(&object_store, &table_schema, &splits, &predicate, None).await?;
-        let expected: Vec<i32> = (0..16).map(|chunk| chunk * 4_096 + 7).filter(|a| *a >= 30_000).collect();
-        assert_eq!(scanned.concat(), expected, "precondition: the scan's own answer");
+        let expected: Vec<i32> = (0..16)
+            .map(|chunk| chunk * 4_096 + 7)
+            .filter(|a| *a >= 30_000)
+            .collect();
+        assert_eq!(
+            scanned.concat(),
+            expected,
+            "precondition: the scan's own answer"
+        );
         assert!(
             scanned.iter().filter(|rows| !rows.is_empty()).count() > 1,
             "precondition: the matches span several splits: {scanned:?}"
@@ -3109,8 +3115,18 @@ mod tests {
             fixed: None,
             decide: true,
         });
-        let cached = a_per_split(&object_store, &table_schema, &splits, &predicate, Some(provider)).await?;
-        assert_eq!(cached, scanned, "each split returns the rows it returned before");
+        let cached = a_per_split(
+            &object_store,
+            &table_schema,
+            &splits,
+            &predicate,
+            Some(provider),
+        )
+        .await?;
+        assert_eq!(
+            cached, scanned,
+            "each split returns the rows it returned before"
+        );
         Ok(())
     }
 
@@ -3121,8 +3137,7 @@ mod tests {
     async fn a_decided_conjunct_is_not_evaluated_again() -> anyhow::Result<()> {
         let object_store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
         let file_path = "dropped.vortex";
-        let data_size =
-            write_chunked_ascending(object_store.clone(), file_path, 4, 4_096).await?;
+        let data_size = write_chunked_ascending(object_store.clone(), file_path, 4, 4_096).await?;
         let table_schema = TableSchema::from(Arc::new(Schema::new(vec![
             Field::new("a", DataType::Int32, false),
             Field::new("p", DataType::Utf8, false),
@@ -3140,9 +3155,14 @@ mod tests {
                 fixed: Some(rows.clone()),
                 decide,
             });
-            let read =
-                a_per_split(&object_store, &table_schema, &whole, &predicate, Some(provider))
-                    .await?;
+            let read = a_per_split(
+                &object_store,
+                &table_schema,
+                &whole,
+                &predicate,
+                Some(provider),
+            )
+            .await?;
             assert_eq!(read.concat(), expected, "decided: {decide}");
         }
         Ok(())

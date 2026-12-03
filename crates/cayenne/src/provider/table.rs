@@ -45623,11 +45623,8 @@ impl CayenneTableProvider {
         // file by file, from the predicate cache. Its plan is intersected with
         // the lookup's, and with the planning-time position deletes by the
         // opener, so it can only narrow the rows read.
-        let predicate_cache_provider = predicate_scan.map(|scan| {
-            scan.provider(Arc::clone(
-                file_source.table_schema().file_schema(),
-            ))
-        });
+        let predicate_cache_provider = predicate_scan
+            .map(|scan| scan.provider(Arc::clone(file_source.table_schema().file_schema())));
         let runtime_provider = super::predicate_cache::IntersectedRuntimeAccessPlans::combine(
             runtime_lookup_provider
                 .into_iter()

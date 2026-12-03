@@ -34,7 +34,9 @@ use arrow::array::{Int64Array, RecordBatch, StringArray};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use arrow::util::pretty::pretty_format_batches;
 use cayenne::predicate_cache::PredicateCacheCounters;
-use cayenne::{CayenneCatalog, CayenneTableProvider, MetadataCatalog, metadata::CreateTableOptions};
+use cayenne::{
+    CayenneCatalog, CayenneTableProvider, MetadataCatalog, metadata::CreateTableOptions,
+};
 use datafusion::datasource::{MemTable, TableProvider};
 use datafusion::execution::SessionStateBuilder;
 use datafusion::prelude::{Expr, SessionConfig, SessionContext, col, lit};
@@ -243,7 +245,9 @@ const LIKE: &str = "SELECT id, body FROM t WHERE body LIKE '%timeout%' ORDER BY 
 async fn a_repeated_like_is_filled_once_then_answered_from_the_cache() -> TestResult {
     let mut fixture = Fixture::new("pc_like").await?;
     for part in 0..3 {
-        fixture.insert(rows(part * 2_000..(part + 1) * 2_000)?).await?;
+        fixture
+            .insert(rows(part * 2_000..(part + 1) * 2_000)?)
+            .await?;
     }
     let files = fixture.vortex_files().await?;
     assert_eq!(files, 3, "precondition: one data file per insert");
@@ -254,7 +258,11 @@ async fn a_repeated_like_is_filled_once_then_answered_from_the_cache() -> TestRe
     assert_eq!(first.scans_observed, before.scans_observed + 1);
     assert_eq!(
         (first.conjuncts_admitted, first.fills, first.files_decided),
-        (before.conjuncts_admitted, before.fills, before.files_decided),
+        (
+            before.conjuncts_admitted,
+            before.fills,
+            before.files_decided
+        ),
         "a first use admits nothing and evaluates nothing extra"
     );
 
@@ -269,7 +277,11 @@ async fn a_repeated_like_is_filled_once_then_answered_from_the_cache() -> TestRe
     fixture.check(LIKE).await?;
     let third = fixture.counters();
     assert_eq!(third.fills, second.fills, "nothing is evaluated again");
-    assert_eq!(third.hits, second.hits + 3, "every file is answered from the cache");
+    assert_eq!(
+        third.hits,
+        second.hits + 3,
+        "every file is answered from the cache"
+    );
     assert_eq!(third.files_decided, second.files_decided + 3);
     assert_eq!(third.resident_entries, 3);
     Ok(())
@@ -281,7 +293,9 @@ async fn a_repeated_like_is_filled_once_then_answered_from_the_cache() -> TestRe
 async fn cached_and_uncached_predicates_return_the_oracle_rows() -> TestResult {
     let mut fixture = Fixture::new("pc_shapes").await?;
     for part in 0..3 {
-        fixture.insert(rows(part * 1_500..(part + 1) * 1_500)?).await?;
+        fixture
+            .insert(rows(part * 1_500..(part + 1) * 1_500)?)
+            .await?;
     }
     // Cached: a conjunct of the scan's predicate with a leading or inner wildcard.
     let cached = [
@@ -365,7 +379,10 @@ async fn rows_deleted_after_the_positions_were_cached_stay_excluded() -> TestRes
         fixture.check(LIKE).await?;
     }
     let cached = fixture.counters();
-    assert_eq!(cached.resident_entries, 2, "precondition: both files cached");
+    assert_eq!(
+        cached.resident_entries, 2,
+        "precondition: both files cached"
+    );
 
     // Removes every tenth timeout row, among others.
     fixture
@@ -401,7 +418,11 @@ async fn new_and_compacted_files_are_filled_and_retired_files_dropped() -> TestR
     fixture.insert(rows(4_000..6_000)?).await?;
     fixture.check(LIKE).await?;
     let grown = fixture.counters();
-    assert_eq!(grown.fills, admitted.fills + 1, "only the new file is evaluated");
+    assert_eq!(
+        grown.fills,
+        admitted.fills + 1,
+        "only the new file is evaluated"
+    );
     assert_eq!(grown.hits, admitted.hits + 2);
 
     assert!(

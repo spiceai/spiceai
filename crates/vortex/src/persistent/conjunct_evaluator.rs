@@ -85,10 +85,7 @@ pub(crate) struct FileConjunctEvaluator {
 
 #[async_trait]
 impl VortexConjunctEvaluator for FileConjunctEvaluator {
-    async fn true_positions(
-        &self,
-        conjunct: &PhysicalExprRef,
-    ) -> DFResult<Option<RoaringTreemap>> {
+    async fn true_positions(&self, conjunct: &PhysicalExprRef) -> DFResult<Option<RoaringTreemap>> {
         if contains_dynamic_filter(conjunct) {
             return Ok(None);
         }
@@ -143,11 +140,8 @@ impl VortexConjunctEvaluator for FileConjunctEvaluator {
             return Ok(None);
         };
 
-        let layout_reader = shared_layout_reader(
-            &self.layout_readers,
-            &self.file.object_meta.location,
-            &vxf,
-        )?;
+        let layout_reader =
+            shared_layout_reader(&self.layout_readers, &self.file.object_meta.location, &vxf)?;
         let dtype = layout_reader.dtype();
         let bound: Arc<[BoundExpression]> = conjuncts(
             &predicate

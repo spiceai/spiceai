@@ -94,8 +94,7 @@ pub trait VortexConjunctEvaluator: Send + Sync + 'static {
     ///
     /// `Ok(None)` when `conjunct` cannot be evaluated inside the Vortex scan (it
     /// has no Vortex form, or holds a dynamic filter whose value can change).
-    async fn true_positions(&self, conjunct: &PhysicalExprRef)
-    -> DFResult<Option<RoaringTreemap>>;
+    async fn true_positions(&self, conjunct: &PhysicalExprRef) -> DFResult<Option<RoaringTreemap>>;
 }
 
 impl VortexAccessPlan {
