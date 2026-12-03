@@ -129,7 +129,8 @@ pub struct ObjectNativeCatalog {
     pub(super) prefix: Path,
     pub(super) datasets: Path,
     pub(super) transactions: Path,
-    routes: RwLock<Routes>,
+    /// Shared with each partition log's [`RouteHook`].
+    routes: Arc<RwLock<Routes>>,
     /// Child names registered durably in the parent, including logs not created yet.
     partition_folders: RwLock<HashMap<String, PartitionEntry>>,
     /// The partitions of each dataset assigned to this instance
@@ -204,6 +205,57 @@ impl Routes {
             }
             self.by_table.insert(id, Arc::clone(domain));
             self.by_name.insert(name, Arc::clone(domain));
+        }
+    }
+}
+
+/// Routes a partition log's tables to it each time its state changes
+/// ([`super::slot::StateSlot::routes`]). A partition log is opened, as a
+/// replica, as soon as its head exists, and the instance that creates the
+/// partition commits its child table only after it creates the head; the log
+/// also changes whole when this instance takes it over, steps down, or reads it
+/// again after being fenced. Each of those publishes a new state, so the names
+/// the catalog resolves follow what the log holds, whichever way it changed.
+pub(super) struct RouteHook {
+    routes: std::sync::Weak<RwLock<Routes>>,
+    domain: std::sync::Weak<Domain>,
+    /// What this hook last routed, so a state that changed only rows routes
+    /// nothing.
+    routed: parking_lot::Mutex<Option<Vec<(String, String, Vec<String>)>>>,
+}
+
+impl RouteHook {
+    fn new(routes: &Arc<RwLock<Routes>>, domain: &Arc<Domain>) -> Self {
+        Self {
+            routes: Arc::downgrade(routes),
+            domain: Arc::downgrade(domain),
+            routed: parking_lot::Mutex::new(None),
+        }
+    }
+
+    /// Route `inner`'s tables, called while its lease is held, so routes are
+    /// written in the order the log's states are.
+    pub(super) fn route(&self, inner: &super::Inner) {
+        self.route_tables(inner.table_routes());
+    }
+
+    fn route_tables(&self, tables: Vec<(String, String, Vec<String>)>) {
+        let mut routed = self.routed.lock();
+        if routed.as_ref() == Some(&tables) {
+            return;
+        }
+        let (Some(routes), Some(domain)) = (self.routes.upgrade(), self.domain.upgrade()) else {
+            return;
+        };
+        let mut routes = routes.write();
+        // A log no longer open here (its dataset dropped) is routed no more.
+        if routes
+            .partitions
+            .values()
+            .any(|open| Arc::ptr_eq(open, &domain))
+        {
+            routes.refresh(&domain, tables.clone());
+            *routed = Some(tables);
         }
     }
 }
@@ -438,7 +490,7 @@ impl ObjectNativeCatalog {
             prefix,
             datasets,
             transactions,
-            routes: RwLock::new(routes),
+            routes: Arc::new(RwLock::new(routes)),
             partition_folders: RwLock::new(HashMap::new()),
             held: parking_lot::Mutex::new(HashMap::new()),
             first_held: parking_lot::Mutex::new(HashMap::new()),
@@ -493,8 +545,27 @@ impl ObjectNativeCatalog {
     /// Route every table of `domain`, and the child tables its partitions name,
     /// to it again.
     pub(super) async fn refresh_routes(&self, domain: &Arc<Domain>) {
-        let tables = domain.tables().await;
-        self.routes.write().refresh(domain, tables);
+        // Under the log's lease, so a change of the log's tables published
+        // meanwhile is not overwritten with the older list.
+        let inner = domain.inner.take().await;
+        let tables = inner.table_routes();
+        match domain.inner.routes.get() {
+            Some(hook) => hook.route_tables(tables),
+            None => self.routes.write().refresh(domain, tables),
+        }
+        drop(inner);
+    }
+
+    /// The partition log open here that holds child table `name` once it is
+    /// committed, while no table of that name is routed: the log was opened
+    /// before the instance creating the partition committed the child.
+    pub(super) fn unrouted_partition_log(&self, name: &str) -> Option<Arc<Domain>> {
+        let folder = self.partition_folders.read().get(name)?.folder.clone();
+        let routes = self.routes.read();
+        if routes.by_name.contains_key(name) {
+            return None;
+        }
+        routes.partitions.get(&folder).cloned()
     }
 
     pub(super) fn for_table(&self, table_id: &str) -> Arc<Domain> {
@@ -1748,20 +1819,35 @@ impl ObjectNativeCatalog {
             self.partition_folders
                 .write()
                 .insert(child.clone(), entry.clone());
-            if self.routes.read().partitions.contains_key(folder) {
-                continue;
-            }
             let completes = self.completes(name, &entry.values);
-            let prefix = self.log_prefix(folder);
-            match self.store.head(&prefix.clone().join("head")).await {
-                Ok(_) => {
-                    self.open_partition_log(&entry, false).await?;
+            let open = self.routes.read().partitions.get(folder).cloned();
+            if let Some(domain) = open {
+                if self.routes.read().by_name.contains_key(&child) {
+                    continue;
                 }
-                // Registered, and its log not created yet: the instance that
-                // writes the partition creates it, below.
-                Err(object_store::Error::NotFound { .. }) if completes => {}
-                Err(object_store::Error::NotFound { .. }) => continue,
-                Err(error) => return Err(invalid(error)),
+                // Opened before the instance creating the partition committed
+                // its child table: read the log again, which routes the child
+                // once the log holds it.
+                let served = domain.inner.take().await.revision;
+                self.follow_partition(&domain, served).await?;
+                // Only its writer adds the child to a log, so a log this
+                // instance holds but has not taken over yet gets its child
+                // once it has ([`Self::hold_partitions`]).
+                if domain.writer_generation().await.is_none() {
+                    continue;
+                }
+            } else {
+                let prefix = self.log_prefix(folder);
+                match self.store.head(&prefix.clone().join("head")).await {
+                    Ok(_) => {
+                        self.open_partition_log(&entry, false).await?;
+                    }
+                    // Registered, and its log not created yet: the instance that
+                    // writes the partition creates it, below.
+                    Err(object_store::Error::NotFound { .. }) if completes => {}
+                    Err(object_store::Error::NotFound { .. }) => continue,
+                    Err(error) => return Err(invalid(error)),
+                }
             }
             let missing_child = !self.routes.read().by_name.contains_key(&child);
             if completes && missing_child {
@@ -1833,6 +1919,11 @@ impl ObjectNativeCatalog {
             .write()
             .partitions
             .insert(entry.folder.clone(), Arc::clone(&domain));
+        // Set once: the log is opened once per catalog and stays routed by it.
+        let _ = domain
+            .inner
+            .routes
+            .set(RouteHook::new(&self.routes, &domain));
         self.refresh_routes(&domain).await;
         domain.join_unit().await;
         Ok(domain)
@@ -1942,10 +2033,10 @@ impl ObjectNativeCatalog {
         // Partitions registered since this instance last read the dataset's
         // log, by the instance that writes it.
         let parent = self.routes.read().datasets.get(dataset).cloned();
-        if let Some(parent) = parent {
+        if let Some(parent) = &parent {
             parent.follow_commits("", 0).await?;
-            self.refresh_routes(&parent).await;
-            self.open_partitions_of(&parent).await?;
+            self.refresh_routes(parent).await;
+            self.open_partitions_of(parent).await?;
         }
         for values in gained {
             let Some(unit) = self
@@ -1957,6 +2048,12 @@ impl ObjectNativeCatalog {
             if let Err(error) = unit.hold().await {
                 tracing::warn!("{error}");
             }
+        }
+        // A partition log opened here before the instance creating it
+        // committed its child table, and taken over just now, gets the child
+        // it lacks.
+        if let Some(parent) = parent {
+            self.open_partitions_of(&parent).await?;
         }
         Ok(())
     }

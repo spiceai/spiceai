@@ -21,7 +21,7 @@ limitations under the License.
 use super::{Domain, invalid, registry::ObjectNativeCatalog};
 use crate::{
     catalog::{
-        CatalogResult, ColdTombstoneKeep, MemTierDurableCommit, MetadataCatalog,
+        CatalogError, CatalogResult, ColdTombstoneKeep, MemTierDurableCommit, MetadataCatalog,
         SnapshotSequenceCommit,
     },
     metadata::{
@@ -244,6 +244,17 @@ impl MetadataCatalog for ObjectNativeCatalog {
             .await
     }
     async fn get_table(&self, table_name: &str) -> CatalogResult<TableMetadata> {
+        let found = self.for_name(table_name).get_table(table_name).await;
+        if !matches!(found, Err(CatalogError::TableNotFound { .. })) {
+            return found;
+        }
+        // A partition log opened before its child table was committed, and
+        // not read since: read it again, which routes the child it now holds.
+        let Some(domain) = self.unrouted_partition_log(table_name) else {
+            return found;
+        };
+        let served = domain.inner.take().await.revision;
+        self.follow_partition(&domain, served).await?;
         self.for_name(table_name).get_table(table_name).await
     }
     async fn get_sequence_number(&self, table_id: &str) -> CatalogResult<i64> {
