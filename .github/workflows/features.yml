@@ -122,7 +122,7 @@ jobs:
       # so we don't need to specify it separately
       - name: Check all feature combinations
         run: |
-          cargo hack check --each-feature --profile lint \
+          cargo hack check --locked --each-feature --profile lint \
             --exclude-features default,extended_tests,models,cuda,metal,mcp,odbc,release,kafka,iceberg-write,snapshots,tpc-extension,spark,s3_vectors,bedrock,nfs
         env:
           RUSTC_WRAPPER: ${{ env.RUSTC_WRAPPER }}
