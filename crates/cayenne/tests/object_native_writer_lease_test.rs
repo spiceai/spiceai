@@ -357,12 +357,8 @@ async fn the_first_instance_writes_and_a_second_follows() {
     a.insert(101, 200).await.expect("A still writes");
     assert_eq!(b.count_and_sum().await, expected(1..=200));
     let refused = b.insert(1_000, 1_000).await.expect_err("B is a replica");
-    assert!(
-        refused
-            .to_string()
-            .contains("accepts no change from this table"),
-        "{refused}"
-    );
+    let refusal = runtime_status::write_refused_off_writer_message(TABLE, Some("a"));
+    assert!(refused.to_string().contains(&refusal), "{refused}");
     assert_eq!(b.writes(), Vec::<String>::new(), "a replica writes nothing");
 }
 

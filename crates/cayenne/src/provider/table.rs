@@ -37173,7 +37173,11 @@ impl CayenneTableProvider {
     /// Refused here, the write changes nothing and leaves nothing behind;
     /// later checks (sequence reservation, the gated store) stay for a gate
     /// that closes after planning.
-    fn ensure_writes_allowed(&self) -> datafusion_common::Result<()> {
+    ///
+    /// # Errors
+    ///
+    /// The refusal, as an execution error, when this table may not write now.
+    pub fn ensure_writes_allowed(&self) -> datafusion_common::Result<()> {
         if self.table_writes.allows() {
             Ok(())
         } else {

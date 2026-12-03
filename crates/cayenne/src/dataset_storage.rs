@@ -1200,26 +1200,21 @@ mod tests {
             .await
             .expect("a part goes while this instance writes");
 
+        let (writer, follows) = tokio::sync::watch::channel(Some(Arc::<str>::from("spice-a")));
+        gate.name_writers(follows, Arc::from("spice-a"));
         gate.set(false);
+        writer.send_replace(Some(Arc::from("spice-b")));
+        let refusal = runtime_status::write_refused_off_writer_message("orders", Some("spice-b"));
         let part = upload
             .put_part(PutPayload::from_static(b"second"))
             .await
             .expect_err("no part goes once another instance writes");
-        assert!(
-            part.to_string()
-                .contains("accepts no change from this table"),
-            "{part}"
-        );
+        assert!(part.to_string().contains(&refusal), "{part}");
         let complete = upload
             .complete()
             .await
             .expect_err("the upload does not complete");
-        assert!(
-            complete
-                .to_string()
-                .contains("accepts no change from this table"),
-            "{complete}"
-        );
+        assert!(complete.to_string().contains(&refusal), "{complete}");
         assert!(
             matches!(
                 inner.head(&path).await,
@@ -1259,12 +1254,9 @@ mod tests {
             .put(&path, PutPayload::from_static(b"second"))
             .await
             .expect_err("no put goes once another instance writes");
-        assert!(
-            refused
-                .to_string()
-                .contains("accepts no change from this table"),
-            "{refused}"
-        );
+        // No lease names the writer: the refusal names none.
+        let refusal = runtime_status::write_refused_off_writer_message("orders", None);
+        assert!(refused.to_string().contains(&refusal), "{refused}");
         assert!(
             matches!(
                 inner.head(&path).await,

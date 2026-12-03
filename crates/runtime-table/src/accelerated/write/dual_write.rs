@@ -79,6 +79,19 @@ impl Clone for CayenneWriteTarget {
     }
 }
 
+impl CayenneWriteTarget {
+    /// Refuse a write the acceleration may not take now (another instance
+    /// writes it), before the source is written either.
+    fn ensure_writes_allowed(&self) -> datafusion::common::Result<()> {
+        match self {
+            Self::Staged(provider) => provider.ensure_writes_allowed(),
+            // A partitioned acceleration is not in the object-native metastore,
+            // so no other instance writes it.
+            Self::Partitioned(_) => Ok(()),
+        }
+    }
+}
+
 /// Creates a `DataSinkExec` plan for dual-write inserts.
 ///
 /// Called from `AcceleratedTable::insert_into` when the write mode is `DualWrite`.
@@ -90,6 +103,7 @@ pub(crate) fn insert_dual_write(
     refresher: &Arc<refresh::Refresher>,
     schema: SchemaRef,
 ) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
+    cayenne_target.ensure_writes_allowed()?;
     match overwrite {
         InsertOp::Append => Ok(Arc::new(DataSinkExec::new(
             input,
@@ -734,6 +748,7 @@ pub(crate) async fn delete_dual_write(
     cayenne_target: &CayenneWriteTarget,
     federated_provider: Arc<dyn TableProvider>,
 ) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
+    cayenne_target.ensure_writes_allowed()?;
     let accelerator = cayenne_target_as_provider(cayenne_target);
     let federated_plan = federated_provider
         .delete_from(state, filters.clone())
@@ -797,6 +812,7 @@ pub(crate) async fn update_dual_write(
     cayenne_target: &CayenneWriteTarget,
     federated_provider: Arc<dyn TableProvider>,
 ) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
+    cayenne_target.ensure_writes_allowed()?;
     let accelerator = cayenne_target_as_provider(cayenne_target);
     let federated_plan = federated_provider
         .update(state, assignments.clone(), filters.clone())

@@ -28,14 +28,18 @@ limitations under the License.
 //! The request blocks until the change batch is applied to the accelerator
 //! (ack), so Debezium Server / Embedded sinks can commit offsets safely.
 
+use std::sync::Arc;
+
+use app::App;
 use axum::{
-    Json,
+    Extension, Json,
     body::Bytes,
     extract::Path,
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
 use serde_json::json;
+use tokio::sync::RwLock;
 
 #[cfg(feature = "debezium")]
 use crate::dataconnector::cdc_ingest::{self, Error as IngestError};
@@ -93,10 +97,15 @@ pub struct CdcIngestResponse {
         (status = 501, description = "CDC ingest requires the debezium feature in this build"),
     )
 ))]
-pub(crate) async fn post(Path(name): Path<String>, headers: HeaderMap, body: Bytes) -> Response {
+pub(crate) async fn post(
+    Extension(app): Extension<Arc<RwLock<Option<Arc<App>>>>>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
     #[cfg(not(feature = "debezium"))]
     {
-        let _ = (name, headers, body);
+        let _ = (app, name, headers, body);
         (
             StatusCode::NOT_IMPLEMENTED,
             Json(json!({
@@ -125,7 +134,7 @@ pub(crate) async fn post(Path(name): Path<String>, headers: HeaderMap, body: Byt
                 }),
             )
                 .into_response(),
-            Err(e @ IngestError::NotRegistered { .. }) => match refused_off_writer(&name).await {
+            Err(e @ IngestError::NotRegistered { .. }) => match refused_off_writer(&app, &name).await {
                 Some(message) => {
                     (StatusCode::BAD_REQUEST, Json(json!({ "message": message }))).into_response()
                 }
@@ -138,22 +147,42 @@ pub(crate) async fn post(Path(name): Path<String>, headers: HeaderMap, body: Byt
 
 /// The refusal of a push to `name` on an instance that does not write it: the
 /// change stream that applies pushes runs only on the instance that writes the
-/// dataset's shared acceleration. `None` when this instance writes it, or its
-/// writer is not known.
+/// dataset's shared acceleration. `None` unless `name` is a `from: cdc:…`
+/// dataset whose shared acceleration another instance writes.
 #[cfg(feature = "debezium")]
-async fn refused_off_writer(name: &str) -> Option<String> {
+async fn refused_off_writer(app: &RwLock<Option<Arc<App>>>, name: &str) -> Option<String> {
+    use crate::datafusion::{SPICE_DEFAULT_CATALOG, SPICE_DEFAULT_SCHEMA};
+    use datafusion::common::TableReference;
+
+    let requested =
+        TableReference::parse_str(name).resolve(SPICE_DEFAULT_CATALOG, SPICE_DEFAULT_SCHEMA);
+    let dataset = {
+        let app = tokio::time::timeout(std::time::Duration::from_secs(5), app.read())
+            .await
+            .ok()?;
+        let dataset = app.as_ref()?.datasets.iter().find(|d| {
+            TableReference::parse_str(&d.name).resolve(SPICE_DEFAULT_CATALOG, SPICE_DEFAULT_SCHEMA)
+                == requested
+        })?;
+        if !dataset.from.starts_with("cdc:") {
+            return None;
+        }
+        dataset.name.clone()
+    };
     let context = runtime_request_context::RequestContext::current(
         runtime_request_context::AsyncMarker::new().await,
     );
     let df = crate::datafusion::request_context_extension::get_current_datafusion(&context);
-    let dataset = datafusion::common::TableReference::parse_str(name);
-    match df.runtime_status().dataset_writer(&dataset) {
-        runtime_status::WriterKnown::Shared(Some(writer))
-            if writer != util::instance_id::instance_id() =>
+    match df
+        .runtime_status()
+        .dataset_writer(&TableReference::parse_str(&dataset))
+    {
+        runtime_status::WriterKnown::Shared(writer)
+            if writer.as_deref() != Some(util::instance_id::instance_id()) =>
         {
             Some(runtime_status::write_refused_off_writer_message(
-                name,
-                Some(&writer),
+                &dataset,
+                writer.as_deref(),
             ))
         }
         _ => None,

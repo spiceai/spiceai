@@ -360,10 +360,10 @@ async fn writer_and_replica(shape: Shape) {
         .insert(1_000, 1_000)
         .await
         .expect_err("B accepts no write");
+    // B is a replica without a lease, so it knows no writer to name.
+    let refusal = runtime_status::write_refused_off_writer_message(TABLE, None);
     assert!(
-        refused
-            .to_string()
-            .contains("accepts no change from this table"),
+        refused.to_string().contains(&refusal),
         "{shape:?}: {refused}"
     );
     assert_eq!(

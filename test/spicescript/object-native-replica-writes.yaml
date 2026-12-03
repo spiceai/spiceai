@@ -120,6 +120,7 @@ steps:
   - query: SELECT k, v FROM aa1
     oracle-sql: SELECT k, v FROM aa1_model
   - query: SELECT id, v FROM events
+    oracle-sql: SELECT id, v FROM events_model
     expect-empty: true
 
   # The same writes sent to the instance that writes each dataset succeed, and
