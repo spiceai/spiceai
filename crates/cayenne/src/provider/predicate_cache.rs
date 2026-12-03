@@ -118,6 +118,13 @@ const MAX_TRACKED_CONJUNCTS: usize = 256;
 /// Scans of a table that must have used a conjunct before it is admitted.
 const ADMIT_AFTER_SCANS: u32 = 2;
 
+/// Admitted conjuncts a write evaluates on its rows: the most recently used.
+const MAX_WRITE_CONJUNCTS: usize = 8;
+
+/// A write evaluates only conjuncts a scan used this recently, so a search a
+/// dashboard stopped running stops costing every write.
+const WRITE_CONJUNCT_IDLE: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
 /// Process-wide store of cached positions.
 static STORE: LazyLock<Mutex<Store>> = LazyLock::new(|| Mutex::new(Store::new(BUDGET_BYTES)));
 
@@ -278,6 +285,7 @@ struct SeenConjuncts {
 struct Seen {
     scans: u32,
     last: u64,
+    last_used: std::time::Instant,
     /// The scan file schema the conjunct's columns index into, which a write
     /// adapts the conjunct from.
     schema: Arc<Schema>,
@@ -299,21 +307,34 @@ impl SeenConjuncts {
                 self.seen.remove(&oldest);
             }
         }
+        let now = std::time::Instant::now();
         let entry = self.seen.entry(Arc::clone(key)).or_insert_with(|| Seen {
             scans: 0,
             last: clock,
+            last_used: now,
             schema: Arc::clone(schema),
         });
         entry.scans = entry.scans.saturating_add(1);
         entry.last = clock;
+        entry.last_used = now;
         entry.scans
     }
 
-    /// The admitted conjuncts, with the schema each was planned against.
-    fn admitted(&self) -> Vec<(Arc<ConjunctKey>, Arc<Schema>)> {
-        self.seen
+    /// The admitted conjuncts a write evaluates: those a scan used within
+    /// [`WRITE_CONJUNCT_IDLE`], at most [`MAX_WRITE_CONJUNCTS`] of them, most
+    /// recently used first, each with the schema it was planned against.
+    fn for_writes(&self) -> Vec<(Arc<ConjunctKey>, Arc<Schema>)> {
+        let mut admitted: Vec<(&Arc<ConjunctKey>, &Seen)> = self
+            .seen
             .iter()
-            .filter(|(_, seen)| seen.scans >= ADMIT_AFTER_SCANS)
+            .filter(|(_, seen)| {
+                seen.scans >= ADMIT_AFTER_SCANS && seen.last_used.elapsed() <= WRITE_CONJUNCT_IDLE
+            })
+            .collect();
+        admitted.sort_unstable_by_key(|(_, seen)| std::cmp::Reverse(seen.last));
+        admitted
+            .into_iter()
+            .take(MAX_WRITE_CONJUNCTS)
             .map(|(key, seen)| (Arc::clone(key), Arc::clone(&seen.schema)))
             .collect()
     }
@@ -569,7 +590,7 @@ impl PredicateCache {
         let conjuncts: Vec<WriteConjunct> = self
             .seen
             .lock()
-            .admitted()
+            .for_writes()
             .into_iter()
             .map(|(key, schema)| WriteConjunct { key, schema })
             .collect();
@@ -660,8 +681,13 @@ impl VortexWriteObserver for PredicateCacheWriteObserver {
         for (slot, rows) in positions.iter_mut().zip(rows) {
             match (slot.as_mut(), rows) {
                 (Some(bitmap), Some(rows)) => {
-                    for row in rows {
-                        bitmap.insert(first_row_position + row as u64);
+                    let positions = rows.iter().map(|row| first_row_position + *row as u64);
+                    // A file's batches arrive in order, so their positions extend
+                    // the set at its end; anything else is inserted one by one.
+                    if bitmap.append(positions.clone()).is_err() {
+                        for position in positions {
+                            bitmap.insert(position);
+                        }
                     }
                 }
                 _ => *slot = None,
