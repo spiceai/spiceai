@@ -140,7 +140,9 @@ server_running() {
   if [ -n "$server_pid" ]; then
     kill -0 "$server_pid" 2> /dev/null
   else
-    [ "$(docker container inspect --format '{{.State.Running}}' "$container" 2> /dev/null)" = true ]
+    interruptible docker container inspect --format '{{.State.Running}}' "$container" \
+      > "$dir/running" 2> /dev/null || return 1
+    [ "$(cat "$dir/running")" = true ]
   fi
 }
 
@@ -166,9 +168,11 @@ start_in_container() {
         "$image" /data
       ;;
   esac
-  docker exec "$container" "$store" --version || echo "::warning::Could not read the $store version from $image."
+  interruptible docker exec "$container" "$store" --version ||
+    echo "::warning::Could not read the $store version from $image."
   local port
-  port=$(docker port "$container" 9000/tcp | head -n 1 | sed 's/.*://')
+  interruptible docker port "$container" 9000/tcp > "$dir/port"
+  port=$(head -n 1 "$dir/port" | sed 's/.*://')
   endpoint=http://127.0.0.1:${port:?no published port for the $store container}
 }
 
@@ -294,8 +298,9 @@ create_bucket() {
   # bounded and interruptible, and writes its status to a file, so a signal
   # never waits on a stalled request.
   local code=000
-  for _ in $(seq 1 60); do
-    interruptible curl -sS --max-time 10 -o "$dir/create-bucket.xml" -w '%{http_code}' -X PUT \
+  local deadline=$((SECONDS + 60))
+  while [ "$SECONDS" -lt "$deadline" ]; do
+    interruptible curl -sS --max-time 5 -o "$dir/create-bucket.xml" -w '%{http_code}' -X PUT \
       --aws-sigv4 "aws:amz:$AWS_REGION:s3" --user "$AWS_ACCESS_KEY_ID:$AWS_SECRET_ACCESS_KEY" \
       -H 'x-amz-content-sha256: e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855' \
       "$endpoint/$WAL_BUCKET" > "$dir/create-bucket.code" || true
