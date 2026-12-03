@@ -383,9 +383,11 @@ fn run(n: u32, size0: u64, tensor0: impl Fn(&Opened) -> Tensor) -> Outcome {
             if let Some(status) = lent0.ended() {
                 return Outcome::Ended(status.to_string());
             }
-            match hello(lent0.port) {
-                Ok(_) => Outcome::Refused,
-                Err(e) => Outcome::Ended(e.to_string()),
+            // a server that answers a new connection, from a process that is still running
+            match (hello(lent0.port), lent0.ended()) {
+                (Ok(_), None) => Outcome::Refused,
+                (Ok(_), Some(status)) => Outcome::Ended(status.to_string()),
+                (Err(e), _) => Outcome::Ended(e.to_string()),
             }
         }
     }
