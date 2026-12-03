@@ -1657,7 +1657,9 @@ async fn headlog_demoted_writers_checkpoint_upload_lands_after_the_successors() 
         // Each writer resolves its own attempts: the old writer's first, now
         // below the successor's floor, and the successor's first above it.
         assert_eq!(
-            old.resolve(&receipts[0]).await.expect("resolve below the floor"),
+            old.resolve(&receipts[0])
+                .await
+                .expect("resolve below the floor"),
             Outcome::Accepted { commit: 1 }
         );
         assert_eq!(
