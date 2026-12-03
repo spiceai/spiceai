@@ -1,5 +1,5 @@
 name: partition-expr-change
-duration: 10s
+duration: 9s
 description: >
   Changing a `partition_by` expression that keeps its partition label
   (bucket(8, id) -> bucket(3, id)) never serves wrong rows after a restart.
