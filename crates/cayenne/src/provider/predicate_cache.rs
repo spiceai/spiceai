@@ -784,7 +784,7 @@ fn string_value(value: &ScalarValue) -> Option<&str> {
     match value {
         ScalarValue::Utf8(Some(value))
         | ScalarValue::LargeUtf8(Some(value))
-        | ScalarValue::Utf8View(Some(value)) => Some(value),
+        | ScalarValue::Utf8View(Some(value)) => Some(value.as_str()),
         ScalarValue::Dictionary(_, value) => string_value(value),
         _ => None,
     }
@@ -796,23 +796,23 @@ fn string_value(value: &ScalarValue) -> Option<&str> {
 /// prefix match: both are cheap and zone maps can prune them. A backslash
 /// escapes the character after it, as in `DataFusion`'s `LIKE`.
 fn has_leading_or_inner_wildcard(pattern: &str) -> bool {
-    let mut wildcards: Vec<(usize, char)> = Vec::new();
+    let mut wildcards: Vec<char> = Vec::new();
     let mut literal_after_wildcard = false;
-    let mut chars = pattern.chars().enumerate();
-    while let Some((index, c)) = chars.next() {
+    let mut chars = pattern.chars();
+    while let Some(c) = chars.next() {
         match c {
             '\\' => {
                 chars.next();
                 literal_after_wildcard |= !wildcards.is_empty();
             }
-            '%' | '_' => wildcards.push((index, c)),
+            '%' | '_' => wildcards.push(c),
             _ => literal_after_wildcard |= !wildcards.is_empty(),
         }
     }
     if wildcards.is_empty() {
         return false;
     }
-    let prefix_only = !literal_after_wildcard && wildcards.iter().all(|(_, c)| *c == '%');
+    let prefix_only = !literal_after_wildcard && wildcards.iter().all(|c| *c == '%');
     !prefix_only
 }
 
