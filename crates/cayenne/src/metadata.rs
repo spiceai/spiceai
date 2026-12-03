@@ -787,28 +787,68 @@ mod scan_concurrency_serde {
 }
 
 /// A `partition_by` expression as a table records and compares it: the configured
-/// text without ASCII whitespace outside single-quoted string literals and
-/// double-quoted identifiers, so `bucket(8, id)` and `bucket(8,id)` are the same
-/// expression. Literals and quoted identifiers are kept byte for byte, and nothing is
-/// case-folded, since their case matters. The text is normalized rather than parsed:
-/// a parsed expression's display can change between `DataFusion` releases, which would
-/// read every recorded expression as changed.
+/// text without comments (`--` to the end of the line, `/* ... */`) or ASCII
+/// whitespace outside single-quoted string literals and double-quoted identifiers, so
+/// `bucket(8, id)` and `bucket(8,id) -- eight` are the same expression. Literals and
+/// quoted identifiers are kept byte for byte, and nothing is case-folded, since their
+/// case matters. The text is normalized rather than parsed: a parsed expression's
+/// display can change between `DataFusion` releases, which would read every recorded
+/// expression as changed.
+///
+/// Normalizing is idempotent, since a normalized expression is normalized again when
+/// compared: where a dropped separator stood between two tokens that would otherwise
+/// read as a comment opener (`- -1`, `/ *`), one space is kept.
 #[must_use]
 pub fn normalize_partition_expression(expression: &str) -> String {
     let mut normalized = String::with_capacity(expression.len());
+    let mut chars = expression.chars().peekable();
     let mut quote: Option<char> = None;
-    for c in expression.chars() {
-        match quote {
+    let mut separated = false;
+    while let Some(c) = chars.next() {
+        if let Some(open) = quote {
             // A doubled quote inside a quoted run (`'it''s'`) closes and reopens it,
             // which keeps both characters and stays quoted.
-            Some(open) => {
-                if c == open {
-                    quote = None;
-                }
+            if c == open {
+                quote = None;
             }
-            None if c == '\'' || c == '"' => quote = Some(c),
-            None if c.is_ascii_whitespace() => continue,
-            None => {}
+            normalized.push(c);
+            continue;
+        }
+        match (c, chars.peek()) {
+            ('-', Some('-')) => {
+                for skipped in chars.by_ref() {
+                    if skipped == '\n' {
+                        break;
+                    }
+                }
+                separated = true;
+                continue;
+            }
+            ('/', Some('*')) => {
+                chars.next();
+                let mut previous = '\0';
+                for skipped in chars.by_ref() {
+                    if previous == '*' && skipped == '/' {
+                        break;
+                    }
+                    previous = skipped;
+                }
+                separated = true;
+                continue;
+            }
+            (c, _) if c.is_ascii_whitespace() => {
+                separated = true;
+                continue;
+            }
+            _ => {}
+        }
+        if separated && matches!((normalized.chars().last(), c), (Some('-'), '-') | (Some('/'), '*'))
+        {
+            normalized.push(' ');
+        }
+        separated = false;
+        if c == '\'' || c == '"' {
+            quote = Some(c);
         }
         normalized.push(c);
     }
@@ -1759,6 +1799,43 @@ mod tests {
         assert_ne!(
             normalize_partition_expression("bucket(4, \"My Col\")"),
             normalize_partition_expression("bucket(4, \"MyCol\")")
+        );
+    }
+
+    /// A comment ends at its line or its `*/`, so removing the whitespace around it
+    /// must not move text into or out of it: `abs(id --+1\n)` is `abs(id)` and
+    /// `abs(id --\n+1)` is `abs(id+1)`. Comments are dropped as separators, and two
+    /// tokens that would then read as a comment opener (`- -1`, `/ *`) keep one space,
+    /// so normalizing a normalized expression changes nothing.
+    #[test]
+    fn normalize_partition_expression_drops_comments_not_code() {
+        assert_ne!(
+            normalize_partition_expression("abs(id --+1\n)"),
+            normalize_partition_expression("abs(id --\n+1)")
+        );
+        for (expression, expected) in [
+            ("abs(id --+1\n)", "abs(id)"),
+            ("abs(id --\n+1)", "abs(id+1)"),
+            ("bucket(8, id) -- x", "bucket(8,id)"),
+            ("bucket(8, /* eight */ id)", "bucket(8,id)"),
+            ("bucket(8, id) /* unterminated", "bucket(8,id)"),
+            ("id - -1", "id- -1"),
+            ("id -/* c */-1", "id- -1"),
+            ("id --1", "id"),
+            ("concat(a, '-- not a comment')", "concat(a,'-- not a comment')"),
+            ("concat(a, \"/* kept */\")", "concat(a,\"/* kept */\")"),
+        ] {
+            let normalized = normalize_partition_expression(expression);
+            assert_eq!(normalized, expected, "{expression:?}");
+            assert_eq!(
+                normalize_partition_expression(&normalized),
+                normalized,
+                "normalizing {expression:?} twice"
+            );
+        }
+        assert_eq!(
+            normalize_partition_expression("bucket(8, id) -- x"),
+            normalize_partition_expression("bucket(8, id)")
         );
     }
 
