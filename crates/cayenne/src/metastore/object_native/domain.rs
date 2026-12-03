@@ -1029,6 +1029,7 @@ impl Inner {
             &table,
             options.vortex_config.memory_mode,
             options.vortex_config.settings_change,
+            options.vortex_config.verifies_data_file_digests(),
             async { Ok(self.reader.get_all_snapshot_sequences(&table.table_id)) },
             |snapshot_id| {
                 std::future::ready(Ok(self

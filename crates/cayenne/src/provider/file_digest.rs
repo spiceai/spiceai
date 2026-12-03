@@ -29,7 +29,7 @@ limitations under the License.
 //! migration and an older binary can tell "a digest it cannot recompute" apart
 //! from "no digest".
 
-use hash_index::hash_key_128;
+use hash_index::{hash_key_128, hash_reader_128};
 
 /// Algorithm tag embedded in the `<algo>:<hex>` digest string. XXH3-128 is a
 /// fast, well-distributed non-cryptographic hash (the threat here is accidental
@@ -60,18 +60,7 @@ pub(crate) enum DigestCheck {
 /// Check `bytes` against a previously stored digest string.
 #[must_use]
 pub(crate) fn check(stored: &str, bytes: &[u8]) -> DigestCheck {
-    let Some((algorithm, hex)) = stored.split_once(':') else {
-        return DigestCheck::Unsupported;
-    };
-    if algorithm != DIGEST_ALGORITHM {
-        return DigestCheck::Unsupported;
-    }
-    // A well-formed xxh3-128 digest is exactly 32 lowercase hex chars (the
-    // canonical form `compute` emits). A value that is prefixed but malformed
-    // (wrong length, non-hex, or uppercase) is treated as unverifiable
-    // (fail-open) rather than reported as a false corruption — the stored digest
-    // itself being garbled is not evidence the file's bytes are wrong.
-    if hex.len() != 32 || !hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+    if !is_supported(stored) {
         return DigestCheck::Unsupported;
     }
     if compute(bytes) == stored {
@@ -79,6 +68,53 @@ pub(crate) fn check(stored: &str, bytes: &[u8]) -> DigestCheck {
     } else {
         DigestCheck::Mismatch
     }
+}
+
+/// Compute the integrity digest of everything `reader` yields, in the same
+/// `"xxh3-128:<hex>"` form as [`compute`], without holding it all in memory.
+///
+/// # Errors
+///
+/// Returns any I/O error reading `reader` reports.
+pub(crate) fn compute_reader(reader: impl std::io::Read) -> std::io::Result<String> {
+    Ok(format!(
+        "{DIGEST_ALGORITHM}:{:032x}",
+        hash_reader_128(reader)?
+    ))
+}
+
+/// Check the local file at `path` against a previously stored digest string,
+/// streaming its bytes. The file is not read at all when the stored digest is
+/// one this build cannot recompute.
+///
+/// # Errors
+///
+/// Returns any I/O error opening or reading the file reports.
+pub(crate) fn check_file(stored: &str, path: &std::path::Path) -> std::io::Result<DigestCheck> {
+    if !is_supported(stored) {
+        return Ok(DigestCheck::Unsupported);
+    }
+    let file = std::fs::File::open(path)?;
+    Ok(if compute_reader(file)? == stored {
+        DigestCheck::Match
+    } else {
+        DigestCheck::Mismatch
+    })
+}
+
+/// Whether `stored` is a digest this build can recompute.
+fn is_supported(stored: &str) -> bool {
+    let Some((algorithm, hex)) = stored.split_once(':') else {
+        return false;
+    };
+    // A well-formed xxh3-128 digest is exactly 32 lowercase hex chars (the
+    // canonical form `compute` emits). A value that is prefixed but malformed
+    // (wrong length, non-hex, or uppercase) is treated as unverifiable
+    // (fail-open) rather than reported as a false corruption — the stored digest
+    // itself being garbled is not evidence the file's bytes are wrong.
+    algorithm == DIGEST_ALGORITHM
+        && hex.len() == 32
+        && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 #[cfg(test)]
@@ -146,5 +182,42 @@ mod tests {
         // unsupported.
         let digest = compute(b"real bytes");
         assert_eq!(check(&digest, b"other bytes"), DigestCheck::Mismatch);
+    }
+    #[test]
+    fn streamed_digest_equals_one_shot_digest() {
+        // Larger than the streaming chunk, so the hash spans several reads.
+        let bytes: Vec<u8> = (0..(3 << 20) + 17).map(|i| (i % 251) as u8).collect();
+        assert_eq!(
+            compute_reader(bytes.as_slice()).expect("in-memory read"),
+            compute(&bytes)
+        );
+        assert_eq!(compute_reader(&b""[..]).expect("empty read"), compute(b""));
+    }
+
+    #[test]
+    fn check_file_detects_a_same_size_flip() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("part.vortex");
+        let mut bytes: Vec<u8> = (0..(2 << 20)).map(|i| (i % 253) as u8).collect();
+        std::fs::write(&path, &bytes).expect("write");
+        let digest = compute(&bytes);
+        assert_eq!(
+            check_file(&digest, &path).expect("read"),
+            DigestCheck::Match
+        );
+
+        let middle = bytes.len() / 3;
+        for byte in &mut bytes[middle..middle + 4096] {
+            *byte ^= 0xFF;
+        }
+        std::fs::write(&path, &bytes).expect("rewrite");
+        assert_eq!(
+            check_file(&digest, &path).expect("read"),
+            DigestCheck::Mismatch
+        );
+        assert_eq!(
+            check_file("sha256:deadbeef", &dir.path().join("absent.vortex")).expect("not read"),
+            DigestCheck::Unsupported
+        );
     }
 }

@@ -10259,24 +10259,27 @@ impl CayenneTableProvider {
             .await
             .map_err(|source| Error::Catalog { source })?
             .unwrap_or(0);
-        let rows: Vec<SnapshotFile> = files
-            .iter()
-            .map(|(file_path, size)| {
-                let (row_count, recorded_statistics) =
-                    self.file_statistics_to_record(file_path, None);
-                SnapshotFile {
-                    table_id: table_id.clone(),
-                    snapshot_id: snapshot_id.to_string(),
-                    file_path: file_path.clone(),
-                    row_count,
-                    file_size_bytes: i64::try_from(*size).unwrap_or(i64::MAX),
-                    min_sequence: 0,
-                    max_sequence,
-                    digest: None,
-                    recorded_statistics,
-                }
-            })
-            .collect();
+        let records_digests = self.records_data_file_digests();
+        let mut rows: Vec<SnapshotFile> = Vec::with_capacity(files.len());
+        for (file_path, size) in files {
+            let (row_count, recorded_statistics) = self.file_statistics_to_record(file_path, None);
+            let digest = if records_digests {
+                self.data_file_digest(snapshot_id, file_path).await
+            } else {
+                None
+            };
+            rows.push(SnapshotFile {
+                table_id: table_id.clone(),
+                snapshot_id: snapshot_id.to_string(),
+                file_path: file_path.clone(),
+                row_count,
+                file_size_bytes: i64::try_from(*size).unwrap_or(i64::MAX),
+                min_sequence: 0,
+                max_sequence,
+                digest,
+                recorded_statistics,
+            });
+        }
         self.catalog
             .upsert_snapshot_files(&rows)
             .await
@@ -28397,6 +28400,59 @@ impl CayenneTableProvider {
         self.context.integrity_checksums()
     }
 
+    /// Whether this table records a content digest for each data file it
+    /// publishes: always with `integrity_checksums` on, and by default for a
+    /// table whose data files sit in a local snapshot directory, where opening
+    /// the table verifies them (see
+    /// [`crate::metadata::VortexConfig::data_file_digests`]). Computing a digest
+    /// reads the file back, so an object-store table does it only on request.
+    pub(crate) fn records_data_file_digests(&self) -> bool {
+        self.context.integrity_checksums()
+            || (self.context.data_file_digests()
+                && !self.data_in_store()
+                && !self.data_in_object_native_location())
+    }
+
+    /// The content digest of a published data file (see
+    /// [`super::file_digest`]), or `None` when it cannot be read. A local file
+    /// is hashed in chunks rather than read into memory whole.
+    pub(crate) async fn data_file_digest(
+        &self,
+        snapshot_id: &str,
+        file_name: &str,
+    ) -> Option<String> {
+        let digest = if self.data_in_store() {
+            self.read_data_file_bytes(snapshot_id, file_name)
+                .await
+                .map(|bytes| super::file_digest::compute(&bytes))
+        } else {
+            let path = self.snapshot_dir_path_for(snapshot_id).join(file_name);
+            tokio::task::spawn_blocking(move || {
+                super::file_digest::compute_reader(std::fs::File::open(path)?)
+            })
+            .await
+            .map_err(std::io::Error::other)
+            .and_then(|digest| digest)
+            .map_err(Error::from)
+        };
+        match digest {
+            Ok(digest) => Some(digest),
+            // A digest is a best-effort integrity aid; a transient read-back
+            // failure must not abort the commit. Leave it unset (the file stays
+            // unverifiable) and surface the miss.
+            Err(error) => {
+                tracing::warn!(
+                    table = self.table_metadata.table_name.as_str(),
+                    snapshot_id,
+                    file = file_name,
+                    %error,
+                    "could not read data file to compute integrity digest; leaving it unset",
+                );
+                None
+            }
+        }
+    }
+
     /// Read the full bytes of a published data file, for integrity-digest
     /// compute (at flush) or verification (before first read). `file_name` is
     /// the snapshot-relative name as returned by
@@ -28639,8 +28695,12 @@ impl CayenneTableProvider {
         // A catalog that records footer statistics with the files reads it for
         // `Uniform` too: a file the snapshot already names keeps the statistics
         // its writer recorded.
+        // A table that records digests reads it too, so a re-listed file keeps
+        // the digest of its bytes as written: recomputing one from a file
+        // damaged since would record the damage as its true contents.
         let read_existing = matches!(tag, ManifestSequenceTag::PreserveOrUniform { .. })
-            || self.records_file_statistics();
+            || self.records_file_statistics()
+            || self.records_data_file_digests();
         let existing: std::collections::HashMap<String, SnapshotFile> = if read_existing {
             self.catalog
                 .get_snapshot_files(&table_id, snapshot_id)
@@ -28748,23 +28808,8 @@ impl CayenneTableProvider {
         // the feature is on.
         let digest = if let Some(existing_digest) = existing_digest {
             Some(existing_digest)
-        } else if self.context.integrity_checksums() {
-            match self.read_data_file_bytes(snapshot_id, file_name).await {
-                Ok(bytes) => Some(super::file_digest::compute(&bytes)),
-                // A digest is a best-effort integrity aid; a transient
-                // read-back failure must not abort the commit. Leave it
-                // unset (the file stays unverifiable) and surface the miss.
-                Err(error) => {
-                    tracing::warn!(
-                        table = self.table_metadata.table_name.as_str(),
-                        snapshot_id,
-                        file = file_name,
-                        %error,
-                        "could not read data file to compute integrity digest; leaving it unset",
-                    );
-                    None
-                }
-            }
+        } else if self.records_data_file_digests() {
+            self.data_file_digest(snapshot_id, file_name).await
         } else {
             None
         };

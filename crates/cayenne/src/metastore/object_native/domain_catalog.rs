@@ -867,6 +867,7 @@ impl MetadataCatalog for Domain {
             &table,
             table.vortex_config.memory_mode,
             crate::metadata::SettingsChangeAction::KeepStored,
+            table.vortex_config.verifies_data_file_digests(),
             async { Ok(reader.get_all_snapshot_sequences(&table.table_id)) },
             |snapshot_id| {
                 std::future::ready(Ok(reader.get_snapshot_files(&table.table_id, &snapshot_id)))
