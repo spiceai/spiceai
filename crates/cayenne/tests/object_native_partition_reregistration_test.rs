@@ -19,6 +19,8 @@ limitations under the License.
 //! keeps its writer: the tables opened on it keep accepting writes through
 //! later renewals of its lease.
 
+use std::time::{Duration, Instant};
+
 use cayenne::MetadataCatalog;
 
 use crate::object_native_partition_writers_test::{
@@ -26,8 +28,8 @@ use crate::object_native_partition_writers_test::{
 };
 
 /// A writes `east`; a table opens on it (binding the write gate); A registers
-/// `east` again. After several renewals of `east`'s lease, while A writes
-/// `east`, the table's gate allows writes, and A's next write lands.
+/// `east` again. Through several renewals of `east`'s lease the table's gate
+/// stays bound to the generation A writes at, and A's next write lands.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn registering_a_held_partition_again_keeps_its_open_tables_writable() {
     for local in [false, true] {
@@ -44,11 +46,25 @@ async fn registering_a_held_partition_again_keeps_its_open_tables_writable() {
 
         a.register(EAST).await.expect("A registers east again");
 
-        // A renewal comes every 200 ms; let five of them run. A renewal that
-        // lands late closes the gate for a moment, at the lease's deadline,
-        // and opens it again at the same generation; a takeover moves the
-        // generation, after which the table refuses writes for good.
-        tokio::time::sleep(LEASE * 2).await;
+        // A renewal comes every 200 ms; watch five of them. The log's own
+        // gate and the table's share whether writes are allowed and the
+        // lease's deadline, so a renewal that lands late closes and reopens
+        // both alike; only the table's is bound to the generation it opened
+        // at. While the log's gate allows writes before and after, the
+        // table's refusing them means the generation moved: the partition was
+        // taken over again, and the table refuses writes for good.
+        let log_gate = a.catalog.data_write_gate(&child);
+        let deadline = Instant::now() + LEASE * 2;
+        while Instant::now() < deadline {
+            let before = log_gate.allows();
+            let table = table_gate.allows();
+            let after = log_gate.allows();
+            assert!(
+                !(before && after) || table,
+                "local={local}: the partition was taken over again, so a table opened before the registration accepts no write"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         wait_for(WAIT, "A writes east", || a.writes(EAST)).await;
         assert!(
             table_gate.allows(),
