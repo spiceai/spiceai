@@ -273,7 +273,9 @@ jobs:
           # before `gh pr create` failed. A new commit pushed over that branch would be refused.
           # `--head` also matches a fork's branch of the same name, which is not this job's.
           commit=""
-          if [ -n "$(remote_git ls-remote --heads "$remote" "refs/heads/$branch")" ]; then
+          # Its own assignment, so a failed lookup stops the job instead of reading as no branch.
+          pushed="$(remote_git ls-remote --heads "$remote" "refs/heads/$branch")"
+          if [ -n "$pushed" ]; then
             remote_git fetch -q --depth 2 "$remote" "+refs/heads/$branch:refs/remotes/pushed/$branch"
             commit="$(git rev-parse "refs/remotes/pushed/$branch")"
           fi

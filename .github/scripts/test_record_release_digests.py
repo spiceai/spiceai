@@ -44,6 +44,7 @@ case "$1 $2" in
     jq -n --arg oid "$oid" '{headRefOid: $oid}' | jq -r "$jq_expr" ;;
   "pr close") ;;
   "api repos/spiceai/spiceai/compare/"*)
+    if [ "${FAKE_COMPARE_FAILS:-0}" = 1 ]; then echo "HTTP 502" >&2; exit 1; fi
     range="${2##*/compare/}"
     base="$(remote rev-parse "${range%%...*}^{commit}")"
     tip="$(remote rev-parse "${range##*...}^{commit}")"
@@ -373,6 +374,35 @@ class RecordDigestsJobTest(unittest.TestCase):
             [{"url": "https://github.com/spiceai/spiceai/pull/7", "headRefOid": head, "isCrossRepository": False}]))
         self.assert_refused(proc, "https://github.com/spiceai/spiceai/pull/7")
         self.assertIn(f"changes .github/release-digests.json other than recording {self.TAG}", proc.stdout + proc.stderr)
+
+    def test_an_open_pull_request_whose_head_is_not_the_branch_tip_fails(self):
+        first = self.open_pr(self.checkout("attempt-1"), FAKE_CREATE_FAILS="1")
+        self.assertNotEqual(first.returncode, 0, first.stdout + first.stderr)
+        self.log.write_text("")
+        proc = self.open_pr(self.checkout("attempt-2"), FAKE_PR_LIST_JSON=json.dumps(
+            [{"url": "https://github.com/spiceai/spiceai/pull/7", "headRefOid": "0" * 40, "isCrossRepository": False}]))
+        self.assert_refused(proc, f"is not the tip of release-digests/{self.TAG}")
+
+    def test_a_failed_comparison_with_trunk_stops_the_job(self):
+        first = self.open_pr(self.checkout("attempt-1"), FAKE_CREATE_FAILS="1")
+        self.assertNotEqual(first.returncode, 0, first.stdout + first.stderr)
+        self.log.write_text("")
+        proc = self.open_pr(self.checkout("attempt-2"), FAKE_COMPARE_FAILS="1")
+        self.assert_refused(proc, "::error::Could not compare")
+        self.assertNotIn("does not only record", proc.stdout + proc.stderr)
+
+    def test_a_failed_branch_lookup_stops_the_job(self):
+        first = self.open_pr(self.checkout("attempt-1"))
+        self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+        pushed = self.remote_branch()
+        self.log.write_text("")
+        # The remote is unreachable from here on; an open pull request from the branch is listed.
+        proc = self.open_pr(self.checkout("attempt-2"), GIT_CONFIG_KEY_0=f"url.{(self.tmp / 'gone.git').as_uri()}.insteadOf",
+                            FAKE_PR_LIST_JSON=json.dumps([{"url": "https://github.com/spiceai/spiceai/pull/7",
+                                                           "headRefOid": pushed, "isCrossRepository": False}]))
+        self.assert_refused(proc, "gone.git")
+        self.assertNotIn("Close it and delete the branch", proc.stdout + proc.stderr)
+        self.assertNotIn("gh pr list", self.log.read_text(), "the job stops before it reads the pull requests")
 
     def test_a_branch_that_moves_while_its_pull_request_is_opened_closes_it(self):
         mover = self.tmp / "mover"
