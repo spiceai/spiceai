@@ -35,7 +35,15 @@ done
 remote() { git --git-dir="$FAKE_REMOTE" "$@"; }
 case "$1 $2" in
   "release view") jq -r "$jq_expr" <<<"$FAKE_RELEASE_JSON" ;;
-  "pr list") jq -r "$jq_expr" <<<"$FAKE_PR_LIST_JSON" ;;
+  "pr list")
+    # The listed pull requests stand for open ones into trunk: refuse a call that asks for others.
+    for want in "--base trunk" "--state open"; do
+      case " $* " in
+        *" $want "*) ;;
+        *) echo "fake gh: pr list must ask for $want" >&2; exit 1 ;;
+      esac
+    done
+    jq -r "$jq_expr" <<<"$FAKE_PR_LIST_JSON" ;;
   "pr create")
     if [ "${FAKE_CREATE_FAILS:-0}" = 1 ]; then echo "HTTP 502" >&2; exit 1; fi
     if [ -n "${FAKE_CREATE_HOOK:-}" ]; then bash -c "$FAKE_CREATE_HOOK" >&2; fi
@@ -408,6 +416,16 @@ class RecordDigestsJobTest(unittest.TestCase):
         self.assert_refused(proc, "gone.git")
         self.assertNotIn("Close it and delete the branch", proc.stdout + proc.stderr)
         self.assertNotIn("gh pr list", self.log.read_text(), "the job stops before it reads the pull requests")
+
+    def test_a_branch_whose_name_only_ends_like_the_recording_one_is_not_it(self):
+        other = self.tmp / "other"
+        self.git(self.tmp, "clone", "-q", str(self.remote), str(other))
+        self.git(other, "push", "-q", "origin", f"HEAD:refs/heads/x/refs/heads/release-digests/{self.TAG}")
+        proc = self.open_pr(self.checkout("attempt"))
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertNotIn("which an earlier attempt pushed", proc.stdout)
+        self.assertTrue(self.remote_branch(), "the job pushed release-digests/<tag> itself")
+        self.assertIn(f"--head release-digests/{self.TAG}", self.log.read_text())
 
     def test_an_open_pull_request_whose_branch_moves_while_it_is_checked_fails(self):
         first = self.open_pr(self.checkout("attempt-1"))

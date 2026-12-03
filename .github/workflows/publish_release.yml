@@ -280,6 +280,8 @@ jobs:
           commit=""
           # Its own assignment, so a failed lookup stops the job instead of reading as no branch.
           pushed="$(remote_git ls-remote --heads "$remote" "refs/heads/$branch")"
+          # ls-remote matches the pattern against the end of each name, so keep only the branch itself.
+          pushed="$(awk -v ref="refs/heads/$branch" '$2 == ref' <<<"$pushed")"
           if [ -n "$pushed" ]; then
             remote_git fetch -q --depth 2 "$remote" "+refs/heads/$branch:refs/remotes/pushed/$branch"
             commit="$(git rev-parse "refs/remotes/pushed/$branch")"
