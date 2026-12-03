@@ -230,9 +230,7 @@ impl FileOpener for VortexOpener {
                     unified_file_schema: Arc::clone(&unified_file_schema),
                     expr_convertor: Arc::clone(&expr_convertor),
                     literal_value_cols: literal_value_cols.clone(),
-                    concurrency: scan_concurrency.unwrap_or(1).max(
-                        cpu_budget::cpu_budget().scan_split_concurrency(),
-                    ),
+                    concurrency: whole_file_concurrency(&file, scan_concurrency),
                 }) as Arc<dyn VortexConjunctEvaluator>
             });
 
@@ -762,6 +760,23 @@ fn key_equality(predicate: &PhysicalExprRef, column: &str, schema: &Schema) -> O
             }
             key_blocks::integer_literal(literal.value())
         })
+}
+
+/// How many natural splits an evaluation over all of `file` runs at once: the
+/// concurrency the scan gives one of its splits, times the number of splits a
+/// byte range of this size divides the file into, so the evaluation runs as wide
+/// as the scan of the whole file would have, and no wider than the scan's cap.
+fn whole_file_concurrency(file: &PartitionedFile, scan_concurrency: Option<usize>) -> usize {
+    let splits = file.range.as_ref().map_or(1, |range| {
+        let len = u64::try_from(range.end.saturating_sub(range.start))
+            .unwrap_or(1)
+            .max(1);
+        usize::try_from(file.object_meta.size.div_ceil(len)).unwrap_or(usize::MAX)
+    });
+    scan_concurrency
+        .unwrap_or(1)
+        .saturating_mul(splits)
+        .clamp(1, cpu_budget::cpu_budget().scan_split_concurrency().max(1))
 }
 
 /// Whether any top-level conjunct of `predicate` is one of `conjuncts`.

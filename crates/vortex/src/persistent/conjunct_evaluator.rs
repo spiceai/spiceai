@@ -168,14 +168,16 @@ impl VortexConjunctEvaluator for FileConjunctEvaluator {
         // the scan's own split tasks are, a bounded number at a time and in file
         // order so each split's positions extend the set at its end.
         let handle = self.session.handle();
-        let mut evaluations = stream::iter(ranges.iter().cloned().map(|range| {
-            handle.spawn(true_rows_in_range(
-                Arc::clone(&layout_reader),
-                range,
-                Arc::clone(&bound),
-            ))
-        }))
-        .buffered(self.concurrency.max(1));
+        let mut evaluations = std::pin::pin!(
+            stream::iter(ranges.iter().cloned().map(|range| {
+                handle.spawn(true_rows_in_range(
+                    Arc::clone(&layout_reader),
+                    range,
+                    Arc::clone(&bound),
+                ))
+            }))
+            .buffered(self.concurrency.max(1))
+        );
         let mut positions = RoaringTreemap::new();
         while let Some(evaluated) = evaluations.next().await {
             let (range, mask) = evaluated.map_err(|e| {
