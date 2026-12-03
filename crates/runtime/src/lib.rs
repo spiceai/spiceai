@@ -2496,31 +2496,8 @@ impl Runtime {
         //
         // Snapshot writer leases are resigned alongside, so a replacement instance
         // need not wait for them to lapse.
-        //
-        // Once the sources have recorded how far they got, every acceleration
-        // this instance writes for other instances on a shared location is
-        // handed back to them, each at a commit boundary, before connections
-        // finish draining or anything else stops: they resume ingesting at
-        // their next renewal instead of after a lease lapses.
-        let drain_then_hand_over = async {
-            let (unfinished, hand_over_gave_up_after) = drain_then_hand_over(
-                start_time,
-                shutdown_timeout,
-                data_components::cdc::drain_shutdown(shutdown_timeout),
-                self.df
-                    .accelerator_engine_registry()
-                    .release_writer_leases(),
-            )
-            .await;
-            if let Some(allowed) = hand_over_gave_up_after {
-                tracing::warn!(
-                    "Shutdown gave up handing writing of shared accelerations to other instances after {allowed:?}, what remained of its {shutdown_timeout:?} wait once change-data-capture sources had recorded their progress; the other instances take those datasets over only once their writer leases lapse"
-                );
-            }
-            unfinished
-        };
         let (unfinished_sources, _, leases_released) = tokio::join!(
-            drain_then_hand_over,
+            data_components::cdc::drain_shutdown(shutdown_timeout),
             join_all(shutdown_futures),
             tokio::time::timeout(shutdown_timeout, self.df.resign_snapshot_writer_leases()),
         );
@@ -2553,6 +2530,25 @@ impl Runtime {
                     "Timed out waiting for Cayenne compaction passes during shutdown"
                 );
             }
+        }
+
+        // Every acceleration has closed and its pending work (a write's deferred
+        // deletes, a compaction) has landed under this instance's writer
+        // leases, so writing of shared accelerations is handed to the other
+        // instances now, each at a commit boundary: they resume ingesting at
+        // their next renewal instead of after a lease lapses. Handing over
+        // earlier would leave that work refused by the write gate and lost
+        // when the process exits.
+        if let Some(allowed) = hand_over_within(
+            start_time,
+            shutdown_timeout,
+            self.accelerator_engine_registry.release_writer_leases(),
+        )
+        .await
+        {
+            tracing::warn!(
+                "Shutdown gave up handing writing of shared accelerations to other instances after {allowed:?}, what remained of its {shutdown_timeout:?} wait once its accelerations had closed; the other instances take those datasets over only once their writer leases lapse"
+            );
         }
 
         // `dataconnector`, `catalogconnector`, and `document_parse` hold only
@@ -2697,42 +2693,34 @@ pub(crate) fn log_refused_components(app: &App, previous: Option<&App>) {
     }
 }
 
-/// Waits for change-data-capture sources to record how far their accelerations
-/// were advanced (`drain`), then hands writing of shared accelerations to other
-/// instances (`hand_over`), giving the hand-over only what remains of
-/// `shutdown_timeout` since `start`. Returns the number of sources that did not
-/// finish, and how long the hand-over was allowed if it did not finish in it.
-async fn drain_then_hand_over(
+/// Hands writing of shared accelerations to other instances (`hand_over`),
+/// giving it only what remains of `shutdown_timeout` since `start`. Returns how
+/// long the hand-over was allowed if it did not finish in it.
+async fn hand_over_within(
     start: Instant,
     shutdown_timeout: Duration,
-    drain: impl Future<Output = usize>,
     hand_over: impl Future<Output = ()>,
-) -> (usize, Option<Duration>) {
-    let unfinished = drain.await;
+) -> Option<Duration> {
     let allowed = shutdown_timeout.saturating_sub(start.elapsed());
     let gave_up = tokio::time::timeout(allowed, hand_over).await.is_err();
-    (unfinished, gave_up.then_some(allowed))
+    gave_up.then_some(allowed)
 }
 
 #[cfg(test)]
 mod shutdown_budget_tests {
-    use super::drain_then_hand_over;
+    use super::hand_over_within;
     use std::time::Duration;
     use tokio::time::Instant;
 
     const TIMEOUT: Duration = Duration::from_secs(30);
 
-    /// Waits `drain_for`, then runs a hand-over that never finishes, and
-    /// returns the hand-over's reported allowance and the phase's total time.
+    /// Spends `drain_for` on the rest of shutdown, then runs a hand-over that
+    /// never finishes, and returns the hand-over's reported allowance and the
+    /// shutdown's total time.
     async fn run(drain_for: Duration) -> (Option<Duration>, Duration) {
         let start = Instant::now();
-        let drain = async {
-            tokio::time::sleep(drain_for).await;
-            0
-        };
-        let (unfinished, allowed) =
-            drain_then_hand_over(start, TIMEOUT, drain, std::future::pending()).await;
-        assert_eq!(unfinished, 0);
+        tokio::time::sleep(drain_for).await;
+        let allowed = hand_over_within(start, TIMEOUT, std::future::pending()).await;
         (allowed, start.elapsed())
     }
 
@@ -2762,11 +2750,8 @@ mod shutdown_budget_tests {
     #[tokio::test(start_paused = true)]
     async fn a_ready_hand_over_finishes_after_a_spent_budget() {
         let start = Instant::now();
-        let drain = async {
-            tokio::time::sleep(TIMEOUT).await;
-            0
-        };
-        let (_, allowed) = drain_then_hand_over(start, TIMEOUT, drain, async {}).await;
+        tokio::time::sleep(TIMEOUT).await;
+        let allowed = hand_over_within(start, TIMEOUT, async {}).await;
         assert_eq!(allowed, None);
     }
 }
