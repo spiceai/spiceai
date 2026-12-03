@@ -82,9 +82,7 @@ use tokio::sync::OnceCell;
 use vortex_datafusion::{ScanConcurrency, VortexAccessPlan, VortexSource};
 use vortex_scan::selection::Selection;
 
-use super::file_aggregate_cache::{
-    Fill, FileAggregateCache, Lookup, Part, ShapeKey, file_name,
-};
+use super::file_aggregate_cache::{FileAggregateCache, Fill, Lookup, Part, ShapeKey, file_name};
 use super::predicate_cache::is_deterministic;
 use super::runtime_restricted_scan::RuntimeRestrictedScanExec;
 use super::scan::CayenneAccelerationExec;
@@ -111,8 +109,10 @@ const MERGEABLE_AGGREGATES: &[&str] = &[
 
 /// Aggregate functions whose `WITHIN GROUP (ORDER BY …)` only names the value
 /// they summarize, which their state does not need in order.
-const WITHIN_GROUP_AGGREGATES: &[&str] =
-    &["approx_percentile_cont", "approx_percentile_cont_with_weight"];
+const WITHIN_GROUP_AGGREGATES: &[&str] = &[
+    "approx_percentile_cont",
+    "approx_percentile_cont_with_weight",
+];
 
 /// Files whose footers a run reads at once to prove its filter on them.
 const PROOF_CONCURRENCY: usize = 16;
@@ -546,7 +546,10 @@ fn aggregate_parts(aggregate: &AggregateExec, parts: &mut Vec<Part>) -> Option<(
     parts.push(Part::Schema(aggregate.schema()));
 
     let group_by = aggregate.group_expr();
-    for (tag, exprs) in [("group", group_by.expr()), ("null_group", group_by.null_expr())] {
+    for (tag, exprs) in [
+        ("group", group_by.expr()),
+        ("null_group", group_by.null_expr()),
+    ] {
         parts.push(Part::Tag(tag));
         parts.push(Part::Number(exprs.len() as u64));
         for (expr, name) in exprs {
@@ -770,7 +773,10 @@ impl ScanFile {
             .map(|split| deleted_rows(split.extensions.get::<VortexAccessPlan>()))
             .collect::<Option<_>>()?;
         let first = *digests.first()?;
-        digests.iter().all(|digest| *digest == first).then_some(first)
+        digests
+            .iter()
+            .all(|digest| *digest == first)
+            .then_some(first)
     }
 }
 
@@ -857,7 +863,10 @@ enum Plan {
     /// the filter's range conjuncts.
     Ordinary { unproven: bool },
     /// Cacheable under `shapes[shape]`, with its deletion digest.
-    Cacheable { shape: usize, deletions: DeletedRows },
+    Cacheable {
+        shape: usize,
+        deletions: DeletedRows,
+    },
 }
 
 /// The cached run for `input`, or `None` when it runs unchanged: its plan is
@@ -940,7 +949,11 @@ async fn classify_files(
             plans.push(Plan::Ordinary { unproven: true });
             continue;
         };
-        if ranges.iter().zip(&proven).any(|(&range, &proven)| range && !proven) {
+        if ranges
+            .iter()
+            .zip(&proven)
+            .any(|(&range, &proven)| range && !proven)
+        {
             plans.push(Plan::Ordinary { unproven: true });
             continue;
         }
@@ -1222,9 +1235,8 @@ mod tests {
     #[test]
     fn deletion_digest_distinguishes_selections() {
         let excluded = |rows: &[u64]| {
-            let plan = VortexAccessPlan::default().with_selection(Selection::ExcludeRoaring(
-                rows.iter().copied().collect(),
-            ));
+            let plan = VortexAccessPlan::default()
+                .with_selection(Selection::ExcludeRoaring(rows.iter().copied().collect()));
             deleted_rows(Some(&plan)).expect("keyable")
         };
         assert_eq!(deleted_rows(None), Some(DeletedRows::Nothing));

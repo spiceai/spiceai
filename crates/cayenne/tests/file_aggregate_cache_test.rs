@@ -467,9 +467,13 @@ fn compare_estimates(
     };
     let actual = by_service(actual)?;
     let expected = by_service(expected)?;
-    let services = |values: &[(String, f64)]| values.iter().map(|v| v.0.clone()).collect::<Vec<_>>();
+    let services =
+        |values: &[(String, f64)]| values.iter().map(|v| v.0.clone()).collect::<Vec<_>>();
     if services(&actual) != services(&expected) {
-        return Err(format!("{label}: {name} answered services {actual:?}, the oracle {expected:?}").into());
+        return Err(format!(
+            "{label}: {name} answered services {actual:?}, the oracle {expected:?}"
+        )
+        .into());
     }
     for ((service, value), (_, oracle)) in actual.iter().zip(&expected) {
         if (value - oracle).abs() > P99_TOLERANCE_MS {
@@ -507,7 +511,10 @@ async fn sliding_window_aggregates_match_the_oracle(fixture: TestFixture) -> Tes
         2 * FIFTEEN_MINUTE_STATEMENTS,
         "the second run fills files 2 and 3 for every 15-minute statement: {second:?}"
     );
-    assert_eq!(second.inserts, second.fills, "every fill is kept: {second:?}");
+    assert_eq!(
+        second.inserts, second.fills,
+        "every fill is kept: {second:?}"
+    );
 
     // A new file inside the window, and in-memory rows.
     table.insert(file_rows(4)?).await?;
@@ -531,7 +538,10 @@ async fn sliding_window_aggregates_match_the_oracle(fixture: TestFixture) -> Tes
     );
     table.table.drain_in_flight_maintenance().await?;
     let compacted = table.run(&window_a, "after compaction").await?;
-    assert_eq!(compacted.hits, 0, "compaction left no file cached: {compacted:?}");
+    assert_eq!(
+        compacted.hits, 0,
+        "compaction left no file cached: {compacted:?}"
+    );
 
     // Window (27:30, 42:30]: the compacted file lies outside, file 5 is cut by
     // the window's edge, file 6 lies inside.

@@ -545,7 +545,9 @@ impl FileAggregateCache {
     /// which `unproven` because their statistics did not prove the filter's
     /// range conjuncts.
     pub(crate) fn record_fresh(&self, fresh: u64, unproven: u64) {
-        self.counters.fresh_files.fetch_add(fresh, Ordering::Relaxed);
+        self.counters
+            .fresh_files
+            .fetch_add(fresh, Ordering::Relaxed);
         self.counters
             .unproven_files
             .fetch_add(unproven, Ordering::Relaxed);
@@ -746,8 +748,8 @@ mod tests {
     fn batch(rows: i64) -> Arc<[RecordBatch]> {
         let schema = Arc::new(Schema::new(vec![Field::new("n", DataType::Int64, false)]));
         let values: Vec<i64> = (0..rows).collect();
-        let batch = RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from(values))])
-            .expect("batch");
+        let batch =
+            RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from(values))]).expect("batch");
         Arc::from(vec![batch])
     }
 

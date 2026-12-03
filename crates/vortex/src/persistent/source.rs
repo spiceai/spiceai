@@ -334,10 +334,11 @@ impl VortexSource {
             &file_schema,
             &self.session.arrow(),
         )?);
-        let adapter_factory: Arc<dyn PhysicalExprAdapterFactory> = base_config
-            .expr_adapter_factory
-            .as_ref()
-            .map_or_else(|| Arc::new(DefaultPhysicalExprAdapterFactory) as _, Arc::clone);
+        let adapter_factory: Arc<dyn PhysicalExprAdapterFactory> =
+            base_config.expr_adapter_factory.as_ref().map_or_else(
+                || Arc::new(DefaultPhysicalExprAdapterFactory) as _,
+                Arc::clone,
+            );
         let adapter = adapter_factory.create(file_schema, Arc::clone(&this_file_schema))?;
         let simplifier = PhysicalExprSimplifier::new(&this_file_schema);
 
