@@ -230,8 +230,7 @@ fn intersect_selections(left: &Selection, right: &Selection) -> Selection {
                     .collect(),
             )
         }
-        (Selection::IncludeRoaring(rows), Selection::IncludeRoaring(other))
-        | (Selection::IncludeRoaring(other), Selection::IncludeRoaring(rows)) => {
+        (Selection::IncludeRoaring(rows), Selection::IncludeRoaring(other)) => {
             Selection::IncludeRoaring(rows & other)
         }
         (Selection::IncludeRoaring(rows), Selection::ExcludeRoaring(excluded))
