@@ -1,5 +1,5 @@
 name: postgres-cdc-partitioned-table
-duration: 17s
+duration: 15s
 tags: [long]
 description: >
   PostgreSQL CDC into Cayenne from a declaratively partitioned table: the

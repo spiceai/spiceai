@@ -1,5 +1,5 @@
 name: file-tables-federated-freshness
-duration: 55s
+duration: 50s
 description: >
   A federated table of Parquet or CSV part files, on local disk or in an
   S3-compatible store, read at query time, answers like the same rows in a

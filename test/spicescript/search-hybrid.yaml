@@ -1,5 +1,5 @@
 name: search-hybrid
-duration: 15s
+duration: 11s
 tags: [long]
 description: >
   Search on Cayenne beyond single queries: rrf fuses text_search and

@@ -1,5 +1,5 @@
 name: databricks-catalog
-duration: 30s
+duration: 19s
 requires-env:
   - DATABRICKS_HOST
   - DATABRICKS_OIDC_CLIENT_ID

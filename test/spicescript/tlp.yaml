@@ -1,5 +1,5 @@
 name: tlp
-duration: 488s
+duration: 254s
 tags: [long]
 description: >
   Ternary logic partitioning over random predicates: for each predicate p the

@@ -1,5 +1,5 @@
 name: derived-table-scopes
-duration: 32s
+duration: 16s
 tags: [long]
 description: >
   Joins of aliased derived tables, whose subqueries repeat an expression over an
