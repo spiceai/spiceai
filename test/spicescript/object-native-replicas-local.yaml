@@ -1,0 +1,240 @@
+name: object-native-replicas-local
+duration: 143s
+tags: []
+description: >
+  Two instances share one local-directory state location and one Postgres
+  source. Both name the first instance as the orders writer; only the replica
+  reports lag. Changes reach the replica and match the source. A replica query
+  held past data-file retention fails with the retention error while the writer
+  reclaims files, then a fresh query matches the source. After the writer is
+  killed, the replica takes over the same slot, names itself as writer and
+  reports no lag. The restarted instance follows the new writer and reports
+  lag, then takes over while the source is down and ingests when it returns.
+
+sources:
+  # One database for both instances: they share its replication slot.
+  src: { kind: postgres, shared: true }
+  # One directory both instances share, independent of their working directories.
+  state: { kind: files, shared: true }
+
+variants:
+  # Files a commit removes stay for 20 seconds rather than an hour, so a
+  # replica query can outlive them within the run. Both instances on one
+  # location must agree on it.
+  a: { env: { SPICE_TEST_CAYENNE_DATA_FILE_RETENTION_SECS: '20' } }
+  b: { env: { SPICE_TEST_CAYENNE_DATA_FILE_RETENTION_SECS: '20' } }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: object-native-replicas-local
+  runtime:
+    params: { cayenne_vnext: enabled }
+    state: { location: 'file://${sources.state.path}/' }
+  # A single write unit keeps the writer stable until killed.
+  datasets:
+    - from: postgres:public.orders
+      name: orders
+      params: ${sources.src.params}
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: changes
+        primary_key: o_id
+        params:
+          # Commit the in-memory CDC tier on every tick, so the replica sees
+          # each change soon after the writer applies it.
+          cayenne_cdc_mem_tier_min_flush_bytes: '0'
+    # A federated view that answers after a minute: a scalar subquery over it
+    # holds a scan of `orders` open until then.
+    # Declares no primary key: every instance infers the source's, so the
+    # copy A builds is the one each later writer opens.
+    - from: postgres:public.items
+      name: items
+      params: ${sources.src.params}
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: full
+    - from: postgres:public.slow
+      name: slow
+      params: ${sources.src.params}
+
+defaults:
+  # The instances work together, so they run side by side; each answers from
+  # the one shared source.
+  run-variants: side-by-side
+  compare-variants: false
+  expect: { oracle: src }
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE orders (o_id bigint PRIMARY KEY, o_status char(1), o_total numeric(15, 2));
+        INSERT INTO orders SELECT i, 'O', i * 1.25 FROM generate_series(1, 1000) AS i;
+        CREATE FUNCTION slow_k() RETURNS integer LANGUAGE sql AS 'SELECT pg_sleep(60); SELECT 1';
+        CREATE VIEW slow AS SELECT slow_k() AS k;
+        CREATE TABLE items (i_id bigint PRIMARY KEY, i_v bigint);
+        INSERT INTO items SELECT i, i * 3 FROM generate_series(1, 100) AS i;
+    only: a
+
+  # A starts first and writes the dataset.
+  - start: {}
+    only: a
+  - query: SELECT o_id, o_status, o_total FROM orders ORDER BY o_id
+    eventually: 60s
+    only: a
+
+  # B serves A's rows from the location, consuming nothing: the source still
+  # has exactly one slot.
+  - start: {}
+    only: b
+  - query: SELECT o_id, o_status, o_total FROM orders ORDER BY o_id
+    eventually: 60s
+    only: b
+  - source-query: { src: "SELECT count(*) AS slots FROM pg_replication_slots WHERE database = current_database()" }
+    expect: { rows: [['1']] }
+    only: a
+  # Both instances name A as the writer. B reports its lag behind A, zero once
+  # it serves every commit it has read; A, the writer, reports none.
+  - assert-status: { dataset: orders, fields: { writer: '${instances.a.id}' } }
+    eventually: 30s
+    only: a
+  - assert-status: { dataset: orders, fields: { writer: '${instances.a.id}' } }
+    eventually: 30s
+    only: b
+  - wait-metric: { name: dataset_acceleration_replica_lag_ms, labels: { dataset: orders }, below: 1, timeout: 30s }
+    only: b
+  - wait-metric: { name: dataset_acceleration_replica_lag_ms, labels: { dataset: orders }, absent: true, timeout: 30s }
+    only: a
+
+  # Changes A applies reach B.
+  - source-exec:
+      src: |
+        INSERT INTO orders SELECT i, 'O', i * 1.25 FROM generate_series(1001, 1500) AS i;
+        UPDATE orders SET o_status = 'F', o_total = o_total + 1 WHERE o_id % 7 = 0;
+        DELETE FROM orders WHERE o_id % 11 = 0;
+    only: a
+  - query: SELECT o_id, o_status, o_total FROM orders ORDER BY o_id
+    eventually: 60s
+    only: a
+  - query: SELECT o_id, o_status, o_total FROM orders ORDER BY o_id
+    eventually: 60s
+    only: b
+
+  # A query on B plans its scan of `orders` from a head confirmed when it
+  # starts, then waits a minute for `slow` before it reads a file. Meanwhile A
+  # applies a change every second, compacts the files B's scan captured and,
+  # 20 seconds later, deletes them. B's scan stops at the retention with an
+  # error naming it, rather than read a deleted file.
+  - background:
+      id: churn
+      source-exec: { src: "INSERT INTO orders SELECT 100000 + ${round} * 10 + i, 'C', i FROM generate_series(1, 10) AS i" }
+      every: 1s
+    only: a
+  - query: SELECT count(*) AS n FROM orders WHERE o_id > (SELECT max(k) - 1 FROM slow)
+    expect-error: "the query ran longer than 20 seconds, the time files are kept after compaction, so it stopped rather than return partial results. Rerun the query."
+    only: b
+  - stop-background: { id: churn }
+    only: a
+  # A reclaimed files while B's scan was held.
+  - wait-metric: { name: cayenne_maintenance_reclaimed_files_total, labels: { table: orders, op: retired_dir_sweep }, above: 0, timeout: 60s }
+    only: a
+  - query: SELECT o_id, o_status, o_total FROM orders ORDER BY o_id
+    eventually: 60s
+    only: b
+
+  # A dies. Changes made meanwhile wait in the slot; B takes over once A's
+  # lease lapses and applies them from the last commit. B answers every query
+  # throughout: its replacement for the replica it was serves the committed
+  # state at once, rather than refuse queries until it resumes.
+  - background:
+      id: takeover-reads
+      query: SELECT count(*) > 0 AS any FROM orders
+      expect: { any: 'true' }
+      every: 200ms
+    only: b
+  - kill-spiced: {}
+    only: a
+  - source-exec:
+      src: |
+        INSERT INTO orders SELECT i, 'P', i * 1.25 FROM generate_series(1501, 2000) AS i;
+        UPDATE orders SET o_total = o_total * 2 WHERE o_id % 5 = 0;
+        DELETE FROM orders WHERE o_id % 13 = 0;
+    only: b
+  - assert-status: { dataset: orders, fields: { writer: '${instances.b.id}' } }
+    eventually: 120s
+    only: b
+  - query: SELECT o_id, o_status, o_total FROM orders ORDER BY o_id
+    eventually: 120s
+    only: b
+  - stop-background: { id: takeover-reads }
+    only: b
+  # Every row once: a change applied twice or skipped would change these.
+  - query: SELECT count(*) AS n, count(DISTINCT o_id) AS ids, sum(o_total) AS total FROM orders
+    only: b
+  - source-query: { src: "SELECT count(*) AS slots FROM pg_replication_slots WHERE database = current_database()" }
+    expect: { rows: [['1']] }
+    only: b
+  # B names itself the writer and reports no lag.
+  - assert-status: { dataset: orders, fields: { writer: '${instances.b.id}' } }
+    eventually: 30s
+    only: b
+  - wait-metric: { name: dataset_acceleration_replica_lag_ms, labels: { dataset: orders }, absent: true, timeout: 30s }
+    only: b
+
+  # A, started again, follows B, names B the writer and reports its lag.
+  - start: {}
+    only: a
+  - source-exec:
+      src: "UPDATE orders SET o_status = 'X' WHERE o_id % 17 = 0"
+    only: b
+  - query: SELECT o_id, o_status, o_total FROM orders ORDER BY o_id
+    eventually: 60s
+    only: b
+  - query: SELECT o_id, o_status, o_total FROM orders ORDER BY o_id
+    eventually: 60s
+    only: a
+  - source-query: { src: "SELECT count(*) AS slots FROM pg_replication_slots WHERE database = current_database()" }
+    expect: { rows: [['1']] }
+    only: a
+  - assert-status: { dataset: orders, fields: { writer: '${instances.b.id}' } }
+    eventually: 30s
+    only: a
+  - wait-metric: { name: dataset_acceleration_replica_lag_ms, labels: { dataset: orders }, below: 1, timeout: 30s }
+    only: a
+
+  # B dies while the source is down. A takes the dataset over but cannot reach
+  # the source to start ingesting; once the source is back, A ingests without
+  # a restart.
+  - kill-spiced: {}
+    only: b
+  - stop-source: src
+    only: a
+  # `orders` itself, not the name registry (leased on its own), has a new
+  # writer before the source comes back.
+  - assert-status: { dataset: orders, fields: { writer: '${instances.a.id}' } }
+    eventually: 120s
+    only: a
+  - start-source: src
+    only: a
+  - source-exec:
+      src: "INSERT INTO orders SELECT i, 'R', i * 1.25 FROM generate_series(2001, 2100) AS i"
+    only: a
+  - query: SELECT o_id, o_status, o_total FROM orders ORDER BY o_id
+    eventually: 180s
+    only: a
+  - assert-status: { dataset: orders, fields: { writer: '${instances.a.id}' } }
+    eventually: 30s
+    only: a
+  - wait-metric: { name: dataset_acceleration_replica_lag_ms, labels: { dataset: orders }, absent: true, timeout: 30s }
+    only: a
+  - query: SELECT count(*) AS n, sum(i_v) AS total FROM items
+    only: a
+
+  # Each takeover above opened the copies the previous writer built, `items`
+  # (keyed by the source) included, rather than refuse one as built from
+  # another definition.
+  - assert-log: { lacks: ["was built from a different definition"] }

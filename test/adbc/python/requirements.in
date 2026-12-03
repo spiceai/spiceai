@@ -1,0 +1,3 @@
+# Lock: uv pip compile requirements.in --universal --python-version 3.10 --generate-hashes -o requirements.txt
+adbc-driver-flightsql>=0.10.0
+pyarrow>=14.0.0

@@ -109,23 +109,22 @@ impl MetadataCatalog for Domain {
     fn data_write_gate(&self, _table_id: &str) -> crate::catalog::DataWriteGate {
         self.data_writes.clone()
     }
-    async fn follow_commits(&self, _table_id: &str) -> CatalogResult<u64> {
+    async fn follow_commits(
+        &self,
+        _table_id: &str,
+        served_revision: u64,
+    ) -> CatalogResult<crate::catalog::FollowedCommits> {
         // Only a table that may not write asks: a replica's, or one opened
         // before this instance last became the writer.
-        self.inner.take().await.follow().await
+        self.inner.take().await.follow(served_revision).await
     }
     async fn init(&self) -> CatalogResult<()> {
         self.read().await?;
         Ok(())
     }
     async fn shutdown(&self) -> CatalogResult<()> {
-        {
-            let mut inner = self.inner.take().await;
-            inner.flush().await?;
-        }
-        // Hand the writer lease back, so another instance takes over at once.
-        self.release_lease().await;
-        Ok(())
+        let mut inner = self.inner.take().await;
+        inner.flush().await
     }
     async fn list_table_names(&self) -> CatalogResult<Vec<String>> {
         Ok(self.read().await?.list_table_names())
