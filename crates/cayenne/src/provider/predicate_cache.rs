@@ -29,9 +29,12 @@ limitations under the License.
 //! # Why the answer is exact
 //!
 //! * A Cayenne data file never changes once written: new data lands in new
-//!   files under fresh uuid7 paths, and a rewrite (compaction) writes new files
-//!   too. An entry is keyed by the file's path and size, so it can only ever
-//!   describe the bytes it was computed from.
+//!   files under fresh uuid7 names, and a rewrite (compaction) writes new files
+//!   too. An entry is keyed by the file's name and size, so it can only ever
+//!   describe the bytes it was computed from. The name, not the whole path: a
+//!   write stages its files and publishes them by moving them into the
+//!   snapshot's directory, and a subset compaction links unchanged files into a
+//!   new one, and each is the same file under the same name.
 //! * The positions are computed by the scan's own machinery
 //!   ([`VortexConjunctEvaluator`]): the conjunct is rewritten to the file's
 //!   schema by the scan's expression adapter and evaluated by the same Vortex
@@ -125,7 +128,7 @@ const MAX_WRITE_CONJUNCTS: usize = 8;
 
 /// A write evaluates only conjuncts a scan used this recently, so a search a
 /// dashboard stopped running stops costing every write.
-const WRITE_CONJUNCT_IDLE: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+const WRITE_CONJUNCT_IDLE: std::time::Duration = std::time::Duration::from_mins(15);
 
 /// Process-wide store of cached positions.
 static STORE: LazyLock<Mutex<Store>> = LazyLock::new(|| Mutex::new(Store::new(BUDGET_BYTES)));
@@ -172,7 +175,8 @@ impl fmt::Debug for ConjunctKey {
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 struct EntryKey {
     cache: u64,
-    path: Path,
+    /// The file's name, the last segment of its path.
+    name: Arc<str>,
     size: u64,
     conjunct: Arc<ConjunctKey>,
 }
@@ -270,6 +274,11 @@ impl Store {
             self.remove(key);
         }
     }
+}
+
+/// The last segment of `path`, which names a data file uniquely.
+fn file_name(path: &Path) -> &str {
+    path.filename().unwrap_or(path.as_ref())
 }
 
 /// What an entry of `positions` costs against the budget.
@@ -424,14 +433,14 @@ impl Drop for PredicateCache {
 impl PredicateCache {
     /// Drops the entries of files Cayenne retired.
     pub(crate) fn retire<'a>(&self, paths: impl IntoIterator<Item = &'a Path>) {
-        let paths: std::collections::HashSet<&Path> = paths.into_iter().collect();
-        if paths.is_empty() {
+        let names: std::collections::HashSet<&str> = paths.into_iter().map(file_name).collect();
+        if names.is_empty() {
             return;
         }
         let id = self.id;
         self.store
             .lock()
-            .retain(|key| key.cache != id || !paths.contains(&key.path));
+            .retain(|key| key.cache != id || !names.contains(key.name.as_ref()));
     }
 
     /// Every entry of this table: file path, file size, conjunct, positions.
@@ -446,7 +455,7 @@ impl PredicateCache {
             .filter(|(key, _)| key.cache == id)
             .map(|(key, entry)| {
                 (
-                    key.path.to_string(),
+                    key.name.to_string(),
                     key.size,
                     key.conjunct.conjunct.to_string(),
                     entry.positions.iter().collect(),
@@ -541,7 +550,7 @@ impl PredicateCache {
     ) -> Option<Arc<RoaringTreemap>> {
         let key = EntryKey {
             cache: self.id,
-            path: file.object_meta.location.clone(),
+            name: Arc::from(file_name(&file.object_meta.location)),
             size: file.object_meta.size,
             conjunct: Arc::clone(&admitted.key),
         };
@@ -737,7 +746,7 @@ impl VortexWriteObserver for PredicateCacheWriteObserver {
             };
             let key = EntryKey {
                 cache: self.cache.id,
-                path: file_path.clone(),
+                name: Arc::from(file_name(file_path)),
                 size,
                 conjunct: Arc::clone(&conjunct.key),
             };
@@ -1177,7 +1186,7 @@ pub(crate) mod tests {
     fn entry(cache: u64, path: &str, conjunct: &Arc<ConjunctKey>) -> EntryKey {
         EntryKey {
             cache,
-            path: Path::from(path),
+            name: Arc::from(path),
             size: 1,
             conjunct: Arc::clone(conjunct),
         }
@@ -1208,7 +1217,7 @@ pub(crate) mod tests {
         assert_eq!(store.evictions, 1);
         assert_eq!(store.bytes, 2 * one);
 
-        store.retain(|key| key.path != Path::from("a"));
+        store.retain(|key| key.name.as_ref() != "a");
         assert!(store.get(&entry(1, "a", &conjunct)).is_none());
         assert_eq!(store.bytes, one);
 
