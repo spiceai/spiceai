@@ -116,8 +116,8 @@ own section below — a count here would be one more thing to keep true by hand.
 | [candle-layer-norm](#candle-and-its-kernel-crates) | `dfdbfbb953ceeb0366e5e3b69f2933204309d3dd` | `main` |
 | [candle-rotary](#candle-and-its-kernel-crates) | `e12f91a6c8beec5373ccec91a5ccad80619cf065` | `main` |
 | [clickhouse-rs](#clickhouse-rs) | `d93e350575d4be2f56f37d513bfbfc672d128528` | `async-await` |
-| [datafusion](#datafusion) | `74eeca062c9cb9a48ea7687e042f50299842efff` | `spiceai-55` |
-| [datafusion-ballista](#datafusion-ballista) | `6e7a8775a6deb99c2ebf924f1ff5b3111d38e615` | `spiceai-55` |
+| [datafusion](#datafusion) | `a9f2433f828979f8b877d60e10b6da10bcda9609` | `spiceai-55` |
+| [datafusion-ballista](#datafusion-ballista) | `dcae2414f0dec863c4e6364d78e9c28ca00a7f2c` | `spiceai-55` |
 | [datafusion-federation](#datafusion-federation-and-datafusion-table-providers) | `1f12127b9d6a30f47d2aa448c0bc6c43f33328fe` | `spiceai-55` |
 | [datafusion-table-providers](#datafusion-federation-and-datafusion-table-providers) | `d16a4c825c011b1e4bb96f997a2f1cf27e8faa64` | `spiceai-55` |
 | [delta-kernel-rs](#delta-kernel-rs) | `16ac28606464d742b6837de4a51f41011c3f6dc0` | `spiceai-0.27` |
@@ -135,7 +135,7 @@ own section below — a count here would be one more thing to keep true by hand.
 | [spark-connect-rs](#spark-connect-rs) | `18ae9bd3ac5c447612f292e41bf348a5c6ed9b50` | `spiceai-59-2` |
 | [text-embeddings-inference](#mistralrs-and-text-embeddings-inference) | `ac4e457936bc11c9b4fee453f2be33133d3146d8` | `spiceai` |
 | [text-splitter](#text-splitter) | `58f9c21006e01e5e968c5de80a0398b3f5ec439a` | `spiceai` |
-| [tiberius](#dependency-only-forks) | `9ae93c65222b51b0579945ffce5cba053cb23cca` | `spiceai` |
+| [tiberius](#tiberius) | `bee2c7f12a2d47c788e81f166d730f885c29c311` | `refs/pull/3/head` (spiceai/tiberius#3, squash-merged to `spiceai` as `7db4348e` on top of `19e3046c`, which this pin leaves out) |
 | [tokio-rusqlite](#rusqlite-and-tokio-rusqlite) | `b10df82e3bbc4f4700562a14a3a00714cbc2f0c7` | `spiceai` |
 | [vortex](#vortex) | `e9959de8e0e8c39f04f4dcd9adb68b2438bfc697` | `spiceai-55` |
 
@@ -260,11 +260,14 @@ merges upstream `55.3.0` (apache/datafusion@7941823cf077678fef337a29f8307e5d721d
 stream. #311 backports upstream's correlated count-bug fixes for aggregates without `GROUP BY`, #310 gives
 the column of an `ANY`/`ALL` subquery a name of its own, #309 quotes the qualifier of a wildcard inside an
 expression, and #308 keeps a regex that matches a backslash from becoming `LIKE`. On top of #308, #312 has
-`ANY`/`ALL` over an aggregate without `GROUP BY` compare with that aggregate's one row, and #306
-ports apache/datafusion#23188 so `SIMILAR TO` is an anchored SQL pattern. On top of #306, #320 writes the
+`ANY`/`ALL` over an aggregate without `GROUP BY` compare with that aggregate's one row; none of these changes a
+manifest. On top of #312, #306 ports apache/datafusion#23188 so `SIMILAR TO` is an anchored SQL pattern, #313 has `ANY`/`ALL`
+compare with a groupless aggregate's row when a `HAVING` filters it, #315 supports `Decimal256` in `avg`,
+Parquet bloom filters and hash join keys, and #318 lets a table function bind to a `LATERAL` input and run
+once for each of its rows. #318 adds `datafusion-execution` and `futures` to `functions-table`'s manifest. On top of #318, #320 writes the
 `ESCAPE` character of a `LIKE` the way the dialect writes a string literal, refuses to write a cast to a
 time zone that holds a quote or a backslash, and writes a backslash, a backtick or a line break in a BigQuery
-quoted identifier as an escape; the pin is #320's head commit (`74eeca062c9cb9a48ea7687e042f50299842efff`).
+quoted identifier as an escape; the pin is #320's merge commit (`a9f2433f828979f8b877d60e10b6da10bcda9609`).
 Outside the six files #298 resolved by hand, every Spice patch's diff against `55.3.0` is line for line
 its diff against `55.2.0`. Of those six, #251 keeps its empty-file rule beside upstream's null-partition
 statistics (apache/datafusion#26310), and #277's ordered *partial* path is replaced by upstream's
@@ -419,6 +422,7 @@ is the same shape as the loss these guards exist to catch ([#13625](https://gith
 | Optimizer: correlated count-bug compensation for an aggregate without `GROUP BY` under `EXISTS`, `ANY`/`ALL` and `IN` (backport of apache/datafusion#25391, #26544 and #26677; spiceai/datafusion#311) | An outer row with no inner row is dropped, so `EXISTS (SELECT count(*) …)` loses rows; the shapes the backport cannot compensate fail at planning instead | silent (wrong data) | `crates/runtime-datafusion/src/fork_backport_guards.rs::a_correlated_count_without_group_by_keeps_the_rows_with_no_match`; in the fork, `decorrelate_predicate_subquery.rs::exists_subquery_disjunction_with_count_bug` and the count-bug cases in `subquery.slt` and `not_in_correlated.slt` |
 | Optimizer: `RewriteSetComparison` writes `x op ANY (sub)` and `x op ALL (sub)` as the scalar comparison `x op (sub)` when the subquery is an aggregate without `GROUP BY` under projections and aliases, which returns exactly one row; correlated, only in a projection or filter; and keeps each rewritten expression's name, a backport of apache/datafusion#26657, which is upstream in `56.0.0` (`optimizer/src/rewrite_set_comparison.rs`; spiceai/datafusion#312) | An outer row with no inner row compares with no row instead of the aggregate's row (`max` NULL, `count` 0): `t.v > ALL (SELECT max(s.v) FROM s WHERE s.k = t.k)` keeps it, `t.v - 40 = ANY (SELECT count(*) …)` drops it, and the same comparison in a `SELECT` list fails to plan | silent (wrong data / query failure) | `crates/runtime-datafusion/src/fork_backport_guards.rs::any_all_over_an_aggregate_without_group_by_compares_with_its_row`; in the fork, the groupless-aggregate ANY/ALL cases in `subquery.slt` |
 | `SIMILAR TO` and `NOT SIMILAR TO` translate the SQL pattern (`%` any string, `_` one character, `.` `^` `$` literal) into an anchored regex before matching, instead of handing it to the regex kernel unchanged; `ESCAPE` is refused (`physical-expr/src/expressions/similar_to_pattern.rs`, `binary.rs`; apache/datafusion#23188, spiceai/datafusion#306) | `%` and `_` never match as wildcards and a pattern matches anywhere in the string: `'abc' SIMILAR TO 'a%'` is false and `'abc' SIMILAR TO 'b'` is true, so `WHERE c SIMILAR TO '(AUTO|BUILD)%'` returned 0 rows where `LIKE` returned 59,894 | silent (wrong rows) | `crates/runtime-datafusion/src/fork_backport_guards.rs::similar_to_matches_the_whole_string_with_sql_wildcards`; `crates/cayenne/tests/similar_to_semantics_test.rs` for a Cayenne table |
+| A table function binds to a `LATERAL` input through `TableFunctionImpl::bind_with_input`, which resolves its static arguments at planning and returns the arguments that read the left relation's columns as expressions; `TableFunctionExec` evaluates them for each input batch, runs the function once for each row (rows with equal arguments included), joins each output row to the row that produced it, and applies `ON`; `LEFT JOIN LATERAL` keeps a row with no match, with NULLs (`session/src/table.rs`, `physical-plan/src/table_function.rs`, `expr/src/table_function.rs`, `sql/src/relation/join.rs`; spiceai/datafusion#318) | `FROM q CROSS JOIN LATERAL text_search(docs, q.term)` fails to plan, because a table function accepts only literal arguments, so a search cannot run once per row of a queries table. Spice's table functions implement `bind_with_input` (`crates/runtime-datafusion-udfs/src/lateral.rs`), so losing the API fails to build; a re-cut that keeps it and drops the operator loses the rows | build | the `bind_with_input` implementations; for the behaviour, `test/spicescript/search.yaml`, its `LATERAL` steps and its accelerated `term_hits` view. Not run distributed: the plan has no protobuf form. In the fork, `table_functions.slt` and `user_defined_table_functions.rs` |
 | Unparser: the `ESCAPE` character of a `LIKE`, `ILIKE` or `SIMILAR TO` is written by `Dialect::string_literal_to_sql`, as every other string literal is (`unparser/expr.rs` `escape_char_to_sql`; spiceai/datafusion#320) | An engine that reads `\` as an escape inside a string literal (Spark SQL, Databricks, Snowflake, BigQuery, ClickHouse) reads `ESCAPE '\'` as a literal that does not end there, so the rest of the statement is read as part of it or as SQL | query failure / silent (wrong data) | `crates/data_components/src/databricks/dialect.rs::tests::string_literals_read_back_as_their_value` and the other `string_literals_read_back_as_their_value` tests, through `util::sql_string_literal::test_support::assert_string_literals`; in the fork, `unparser/expr.rs::like_escape_char_is_written_as_a_dialect_string_literal` |
 | Unparser: a cast to a time zone that holds a quote or a backslash is not written as SQL (`unparser/expr.rs` `cast_to_sql`; spiceai/datafusion#320) | Dialects write the zone of `AT TIME ZONE` and `CONVERT_TIMEZONE` as a plain string literal, so on Snowflake a zone that ends in `\` ends the literal at the next quote and the rest of the statement is read as SQL | silent (wrong data) | `crates/data_components/src/snowflake/mod.rs::tests::snowflake_dialect_refuses_a_zone_with_a_quote_or_backslash`; in the fork, `unparser/expr.rs::cast_to_a_zone_with_a_quote_or_backslash_is_not_written` |
 
@@ -477,6 +481,7 @@ so the rows below name the contracts, not every commit.
 | Shuffle-fetch resilience: a buried `FetchFailed` surfaced so the scheduler can recover, retry on a fresh connection, h2 receive-window sizing, bounded read inactivity, unordered stream consumption (fork PRs #36, #61, #62, #63). The `FetchFailed` drill-through is carried as `find_fetch_failed_in_df` (upstream now has its own `find_fetch_failed`) and the inactivity bound as `InactivityTimeoutStream`; the fresh-connection retry is now upstream's pool `discard()` with `with_retry`, the window sizing upstream's `ballista.client.initial_*_window_size` keys, and unordered consumption upstream's `fetch_partition_buffered` | A transient fetch failure fails the whole query; large shuffles stall. The surfacing is the quiet half: a `FetchFailed` reaches the scheduler wrapped as `Shared(Arc(ArrowError(ExternalError(…))))`, and an unwrapping that stops at `ArrowError` leaves it buried, so `FailedTask::from` falls through to `FailedReason::ExecutionError` — non-retryable — and the `FetchPartitionError` recovery that reruns the offending map stage never runs | silent | **GAP** |
 | Scheduler lock hygiene across persists and awaits (fork PR #60). The persist timeout (`JOB_PERSIST_TIMEOUT`) is carried; the lock-free stage-plan encoding no longer applies, because upstream dropped the stage-plan cache and encodes each task on its own | Cluster wedge / runtime freeze under load | silent (hang) | **GAP** |
 | Don't swap null-aware anti joins in `JoinSelection` (fork PR #58). Upstream adopted it: `JoinSelection` honours `null_aware` on the upstream side of the merge, and the fork adds only a test | A distributed anti-join returns wrong rows | silent (wrong data) | `crates/runtime/src/cluster/datafusion/mod.rs::a_null_among_the_values_leaves_no_row_selected`, `…::a_null_among_the_values_leaves_no_row_selected_where_no_swap_is_profitable`, `…::values_without_a_null_select_every_probe_absent_from_them`, `…::the_rule_neither_swaps_the_sides_nor_drops_the_flag` — these drive the scheduler's own rule rather than a live cluster. A join that is already `Partitioned` is left alone by the rule, as upstream's is, and lowered to a single-task `CollectLeft` join by Ballista's distributed planner (apache/datafusion-ballista#2188): `…::a_partitioned_null_aware_join_is_corrected_to_collect_left` plans such a join into stages and asserts the lowered join |
+| `NotInSubqueryRewrite` rewrites a `NOT IN (subquery)` only when the subquery yields the same rows on every read and the probe expression is plain (fork PR #78): every subquery node on an allow-list of order-independent operators and aggregates (`count`, `sum`, `min`, `max`, `avg`, `bool_and`, `bool_or`, all but `count` over non-floating-point arguments), no volatile expression, and a probe with no subquery, outer reference or volatile call | The rewrite reads the subquery twice, once for its anti join and once for its count aggregate, on separate tasks. A subquery with `random()`, a `LIMIT`, a window function, `DISTINCT ON` or `first_value`/`any_value` can show the two reads different rows, and a distributed `NOT IN` then returns counts that no single evaluation of the subquery gives | silent (wrong data) | `test/spicescript/cluster-not-in-subquery.yaml`: the `EXPLAIN` checks that a volatile subquery, a `LIMIT` subquery and a `first_value` subquery keep the null-aware join (no `__ballista_not_in`) |
 | Vortex columnar shuffle format (fork PR #7) | Shuffles fall back to Arrow IPC | build | compile-guarded |
 | Stale `TaskStatus` rejection for reset partitions (fork PR #53; upstreamed) | A status update already in flight when its executor was lost arrives for a partition whose task info the reset cleared. Upstream unwraps that `None`, and the panic lands on the scheduler event-loop worker: the event channel closes and every later job submission and executor heartbeat fails with `Fail to send event due to channel closed` — one late packet wedges the cluster | silent (panic, then cluster wedge) | `crates/runtime/src/cluster/datafusion/mod.rs::stale_status_for_a_reset_partition` — upstream adopted the refusal (`RunningStage::update_task_info`, now keyed by task id, refuses a status whose task info is absent or killed); the guard binds two tasks into the append-only `task_infos` the way the binder does, resets the lost executor's with `reset_tasks`, and asserts both that the late status is refused and leaves the reset intact and that the live task's status is accepted |
 | An executor's poll loop accepts a vcore semaphore with no permits yet (commit `862f765b`, on the DataFusion 55 merge) — upstream's shared-semaphore change (apache/datafusion-ballista#1892) asserts at least one permit | The Spice executor registers with an empty semaphore and opens its vcores only once object stores are bound (`crates/runtime/src/cluster/mod.rs`). With the assert the poll loop panics on startup, the executor never registers, and every distributed query fails to find an executor | loud (no executor registers) | every cluster integration test that starts an executor, e.g. `crates/runtime/tests/cluster/simple.rs::test_simple_cluster_mode` — all of them timed out with `Timed out waiting for 1 executors; found 0` against the unpatched merge |
@@ -497,14 +502,13 @@ so the rows below name the contracts, not every commit.
 | Stuck-query detection (fork PR #39) | A distributed query that stops making progress is not reported, so it has to be diagnosed by rerunning it | not carried | none — not carried. There is no watchdog or progress sampler at this pin or the previous one, and `SPICE_FORK_CHANGES.md` records the patch lost; restoring it would need a row with a guard |
 | A task's vcore lent while all of the task waits on remote I/O marked with `io_wait()`: `VcoreHook` and `VcorePermit` (`core/src/vcore_permit.rs`, re-exported from the executor), every pull-scheduled task run through the permit, the shuffle writers' own spawns carried into it, and the poll loop no longer waiting for a vcore itself. Lending reserves no hypothetical memory share; actual allocations remain governed by the runtime pool (fork PRs #76 and #77 with spiceai/datafusion#258, [#15049](https://github.com/spiceai/spiceai/issues/15049)) | Losing `VcoreHook` breaks the build. Losing the execution-loop half leaves the hook set and counting nothing, so a distributed task waiting on a slow HTTP source holds its slot for the whole wait again and a cluster querying that source answers a few queries per minute, queuing everything else behind idle tasks | build; silent (throughput) | `crates/runtime/tests/cluster/io_wait_lending.rs::a_task_waiting_on_http_lends_its_slot_to_another_query` |
 
-At `6e7a8775`, fork PR #77 removes per-lend memory promises and enforces a
+Fork PR #77 removes per-lend memory promises and enforces a
 shared actual-allocation budget across the standalone executor's per-task spill
 pools. Spice uses its existing shared runtime pool. The fork's HTTP regressions
 exercise six held requests on two vcores, allocation failure at the actual budget,
 and recovery after memory is freed, with both shared and per-task pools. The
 Spice integration guard above covers lending with one waiting query per slot;
-it does not yet cover more than twice the slot count. The other fork patches
-listed above are unchanged by this revision.
+it does not yet cover more than twice the slot count.
 
 ## datafusion-federation and datafusion-table-providers
 
@@ -990,6 +994,17 @@ workflow, and two lint-only upstream commits cherry-picked ahead of v0.28.0
 Re-confirm this at the next bump rather than assuming it: if a Spice patch becomes
 necessary again, it needs a row here and a guard.
 
+## tiberius
+
+Upstream [prisma/tiberius](https://github.com/prisma/tiberius). The fork also
+carries the `rustls` 0.23 upgrade, so the connector uses the workspace's `rustls`,
+and feature-gating so its TLS modules compile with TLS off; this workspace always
+enables `tiberius`'s `rustls` feature.
+
+| Patch | What breaks if it is lost | Loss | Guard |
+|---|---|---|---|
+| Nothing reserved up front from a declared `MAX` or `XML` value length and at most 1 MiB from a declared `IMAGE`, `TEXT` or `NTEXT` length; the buffer then grows toward the declared length to at most twice the data that has arrived, or 8 elements if that is more (spiceai/tiberius#3) | A SQL Server that declares a value longer than it sends makes `spiced` reserve the declared length before any data arrives; a length the host cannot allocate aborts the process. Losing only the growth toward the declared length lets honest `VARBINARY(MAX)` values of any size, and `IMAGE` values over 1 MiB, keep up to twice their size while `spiced` holds them | silent (crash / memory) | **GAP** — the fork's `plp`, `image`, `text` and `column_data` decode tests guard it there. The decoders are private to the crate, so a guard here needs a TDS endpoint that declares more than it sends |
+
 ## Dependency-only forks
 
 These forks exist to move a dependency version, not to change behaviour. A lost
@@ -998,7 +1013,6 @@ patch is a build failure, so no behaviour guard applies.
 | Fork | Why it is forked |
 |---|---|
 | `reqwest-eventsource` | `reqwest` 0.13 bound |
-| `tiberius` | `rustls` 0.23 upgrade, and feature-gating so the TLS modules compile with TLS off |
 | `tokio-rusqlite` | `rusqlite` 0.40 bound |
 | `candle-cublaslt`, `candle-layer-norm`, `candle-rotary` | Windows/MSVC CUDA build fixes and `cudarc`/`candle` version bounds |
 
@@ -1006,7 +1020,7 @@ patch is a build failure, so no behaviour guard applies.
 
 ## Open gaps
 
-**77 rows above are marked GAP** — they have no repo-side guard. Every one of them
+**78 rows above are marked GAP** — they have no repo-side guard. Every one of them
 is accounted for below; `scripts/check_fork_patches.py` fails if that count and this
 sentence disagree, so the list cannot quietly fall behind the tables.
 
@@ -1112,6 +1126,13 @@ They are not equal in consequence; this is the order to close them in.
 10. `orc-rust` in-codec decode allowance — losing it lets one compressed metadata
    chunk decode in full before the stream is rejected. A guard needs a memory
    measurement around one ORC open; the rejection itself is guarded.
+
+    `tiberius`'s bound on the memory reserved up front from a declared `MAX`,
+    `XML`, `IMAGE`, `TEXT` or `NTEXT` value length has no guard here at all:
+    losing it lets a declared length reserve that much memory before any data
+    arrives. The fork's decode tests guard it there; a guard here needs a TDS
+    endpoint that declares more than it sends.
+
 11. `datafusion-federation` rebuilding a local `DISTINCT ON` with its sort keys (federation PR #97) — covered by the
    fork's test only. A guard here runs a federated `DISTINCT ON ... ORDER BY` whose sort stays local and checks
    that the query answers instead of panicking its worker.

@@ -1848,3 +1848,116 @@ async fn retired_files_are_answered_from_committed_state_only() {
         "the forget is committed"
     );
 }
+
+/// The commit number of the head of `dataset`'s log.
+async fn dataset_head_commit(store: &Arc<dyn ObjectStore>, dataset: &str) -> u64 {
+    let log = cayenne::metastore::object_native::dataset_log_at(
+        Arc::clone(store),
+        &Path::from("catalog"),
+        dataset,
+    )
+    .await
+    .expect("read the registry")
+    .expect("the dataset has a log");
+    head_commit_at(store, log).await
+}
+
+async fn head_commit_at(store: &Arc<dyn ObjectStore>, log: Path) -> u64 {
+    let (reader, _) = Reader::open(Arc::clone(store), log)
+        .await
+        .expect("open the head log");
+    reader.state().head.commit
+}
+
+/// A statistics update uploads its blobs before taking the log's state, so
+/// another change to the same table commits while the statistics blob's upload
+/// is held, and the update then commits a record that names the uploaded blob.
+#[tokio::test]
+async fn a_commit_does_not_wait_for_a_statistics_blob_upload() {
+    use cayenne::MetadataCatalog;
+    use cayenne::metadata::TableStatistics;
+    let (faults, store, catalog) = setup().await;
+    let catalog = Arc::new(catalog);
+    let orders = create(&catalog, "orders").await;
+    let before = dataset_head_commit(&store, "orders").await;
+
+    let statistics_blob = b"statistics whose upload is held".to_vec();
+    let ndv_sketches = b"ndv sketches uploaded alongside".to_vec();
+    // Hold both blob uploads, so a commit waiting on either one shows. A rule
+    // holds one request, so each blob gets its own.
+    for blob in [&statistics_blob, &ndv_sketches] {
+        let digest = blake3::hash(blob).to_hex().to_string();
+        faults.arm(
+            Op::Put,
+            move |path| {
+                path.as_ref().contains("/objects/blobs/")
+                    && path.as_ref().ends_with(digest.as_str())
+            },
+            Fault::Hold,
+        );
+    }
+    let update = tokio::spawn({
+        let catalog = Arc::clone(&catalog);
+        let stats = TableStatistics {
+            table_id: orders.clone(),
+            statistics_blob: statistics_blob.clone(),
+            num_rows: 7,
+            num_rows_exact: true,
+            ndv_sketches: Some(ndv_sketches.clone()),
+        };
+        async move { catalog.upsert_table_statistics(&stats).await }
+    });
+    // `wait_held(after)` returns the lowest held id above `after`, so pass the last one.
+    let mut held = Vec::new();
+    for _ in 0..2 {
+        held.push(
+            tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                faults.wait_held(held.last().copied()),
+            )
+            .await
+            .expect("both blob uploads start together, before the commit slot"),
+        );
+    }
+
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        catalog.clear_table_statistics(&orders),
+    )
+    .await
+    .expect("a commit does not wait for another writer's statistics blob upload")
+    .expect("clear the statistics");
+    assert_eq!(dataset_head_commit(&store, "orders").await, before + 1);
+    let mut still_held = faults.held_ids();
+    still_held.sort_unstable();
+    assert_eq!(still_held, held, "both uploads are still held");
+    assert!(
+        catalog
+            .get_table_statistics(&orders)
+            .await
+            .expect("read the statistics")
+            .is_none(),
+        "the cleared record is committed"
+    );
+
+    for id in held {
+        faults.deliver(id).await.expect("the held blob lands");
+        faults.respond(id).expect("release its response");
+    }
+    update
+        .await
+        .expect("the update task")
+        .expect("the statistics update commits");
+
+    assert_eq!(dataset_head_commit(&store, "orders").await, before + 2);
+    let stored = catalog
+        .get_table_statistics(&orders)
+        .await
+        .expect("read the statistics")
+        .expect("the update's record");
+    assert_eq!(stored.table_id, orders);
+    assert_eq!(stored.statistics_blob, statistics_blob);
+    assert_eq!(stored.ndv_sketches, Some(ndv_sketches));
+    assert_eq!(stored.num_rows, 7);
+    assert!(stored.num_rows_exact);
+}

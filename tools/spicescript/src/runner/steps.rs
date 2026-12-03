@@ -528,6 +528,7 @@ async fn run_step(
             dataset,
             rows,
             from_source,
+            columns,
             times,
             key,
             expect_error,
@@ -554,7 +555,10 @@ async fn run_step(
             };
             let mut outcome = Ok(());
             for _ in 0..*times {
-                outcome = instance.spiced.flight_put(dataset, &rows, key).await;
+                outcome = instance
+                    .spiced
+                    .flight_put(dataset, &rows, columns.clone(), key)
+                    .await;
                 if outcome.is_err() {
                     break;
                 }
