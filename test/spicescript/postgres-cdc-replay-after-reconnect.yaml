@@ -240,7 +240,9 @@ steps:
     when: *killed
   # `v`'s and `g`'s next checkpoints, after Spice reconnected, acknowledge what
   # they applied before it. In the object-native state location there is no
-  # in-memory tier to checkpoint: each apply commits and is acknowledged.
+  # in-memory tier, so these never tick: a change is served only once it is
+  # committed, so the queries above, which saw `v`'s delete and `g`'s last
+  # update, already put the kill below after those changes are durable.
   - wait-metric: { name: cayenne_mem_tier_checkpoint_tick_total, labels: { table: v }, increases: true, timeout: 90s }
     only: as-written
   - wait-metric: { name: cayenne_mem_tier_checkpoint_tick_total, labels: { table: g }, increases: true, timeout: 90s }

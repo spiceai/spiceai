@@ -1378,7 +1378,7 @@
       "key": "assert-objects: {\"contains\":\".arrow\",\"max\":200,\"prefix\":\"state/cayenne/v1/datasets/orders-\",\"source\":\"lake\"}",
       "kind": "other",
       "signature": "expected 0 to 200 objects under 'state/cayenne/v1/datasets/orders-' containing '.arrow' in 'lake', found 362: [\"state/cayenne/v1/datasets/orders-<id>/data/<id>/deletions/delete_<id>.arrow\",\"state/cayenne/v1/datasets/orders-<id>/data/<id>/deletions/delete_<id>.arrow\",\"state/cayenne/v1/datasets/orders",
-      "pattern": "^expected 0 to 200 objects under 'state/cayenne/v1/datasets/orders-' containing '\\.arrow' in 'lake', found [0-9]+: \\[\"state/cayenne/v1/datasets/orders-<id>/data/<id>/deletions/delete_<id>\\.arrow\"",
+      "pattern": "^expected 0 to 200 objects under 'state/cayenne/v1/datasets/orders-' containing '\\.arrow' in 'lake', found [2-4][0-9]{2}: \\[\"state/cayenne/v1/datasets/orders-<id>/data/<id>/deletions/delete_<id>\\.arrow\"",
       "group": "cayenne"
     },
     {
