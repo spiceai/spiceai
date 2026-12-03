@@ -703,7 +703,7 @@ async fn handle_nsql_query(
         // cancel/disconnect. Dropping the chat_request future tears down the
         // underlying client/network resources.
         let cancelled = scopeguard::guard(&span, |span| {
-            record_nsql_error(span, "NSQL request cancelled")
+            record_nsql_error(span, "NSQL request cancelled");
         });
         let chat_fut = nql_model.chat_request(req).instrument(span.clone());
         let resp = tokio::select! {
