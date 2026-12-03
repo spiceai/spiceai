@@ -806,16 +806,24 @@ pub fn same_partition_expression(left: &str, right: &str) -> bool {
     }
 }
 
-/// A `partition_by` entry as a dataset writes it: `{name: expression}`, or the
-/// expression alone when `name` is the one the entry has without one (`expr{index}`
-/// for an expression, the column's own name for a column).
+/// A `partition_by` entry as a dataset writes it, in YAML flow syntax:
+/// `{"name": "expression"}`, or `"expression"` alone when `name` is the one the entry
+/// has without one (`expr{index}` for an expression, the column's own name for a
+/// column).
 #[must_use]
 pub fn partition_by_entry(index: usize, name: &str, expression: &str) -> String {
     if name == format!("expr{index}") || name == expression.trim_matches('"') {
-        expression.to_string()
+        yaml_string(expression)
     } else {
-        format!("{{{name}: {expression}}}")
+        format!("{{{}: {}}}", yaml_string(name), yaml_string(expression))
     }
+}
+
+/// `value` as a double-quoted YAML scalar (JSON string syntax), so a `partition_by`
+/// a message shows keeps its commas, quotes and line breaks when copied into a Spicepod.
+#[must_use]
+pub fn yaml_string(value: &str) -> String {
+    serde_json::Value::String(value.to_string()).to_string()
 }
 
 /// The `partition_by` entries a table's partitions were written with: each recorded
@@ -825,7 +833,10 @@ pub fn partition_by_entry(index: usize, name: &str, expression: &str) -> String 
 #[must_use]
 pub fn stored_partition_by_entries(expressions: &[String], labels: &[String]) -> Vec<String> {
     if labels.len() != expressions.len() {
-        return expressions.to_vec();
+        return expressions
+            .iter()
+            .map(|expression| yaml_string(expression))
+            .collect();
     }
     expressions
         .iter()
@@ -1779,21 +1790,21 @@ mod tests {
                 &strings(&["old_key", "region", "Region", "expr3", "expr0"]),
             ),
             [
-                "{old_key: id % 2}",
-                "region",
-                "\"Region\"",
-                "bucket(8, id)",
-                "{expr0: id % 3}",
+                r#"{"old_key": "id % 2"}"#,
+                r#""region""#,
+                r#""\"Region\"""#,
+                r#""bucket(8, id)""#,
+                r#"{"expr0": "id % 3"}"#,
             ]
         );
         assert_eq!(
             stored_partition_by_entries(&strings(&["id % 2", "w"]), &strings(&["old_key"])),
-            ["id % 2", "w"],
+            [r#""id % 2""#, r#""w""#],
             "labels that do not pair one to one are not guessed"
         );
         assert_eq!(
             stored_partition_by_entries(&strings(&["id % 2"]), &[]),
-            ["id % 2"]
+            [r#""id % 2""#]
         );
     }
 

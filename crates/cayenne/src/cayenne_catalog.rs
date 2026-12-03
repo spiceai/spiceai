@@ -7136,6 +7136,23 @@ fn columns_setting_value(columns: &[String]) -> String {
 }
 
 /// An optional scalar as a setting value: `none` when unset, otherwise quoted.
+/// `partition_by` expressions as YAML flow scalars ([`crate::metadata::yaml_string`]):
+/// an expression can hold the commas and quotes a quoted list would split on.
+fn partition_expressions_setting_value(expressions: &[String]) -> String {
+    if expressions.is_empty() {
+        "none".to_string()
+    } else {
+        format!(
+            "[{}]",
+            expressions
+                .iter()
+                .map(|expression| crate::metadata::yaml_string(expression))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    }
+}
+
 fn optional_setting_value(value: Option<&str>) -> String {
     value.map_or_else(|| "none".to_string(), |value| format!("'{value}'"))
 }
@@ -7260,8 +7277,8 @@ pub(crate) fn identity_setting_changes(
     {
         changes.push(SettingChange::new(
             "`partition_by`",
-            columns_setting_value(stored_expressions),
-            columns_setting_value(requested_expressions),
+            partition_expressions_setting_value(stored_expressions),
+            partition_expressions_setting_value(requested_expressions),
         ));
     }
 
@@ -12683,7 +12700,7 @@ mod tests {
         });
         assert_eq!(
             described(&identity_setting_changes(&stored, &requested)),
-            vec!["`partition_by`: ['bucket(8, id)'] -> ['bucket(3, id)']"]
+            vec![r#"`partition_by`: ["bucket(8, id)"] -> ["bucket(3, id)"]"#]
         );
         let same = requested_like(&stored, |_| {});
         assert_eq!(
@@ -13626,7 +13643,7 @@ mod tests {
             .expect_err("a changed expression requires a rebuild");
         assert_eq!(
             error.to_string(),
-            "the existing acceleration of dataset 'partitioned' was built with settings it cannot adopt in place (`partition_by`: ['bucket(8, id)'] -> ['bucket(3, id)'])"
+            r#"the existing acceleration of dataset 'partitioned' was built with settings it cannot adopt in place (`partition_by`: ["bucket(8, id)"] -> ["bucket(3, id)"])"#
         );
 
         // An open without expressions keeps the recorded ones.

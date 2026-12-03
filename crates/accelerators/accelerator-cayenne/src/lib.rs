@@ -178,7 +178,7 @@ pub enum Error {
     /// `SettingsChangeRequiresRebuild`.
     #[snafu(display(
         "the existing acceleration of dataset '{dataset}' was built with settings it cannot adopt in place (`partition_by`: {} -> {})",
-        partitioning_setting_value(stored.entries()),
+        stored_partitioning_setting_value(stored),
         partitioning_setting_value(configured)
     ))]
     PartitionByChangeRequiresRebuild {
@@ -5451,17 +5451,6 @@ pub enum StoredPartitioning {
     Labels(Vec<String>),
 }
 
-impl StoredPartitioning {
-    /// The `partition_by` entries, or the labels when only those are known; empty
-    /// when unpartitioned.
-    fn entries(&self) -> &[String] {
-        match self {
-            Self::Unpartitioned => &[],
-            Self::PartitionBy(entries) | Self::Labels(entries) => entries,
-        }
-    }
-}
-
 fn stored_partitioning(stored: &StoredPartitioning) -> String {
     match stored {
         StoredPartitioning::Unpartitioned => "without 'partition_by'".to_string(),
@@ -5480,20 +5469,28 @@ fn configured_partition_by(configured: &[String]) -> String {
     }
 }
 
-/// A partitioning as a setting value in a settings-change message: `none` when
-/// unpartitioned, otherwise the quoted partition columns or expressions.
-fn partitioning_setting_value(partitioning: &[String]) -> String {
-    if partitioning.is_empty() {
+/// `partition_by` entries ([`cayenne::metadata::partition_by_entry`]) as a setting
+/// value in a settings-change message: `none` when there are none.
+fn partitioning_setting_value(entries: &[String]) -> String {
+    if entries.is_empty() {
         "none".to_string()
     } else {
-        format!(
-            "[{}]",
-            partitioning
+        format!("[{}]", entries.join(", "))
+    }
+}
+
+/// [`partitioning_setting_value`] for the stored partitioning, naming its partitions'
+/// labels when its `partition_by` entries are not known.
+fn stored_partitioning_setting_value(stored: &StoredPartitioning) -> String {
+    match stored {
+        StoredPartitioning::Unpartitioned => partitioning_setting_value(&[]),
+        StoredPartitioning::PartitionBy(entries) => partitioning_setting_value(entries),
+        StoredPartitioning::Labels(labels) => partitioning_setting_value(
+            &labels
                 .iter()
-                .map(|partition| format!("'{}'", util::single_line(partition)))
-                .collect::<Vec<_>>()
-                .join(", ")
-        )
+                .map(|label| cayenne::metadata::yaml_string(label))
+                .collect::<Vec<_>>(),
+        ),
     }
 }
 
@@ -6047,34 +6044,155 @@ mod tests {
             Error::PartitionByChangeHeld {
                 dataset: Arc::from("t"),
                 stored,
-                configured: vec!["{new_key: id % 3}".to_string()],
+                configured: vec![r#"{"new_key": "id % 3"}"#.to_string()],
             }
             .to_string()
         };
         let tail = "Applying it rebuilds the acceleration from the source, which cannot be read on the acceleration's schema yet.";
         assert_eq!(
             held(StoredPartitioning::PartitionBy(vec![
-                "{old_key: id % 2}".to_string(),
-                "w".to_string()
+                r#"{"old_key": "id % 2"}"#.to_string(),
+                r#""w""#.to_string()
             ])),
             format!(
-                "Failed to load dataset t (cayenne): its acceleration data was written with 'partition_by: [{{old_key: id % 2}}, w]', but the dataset now sets 'partition_by: [{{new_key: id % 3}}]'. {tail} To keep using the existing data, set 'partition_by: [{{old_key: id % 2}}, w]'. To apply the new 'partition_by', restart once the source is reachable and any change to its schema is resolved (revert it, or set 'on_schema_change' to adopt it). See: https://spiceai.org/docs/features/data-acceleration/partitioning"
+                "Failed to load dataset t (cayenne): its acceleration data was written with 'partition_by: [{{\"old_key\": \"id % 2\"}}, \"w\"]', but the dataset now sets 'partition_by: [{{\"new_key\": \"id % 3\"}}]'. {tail} To keep using the existing data, set 'partition_by: [{{\"old_key\": \"id % 2\"}}, \"w\"]'. To apply the new 'partition_by', restart once the source is reachable and any change to its schema is resolved (revert it, or set 'on_schema_change' to adopt it). See: https://spiceai.org/docs/features/data-acceleration/partitioning"
             )
         );
         assert_eq!(
             held(StoredPartitioning::Labels(vec!["old_key".to_string()])),
             format!(
-                "Failed to load dataset t (cayenne): its acceleration data was written partitioned by [old_key], but the dataset now sets 'partition_by: [{{new_key: id % 3}}]'. {tail} To keep using the existing data, restore the 'partition_by' it was written with. To apply the new 'partition_by', restart once the source is reachable and any change to its schema is resolved (revert it, or set 'on_schema_change' to adopt it). See: https://spiceai.org/docs/features/data-acceleration/partitioning"
+                "Failed to load dataset t (cayenne): its acceleration data was written partitioned by [old_key], but the dataset now sets 'partition_by: [{{\"new_key\": \"id % 3\"}}]'. {tail} To keep using the existing data, restore the 'partition_by' it was written with. To apply the new 'partition_by', restart once the source is reachable and any change to its schema is resolved (revert it, or set 'on_schema_change' to adopt it). See: https://spiceai.org/docs/features/data-acceleration/partitioning"
             )
         );
         assert_eq!(
             Error::PartitionByChangeRequiresRebuild {
                 dataset: Arc::from("t"),
-                stored: StoredPartitioning::PartitionBy(vec!["{old_key: id % 2}".to_string()]),
+                stored: StoredPartitioning::PartitionBy(vec![
+                    r#"{"old_key": "id % 2"}"#.to_string()
+                ]),
                 configured: Vec::new(),
             }
             .to_string(),
-            "the existing acceleration of dataset 't' was built with settings it cannot adopt in place (`partition_by`: ['{old_key: id % 2}'] -> none)"
+            r#"the existing acceleration of dataset 't' was built with settings it cannot adopt in place (`partition_by`: [{"old_key": "id % 2"}] -> none)"#
+        );
+    }
+
+    /// The `partition_by` a refusal tells the user to set is valid Spicepod YAML that
+    /// reopens the data it names: read back as a Spicepod reads it, each entry has the
+    /// same expression, byte for byte (commas, quotes, `: `, `#`, braces, backslashes,
+    /// line breaks and non-ASCII kept), and the same partition label as the entry it
+    /// names, whether rendered from the dataset, from the labels the stored partitions
+    /// record, or (labels not known) as bare expressions. A label, not the entry's
+    /// name, is what a partition records: a column entry is labelled by its column
+    /// under any name, so `{foo: foo}` may read back unnamed.
+    #[test]
+    fn a_partitioning_refusal_names_a_partition_by_that_reopens_its_data() {
+        use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
+
+        let spicepod = r#"partition_by:
+  - left(name, 2)
+  - '"My Col"'
+  - {old_key: "id % 2"}
+  - "concat(name, ': ', 'it''s')"
+  - "date_trunc('day',\n  ts)"
+  - "concat(name, '{x} #\\ é')"
+  - {foo: foo}
+  - {bar: foo}
+  - {expr8: "id % 3"}
+"#;
+        let parse = |yaml: &str| {
+            yaml::from_str::<spicepod::acceleration::Acceleration>(yaml)
+                .unwrap_or_else(|error| panic!("{yaml}\nis not a Spicepod acceleration: {error}"))
+                .partition_by
+        };
+        let partition_by = parse(spicepod);
+        assert_eq!(
+            partition_by
+                .iter()
+                .map(|entry| (entry.name.as_str(), entry.expression.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("expr0", "left(name, 2)"),
+                ("expr1", "\"My Col\""),
+                ("old_key", "id % 2"),
+                ("expr3", "concat(name, ': ', 'it''s')"),
+                ("expr4", "date_trunc('day',\n  ts)"),
+                ("expr5", "concat(name, '{x} #\\ é')"),
+                ("foo", "foo"),
+                ("bar", "foo"),
+                ("expr8", "id % 3"),
+            ],
+            "the Spicepod the hints are checked against"
+        );
+        // Each entry's expression and the label its partitions record, as the
+        // accelerator parses a dataset's `partition_by`.
+        let schema = datafusion::common::DFSchema::try_from(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("My Col", DataType::Utf8, true),
+            Field::new("name", DataType::Utf8, true),
+            Field::new("ts", DataType::Timestamp(TimeUnit::Microsecond, None), true),
+            Field::new("foo", DataType::Int64, true),
+        ]))
+        .expect("schema");
+        let opened = |partition_by: &[spicepod::partitioning::PartitionedBy]| {
+            let parsed = runtime_table_partition::expression::partition_by_expressions(
+                partition_by,
+                &datafusion::prelude::SessionContext::new(),
+                &schema,
+            )
+            .unwrap_or_else(|error| panic!("{partition_by:?} does not open: {error}"));
+            (
+                partition_by
+                    .iter()
+                    .map(|entry| entry.expression.clone())
+                    .collect::<Vec<_>>(),
+                cayenne::partition_column_labels(&parsed),
+            )
+        };
+        let (expressions, labels) = opened(&partition_by);
+        assert_eq!(
+            labels,
+            [
+                "expr0", "My Col", "old_key", "expr3", "expr4", "expr5", "foo", "foo", "expr8"
+            ],
+            "the labels the stored partitions record"
+        );
+        // The YAML inside a hint's quotes: `'partition_by: [...]'`.
+        let hint_yaml = |hint: &str, prefix: &str| {
+            hint.strip_prefix(prefix)
+                .and_then(|hint| hint.strip_suffix('\''))
+                .unwrap_or_else(|| panic!("{hint} is not {prefix}...'"))
+                .to_string()
+        };
+
+        let acceleration = Acceleration {
+            partition_by,
+            ..Acceleration::default()
+        };
+        let configured =
+            configured_partition_by(&configured_partition_by_entries(Some(&acceleration)));
+        assert_eq!(
+            opened(&parse(&hint_yaml(&configured, "'"))),
+            (expressions.clone(), labels.clone()),
+            "{configured}"
+        );
+
+        let restore = restore_partition_by(&StoredPartitioning::PartitionBy(
+            cayenne::metadata::stored_partition_by_entries(&expressions, &labels),
+        ));
+        assert_eq!(
+            opened(&parse(&hint_yaml(&restore, "set '"))),
+            (expressions.clone(), labels),
+            "{restore}"
+        );
+
+        let restore = restore_partition_by(&StoredPartitioning::PartitionBy(
+            cayenne::metadata::stored_partition_by_entries(&expressions, &[]),
+        ));
+        assert_eq!(
+            opened(&parse(&hint_yaml(&restore, "set '"))).0,
+            expressions,
+            "{restore}"
         );
     }
 
@@ -6095,11 +6213,11 @@ mod tests {
         let partitioning = Error::PartitionByChangeRequiresRebuild {
             dataset: Arc::from("trips"),
             stored: StoredPartitioning::Unpartitioned,
-            configured: vec!["bucket(2, id)".to_string()],
+            configured: vec![r#""bucket(2, id)""#.to_string()],
         };
         assert_eq!(
             partitioning.to_string(),
-            "the existing acceleration of dataset 'trips' was built with settings it cannot adopt in place (`partition_by`: none -> ['bucket(2, id)'])"
+            r#"the existing acceleration of dataset 'trips' was built with settings it cannot adopt in place (`partition_by`: none -> ["bucket(2, id)"])"#
         );
         assert!(requires_rebuild(&Error::AccelerationCreationFailed {
             source: Box::new(partitioning),
