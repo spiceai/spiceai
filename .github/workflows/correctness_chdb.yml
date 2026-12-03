@@ -154,7 +154,7 @@ jobs:
         run: |
           set -euo pipefail
           for attempt in 1 2 3; do
-            if cargo test -p cayenne --features result-correctness-chdb \
+            if cargo test --locked -p cayenne --features result-correctness-chdb \
                  --test result_correctness_vs_chdb_test --no-run; then
               built=yes
               break
@@ -170,7 +170,7 @@ jobs:
           CARGO_INCREMENTAL: 0
           RUSTC_WRAPPER: ${{ env.RUSTC_WRAPPER }}
         run: |
-          cargo test -p cayenne --features result-correctness-chdb \
+          cargo test --locked -p cayenne --features result-correctness-chdb \
             --test result_correctness_vs_chdb_test -- --nocapture
 
       # Not from the merge queue: a cache saved there is scoped to the queue
