@@ -33,6 +33,7 @@
 //! `PartitionedFile::statistics` are not used: they may have been restored from
 //! elsewhere or downgraded to estimates.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use arrow_schema::DataType;
@@ -210,23 +211,36 @@ fn count_true(flags: &[bool]) -> usize {
 /// Whether each of `conjuncts` is TRUE for every row of `file` (see the module
 /// documentation for the rule).
 pub(crate) fn proven_true(conjuncts: &[&PhysicalExprRef], file: &FileFacts<'_>) -> Vec<bool> {
-    let mut statistics: Option<Arc<Statistics>> = None;
-    conjuncts
+    // The conjuncts whose form and columns allow a proof, with the columns
+    // they read: only those columns' statistics are converted.
+    let candidates: Vec<Option<HashSet<df_expr::Column>>> = conjuncts
         .iter()
         .map(|conjunct| {
             if !never_null_over_non_null_columns(conjunct, file.schema) {
-                return false;
+                return None;
             }
             let columns = collect_columns(conjunct);
-            if columns.is_empty()
-                || !columns
+            let provable = !columns.is_empty()
+                && columns
                     .iter()
-                    .all(|column| has_no_nulls(file, column.name()))
-            {
-                return false;
-            }
-            let statistics = statistics.get_or_insert_with(|| Arc::new(exact_statistics(file)));
-            negation_cannot_hold(conjunct, file.schema, statistics)
+                    .all(|column| has_no_nulls(file, column.name()));
+            provable.then_some(columns)
+        })
+        .collect();
+    let needed: HashSet<&str> = candidates
+        .iter()
+        .flatten()
+        .flat_map(|columns| columns.iter().map(df_expr::Column::name))
+        .collect();
+    if needed.is_empty() {
+        return vec![false; conjuncts.len()];
+    }
+    let statistics = Arc::new(exact_statistics(file, &needed));
+    conjuncts
+        .iter()
+        .zip(&candidates)
+        .map(|(conjunct, candidate)| {
+            candidate.is_some() && negation_cannot_hold(conjunct, file.schema, &statistics)
         })
         .collect()
 }
@@ -269,16 +283,23 @@ fn negation_cannot_hold(
     matches!(pruning.prune(&statistics).as_deref(), Ok([false]))
 }
 
-/// The file's footer statistics as `DataFusion` statistics, with the minimum and
-/// maximum of each column marked exact only where the footer records them as
-/// exact. `PrunableStatistics` reads only exact values.
-fn exact_statistics(file: &FileFacts<'_>) -> Statistics {
+/// The footer statistics of the `needed` columns as `DataFusion` statistics,
+/// with the minimum and maximum of each marked exact only where the footer
+/// records them as exact; every other column is unknown. `PrunableStatistics`
+/// reads only exact values.
+fn exact_statistics(file: &FileFacts<'_>, needed: &HashSet<&str>) -> Statistics {
     let column_statistics = file
         .schema
         .fields()
         .iter()
         .enumerate()
-        .map(|(index, field)| column_statistics(file, index, field))
+        .map(|(index, field)| {
+            if needed.contains(field.name().as_str()) {
+                column_statistics(file, index, field)
+            } else {
+                ColumnStatistics::new_unknown()
+            }
+        })
         .collect();
     Statistics {
         num_rows: usize::try_from(file.row_count).map_or(Precision::Absent, Precision::Exact),
