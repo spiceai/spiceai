@@ -251,8 +251,8 @@ impl RouteHook {
         // A log no longer open here (its dataset dropped) is routed no more.
         if routes
             .partitions
-            .values()
-            .any(|open| Arc::ptr_eq(open, &domain))
+            .get(&domain.folder)
+            .is_some_and(|open| Arc::ptr_eq(open, &domain))
         {
             routes.refresh(&domain, tables.clone());
             *routed = Some(tables);
@@ -556,6 +556,29 @@ impl ObjectNativeCatalog {
         drop(inner);
     }
 
+    /// Create child table `name` of a registered partition whose open log
+    /// lacks it, when this instance holds the partition and writes its log.
+    /// Returns whether it tried.
+    pub(super) async fn complete_partition_child(&self, name: &str) -> CatalogResult<bool> {
+        let Some(entry) = self.partition_folders.read().get(name).cloned() else {
+            return Ok(false);
+        };
+        let Some(domain) = self.routes.read().partitions.get(&entry.folder).cloned() else {
+            return Ok(false);
+        };
+        if !self.completes(&entry.dataset, &entry.values)
+            || domain.writer_generation().await.is_none()
+        {
+            return Ok(false);
+        }
+        let Some(parent) = self.routes.read().datasets.get(&entry.dataset).cloned() else {
+            return Ok(false);
+        };
+        let _ddl = self.ddl.lock().await;
+        self.open_partitions_of(&parent).await?;
+        Ok(true)
+    }
+
     /// The partition log open here that holds child table `name` once it is
     /// committed, while no table of that name is routed: the log was opened
     /// before the instance creating the partition committed the child.
@@ -704,8 +727,7 @@ impl ObjectNativeCatalog {
                 self.check_shape(&domain, &name, shape).await?;
             }
             let id = domain.create_table(options).await?;
-            let tables = domain.tables().await;
-            self.routes.write().refresh(&domain, tables);
+            self.refresh_routes(&domain).await;
             return Ok(id);
         }
         // A dataset whose data files go in the location names its folder in its
@@ -781,10 +803,14 @@ impl ObjectNativeCatalog {
                 .map(|((source, partition), _)| position(source, partition, None)),
         );
         self.registry.commit_actions(register).await?;
-        let tables = domain.tables().await;
+        // Under the log's lease, as [`Self::refresh_routes`].
+        let inner = domain.inner.take().await;
+        let tables = inner.table_routes();
         let mut routes = self.routes.write();
         routes.refresh(&domain, tables);
-        routes.datasets.insert(name, domain);
+        routes.datasets.insert(name, Arc::clone(&domain));
+        drop(routes);
+        drop(inner);
         Ok(id)
     }
 
@@ -970,8 +996,7 @@ impl ObjectNativeCatalog {
             self.reclaim_dropped_folder(name, &domain.folder, readers);
             return Ok(dropped);
         }
-        let tables = domain.tables().await;
-        self.routes.write().refresh(&domain, tables);
+        self.refresh_routes(&domain).await;
         Ok(dropped)
     }
 
@@ -1265,10 +1290,14 @@ impl ObjectNativeCatalog {
             domain.folder = folder;
             let domain = Arc::new(domain);
             domain.join_unit().await;
-            let tables = domain.tables().await;
+            // Under the log's lease, as [`Self::refresh_routes`].
+            let inner = domain.inner.take().await;
+            let tables = inner.table_routes();
             let mut routes = self.routes.write();
             routes.refresh(&domain, tables);
-            routes.datasets.insert(name, domain);
+            routes.datasets.insert(name, Arc::clone(&domain));
+            drop(routes);
+            drop(inner);
         }
         if self.config.load_partition_logs {
             self.open_partition_logs().await?;
@@ -2038,6 +2067,7 @@ impl ObjectNativeCatalog {
             self.refresh_routes(parent).await;
             self.open_partitions_of(parent).await?;
         }
+        let mut lacking_child = false;
         for values in gained {
             let Some(unit) = self
                 .partition_domain(dataset, values)
@@ -2047,12 +2077,17 @@ impl ObjectNativeCatalog {
             };
             if let Err(error) = unit.hold().await {
                 tracing::warn!("{error}");
+                continue;
             }
+            let child =
+                &crate::partition_naming::partition_child_candidate_names(dataset, values)[0];
+            lacking_child |= !self.routes.read().by_name.contains_key(child);
         }
         // A partition log opened here before the instance creating it
         // committed its child table, and taken over just now, gets the child
-        // it lacks.
-        if let Some(parent) = parent {
+        // it lacks. One taken over at a later renewal of its lease gets it at
+        // its first lookup ([`Self::complete_partition_child`]).
+        if lacking_child && let Some(parent) = parent {
             self.open_partitions_of(&parent).await?;
         }
         Ok(())

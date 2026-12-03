@@ -255,7 +255,19 @@ impl MetadataCatalog for ObjectNativeCatalog {
         };
         let served = domain.inner.take().await.revision;
         self.follow_partition(&domain, served).await?;
-        self.for_name(table_name).get_table(table_name).await
+        let found = self.for_name(table_name).get_table(table_name).await;
+        if !matches!(found, Err(CatalogError::TableNotFound { .. })) {
+            return found;
+        }
+        // The log still lacks the child: its creator stopped before
+        // committing it. This instance completes it if it holds the partition
+        // and writes the log, as it does when it takes the partition over at
+        // an assignment; a takeover at a later renewal of the partition's
+        // lease completes it here, at the first lookup.
+        if self.complete_partition_child(table_name).await? {
+            return self.for_name(table_name).get_table(table_name).await;
+        }
+        found
     }
     async fn get_sequence_number(&self, table_id: &str) -> CatalogResult<i64> {
         self.for_table(table_id).get_sequence_number(table_id).await

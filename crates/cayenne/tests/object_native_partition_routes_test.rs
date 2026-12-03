@@ -30,7 +30,8 @@ use object_store_sim::Op;
 use object_store_sim::fault::Fault;
 
 use crate::object_native_partition_writers_test::{
-    DATASET, EAST, Instance, LONG_LEASE, Location, WAIT, WEST, position_key, served, values,
+    DATASET, EAST, Instance, LEASE, LONG_LEASE, Location, WAIT, WEST, position_key, served, values,
+    wait_for,
 };
 
 fn is_partition_head(path: &Path) -> bool {
@@ -193,6 +194,62 @@ async fn a_partition_whose_creator_stopped_before_its_child_table_is_completed_b
         assert!(
             found.is_ok(),
             "local={local}: A has east's child table once it holds east: {found:?}"
+        );
+        a.commit(EAST, &[4], None)
+            .await
+            .expect("A's write to east is accepted");
+        assert_eq!(
+            served(&location.committed().await, EAST).await.0,
+            vec![4],
+            "local={local}: east's log holds A's rows"
+        );
+    }
+}
+
+/// As above, B stops between `east`'s head and its child table, after A opened
+/// the log. `east` is assigned to A, whose takeover at the assignment fails
+/// (its read of the partition's lease fails once), so the assignment leaves
+/// `east` held but written by no one here. A later renewal of `east`'s lease
+/// takes it over. The first lookup of `east`'s child table then finds it,
+/// created by A, and A's write to `east` lands.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_partition_taken_over_at_a_renewal_gets_the_child_table_its_creator_never_committed() {
+    for local in [false, true] {
+        let location = Location::new(local);
+        let a = Instance::start(&location, "a", LEASE).await;
+        a.create_empty().await;
+        let b = Arc::new(Instance::start(&location, "b", LONG_LEASE).await);
+        b.hold(&[EAST]).await.expect("B holds east");
+        b.requests.arm(Op::Cas, is_partition_head, Fault::Hold);
+        let register = tokio::spawn({
+            let b = Arc::clone(&b);
+            async move { b.register(EAST).await }
+        });
+        tokio::time::timeout(WAIT, b.requests.wait_held(None))
+            .await
+            .expect("B writes east's head after creating it");
+        a.hold(&[WEST]).await.expect("A holds west");
+        // B stops: its held write is never sent.
+        register.abort();
+
+        let east_lease = location.partition_log(EAST).await.join("leases");
+        a.requests.arm(
+            Op::Get,
+            move |path: &Path| path.as_ref().starts_with(east_lease.as_ref()),
+            Fault::Fail,
+        );
+        a.hold(&[EAST, WEST])
+            .await
+            .expect("an assignment whose takeover fails is no error");
+        assert!(
+            !a.writes(EAST),
+            "local={local}: A's takeover of east at the assignment failed"
+        );
+        wait_for(WAIT, "a renewal takes east over", || a.writes(EAST)).await;
+        let found = child_by_name(&a.catalog, EAST).await;
+        assert!(
+            found.is_ok(),
+            "local={local}: A has east's child table once a renewal took east over: {found:?}"
         );
         a.commit(EAST, &[4], None)
             .await
