@@ -1,5 +1,5 @@
 name: kafka-partitions
-duration: 20s
+duration: 16s
 tags: [long]
 description: >
   A Kafka topic spread over three partitions loads every message with the

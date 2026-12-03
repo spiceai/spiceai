@@ -1,5 +1,5 @@
 name: iceberg-write
-duration: 16s
+duration: 7s
 tags: [long]
 description: >
   Writes through Spice to an Iceberg table — INSERT through a dataset and

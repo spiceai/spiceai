@@ -1,5 +1,5 @@
 name: slt-strings
-duration: 30s
+duration: 15s
 tags: [long]
 description: >
   String functions over non-ASCII text answer as recorded through Spice, over

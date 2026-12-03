@@ -1,5 +1,5 @@
 name: postgres-write-back
-duration: 72s
+duration: 68s
 tags: [long]
 description: >
   PostgreSQL CDC into file-mode Cayenne, with and without

@@ -1095,6 +1095,18 @@
       "group": "cayenne"
     }
   ],
+  "object-native-cdc-churn": [
+    {
+      "run": "object-native-cdc-churn",
+      "who": "object-native-s3",
+      "key": "sample-objects: {\"contains\":\"/data/\",\"every\":\"10s\",\"for\":\"180s\",\"max-objects\":600,\"prefix\":\"state/cayenne/v1/datasets/orders-\",\"source\":\"lake\"}",
+      "kind": "other",
+      "signature": "objects under 'state/cayenne/v1/datasets/orders-' in 'lake' trend upward: the last third peaks at <n>",
+      "pattern": "^objects under 'state/cayenne/v1/datasets/orders-' in 'lake' (trend upward|went over their bound)",
+      "group": "cayenne",
+      "may-pass": true
+    }
+  ],
   "object-native-replicas-takeover": [
     {
       "run": "object-native-replicas-takeover[src=debezium]",
@@ -1444,7 +1456,7 @@
     {
       "run": "postgres-cdc-parity",
       "who": "object-native",
-      "key": "query: SELECT * FROM orders #9",
+      "key": "query: SELECT * FROM orders #8",
       "kind": "error",
       "signature": "still failing after <n> attempts over <duration>: Spice rejected the query: Query execution failed. table 'spice.public.orders' not found: table 'spice.public.orders' not found",
       "group": "cayenne"
@@ -1452,7 +1464,7 @@
     {
       "run": "postgres-cdc-parity",
       "who": "object-native-s3",
-      "key": "query: SELECT * FROM orders #9",
+      "key": "query: SELECT * FROM orders #8",
       "kind": "error",
       "signature": "still failing after <n> attempts over <duration>: Spice rejected the query: Query execution failed. table 'spice.public.orders' not found: table 'spice.public.orders' not found",
       "group": "cayenne"
@@ -1460,7 +1472,7 @@
     {
       "run": "postgres-cdc-parity",
       "who": "object-native-s3-latency",
-      "key": "query: SELECT * FROM orders #9",
+      "key": "query: SELECT * FROM orders #8",
       "kind": "error",
       "signature": "still failing after <n> attempts over <duration>: Spice rejected the query: Query execution failed. table 'spice.public.orders' not found: table 'spice.public.orders' not found",
       "group": "cayenne"
@@ -1513,16 +1525,6 @@
       "key": "query: SELECT * FROM customers #8",
       "kind": "error",
       "signature": "still failing after <n> attempts over <duration>: Spice rejected the query: Query execution failed. table 'spice.public.customers' not found: table 'spice.public.customers' not found",
-      "group": "cayenne",
-      "may-pass": true
-    },
-    {
-      "run": "postgres-cdc-parity",
-      "who": "object-native-s3",
-      "key": "sample-objects: {\"contains\":\"/data/\",\"every\":\"10s\",\"for\":\"180s\",\"max-objects\":600,\"prefix\":\"state/cayenne/v1/datasets/orders-\",\"source\":\"lake\"}",
-      "kind": "other",
-      "signature": "objects under 'state/cayenne/v1/datasets/orders-' in 'lake' trend upward: the last third peaks at <n>",
-      "pattern": "^objects under 'state/cayenne/v1/datasets/orders-' in 'lake' (trend upward|went over their bound)",
       "group": "cayenne",
       "may-pass": true
     }

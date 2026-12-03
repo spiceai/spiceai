@@ -1,5 +1,5 @@
 name: object-native-schema-cached-plans
-duration: 20s
+duration: 14s
 description: >
   Two instances share one object-native state location and one Postgres
   source, under full refresh. The replica caches a plan of a query on a NOT

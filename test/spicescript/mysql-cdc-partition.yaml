@@ -1,5 +1,6 @@
 name: mysql-cdc-partition
-duration: 120s
+duration: 122s
+tags: [long]
 description: >
   MySQL CDC resumes after a network partition that closed the runtime's
   connections, after a relay stalls a dump the source still runs, and after a

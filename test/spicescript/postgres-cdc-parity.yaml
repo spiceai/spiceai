@@ -1,5 +1,5 @@
 name: postgres-cdc-parity
-duration: 607s
+duration: 328s
 description: >
   Postgres CDC converges to the source after inserts, updates, deletes, key
   changes and large transactions, across a clean restart and a kill: Cayenne
@@ -103,9 +103,9 @@ spicepod:
 defaults:
   expect: { oracle: src }
   # Every query is checked against its instance's own source. The instances do
-  # not end with the same rows: the timed churn and the writes under readers
-  # below run on some variants only, for a number of rounds that depends on
-  # timing, so their final answers are not compared with one another.
+  # not end with the same rows: the writes under readers below run on some
+  # variants only, for a number of rounds that depends on timing, so their
+  # final answers are not compared with one another.
   compare-variants: false
 
 steps:
@@ -249,41 +249,6 @@ steps:
   - assert-objects: { source: lake, prefix: state/cayenne/v1/datasets/orders-, contains: .arrow, min: 1 }
     only: object-native-s3
   - assert-files: { lacks: ['(^|/)s3:', '\.arrow$'] }
-    only: object-native-s3
-
-  # 180 s of CDC updates and deletes at a fixed rate: the dataset's objects in
-  # the state location, sampled every 10 s, stay under a bound, the data files
-  # and deletion vectors stay within their bounds afterwards, and the table
-  # still matches the source (#16133). The samples also trend upward, which
-  # the ledger records: a retired file is deleted only after the one-hour data
-  # file retention, so every file the churn retires is still stored when the
-  # samples are taken.
-  - background:
-      id: churn
-      source-exec: { src: "UPDATE orders SET o_qty = (o_qty + 1) % 50 WHERE o_id % 97 = ${round} % 97; DELETE FROM orders WHERE o_id % 991 = ${round} % 991" }
-      every: 1s
-    only: object-native-s3
-  - sample-objects:
-      source: lake
-      prefix: state/cayenne/v1/datasets/orders-
-      contains: /data/
-      every: 10s
-      for: 180s
-      max-objects: 600
-    only: object-native-s3
-  - stop-background: { id: churn }
-    only: object-native-s3
-  - query: SELECT * FROM orders
-    eventually: 90s
-    only: object-native-s3
-  # After 20 s with no further change.
-  - sleep: 20s
-    only: object-native-s3
-  - assert-objects: { source: lake, prefix: state/cayenne/v1/datasets/orders-, contains: .vortex, max: 400 }
-    only: object-native-s3
-  - assert-objects: { source: lake, prefix: state/cayenne/v1/datasets/orders-, contains: .arrow, max: 200 }
-    only: object-native-s3
-  - assert-log: { lacks: ['falling back to full snapshot rewrite'] }
     only: object-native-s3
 
   # Object-native data (#16131): each dataset's files are in the state

@@ -1,5 +1,5 @@
 name: index-equivalence
-duration: 30s
+duration: 29s
 tags: [long]
 description: >
   A Cayenne lookup index never changes an answer: point, IN and OR lookups

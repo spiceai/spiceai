@@ -1,5 +1,6 @@
 name: http-caching-paginated-upgrade
-duration: 71s
+duration: 70s
+tags: [long]
 description: >
   A Cayenne file caching acceleration written by a release, whose table has no
   column grouping the pages of a response, is served by the binary under test

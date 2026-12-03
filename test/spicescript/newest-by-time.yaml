@@ -1,5 +1,5 @@
 name: newest-by-time
-duration: 39s
+duration: 37s
 tags: [long]
 description: >
   A Cayenne acceleration with a primary key and a time_column keeps, per key,

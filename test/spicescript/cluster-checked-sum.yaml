@@ -1,5 +1,5 @@
 name: cluster-checked-sum
-duration: 138s
+duration: 47s
 description: >
   On a scheduler with two executors, each owning one partition of a Cayenne
   file acceleration, SUM over a BIGINT is checked against the true total, not
@@ -11,9 +11,6 @@ description: >
 sources:
   duck: { kind: duckdb }
 
-matrix:
-  case: [cancel, overflow, plus]
-
 spicepod:
   version: v1
   kind: Spicepod
@@ -21,7 +18,10 @@ spicepod:
   runtime:
     scheduler:
       # One partition per executor, so the two partitions land on different
-      # executors and the scheduler has to merge their partial sums.
+      # executors and the scheduler has to merge their partial sums. One table
+      # holds every case in a column of its own: a second table would need room
+      # for more partitions per executor, and the scheduler would then place
+      # both of a table's partitions on one executor.
       max_partitions_per_executor: 1
   datasets:
     - from: duckdb:t
@@ -34,41 +34,37 @@ defaults:
   cluster-partition-by: { t: part }
 
 steps:
+  # v: [MAX, MAX] in partition 0 and [-MAX] in partition 1 (the NULL is not
+  # summed), whose partials cancel. x: [MAX, MAX] in both partitions, which
+  # overflows. w: INT values whose sums with a constant leave the INT range.
   - source-exec:
-      duck: CREATE TABLE t (part BIGINT, v BIGINT); INSERT INTO t VALUES (0, 9223372036854775807), (0, 9223372036854775807), (1, -9223372036854775807);
-    when: { case: cancel }
-  - source-exec:
-      duck: CREATE TABLE t (part BIGINT, v BIGINT); INSERT INTO t VALUES (0, 9223372036854775807), (0, 9223372036854775807), (1, 9223372036854775807), (1, 9223372036854775807);
-    when: { case: overflow }
-  - source-exec:
-      duck: CREATE TABLE t (part BIGINT, w INTEGER); INSERT INTO t VALUES (0, 2147483647), (0, 1), (1, 2), (1, NULL);
-    when: { case: plus }
+      duck: >-
+        CREATE TABLE t (part BIGINT, v BIGINT, x BIGINT, w INTEGER);
+        INSERT INTO t VALUES
+          (0, 9223372036854775807, 9223372036854775807, 2147483647),
+          (0, 9223372036854775807, 9223372036854775807, 1),
+          (1, -9223372036854775807, 9223372036854775807, 2),
+          (1, NULL, 9223372036854775807, NULL);
   - start: {}
 
   # Both partitions loaded, each on its own executor.
   - query: SELECT part, count(*) AS n FROM t GROUP BY part ORDER BY part
-    expect: { rows: [['0', '2'], ['1', '1']] }
-    eventually: 60s
-    when: { case: cancel }
-  - query: SELECT part, count(*) AS n FROM t GROUP BY part ORDER BY part
     expect: { rows: [['0', '2'], ['1', '2']] }
     eventually: 60s
-    when: { case: [overflow, plus] }
 
   - explain: SELECT SUM(v) FROM t
     contains: ['PartialAggregationFlightSqlExec', 'SUM(CAST("v" AS DECIMAL(38,0)))']
     omits: ['SELECT SUM("v")']
-    when: { case: [cancel, overflow] }
   - query: SELECT SUM(v) AS s FROM t
     expect: { rows: [['9223372036854775807']] }
-    when: { case: cancel }
-  - query: SELECT SUM(v) AS s FROM t
+
+  - explain: SELECT SUM(x) FROM t
+    contains: ['PartialAggregationFlightSqlExec', 'SUM(CAST("x" AS DECIMAL(38,0)))']
+    omits: ['SELECT SUM("x")']
+  - query: SELECT SUM(x) AS s FROM t
     expect-error: Overflow in SUM of BIGINT
-    when: { case: overflow }
 
   - explain: SELECT SUM(w + 1), SUM(w + 2), SUM(w + 3) FROM t
     contains: ['__spice_checked_sum_plus_count']
-    when: { case: plus }
   - query: SELECT SUM(w + 1) AS a, SUM(w + 2) AS b, SUM(w + 3) AS c FROM t
     expect: { rows: [['2147483653', '2147483656', '2147483659']] }
-    when: { case: plus }

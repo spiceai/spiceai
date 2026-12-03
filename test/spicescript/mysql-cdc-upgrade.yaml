@@ -1,5 +1,5 @@
 name: mysql-cdc-upgrade
-duration: 27s
+duration: 16s
 description: >
   MySQL change capture resumes across an upgrade in place from each of the last
   two releases: datasets following the binlog apply every

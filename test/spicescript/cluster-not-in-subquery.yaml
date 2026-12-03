@@ -1,5 +1,5 @@
 name: cluster-not-in-subquery
-duration: 18s
+duration: 19s
 description: >
   On a cluster, `NOT IN (subquery)` over nullable columns runs as a
   distributed `/v1/queries` job without a null-aware anti join. Ballista runs

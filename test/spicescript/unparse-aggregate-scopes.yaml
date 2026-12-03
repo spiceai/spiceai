@@ -1,5 +1,5 @@
 name: unparse-aggregate-scopes
-duration: 24s
+duration: 15s
 tags: [long]
 description: >
   Aggregate projection scopes preserve correlated subquery references,
