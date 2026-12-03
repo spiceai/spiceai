@@ -5,10 +5,12 @@ use std::fmt::Debug;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use datafusion_common::Result as DFResult;
 use datafusion_common::Statistics;
 use datafusion_datasource::PartitionedFile;
 use datafusion_physical_expr::PhysicalExprRef;
 use object_store::ObjectMeta;
+use roaring::RoaringTreemap;
 use vortex::buffer::Buffer;
 use vortex::layout::scan::scan_builder::ScanBuilder;
 use vortex::scan::selection::Selection;
@@ -22,6 +24,9 @@ use vortex::scan::strict_sorted_buffer::StrictSortedBuffer;
 #[derive(Default, Clone)]
 pub struct VortexAccessPlan {
     selection: Option<Selection>,
+    /// Conjuncts of the scan's predicate that every row `selection` reads is
+    /// known to satisfy, so the scan of this file need not evaluate them.
+    decided_conjuncts: Vec<PhysicalExprRef>,
 }
 
 /// Provides per-file access plans and statistics adjustments for Vortex scans.
@@ -54,15 +59,43 @@ pub trait VortexAccessPlanProvider: Debug + Send + Sync + 'static {
 /// files exactly as before. The opener intersects a returned plan with the plan
 /// attached during physical planning, so a runtime plan can only narrow the rows
 /// read.
+///
+/// A returned plan may name some of `predicate`'s top-level conjuncts as
+/// decided ([`VortexAccessPlan::with_decided_conjuncts`]): the opener then drops
+/// them from this file's filter, so their columns are not read to evaluate
+/// them. That is sound only when every row the plan's selection reads satisfies
+/// each decided conjunct, and the selection keeps every row that satisfies the
+/// whole predicate.
 #[async_trait]
 pub trait VortexRuntimeAccessPlanProvider: Debug + Send + Sync + 'static {
     /// Returns an access plan for `file` derived from the scan's `predicate`, or
-    /// `None` to read the file as planned.
+    /// `None` to read the file as planned. `evaluator` evaluates a conjunct of
+    /// `predicate` over every row of `file`, the way the scan would.
     async fn runtime_access_plan_for_file(
         &self,
         file: &PartitionedFile,
         predicate: Option<&PhysicalExprRef>,
+        evaluator: &Arc<dyn VortexConjunctEvaluator>,
     ) -> Option<Arc<VortexAccessPlan>>;
+}
+
+/// Evaluates one conjunct of a scan's predicate over every row of one file.
+///
+/// The opener hands one to a [`VortexRuntimeAccessPlanProvider`] for each file
+/// it opens. Nothing is read until [`Self::true_positions`] is called, and the
+/// file is then opened through the same footer, segment and layout caches the
+/// scan uses.
+#[async_trait]
+pub trait VortexConjunctEvaluator: Send + Sync + 'static {
+    /// The positions of the rows of the whole file (every row, not one split's
+    /// range) for which `conjunct` is TRUE: a FALSE or NULL result excludes the
+    /// row, as a scan filter does. Positions count from the file's first row,
+    /// the same positions a [`Selection`] names.
+    ///
+    /// `Ok(None)` when `conjunct` cannot be evaluated inside the Vortex scan (it
+    /// has no Vortex form, or holds a dynamic filter whose value can change).
+    async fn true_positions(&self, conjunct: &PhysicalExprRef)
+    -> DFResult<Option<RoaringTreemap>>;
 }
 
 impl VortexAccessPlan {
@@ -72,6 +105,15 @@ impl VortexAccessPlan {
         self.selection = Some(selection);
         self
     }
+
+    /// Names conjuncts of the scan's predicate that every row this plan's
+    /// selection reads satisfies, so the scan of the file drops them from its
+    /// filter. See [`VortexRuntimeAccessPlanProvider`] for when that is sound.
+    #[must_use]
+    pub fn with_decided_conjuncts(mut self, conjuncts: Vec<PhysicalExprRef>) -> Self {
+        self.decided_conjuncts = conjuncts;
+        self
+    }
 }
 
 impl VortexAccessPlan {
@@ -79,6 +121,12 @@ impl VortexAccessPlan {
     #[must_use]
     pub fn selection(&self) -> Option<&Selection> {
         self.selection.as_ref()
+    }
+
+    /// The conjuncts this plan's selection already decides.
+    #[must_use]
+    pub fn decided_conjuncts(&self) -> &[PhysicalExprRef] {
+        &self.decided_conjuncts
     }
 
     /// Returns whether this plan proves that the file contributes no rows.
@@ -95,6 +143,9 @@ impl VortexAccessPlan {
     }
 
     /// The plan that reads only the rows both plans read.
+    ///
+    /// It decides every conjunct either plan decides: each row it reads is read
+    /// by both plans, so it satisfies what each of them decides.
     #[must_use]
     pub fn intersect(&self, other: &Self) -> Self {
         let selection = match (self.selection.as_ref(), other.selection.as_ref()) {
@@ -103,7 +154,16 @@ impl VortexAccessPlan {
             }
             (Some(left), Some(right)) => Some(intersect_selections(left, right)),
         };
-        Self { selection }
+        let mut decided_conjuncts = self.decided_conjuncts.clone();
+        for conjunct in &other.decided_conjuncts {
+            if !decided_conjuncts.iter().any(|decided| decided == conjunct) {
+                decided_conjuncts.push(Arc::clone(conjunct));
+            }
+        }
+        Self {
+            selection,
+            decided_conjuncts,
+        }
     }
 
     /// Apply the plan to the scan's builder.
@@ -112,9 +172,7 @@ impl VortexAccessPlan {
     where
         A: 'static + Send,
     {
-        let Self { selection } = self;
-
-        if let Some(selection) = selection {
+        if let Some(selection) = &self.selection {
             scan_builder = scan_builder.with_selection(selection.clone());
         }
 
@@ -157,7 +215,9 @@ fn selection_keeps(selection: &Selection, position: u64) -> bool {
 }
 
 /// Intersects two selections. An include list is filtered by the other side,
-/// so it stays sorted; two exclude lists become their sorted union.
+/// so it stays sorted; two exclude lists become their sorted union. A roaring
+/// include set stays a roaring set, combined with the other side's set
+/// operation rather than one position at a time: it can name millions of rows.
 fn intersect_selections(left: &Selection, right: &Selection) -> Selection {
     match (left, right) {
         (Selection::All, other) | (other, Selection::All) => other.clone(),
@@ -170,13 +230,21 @@ fn intersect_selections(left: &Selection, right: &Selection) -> Selection {
                     .collect(),
             )
         }
-        (Selection::IncludeRoaring(rows), other) | (other, Selection::IncludeRoaring(rows)) => {
-            include_by_index(
-                &rows
-                    .iter()
-                    .filter(|&position| selection_keeps(other, position))
-                    .collect(),
-            )
+        (Selection::IncludeRoaring(rows), Selection::IncludeRoaring(other))
+        | (Selection::IncludeRoaring(other), Selection::IncludeRoaring(rows)) => {
+            Selection::IncludeRoaring(rows & other)
+        }
+        (Selection::IncludeRoaring(rows), Selection::ExcludeRoaring(excluded))
+        | (Selection::ExcludeRoaring(excluded), Selection::IncludeRoaring(rows)) => {
+            Selection::IncludeRoaring(rows - excluded)
+        }
+        (Selection::IncludeRoaring(rows), Selection::ExcludeByIndex(excluded))
+        | (Selection::ExcludeByIndex(excluded), Selection::IncludeRoaring(rows)) => {
+            let mut rows = rows.clone();
+            for position in excluded.iter() {
+                rows.remove(*position);
+            }
+            Selection::IncludeRoaring(rows)
         }
         (
             Selection::ExcludeByIndex(_) | Selection::ExcludeRoaring(_),
@@ -205,7 +273,10 @@ mod tests {
     use super::*;
 
     fn plan(selection: Option<Selection>) -> VortexAccessPlan {
-        VortexAccessPlan { selection }
+        VortexAccessPlan {
+            selection,
+            decided_conjuncts: Vec::new(),
+        }
     }
 
     fn rows_read(plan: &VortexAccessPlan, total: u64) -> Vec<u64> {

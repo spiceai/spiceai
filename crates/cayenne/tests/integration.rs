@@ -144,6 +144,7 @@ mod position_based_deletion_test;
 mod position_delete_inline_test;
 mod position_mode_reclaim_test;
 mod position_mode_upsert_test;
+mod predicate_cache_test;
 mod predicate_delete_ram_tier_rows;
 mod protected_snapshot_projection_test;
 mod read_time_filtering_test;

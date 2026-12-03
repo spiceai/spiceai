@@ -1,0 +1,490 @@
+/*
+Copyright 2024-2026 The Spice.ai OSS Authors
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+     https://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+//! The predicate cache answers a repeated expensive filter conjunct from the
+//! row positions it remembered per data file, and must return exactly what
+//! evaluating the filter returns.
+//!
+//! Every query here runs three times against Cayenne (the first use, the use
+//! that admits and fills, the use that hits) and each answer is compared, rows
+//! and order, with the same SQL over a plain `DataFusion` `MemTable` holding the
+//! same rows: an oracle that shares neither the Vortex scan nor the cache. The
+//! table's cache counters prove the cache was actually used, so a test cannot
+//! pass by falling back to an ordinary scan.
+
+use crate::common;
+
+use std::path::Path;
+use std::sync::Arc;
+
+use arrow::array::{Int64Array, RecordBatch, StringArray};
+use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use arrow::util::pretty::pretty_format_batches;
+use cayenne::predicate_cache::PredicateCacheCounters;
+use cayenne::{CayenneCatalog, CayenneTableProvider, MetadataCatalog, metadata::CreateTableOptions};
+use datafusion::datasource::{MemTable, TableProvider};
+use datafusion::execution::SessionStateBuilder;
+use datafusion::prelude::{Expr, SessionConfig, SessionContext, col, lit};
+use tempfile::TempDir;
+
+type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+fn schema() -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("body", DataType::Utf8, true),
+        Field::new("sev", DataType::Utf8, false),
+        Field::new("ts", DataType::Int64, false),
+        Field::new("attrs", DataType::Utf8, true),
+    ]))
+}
+
+/// The body of row `id`: NULL, a timeout in either case, or an ordinary line.
+fn body(id: i64) -> Option<String> {
+    if id % 7 == 0 {
+        None
+    } else if id % 5 == 0 {
+        Some(format!("request timeout after {id}ms"))
+    } else if id % 11 == 0 {
+        Some(format!("TimeOut on retry {id}"))
+    } else if id % 13 == 0 {
+        Some(format!("time-out {id}"))
+    } else {
+        Some(format!("ok {id} done"))
+    }
+}
+
+/// Rows `ids`, deterministic in the id.
+fn rows(ids: std::ops::Range<i64>) -> TestResult<RecordBatch> {
+    let ids: Vec<i64> = ids.collect();
+    Ok(RecordBatch::try_new(
+        schema(),
+        vec![
+            Arc::new(Int64Array::from(ids.clone())),
+            Arc::new(StringArray::from(
+                ids.iter().map(|id| body(*id)).collect::<Vec<_>>(),
+            )),
+            Arc::new(StringArray::from(
+                ids.iter()
+                    .map(|id| ["INFO", "WARN", "ERROR"][usize::try_from(id % 3).unwrap_or(0)])
+                    .collect::<Vec<_>>(),
+            )),
+            Arc::new(Int64Array::from(ids.clone())),
+            Arc::new(StringArray::from(
+                ids.iter()
+                    .map(|id| (id % 4 != 0).then(|| format!(r#"{{"k":"v{}"}}"#, id % 3)))
+                    .collect::<Vec<_>>(),
+            )),
+        ],
+    )?)
+}
+
+fn session() -> TestResult<SessionContext> {
+    let mut state = SessionStateBuilder::new()
+        .with_config(SessionConfig::new().with_target_partitions(4))
+        .with_default_features()
+        .build();
+    datafusion_functions_json::register_all(&mut state)?;
+    Ok(SessionContext::new_with_state(state))
+}
+
+/// A Cayenne table whose every insert lands in a Vortex file of its own, next
+/// to an oracle holding the same rows.
+struct Fixture {
+    _data: TempDir,
+    _metadata: TempDir,
+    data_path: std::path::PathBuf,
+    table: Arc<CayenneTableProvider>,
+    ctx: SessionContext,
+    oracle_rows: Vec<RecordBatch>,
+}
+
+impl Fixture {
+    async fn new(name: &str) -> TestResult<Self> {
+        let data = TempDir::new()?;
+        let metadata = TempDir::new()?;
+        let catalog = Arc::new(CayenneCatalog::new(format!(
+            "sqlite://{}/test.db",
+            metadata.path().display()
+        ))?);
+        catalog.init().await?;
+        let ctx = session()?;
+        let table = Arc::new(
+            CayenneTableProvider::create_table(
+                catalog,
+                CreateTableOptions {
+                    table_name: name.to_string(),
+                    schema: schema(),
+                    primary_key: vec![],
+                    on_conflict: None,
+                    base_path: data.path().to_string_lossy().to_string(),
+                    partition_column: None,
+                    vortex_config: cayenne::metadata::VortexConfig {
+                        // Every insert writes a Vortex file: the cache serves files.
+                        inline_max_rows: 0,
+                        compaction_background_interval_ms: 0,
+                        ..cayenne::metadata::VortexConfig::default()
+                    },
+                },
+                ctx.runtime_env(),
+            )
+            .await?,
+        );
+        ctx.register_table("t", Arc::clone(&table) as Arc<dyn TableProvider>)?;
+        Ok(Self {
+            data_path: data.path().to_path_buf(),
+            _data: data,
+            _metadata: metadata,
+            table,
+            ctx,
+            oracle_rows: Vec::new(),
+        })
+    }
+
+    async fn insert(&mut self, batch: RecordBatch) -> TestResult {
+        common::insert_batch(self.table.as_ref(), batch.clone()).await?;
+        self.oracle_rows.push(batch);
+        Ok(())
+    }
+
+    /// Deletes the rows `predicate` is TRUE for, from the table and the oracle;
+    /// `sql` is the same predicate in SQL.
+    async fn delete(&mut self, predicate: Expr, sql: &str) -> TestResult {
+        let plan = self
+            .table
+            .delete_from(&self.ctx.state(), vec![predicate])
+            .await?;
+        datafusion::physical_plan::collect(plan, self.ctx.task_ctx()).await?;
+        let predicate = sql;
+        let oracle = self.oracle()?;
+        self.oracle_rows = oracle
+            .sql(&format!("SELECT * FROM t WHERE ({predicate}) IS NOT TRUE"))
+            .await?
+            .collect()
+            .await?;
+        Ok(())
+    }
+
+    fn oracle(&self) -> TestResult<SessionContext> {
+        let ctx = session()?;
+        let table = MemTable::try_new(schema(), vec![self.oracle_rows.clone()])?;
+        ctx.register_table("t", Arc::new(table))?;
+        Ok(ctx)
+    }
+
+    async fn cayenne(&self, sql: &str) -> TestResult<String> {
+        let batches = self.ctx.sql(sql).await?.collect().await?;
+        Ok(pretty_format_batches(&batches)?.to_string())
+    }
+
+    async fn expected(&self, sql: &str) -> TestResult<String> {
+        let batches = self.oracle()?.sql(sql).await?.collect().await?;
+        Ok(pretty_format_batches(&batches)?.to_string())
+    }
+
+    /// Runs `sql` against Cayenne and requires the oracle's exact answer, which
+    /// must not be empty: two empty answers compare nothing.
+    async fn check(&self, sql: &str) -> TestResult<String> {
+        let expected = self.expected(sql).await?;
+        assert!(
+            expected.lines().count() > 4,
+            "the oracle's answer to {sql} must not be empty"
+        );
+        let actual = self.cayenne(sql).await?;
+        assert_eq!(actual, expected, "{sql}");
+        Ok(actual)
+    }
+
+    fn counters(&self) -> PredicateCacheCounters {
+        self.table.predicate_cache_counters()
+    }
+
+    async fn vortex_files(&self) -> TestResult<usize> {
+        count_vortex_files(&self.data_path).await
+    }
+}
+
+async fn count_vortex_files(dir: &Path) -> TestResult<usize> {
+    let mut count = 0;
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        let mut entries = tokio::fs::read_dir(&dir).await?;
+        while let Some(entry) = entries.next_entry().await? {
+            let path = entry.path();
+            if entry.file_type().await?.is_dir() {
+                pending.push(path);
+            } else if path.extension().is_some_and(|ext| ext == "vortex") {
+                count += 1;
+            }
+        }
+    }
+    Ok(count)
+}
+
+const LIKE: &str = "SELECT id, body FROM t WHERE body LIKE '%timeout%' ORDER BY id";
+
+/// A cacheable conjunct is evaluated on its first use, admitted and filled on
+/// its second, and answered from the cache from then on; every answer is the
+/// oracle's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_repeated_like_is_filled_once_then_answered_from_the_cache() -> TestResult {
+    let mut fixture = Fixture::new("pc_like").await?;
+    for part in 0..3 {
+        fixture.insert(rows(part * 2_000..(part + 1) * 2_000)?).await?;
+    }
+    let files = fixture.vortex_files().await?;
+    assert_eq!(files, 3, "precondition: one data file per insert");
+
+    let before = fixture.counters();
+    fixture.check(LIKE).await?;
+    let first = fixture.counters();
+    assert_eq!(first.scans_observed, before.scans_observed + 1);
+    assert_eq!(
+        (first.conjuncts_admitted, first.fills, first.files_decided),
+        (before.conjuncts_admitted, before.fills, before.files_decided),
+        "a first use admits nothing and evaluates nothing extra"
+    );
+
+    fixture.check(LIKE).await?;
+    let second = fixture.counters();
+    assert_eq!(second.conjuncts_admitted, first.conjuncts_admitted + 1);
+    assert_eq!(second.fills, first.fills + 3, "each file is evaluated once");
+    assert_eq!(second.inserts, first.inserts + 3);
+    assert_eq!(second.files_decided, first.files_decided + 3);
+    assert_eq!(second.hits, first.hits);
+
+    fixture.check(LIKE).await?;
+    let third = fixture.counters();
+    assert_eq!(third.fills, second.fills, "nothing is evaluated again");
+    assert_eq!(third.hits, second.hits + 3, "every file is answered from the cache");
+    assert_eq!(third.files_decided, second.files_decided + 3);
+    assert_eq!(third.resident_entries, 3);
+    Ok(())
+}
+
+/// Each shape the cache admits, combined with other conjuncts, and the shapes
+/// it must leave alone, all return the oracle's rows on every run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cached_and_uncached_predicates_return_the_oracle_rows() -> TestResult {
+    let mut fixture = Fixture::new("pc_shapes").await?;
+    for part in 0..3 {
+        fixture.insert(rows(part * 1_500..(part + 1) * 1_500)?).await?;
+    }
+    // Cached: a conjunct of the scan's predicate with a leading or inner wildcard.
+    let cached = [
+        "SELECT id FROM t WHERE body ILIKE '%TIMEOUT%' AND ts > 1000 ORDER BY id",
+        // NULL bodies are neither LIKE nor NOT LIKE anything.
+        "SELECT id, body FROM t WHERE body NOT LIKE '%timeout%' ORDER BY id",
+        "SELECT id FROM t WHERE body LIKE '%time_out%' AND sev = 'WARN' ORDER BY id",
+        "SELECT count(*) AS n FROM t WHERE body LIKE '%timeout%' AND ts > 10",
+        "SELECT sev, count(*) AS n FROM t WHERE body LIKE '%timeout%' GROUP BY sev ORDER BY sev",
+        "SELECT id FROM t WHERE body LIKE '%timeout%' AND body LIKE '%after 1%' ORDER BY id",
+    ];
+    for sql in cached {
+        let before = fixture.counters();
+        for _ in 0..3 {
+            fixture.check(sql).await?;
+        }
+        let after = fixture.counters();
+        assert!(
+            after.files_decided >= before.files_decided + 3 && after.hits > before.hits,
+            "{sql} must be answered from the cache: {before:?} -> {after:?}"
+        );
+    }
+
+    // Not cached: a LIKE inside an OR is not a conjunct of the scan's
+    // predicate, a prefix LIKE is cheap, and a regular expression or a
+    // `json_get_str` comparison is evaluated above the scan.
+    let uncached = [
+        "SELECT id FROM t WHERE (body LIKE '%timeout%' OR sev = 'ERROR') AND ts < 4000 ORDER BY id",
+        "SELECT id FROM t WHERE body LIKE 'request%' ORDER BY id",
+        "SELECT id FROM t WHERE body ~ 'time.?out' ORDER BY id",
+        "SELECT id FROM t WHERE json_get_str(attrs, 'k') = 'v1' AND body LIKE 'ok%' ORDER BY id",
+    ];
+    for sql in uncached {
+        let before = fixture.counters();
+        for _ in 0..3 {
+            fixture.check(sql).await?;
+        }
+        let after = fixture.counters();
+        assert_eq!(
+            (after.files_decided, after.fills),
+            (before.files_decided, before.fills),
+            "{sql} must not be answered from the cache"
+        );
+    }
+
+    // A LIMIT over a cached conjunct returns that many rows the oracle has.
+    let limited = "SELECT id FROM t WHERE body LIKE '%timeout%' LIMIT 7";
+    let all = fixture.expected(LIKE).await?;
+    for _ in 0..3 {
+        let batches = fixture.ctx.sql(limited).await?.collect().await?;
+        let ids: Vec<i64> = batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .map(|ids| ids.values().to_vec())
+                    .unwrap_or_default()
+            })
+            .collect();
+        assert_eq!(ids.len(), 7, "{limited}: {ids:?}");
+        for id in ids {
+            assert!(
+                all.contains(&format!("| {id} ")),
+                "{limited} returned {id}, which does not match"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// A row deleted after its file's positions were cached is still excluded:
+/// the deletion vector is intersected with the cached selection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rows_deleted_after_the_positions_were_cached_stay_excluded() -> TestResult {
+    let mut fixture = Fixture::new("pc_delete").await?;
+    fixture.insert(rows(0..3_000)?).await?;
+    fixture.insert(rows(3_000..6_000)?).await?;
+    for _ in 0..3 {
+        fixture.check(LIKE).await?;
+    }
+    let cached = fixture.counters();
+    assert_eq!(cached.resident_entries, 2, "precondition: both files cached");
+
+    // Removes every tenth timeout row, among others.
+    fixture
+        .delete((col("id") % lit(10_i64)).eq(lit(0_i64)), "id % 10 = 0")
+        .await?;
+    let answer = fixture.check(LIKE).await?;
+    assert!(
+        !answer.contains("| 10 "),
+        "a deleted row came back: {answer}"
+    );
+    let after = fixture.counters();
+    assert_eq!(
+        after.hits,
+        cached.hits + 2,
+        "the files the delete left in place are still answered from the cache"
+    );
+    Ok(())
+}
+
+/// Files written after a conjunct was admitted are filled on their first scan,
+/// compaction's outputs likewise, and the entries of the files compaction
+/// retired are dropped when the files are.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn new_and_compacted_files_are_filled_and_retired_files_dropped() -> TestResult {
+    let mut fixture = Fixture::new("pc_lifecycle").await?;
+    fixture.insert(rows(0..2_000)?).await?;
+    fixture.insert(rows(2_000..4_000)?).await?;
+    for _ in 0..2 {
+        fixture.check(LIKE).await?;
+    }
+    let admitted = fixture.counters();
+
+    fixture.insert(rows(4_000..6_000)?).await?;
+    fixture.check(LIKE).await?;
+    let grown = fixture.counters();
+    assert_eq!(grown.fills, admitted.fills + 1, "only the new file is evaluated");
+    assert_eq!(grown.hits, admitted.hits + 2);
+
+    assert!(
+        fixture.table.force_full_compaction().await?,
+        "precondition: compaction rewrites the files"
+    );
+    fixture.check(LIKE).await?;
+    let compacted = fixture.counters();
+    assert!(
+        compacted.fills > grown.fills,
+        "compaction's output files are evaluated: {grown:?} -> {compacted:?}"
+    );
+
+    fixture.table.reclaim_retired_snapshots_now().await;
+    let live = fixture.vortex_files().await?;
+    assert_eq!(
+        usize::try_from(fixture.counters().resident_entries)?,
+        live,
+        "only the live files keep entries"
+    );
+    fixture.check(LIKE).await?;
+    Ok(())
+}
+
+/// A file large enough to be read as several byte-range splits: each split
+/// selects its own rows from the one whole-file evaluation, whose positions
+/// count from the file's first row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_split_of_a_file_reads_its_own_cached_rows() -> TestResult {
+    let mut fixture = Fixture::new("pc_splits").await?;
+    // High-entropy bodies, so the one file is well over the size below which a
+    // scan keeps a file in one piece.
+    let ids: Vec<i64> = (0..400_000).collect();
+    let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+    let bodies: Vec<Option<String>> = ids
+        .iter()
+        .map(|id| {
+            let mut text = String::with_capacity(80);
+            for _ in 0..4 {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                text.push_str(&format!("{state:016x}"));
+            }
+            match id % 9 {
+                0 => None,
+                4 => Some(format!("{text} timeout")),
+                _ => Some(text),
+            }
+        })
+        .collect();
+    let batch = RecordBatch::try_new(
+        schema(),
+        vec![
+            Arc::new(Int64Array::from(ids.clone())),
+            Arc::new(StringArray::from(bodies)),
+            Arc::new(StringArray::from(vec!["INFO"; ids.len()])),
+            Arc::new(Int64Array::from(ids.clone())),
+            Arc::new(StringArray::from(vec![None::<&str>; ids.len()])),
+        ],
+    )?;
+    fixture.insert(batch).await?;
+    assert_eq!(fixture.vortex_files().await?, 1, "precondition: one file");
+
+    let sql = "SELECT id FROM t WHERE body LIKE '%timeout%' AND id % 2 = 0 ORDER BY id";
+    let plan = fixture.ctx.sql(sql).await?.create_physical_plan().await?;
+    let rendered = datafusion::physical_plan::displayable(plan.as_ref())
+        .indent(true)
+        .to_string();
+    assert!(
+        rendered.contains(".vortex:"),
+        "precondition: the file is read as byte-range splits:\n{rendered}"
+    );
+
+    let before = fixture.counters();
+    for _ in 0..3 {
+        fixture.check(sql).await?;
+    }
+    let after = fixture.counters();
+    assert_eq!(after.fills, before.fills + 1, "one evaluation for every split");
+    assert!(
+        after.hits > before.hits && after.files_decided >= before.files_decided + 2,
+        "the splits are answered from the cache: {before:?} -> {after:?}"
+    );
+    Ok(())
+}

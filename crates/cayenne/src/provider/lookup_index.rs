@@ -116,7 +116,8 @@ use vortex::dtype::Nullability;
 use vortex::file::OpenOptionsSessionExt;
 use vortex::layout::layouts::row_idx::row_idx;
 use vortex_datafusion::{
-    VortexAccessPlan, VortexAccessPlanProvider, VortexRuntimeAccessPlanProvider, include_by_index,
+    VortexAccessPlan, VortexAccessPlanProvider, VortexConjunctEvaluator,
+    VortexRuntimeAccessPlanProvider, include_by_index,
 };
 use vortex_session::VortexSession;
 
@@ -1206,6 +1207,7 @@ impl VortexRuntimeAccessPlanProvider for DynamicLookupAccessPlanProvider {
         &self,
         file: &PartitionedFile,
         predicate: Option<&Arc<dyn PhysicalExpr>>,
+        _evaluator: &Arc<dyn VortexConjunctEvaluator>,
     ) -> Option<Arc<VortexAccessPlan>> {
         let selection = self.resolve(predicate).await?;
         let path: &str = file.object_meta.location.as_ref();
@@ -4834,8 +4836,9 @@ mod tests {
         let column = Arc::new(Column::new("tenant", 0)) as Arc<dyn PhysicalExpr>;
         let predicate = completed_dynamic_filter(&column, &[1]);
         let file = |name: &str| PartitionedFile::new(path(name).to_string(), 1);
+        let evaluator = crate::provider::predicate_cache::tests::no_evaluator();
         let covered = provider
-            .runtime_access_plan_for_file(&file("a.vortex"), Some(&predicate))
+            .runtime_access_plan_for_file(&file("a.vortex"), Some(&predicate), &evaluator)
             .await
             .expect("a covered file is selected");
         assert_eq!(
@@ -4847,7 +4850,7 @@ mod tests {
         );
         assert!(
             provider
-                .runtime_access_plan_for_file(&file("b.vortex"), Some(&predicate))
+                .runtime_access_plan_for_file(&file("b.vortex"), Some(&predicate), &evaluator)
                 .await
                 .is_none(),
             "an uncovered file is read as planned"

@@ -24037,6 +24037,7 @@ dependencies = [
  "opentelemetry_sdk 0.32.1",
  "parking_lot",
  "prometheus",
+ "roaring",
  "rstest 0.26.1",
  "tempfile",
  "tokio",
