@@ -85,7 +85,7 @@ pub struct CdcIngestResponse {
     ),
     responses(
         (status = 200, description = "Changes applied", body = CdcIngestResponse),
-        (status = 400, description = "Invalid body or format"),
+        (status = 400, description = "Invalid body or format, or another instance writes the dataset"),
         (status = 404, description = "Dataset not registered for CDC ingest"),
         (status = 403, description = "Write access required"),
         (status = 504, description = "Timed out waiting for capacity or apply"),
@@ -125,8 +125,38 @@ pub(crate) async fn post(Path(name): Path<String>, headers: HeaderMap, body: Byt
                 }),
             )
                 .into_response(),
+            Err(e @ IngestError::NotRegistered { .. }) => match refused_off_writer(&name).await {
+                Some(message) => {
+                    (StatusCode::BAD_REQUEST, Json(json!({ "message": message }))).into_response()
+                }
+                None => ingest_error_response(&e),
+            },
             Err(e) => ingest_error_response(&e),
         }
+    }
+}
+
+/// The refusal of a push to `name` on an instance that does not write it: the
+/// change stream that applies pushes runs only on the instance that writes the
+/// dataset's shared acceleration. `None` when this instance writes it, or its
+/// writer is not known.
+#[cfg(feature = "debezium")]
+async fn refused_off_writer(name: &str) -> Option<String> {
+    let context = runtime_request_context::RequestContext::current(
+        runtime_request_context::AsyncMarker::new().await,
+    );
+    let df = crate::datafusion::request_context_extension::get_current_datafusion(&context);
+    let dataset = datafusion::common::TableReference::parse_str(name);
+    match df.runtime_status().dataset_writer(&dataset) {
+        runtime_status::WriterKnown::Shared(Some(writer))
+            if writer != util::instance_id::instance_id() =>
+        {
+            Some(runtime_status::write_refused_off_writer_message(
+                name,
+                Some(&writer),
+            ))
+        }
+        _ => None,
     }
 }
 

@@ -503,6 +503,9 @@ impl Domain {
         if let Some(until) = valid_until_boot_ns {
             data_writes.hold_until_boot_ns(until);
         }
+        if let Some(unit) = &unit {
+            data_writes.name_writers(writer.subscribe(), Arc::from(unit.identity()));
+        }
         let (inner, opened) = Inner::open(
             store,
             prefix,

@@ -602,3 +602,51 @@ async fn queries_queued_behind_an_unanswered_confirmation_share_its_failure() {
         ROWS
     );
 }
+
+/// An UPDATE holds its table's `write_lock` while it rereads the rows it
+/// changes. On a table that serves another instance's commits, that read
+/// confirms the head, which takes the same lock: it refuses the write instead
+/// of waiting for the lock its own statement holds. A read under another
+/// table's lock still confirms the head and answers.
+#[tokio::test]
+async fn a_replica_read_under_its_own_write_lock_refuses_instead_of_waiting() {
+    let (_writer, replica, table) = writer_and_replica().await;
+
+    let own = Arc::new(table.write_lock_arc().lock_owned().await);
+    let refused = tokio::time::timeout(
+        Duration::from_secs(30),
+        crate::provider::write_lock_held::scope(own, plan_and_run(&replica)),
+    )
+    .await
+    .expect("the read returns rather than wait for the lock its task holds")
+    .expect_err("the read under the table's own write lock is refused");
+    let expected = runtime_status::write_refused_off_writer_message(TABLE, None);
+    assert!(
+        refused.to_string().contains(&expected),
+        "expected '{expected}', got: {refused}"
+    );
+
+    let other = Arc::new(
+        Arc::new(tokio::sync::Mutex::new(()))
+            .lock_owned()
+            .await,
+    );
+    let rows = tokio::time::timeout(
+        Duration::from_secs(30),
+        crate::provider::write_lock_held::scope(other, plan_and_run(&replica)),
+    )
+    .await
+    .expect("the read under another lock answers")
+    .expect("the read under another lock succeeds");
+    assert_eq!(rows, ROWS);
+}
+
+/// Plan the replica's scan of every row and run it.
+async fn plan_and_run(replica: &SessionContext) -> datafusion_common::Result<usize> {
+    let plan = replica
+        .sql(&format!("SELECT id, v FROM {TABLE}"))
+        .await?
+        .create_physical_plan()
+        .await?;
+    run(replica, &plan).await
+}

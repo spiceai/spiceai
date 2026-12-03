@@ -600,7 +600,7 @@ struct GatedUpload {
 impl MultipartUpload for GatedUpload {
     fn put_part(&mut self, data: PutPayload) -> object_store::UploadPart {
         if !self.writes.allows() {
-            let refused = replica_write(&self.dataset);
+            let refused = replica_write(&self.writes, &self.dataset);
             return Box::pin(async move { Err(refused) });
         }
         self.inner.put_part(data)
@@ -608,7 +608,7 @@ impl MultipartUpload for GatedUpload {
 
     async fn complete(&mut self) -> Result<PutResult, ObjectStoreError> {
         if !self.writes.allows() {
-            return Err(replica_write(&self.dataset));
+            return Err(replica_write(&self.writes, &self.dataset));
         }
         self.inner.complete().await
     }
@@ -619,10 +619,10 @@ impl MultipartUpload for GatedUpload {
 }
 
 /// The refusal of a data write on an instance that does not write `dataset`.
-fn replica_write(dataset: &str) -> ObjectStoreError {
+fn replica_write(writes: &crate::catalog::DataWriteGate, dataset: &str) -> ObjectStoreError {
     ObjectStoreError::Generic {
         store: STORE_NAME,
-        source: crate::metastore::object_native::not_writer_message(dataset).into(),
+        source: writes.refusal(dataset).into(),
     }
 }
 
@@ -664,7 +664,7 @@ impl DatasetScopedStore {
         if self.writes.allows() {
             Ok(())
         } else {
-            Err(replica_write(&self.dataset))
+            Err(replica_write(&self.writes, &self.dataset))
         }
     }
 
@@ -876,7 +876,7 @@ impl ObjectStore for DatasetScopedStore {
                 } else if !writes.allows() {
                     let refusals: Vec<Result<Path, ObjectStoreError>> = inside
                         .iter()
-                        .map(|_| Err(replica_write(&dataset)))
+                        .map(|_| Err(replica_write(&writes, &dataset)))
                         .collect();
                     stream::iter(refusals).boxed()
                 } else {

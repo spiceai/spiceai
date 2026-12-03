@@ -3667,6 +3667,7 @@ dependencies = [
  "rstest 0.26.1",
  "runtime-datafusion",
  "runtime-request-context",
+ "runtime-status",
  "runtime-table-partition",
  "rusqlite",
  "rustc-hash 2.1.2",

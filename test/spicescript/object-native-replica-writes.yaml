@@ -1,0 +1,154 @@
+name: object-native-replica-writes
+duration: 105s
+description: >
+  Two instances share their accelerations through one state location on
+  RustFS (`runtime.params.cayenne_vnext`), and each writes some of the
+  datasets. A SQL write (INSERT, UPDATE, DELETE, a transaction) or a push-CDC
+  request (`POST /v1/datasets/{name}/cdc`) sent to the instance that does not
+  write its dataset is refused before it changes anything, with an error that
+  names the instance that does. The same writes sent to that instance succeed,
+  and every instance then serves them. Answers are checked against the same
+  writes made to PostgreSQL model tables.
+
+sources:
+  # One database for both instances: the datasets load from it once, and its
+  # model tables are the oracle for the writes.
+  src: { kind: postgres, shared: true }
+  # Its shared bucket holds the state location both instances use.
+  lake: { kind: rustfs }
+
+variants:
+  a: {}
+  b: {}
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: object-native-replica-writes
+  runtime:
+    params: { cayenne_vnext: enabled }
+    # A cached answer must not hide whether a write changed anything.
+    caching: { sql_results: { enabled: false } }
+    state:
+      location: s3://${sources.lake.shared_bucket}/state/
+      params:
+        s3_endpoint: ${sources.lake.direct_endpoint}
+        s3_region: us-east-1
+        s3_auth: key
+        s3_key: ${sources.lake.key}
+        s3_secret: ${sources.lake.secret}
+        allow_http: 'true'
+  # Three write units. When B joins it asks A for the unit whose name sorts
+  # first, `aa1`; A keeps `events` and `zz`.
+  datasets:
+    - from: postgres:public.aa1
+      name: aa1
+      params: ${sources.src.params}
+      access: read_write
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, write_mode: acceleration, primary_key: k }
+    - from: cdc:events
+      name: events
+      columns:
+        - { name: id, type: bigint }
+        - { name: v, type: text }
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: changes, primary_key: id }
+    - from: postgres:public.zz
+      name: zz
+      params: ${sources.src.params}
+      access: read_write
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, write_mode: acceleration, primary_key: k }
+
+defaults:
+  run-variants: side-by-side
+  compare-variants: false
+  expect: { oracle: src }
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE aa1 (k bigint PRIMARY KEY, v bigint NOT NULL);
+        INSERT INTO aa1 SELECT i, i * 10 FROM generate_series(1, 100) AS i;
+        CREATE TABLE aa1_model AS SELECT * FROM aa1;
+        CREATE TABLE zz (k bigint PRIMARY KEY, v bigint NOT NULL);
+        INSERT INTO zz SELECT i, i FROM generate_series(1, 10) AS i;
+        CREATE TABLE events_model (id bigint PRIMARY KEY, v text);
+    only: a
+
+  # A starts first and writes every dataset; B joins and takes `aa1`.
+  - start: {}
+    only: a
+  - query: SELECT count(*) AS n, sum(v) AS s FROM aa1
+    oracle-sql: SELECT count(*) AS n, sum(v) AS s FROM aa1_model
+    eventually: 60s
+    only: a
+  - start: {}
+    only: b
+  - source-query: { lake: "lease-holders ${sources.lake.shared_bucket} state/cayenne/v1" }
+    expect: { rows: [['2'], ['1']] }
+    eventually: 240s
+    only: a
+  - query: SELECT count(*) AS n, sum(v) AS s FROM aa1
+    oracle-sql: SELECT count(*) AS n, sum(v) AS s FROM aa1_model
+    eventually: 60s
+    only: b
+
+  # A does not write `aa1`: each kind of write is refused, naming B.
+  - spice-exec: INSERT INTO aa1 VALUES (101, 1010)
+    expect-error: &refused_aa1 "Failed to write dataset 'aa1' (cayenne): instance '${instances.b.id}' writes it, so this instance accepts no change to it and nothing was changed. Send the write to instance '${instances.b.id}'; `/v1/datasets?status=true` shows each dataset's writer. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+    only: a
+  - spice-exec: UPDATE aa1 SET v = v + 1 WHERE k <= 10
+    expect-error: *refused_aa1
+    only: a
+  - spice-exec: DELETE FROM aa1 WHERE k > 90
+    expect-error: *refused_aa1
+    only: a
+  - spice-exec: 'BEGIN; SELECT assert((SELECT v FROM aa1 WHERE k = 1) > 0); UPDATE aa1 SET v = 0 WHERE k = 1; COMMIT;'
+    expect-error: *refused_aa1
+    only: a
+  # B does not write `events`: a push is refused, naming A.
+  - http:
+      path: /v1/datasets/events/cdc
+      method: POST
+      headers: { content-type: application/json }
+      body: '[{"before":null,"after":{"id":1,"v":"one"},"op":"c","ts_ms":1,"source":{}}]'
+    expect:
+      status: 400
+      body-contains: "Failed to write dataset 'events' (cayenne): instance '${instances.a.id}' writes it, so this instance accepts no change to it and nothing was changed. Send the write to instance '${instances.a.id}'"
+    only: b
+
+  # Nothing changed, on either instance.
+  - query: SELECT k, v FROM aa1
+    oracle-sql: SELECT k, v FROM aa1_model
+  - query: SELECT id, v FROM events
+    expect-empty: true
+
+  # The same writes sent to the instance that writes each dataset succeed, and
+  # both instances serve them.
+  - spice-exec: INSERT INTO aa1 VALUES (101, 1010)
+    only: b
+  - spice-exec: UPDATE aa1 SET v = v + 1 WHERE k <= 10
+    only: b
+  - spice-exec: DELETE FROM aa1 WHERE k > 90
+    only: b
+  - spice-exec: 'BEGIN; SELECT assert((SELECT v FROM aa1 WHERE k = 1) > 0); UPDATE aa1 SET v = 0 WHERE k = 1; COMMIT;'
+    only: b
+  - source-exec:
+      src: |
+        INSERT INTO aa1_model VALUES (101, 1010);
+        UPDATE aa1_model SET v = v + 1 WHERE k <= 10;
+        DELETE FROM aa1_model WHERE k > 90;
+        UPDATE aa1_model SET v = 0 WHERE k = 1;
+    only: a
+  - http:
+      path: /v1/datasets/events/cdc
+      method: POST
+      headers: { content-type: application/json }
+      body: '[{"before":null,"after":{"id":1,"v":"one"},"op":"c","ts_ms":1,"source":{}}]'
+    expect: { status: 200, json: [{ pointer: /applied, equals: 1 }, { pointer: /dataset, equals: events }] }
+    only: a
+  - source-exec: { src: "INSERT INTO events_model VALUES (1, 'one')" }
+    only: a
+  - query: SELECT k, v FROM aa1
+    oracle-sql: SELECT k, v FROM aa1_model
+  - query: SELECT id, v FROM events
+    oracle-sql: SELECT id, v FROM events_model
