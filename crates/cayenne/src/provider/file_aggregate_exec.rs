@@ -143,7 +143,7 @@ impl CayenneFileAggregateExec {
         }
     }
 
-    fn with_child(&self, children: Vec<Arc<dyn ExecutionPlan>>) -> Result<Arc<dyn ExecutionPlan>> {
+    fn with_child(children: Vec<Arc<dyn ExecutionPlan>>) -> Result<Arc<dyn ExecutionPlan>> {
         let [input]: [Arc<dyn ExecutionPlan>; 1] = children.try_into().map_err(|_| {
             DataFusionError::Internal("CayenneFileAggregateExec needs one child".to_string())
         })?;
@@ -199,26 +199,26 @@ impl ExecutionPlan for CayenneFileAggregateExec {
         _options: ReplaceChildrenOptions,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         // Properties are read directly from the child in both replacement modes.
-        self.with_child(children)
+        Self::with_child(children)
     }
 
     fn with_new_children_and_same_properties(
         self: Arc<Self>,
         children: Vec<Arc<dyn ExecutionPlan>>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        self.with_child(children)
+        Self::with_child(children)
     }
 
     fn with_new_children(
         self: Arc<Self>,
         children: Vec<Arc<dyn ExecutionPlan>>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        self.with_child(children)
+        Self::with_child(children)
     }
 
     fn reset_state(self: Arc<Self>) -> Result<Arc<dyn ExecutionPlan>> {
         let children = self.children().into_iter().cloned().collect();
-        self.with_child(children)
+        Self::with_child(children)
     }
 
     fn repartitioned(
@@ -500,9 +500,10 @@ fn match_plan(plan: &Arc<dyn ExecutionPlan>) -> Option<Matched> {
                 return None;
             }
             node = repartition.input();
-        } else if let Some(union) = node.downcast_ref::<UnionExec>() {
+        } else {
             // The union of the table's file scan and its in-memory rows,
-            // beneath the Cayenne scan.
+            // beneath the Cayenne scan; any other node ends the match.
+            let union = node.downcast_ref::<UnionExec>()?;
             cache.as_ref()?;
             let mut files = None;
             for input in union.inputs() {
@@ -515,8 +516,6 @@ fn match_plan(plan: &Arc<dyn ExecutionPlan>) -> Option<Matched> {
                 }
             }
             node = files?;
-        } else {
-            return None;
         }
     }
 }
@@ -619,13 +618,13 @@ fn scan_parts(
         "unadapted"
     }));
     // The columns above, each as an expression over the file columns.
-    let mut columns = match FileSource::projection(source) {
-        Some(projection) => projection.clone(),
-        None => {
+    let mut columns = FileSource::projection(source).map_or_else(
+        || {
             let all: Vec<usize> = (0..file_schema.fields().len()).collect();
             ProjectionExprs::from_indices(&all, file_schema)
-        }
-    };
+        },
+        Clone::clone,
+    );
     for node in shaping.iter().rev() {
         if let Some(projection) = node.downcast_ref::<ProjectionExec>() {
             columns = columns.try_merge(projection.projection_expr()).ok()?;
@@ -945,12 +944,9 @@ async fn classify_files(
             plans.push(Plan::Ordinary { unproven: true });
             continue;
         }
-        let deletions = match (file.reads_whole_file(), file.deletions()) {
-            (true, Some(deletions)) => deletions,
-            _ => {
-                plans.push(Plan::Ordinary { unproven: false });
-                continue;
-            }
+        let (true, Some(deletions)) = (file.reads_whole_file(), file.deletions()) else {
+            plans.push(Plan::Ordinary { unproven: false });
+            continue;
         };
         let residual: Vec<PhysicalExprRef> = conjuncts
             .iter()

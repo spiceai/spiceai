@@ -793,7 +793,7 @@ mod tests {
         let a = ShapeKey::new(Arc::clone(&plan), vec![Arc::clone(&one)]);
         let b = ShapeKey::new(Arc::clone(&plan), vec![two]);
         let c = ShapeKey::new(plan, vec![one]);
-        assert!(a != b);
-        assert!(a == c);
+        assert_ne!(a, b);
+        assert_eq!(a, c);
     }
 }
