@@ -466,6 +466,21 @@ impl Writer {
         Err(Error::RetryExhausted)
     }
 
+    /// Learn `attempt`'s outcome from the head without sending it again: `Some`
+    /// once the head settles it, `None` while the head is still at the version
+    /// the attempt replaces, so it may yet land. A caller that will not resend
+    /// it (its own caller was already told the outcome is unknown) fences it
+    /// instead by taking the log over at a new generation, which moves the head
+    /// off that version.
+    /// # Errors
+    /// An unreadable head or missing referenced object returns an error; nothing is written.
+    pub async fn observe(&mut self, attempt: &PreparedAttempt) -> Result<Option<Outcome>> {
+        self.validate_attempt(attempt)?;
+        self.pending = Some(attempt.attempt_id.clone());
+        let state = read_head(self.store.as_ref(), &self.prefix).await?;
+        self.classify(attempt, state).await
+    }
+
     /// Resolve from retained history; if the base version still exists, retry
     /// ONLY the saved bytes with the saved condition.
     /// # Errors

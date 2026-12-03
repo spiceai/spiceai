@@ -1050,6 +1050,21 @@ impl ObjectNativeCatalog {
         Ok(self.location_id.get_or_init(|| id).clone())
     }
 
+    /// Whether dataset `name` is reading its state back after a commit whose
+    /// outcome is unknown, or after another instance fenced it: its reads wait
+    /// until it finishes, and its changes are refused. `false` when no log
+    /// holds the dataset.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn is_reading_back(&self, name: &str) -> bool {
+        self.routes.read().datasets.get(name).is_some_and(|domain| {
+            domain
+                .inner
+                .reading_back
+                .load(std::sync::atomic::Ordering::Acquire)
+        })
+    }
+
     /// Follow whether this instance writes dataset `name`: `true` while it
     /// does, changing when another instance takes it over or this one does.
     /// `None` when no log holds the dataset.

@@ -312,7 +312,8 @@ pub(super) async fn snapshot_sequence(
 
 /// How long a write whose commit's outcome is unknown waits for its dataset to
 /// read its state back before it gives up and reports the outcome as unknown.
-const UNKNOWN_OUTCOME_READ_BACK_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+const UNKNOWN_OUTCOME_READ_BACK_WAIT: std::time::Duration =
+    crate::metastore::object_native::READ_BACK_WAIT;
 
 /// [`snapshot_sequence`], retried while the dataset's state cannot be read (see
 /// [`once_readable`]).

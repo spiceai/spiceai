@@ -18,8 +18,8 @@ limitations under the License.
 
 use super::{
     super::{actions, state_reader},
-    Inner, Pending, Stop, fenced_message, invalid, subject, unknown_outcome_message,
-    unresolved_commit_message,
+    Inner, Pending, Stop, UnresolvedAttempt, fenced_message, invalid, subject,
+    unknown_outcome_message, unresolved_commit_message,
 };
 use crate::{
     catalog::{CatalogError, CatalogResult, SnapshotSequenceCommit},
@@ -172,22 +172,20 @@ impl Inner {
         // Refuse subsequent mutations unless this exact attempt is accepted.
         let outcome = match self.publish(&attempt).await {
             Ok(outcome) => outcome,
-            Err(error) => return Err(self.unresolved(&error.to_string())),
+            Err(error) => {
+                self.unresolved_attempt = Some(UnresolvedAttempt { attempt, record });
+                return Err(self.unresolved(&error.to_string()));
+            }
         };
         match outcome {
             Outcome::Accepted { commit } => {
-                self.stop = None;
-                self.since_floor.push((commit, vec![record]));
-                // The commit is acknowledged whatever happens to the checkpoint: a
-                // failed one leaves the batch index to grow until a later one lands.
-                if let Err(error) = self.maybe_checkpoint().await {
-                    tracing::warn!(
-                        "Cayenne object-native catalog could not checkpoint, so its history keeps growing until a later checkpoint succeeds: {error}"
-                    );
-                }
+                self.accepted(commit, record).await;
                 Ok(())
             }
-            Outcome::Unresolved => Err(self.unresolved("the outcome was unresolved")),
+            Outcome::Unresolved => {
+                self.unresolved_attempt = Some(UnresolvedAttempt { attempt, record });
+                Err(self.unresolved("the outcome was unresolved"))
+            }
             // Another instance owns the log: normal when one takes over from
             // another, so it is reported, not raised as an error. Its reads keep
             // working once the committed state is reloaded.
@@ -207,6 +205,19 @@ impl Inner {
                     ),
                 })
             }
+        }
+    }
+
+    /// Record that `record` committed as `commit`, and accept changes again. The
+    /// commit is acknowledged whatever happens to the checkpoint: a failed one
+    /// leaves the batch index to grow until a later one lands.
+    pub(super) async fn accepted(&mut self, commit: u64, record: Record) {
+        self.stop = None;
+        self.since_floor.push((commit, vec![record]));
+        if let Err(error) = self.maybe_checkpoint().await {
+            tracing::warn!(
+                "Cayenne object-native catalog could not checkpoint, so its history keeps growing until a later checkpoint succeeds: {error}"
+            );
         }
     }
 

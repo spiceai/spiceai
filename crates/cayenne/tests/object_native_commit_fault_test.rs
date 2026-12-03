@@ -47,6 +47,15 @@ async fn head_commit(store: &Arc<dyn ObjectStore>) -> u64 {
     reader.state().head.commit
 }
 
+/// The writer generation the head records: it rises each time a writer takes
+/// the log over, including a writer that reopens it.
+async fn head_lease(store: &Arc<dyn ObjectStore>) -> u64 {
+    let (reader, _) = Reader::open(Arc::clone(store), Path::from("catalog"))
+        .await
+        .expect("open the head log");
+    reader.state().head.lease
+}
+
 async fn setup() -> (Arc<FaultStore>, Arc<dyn ObjectStore>, ObjectNativeCatalog) {
     let faults = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
     let store: Arc<dyn ObjectStore> = Arc::clone(&faults) as Arc<dyn ObjectStore>;
@@ -132,9 +141,11 @@ async fn a_failed_send_is_retried_with_the_same_attempt() {
 
 /// A read during a commit whose head write is held answers the state before
 /// the commit without waiting for it. When the write lands but its outcome
-/// cannot be confirmed, reads answer that state or the stopped log's error,
-/// never the unconfirmed change, until the log is reopened from storage; then
-/// they answer the reopened state, which holds the change that landed.
+/// cannot be confirmed, a read neither answers the unconfirmed change nor the
+/// state from before it, and does not fail: it waits for the log to read its
+/// state back, then answers the change that landed. A log whose unconfirmed
+/// commit landed resumes from one read of the head, without taking itself over
+/// again.
 #[tokio::test]
 async fn reads_never_see_a_commit_before_it_returns() {
     let faults = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
@@ -156,6 +167,7 @@ async fn reads_never_see_a_commit_before_it_returns() {
         .set_sidecar_value("position", Some(b"1".to_vec()))
         .await
         .expect("first commit");
+    let lease = head_lease(&store).await;
 
     faults.arm(Op::Cas, is_head, Fault::Hold);
     let commit = tokio::spawn({
@@ -193,24 +205,33 @@ async fn reads_never_see_a_commit_before_it_returns() {
             )),
         "the commit's outcome is unknown: {outcome:?}"
     );
-    for _ in 0..20 {
-        match catalog.sidecar_value("position").await {
-            Ok(value) => assert_eq!(
-                value,
-                Some(b"1".to_vec()),
-                "a read saw the unconfirmed change"
-            ),
-            Err(error) => assert!(
-                error
-                    .to_string()
-                    .contains("is reading its state back after a change whose outcome is unknown"),
-                "a stopped log's read fails with its own error: {error}"
-            ),
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-    }
+    let waiting = tokio::spawn({
+        let catalog = Arc::clone(&catalog);
+        async move { catalog.sidecar_value("position").await }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert!(
+        !waiting.is_finished(),
+        "a read while the outcome is unknown waits for the log to read its state back: {:?}",
+        waiting.await
+    );
 
     faults.clear_rules();
+    let read = tokio::time::timeout(std::time::Duration::from_secs(30), waiting)
+        .await
+        .expect("the waiting read returns once the log reads its state back")
+        .expect("the read task")
+        .expect("the waiting read");
+    assert_eq!(
+        read,
+        Some(b"2".to_vec()),
+        "the waiting read answers the change that landed"
+    );
+    assert_eq!(
+        head_lease(&store).await,
+        lease,
+        "a log whose unconfirmed commit landed resumes without taking itself over again"
+    );
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     let reopened = loop {
         if let Ok(value) = catalog.sidecar_value("position").await
@@ -487,6 +508,7 @@ mod data_path {
         NativeCatalogConfig {
             publish_attempts: 2,
             retry_delay: std::time::Duration::from_millis(10),
+            read_back_wait: std::time::Duration::from_millis(500),
             ..NativeCatalogConfig::default()
         }
     }
@@ -986,14 +1008,15 @@ mod data_path {
         faults.fail_while(Op::Get, move |path: &Path| path == &get_head);
     }
 
-    /// Whether the catalog refuses to read `name` because the dataset is reading
-    /// its state back after a commit whose outcome is unknown. Asked of the
-    /// catalog, not through the table, whose write in flight holds its scans.
+    /// Whether the dataset `name` is reading its state back after a commit whose
+    /// outcome is unknown, during which its reads wait. Asked of the catalog,
+    /// not through the table, whose write in flight holds its scans.
     async fn reading_back(catalog: &dyn MetadataCatalog, name: &str) -> bool {
         catalog
-            .get_table(name)
-            .await
-            .is_err_and(|error| error.to_string().contains("is reading its state back"))
+            .as_any()
+            .downcast_ref::<ObjectNativeCatalog>()
+            .expect("an object-native catalog")
+            .is_reading_back(name)
     }
 
     async fn scalars(ctx: &SessionContext, sql: &str) -> datafusion::error::Result<Vec<i64>> {

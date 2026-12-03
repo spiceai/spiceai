@@ -41,6 +41,13 @@ pub(super) struct StateSlot {
     /// writer's latest commits until the replica follows them. Set before
     /// publishing replica state and cleared after publishing writer state.
     pub(super) replica: std::sync::atomic::AtomicBool,
+    /// Notified whenever a lease is returned to a log that serves reads, so a
+    /// read waiting for a stopped log to read its state back checks again.
+    pub(super) serving: Notify,
+    /// Whether the log, as of the last lease returned, is reading its state
+    /// back: stopped by a commit whose outcome is unknown, or by a fence whose
+    /// committed state is not reloaded yet. Its reads wait meanwhile.
+    pub(super) reading_back: std::sync::atomic::AtomicBool,
     /// Runs in [`Self::published`] between its reservation check and its load,
     /// so a test can take a reservation there.
     #[cfg(test)]
@@ -134,10 +141,17 @@ impl StateSlot {
     /// the one already published, and a lease that changed nothing publishes
     /// nothing.
     fn publish(&self, inner: &Inner) {
+        self.reading_back.store(
+            matches!(inner.stop, Some(Stop::Unresolved | Stop::Fenced)),
+            std::sync::atomic::Ordering::Release,
+        );
         if !matches!(inner.stop, None | Some(Stop::Replica)) {
             self.published.store(None);
             return;
         }
+        // Wakes reads waiting for the log to serve again; the lease is returned
+        // after this, so a woken read that takes it sees this state.
+        self.serving.notify_waiters();
         let state_changed = !self
             .published
             .load()
@@ -315,6 +329,8 @@ mod tests {
             reserved: AtomicBool::new(false),
             published: ArcSwapOption::from(Some(Arc::clone(&before))),
             replica: AtomicBool::new(false),
+            serving: Notify::new(),
+            reading_back: AtomicBool::new(false),
             before_load: Mutex::new(None),
             between_role_and_state: Mutex::new(None),
             after_writer_gate_open: Mutex::new(None),

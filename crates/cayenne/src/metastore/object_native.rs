@@ -142,6 +142,14 @@ impl WriteUnit {
     }
 }
 
+/// A commit whose outcome is unknown: the prepared attempt, whose bytes and
+/// condition a resend repeats exactly, and the record it carries, applied to
+/// the state already.
+struct UnresolvedAttempt {
+    attempt: object_store_occ::headlog::PreparedAttempt,
+    record: Record,
+}
+
 struct Inner {
     /// Shared with the state published for reads until the next change, which
     /// copies it first if it is still shared: a copy shares the state's
@@ -165,6 +173,10 @@ struct Inner {
     /// A background task is resolving [`Stop::Unresolved`] or reloading after
     /// [`Stop::Fenced`].
     recovering: bool,
+    /// The commit whose outcome left the log [`Stop::Unresolved`], when its
+    /// prepared attempt is known: recovery resolves it from the head, which
+    /// takes one read once the store answers, before reopening the log.
+    unresolved_attempt: Option<UnresolvedAttempt>,
     /// The dataset this log holds, for what it reports; empty for the registry.
     dataset: Arc<str>,
     config: NativeCatalogConfig,
@@ -232,6 +244,9 @@ pub struct NativeCatalogConfig {
     /// The first wait between those retries, and between background reopen
     /// attempts; each later wait doubles, up to 64 times this.
     pub retry_delay: std::time::Duration,
+    /// How long a read of a log that is reading its state back waits for it
+    /// before it fails as the stopped log does ([`READ_BACK_WAIT`]).
+    pub read_back_wait: std::time::Duration,
     /// Commit each change to a dataset's log as its own record when it is
     /// staged, even inside a deferred scope, instead of at the scope's
     /// acknowledgement point. Then every staging call is one record, so a test
@@ -254,6 +269,7 @@ impl Default for NativeCatalogConfig {
             transaction_deadline: std::time::Duration::from_secs(60),
             publish_attempts: 8,
             retry_delay: std::time::Duration::from_millis(100),
+            read_back_wait: READ_BACK_WAIT,
             commit_each_change: false,
         }
     }
@@ -284,6 +300,12 @@ fn validate_uuid(name: &str, value: &str) -> CatalogResult<()> {
         .map_err(|_| invalid(format!("{name} is not a valid UUID: {value}")))?;
     Ok(())
 }
+
+/// How long a caller that needs what committed waits for a dataset to read its
+/// state back after a commit whose outcome is unknown: a read, or a write
+/// learning whether its own commit landed. The background read-back retries
+/// until it succeeds; a caller that waits longer gets the stopped log's error.
+pub(crate) const READ_BACK_WAIT: std::time::Duration = std::time::Duration::from_mins(1);
 
 /// Why a log accepts no change.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

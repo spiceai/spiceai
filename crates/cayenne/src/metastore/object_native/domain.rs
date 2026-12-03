@@ -33,7 +33,7 @@ use crate::{
 use arrow_schema::SchemaRef;
 use cayenne_metastore_actions::{Action, DatasetState, Kind, ObjRef, Record, proto};
 use object_store::{ObjectStore, ObjectStoreExt, path::Path};
-use object_store_occ::headlog::{Collector, Group, HeadLog, Opened, Poll, Reader, Writer};
+use object_store_occ::headlog::{Collector, Group, HeadLog, Opened, Outcome, Poll, Reader, Writer};
 use parking_lot::Mutex;
 use prost::Message;
 use std::sync::Arc;
@@ -434,16 +434,45 @@ impl Domain {
 
     /// The state for a read: as of the last change that returned, without
     /// waiting for one in progress ([`StateSlot::published`]). While nothing is
-    /// published it waits for the state, and fails as the stopped log does.
+    /// published it waits for the state ([`Self::take_serving`]).
     pub(super) async fn read(&self) -> CatalogResult<Arc<DatasetStateReader>> {
         if let Some(published) = self.inner.published() {
             return Ok(published);
         }
         // A returned lease of a log that serves reads holds the state it published.
-        let inner = self.inner.take().await;
-        match inner.stop {
-            None | Some(Stop::Replica) => Ok(Arc::clone(&inner.reader)),
-            Some(stop) => Err(inner.stopped(stop)),
+        Ok(Arc::clone(&self.take_serving().await?.reader))
+    }
+
+    /// The state, once the log serves reads. A log stopped by a commit whose
+    /// outcome is unknown, or by another instance's takeover, serves none while
+    /// its background recovery reads its state back: the state from before the
+    /// stop may lack a commit that landed, and a write planned from it, such as
+    /// a refresh resuming from the rows it reads, would apply that commit's
+    /// changes twice. The read waits for the recovery instead, for up to
+    /// [`super::NativeCatalogConfig::read_back_wait`], and then fails as the
+    /// stopped log does. The wait sends nothing to the store; only the recovery
+    /// does.
+    async fn take_serving(&self) -> CatalogResult<StateLease<'_>> {
+        let started = tokio::time::Instant::now();
+        loop {
+            // Registered before the state is taken, so a recovery that returns
+            // the lease after this check still wakes the wait below.
+            let serving = self.inner.serving.notified();
+            tokio::pin!(serving);
+            serving.as_mut().enable();
+            let inner = self.inner.take().await;
+            match inner.stop {
+                None | Some(Stop::Replica) => return Ok(inner),
+                Some(Stop::Unresolved | Stop::Fenced)
+                    if started.elapsed() < inner.config.read_back_wait =>
+                {
+                    let deadline = started + inner.config.read_back_wait;
+                    drop(inner);
+                    // Past the deadline the next pass fails as the stopped log does.
+                    let _past_deadline = tokio::time::timeout_at(deadline, serving).await;
+                }
+                Some(stop) => return Err(inner.stopped(stop)),
+            }
         }
     }
 
@@ -457,15 +486,10 @@ impl Domain {
         Ok(Arc::clone(&self.take_followed().await?.reader))
     }
 
-    /// The state, after following the writer's commits on a replica. Fails as
-    /// the stopped log does.
+    /// The state, after following the writer's commits on a replica. Waits for
+    /// a stopped log as [`Self::take_serving`] does.
     async fn take_followed(&self) -> CatalogResult<StateLease<'_>> {
-        let mut inner = self.inner.take().await;
-        if let Some(stop) = inner.stop
-            && stop != Stop::Replica
-        {
-            return Err(inner.stopped(stop));
-        }
+        let mut inner = self.take_serving().await?;
         inner.follow().await?;
         Ok(inner)
     }
@@ -549,6 +573,8 @@ impl Domain {
                 inner: Mutex::new(Some(inner)),
                 published: arc_swap::ArcSwapOption::empty(),
                 replica: std::sync::atomic::AtomicBool::new(false),
+                serving: Notify::new(),
+                reading_back: std::sync::atomic::AtomicBool::new(false),
                 #[cfg(test)]
                 before_load: Mutex::new(None),
                 #[cfg(test)]
@@ -1286,6 +1312,13 @@ impl Inner {
     pub(super) async fn recover(&mut self) -> CatalogResult<()> {
         match self.stop {
             Some(Stop::Unresolved) => {
+                if self.resolve_unresolved_attempt().await? {
+                    tracing::info!(
+                        "{} read its state back after an unconfirmed change and accepts changes again.",
+                        subject(&self.dataset)
+                    );
+                    return Ok(());
+                }
                 let held = self.writer()?.state().head.lease;
                 let reopened = Self::open(
                     Arc::clone(&self.reader.store),
@@ -1322,6 +1355,36 @@ impl Inner {
             }
             Some(Stop::Fenced) => self.reload_committed().await,
             _ => Ok(()),
+        }
+    }
+    /// Learn from the head whether the commit whose outcome stopped the log
+    /// landed: one read of the head once the store answers. `Ok(true)` when it
+    /// was accepted: its record is already applied, so the log accepts changes
+    /// again with nothing read back. `Ok(false)` otherwise, and the log is
+    /// reopened from what committed: no attempt is known, it was rejected or
+    /// fenced (another instance moved the head), the head no longer holds the
+    /// evidence to tell (past the horizon an attempt is never retried), or the
+    /// head has not moved. The attempt is never sent again here: its caller was
+    /// told the outcome is unknown and may have dropped what it wrote, so the
+    /// reopen takes the log over at a new generation, after which a copy of the
+    /// attempt still in flight can no longer land. `Err`, keeping the attempt,
+    /// while the head cannot be read.
+    async fn resolve_unresolved_attempt(&mut self) -> CatalogResult<bool> {
+        let Some(unresolved) = self.unresolved_attempt.take() else {
+            return Ok(false);
+        };
+        match self.writer_mut()?.observe(&unresolved.attempt).await {
+            Ok(Some(Outcome::Accepted { commit })) => {
+                self.accepted(commit, unresolved.record).await;
+                Ok(true)
+            }
+            Ok(None | Some(Outcome::Rejected | Outcome::Fenced { .. } | Outcome::Unresolved)) => {
+                Ok(false)
+            }
+            Err(error) => {
+                self.unresolved_attempt = Some(unresolved);
+                Err(invalid(error))
+            }
         }
     }
     /// Apply the recorded outcome of every transaction across datasets the
@@ -1505,6 +1568,7 @@ impl Inner {
                 data_writes: crate::catalog::DataWriteGate::closed(),
                 stop,
                 recovering: false,
+                unresolved_attempt: None,
                 dataset,
                 config,
                 floor_state,
