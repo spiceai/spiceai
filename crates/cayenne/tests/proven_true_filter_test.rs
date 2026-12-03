@@ -36,8 +36,8 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use arrow::array::{
-    ArrayRef, DictionaryArray, Int32Array, Int64Array, RecordBatch, StringArray, StringViewArray,
-    TimestampMicrosecondArray, TimestampNanosecondArray,
+    ArrayRef, BinaryArray, DictionaryArray, Int32Array, Int64Array, RecordBatch, StringArray,
+    StringViewArray, TimestampMicrosecondArray, TimestampNanosecondArray,
 };
 use arrow::datatypes::{DataType, Field, Int32Type, Schema, SchemaRef, TimeUnit};
 use cayenne::CayenneTableProvider;
@@ -60,6 +60,12 @@ const T0: i64 = 1_717_200_000;
 const NULL_FILE: i64 = 3;
 /// The file with deleted rows: every row whose `id` is a multiple of 3.
 const DELETE_FILE: i64 = 1;
+/// Bytes of incompressible `pad` per row. They take the table past the size
+/// below which Cayenne keeps each file in one split, so that a session with
+/// several partitions splits the files by byte range.
+const PAD_BYTES: usize = 160;
+/// Every column but `pad`, which the queries leave out.
+const COLUMNS: &str = "id, ts, ts_ns, k, n, s, sv, sd, sev";
 
 fn schema() -> SchemaRef {
     Arc::new(Schema::new(vec![
@@ -84,7 +90,23 @@ fn schema() -> SchemaRef {
             false,
         ),
         Field::new("sev", DataType::Utf8, false),
+        Field::new("pad", DataType::Binary, false),
     ]))
+}
+
+/// [`PAD_BYTES`] pseudo-random bytes for row `id` (`SplitMix64`).
+fn pad(id: i64) -> Vec<u8> {
+    let mut state = id.cast_unsigned();
+    let mut bytes = Vec::with_capacity(PAD_BYTES);
+    while bytes.len() < PAD_BYTES {
+        state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        bytes.extend_from_slice(&(z ^ (z >> 31)).to_le_bytes());
+    }
+    bytes.truncate(PAD_BYTES);
+    bytes
 }
 
 /// The rows of file `k`.
@@ -127,7 +149,11 @@ fn file_batch(k: i64) -> RecordBatch {
                 .collect::<DictionaryArray<Int32Type>>(),
         ),
         Arc::new(StringArray::from_iter_values(
-            rows.map(|row| if row % 13 == 0 { "ERROR" } else { "INFO" }),
+            rows.clone()
+                .map(|row| if row % 13 == 0 { "ERROR" } else { "INFO" }),
+        )),
+        Arc::new(BinaryArray::from_iter_values(
+            rows.map(|row| pad(k * ROWS + row)),
         )),
     ];
     RecordBatch::try_new(schema(), columns).expect("file batch")
@@ -371,7 +397,7 @@ async fn conjuncts_proven_true_by_file_statistics_keep_answers_exact() {
 
     // The table is the four files written, and the byte-split session reads
     // parts of a file in separate splits.
-    let (_, _, plan) = run(&byte_splits, "SELECT * FROM t").await;
+    let (_, _, plan) = run(&byte_splits, &format!("SELECT {COLUMNS} FROM t")).await;
     let rendered_plan = displayable(plan.as_ref()).indent(true).to_string();
     assert!(
         rendered_plan.contains("files_scanned=4"),
@@ -390,21 +416,21 @@ async fn conjuncts_proven_true_by_file_statistics_keep_answers_exact() {
             &query(
                 &oracle.table,
                 "t",
-                &format!("SELECT * FROM t WHERE {}", case.predicate),
+                &format!("SELECT {COLUMNS} FROM t WHERE {}", case.predicate),
             )
             .await,
         );
         let expected_count = expected.len();
         for (label, ctx) in [("one split", &one_split), ("byte splits", &byte_splits)] {
             for sql in [
-                format!("SELECT * FROM t WHERE {}", case.predicate),
+                format!("SELECT {COLUMNS} FROM t WHERE {}", case.predicate),
                 format!("SELECT id, sev FROM t WHERE {}", case.predicate),
                 format!("SELECT count(*) FROM t WHERE {}", case.predicate),
             ] {
                 let (batches, proven, _) = run(ctx, &sql).await;
                 proven_total += proven;
                 let actual = rendered(&batches);
-                let wanted = if sql.starts_with("SELECT * ") {
+                let wanted = if sql.starts_with(&format!("SELECT {COLUMNS} ")) {
                     expected.clone()
                 } else if sql.starts_with("SELECT id, sev") {
                     rendered(&query(&oracle.table, "t", &sql).await)
