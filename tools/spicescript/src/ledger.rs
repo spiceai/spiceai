@@ -1125,7 +1125,7 @@ mod tests {
             log_failure(
                 rebuild_key,
                 &format!(
-                    "1 log problem in <path>:\n/rebuilt/ matched: {}",
+                    "1 log problem in <path>:\n/rebuilt/ matched:\n  {}",
                     lines.join("\n  ")
                 ),
             )

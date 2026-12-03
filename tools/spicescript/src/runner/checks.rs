@@ -202,11 +202,8 @@ pub(super) fn check_log(path: &std::path::Path, step: &LogStep) -> Result<String
             .copied()
             .filter(|l| pattern.is_match(l))
             .collect();
-        if let Some((first, rest)) = matched.split_first() {
-            problems.push(with_listed(
-                format!("/{pattern}/ matched: {}", one_line(first, 300)),
-                rest,
-            ));
+        if !matched.is_empty() {
+            problems.push(with_listed(format!("/{pattern}/ matched:"), &matched));
         }
     }
     for (pattern, count) in &step.count {
@@ -487,13 +484,20 @@ mod tests {
     /// rebuild and its reloads, copied from a `spiced.log`.
     #[test]
     fn a_failed_log_check_lists_what_it_matched_under_one_problem_each() {
-        let log = concat!(
-            "2026-12-03T13:24:24.724892Z  WARN data_components::postgres_replication::shared: Dataset 'orders' will have its acceleration rebuilt from the source before changes are applied, which re-reads the whole table\n",
-            "2026-12-03T13:24:24.769135Z  WARN data_components::postgres_replication::shared: Dataset 's2' will have its acceleration rebuilt from the source before changes are applied, which re-reads the whole table\n",
-            "2026-12-03T13:24:24.798504Z  INFO runtime_table::accelerated::refresh_task: Loaded 200 rows (3.12 kiB) for dataset s2 in 29ms.\n",
-            "2026-12-03T13:24:24.810674Z  WARN data_components::postgres_replication::shared: Dataset 's1' will have its acceleration rebuilt from the source before changes are applied, which re-reads the whole table\n",
-            "2026-12-03T13:24:24.836792Z  INFO runtime_table::accelerated::refresh_task: Loaded 200 rows (3.12 kiB) for dataset s1 in 26ms.\n",
+        // The first rebuild line names its dataset past the first 300
+        // characters: every matched line is listed whole, the first included.
+        let long_first = format!(
+            "2026-12-03T13:24:24.700000Z  WARN data_components::postgres_replication::shared: {} Dataset 'late' will have its acceleration rebuilt from the source\n",
+            "x".repeat(320)
         );
+        let log = long_first
+            + concat!(
+                "2026-12-03T13:24:24.724892Z  WARN data_components::postgres_replication::shared: Dataset 'orders' will have its acceleration rebuilt from the source before changes are applied, which re-reads the whole table\n",
+                "2026-12-03T13:24:24.769135Z  WARN data_components::postgres_replication::shared: Dataset 's2' will have its acceleration rebuilt from the source before changes are applied, which re-reads the whole table\n",
+                "2026-12-03T13:24:24.798504Z  INFO runtime_table::accelerated::refresh_task: Loaded 200 rows (3.12 kiB) for dataset s2 in 29ms.\n",
+                "2026-12-03T13:24:24.810674Z  WARN data_components::postgres_replication::shared: Dataset 's1' will have its acceleration rebuilt from the source before changes are applied, which re-reads the whole table\n",
+                "2026-12-03T13:24:24.836792Z  INFO runtime_table::accelerated::refresh_task: Loaded 200 rows (3.12 kiB) for dataset s1 in 26ms.\n",
+            );
         let path = std::env::temp_dir().join(format!(
             "spicescript-check-log-{}-{}.log",
             std::process::id(),
@@ -532,7 +536,7 @@ mod tests {
         std::fs::remove_file(&path).expect("remove the log");
         assert!(rebuild.starts_with("1 log problem in "), "{rebuild}");
         assert!(reload.starts_with("1 log problem in "), "{reload}");
-        for dataset in ["'orders'", "'s2'", "'s1'"] {
+        for dataset in ["'late'", "'orders'", "'s2'", "'s1'"] {
             assert!(
                 rebuild.contains(&format!("Dataset {dataset} will have")),
                 "{rebuild}"
