@@ -166,7 +166,14 @@ pub(crate) fn remove_own_docker(me: i32) {
 }
 
 fn remove_docker_where(owned: impl Fn(i32) -> bool, whose: &str) {
-    for (kind, remove) in [("container", ["rm", "-f"]), ("network", ["network", "rm"])] {
+    // `-v` also removes the container's anonymous volumes (a database's data
+    // directory, an object store's buckets), which `docker rm` otherwise
+    // leaves behind, unattached, for every reaped run.
+    let removals: [(&str, &[&str]); 2] = [
+        ("container", &["rm", "-f", "-v"]),
+        ("network", &["network", "rm"]),
+    ];
+    for (kind, remove) in removals {
         let ids: Vec<String> = docker_owners(kind)
             .into_iter()
             .filter(|(_, pid)| owned(*pid))
