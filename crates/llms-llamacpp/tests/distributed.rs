@@ -37,6 +37,8 @@ use serde_json::json;
 use crate::batching::{self, PROMPTS as TOGETHER_PROMPTS, SERVED_WITHIN};
 use crate::{FILE, MODEL, REVISION, request};
 
+mod all_reduce;
+
 /// Set in rank 1's environment: there `rank_one` lends the GPU instead of returning.
 const RANK_ONE: &str = "SPICE_LLAMACPP_TEST_RANK_ONE";
 
