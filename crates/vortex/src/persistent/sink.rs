@@ -56,16 +56,22 @@ use uuid::Uuid;
 use vortex::array::stream::ArrayStreamAdapter;
 use vortex::arrow::ArrowSessionExt;
 use vortex::dtype::DType;
+use vortex::expr::stats::Stat;
+use vortex::file::VortexWriteOptions;
 use vortex::file::WriteOptionsSessionExt;
 use vortex::file::WriteSummary;
 use vortex::io::VortexWrite;
 use vortex::io::object_store::ObjectStoreWrite;
+use vortex::layout::LayoutStrategy;
 use vortex::session::VortexSession;
 use vortex_utils::aliases::hash_set::HashSet;
 
 use crate::persistent::cache::CachedVortexMetadata;
 use crate::persistent::cache::cache_footer;
 use crate::persistent::cache::synthetic_object_meta;
+use crate::persistent::upload::FileObjectWrite;
+use crate::persistent::upload::FileUpload;
+use crate::persistent::upload::SinglePutWhenSmallWrite;
 
 /// How [`VortexSink`] fans a single input stream into N concurrent file writers.
 ///
@@ -427,10 +433,39 @@ struct ActiveFileWriter {
     task: JoinHandle<DFResult<WriteSummary>>,
 }
 
+/// What each Vortex file of a write is written with.
+#[derive(Clone)]
+pub(super) struct FileWriterConfig {
+    /// Converts batches to Vortex arrays and drives the writer.
+    pub(super) session: VortexSession,
+    /// Replaces the writer's default layout strategy when set.
+    pub(super) strategy: Option<Arc<dyn LayoutStrategy>>,
+    /// How each file reaches the object store.
+    pub(super) upload: FileUpload,
+}
+
+impl FileWriterConfig {
+    /// The options every file is written with.
+    ///
+    /// Each column records its default file statistics plus `Sum`, which Vortex leaves out by
+    /// default and Cayenne answers whole-table `SUM` and `AVG` from. A chunk whose sum overflows
+    /// leaves the file sum absent rather than wrong.
+    fn write_options(&self) -> VortexWriteOptions {
+        let options = self
+            .session
+            .write_options()
+            .with_additional_file_statistics(Stat::Sum.aggregate_fn().into_iter().collect());
+        match &self.strategy {
+            Some(strategy) => options.with_strategy(Arc::clone(strategy)),
+            None => options,
+        }
+    }
+}
+
 pub struct VortexSink {
     config: FileSinkConfig,
     schema: SchemaRef,
-    session: VortexSession,
+    writer: FileWriterConfig,
     target_file_size: Option<u64>,
     shard_spec: ShardSpec,
     write_observer: Option<Arc<dyn VortexWriteObserver>>,
@@ -440,7 +475,7 @@ impl VortexSink {
     pub(super) fn new(
         config: FileSinkConfig,
         schema: SchemaRef,
-        session: VortexSession,
+        writer: FileWriterConfig,
         target_file_size: Option<u64>,
         shard_spec: ShardSpec,
         write_observer: Option<Arc<dyn VortexWriteObserver>>,
@@ -448,7 +483,7 @@ impl VortexSink {
         Self {
             config,
             schema,
-            session,
+            writer,
             target_file_size,
             shard_spec,
             write_observer,
@@ -500,15 +535,15 @@ impl FileSink for VortexSink {
         mut file_stream_rx: DemuxedStreamReceiver,
         object_store: Arc<dyn ObjectStore>,
     ) -> DFResult<u64> {
-        let dtype = writer_dtype(&self.session, &get_writer_schema(&self.config))?;
+        let dtype = writer_dtype(&self.writer.session, &get_writer_schema(&self.config))?;
         let mut write_tasks: JoinSet<DFResult<u64>> = JoinSet::new();
 
         while let Some((path, mut rx)) = file_stream_rx.recv().await {
-            let session = self.session.clone();
+            let writer_config = self.writer.clone();
             let object_store = Arc::clone(&object_store);
             let dtype = dtype.clone();
             write_tasks.spawn(async move {
-                let mut writer = Some(start_file_writer(&session, object_store, path, dtype));
+                let mut writer = Some(start_file_writer(&writer_config, object_store, path, dtype));
                 let mut rows: u64 = 0;
                 while let Some(batch) = rx.recv().await {
                     rows = rows
@@ -589,7 +624,7 @@ impl DataSink for VortexSink {
             .runtime_env()
             .object_store(&self.config.object_store_url)?;
         let writer_schema = get_writer_schema(&self.config);
-        let dtype = writer_dtype(&self.session, &writer_schema)?;
+        let dtype = writer_dtype(&self.writer.session, &writer_schema)?;
         let write_id = Uuid::now_v7().simple().to_string();
         let base_output_path = self.base_output_path()?;
         let partition_column_names = self
@@ -600,7 +635,7 @@ impl DataSink for VortexSink {
             .collect::<Vec<_>>();
 
         let summaries = write_record_batch_stream_to_files(
-            self.session.clone(),
+            self.writer.clone(),
             object_store,
             dtype,
             data,
@@ -637,7 +672,7 @@ impl DataSink for VortexSink {
             // listings carrying real store mtimes miss and read the footer as
             // before.
             if let Some(observer) = self.write_observer.as_ref() {
-                observer.file_written(&path, summary.size());
+                observer.file_written(&path, summary.size(), summary.footer());
             }
             cache_footer(
                 &file_metadata_cache,
@@ -665,7 +700,7 @@ impl DataSink for VortexSink {
 /// `{write_id}_{file_index:05}.{extension}` scheme for a single shard, or
 /// `{write_id}_p{shard:03}_{file_index:05}.{extension}` when sharded.
 async fn write_record_batch_stream_to_files(
-    session: VortexSession,
+    writer: FileWriterConfig,
     object_store: Arc<dyn ObjectStore>,
     dtype: DType,
     mut data: SendableRecordBatchStream,
@@ -725,7 +760,7 @@ async fn write_record_batch_stream_to_files(
         let (tx, rx) = futures::channel::mpsc::channel::<RecordBatch>(1);
         senders.push(tx);
         handles.push(tokio::spawn(run_shard_writer(
-            session.clone(),
+            writer.clone(),
             Arc::clone(&object_store),
             dtype.clone(),
             rx,
@@ -1237,7 +1272,7 @@ fn run_order(columns: &[ArrowArrayRef]) -> DFResult<UInt32Array> {
 /// returning; the caller aggregates across shards.
 #[expect(clippy::too_many_arguments)]
 async fn run_shard_writer(
-    session: VortexSession,
+    writer: FileWriterConfig,
     object_store: Arc<dyn ObjectStore>,
     dtype: DType,
     mut receiver: futures::channel::mpsc::Receiver<RecordBatch>,
@@ -1292,7 +1327,7 @@ async fn run_shard_writer(
                     );
                     started_paths.lock().await.insert(file_path.clone());
                     active_writer = Some(start_file_writer(
-                        &session,
+                        &writer,
                         Arc::clone(&object_store),
                         file_path,
                         dtype.clone(),
@@ -1409,34 +1444,41 @@ fn writer_dtype(session: &VortexSession, schema: &Schema) -> DFResult<DType> {
 }
 
 fn start_file_writer(
-    session: &VortexSession,
+    writer: &FileWriterConfig,
     object_store: Arc<dyn ObjectStore>,
     path: Path,
     dtype: DType,
 ) -> ActiveFileWriter {
     // Use a small bounded channel to enforce backpressure and avoid unbounded buffering.
     let (sender, receiver) = futures::channel::mpsc::channel::<RecordBatch>(1);
-    let session = session.clone();
+    let writer = writer.clone();
     let path_for_task = path.clone();
 
     let task = tokio::spawn(async move {
-        let mut object_writer = ObjectStoreWrite::new(object_store, &path_for_task)
-            .await
-            .map_err(|e| {
-                exec_datafusion_err!(
-                    "Failed to create ObjectStoreWrite for '{}': {e}",
-                    path_for_task
-                )
-            })?;
+        let mut object_writer = match writer.upload {
+            FileUpload::Multipart => FileObjectWrite::Multipart(
+                ObjectStoreWrite::new(object_store, &path_for_task)
+                    .await
+                    .map_err(|e| {
+                        exec_datafusion_err!(
+                            "Failed to create ObjectStoreWrite for '{}': {e}",
+                            path_for_task
+                        )
+                    })?,
+            ),
+            FileUpload::SinglePutWhenSmall => FileObjectWrite::SinglePutWhenSmall(
+                SinglePutWhenSmallWrite::new(object_store, path_for_task.clone()),
+            ),
+        };
 
-        let array_session = session.clone();
+        let array_session = writer.session.clone();
         let stream = receiver.map(move |rb| {
             let schema = rb.schema();
             array_session.arrow().from_arrow_record_batch(rb, &schema)
         });
         let stream_adapter = ArrayStreamAdapter::new(dtype, stream);
 
-        let summary = session
+        let summary = writer
             .write_options()
             .write(&mut object_writer, stream_adapter)
             .await
@@ -1670,6 +1712,161 @@ mod tests {
     use crate::persistent::sink::run_sort_supports;
     use crate::persistent::sink::sort_scratch_bytes_per_row;
     use crate::persistent::sink::write_record_batch_stream_to_files;
+    use crate::persistent::upload::FileUpload;
+    use crate::persistent::upload::recording_store::RecordingStore;
+
+    /// A file the sink writes records each numeric column's sum in its statistics, exactly,
+    /// and a string column, which has no sum, keeps its bounds.
+    ///
+    /// Vortex leaves `Sum` out of a file's statistics by default; Cayenne answers
+    /// whole-table `SUM` and `AVG` from it, so every write asks for it.
+    #[tokio::test]
+    async fn a_written_file_records_its_column_sums() -> anyhow::Result<()> {
+        use datafusion_physical_plan::{StatisticsArgs, StatisticsContext};
+
+        let ctx = TestSessionContext::new(true);
+        ctx.session
+            .sql(
+                "CREATE EXTERNAL TABLE sums (n BIGINT NOT NULL, s VARCHAR NOT NULL) \
+                 STORED AS vortex LOCATION '/sums/'",
+            )
+            .await?
+            .collect()
+            .await?;
+        ctx.session
+            .sql(
+                "INSERT INTO sums SELECT value AS n, CAST(value AS VARCHAR) AS s \
+                 FROM generate_series(1, 20000)",
+            )
+            .await?
+            .collect()
+            .await?;
+
+        let provider = ctx.session.table_provider("sums").await?;
+        let plan = provider.scan(&ctx.session.state(), None, &[], None).await?;
+        let stats = StatisticsContext::new().compute(&*plan, &StatisticsArgs::new())?;
+        assert_eq!(
+            stats.column_statistics[0].sum_value,
+            datafusion_common::stats::Precision::Exact(ScalarValue::Int64(Some(
+                20_000 * 20_001 / 2
+            ))),
+            "the file's statistics carry the column's exact sum"
+        );
+        assert!(
+            stats.column_statistics[1].max_value.get_value().is_some(),
+            "the string column keeps its bounds"
+        );
+        Ok(())
+    }
+
+    /// The rows `sql` returns, rendered, or the error it fails with.
+    async fn rendered_answer(ctx: &TestSessionContext, sql: &str) -> String {
+        match async { ctx.session.sql(sql).await?.collect().await }.await {
+            Ok(batches) => datafusion::arrow::util::pretty::pretty_format_batches(&batches)
+                .map_or_else(|e| format!("FORMAT ERROR {e}"), |t| t.to_string()),
+            Err(e) => format!("ERROR {e}"),
+        }
+    }
+
+    /// The sum a scan of the vortex table `table` reports for its first column.
+    async fn reported_sum(
+        ctx: &TestSessionContext,
+        table: &str,
+    ) -> anyhow::Result<datafusion_common::stats::Precision<ScalarValue>> {
+        use datafusion_physical_plan::{StatisticsArgs, StatisticsContext};
+
+        let provider = ctx.session.table_provider(table).await?;
+        let plan = provider.scan(&ctx.session.state(), None, &[], None).await?;
+        let stats = StatisticsContext::new().compute(&*plan, &StatisticsArgs::new())?;
+        Ok(stats.column_statistics[0].sum_value.clone())
+    }
+
+    /// A column sum that overflows `BIGINT` is never reported as exact: not for a file whose
+    /// own rows overflow it (`own`), nor for two files whose sums fit alone and overflow
+    /// together (`pair`), right after the write or once the footers are read back from
+    /// storage. Two files whose sums fit together (`fits`) do report their exact sum, so the
+    /// `pair` check is not passing on sums that are never combined. `DataFusion` answers
+    /// `SUM` from an exact sum, so `SUM` and `AVG` over each table have to answer as they do
+    /// over the same rows in memory.
+    #[tokio::test]
+    async fn an_overflowing_column_sum_is_never_reported_exact() -> anyhow::Result<()> {
+        use datafusion_common::stats::Precision;
+        use object_store::{ObjectStore as _, ObjectStoreExt as _};
+
+        const COLUMNS: &str = "(n BIGINT NOT NULL)";
+        // One statement per file.
+        let tables: [(&str, &[&str]); 3] = [
+            ("own", &["(9223372036854775807), (1)"]),
+            ("pair", &["(9223372036854775000)", "(1000)"]),
+            ("fits", &["(5)", "(7)"]),
+        ];
+        let create = |session: &TestSessionContext, table: &str| {
+            let sql = format!(
+                "CREATE EXTERNAL TABLE {table} {COLUMNS} STORED AS vortex LOCATION '/{table}/'"
+            );
+            let session = session.session.clone();
+            async move { session.sql(&sql).await?.collect().await }
+        };
+        let ctx = TestSessionContext::new(true);
+        for (table, files) in tables {
+            create(&ctx, table).await?;
+            ctx.session
+                .sql(&format!("CREATE TABLE m_{table} {COLUMNS}"))
+                .await?
+                .collect()
+                .await?;
+            for values in files {
+                for target in [table.to_string(), format!("m_{table}")] {
+                    ctx.session
+                        .sql(&format!("INSERT INTO {target} VALUES {values}"))
+                        .await?
+                        .collect()
+                        .await?;
+                }
+            }
+        }
+
+        // The same files, read back from storage in a session that has not cached them.
+        let reopened = TestSessionContext::new(true);
+        let mut listing = ctx.store.list(None);
+        while let Some(meta) = futures::StreamExt::next(&mut listing).await {
+            let meta = meta?;
+            let bytes = ctx.store.get(&meta.location).await?.bytes().await?;
+            reopened.store.put(&meta.location, bytes.into()).await?;
+        }
+        for (table, _) in tables {
+            create(&reopened, table).await?;
+        }
+
+        for (table, _) in tables {
+            for (stage, session) in [("after the write", &ctx), ("read back", &reopened)] {
+                let sum = reported_sum(session, table).await?;
+                if table == "fits" {
+                    assert_eq!(
+                        sum,
+                        Precision::Exact(ScalarValue::Int64(Some(12))),
+                        "{stage}: {table}"
+                    );
+                } else {
+                    assert!(
+                        !matches!(sum, Precision::Exact(_)),
+                        "{stage}: {table}: an overflowing sum is reported as {sum:?}"
+                    );
+                }
+            }
+            for aggregate in ["SUM(n)", "AVG(n)"] {
+                let oracle =
+                    rendered_answer(&ctx, &format!("SELECT {aggregate} AS x FROM m_{table}")).await;
+                for (stage, session) in [("after the write", &ctx), ("read back", &reopened)] {
+                    let observed =
+                        rendered_answer(session, &format!("SELECT {aggregate} AS x FROM {table}"))
+                            .await;
+                    assert_eq!(observed, oracle, "{stage}: {table}: {aggregate}");
+                }
+            }
+        }
+        Ok(())
+    }
 
     fn split_path(
         base_path: &object_store::path::Path,
@@ -3077,12 +3274,37 @@ mod tests {
         shard_spec: ShardSpec,
         memory_pool: &Arc<dyn MemoryPool>,
     ) -> datafusion_common::Result<Vec<(Path, WriteSummary)>> {
+        run_sharded_write_uploading(
+            store,
+            schema,
+            data,
+            target_file_size,
+            shard_spec,
+            memory_pool,
+            FileUpload::Multipart,
+        )
+        .await
+    }
+
+    async fn run_sharded_write_uploading(
+        store: Arc<dyn object_store::ObjectStore>,
+        schema: SchemaRef,
+        data: SendableRecordBatchStream,
+        target_file_size: Option<u64>,
+        shard_spec: ShardSpec,
+        memory_pool: &Arc<dyn MemoryPool>,
+        upload: FileUpload,
+    ) -> datafusion_common::Result<Vec<(Path, WriteSummary)>> {
         let session = VortexSession::default();
         let dtype = super::writer_dtype(&session, &schema)?;
         let base = ListingTableUrl::parse("file:///table/")
             .expect("file:///table/ should parse as a listing url");
         write_record_batch_stream_to_files(
-            session,
+            super::FileWriterConfig {
+                session,
+                strategy: None,
+                upload,
+            },
             store,
             dtype,
             data,
@@ -4518,6 +4740,127 @@ mod tests {
         assert!(
             !msg.contains("receiver is gone"),
             "must not mask the root cause behind the demux send failure, got: {msg}"
+        );
+
+        Ok(())
+    }
+
+    /// With single-PUT uploads, each small file of a sharded write is one PUT
+    /// and no multipart request, and the files hold every row written.
+    #[tokio::test]
+    async fn test_single_put_upload_sends_each_small_file_as_one_put() -> anyhow::Result<()> {
+        use object_store::ObjectStore as _;
+        use object_store::ObjectStoreExt as _;
+
+        let schema = one_col_schema();
+        let store = Arc::new(RecordingStore::default());
+        let batches: Vec<RecordBatch> = (0i64..12)
+            .map(|i| one_col_batch(&schema, vec![i; 16]))
+            .collect();
+        let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+        let results = run_sharded_write_uploading(
+            Arc::clone(&store) as Arc<dyn object_store::ObjectStore>,
+            Arc::clone(&schema),
+            batches_to_stream(Arc::clone(&schema), batches),
+            None,
+            ShardSpec::RoundRobin(4),
+            &pool,
+            FileUpload::SinglePutWhenSmall,
+        )
+        .await?;
+
+        assert_eq!(results.len(), 4, "one file per shard");
+        for (path, _) in &results {
+            let requests = store.requests_for(path.as_ref());
+            assert!(
+                matches!(requests.as_slice(), [put] if put.starts_with("put ")),
+                "{path} is one PUT: {requests:?}"
+            );
+        }
+        assert_eq!(
+            store.requests().len(),
+            results.len(),
+            "no request but one PUT per file: {:?}",
+            store.requests()
+        );
+
+        // The files decode to every row written.
+        let ctx = TestSessionContext::default();
+        let stored = store
+            .inner
+            .list(Some(&"table".into()))
+            .try_collect::<Vec<_>>()
+            .await?;
+        assert_eq!(stored.len(), results.len());
+        for meta in stored {
+            let bytes = store.inner.get(&meta.location).await?.bytes().await?;
+            ctx.store.put(&meta.location, bytes.into()).await?;
+        }
+        let got = ctx
+            .session
+            .sql("SELECT count(*), sum(a) FROM '/table/'")
+            .await?
+            .collect()
+            .await?;
+        let value = |column: usize| {
+            got[0]
+                .column(column)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("Int64 aggregate")
+                .value(0)
+        };
+        assert_eq!((value(0), value(1)), (12 * 16, 16 * (0..12).sum::<i64>()));
+
+        Ok(())
+    }
+
+    /// A single-PUT file whose PUT fails fails the write, and the write leaves
+    /// no file of any shard behind. The store refuses only single PUTs, so the
+    /// write fails only if its files go out as single PUTs.
+    #[tokio::test]
+    async fn test_failed_single_put_fails_the_write_and_leaves_no_file() -> anyhow::Result<()> {
+        use object_store::ObjectStore as _;
+
+        let schema = one_col_schema();
+        let store = Arc::new(RecordingStore::refusing_puts_containing("_p002_"));
+        let batches: Vec<RecordBatch> = (0i64..12)
+            .map(|i| one_col_batch(&schema, vec![i; 16]))
+            .collect();
+        let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+
+        // `WriteSummary` is not `Debug`, so match rather than `expect_err`.
+        let err = match run_sharded_write_uploading(
+            Arc::clone(&store) as Arc<dyn object_store::ObjectStore>,
+            Arc::clone(&schema),
+            batches_to_stream(Arc::clone(&schema), batches),
+            None,
+            ShardSpec::RoundRobin(4),
+            &pool,
+            FileUpload::SinglePutWhenSmall,
+        )
+        .await
+        {
+            Ok(_) => panic!("a failing PUT must fail the whole write"),
+            Err(e) => e,
+        };
+        let msg = err.to_string();
+        assert!(
+            msg.contains("the put is refused"),
+            "expected the PUT's error, got: {msg}"
+        );
+        let remaining = store
+            .inner
+            .list(Some(&"table".into()))
+            .try_collect::<Vec<_>>()
+            .await?;
+        assert!(
+            remaining.is_empty(),
+            "a failed write leaves no file, found {:?}",
+            remaining
+                .iter()
+                .map(|meta| meta.location.to_string())
+                .collect::<Vec<_>>()
         );
 
         Ok(())

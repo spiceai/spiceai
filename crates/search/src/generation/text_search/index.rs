@@ -18,9 +18,19 @@ use std::cmp::min;
 use std::path::{Path, PathBuf};
 use std::slice;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::{any::Any, collections::HashSet, sync::Arc};
+use std::{
+    any::Any,
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
-use arrow::{array::RecordBatch, datatypes::DataType};
+use arrow::{
+    array::{ArrayRef, BooleanArray, RecordBatch},
+    compute::filter_record_batch,
+    datatypes::DataType,
+    error::ArrowError,
+    row::{RowConverter, SortField},
+};
 use arrow_schema::Field;
 use async_trait::async_trait;
 use datafusion::datasource::{DefaultTableSource, TableProvider};
@@ -202,6 +212,66 @@ fn rollback_writer(writer: &mut tantivy::IndexWriter) -> Result<(), TantivyError
     Ok(())
 }
 
+/// `batches` with only the last row for each primary key, in order: the row an upsert or a
+/// CDC change keeps, and the rule the index already follows across writes. A tantivy delete
+/// removes only the documents added before it, so two rows for one key in one write would
+/// both stay searchable. Batches without every key column are returned unchanged.
+fn last_row_per_key(
+    batches: &[RecordBatch],
+    primary_key: &[String],
+) -> Result<Vec<RecordBatch>, ArrowError> {
+    let total: usize = batches.iter().map(RecordBatch::num_rows).sum();
+    let Some(first) = batches.first() else {
+        return Ok(Vec::new());
+    };
+    let key_columns = |batch: &RecordBatch| {
+        primary_key
+            .iter()
+            .map(|name| batch.column_by_name(name).map(Arc::clone))
+            .collect::<Option<Vec<ArrayRef>>>()
+    };
+    let Some(first_keys) = key_columns(first) else {
+        return Ok(batches.to_vec());
+    };
+    if total < 2 || primary_key.is_empty() {
+        return Ok(batches.to_vec());
+    }
+    let converter = RowConverter::new(
+        first_keys
+            .iter()
+            .map(|column| SortField::new(column.data_type().clone()))
+            .collect(),
+    )?;
+    let mut rows = converter.empty_rows(total, 0);
+    for batch in batches {
+        let Some(keys) = key_columns(batch) else {
+            return Ok(batches.to_vec());
+        };
+        converter.append(&mut rows, &keys)?;
+    }
+
+    let mut keep = vec![true; total];
+    let mut last_occurrence = HashMap::with_capacity(total);
+    for row in 0..total {
+        if let Some(earlier) = last_occurrence.insert(rows.row(row), row) {
+            keep[earlier] = false;
+        }
+    }
+    if keep.iter().all(|&kept| kept) {
+        return Ok(batches.to_vec());
+    }
+
+    let mut offset = 0;
+    batches
+        .iter()
+        .map(|batch| {
+            let mask = BooleanArray::from(keep[offset..offset + batch.num_rows()].to_vec());
+            offset += batch.num_rows();
+            filter_record_batch(batch, &mask)
+        })
+        .collect()
+}
+
 #[derive(Clone)]
 pub struct FullTextDatabaseIndex {
     pub search_fields: Vec<String>,
@@ -225,9 +295,9 @@ pub struct FullTextDatabaseIndex {
     /// A single [`tantivy::IndexWriter`] stages every pending operation together,
     /// so a commit cannot be scoped to one caller's documents: committing inside a
     /// deferred window would publish a partially-written refresh, and rolling the
-    /// window back would discard the stream's documents staged alongside it. Deferral is
-    /// therefore disabled outright for a stream-attached index — correctness over the
-    /// one-commit-per-refresh optimization.
+    /// window back would discard the stream's documents staged alongside it. A
+    /// stream-attached index therefore defers only the windows its stream cannot write
+    /// during (see `on_write_start`).
     stream_attached: Arc<AtomicBool>,
 }
 
@@ -276,6 +346,12 @@ impl Index for FullTextDatabaseIndex {
             .map_err(|e| DataFusionError::External(Box::new(e)))
     }
 
+    async fn truncate(&self) -> Result<(), DataFusionError> {
+        self.delete_all()
+            .await
+            .map_err(|e| DataFusionError::External(Box::new(e)))
+    }
+
     fn write_start_failure_is_fatal(&self) -> bool {
         // `on_write_start` rolls the writer back to discard operations an earlier abandoned
         // window left staged. If that rollback fails those stale operations are still in the
@@ -301,21 +377,20 @@ impl Index for FullTextDatabaseIndex {
     }
 
     async fn on_write_start(&self, window: WriteWindow) -> Result<(), DataFusionError> {
-        // A stream-attached index never defers: its change/append stream calls
-        // `compute_index` outside this lifecycle, and the shared writer cannot commit one
-        // caller's documents without also publishing (or, on rollback, discarding) the other's.
+        // A stream-attached index never defers an `Append` window: its change/append stream
+        // calls `compute_index` outside this lifecycle, and the shared writer cannot commit
+        // one caller's documents without also publishing (or, on rollback, discarding) the
+        // other's.
         //
-        // That also rules out the `ReplaceAll` clear below, whose atomicity depends on the
-        // deferred window: an immediately-committed clear would publish an empty index for the
-        // length of the refresh, and would discard stream documents staged alongside it.
-        // A stream-attached index is told about deletions explicitly by its stream, so it does
-        // not depend on the replace-window clear to drop rows the source removed.
-        //
-        // A `Rebuild` window is the exception: it runs before any stream attaches, so nothing
-        // else stages into the writer while it is open. Deferring it is what keeps a replay
-        // that fails part-way from committing a partial index that `requires_rebuild` would
-        // then report as complete.
-        if self.stream_attached.load(Ordering::Acquire) && window != WriteWindow::Rebuild {
+        // `ReplaceAll` and `Rebuild` windows defer even for a stream-attached index, because
+        // its stream writes nothing while they are open: a `Rebuild` window runs before the
+        // stream attaches, and a `ReplaceAll` window (a rebuild after the source lost the
+        // history that explains the acceleration, or a partition reload) runs from the change
+        // ingress while it does not read the source. A `ReplaceAll` window must clear the
+        // index: the source dropped some of its rows without sending their deletes. A caller
+        // that opened a `ReplaceAll` window while the stream writes would publish or discard
+        // the stream's documents with the window.
+        if self.stream_attached.load(Ordering::Acquire) && window == WriteWindow::Append {
             return Ok(());
         }
 
@@ -576,6 +651,13 @@ impl FullTextDatabaseIndex {
     /// an additional column is used in the [`tantivy::Index`] for unique lookup (required since
     /// updates = deletion -> insertion).
     async fn update_index(&self, rb: &[RecordBatch]) -> Result<(), super::Error> {
+        let rb = last_row_per_key(rb, &self.primary_key)
+            .boxed()
+            .context(InvalidIndexingSnafu {
+                context: "Failed to resolve repeated primary keys for the full text search index"
+                    .to_string(),
+            })?;
+
         // Construct column for `INDEX_UNIQUE_FIELD_NAME` if needed.
         let rb = if needs_unique_field(&self.primary_key, &self.search_fields) {
             rb.iter()
@@ -585,7 +667,7 @@ impl FullTextDatabaseIndex {
                     context: "An error occured creating the a unique column for the full text search index".to_string(),
                 })?
         } else {
-            rb.to_vec()
+            rb
         };
 
         // Updates in tantivy are a deletion then insertion.
@@ -721,7 +803,27 @@ impl FullTextDatabaseIndex {
             return Ok(());
         }
 
-        // delete_term/commit and the reader reload are synchronous tantivy work
+        self.commit_delete(move |index_writer| {
+            for t in terms_to_delete {
+                index_writer.delete_term(t);
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    /// Deletes every document (a CDC truncate).
+    async fn delete_all(&self) -> Result<(), super::Error> {
+        self.commit_delete(|index_writer| index_writer.delete_all_documents().map(|_| ()))
+            .await
+    }
+
+    /// Stages `delete` on the writer and commits it, unless a sink write window is open.
+    async fn commit_delete(
+        &self,
+        delete: impl FnOnce(&mut tantivy::IndexWriter) -> Result<(), TantivyError> + Send + 'static,
+    ) -> Result<(), super::Error> {
+        // delete/commit and the reader reload are synchronous tantivy work
         // (commit fsyncs), so run them off the async runtime thread. The deferral
         // flag is read under the writer lock inside the task, exactly as
         // `update_index` does.
@@ -735,9 +837,7 @@ impl FullTextDatabaseIndex {
             // clear that `on_write_start` stages for a `WriteWindow::ReplaceAll`. Stage the
             // deletes and let the window's own `on_write_complete` commit publish them together.
             let defer_commit = defer_commit_flag.load(Ordering::Acquire);
-            for t in terms_to_delete {
-                index_writer.delete_term(t);
-            }
+            delete(&mut index_writer).context(FailedToInsertDataIntoIndexSnafu)?;
             if defer_commit {
                 // The reader is reloaded once in `on_write_complete`, after the commit.
                 return Ok(());
@@ -748,7 +848,7 @@ impl FullTextDatabaseIndex {
                 .context(FailedToInsertDataIntoIndexSnafu);
             if let Err(e) = &commit_result {
                 tracing::warn!("Rolling back index writer after failed delete commit: {e}");
-                if let Err(rb_err) = index_writer.rollback() {
+                if let Err(rb_err) = rollback_writer(&mut index_writer) {
                     tracing::error!("Failed to rollback index writer: {rb_err}");
                 }
             }
@@ -1135,6 +1235,61 @@ mod tests {
         .expect("Failed to create FullTextDatabaseIndex")
     }
 
+    /// One write that carries a key twice (two updates of one row in a source transaction)
+    /// leaves one document for the key, with its last text, as the table keeps.
+    #[tokio::test]
+    async fn a_key_written_twice_in_one_write_keeps_only_its_last_text() {
+        let index = new_test_index();
+        index
+            .compute_index(vec![
+                record_batch!(
+                    ("id", Int32, [1, 2]),
+                    ("content", Utf8, ["apple", "banana"])
+                )
+                .expect("Failed to create test batch"),
+            ])
+            .await
+            .expect("failed to compute_index");
+
+        index
+            .compute_index(vec![
+                record_batch!(
+                    ("id", Int32, [2, 1, 2]),
+                    ("content", Utf8, ["cherry", "plum", "damson"])
+                )
+                .expect("Failed to create test batch"),
+            ])
+            .await
+            .expect("failed to compute_index");
+
+        assert_eq!(search_ids(&index, "cherry").await, Vec::<i32>::new());
+        assert_eq!(search_ids(&index, "damson").await, vec![2]);
+        assert_eq!(search_ids(&index, "cherry damson banana").await, vec![2]);
+        assert_eq!(search_ids(&index, "plum").await, vec![1]);
+        assert_eq!(index.reader.searcher().num_docs(), 2);
+    }
+
+    /// A CDC truncate leaves nothing searchable.
+    #[tokio::test]
+    async fn a_truncate_removes_every_document() {
+        let index = new_test_index();
+        index
+            .compute_index(vec![
+                record_batch!(
+                    ("id", Int32, [1, 2]),
+                    ("content", Utf8, ["apple", "banana"])
+                )
+                .expect("Failed to create test batch"),
+            ])
+            .await
+            .expect("failed to compute_index");
+
+        index.truncate().await.expect("failed to truncate");
+
+        assert_eq!(search_ids(&index, "apple banana").await, Vec::<i32>::new());
+        assert_eq!(index.reader.searcher().num_docs(), 0);
+    }
+
     /// Regression test for #14618: an index holding no documents asks to be rebuilt from its
     /// accelerator, and stops asking once it holds them.
     #[tokio::test]
@@ -1188,9 +1343,9 @@ mod tests {
         );
     }
 
-    /// A stream-attached index commits every write as it arrives, except inside a rebuild
-    /// window: a startup replay that fails part-way must leave a file-backed index empty, so
-    /// the next startup still sees it needs a rebuild instead of trusting a partial one.
+    /// A stream-attached index does not commit the writes of a `Rebuild` window as they arrive:
+    /// a startup replay that fails part-way must leave a file-backed index empty, so the next
+    /// startup still sees it needs a rebuild instead of trusting a partial one.
     #[tokio::test]
     async fn a_failed_rebuild_of_a_stream_attached_index_commits_nothing() {
         let dir = tempfile::tempdir().expect("failed to create a temp dir");
@@ -2462,10 +2617,10 @@ mod tests {
     }
 
     /// A stream-attached index shares one tantivy writer with the sink write path, so it
-    /// must never defer: a window commit would publish a partial refresh, and a window
-    /// rollback would discard the stream's documents.
+    /// must not defer an `Append` window: a window commit would publish a partial refresh,
+    /// and a window rollback would discard the stream's documents.
     #[tokio::test]
-    async fn test_stream_attached_index_never_defers_commits() {
+    async fn test_stream_attached_index_does_not_defer_an_append_window() {
         let index = FullTextDatabaseIndex::try_new(
             create_test_table(),
             vec!["content".to_string()],
@@ -2518,14 +2673,82 @@ mod tests {
         );
     }
 
+    /// A rebuild after the source lost history replaces the table in a `ReplaceAll` window.
+    /// The source never sent the deletes for the rows it dropped, so a stream-attached index
+    /// must clear itself for that window too, and publish the clear with the repopulation.
+    #[tokio::test]
+    async fn a_stream_attached_index_drops_the_rows_a_replace_all_window_leaves_out() {
+        let index = FullTextDatabaseIndex::try_new(
+            create_test_table(),
+            vec!["content".to_string()],
+            Some(vec!["id".to_string()]),
+            None,
+            &["content".to_string()],
+            true,
+        )
+        .expect("Failed to create FullTextDatabaseIndex");
+        index
+            .compute_index(vec![
+                record_batch!(
+                    ("id", Int32, [1, 2, 3]),
+                    ("content", Utf8, ["apple", "condor", "cherry"])
+                )
+                .expect("Failed to create test batch"),
+            ])
+            .await
+            .expect("compute_index failed");
+
+        index
+            .on_write_start(WriteWindow::ReplaceAll)
+            .await
+            .expect("on_write_start failed");
+        index
+            .compute_index(vec![
+                record_batch!(
+                    ("id", Int32, [1, 3]),
+                    ("content", Utf8, ["apple", "cherry"])
+                )
+                .expect("Failed to create test batch"),
+            ])
+            .await
+            .expect("compute_index failed");
+        let search_index = index
+            .full_text_search_field_index("content")
+            .expect("Failed to create FullTextSearchFieldIndex");
+        let mid_window = search_and_format(&search_index, "condor").await;
+        assert!(
+            mid_window.contains("condor"),
+            "the clear is published with the repopulation, not before it, got:\n{mid_window}"
+        );
+
+        index
+            .on_write_complete()
+            .await
+            .expect("on_write_complete failed");
+
+        let search_index = index
+            .full_text_search_field_index("content")
+            .expect("Failed to create FullTextSearchFieldIndex");
+        let dropped = search_and_format(&search_index, "condor").await;
+        assert!(
+            !dropped.contains("condor"),
+            "a row the replace left out must leave the index, got:\n{dropped}"
+        );
+        let kept = search_and_format(&search_index, "cherry").await;
+        assert!(
+            kept.contains("cherry"),
+            "the replaced rows stay, got:\n{kept}"
+        );
+    }
+
     /// A warm full-text tier can be registered inside a
     /// [`CompoundSearchIndex`](crate::index::compound::CompoundSearchIndex) rather than
     /// directly, with writes routed to it via [`SearchIndex::write`]. Once that tier is built
-    /// stream-attached, it must stop deferring commits regardless of whether writes reach it
+    /// stream-attached, it must not defer an `Append` window, whether writes reach it
     /// directly or through the compound, or a failed write window discards the change
     /// stream's documents for good.
     #[tokio::test]
-    async fn test_stream_attached_compound_primary_never_defers_commits() {
+    async fn test_stream_attached_compound_primary_does_not_defer_an_append_window() {
         use crate::index::compound::{CompoundReadMode, CompoundSearchIndex};
 
         let new_tier = |stream_attached: bool| {
@@ -2694,6 +2917,128 @@ mod tests {
             file_backed_index(directory.path(), &["content"], &["id"])
                 .expect("dropping a search column must not reject the persisted index"),
         );
+    }
+
+    /// `text_search` / `/v1/search` query strings that use `AND NOT` must return the same
+    /// documents as the equivalent `-` form. Regression test for the documented query
+    /// syntax (`title:(spice OR runtime) AND NOT draft`) matching nothing.
+    #[tokio::test]
+    async fn and_not_matches_the_minus_form() {
+        let batch = record_batch!(
+            ("id", Int32, [1, 2, 3, 4, 5, 6]),
+            (
+                "title",
+                Utf8,
+                [
+                    "spice runtime",
+                    "spice draft",
+                    "runtime notes",
+                    "draft only",
+                    "other",
+                    "spice"
+                ]
+            ),
+            (
+                "comment",
+                Utf8,
+                [
+                    "dolphins play",
+                    "dolphins furiously",
+                    "pearls and dolphins",
+                    "pearls furiously",
+                    "only pearls",
+                    "furiously alone"
+                ]
+            )
+        )
+        .expect("Failed to create test batch");
+
+        let index = FullTextDatabaseIndex::try_new(
+            Arc::new(
+                MemTable::try_new(batch.schema(), vec![vec![batch.clone()]])
+                    .expect("Failed to create test table"),
+            ),
+            vec!["title".to_string(), "comment".to_string()],
+            Some(vec!["id".to_string()]),
+            None,
+            &["title".to_string(), "comment".to_string()],
+            false,
+        )
+        .expect("Failed to create FullTextDatabaseIndex");
+        index
+            .compute_index(vec![batch])
+            .await
+            .expect("failed to compute_index");
+
+        let and_not = search_ids_on(&index, "comment", "dolphins AND NOT furiously").await;
+        let minus = search_ids_on(&index, "comment", "dolphins -furiously").await;
+        let and_minus = search_ids_on(&index, "comment", "dolphins AND -furiously").await;
+        let not_word = search_ids_on(&index, "comment", "dolphins NOT furiously").await;
+        let paren = search_ids_on(&index, "comment", "dolphins AND (NOT furiously)").await;
+        assert_eq!(and_not, minus, "AND NOT must match the '-' form");
+        assert_eq!(and_not, and_minus, "AND NOT must match AND -");
+        assert_eq!(and_not, not_word, "AND NOT must match NOT without AND");
+        assert_eq!(and_not, paren, "AND NOT must match AND (NOT …)");
+        assert_eq!(and_not, vec![1, 3]);
+
+        let grouped_and_not = search_ids_on(
+            &index,
+            "comment",
+            "comment:(dolphins OR pearls) AND NOT furiously",
+        )
+        .await;
+        let grouped_minus =
+            search_ids_on(&index, "comment", "comment:(dolphins OR pearls) -furiously").await;
+        assert_eq!(
+            grouped_and_not, grouped_minus,
+            "field-grouped AND NOT must match the '-' form"
+        );
+        assert_eq!(grouped_and_not, vec![1, 3, 5]);
+
+        let doc_and_not =
+            search_ids_on(&index, "title", "title:(spice OR runtime) AND NOT draft").await;
+        let doc_minus = search_ids_on(&index, "title", "title:(spice OR runtime) -draft").await;
+        assert_eq!(
+            doc_and_not, doc_minus,
+            "the documented title:(a OR b) AND NOT c form must match the '-' form"
+        );
+        assert_eq!(doc_and_not, vec![1, 3, 6]);
+
+        assert_eq!(
+            search_ids_on(&index, "comment", "NOT furiously").await,
+            vec![1, 3, 5],
+            "a leading NOT matches every document except the term"
+        );
+    }
+
+    async fn search_ids_on(index: &FullTextDatabaseIndex, field: &str, query: &str) -> Vec<i32> {
+        index.reader.reload().expect("failed to reload the reader");
+        let search_index = index
+            .full_text_search_field_index(field)
+            .expect("Failed to create FullTextSearchFieldIndex");
+        let batches: Vec<RecordBatch> = search_index
+            .search(query.to_string(), vec![], 1000)
+            .expect("Failed to search")
+            .try_collect()
+            .await
+            .expect("Failed to collect search results");
+
+        let mut ids: Vec<i32> = batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column_by_name("id")
+                    .expect("results carry the id column")
+                    .as_any()
+                    .downcast_ref::<arrow::array::Int32Array>()
+                    .expect("id is Int32")
+                    .iter()
+                    .flatten()
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        ids.sort_unstable();
+        ids
     }
 
     // Regression test for #12274: an index created before the runtime changed the tokenizer it

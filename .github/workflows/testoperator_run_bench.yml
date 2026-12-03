@@ -131,6 +131,16 @@ jobs:
     # The Databricks service principal's federation policy trusts this environment's subject.
     # The environment also holds the BigQuery workload identity federation settings (`BIGQUERY_*` secrets).
     environment: ci
+    # Runs of one workload pinned to one spiced commit share a snapshot branch and
+    # its PR ("Upload benchmark snapshots to branch"), so they run one at a time: two
+    # at once could publish the PR's evidence out of order. The group names the
+    # same inputs as the branch key; an unpinned run is keyed by its own run id. So
+    # only duplicates share a group, and a pending duplicate GitHub replaces loses
+    # nothing. A PostgreSQL Spicepod's source version is part of the workload, so
+    # the versions of one Spicepod do not replace each other while they wait.
+    concurrency:
+      group: testoperator-bench-${{ github.event.inputs.spiced_commit || github.run_id }}-${{ github.event.inputs.query_set }}-sf${{ github.event.inputs.scale_factor }}-${{ github.event.inputs.spicepod_path }}-${{ github.event.inputs.layout }}-${{ github.event.inputs.scenario_query_file }}-${{ github.event.inputs.query_overrides }}-${{ contains(github.event.inputs.spicepod_path, 'postgres') && (github.event.inputs.postgres_version || '16') || '' }}
+      cancel-in-progress: false
     name: Run benchmark e2e tests
     runs-on: ${{ github.event.inputs.runner_type }}
     permissions:
@@ -585,10 +595,10 @@ jobs:
       - name: Start the Databricks cluster
         if: ${{ contains(github.event.inputs.spicepod_path, 'spark') }}
         env:
-          DATABRICKS_HOST: ${{ vars.NEW_DATABRICKS_HOST }}
+          DATABRICKS_HOST: ${{ vars.CI_DATABRICKS_HOST }}
           DATABRICKS_OIDC_CLIENT_ID: ${{ vars.DATABRICKS_OIDC_CLIENT_ID }}
           DATABRICKS_OIDC_AUDIENCE: ${{ vars.DATABRICKS_OIDC_AUDIENCE }}
-          DATABRICKS_CLUSTER_ID: ${{ vars.NEW_DATABRICKS_CLUSTER_ID }}
+          DATABRICKS_CLUSTER_ID: ${{ vars.CI_DATABRICKS_CLUSTER_ID }}
         run: |
           # The Clusters API takes cluster_id as a query/body parameter; a path segment such as
           # /clusters/<id>/start returns ENDPOINT_NOT_FOUND.
@@ -638,7 +648,7 @@ jobs:
         id: aws-databricks-delta
         uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
         with:
-          role-to-assume: ${{ secrets.NEW_AWS_DATABRICKS_DELTA_ROLE_ARN }}
+          role-to-assume: ${{ secrets.CI_NEW_AWS_DATABRICKS_DELTA_ROLE_ARN }}
           role-session-name: gha-databricks-delta-${{ github.run_id }}
           role-duration-seconds: 36000
           aws-region: us-east-1
@@ -699,10 +709,10 @@ jobs:
           S3_KEY: ${{ steps.rustfs.outputs.access-key-id }}
           S3_SECRET: ${{ steps.rustfs.outputs.secret-access-key }}
           S3_SESSION_TOKEN: ${{ steps.rustfs.outputs.session-token }}
-          DATABRICKS_HOST: ${{ vars.NEW_DATABRICKS_HOST }}
+          DATABRICKS_HOST: ${{ vars.CI_DATABRICKS_HOST }}
           DATABRICKS_OIDC_CLIENT_ID: ${{ vars.DATABRICKS_OIDC_CLIENT_ID }}
           DATABRICKS_OIDC_AUDIENCE: ${{ vars.DATABRICKS_OIDC_AUDIENCE }}
-          DATABRICKS_CLUSTER_ID: ${{ vars.NEW_DATABRICKS_CLUSTER_ID }}
+          DATABRICKS_CLUSTER_ID: ${{ vars.CI_DATABRICKS_CLUSTER_ID }}
           AWS_DATABRICKS_DELTA_ACCESS_KEY_ID: ${{ steps.aws-databricks-delta.outputs.aws-access-key-id }}
           AWS_DATABRICKS_DELTA_SECRET_ACCESS_KEY: ${{ steps.aws-databricks-delta.outputs.aws-secret-access-key }}
           AWS_DATABRICKS_DELTA_SESSION_TOKEN: ${{ steps.aws-databricks-delta.outputs.aws-session-token }}
@@ -736,8 +746,8 @@ jobs:
           SPICEAI_TEST_TPCDS_API_KEY: ${{ secrets.SPICE_SECRET_SPICEAI_TEST_TPCDS_BENCHMARK_KEY }}
           SPICEAI_CLICKBENCH_API_KEY: ${{ secrets.SPICE_SECRET_SPICEAI_CLICKBENCH_BENCHMARK_KEY }}
           SPICEAI_TPCH_API_KEY: ${{ secrets.SPICE_SECRET_SPICEAI_TPCH_BENCHMARK_KEY }}
-          SQL_WAREHOUSE_DATABRICKS_HOST: ${{ vars.SQL_WAREHOUSE_DATABRICKS_HOST }}
-          SQL_WAREHOUSE_DATABRICKS_SQL_WAREHOUSE_ID: ${{ vars.SQL_WAREHOUSE_DATABRICKS_SQL_WAREHOUSE_ID }}
+          SQL_WAREHOUSE_DATABRICKS_HOST: ${{ vars.CI_DATABRICKS_HOST }}
+          SQL_WAREHOUSE_DATABRICKS_SQL_WAREHOUSE_ID: ${{ vars.CI_DATABRICKS_SQL_WAREHOUSE_ID }}
           INSTA_UPDATE: ${{ steps.determine_update_snapshots.outputs.update_snapshots}}
           MSSQL_HOST: localhost
           MSSQL_USER: sa
@@ -753,6 +763,32 @@ jobs:
           SCYLLADB_PORT: ${{ contains(github.event.inputs.spicepod_path, 'scylladb') && '9042' || '' }}
           SCYLLADB_KEYSPACE: ${{ contains(github.event.inputs.spicepod_path, 'scylladb') && 'tpch_sf1' || '' }}
           CHBENCH_PG_HOST: 127.0.0.1
+
+      # The `-vnext` configs keep their `runtime.state` under
+      # `s3://benchmarks/cayenne-object-native-state/<run id>-<attempt>/` (testoperator resolves both) in the
+      # shared `benchmarks` bucket, so this drops exactly this run's objects, never those of a run
+      # still in flight. `mc` + the `spice-minio` alias come from the Install MinIO step above. A
+      # cleanup miss never fails the run. Runs on failure/cancel too so a crashed run leaves no
+      # orphans.
+      - name: Clean up Cayenne state S3 objects
+        if: always()
+        env:
+          SPICEPOD: ${{ steps.set_spicepod_path.outputs.SPICEPOD_PATH }}
+        run: |
+          # An empty id would widen the recursive delete to every run's objects.
+          : "${GITHUB_RUN_ID:?}" "${GITHUB_RUN_ATTEMPT:?}"
+          if ! grep -qF "location: s3://benchmarks/cayenne-object-native-state/\${env:GITHUB_RUN_ID}-\${env:GITHUB_RUN_ATTEMPT}/" "${SPICEPOD}" 2>/dev/null; then
+            echo "No S3 state in ${SPICEPOD:-<unset>}; nothing to clean."
+            exit 0
+          fi
+          if ! command -v mc >/dev/null 2>&1; then
+            echo "mc client not found; skipping state S3 cleanup."
+            exit 0
+          fi
+          target="spice-minio/benchmarks/cayenne-object-native-state/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}/"
+          summary=$(mc du "${target}" 2>/dev/null || true)
+          echo "Cleaning ${target} — ${summary:-empty}"
+          mc rm --recursive --force "${target}" >/dev/null 2>&1 || true
 
       - name: Install GH CLI
         if: steps.determine_update_snapshots.outputs.update_snapshots == 'always'
@@ -778,7 +814,17 @@ jobs:
             BRANCH_ID=${{ github.run_id }}
           fi
 
-          BASE_BRANCH="testoperator-snapshot-update/${BRANCH_ID}"
+          # One branch, and one PR, per workload: query set, scale, Spicepod and the
+          # options that change the queries. The PR's evidence names the same
+          # workload, so another workload's snapshots never make it stale, and two
+          # workloads never share an evidence label (.github/scripts/pr_evidence.mjs).
+          WORKLOAD="${WL_QUERY_SET} sf${WL_SCALE_FACTOR} ${WL_SPICEPOD}"
+          if [ -n "${WL_LAYOUT}" ]; then WORKLOAD="${WORKLOAD} layout=${WL_LAYOUT}"; fi
+          if [ -n "${WL_SCENARIO}" ]; then WORKLOAD="${WORKLOAD} queries=${WL_SCENARIO}"; fi
+          if [ -n "${WL_OVERRIDES}" ]; then WORKLOAD="${WORKLOAD} overrides=${WL_OVERRIDES}"; fi
+          if [ -n "${WL_POSTGRES_VERSION}" ]; then WORKLOAD="${WORKLOAD} postgres=${WL_POSTGRES_VERSION}"; fi
+          WORKLOAD_KEY="$(printf '%s' "${WORKLOAD}" | git hash-object --stdin | cut -c1-12)"
+          BASE_BRANCH="testoperator-snapshot-update/${BRANCH_ID}-${WORKLOAD_KEY}"
           BRANCH_NAME="${BASE_BRANCH}"
 
           git config --global user.name 'Spice Benchmark Snapshot Update Bot'
@@ -791,9 +837,9 @@ jobs:
             git commit -m "fix: Update ${{ github.event.inputs.query_set }} benchmark snapshots for ${{ github.event.inputs.spicepod_path }}"
             SNAPSHOT_COMMIT="$(git rev-parse HEAD)"
 
-            # Every run dispatched for one spiced commit pushes to the same
-            # branch, so the push can lose in two ways that say nothing about
-            # the benchmark:
+            # Every run of one workload dispatched for one spiced commit pushes
+            # to the same branch, so the push can lose in two ways that say
+            # nothing about the benchmark:
             # - another run pushed first ("fetch first", or any rejection after
             #   which the branch tip has moved): move this run's snapshot
             #   commit onto the new tip and push again;
@@ -861,6 +907,8 @@ jobs:
             PR_URL="$(gh pr list --head "${BRANCH_NAME}" --state open --json url --jq .[].url)"
             if [[ -n "${PR_URL}" ]]; then
               echo "PR already exists -> ${PR_URL}"
+              # Before the held runs are released below, so Attestation reads the new evidence.
+              bash .github/scripts/bot_pr_evidence.sh update "${PR_URL}" "testoperator run bench ${WORKLOAD}"
             else
               BODY=$(cat <<EOF
           Automated benchmark snapshot update from workflow run [#${{ github.run_id }}](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}).
@@ -872,6 +920,7 @@ jobs:
           )
               # Target the branch the run was dispatched on. enforce-pull-with-spice, a required
               # check, fails a PR without both a kind/ and an area/ label.
+              BODY="$(printf '%s\n\n%s' "${BODY}" "$(bash .github/scripts/bot_pr_evidence.sh section "testoperator run bench ${WORKLOAD}")")"
               gh pr create --title "fix: Update ${{ github.event.inputs.query_set }} benchmark snapshots for ${{ github.event.inputs.spicepod_path }}" --body "${BODY}" --base "${{ github.ref_name }}" --head ${BRANCH_NAME} --label kind/bug --label area/tests
               # Auto-merge only into trunk: on an unprotected feature branch
               # --auto merges immediately, before the branch owner can review
@@ -885,6 +934,13 @@ jobs:
           fi
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          WL_QUERY_SET: ${{ github.event.inputs.query_set }}
+          WL_SCALE_FACTOR: ${{ github.event.inputs.scale_factor }}
+          WL_SPICEPOD: ${{ github.event.inputs.spicepod_path }}
+          WL_LAYOUT: ${{ github.event.inputs.layout }}
+          WL_SCENARIO: ${{ github.event.inputs.scenario_query_file }}
+          WL_OVERRIDES: ${{ github.event.inputs.query_overrides }}
+          WL_POSTGRES_VERSION: ${{ contains(github.event.inputs.spicepod_path, 'postgres') && (github.event.inputs.postgres_version || '16') || '' }}
           # Never fall back to an interactive prompt; fail fast if auth is rejected.
           GIT_TERMINAL_PROMPT: '0'
           GCM_INTERACTIVE: 'never'

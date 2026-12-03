@@ -74,13 +74,14 @@ impl Default for Limits {
 }
 
 impl Limits {
-    /// A `reqwest` client with these timeouts and the [`http_retry`] policy.
+    /// A `reqwest` client with these timeouts, under the egress policy and the [`http_retry`]
+    /// policy of [`crate::provider::guarded_client_builder`].
     #[expect(
         clippy::expect_used,
-        reason = "timeouts and the retry policy add no failure: the build fails only where `reqwest::Client::new()` panics"
+        reason = "the egress policy, the retry policy and the timeouts add no failure: the build fails only where `reqwest::Client::new()` panics"
     )]
     pub(crate) fn http_client(&self) -> reqwest::Client {
-        http_retry::client_builder()
+        crate::provider::guarded_client_builder()
             .connect_timeout(self.connect_timeout)
             .read_timeout(self.read_timeout)
             .build()
@@ -161,7 +162,7 @@ fn asks_for_stream(request: &reqwest::Request) -> bool {
 
 /// `response` with its body read whole, up to `max_bytes` once decoded.
 async fn read_whole(response: Response, max_bytes: usize) -> Result<Response, OpenAIError> {
-    http_body_limit::buffer(response, Limit::CompressionRatioAndSize(max_bytes))
+    http_body_limit::buffer(response, Limit::Size(max_bytes))
         .await
         .map_err(|error| match error {
             http_body_limit::Error::Read { source } => OpenAIError::Reqwest(source),

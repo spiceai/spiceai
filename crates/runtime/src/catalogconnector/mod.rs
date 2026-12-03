@@ -88,7 +88,7 @@ fn error_with_causes(err: &dyn std::error::Error) -> String {
         }
         cause = current.source();
     }
-    message
+    redact::redact_message_credentials(&message)
 }
 
 #[derive(Debug, Snafu)]
@@ -104,7 +104,8 @@ pub enum Error {
     },
 
     #[snafu(display(
-        "Cannot setup the {connector_component} ({connector}) with an invalid configuration. {message}"
+        "Cannot setup the {connector_component} ({connector}) with an invalid configuration. {}",
+        redact::redact_message_credentials(message)
     ))]
     InvalidConfiguration {
         connector: String,
@@ -114,7 +115,8 @@ pub enum Error {
     },
 
     #[snafu(display(
-        "Cannot setup the {connector_component} ({connector}) with an invalid configuration. {message}"
+        "Cannot setup the {connector_component} ({connector}) with an invalid configuration. {}",
+        redact::redact_message_credentials(message)
     ))]
     InvalidConfigurationNoSource {
         connector: String,
@@ -123,7 +125,8 @@ pub enum Error {
     },
 
     #[snafu(display(
-        "Failed to load the {connector_component} ({connector}). An unknown Catalog Connector Error occurred: {source}"
+        "Failed to load the {connector_component} ({connector}). An unknown Catalog Connector Error occurred: {}",
+        redact::redact_message_credentials(&source.to_string())
     ))]
     InternalWithSource {
         connector: String,
@@ -156,6 +159,62 @@ impl Error {
             self,
             Error::InvalidConfiguration { .. } | Error::InvalidConfigurationNoSource { .. }
         )
+    }
+
+    /// Replace this catalog's resolved secret values in the error text a user
+    /// can read (status API, logs, task history).
+    #[must_use]
+    pub fn redact_secrets(self, params: &Parameters) -> Self {
+        match self {
+            Self::UnableToGetCatalogProvider {
+                connector,
+                connector_component,
+                source,
+            } => Self::UnableToGetCatalogProvider {
+                connector,
+                connector_component,
+                source: params.redact_error_source(source),
+            },
+            Self::InvalidConfiguration {
+                connector,
+                connector_component,
+                message,
+                source,
+            } => Self::InvalidConfiguration {
+                connector,
+                connector_component,
+                message: params.redact_error_message(&message),
+                source: params.redact_error_source(source),
+            },
+            Self::InvalidConfigurationNoSource {
+                connector,
+                connector_component,
+                message,
+            } => Self::InvalidConfigurationNoSource {
+                connector,
+                connector_component,
+                message: params.redact_error_message(&message),
+            },
+            Self::InternalWithSource {
+                connector,
+                connector_component,
+                source,
+            } => Self::InternalWithSource {
+                connector,
+                connector_component,
+                source: params.redact_error_source(source),
+            },
+            Self::PartitionMetadataRead {
+                schema_name,
+                table_name,
+                source,
+            } => Self::PartitionMetadataRead {
+                schema_name,
+                table_name,
+                source: params.redact_error_source(source),
+            },
+            other => other,
+        }
     }
 }
 
@@ -228,6 +287,9 @@ pub mod postgres_accelerated;
 #[cfg(feature = "snowflake")]
 pub mod snowflake;
 pub mod spice_cloud;
+#[cfg(test)]
+#[cfg(feature = "delta_lake")]
+mod storage_location_tests;
 #[cfg(feature = "delta_lake")]
 pub mod unity_catalog;
 
@@ -456,6 +518,15 @@ impl CatalogConnectorFactory {
 pub trait CatalogConnector: Send + Sync {
     fn as_any(&self) -> &dyn Any;
 
+    /// Parameters this catalog was built with, so errors that reach the status
+    /// API, logs, or task history can replace resolved secret values with `***`.
+    ///
+    /// Wrappers must forward this; inheriting the default leaves secrets in the
+    /// error text.
+    fn parameters(&self) -> Option<&Parameters> {
+        None
+    }
+
     /// Returns a `DataFusion` `CatalogProvider` which can automatically populate tables from a remote catalog.
     /// The returned provider must implement `RefreshableCatalogProvider` which will be used to refresh the catalog.
     async fn refreshable_catalog_provider(
@@ -467,6 +538,12 @@ pub trait CatalogConnector: Send + Sync {
     /// Returns whether the catalog connector should be initialized on startup or on trigger.
     fn initialization(&self) -> ComponentInitialization {
         ComponentInitialization::default()
+    }
+
+    /// The OAuth client ID whose user tokens, sent with a request, load a catalog that
+    /// initializes on trigger.
+    fn user_token_client_id(&self) -> Option<&str> {
+        None
     }
 }
 
@@ -489,6 +566,13 @@ pub trait PartitionAwareCatalog: Send + Sync {
     ) -> Result<Option<String>>;
 }
 
+fn redact_catalog_error(connector: &dyn CatalogConnector, err: Error) -> Error {
+    match connector.parameters() {
+        Some(params) => err.redact_secrets(params),
+        None => err,
+    }
+}
+
 pub async fn get_catalog_provider(
     connector: Arc<dyn CatalogConnector>,
     runtime: Arc<Runtime>,
@@ -503,13 +587,16 @@ pub async fn get_catalog_provider(
         )));
     }
 
-    let provider = RefreshingCatalogProvider::new(
-        catalog.name.clone(),
-        Arc::clone(&connector)
-            .refreshable_catalog_provider(runtime, catalog)
-            .await?,
-    )
-    .start_refresh(refresh_interval);
+    let provider = match Arc::clone(&connector)
+        .refreshable_catalog_provider(runtime, catalog)
+        .await
+    {
+        Ok(provider) => provider,
+        Err(err) => return Err(redact_catalog_error(connector.as_ref(), err)),
+    };
+
+    let provider = RefreshingCatalogProvider::new(catalog.name.clone(), provider)
+        .start_refresh(refresh_interval);
     Ok(Arc::new(provider))
 }
 

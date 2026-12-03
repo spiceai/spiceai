@@ -19,7 +19,7 @@ WORK="${1:-$ROOT/target/hf_cache_differential}"
 HF="$(command -v hf)" || { echo "the hf CLI is not on PATH" >&2; exit 2; }
 # The path cargo reports for the example, so a CARGO_TARGET_DIR is honored. The reader takes
 # every message before it picks one: cargo fails its build when a write finds the pipe closed.
-FETCH=$(cargo build --quiet --manifest-path "$ROOT/Cargo.toml" -p huggingface-hub --example fetch \
+FETCH=$(cargo build --locked --quiet --manifest-path "$ROOT/Cargo.toml" -p huggingface-hub --example fetch \
   --message-format=json-render-diagnostics \
   | python3 -c 'import json, sys; messages = [json.loads(line) for line in sys.stdin]; print(next(m["executable"] for m in messages if m.get("executable") and m["target"]["name"] == "fetch"))') \
   || exit 2

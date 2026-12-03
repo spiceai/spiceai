@@ -56,6 +56,7 @@ limitations under the License.
 //! - **Tables**: Metadata about table schemas and structure
 //! - **Data Files**: Metadata for virtual files (Vortex `ListingTables` at unique directories)
 
+pub(crate) mod boot_clock;
 pub mod catalog;
 pub mod catalog_provider;
 pub mod cayenne_catalog;
@@ -67,6 +68,7 @@ pub use ddl::CayenneDdlHandler;
 pub(crate) mod bounded_fifo;
 pub mod cte_materialization;
 pub mod dataset_storage;
+pub mod definition;
 pub mod logical_optimizer;
 pub mod maintained_aggregate;
 pub mod metadata;
@@ -125,7 +127,7 @@ pub mod stats;
 pub mod stats_aggregate;
 
 pub use catalog::MetadataCatalog;
-pub use catalog::{CatalogError, CatalogResult};
+pub use catalog::{CatalogError, CatalogResult, ColdTombstoneKeep};
 pub use catalog_provider::{
     CayenneCatalogProvider, CayenneCatalogProviderConfig, CayenneSchemaProvider,
 };
@@ -134,11 +136,14 @@ pub use cte_materialization::{
     CTE_SCAN_NODE_NAME, CayenneCteMaterialization, CayenneCteMaterializationPlanner,
     MATERIALIZED_CTE_NODE_NAME,
 };
+pub use definition::DatasetDefinition;
 pub use metadata::{
     CdcDurability, DataFile, DeleteFile, InlinedData, InlinedDataStats, InlinedDelete,
     ObjectStoreConfig, PartitionMetadata, StorageClass, TableMetadata, TableStatistics,
 };
-pub use metastore::sqlite::{SqliteAutoVacuum, SqliteMetastoreConfig, set_sqlite_metastore_config};
+pub use metastore::sqlite::{
+    SqliteAutoVacuum, SqliteMetastoreConfig, set_sqlite_metastore_config, sqlite_metastore_config,
+};
 #[cfg(feature = "partition-table-provider")]
 pub use partition_creator::{CayennePartitionCreator, partition_column_labels};
 pub use provider::RebuildableWrite;
@@ -158,11 +163,11 @@ pub use provider::{
     drain_compaction_tasks, encode_budget_snapshot, global_mem_tier_pool_account_bytes,
     global_mem_tier_total, global_mem_tier_used, global_pk_keyset_total, global_pk_keyset_used,
     global_qph, in_flight_compaction_tasks, record_global_query, record_query_latency,
-    register_query_observations, release_global_mem_tier_bytes, reset_compaction_shutdown,
-    set_compaction_runtime_env, set_compaction_runtime_handle, set_cpu_burstable,
-    set_global_encode_concurrency, set_global_mem_tier_bytes, set_global_mem_tier_pool_account,
-    set_global_memory_budget, set_global_pk_keyset_bytes, set_query_admission_governor,
-    try_reserve_global_mem_tier_bytes, update_global_mem_tier_total,
+    register_query_observations, release_global_mem_tier_bytes, replica_lags,
+    reset_compaction_shutdown, set_compaction_runtime_env, set_compaction_runtime_handle,
+    set_cpu_burstable, set_global_encode_concurrency, set_global_mem_tier_bytes,
+    set_global_mem_tier_pool_account, set_global_memory_budget, set_global_pk_keyset_bytes,
+    set_query_admission_governor, try_reserve_global_mem_tier_bytes, update_global_mem_tier_total,
 };
 pub use schema::{CAYENNE_TYPE_REWRITE_RULES, transform_schema_for_vortex};
 

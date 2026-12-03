@@ -66,7 +66,7 @@ limitations under the License.
 //! either the complete pre-overwrite table or the complete post-overwrite one.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use datafusion::execution::SendableRecordBatchStream;
 use futures::{StreamExt, TryStreamExt};
@@ -83,7 +83,7 @@ use super::table::{
 };
 use crate::CayenneCatalog;
 use crate::catalog::CatalogResult;
-use crate::metadata::{DeleteFile, InlinedData};
+use crate::metadata::{DeleteFile, InlinedData, SnapshotFile, TableStatistics};
 use crate::metastore::MetastoreTransaction;
 
 /// A prepared overwrite: data has been written to a new snapshot directory
@@ -117,6 +117,14 @@ pub struct PreparedOverwrite {
     delete_files: Vec<DeleteFile>,
     /// The file-local positions `delete_files` hide, per data file.
     position_deletions: HashMap<String, Vec<u32>>,
+    /// The new snapshot's manifest, for the commit to record; `None` when it is
+    /// recorded already, or there is none.
+    manifest: Option<Vec<SnapshotFile>>,
+    /// The statistics record [`Self::apply_owned_txn`] committed with the flip
+    /// (`Some(None)`: the commit left the table with no record), for
+    /// [`Self::finish`] to publish. Unset when the caller committed through
+    /// [`Self::apply_in_txn`], which records no statistics.
+    committed_statistics: OnceLock<Option<TableStatistics>>,
 }
 
 impl std::fmt::Debug for PreparedOverwrite {
@@ -187,6 +195,16 @@ impl PreparedOverwrite {
         catalog: &CayenneCatalog,
         txn: &mut dyn MetastoreTransaction,
     ) -> CatalogResult<()> {
+        if let Some(manifest) = &self.manifest {
+            catalog
+                .replace_snapshot_files_in_txn(
+                    txn,
+                    self.table_id(),
+                    &self.new_snapshot_id,
+                    manifest,
+                )
+                .await?;
+        }
         catalog
             .commit_overwrite_in_txn(
                 txn,
@@ -206,21 +224,47 @@ impl PreparedOverwrite {
     /// Delegates to [`crate::MetadataCatalog::commit_overwrite`] which opens
     /// its own transaction with retry-on-conflict and atomically clears the
     /// inlined data, inlined deletes, and table statistics along with the
-    /// snapshot pointer flip.
+    /// snapshot pointer flip, and records the overwrite's statistics.
+    ///
+    /// The statistics persistence lock is held from before the commit until the
+    /// replaced rows' statistics are dropped: a statistics update for those rows
+    /// either commits before this commit, which replaces its record, or runs
+    /// after it and finds them dropped.
     ///
     /// # Errors
     ///
     /// Returns any error surfaced by the catalog's `commit_overwrite`.
     pub async fn apply_owned_txn(&self) -> CatalogResult<()> {
-        self.table
+        let _stats_persistence_guard = self.table.lock_table_statistics_persistence().await;
+        let table_statistics = self
+            .table
+            .overwrite_table_stats_locked(&self.write_stats_acc, self.live_rows())
+            .await;
+        let committed = self
+            .table
             .catalog()
             .commit_overwrite(
                 self.table_id(),
                 &self.new_snapshot_id,
                 self.inlined.as_ref(),
                 &self.delete_files,
+                self.manifest.as_deref(),
+                table_statistics.as_ref(),
             )
-            .await
+            .await;
+        if committed.is_ok() {
+            self.table.drop_replaced_table_stats_locked();
+            let _ = self.committed_statistics.set(table_statistics);
+        }
+        if self.manifest.is_some() {
+            // Once the commit returns, the files are no longer a write in flight
+            // on either outcome: the orphan sweep reclaims them only if no commit
+            // names them, so a commit accepted despite an error keeps them. A
+            // failed commit is never retried with this snapshot, and deleting its
+            // files here could remove the files of a commit that was accepted.
+            self.table.uncommitted_files().forget(&self.new_snapshot_id);
+        }
+        committed
     }
 
     /// Publish the new snapshot in memory after the caller's transaction has
@@ -239,7 +283,8 @@ impl PreparedOverwrite {
     ///   (under [`CayenneTableProvider::listing_fence`] write — §6.4).
     /// - Invalidate the in-memory optimizer cache (the catalog stats row was
     ///   already dropped by `commit_overwrite_in_txn`).
-    /// - Persist the new statistics accumulator.
+    /// - Serve the statistics `apply_owned_txn` committed, or persist them
+    ///   after an `apply_in_txn` commit, which records none.
     /// - Trigger background cleanup of old snapshot directories.
     ///
     /// If `finish` itself fails or the process crashes between
@@ -289,8 +334,24 @@ impl PreparedOverwrite {
         results
     }
 
+    /// The rows the overwrite leaves live, when position deletes hide some of
+    /// those it wrote; `None` when every written row is live. The statistics
+    /// accumulator counts every written row.
+    fn live_rows(&self) -> Option<u64> {
+        let hidden: u64 = self
+            .position_deletions
+            .values()
+            .map(|rows| rows.len() as u64)
+            .sum();
+        (hidden > 0).then(|| {
+            u64::try_from(self.write_stats_acc.row_count())
+                .unwrap_or(0)
+                .saturating_sub(hidden)
+        })
+    }
+
     /// The steps of [`Self::finish`], run on their own task.
-    async fn publish(self) -> Result<u64> {
+    async fn publish(mut self) -> Result<u64> {
         // Publish the new snapshot as a single atomic visibility flip under the listing
         // fence (snapshot id + deletion caches + inline cache + listing swap), so a
         // concurrent scan never observes a torn state. Full rationale on
@@ -339,7 +400,9 @@ impl PreparedOverwrite {
                 false,
                 true,
                 0,
-                self.table.reserve_live_rows_delta().published(),
+                self.table
+                    .reserve_live_rows_delta()
+                    .published(self.table.statistics_epoch()),
             );
         }
 
@@ -383,25 +446,17 @@ impl PreparedOverwrite {
 
         self.table.schedule_old_snapshot_cleanup();
 
-        // Invalidate the in-memory optimizer cache so a zero-row overwrite
-        // leaves the cache empty rather than stale; `persist_table_stats`
-        // repopulates it when the accumulator has rows. The catalog row was
-        // already cleared atomically with the snapshot pointer flip.
-        // The accumulator counts every written row, including those the position
-        // deletes hide.
-        let hidden: u64 = self
-            .position_deletions
-            .values()
-            .map(|rows| rows.len() as u64)
-            .sum();
-        let live_rows = (hidden > 0).then(|| {
-            u64::try_from(self.write_stats_acc.row_count())
-                .unwrap_or(0)
-                .saturating_sub(hidden)
-        });
-        self.table
-            .reset_table_stats_after_overwrite(&self.write_stats_acc, live_rows)
-            .await;
+        // Serve the overwrite's statistics now that its rows are visible; the
+        // flip has cleared the cached ones. A commit made through
+        // `apply_in_txn` recorded none, so they are persisted here.
+        if let Some(committed) = self.committed_statistics.take() {
+            self.table.publish_overwrite_table_stats(committed).await;
+        } else {
+            let live_rows = self.live_rows();
+            self.table
+                .reset_table_stats_after_overwrite(&self.write_stats_acc, live_rows)
+                .await;
+        }
 
         // All visibility-related updates above happen under exclusive table access; the
         // retention pass takes this same lock, so it can only proceed once this drops.
@@ -597,12 +652,18 @@ impl CayenneTableProvider {
     ///
     /// Acquires the per-table write lock for the duration of the prepared
     /// state, so concurrent writes (inserts, overwrites, sort rewrites) block
-    /// until this handle is finished or rolled back.
+    /// until this handle is finished or rolled back. The lock is taken once
+    /// every append staged before this call has published or been abandoned:
+    /// a keyed change-stream append publishes without the write lock, so one
+    /// published after the overwrite would land on the replacement with
+    /// deletes resolved against the replaced snapshot, and an unkeyed one
+    /// would find its target snapshot gone.
     ///
     /// # Errors
     ///
-    /// Returns an error if the snapshot directory cannot be created, the
-    /// stream write fails, or directory sync fails.
+    /// Returns an error if the appends staged before this call have not
+    /// published within the drain timeout, the snapshot directory cannot be
+    /// created, the stream write fails, or directory sync fails.
     pub async fn begin_overwrite(
         &self,
         data: SendableRecordBatchStream,
@@ -613,7 +674,9 @@ impl CayenneTableProvider {
         // in the inline tier below ignores the plan.
         let routing = self.overwrite_range_plan(target_partitions).await;
 
-        let write_guard = self.write_lock_arc().lock_owned().await;
+        let write_guard = self
+            .lock_write_after_staged_appends("the full refresh or INSERT OVERWRITE")
+            .await?;
         // Also hold `mem_checkpoint_lock` until the overwrite is published or
         // rolled back. A checkpoint or seal of the in-memory CDC tier takes only
         // this lock at one shard, and the rows it would make durable are rows this
@@ -657,6 +720,8 @@ impl CayenneTableProvider {
                     _inline_admission: Some(inlined.admission),
                     delete_files: Vec::new(),
                     position_deletions: HashMap::new(),
+                    manifest: None,
+                    committed_statistics: OnceLock::new(),
                 });
             }
             OverwriteAdmission::Fallback(stream) => stream,
@@ -843,20 +908,31 @@ impl CayenneTableProvider {
         // with a bogus `[0, 0]` range would make seq-based decisions (the
         // seq-prefix bake) treat this snapshot as "very old" and risk an unsafe
         // prune. Skip authoring entirely and leave the scan on directory listing.
+        //
+        // A table in the object-native location scans only its manifest, so an
+        // overwrite does not commit a snapshot the manifest lacks, and records
+        // the manifest in the commit that makes the snapshot current.
+        let in_location = self.data_in_object_native_location();
+        let mut manifest = None;
         match self.reserve_sequences_local(1).await {
             Ok(overwrite_sequence) => {
-                if let Err(error) = self
-                    .author_uniform_snapshot_manifest(
+                let recorded = match self
+                    .uniform_snapshot_manifest_rows(
                         &new_snapshot_id,
                         overwrite_sequence,
                         overwrite_sequence,
                     )
                     .await
                 {
-                    // A table in the object-native location scans only its
-                    // manifest, so an overwrite does not commit a snapshot the
-                    // manifest lacks.
-                    if self.data_in_object_native_location() {
+                    Ok(rows) if in_location => {
+                        manifest = Some(rows);
+                        Ok(())
+                    }
+                    Ok(rows) => self.record_snapshot_manifest(&new_snapshot_id, &rows).await,
+                    Err(error) => Err(error),
+                };
+                if let Err(error) = recorded {
+                    if in_location {
                         self.abandon_overwrite_snapshot(&new_snapshot_id).await;
                         return Err(super::Error::Catalog { source: error });
                     }
@@ -869,7 +945,7 @@ impl CayenneTableProvider {
                     );
                 }
             }
-            Err(error) if self.data_in_object_native_location() => {
+            Err(error) if in_location => {
                 self.abandon_overwrite_snapshot(&new_snapshot_id).await;
                 return Err(super::Error::Catalog { source: error });
             }
@@ -912,6 +988,8 @@ impl CayenneTableProvider {
             _inline_admission: None,
             delete_files,
             position_deletions,
+            manifest,
+            committed_statistics: OnceLock::new(),
         })
     }
 
@@ -1076,6 +1154,7 @@ impl CayenneTableProvider {
             fan_out: EncodeFanOut::PerCaller,
             encode_budget: write.write_policy.encode_budget,
             routing: ShardRouting::Key,
+            max_shards: write.write_policy.max_shards,
         };
         let in_flight = if self.context().is_coupled_writer() {
             1
@@ -1227,7 +1306,16 @@ impl FileStatsObserver {
 }
 
 impl vortex_datafusion::VortexWriteObserver for FileStatsObserver {
-    fn file_written(&self, _file_path: &object_store::path::Path, _size: u64) {}
+    fn file_written(
+        &self,
+        file_path: &object_store::path::Path,
+        size: u64,
+        footer: &vortex::file::Footer,
+    ) {
+        if let Some(inner) = &self.inner {
+            inner.file_written(file_path, size, footer);
+        }
+    }
 
     fn batch_written(
         &self,

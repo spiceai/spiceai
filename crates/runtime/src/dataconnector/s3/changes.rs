@@ -39,6 +39,7 @@ use data_components::cdc::{
     AccelerationContents, ChangeEnvelope, ChangesStream, CommitChange, CommitError, NoOpCommitter,
     StreamError, build_ready_signal_envelope, shutdown_epoch, wrap_data_as_change_batch,
 };
+use datafusion::execution::memory_pool::MemoryPool;
 use futures::StreamExt;
 use object_store::path::Path as ObjectPath;
 use object_store::{ObjectStore, ObjectStoreExt};
@@ -128,7 +129,8 @@ pub enum Error {
     },
 
     #[snafu(display(
-        "Failed to register dataset {dataset_name} (s3): `refresh_mode: changes` needs `from` to name an S3 prefix, but '{from}' contains a wildcard. Point `from` at the prefix that holds the objects (for example 's3://bucket/events/') and narrow it with `s3_changes_key_prefix`. See: {S3_DOCS}"
+        "Failed to register dataset {dataset_name} (s3): `refresh_mode: changes` needs `from` to name an S3 prefix, but '{}' contains a wildcard. Point `from` at the prefix that holds the objects (for example 's3://bucket/events/') and narrow it with `s3_changes_key_prefix`. See: {S3_DOCS}",
+        crate::http::v1::redact_source_credentials(from)
     ))]
     FromIsGlob { dataset_name: String, from: String },
 
@@ -303,6 +305,12 @@ struct AppliedKeysCommitter {
 
 #[async_trait]
 impl CommitChange for AppliedKeysCommitter {
+    /// A dropped change releases its keys: the queue delivers a notification's message
+    /// again, and the next backfill reads a listed object again.
+    fn redelivered_when_dropped(&self) -> bool {
+        true
+    }
+
     async fn commit(&self) -> std::result::Result<(), CommitError> {
         self.applied.lock().commit(self.generation, &self.keys);
         self.inner.commit().await
@@ -326,6 +334,8 @@ impl Drop for AppliedKeysCommitter {
 struct ListingObjectReader {
     connector: S3,
     dataset: DatasetSpec,
+    /// The runtime's query memory pool, which schema inference of each object reads under.
+    memory_pool: Arc<dyn MemoryPool>,
 }
 
 #[async_trait]
@@ -363,7 +373,13 @@ impl ObjectReader for ListingObjectReader {
         })?;
         let table = self
             .connector
-            .create_listing_table(&self.dataset, &url, &extension, file_format)
+            .create_listing_table(
+                &self.dataset,
+                &url,
+                &extension,
+                file_format,
+                &self.memory_pool,
+            )
             .await
             .map_err(|e| StreamError::Connector {
                 connector: "S3",
@@ -883,7 +899,7 @@ fn error_stream(error: impl std::error::Error + Send + Sync + 'static) -> Change
 
 pub async fn s3_changes_stream(
     connector: &S3,
-    _context: &dyn ConnectorContext,
+    context: &dyn ConnectorContext,
     federated_table: Arc<dyn FederatedTableProvider>,
     dataset: &DatasetSpec,
     acceleration: AccelerationContents,
@@ -933,6 +949,12 @@ pub async fn s3_changes_stream(
     let object_reader = Arc::new(ListingObjectReader {
         connector: connector.clone(),
         dataset: dataset.clone(),
+        memory_pool: Arc::clone(
+            &context
+                .datafusion_session_context()
+                .runtime_env()
+                .memory_pool,
+        ),
     });
     let object_lister = Arc::new(ListingPrefixScanner {
         connector: connector.clone(),
@@ -1352,6 +1374,7 @@ fn listing_rebuild_envelope(
         batch,
         false,
         true,
+        false,
     ))
 }
 
@@ -1760,7 +1783,46 @@ mod tests {
     use std::collections::HashMap;
     use tokio::sync::{Mutex, RwLock};
 
+    /// A dropped S3 change comes back (a notification on its queue, a listed object with the
+    /// next backfill), so an index failure on it must not stop the stream.
+    #[test]
+    fn a_dropped_s3_change_is_redelivered() {
+        let applied = Arc::new(parking_lot::Mutex::new(AppliedKeySet::default()));
+        let notification = applied_keys_committer(
+            &applied,
+            0,
+            vec!["a.csv".to_string()],
+            Box::new(SqsDeleteCommitter {
+                queue: Arc::new(MockQueue::with_messages(Vec::new())),
+                receipt_handle: "r".to_string(),
+            }),
+        );
+        let listing = applied_keys_committer(
+            &applied,
+            0,
+            vec!["b.csv".to_string()],
+            Box::new(data_components::cdc::NoOpCommitter),
+        );
+        assert!(notification.redelivered_when_dropped());
+        assert!(listing.redelivered_when_dropped());
+    }
+
     const QUEUE_URL: &str = "https://sqs.us-east-1.amazonaws.com/123456789012/s3-events";
+
+    /// The dataset's `from` is named without the credentials its URL carries.
+    #[test]
+    fn from_is_glob_message_leaves_out_url_credentials() {
+        let error = Error::FromIsGlob {
+            dataset_name: "events".to_string(),
+            from: "s3://alice:hunter2@bucket/events/*.parquet".to_string(),
+        };
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "Failed to register dataset events (s3): `refresh_mode: changes` needs `from` to name an S3 prefix, but 's3://bucket/events/*.parquet' contains a wildcard. Point `from` at the prefix that holds the objects (for example 's3://bucket/events/') and narrow it with `s3_changes_key_prefix`. See: {S3_DOCS}"
+            )
+        );
+    }
 
     #[derive(Debug)]
     struct StaticFederated(Arc<dyn TableProvider>);

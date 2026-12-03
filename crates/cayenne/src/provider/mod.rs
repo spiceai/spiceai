@@ -86,7 +86,7 @@ pub(crate) mod delete;
 pub mod deletion_index;
 pub(crate) mod deletion_strategy;
 pub(crate) mod deletion_yield;
-pub(crate) mod delta_encoding;
+pub mod delta_encoding;
 pub(crate) mod fadvise_tier;
 pub(crate) mod file_digest;
 pub(crate) mod file_pruning;
@@ -177,7 +177,7 @@ pub use staging_wal::{CayenneStagedAppend, PartitionedWalObjectStore, PreparedSt
 pub use table::{
     CayenneCdcWrite, CayenneTableProvider, CayenneTableProviderBuilder, FileDeletionHold,
     IndexPersistence, LastSmallFileCompactPath, LookupIndexSnapshotHold,
-    PreparedAppendSnapshotPublish, ScanViewReuse, SnapshotDirPins,
+    PreparedAppendSnapshotPublish, ScanViewReuse, SnapshotDirPins, replica_lags,
 };
 pub use transaction::{CayenneTransaction, TransactionCommit, TxnTable};
 pub use tuning::{
@@ -205,6 +205,13 @@ pub enum Error {
     /// Catalog operation failed (DB commit, sequence increment, partition ops).
     #[snafu(display("{source}"))]
     Catalog { source: CatalogError },
+
+    /// A query of a dataset in the object-native location could not read its
+    /// state or files (see [`crate::dataset_storage::QueryReadError`]).
+    #[snafu(display("{source}"))]
+    QueryRead {
+        source: crate::dataset_storage::QueryReadError,
+    },
 
     /// `DataFusion` plan/execution error (scan, sort, insert, listing table ops).
     #[snafu(transparent)]
@@ -862,13 +869,16 @@ mod tests {
             .await
             .expect("Failed to insert data");
 
-        // Ordinary writes are intentionally unsorted for throughput.
-        // Compaction (sort_and_rewrite_data) sorts the data and flushes inline
-        // rows to Vortex files with tight zone-map bounds.
-        table
-            .sort_and_rewrite_data(128 * 1024 * 1024)
-            .await
-            .expect("Failed to sort and rewrite data");
+        // Ordinary writes are intentionally unsorted for throughput. The full
+        // compaction sorts the data and flushes inline rows to Vortex files with
+        // tight zone-map bounds.
+        assert!(
+            table
+                .force_full_compaction()
+                .await
+                .expect("Failed to run the full compaction"),
+            "the full compaction must commit"
+        );
 
         // Verify data is sorted by timestamp, then by id
         let ctx = SessionContext::new();
@@ -2738,11 +2748,11 @@ mod tests {
         if let Some((release, scan)) = parked {
             release.send(()).expect("release captured cold scan");
             let batches = scan.await.expect("old cold task");
-            let (precision, scale, first, second) = if park_refill {
-                (14, 4, 1_234_500_i128, 6_789_000_i128)
-            } else {
-                (10, 2, 12_345_i128, 67_890_i128)
-            };
+            // Both scans entered `scan` at the old schema. One parked on the
+            // manifest refill captures its view after the evolution, at the
+            // evolved schema, and is conformed back to the schema it was
+            // planned against; one parked after capturing reads the old one.
+            let (precision, scale, first, second) = (10, 2, 12_345_i128, 67_890_i128);
             let mut values = Vec::new();
             for batch in batches {
                 assert_eq!(batch.column(0).null_count(), 0);
