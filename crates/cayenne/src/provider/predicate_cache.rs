@@ -469,9 +469,9 @@ impl PredicateCache {
             return Some(positions);
         }
         let fill = {
-            let mut fills = self.fills.lock();
-            if let Some(fill) = fills.get(&key) {
-                fill.clone()
+            let mut in_flight = self.fills.lock();
+            if let Some(running) = in_flight.get(&key) {
+                running.clone()
             } else if let Some(positions) = self.store.lock().get(&key) {
                 // Published between the lookup above and taking the lock.
                 self.counters.hits.fetch_add(1, Ordering::Relaxed);
@@ -480,7 +480,7 @@ impl PredicateCache {
                 let evaluator = Arc::clone(evaluator);
                 let conjunct = Arc::clone(&admitted.conjunct);
                 let location = file.object_meta.location.clone();
-                let fill = async move {
+                let evaluation = async move {
                     match evaluator.true_positions(&conjunct).await {
                         Ok(positions) => positions.map(Arc::new),
                         Err(error) => {
@@ -496,9 +496,9 @@ impl PredicateCache {
                 }
                 .boxed()
                 .shared();
-                fills.insert(key.clone(), fill.clone());
+                in_flight.insert(key.clone(), evaluation.clone());
                 self.counters.fills.fetch_add(1, Ordering::Relaxed);
-                fill
+                evaluation
             }
         };
         let positions = fill.clone().await;
@@ -507,8 +507,11 @@ impl PredicateCache {
         // the entry nor the fill and evaluate the file again. A fill started
         // after this one finished is left alone.
         {
-            let mut fills = self.fills.lock();
-            if fills.get(&key).is_some_and(|current| current.ptr_eq(&fill)) {
+            let mut in_flight = self.fills.lock();
+            if in_flight
+                .get(&key)
+                .is_some_and(|current| current.ptr_eq(&fill))
+            {
                 match positions.as_ref() {
                     Some(positions) => {
                         if self.store.lock().insert(key.clone(), Arc::clone(positions)) {
@@ -519,7 +522,7 @@ impl PredicateCache {
                         self.counters.fills_declined.fetch_add(1, Ordering::Relaxed);
                     }
                 }
-                fills.remove(&key);
+                in_flight.remove(&key);
             }
         }
         positions
@@ -926,11 +929,11 @@ pub(crate) mod tests {
             let columns = cacheable_columns(&conjunct, &schema).expect("cacheable");
             ConjunctKey { conjunct, columns }
         };
-        assert!(key(col("body").like(lit("%a%"))) == key(col("body").like(lit("%a%"))));
-        assert!(key(col("body").like(lit("%a%"))) != key(col("body").like(lit("%b%"))));
-        assert!(key(col("body").like(lit("%a%"))) != key(col("body").not_like(lit("%a%"))));
-        assert!(key(col("body").like(lit("%a%"))) != key(col("body").ilike(lit("%a%"))));
-        assert!(key(col("body").like(lit("%a%"))) != key(col("sev").like(lit("%a%"))));
+        assert_eq!(key(col("body").like(lit("%a%"))), key(col("body").like(lit("%a%"))));
+        assert_ne!(key(col("body").like(lit("%a%"))), key(col("body").like(lit("%b%"))));
+        assert_ne!(key(col("body").like(lit("%a%"))), key(col("body").not_like(lit("%a%"))));
+        assert_ne!(key(col("body").like(lit("%a%"))), key(col("body").ilike(lit("%a%"))));
+        assert_ne!(key(col("body").like(lit("%a%"))), key(col("sev").like(lit("%a%"))));
     }
 
     fn entry(cache: u64, path: &str, conjunct: &Arc<ConjunctKey>) -> EntryKey {
