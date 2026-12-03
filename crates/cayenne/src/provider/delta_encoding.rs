@@ -44,7 +44,7 @@ limitations under the License.
 //! |---|---|
 //! | 0 | `Uncompressed` only (canonical arrays; zero search, zero transform) |
 //! | 1 | `Sparse` only (near-free detection; constant detection is built into the cascade as of Vortex 0.79) |
-//! | 2 | string `Zstd` only — the `auto` light level (one entropy pass over the string residual; numerics stay canonical until compaction); a write's top-level string columns whose first values repeat take the stored JSON columns' set: a dictionary, its codes bit-packed |
+//! | 2 | string `Zstd` only — the `auto` light level (one entropy pass over the string residual; numerics stay canonical until compaction); a write's top-level string columns whose first values repeat take the stored JSON columns' set: a dictionary, its codes run-end encoded or bit-packed |
 //! | 3 | rich light: dictionaries + cheap numeric schemes (`For`, `BitPacking`, `ZigZag`, `RunEnd`, `Sequence`) + `Zstd` |
 //! | 4–6 | full default **minus FSST** (skips symbol-table training, keeps the rest) |
 //! | 7–10 | full default `BtrBlocks` cascade (today's behavior; upper levels reserved) |
@@ -155,9 +155,17 @@ use crate::metadata::{
 ///   whose values do not repeat, Zstd-compressed (frames of 8,192 values) when
 ///   that is smaller. No FSST or `OnPair`.
 /// - Integers (`json_get_int` answers, a dictionary's codes): a dictionary when
-///   few values repeat, as status codes do, otherwise frame of reference and bit
-///   packing. The writer tries a dictionary for a whole column (its first chunk
-///   decides), never per chunk.
+///   few values repeat, as status codes do, run-end when values come in runs,
+///   otherwise frame of reference and bit packing. The writer tries a dictionary
+///   for a whole column (its first chunk decides), never per chunk.
+///
+/// Run-end matters for a dictionary's codes. A logs table's resource attributes
+/// (a pod's name, its service) repeat on every record of an export, so a block
+/// holds a few long runs of a few values. With codes only bit-packed, Zstd
+/// frames of the strings are smaller than the dictionary, the first chunk
+/// compresses to Zstd, and the column is written as Zstd frames, which a scan
+/// decompresses in full for any row it reads and cannot hand over as a
+/// dictionary. Run-end codes make the dictionary the smaller of the two.
 /// - Floats (`json_get_float` answers): ALP, which turns the decimal numbers a
 ///   JSON document spells into integers, then packs those.
 /// - Booleans (`json_get_bool` answers): canonical, a bit per value.
@@ -170,6 +178,7 @@ fn stored_json_column_schemes() -> BtrBlocksCompressorBuilder {
         &integer::FoRScheme,
         &integer::BitPackingScheme,
         &integer::IntDictScheme,
+        &integer::RunEndScheme,
         &float::ALPScheme,
         &string::StringDictScheme,
         &string::ZstdScheme,
@@ -218,8 +227,8 @@ pub fn write_strategy_for<'a>(
 /// [`write_strategy_for`] for a write whose top-level string columns of few
 /// values are `string_columns` ([`repeating_string_columns`]). At
 /// [`AUTO_LIGHT_LEVEL`] each of them is written with the stored columns' scheme
-/// set ([`stored_json_column_schemes`]): a dictionary, its codes bit-packed,
-/// or Zstd where that is smaller. The level's own set, Zstd alone, would store
+/// set ([`stored_json_column_schemes`]): a dictionary, its codes run-end encoded
+/// or bit-packed, or Zstd where that is smaller. The level's own set, Zstd alone, would store
 /// a column of few values as Zstd frames of its strings, which a scan expands
 /// row by row; as a dictionary the column is smaller and a scan can hand it
 /// over as an Arrow dictionary (`JsonKeyColumn::table_column_dictionary`). The

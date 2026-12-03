@@ -106,6 +106,7 @@ test_with_backends!(json_keys_stored_by_every_write_path);
 test_with_backends!(json_keys_stored_in_cold_tier_files);
 test_with_backends!(json_key_answers_stored_in_some_files_and_not_others);
 test_with_backends!(json_key_group_by_reads_stored_dictionaries);
+test_with_backends!(json_key_group_by_reads_dictionaries_of_values_in_runs);
 test_with_backends!(plain_group_by_reads_stored_dictionaries);
 test_with_backends!(plain_group_by_reads_stored_dictionaries_without_cached_footers);
 test_with_backends!(plain_group_by_keeps_its_column_statistics);
@@ -2312,9 +2313,9 @@ fn encodings_in(array: &vortex::array::ArrayRef, encodings: &mut BTreeSet<String
 
 /// The encodings a stored key or answer column's tree may hold, whatever the
 /// write: its strings dictionary- or Zstd-encoded, its integers (answers, and a
-/// dictionary's codes) dictionary-encoded or frame-of-reference and bit-packed,
-/// its floats ALP-encoded, and canonical or constant arrays where those do not
-/// shrink it. The full cascade's other encodings (FSST, `OnPair`, run-end,
+/// dictionary's codes) dictionary-encoded, run-end encoded or frame-of-reference
+/// and bit-packed, its floats ALP-encoded, and canonical or constant arrays where
+/// those do not shrink it. The full cascade's other encodings (FSST, `OnPair`,
 /// sparse, delta, ...) never appear.
 const STORED_COLUMN_ENCODINGS: &[&str] = &[
     // A dictionary, whose values a file's chunks share, for strings and integers.
@@ -2323,6 +2324,7 @@ const STORED_COLUMN_ENCODINGS: &[&str] = &[
     // Strings.
     "vortex.zstd",
     // Integers and floats.
+    "vortex.runend",
     "fastlanes.for",
     "fastlanes.bitpacked",
     "vortex.alp",
@@ -3117,6 +3119,111 @@ async fn json_key_answers_stored_in_some_files_and_not_others(fixture: TestFixtu
         "one file must store the status codes' answers and the other only their text: {current:?}, {stored:?}"
     );
     assert_served_scan_reads_stored_values(&table, &stored).await
+}
+
+/// The resource attributes of a logs export: `rows` records of one pod, whose
+/// attributes repeat on every record, as an OpenTelemetry Collector groups
+/// records by resource. Six services of four replicas each, named the way
+/// Kubernetes names a deployment's pods.
+fn resource_documents(first_export: usize, exports: usize, rows: usize) -> Vec<Option<String>> {
+    const SERVICES: [&str; 6] = ["checkout", "cart", "payment", "shipping", "frontend", "ads"];
+    (first_export..first_export + exports)
+        .flat_map(|export| {
+            let pod = export % 24;
+            let service = SERVICES[pod / 4];
+            let document = format!(
+                r#"{{"service.name": "{service}", "k8s.pod.name": "{service}-{:08x}-{}", "k8s.node.name": "node-{}", "cloud.region": "us-west-2"}}"#,
+                0x9e37_79b9_u32.wrapping_mul(u32::try_from(pod / 4 + 1).unwrap_or(1)),
+                pod % 4,
+                pod % 5
+            );
+            std::iter::repeat_n(Some(document), rows)
+        })
+        .collect()
+}
+
+/// Values that come in long runs, as a logs table's resource attributes do (one
+/// pod per export), are stored as dictionaries of run-end codes, not as Zstd
+/// frames: a `GROUP BY` of their `json_get_str` answer groups on the dictionary
+/// the scan returns, every stored column of the pod's and the service's keys is
+/// a dictionary in every file, and the answers are the oracle's. Zstd frames of
+/// such a column are smaller than a dictionary whose codes are only bit-packed,
+/// but a scan decompresses every frame it reads, row by row.
+async fn json_key_group_by_reads_dictionaries_of_values_in_runs(
+    fixture: TestFixture,
+) -> TestResult {
+    let schema = base_schema();
+    let name = "json_key_runs";
+    let base_path = fixture.data_path.join(name);
+    let table = Arc::new(
+        CayenneTableProvider::create_table(
+            Arc::clone(&fixture.catalog) as Arc<dyn MetadataCatalog>,
+            CreateTableOptions {
+                table_name: name.to_string(),
+                schema: Arc::clone(&schema),
+                primary_key: vec![],
+                on_conflict: None,
+                base_path: base_path.to_string_lossy().to_string(),
+                partition_column: None,
+                vortex_config: VortexConfig {
+                    compaction_background_interval_ms: 3_600_000,
+                    ..VortexConfig::default()
+                },
+            },
+            shared_runtime_env(),
+        )
+        .await?,
+    );
+    // Two appends of six exports of 5,000 records each: every 8,192-row block
+    // holds two or three runs of a few pods.
+    let first = rows(&schema, 0..30_000, &resource_documents(0, 6, 5_000), None)?;
+    let second = rows(
+        &schema,
+        30_000..60_000,
+        &resource_documents(6, 6, 5_000),
+        None,
+    )?;
+    common::insert_batch(&table, first.clone()).await?;
+    common::insert_batch(&table, second.clone()).await?;
+    table.drain_in_flight_maintenance().await?;
+
+    let stored = assert_stored_columns_exact(&base_path).await?;
+    assert!(
+        stored.files >= 2 && stored.dictionaries >= 4 * stored.files,
+        "every file must store the pod's and the service's text and answers as dictionaries: {stored:?}"
+    );
+
+    let served = session(Rewrite::Served)?;
+    served.register_table("t", Arc::clone(&table) as Arc<dyn TableProvider>)?;
+    let per_pod =
+        "SELECT json_get_str(attributes, 'k8s.pod.name') AS pod, count(*) AS c FROM t GROUP BY 1";
+    // The first query captures the scan view, and caches the footers, that the
+    // next one plans from.
+    served.sql(per_pod).await?.collect().await?;
+    let plan = served.sql(per_pod).await?.create_physical_plan().await?;
+    let groups = aggregate_group_types(&plan)?;
+    assert!(
+        !groups.is_empty()
+            && groups
+                .iter()
+                .all(|types| types.first() == Some(&stored_dictionary_type(DataType::Utf8))),
+        "every aggregate must group on the pods' dictionary, not on expanded strings: {groups:?}\n{}",
+        displayable(plan.as_ref()).indent(true)
+    );
+    assert_rewrite_changes_no_answer(
+        table,
+        oracle(&schema, vec![first, second])?,
+        &[
+            "SELECT json_get_str(attributes, 'k8s.pod.name') AS pod, count(*) AS c FROM {t} GROUP BY 1",
+            "SELECT json_get_str(attributes, 'service.name') AS s, \
+                    json_get_str(attributes, 'k8s.node.name') AS n, count(*) AS c \
+             FROM {t} GROUP BY 1, 2",
+            "SELECT count(*) AS c FROM {t} \
+             WHERE json_get_str(attributes, 'k8s.pod.name') = 'cart-3c6ef372-1'",
+            "SELECT id, json_get_str(attributes, 'k8s.pod.name') FROM {t} WHERE id % 997 = 0",
+        ],
+    )
+    .await
 }
 
 /// A `GROUP BY` of a `json_get_str` answer that every file stores as a dictionary
