@@ -93,7 +93,7 @@ use datafusion_physical_expr::expressions::{
     IsNullExpr, LikeExpr, Literal, NegativeExpr, NotExpr, TryCastExpr,
 };
 use datafusion_physical_expr::utils::split_conjunction;
-use datafusion_physical_expr::{PhysicalExpr, PhysicalExprRef, ScalarFunctionExpr};
+use datafusion_physical_expr::{PhysicalExprRef, ScalarFunctionExpr};
 use futures::FutureExt;
 use futures::future::{BoxFuture, Shared};
 use object_store::path::Path;
@@ -122,13 +122,31 @@ static STORE: LazyLock<Mutex<Store>> = LazyLock::new(|| Mutex::new(Store::new(BU
 static NEXT_CACHE_ID: AtomicU64 = AtomicU64::new(1);
 
 /// A conjunct's identity: its structure, and the columns it reads.
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(Clone)]
 pub(crate) struct ConjunctKey {
     conjunct: PhysicalExprRef,
     /// Every column the conjunct reads, by name and type, from the scan's file
     /// schema. Part of the key so a schema change cannot reuse an answer
     /// computed for a column of another type.
     columns: Vec<FieldRef>,
+}
+
+// Written out rather than derived, as `DataFusion`'s own expressions do: a
+// derive over a `dyn PhysicalExpr` field does not compile
+// (rust-lang/rust#78808).
+impl PartialEq for ConjunctKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.conjunct.eq(&other.conjunct) && self.columns == other.columns
+    }
+}
+
+impl Eq for ConjunctKey {}
+
+impl std::hash::Hash for ConjunctKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.conjunct.hash(state);
+        self.columns.hash(state);
+    }
 }
 
 impl fmt::Debug for ConjunctKey {
