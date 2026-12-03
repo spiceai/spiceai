@@ -511,8 +511,9 @@ def check_share_off_trunk(jobs: dict) -> list[str]:
     return problems
 
 
-# `pip`, `pip3`, `pip3.12` or `-m pip`, then any options before the `install` subcommand.
-PIP_INSTALL = re.compile(r"(?<![\w-])pip(?:3(?:\.\d+)?)?(?:\s+-[\w-]+(?:[= ](?!install\b)[^\s-]\S*)?)*\s+install\b")
+# `pip`, `pip3`, `pip3.12` or `-m pip`, as a word or the end of a quoted path (`"$venv/bin/pip"`),
+# then any options before the `install` subcommand.
+PIP_INSTALL = re.compile(r"(?<![\w-])pip(?:3(?:\.\d+)?)?[\"']?(?:\s+-[\w-]+(?:[= ](?!install\b)[^\s-]\S*)?)*\s+install\b")
 REQUIRE_HASHES = re.compile(r"(?:^|\s)--require-hashes(?:\s|$)")
 SECRET_OTHER_THAN_TOKEN = re.compile(r"\bsecrets\s*(?:\.\s*(?!GITHUB_TOKEN\b)[A-Za-z_]|\[)")
 

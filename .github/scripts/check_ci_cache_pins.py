@@ -100,6 +100,7 @@ REQUIREMENTS = {
     ".github/requirements/bigquery_gate.txt": (".github/workflows/e2e_test_ci.yml",),
     "test/object_store_occ/requirements.txt": (".github/workflows/object_store_wal.yml",),
     ".github/requirements/check_jsonschema.txt": (".github/workflows/generate_json_schema.yml",),
+    ".github/requirements/sqlite_adbc.txt": (".github/actions/setup-sqlite-adbc/action.yml",),
 }
 # The DuckLake bootstrap writes a catalog spiced reads with the DuckDB release
 # test/duckdb_versions.json lists last, so it must pin that duckdb.
@@ -336,7 +337,7 @@ def requirements_errors() -> list:
             else:
                 pinned.setdefault(name, {})[match.group(1).lower().replace("_", "-")] = match.group(2)
         for user in users:
-            installs = [line for line in _logical_lines((ROOT / user).read_text()) if re.search(r"\bpip3?\s+install\b", line)]
+            installs = [line for line in _logical_lines((ROOT / user).read_text()) if re.search(r"\bpip3?(?:\.\d+)?[\"']?\s+install\b", line)]
             if not any(path.name in line and "--require-hashes" in line for line in installs):
                 errors.append(f"{user} does not install {name} with `pip install --require-hashes -r`.")
             for line in installs:

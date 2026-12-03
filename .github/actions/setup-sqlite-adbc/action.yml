@@ -9,7 +9,9 @@ runs:
         sudo apt-get update
         sudo apt-get install -y sqlite3 python3-venv
         python3 -m venv "$RUNNER_TEMP/spicescript-sqlite"
-        "$RUNNER_TEMP/spicescript-sqlite/bin/pip" install 'adbc-driver-sqlite==1.12.0'
+        # From the action's own copy: the driver and every dependency at a pinned version and hash.
+        "$RUNNER_TEMP/spicescript-sqlite/bin/python" -m pip install --require-hashes --only-binary=:all: \
+          -r "$GITHUB_ACTION_PATH/../../requirements/sqlite_adbc.txt"
         "$RUNNER_TEMP/spicescript-sqlite/bin/python" - <<'PYTHON' >> "$GITHUB_ENV"
         import pathlib
         import adbc_driver_sqlite
