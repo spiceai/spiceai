@@ -113,7 +113,7 @@ class PublishReleaseRecordsTest(unittest.TestCase):
         job = yaml.safe_load(workflow.read_text())["jobs"]["record-digests"]
         self.assertEqual(job["needs"], ["resolve", "publish"])
         steps = job["steps"]
-        self.assertEqual(steps[0]["with"]["ref"], "trunk")
+        self.assertEqual(steps[0]["with"]["ref"], "refs/heads/trunk")
         verify = next(s for s in steps if s.get("uses") == "$/.github/actions/verify-attestation")
         self.assertEqual(verify["with"]["release"], "true")
         self.assertEqual(verify["with"]["source-commit"], "${{ needs.resolve.outputs.commit }}")
@@ -317,6 +317,39 @@ class RecordDigestsJobTest(unittest.TestCase):
         self.push_branch(lambda co: (co / "README.md").write_text("x\n"))
         self.push_branch(self.record_the_tag, parent="HEAD")
         self.assert_refused(self.open_pr(self.checkout("attempt")), "is not on trunk")
+
+    def test_a_tag_called_trunk_does_not_put_a_parent_on_trunk(self):
+        # The parent adds another file; a tag named `trunk` on it must not stand in for the branch.
+        other = self.tmp / "other"
+        self.git(self.tmp, "clone", "-q", str(self.remote), str(other))
+        (other / ".github" / "workflows").mkdir(parents=True, exist_ok=True)
+        (other / ".github" / "workflows" / "other.yml").write_text("on: push\n")
+        self.git(other, "add", "-A")
+        self.git(other, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "-m", "off trunk")
+        self.git(other, "push", "-q", "origin", "HEAD:refs/tags/trunk")
+        self.push_branch(self.record_the_tag, parent="HEAD")
+        self.assert_refused(self.open_pr(self.checkout("attempt")), "is not on trunk")
+
+    def test_a_pushed_branch_that_makes_the_file_a_link_or_executable_is_refused(self):
+        # The link's target, or the executable's bytes, are exactly the recorded file.
+        for mode in ("120000", "100755"):
+            with self.subTest(mode=mode):
+                def edit(co, mode=mode):
+                    self.record_the_tag(co)
+                    path = ".github/release-digests.json"
+                    blob = self.git(co, "hash-object", "-w", path).strip()
+                    self.git(co, "update-index", "--cacheinfo", f"{mode},{blob},{path}")
+                    self.git(co, "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                             "commit", "-q", "-m", f"ci: record {self.TAG}'s spiced digests")
+                    self.git(co, "push", "-q", "-f", "origin", f"HEAD:refs/heads/release-digests/{self.TAG}")
+                other = self.tmp / "other"
+                if not other.exists():
+                    self.git(self.tmp, "clone", "-q", str(self.remote), str(other))
+                self.git(other, "checkout", "-q", "-f", "--detach", "origin/trunk")
+                edit(other)
+                self.log.write_text("")
+                self.assert_refused(self.open_pr(self.checkout(f"attempt-{mode}")),
+                                    "makes .github/release-digests.json something other than a regular file")
 
     def test_a_pushed_merge_commit_is_refused(self):
         # Its tree is trunk's with this release recorded, but it brings another history with it.

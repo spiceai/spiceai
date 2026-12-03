@@ -174,9 +174,10 @@ jobs:
       pull-requests: write   # opens it
       attestations: read     # SHA256SUMS's build attestation
     steps:
+      # The trunk branch by its full name: a tag may be called `trunk` too.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: trunk
+          ref: refs/heads/trunk
           persist-credentials: false
 
       # A version without release notes is published as a pre-release (get_release_version.py),
@@ -220,6 +221,8 @@ jobs:
         run: |
           set -euo pipefail
           sums="$RUNNER_TEMP/release/SHA256SUMS"
+          # The trunk commit checked out, by its SHA: a tag may be called `trunk` too.
+          trunk_sha="$(git rev-parse HEAD)"
           python3 .github/scripts/record_release_digests.py --tag "$RELEASE_TAG" --sums "$sums"
           if git diff --quiet -- .github/release-digests.json; then
             echo "$RELEASE_TAG is already recorded on trunk."
@@ -240,8 +243,13 @@ jobs:
               return
             fi
             parent="${ids[1]}"
-            if [ "$(git diff --name-only "$parent" "$commit")" != .github/release-digests.json ]; then
+            if [ "$(git diff --name-only --no-renames "$parent" "$commit")" != .github/release-digests.json ]; then
               echo "$commit changes files other than .github/release-digests.json"
+              return
+            fi
+            # Both read the file's bytes, never its mode, so a link or an executable passes them.
+            if [ "$(git ls-tree "$commit" .github/release-digests.json | cut -d ' ' -f 1-2)" != "100644 blob" ]; then
+              echo "$commit makes .github/release-digests.json something other than a regular file"
               return
             fi
             expected="$RUNNER_TEMP/expected-release-digests.json"
@@ -253,12 +261,12 @@ jobs:
               return
             fi
             # A pull request shows the changes since its merge base with trunk, so the parent must be on trunk.
-            if ! status="$(gh api "repos/$GITHUB_REPOSITORY/compare/$parent...trunk" --jq .status)"; then
-              echo "::error::Could not compare $parent with trunk on GitHub (the error above says why). Run this job again." >&2
+            if ! status="$(gh api "repos/$GITHUB_REPOSITORY/compare/$parent...$trunk_sha" --jq .status)"; then
+              echo "::error::Could not compare $parent with trunk ($trunk_sha) on GitHub (the error above says why). Run this job again." >&2
               exit 1
             fi
             if [ "$status" != identical ] && [ "$status" != ahead ]; then
-              echo "$commit is not on trunk: its parent $parent is not a trunk commit"
+              echo "$commit is not on trunk: its parent $parent is not in the history of trunk at $trunk_sha"
             fi
           }
           # A retry finds what an earlier attempt left: its pull request, or its branch, pushed
