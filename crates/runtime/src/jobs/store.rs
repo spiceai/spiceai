@@ -201,22 +201,25 @@ impl JobStore {
         read_only: bool,
         owner: String,
     ) -> Result<JobState> {
-        self.create_job_with_id(Self::generate_job_id(), request, read_only, owner)
+        self.create_job_with_id(Self::generate_job_id(), request, read_only, owner, None)
             .await
     }
 
-    /// Creates a new pending job under `job_id` and stores it.
+    /// Creates a new pending job under `job_id` and stores it, with the
+    /// `submission_order` the accepting scheduler admitted it in.
     pub async fn create_job_with_id(
         &self,
         job_id: String,
         request: SubmitQueryRequest,
         read_only: bool,
         owner: String,
+        submission_order: Option<u64>,
     ) -> Result<JobState> {
         let mut state = JobState::new_pending(job_id, request.sql, request.parameters)
             .with_owner(owner)
             .with_timeout_seconds(request.timeout_seconds)
-            .with_maximum_size(request.maximum_size);
+            .with_maximum_size(request.maximum_size)
+            .with_submission_order(submission_order);
         state.read_only = read_only;
         // The scheduler that accepted the job holds it until it starts, so the recovery sweep
         // can tell a queued job whose scheduler stopped.

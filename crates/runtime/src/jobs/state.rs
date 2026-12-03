@@ -217,6 +217,14 @@ pub struct JobState {
     /// submitted before the upgrade.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<String>,
+    /// Where the scheduler that accepted this job placed it among its submissions: microseconds
+    /// since the Unix epoch at admission, strictly increasing on that scheduler. A scheduler that
+    /// takes over the queued jobs of one that stopped starts them in this order, so jobs
+    /// submitted within the same millisecond keep their submission order.
+    ///
+    /// `None` for jobs persisted before this field existed; those order by `created_at_ms`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submission_order: Option<u64>,
     /// Object store version for conditional writes (e-tag tracking).
     /// This is not serialized - it's set after reading from object store.
     #[serde(skip)]
@@ -246,6 +254,7 @@ impl JobState {
             maximum_size: None,
             read_only: false,
             owner: None,
+            submission_order: None,
             version: None,
         }
     }
@@ -255,6 +264,22 @@ impl JobState {
     #[must_use]
     pub fn owner_scope(&self) -> &str {
         self.owner.as_deref().unwrap_or(PUBLIC_JOB_OWNER)
+    }
+
+    /// Records where the accepting scheduler placed this job among its submissions.
+    #[must_use]
+    pub(crate) fn with_submission_order(mut self, submission_order: Option<u64>) -> Self {
+        self.submission_order = submission_order;
+        self
+    }
+
+    /// The key a scheduler taking over queued jobs starts them in: the accepting scheduler's
+    /// [`Self::submission_order`], or, for a job persisted before it existed, its creation time
+    /// in the same unit.
+    #[must_use]
+    pub(crate) fn takeover_order(&self) -> u64 {
+        self.submission_order
+            .unwrap_or_else(|| self.created_at_ms.saturating_mul(1_000))
     }
 
     /// Whether `caller` — the storage id of the requesting principal's cache
@@ -384,6 +409,14 @@ impl JobState {
 pub struct JobDriver {
     node: String,
     generation: u64,
+}
+
+/// Gets the current Unix timestamp in microseconds, or 0 if the system clock is before the
+/// Unix epoch.
+pub(crate) fn now_us_or_zero() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_micros()).unwrap_or(u64::MAX))
 }
 
 /// Gets the current Unix timestamp in milliseconds, logging a warning if the system

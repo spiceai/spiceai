@@ -36,7 +36,7 @@ use super::admission::{
     Admission, Budgets, Limits as JobLimits, MAX_JOB_RESULT_BYTES, Refusal, StoredEntry,
 };
 use super::error::Error;
-use super::state::{JobResult, JobState, JobStatus, now_ms_or_zero};
+use super::state::{JobResult, JobState, JobStatus, now_ms_or_zero, now_us_or_zero};
 use super::store::JobStore;
 use runtime_metrics::async_queries::{self as async_query_metrics, ActiveStatus, RejectionReason};
 
@@ -405,10 +405,10 @@ impl JobExecutor {
         // The caller's budget on this scheduler decides first, in memory, so a refused
         // submission writes nothing and an admitted one writes only its job.
         let job_id = JobStore::generate_job_id();
-        let admission = self
+        let (admission, submission_order) = self
             .runner
             .budgets
-            .admit(&owner, &job_id, now_ms_or_zero())
+            .admit_ordered(&owner, &job_id, now_us_or_zero())
             .map_err(refusal_error)?;
         if admission == Admission::Pending {
             self.runner.pending.lock().insert(
@@ -424,7 +424,13 @@ impl JobExecutor {
 
         let state = match self
             .job_store
-            .create_job_with_id(job_id.clone(), request, read_only, owner.clone())
+            .create_job_with_id(
+                job_id.clone(),
+                request,
+                read_only,
+                owner.clone(),
+                Some(submission_order),
+            )
             .await
         {
             Ok(state) => state,
@@ -513,7 +519,9 @@ impl JobExecutor {
                         })
                 })
                 .collect();
-        orphaned.sort_by_key(|job| job.created_at_ms);
+        // In the order the stopped scheduler admitted them: creation times alone tie for jobs
+        // submitted within the same millisecond.
+        orphaned.sort_by_key(|job| job.takeover_order());
         for job in orphaned {
             let job_id = job.job_id.as_str();
             let owner = job.owner_scope().to_string();
@@ -2188,6 +2196,52 @@ mod tests {
         assert_eq!(executor.runner.budgets.counts(PUBLIC_JOB_OWNER), (0, 1));
     }
 
+    /// Queued queries a stopped scheduler admitted within the same millisecond are taken over in
+    /// the order it admitted them, whichever order the job listing returns them in.
+    #[tokio::test]
+    async fn queued_queries_submitted_in_one_millisecond_are_taken_over_in_order() {
+        let store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+        let gone = limited_executor(
+            Arc::new(JobStore::new(Arc::clone(&store), "test", "node-gone")),
+            QUEUE_TWO,
+        );
+        let first = gone
+            .submit(select_one(), true, PUBLIC_JOB_OWNER.to_string())
+            .await
+            .expect("waits");
+        let second = gone
+            .submit(select_one(), true, PUBLIC_JOB_OWNER.to_string())
+            .await
+            .expect("waits");
+        assert!(
+            first.submission_order < second.submission_order,
+            "admitted in submission order: {:?} then {:?}",
+            first.submission_order,
+            second.submission_order
+        );
+        // Created within the same millisecond, and listed with the later one first, as a
+        // listing of jobs with equal creation times may return them.
+        let mut tied = second.clone();
+        tied.created_at_ms = first.created_at_ms;
+        let job_store = Arc::new(JobStore::new(Arc::clone(&store), "test", "node-1"));
+        let executor = limited_executor(Arc::clone(&job_store), QUEUE_ONLY);
+        executor
+            .recover_queued(&[tied, first.clone()], &std::collections::HashSet::new())
+            .await;
+
+        // Room for one: the one admitted first is taken over, the other waits for a later sweep.
+        assert_eq!(
+            driver_of(&job_store, &first.job_id).await.as_deref(),
+            Some("node-1"),
+            "the first admitted is taken over"
+        );
+        assert_eq!(
+            driver_of(&job_store, &second.job_id).await.as_deref(),
+            Some("node-gone"),
+            "the second admitted waits"
+        );
+    }
+
     /// A queued job that names this scheduler but that it does not hold (its submission failed
     /// after the record was written) is failed once the grace period has passed, and left alone
     /// before then.
@@ -2273,6 +2327,13 @@ mod tests {
     /// Limits that admit one running and two queued queries per caller.
     const ONE_EACH_TWO_QUEUED: JobLimits = JobLimits {
         running: 1,
+        pending: 2,
+        stored_bytes: u64::MAX,
+    };
+
+    /// Limits under which every query waits, two per caller, so nothing starts.
+    const QUEUE_TWO: JobLimits = JobLimits {
+        running: 0,
         pending: 2,
         stored_bytes: u64::MAX,
     };
