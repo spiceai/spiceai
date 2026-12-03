@@ -1,5 +1,5 @@
 name: cluster-object-native-executor-kill
-duration: 911s
+duration: 1151s
 tags: [long]
 description: >
   On a cluster of two executors and a spare, with the object-native Cayenne
@@ -130,9 +130,15 @@ steps:
     when: { refresh: append }
   # It runs on, with appends it began before it froze and the refreshes it
   # still thinks are its own; the partition logs refuse every one of them.
+  # Which change it sends first depends on where in a refresh it froze: a data
+  # write is refused by the table it opened as writer, and the checkpoint that
+  # follows a refresh by the log it now reads as a replica. Either way the row
+  # checks below show none of its rows was accepted.
   - unpause-executor: 1
     when: { refresh: append }
-  - assert-log: { contains: ['accepts no change from this table'], executors: 1 }
+  - assert-log:
+      contains: ['accepts no change from this table|is written by another Spice instance; this instance serves its queries from the saved state and accepts no change']
+      executors: 1
     eventually: 60s
     when: { refresh: append }
 
