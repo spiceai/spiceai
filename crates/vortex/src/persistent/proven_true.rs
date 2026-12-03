@@ -213,7 +213,7 @@ fn count_true(flags: &[bool]) -> usize {
 pub(crate) fn proven_true(conjuncts: &[&PhysicalExprRef], file: &FileFacts<'_>) -> Vec<bool> {
     // The conjuncts whose form and columns allow a proof, with the columns
     // they read: only those columns' statistics are converted.
-    let candidates: Vec<Option<HashSet<df_expr::Column>>> = conjuncts
+    let candidates: Vec<Option<_>> = conjuncts
         .iter()
         .map(|conjunct| {
             if !never_null_over_non_null_columns(conjunct, file.schema) {
