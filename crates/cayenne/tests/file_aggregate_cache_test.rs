@@ -374,7 +374,11 @@ impl Fixture {
             let actual = rendered(&self.ctx, &sql).await?;
             let after = self.table.file_aggregate_cache_counters();
             let expected = rendered(&oracle, &sql).await?;
-            if expected.is_empty() || expected.iter().any(|row| row.iter().any(|v| v == "0")) {
+            // The five-minute window holds no row until the fifth file lands;
+            // every other statement must find rows.
+            let vacuous =
+                expected.is_empty() || expected.iter().any(|row| row.iter().any(|v| v == "0"));
+            if vacuous && *name != "errors_5m" {
                 return Err(format!(
                     "{label}: {name} over the window ending {now} must find rows, so the comparison is not vacuous; the oracle answered {expected:?}"
                 )

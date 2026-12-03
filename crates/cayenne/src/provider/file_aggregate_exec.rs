@@ -728,31 +728,47 @@ impl ScanFile {
         u64::try_from(next).is_ok_and(|end| end == self.size)
     }
 
-    /// The digest of the file's position-delete selection: `Some(None)` when
-    /// it has none, `None` when its access plan cannot be keyed (its splits
-    /// disagree, or it decides filter conjuncts).
-    fn deletions(&self) -> Option<Option<[u8; 32]>> {
-        let digests: Vec<Option<[u8; 32]>> = self
+    /// The file's deleted rows, or `None` when its access plan cannot be keyed
+    /// (its splits disagree, or it decides filter conjuncts).
+    fn deletions(&self) -> Option<DeletedRows> {
+        let digests: Vec<DeletedRows> = self
             .splits
             .iter()
-            .map(|split| deletion_digest(split.extensions.get::<VortexAccessPlan>()))
+            .map(|split| deleted_rows(split.extensions.get::<VortexAccessPlan>()))
             .collect::<Option<_>>()?;
         let first = *digests.first()?;
         digests.iter().all(|digest| *digest == first).then_some(first)
     }
 }
 
+/// The rows a file's access plan leaves out of its scan.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DeletedRows {
+    Nothing,
+    /// A digest of the selection that leaves them out.
+    Digest([u8; 32]),
+}
+
+impl DeletedRows {
+    fn digest(self) -> Option<[u8; 32]> {
+        match self {
+            Self::Nothing => None,
+            Self::Digest(digest) => Some(digest),
+        }
+    }
+}
+
 /// See [`ScanFile::deletions`].
-fn deletion_digest(plan: Option<&VortexAccessPlan>) -> Option<Option<[u8; 32]>> {
+fn deleted_rows(plan: Option<&VortexAccessPlan>) -> Option<DeletedRows> {
     let Some(plan) = plan else {
-        return Some(None);
+        return Some(DeletedRows::Nothing);
     };
     if !plan.decided_conjuncts().is_empty() {
         return None;
     }
     let mut hasher = blake3::Hasher::new();
     match plan.selection() {
-        None | Some(Selection::All) => return Some(None),
+        None | Some(Selection::All) => return Some(DeletedRows::Nothing),
         Some(Selection::IncludeByIndex(rows)) => {
             hasher.update(b"include_by_index");
             for row in rows.iter() {
@@ -774,7 +790,7 @@ fn deletion_digest(plan: Option<&VortexAccessPlan>) -> Option<Option<[u8; 32]>> 
             rows.serialize_into(&mut hasher).ok()?;
         }
     }
-    Some(Some(*hasher.finalize().as_bytes()))
+    Some(DeletedRows::Digest(*hasher.finalize().as_bytes()))
 }
 
 /// The scan's data files, each with all its splits, in the order the scan
@@ -808,10 +824,7 @@ enum Plan {
     /// the filter's range conjuncts.
     Ordinary { unproven: bool },
     /// Cacheable under `shapes[shape]`, with its deletion digest.
-    Cacheable {
-        shape: usize,
-        deletions: Option<[u8; 32]>,
-    },
+    Cacheable { shape: usize, deletions: DeletedRows },
 }
 
 /// The cached run for `input`, or `None` when it runs unchanged: its plan is
@@ -824,6 +837,28 @@ async fn plan_cached_run(
     let Some(matched) = match_plan(input) else {
         return Ok(None);
     };
+    let Some(classified) = classify_files(&matched, context).await? else {
+        return Ok(None);
+    };
+    take_from_cache(input, &matched, classified)
+}
+
+/// The scan's files, what a run does with each, and the plan shapes of the
+/// cacheable ones.
+struct Classified {
+    files: Vec<ScanFile>,
+    plans: Vec<Plan>,
+    shapes: Vec<Arc<ShapeKey>>,
+}
+
+/// Proves the scan's filter conjuncts on every file of the scan and sorts the
+/// files into those the ordinary scan reads and those the cache may serve,
+/// with the shape each of those is cached under. `None` when the filter is
+/// not deterministic or two files share a name.
+async fn classify_files(
+    matched: &Matched,
+    context: &Arc<TaskContext>,
+) -> Result<Option<Classified>> {
     let conjuncts: Vec<PhysicalExprRef> = matched
         .source
         .filter()
@@ -890,17 +925,35 @@ async fn plan_cached_run(
             .map(|(conjunct, _)| Arc::clone(conjunct))
             .collect();
         let key = ShapeKey::new(Arc::clone(&matched.plan), residual);
-        let shape = match shapes.iter().position(|shape| **shape == key) {
-            Some(shape) => shape,
-            None => {
-                shapes.push(Arc::new(key));
-                shapes.len() - 1
-            }
+        let shape = if let Some(shape) = shapes.iter().position(|shape| **shape == key) {
+            shape
+        } else {
+            shapes.push(Arc::new(key));
+            shapes.len() - 1
         };
         plans.push(Plan::Cacheable { shape, deletions });
     }
-    let admitted = matched.cache.admit(&shapes);
+    Ok(Some(Classified {
+        files,
+        plans,
+        shapes,
+    }))
+}
 
+/// Takes each cacheable file of an admitted shape from the cache, or plans
+/// the fill of its entry, and plans the ordinary scan of every other file.
+/// `None` when no file is taken.
+fn take_from_cache(
+    input: &Arc<dyn ExecutionPlan>,
+    matched: &Matched,
+    classified: Classified,
+) -> Result<Option<CachedRun>> {
+    let Classified {
+        files,
+        plans,
+        shapes,
+    } = classified;
+    let admitted = matched.cache.admit(&shapes);
     let schema = input.schema();
     let concurrency = matched.source.resolved_scan_concurrency(&matched.config);
     let mut fills: Vec<Item> = Vec::new();
@@ -915,19 +968,20 @@ async fn plan_cached_run(
             }
             Plan::Cacheable { shape, deletions } => (shape, deletions),
         };
-        if !admitted.get(shape).copied().unwrap_or(false) {
-            continue;
-        }
-        let Some(shape) = shapes.get(shape) else {
+        let Some(shape) = shapes
+            .get(shape)
+            .filter(|_| admitted.get(shape).copied().unwrap_or(false))
+        else {
             continue;
         };
-        match matched.cache.lookup(
+        let lookup = matched.cache.lookup(
             file_name(&file.location),
             file.size,
-            deletions,
+            deletions.digest(),
             shape,
             &schema,
-        ) {
+        );
+        match lookup {
             Lookup::Hit(batches) => {
                 let Ok(batches) = batches
                     .iter()
@@ -940,7 +994,7 @@ async fn plan_cached_run(
                 taken.insert(file.location.clone());
             }
             Lookup::Fill(fill) => {
-                let Ok(plan) = file_plan(input, &matched, &file.splits, concurrency) else {
+                let Ok(plan) = file_plan(input, matched, &file.splits, concurrency) else {
                     continue;
                 };
                 if plan.schema() != schema {
@@ -964,7 +1018,7 @@ async fn plan_cached_run(
         return Ok(None);
     }
 
-    let ordinary = ordinary_plan(input, &matched, &taken)?;
+    let ordinary = ordinary_plan(input, matched, &taken)?;
     if ordinary.schema() != schema
         || ordinary.output_partitioning().partition_count()
             != input.output_partitioning().partition_count()
@@ -1124,14 +1178,17 @@ mod tests {
             let plan = VortexAccessPlan::default().with_selection(Selection::ExcludeRoaring(
                 rows.iter().copied().collect(),
             ));
-            deletion_digest(Some(&plan)).expect("keyable")
+            deleted_rows(Some(&plan)).expect("keyable")
         };
-        assert_eq!(deletion_digest(None), Some(None));
-        assert_eq!(deletion_digest(Some(&VortexAccessPlan::default())), Some(None));
-        assert!(excluded(&[1, 2]).is_some());
+        assert_eq!(deleted_rows(None), Some(DeletedRows::Nothing));
+        assert_eq!(
+            deleted_rows(Some(&VortexAccessPlan::default())),
+            Some(DeletedRows::Nothing)
+        );
+        assert!(excluded(&[1, 2]).digest().is_some());
         assert_ne!(excluded(&[1, 2]), excluded(&[1, 3]));
         assert_eq!(excluded(&[1, 2]), excluded(&[1, 2]));
         let decided = VortexAccessPlan::default().with_decided_conjuncts(vec![lit(1)]);
-        assert_eq!(deletion_digest(Some(&decided)), None);
+        assert_eq!(deleted_rows(Some(&decided)), None);
     }
 }
