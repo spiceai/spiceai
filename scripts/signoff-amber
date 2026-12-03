@@ -238,9 +238,20 @@ create_pool_box() {
     info "Adding sign-off box ${name}, a copy of ${source} (its build stays warm)…"
     answer=$(amber_json box fork "$source" --name "$name" --label "$BOX_LABEL" --idempotency-key "${key}-fork") || true
     if id=$(new_box_id "$name" "$listing" "$answer"); then
-      # The copy carries the source's reservation, if it had one; it would keep
-      # the new box looking busy until it lapsed. Best effort: it lapses anyway.
-      amber_json box exec "$id" --timeout 120 -- bash -c 'rm -rf "$HOME/.spiceai-signoff/reserved"' >/dev/null 2>&1 || true
+      # In the copy: drop the source's reservation, if it had one (it would
+      # keep the new box looking busy until it lapsed). And when the source's
+      # run did not mark its build (a runner from before building-since), mark
+      # it from the lease holder's start, so the copy's first run still drops
+      # what that build left; a holder from an earlier, finished run only makes
+      # it rebuild more. Best effort: a run in a copy that missed this is no
+      # worse off than one killed mid-build.
+      amber_json box exec "$id" --timeout 120 -- bash -c '
+        s="$HOME/.spiceai-signoff"
+        rm -rf "$s/reserved"
+        if [ ! -e "$s/building-since" ] && [ -f "$s/lease.holder" ]; then
+          since=$(sed -n "s/.* since \([0-9TZ:-]*\)$/\1/p" "$s/lease.holder")
+          [ -z "$since" ] || printf "%s\n" "$since" >"$s/building-since"
+        fi' >/dev/null 2>&1 || true
       echo "$id"
       return 0
     fi

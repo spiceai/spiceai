@@ -115,7 +115,8 @@ case "$1 ${2:-}" in
       fi
       id="box_$(( n + 1 ))"
       if [[ "$src" == box_test ]]; then from="$W/box"; else from="$W/boxes/$src"; fi
-      mkdir -p "$W/boxes"; cp -a "$from" "$W/boxes/$id"
+      # A new box: nothing of an earlier test's box of that id.
+      rm -rf "${W:?}/boxes/${id:?}"; mkdir -p "$W/boxes"; cp -a "$from" "$W/boxes/$id"
       echo "$key $id" >>"$W/keys"; echo "$id" >>"$W/boxes.list"; echo "$id $name" >>"$W/names"
       echo "$src $id" >>"$W/forks"
     fi
@@ -714,6 +715,14 @@ print("\n".join(sorted(sys.argv[2:], key=lambda x: hashlib.sha256(f"{b}\n{x}".en
   check "with every box busy, the pool grows by forking its oldest box (not the branch's first choice)" "$ok" "got $got; forks: $(cat "$W/forks"); $(tail -3 "$W/launch.out")"
   check "…without the copied reservation" "$(holds_not grep -q someone-else "$W/boxes/box_3/.spiceai-signoff/reserved/by")" "$(cat "$W/boxes/box_3/.spiceai-signoff/reserved/by" 2>&1)"
   check "…and says the copy stays warm" "$(holds grep -q "a copy of box_a" "$W/launch.out")" "$(cat "$W/launch.out")"
+  # hold() wrote box_a's holder without a time; give it one, as a runner from
+  # before the build mark writes it, and fork again.
+  printf 'run old-runner: x @ 0123456789ab since 2026-01-02T03:04:05Z\n' >"$W/boxes/box_a/.spiceai-signoff/lease.holder"
+  rm -f "$W/boxes/box_a/.spiceai-signoff/building-since"
+  hold box_3
+  got=$(SIGNOFF_AMBER_BOXES=4 launch "$br")
+  check "a copy of a box whose run left no build mark is marked from its lease holder" \
+    "$(holds [ "$(cat "$W/boxes/$got/.spiceai-signoff/building-since" 2>/dev/null)" = 2026-01-02T03:04:05Z ])" "got $got: $(ls -a "$W/boxes/$got/.spiceai-signoff" 2>&1 | tr '\n' ' '); forks: $(tr '\n' ' ' <"$W/forks"); holder: $(cat "$W/boxes/$got/.spiceai-signoff/lease.holder"); execs: $(grep "box exec $got" "$W/amber.log" | cut -c1-60 | tr '\n' '|')"
   release
   pool_setup box_a; : >"$W/forks"; hold box_a
   got=$(STUB_FORK_FAIL=1 launch g2)
