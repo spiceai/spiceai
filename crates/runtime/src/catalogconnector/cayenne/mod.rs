@@ -264,19 +264,28 @@ mod tests {
         .expect("single-prefixed Cayenne catalog params should validate");
         let map = engine_params(&params);
 
-        // The engine reads params by unprefixed name; the values pass through
-        // untouched, so the engine owns every parse and clamp.
-        let expected: HashMap<String, String> = [
-            ("data_dir", "/tmp/cayenne-data"),
-            ("upload_concurrency", "0"),
-            ("write_concurrency", "8"),
-            ("inline_max_rows", "0"),
-            ("inline_flush_max_bytes", "2097152"),
-            ("pk_conflict_detection", "none"),
-        ]
-        .into_iter()
-        .map(|(k, v)| (k.to_string(), v.to_string()))
-        .collect();
+        // The engine reads params by unprefixed name: each declared default from
+        // the spec, overridden by what the catalog sets, passed through untouched
+        // so the engine owns every parse and clamp.
+        let mut expected: HashMap<String, String> = PARAMETERS
+            .iter()
+            .filter_map(|spec| {
+                spec.default
+                    .map(|default| (spec.name.to_string(), default.to_string()))
+            })
+            .collect();
+        expected.extend(
+            [
+                ("data_dir", "/tmp/cayenne-data"),
+                ("upload_concurrency", "0"),
+                ("write_concurrency", "8"),
+                ("inline_max_rows", "0"),
+                ("inline_flush_max_bytes", "2097152"),
+                ("pk_conflict_detection", "none"),
+            ]
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v.to_string())),
+        );
         assert_eq!(map, expected);
     }
 
