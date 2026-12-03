@@ -44,7 +44,6 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use arrow::array::RecordBatch;
-use arrow_schema::SchemaRef;
 use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::execution::TaskContext;
 use datafusion::logical_expr::Operator;
@@ -72,7 +71,8 @@ use datafusion_datasource::source::DataSourceExec;
 use datafusion_physical_expr::expressions::BinaryExpr;
 use datafusion_physical_expr::utils::split_conjunction;
 use datafusion_physical_expr::{PhysicalExpr, PhysicalExprRef};
-use futures::{Stream, StreamExt, TryStreamExt};
+use futures::future::BoxFuture;
+use futures::{FutureExt, Stream, StreamExt, TryStreamExt};
 use object_store::path::Path;
 use parking_lot::Mutex;
 use runtime_datafusion::execution_plan::schema_cast::SchemaCastScanExec;
@@ -532,7 +532,7 @@ fn aggregate_parts(aggregate: &AggregateExec, parts: &mut Vec<Part>) -> Option<(
     let plan: &dyn ExecutionPlan = aggregate;
     let plain_partial = *aggregate.mode() == AggregateMode::Partial
         && aggregate.limit_options().is_none()
-        && aggregate.dynamic_filter_expr().is_none()
+        && plan.dynamic_expressions_produced().is_empty()
         && aggregate.filter_expr().iter().all(Option::is_none)
         && !aggregate.group_expr().has_grouping_set()
         && matches!(aggregate.input_order_mode(), InputOrderMode::Linear)
@@ -840,17 +840,30 @@ async fn plan_cached_run(
         .runtime_env()
         .object_store(&matched.config.object_store_url)?;
 
-    let proofs: Vec<Result<Vec<bool>>> = futures::stream::iter(files.iter().map(|file| {
-        matched.source.conjuncts_proven_true(
-            Arc::clone(&object_store),
-            &matched.config,
-            &file.splits[0],
-            &conjuncts,
-        )
-    }))
-    .buffered(PROOF_CONCURRENCY)
-    .collect()
-    .await;
+    // Boxed before they are streamed: a closure inside the stream would make
+    // this future's `Send` bound depend on a higher-ranked lifetime the
+    // compiler cannot prove.
+    let mut proving: Vec<BoxFuture<'_, Result<Vec<bool>>>> = Vec::with_capacity(files.len());
+    for file in &files {
+        let Some(split) = file.splits.first() else {
+            return Ok(None);
+        };
+        proving.push(
+            matched
+                .source
+                .conjuncts_proven_true(
+                    Arc::clone(&object_store),
+                    &matched.config,
+                    split,
+                    &conjuncts,
+                )
+                .boxed(),
+        );
+    }
+    let proofs: Vec<Result<Vec<bool>>> = futures::stream::iter(proving)
+        .buffered(PROOF_CONCURRENCY)
+        .collect()
+        .await;
 
     let mut shapes: Vec<Arc<ShapeKey>> = Vec::new();
     let mut plans: Vec<Plan> = Vec::with_capacity(files.len());
