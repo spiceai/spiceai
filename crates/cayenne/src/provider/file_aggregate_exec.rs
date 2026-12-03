@@ -430,8 +430,8 @@ struct Matched {
 
 /// The parts of `plan` a cached run rebuilds, when `plan` is a partial
 /// aggregate over a Cayenne file scan whose shape the cache can key: through
-/// projections, filters, casts, byte counting and unions whose other inputs
-/// hold only in-memory rows. `None` for any other node, nested Cayenne scan,
+/// projections, filters, casts, byte counting, round-robin repartitioning and
+/// unions whose other inputs hold only in-memory rows. `None` for any other node, nested Cayenne scan,
 /// expression that is not deterministic, or scan with a limit or partition
 /// columns.
 fn match_plan(plan: &Arc<dyn ExecutionPlan>) -> Option<Matched> {
@@ -496,6 +496,17 @@ fn match_plan(plan: &Arc<dyn ExecutionPlan>) -> Option<Matched> {
         } else if node.is::<CooperativeExec>() {
             parts.push(Part::Tag("cooperative"));
             node = single_child(node)?;
+        } else if let Some(repartition) = node.downcast_ref::<RepartitionExec>() {
+            // Spreads the scan's batches over more partitions when it has few
+            // files; it changes no row, and whether it is there depends on the
+            // file count, so it is not part of the shape. A file's own plan
+            // leaves it out (see `file_plan`).
+            if !matches!(repartition.partitioning(), Partitioning::RoundRobinBatch(_))
+                || repartition.preserve_order()
+            {
+                return None;
+            }
+            node = repartition.input();
         } else if node.is::<RuntimeRestrictedScanExec>() {
             // Narrows the files only by a completed dynamic filter, which a
             // cached run refuses (see `plan_cached_run`).
@@ -1056,7 +1067,24 @@ fn file_plan(
             .with_scan_concurrency(ScanConcurrency::Explicit(concurrency)),
     );
     let scan: Arc<dyn ExecutionPlan> = DataSourceExec::from_data_source(config);
-    replace_scan(input, &matched.scan, &scan, &matched.memory)
+    let plan = replace_scan(input, &matched.scan, &scan, &matched.memory)?;
+    // The file's own plan runs one partition per split, each taken by
+    // whichever output partition is free, so it needs no round-robin
+    // spreading; with the in-memory rows replaced, every round-robin
+    // repartition left is one `match_plan` accepted above the file scan.
+    plan.transform_up(|node| {
+        let child = node
+            .downcast_ref::<RepartitionExec>()
+            .filter(|repartition| {
+                matches!(repartition.partitioning(), Partitioning::RoundRobinBatch(_))
+            })
+            .map(|repartition| Arc::clone(repartition.input()));
+        Ok(match child {
+            Some(child) => Transformed::yes(child),
+            None => Transformed::no(node),
+        })
+    })
+    .data()
 }
 
 /// `input` with its file scan listing every file but those in `taken`, in the

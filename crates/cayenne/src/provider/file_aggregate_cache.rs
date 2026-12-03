@@ -63,7 +63,8 @@ limitations under the License.
 //! # What is cached
 //!
 //! Only a partial aggregate directly over a Cayenne scan, through projections,
-//! filters, casts and unions with the table's in-memory rows, whose every
+//! filters, casts, round-robin repartitioning and unions with the table's
+//! in-memory rows, whose every
 //! expression is deterministic and whose aggregate functions merge states
 //! (`count`, `sum`, `min`, `max`, `avg`, the variance and standard deviation
 //! family, `bool_and`/`bool_or`, `approx_distinct`, `approx_median`,
