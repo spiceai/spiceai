@@ -18,7 +18,9 @@ limitations under the License.
 
 use super::{
     super::actions,
-    Domain, invalid,
+    Domain,
+    domain::{Blobs, table_stats_action},
+    invalid,
     publish::{rewrite_inline, snapshot_manifest_action},
     validate_uuid,
 };
@@ -762,9 +764,18 @@ impl MetadataCatalog for Domain {
         self.add_partition_with_folder(partition, None, None).await
     }
     async fn upsert_table_statistics(&self, stats: &TableStatistics) -> CatalogResult<()> {
-        let mut inner = self.inner.take().await;
-        let action = inner.table_stats_action(stats).await?;
-        inner.commit(vec![action]).await
+        let blobs = self.blobs().await?;
+        let (blob, ndv) = futures::try_join!(blobs.put(&stats.statistics_blob), async {
+            match &stats.ndv_sketches {
+                Some(bytes) => blobs.put(bytes).await.map(Some),
+                None => Ok(None),
+            }
+        })?;
+        self.inner
+            .take()
+            .await
+            .commit(vec![table_stats_action(stats, blob, ndv)])
+            .await
     }
     async fn clear_table_statistics(&self, table_id: &str) -> CatalogResult<()> {
         self.inner
@@ -777,10 +788,11 @@ impl MetadataCatalog for Domain {
         &self,
         stats: &SnapshotFileStatistics,
     ) -> CatalogResult<()> {
-        let mut inner = self.inner.take().await;
-        inner.blob(&stats.statistics_blob).await?;
-        inner
-            .commit(vec![actions::set_file_stats(ObjRef::of, stats)])
+        let blob = self.blobs().await?.put(&stats.statistics_blob).await?;
+        self.inner
+            .take()
+            .await
+            .commit(vec![actions::set_file_stats(|_| blob.clone(), stats)])
             .await
     }
     async fn clear_snapshot_file_statistics_except(
@@ -1719,6 +1731,16 @@ impl Domain {
             .commit(vec![actions::retire_files(table_id, &keys)])
             .await?;
         Ok(Some(keys))
+    }
+
+    /// The log's blob store, for uploads made before taking its state so a
+    /// commit on the log never waits for them. Refused while the log accepts
+    /// no change, so a replica uploads nothing; the commit checks again, since
+    /// the log may stop accepting changes in between.
+    async fn blobs(&self) -> CatalogResult<Blobs> {
+        let inner = self.inner.take().await;
+        inner.ensure_accepting()?;
+        Ok(inner.blobs())
     }
 }
 

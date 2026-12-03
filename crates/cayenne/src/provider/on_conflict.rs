@@ -1230,6 +1230,17 @@ impl PkDeletionSnapshot {
         }
     }
 
+    /// Whether this snapshot may hold a deletion at or below sequence `seq`,
+    /// erring toward `true` (see `DeletionIndex::holds_delete_at_or_below`).
+    /// `false` for `PositionBased`, matching `delete_len`.
+    pub(crate) fn holds_delete_at_or_below(&self, seq: i64) -> bool {
+        match self {
+            Self::PositionBased => false,
+            Self::Int64Pk { tombstones } => tombstones.holds_delete_at_or_below(seq),
+            Self::RowConverterBased { tombstones } => tombstones.holds_delete_at_or_below(seq),
+        }
+    }
+
     /// Count of re-insert records in this snapshot — keys whose tombstone is
     /// superseded by a later insert.
     ///

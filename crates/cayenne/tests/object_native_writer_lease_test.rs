@@ -34,7 +34,7 @@ use object_store::memory::InMemory;
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
 use object_store_sim::Op;
-use object_store_sim::fault::{Fault, FaultStore};
+use object_store_sim::fault::{Applied, Fault, FaultStore};
 
 const LOCATION: &str = "s3://bucket/state/cayenne/v1";
 const TABLE: &str = "orders";
@@ -51,6 +51,14 @@ fn schema() -> Arc<Schema> {
 /// `(count, sum(v))` of the rows `ids` with `v = id * 10`.
 fn expected(ids: impl Iterator<Item = i64>) -> (i64, i64) {
     ids.fold((0, 0), |(count, sum), id| (count + 1, sum + id * 10))
+}
+
+/// Whether `request` stored a whole data file: a small one is one PUT, a
+/// larger one a completed multipart upload.
+fn uploaded_data_file(request: &Applied) -> bool {
+    matches!(request.op, Op::Put | Op::MultipartComplete)
+        && request.path.as_ref().ends_with(".vortex")
+        && request.result.is_ok()
 }
 
 /// One process of instance `identity` over the shared objects. Its requests go
@@ -544,14 +552,19 @@ async fn a_writer_that_cannot_renew_its_lease_deletes_nothing_its_successor_comm
     );
     // Every data file B uploaded is still in the store: B committed each one
     // in an acknowledged insert (none of them was retired since).
-    for request in b.requests.log() {
-        if request.op == Op::MultipartComplete && request.path.as_ref().ends_with(".vortex") {
-            assert!(
-                objects.head(&request.path).await.is_ok(),
-                "B's committed data file {} is gone from the store",
-                request.path
-            );
-        }
+    let b_files: Vec<Path> = b
+        .requests
+        .log()
+        .iter()
+        .filter(|request| uploaded_data_file(request))
+        .map(|request| request.path.clone())
+        .collect();
+    assert_ne!(b_files, Vec::<Path>::new(), "B uploaded data files");
+    for path in b_files {
+        assert!(
+            objects.head(&path).await.is_ok(),
+            "B's committed data file {path} is gone from the store"
+        );
     }
     let deletes: Vec<String> = a
         .requests
@@ -802,14 +815,16 @@ async fn a_writer_whose_clock_stood_still_deletes_nothing_its_successor_commits(
     a_table.reclaim_retired_snapshots_now().await;
 
     let mut missing = Vec::new();
+    let mut checked = 0;
     for request in b.requests.log() {
-        if request.op == Op::MultipartComplete
-            && request.path.as_ref().ends_with(".vortex")
-            && objects.head(&request.path).await.is_err()
-        {
-            missing.push(request.path.to_string());
+        if uploaded_data_file(&request) {
+            checked += 1;
+            if objects.head(&request.path).await.is_err() {
+                missing.push(request.path.to_string());
+            }
         }
     }
+    assert_ne!(checked, 0, "B uploaded data files");
     assert_eq!(
         missing,
         Vec::<String>::new(),
@@ -887,9 +902,7 @@ async fn a_writer_taken_over_mid_sweep_with_deletes_in_flight_deletes_nothing_it
         .requests
         .log()
         .into_iter()
-        .find(|request| {
-            request.op == Op::MultipartComplete && request.path.as_ref().ends_with(".vortex")
-        })
+        .find(uploaded_data_file)
         .and_then(|request| {
             request
                 .path
@@ -1000,14 +1013,16 @@ async fn a_writer_taken_over_mid_sweep_with_deletes_in_flight_deletes_nothing_it
     );
 
     let mut missing = Vec::new();
+    let mut checked = 0;
     for request in a.requests.log().into_iter().chain(b.requests.log()) {
-        if request.op == Op::MultipartComplete
-            && request.path.as_ref().ends_with(".vortex")
-            && objects.head(&request.path).await.is_err()
-        {
-            missing.push(request.path.to_string());
+        if uploaded_data_file(&request) {
+            checked += 1;
+            if objects.head(&request.path).await.is_err() {
+                missing.push(request.path.to_string());
+            }
         }
     }
+    assert_ne!(checked, 0, "A and B uploaded data files");
     assert_eq!(
         missing,
         Vec::<String>::new(),
