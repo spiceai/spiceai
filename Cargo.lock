@@ -16719,7 +16719,7 @@ checksum = "d3edd4d5d42c92f0a659926464d4cce56b562761267ecf0f469d85b7de384175"
 
 [[package]]
 name = "redact"
-version = "2.4.3"
+version = "2.4.4-unstable"
 dependencies = [
  "percent-encoding",
 ]
