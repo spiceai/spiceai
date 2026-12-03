@@ -496,11 +496,12 @@ is verified:
 A cached archive is verified again each time, and `spiced` is unpacked from it
 into a new directory of the run's own under `RUNNER_TEMP` (or the system
 temporary directory), with a random name that only this run creates, readable
-by its user alone. A temporary directory on a path another user could rename in
-is refused: one that belongs to another user, or that other users may write
-without the sticky bit. An older cache, `~/.cache/spicescript/spiced-<version>/`,
-is never used. The binary's `--version` is checked too. The output names the
-release behind each `from:`, and each run the release it starts on:
+by its user alone. spicescript trusts the path to that temporary directory as
+it trusts the checkout, so `RUNNER_TEMP` and `TMPDIR` must not be on a path
+where other users can rename entries. An older cache,
+`~/.cache/spicescript/spiced-<version>/`, is never used. The binary's
+`--version` is checked too. The output names the release behind each `from:`,
+and each run the release it starts on:
 
 ```
 from 2.3.x: v2.3.4 (newest recorded), $RUNNER_TEMP/spicescript-<random>/spiced-2.3.4/spiced
