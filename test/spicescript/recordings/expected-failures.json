@@ -1159,6 +1159,68 @@
       "pattern": "answer differs from the expected one: DataMismatch \\{ column: \"duplicate_rows\", row_number: [0-9]+, expected: \"\\\\\"0\\\\\"\", actual: \"\\\\\"[1-9][0-9]*\\\\\"\" \\}"
     }
   ],
+  "postgres-catalog-cdc": [
+    {
+      "run": "postgres-catalog-cdc",
+      "who": "file",
+      "key": "query: SELECT * FROM pg_${variant.name}.public.items",
+      "kind": "error",
+      "signature": "Acceleration not ready; loading initial data for __catalog_accel_pg_\\w+__public__\\w+",
+      "pattern": "Acceleration not ready; loading initial data for __catalog_accel_pg_\\w+__public__\\w+",
+      "group": "cdc-postgres",
+      "may-pass": true
+    },
+    {
+      "run": "postgres-catalog-cdc",
+      "who": "file",
+      "key": "query: SELECT * FROM pg_${variant.name}.public.ri_using_index",
+      "kind": "error",
+      "signature": "Acceleration not ready; loading initial data for __catalog_accel_pg_\\w+__public__\\w+",
+      "pattern": "Acceleration not ready; loading initial data for __catalog_accel_pg_\\w+__public__\\w+",
+      "group": "cdc-postgres",
+      "may-pass": true
+    },
+    {
+      "run": "postgres-catalog-cdc",
+      "who": "file",
+      "key": "query: SELECT * FROM pg_${variant.name}.public.ri_full",
+      "kind": "error",
+      "signature": "Acceleration not ready; loading initial data for __catalog_accel_pg_\\w+__public__\\w+",
+      "pattern": "Acceleration not ready; loading initial data for __catalog_accel_pg_\\w+__public__\\w+",
+      "group": "cdc-postgres",
+      "may-pass": true
+    },
+    {
+      "run": "postgres-catalog-cdc",
+      "who": "file_object_native",
+      "key": "query: SELECT * FROM pg_${variant.name}.public.items",
+      "kind": "error",
+      "signature": "Acceleration not ready; loading initial data for __catalog_accel_pg_\\w+__public__\\w+",
+      "pattern": "Acceleration not ready; loading initial data for __catalog_accel_pg_\\w+__public__\\w+",
+      "group": "cdc-postgres",
+      "may-pass": true
+    },
+    {
+      "run": "postgres-catalog-cdc",
+      "who": "file_object_native",
+      "key": "query: SELECT * FROM pg_${variant.name}.public.ri_using_index",
+      "kind": "error",
+      "signature": "Acceleration not ready; loading initial data for __catalog_accel_pg_\\w+__public__\\w+",
+      "pattern": "Acceleration not ready; loading initial data for __catalog_accel_pg_\\w+__public__\\w+",
+      "group": "cdc-postgres",
+      "may-pass": true
+    },
+    {
+      "run": "postgres-catalog-cdc",
+      "who": "file_object_native",
+      "key": "query: SELECT * FROM pg_${variant.name}.public.ri_full",
+      "kind": "error",
+      "signature": "Acceleration not ready; loading initial data for __catalog_accel_pg_\\w+__public__\\w+",
+      "pattern": "Acceleration not ready; loading initial data for __catalog_accel_pg_\\w+__public__\\w+",
+      "group": "cdc-postgres",
+      "may-pass": true
+    }
+  ],
   "postgres-cdc-atomicity": [
     {
       "run": "postgres-cdc-atomicity",
