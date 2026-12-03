@@ -20,8 +20,10 @@ variants:
   memory-durability: {}
   file-durability:
     datasets: { events: { acceleration: { params: { cayenne_cdc_durability: file } } } }
-  # The prototype object-native Cayenne metastore, with each durability.
-  object-native-memory-durability:
+  # The prototype object-native Cayenne metastore, by default and with
+  # `cayenne_cdc_durability: file`. There the parameter is ignored: a change is
+  # visible once committed, so the table runs the `file` path either way.
+  object-native-default-durability:
     spicepod: { runtime: { params: { cayenne_vnext: enabled } } }
   object-native-file-durability:
     spicepod: { runtime: { params: { cayenne_vnext: enabled } } }
@@ -90,9 +92,9 @@ steps:
   # The `events` line: the runtime's own Cayenne tables log `cdc_durability=file`
   # in every variant.
   - assert-log: { contains: 'cdc_durability=memory,.* table=events ' }
-    only: [memory-durability, object-native-memory-durability]
+    only: memory-durability
   - assert-log: { contains: 'cdc_durability=file,.* table=events ' }
-    only: [file-durability, object-native-file-durability]
+    only: [file-durability, object-native-default-durability, object-native-file-durability]
 
   # Appended, served, then killed before anything else happens.
   - source-exec: { src: "INSERT INTO events SELECT i, TIMESTAMPTZ '2100-01-01 00:00Z' + i * INTERVAL '1 second', i FROM generate_series(1001, 1500) i" }

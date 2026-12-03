@@ -48,7 +48,9 @@ spicepod:
         mode: file
         refresh_mode: changes
         primary_key: o_id
-    # Sets the retired parameter: ignored, with a warning on each instance.
+    # A changes dataset that sets the retired parameter to `memory`: ignored,
+    # with a warning on each instance, so its changes too are visible only once
+    # committed.
     - from: postgres:public.regions
       name: regions
       params: ${sources.src.params}
@@ -56,7 +58,8 @@ spicepod:
         enabled: true
         engine: cayenne
         mode: file
-        refresh_mode: full
+        refresh_mode: changes
+        primary_key: r_id
         params: { cayenne_cdc_durability: memory }
 
 defaults:
@@ -98,11 +101,18 @@ steps:
       src: |
         INSERT INTO orders SELECT i, 'N', i FROM generate_series(1001, 1100) AS i;
         UPDATE orders SET o_status = 'U', o_v = o_v + 1 WHERE o_id % 7 = 0;
+        UPDATE regions SET r_name = 'north' WHERE r_id = 1;
+        INSERT INTO regions VALUES (3, 'south');
     only: a
   - query: SELECT o_status, count(*) AS n, sum(o_v) AS s FROM orders GROUP BY o_status ORDER BY o_status
     eventually: 60s
     only: a
   - query: SELECT o_status, count(*) AS n, sum(o_v) AS s FROM orders GROUP BY o_status ORDER BY o_status
+    only: b
+  - query: SELECT r_id, r_name FROM regions ORDER BY r_id
+    eventually: 60s
+    only: a
+  - query: SELECT r_id, r_name FROM regions ORDER BY r_id
     only: b
 
   # Another change, then A dies right after answering with it. B, still a

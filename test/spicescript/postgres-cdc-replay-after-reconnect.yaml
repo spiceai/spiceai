@@ -239,9 +239,12 @@ steps:
     eventually: 60s
     when: *killed
   # `v`'s and `g`'s next checkpoints, after Spice reconnected, acknowledge what
-  # they applied before it.
+  # they applied before it. In the object-native state location there is no
+  # in-memory tier to checkpoint: each apply commits and is acknowledged.
   - wait-metric: { name: cayenne_mem_tier_checkpoint_tick_total, labels: { table: v }, increases: true, timeout: 90s }
+    only: as-written
   - wait-metric: { name: cayenne_mem_tier_checkpoint_tick_total, labels: { table: g }, increases: true, timeout: 90s }
+    only: as-written
   # Killed after `v` checkpoints.
   - kill-spiced: {}
     when: { reconnect: kill-after-checkpoint }
