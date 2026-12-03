@@ -1495,15 +1495,34 @@ mod tests {
         predicate: &datafusion::logical_expr::Expr,
         key_column: Option<&str>,
     ) -> anyhow::Result<Vec<(Option<i64>, String)>> {
+        Ok(
+            read_keyed_counting(object_store, schema, file, predicate, key_column)
+                .await?
+                .0,
+        )
+    }
+
+    /// As [`read_keyed`], also returning how many conjuncts the file's
+    /// statistics proved TRUE for every row, which its scan left out.
+    async fn read_keyed_counting(
+        object_store: &Arc<dyn ObjectStore>,
+        schema: &SchemaRef,
+        file: &PartitionedFile,
+        predicate: &datafusion::logical_expr::Expr,
+        key_column: Option<&str>,
+    ) -> anyhow::Result<(Vec<(Option<i64>, String)>, u64)> {
         use datafusion::arrow::array::Array;
         use datafusion::arrow::array::AsArray;
         use datafusion::arrow::datatypes::Int64Type;
+        use vortex::metrics::MetricValue;
 
         let table_schema = TableSchema::from(Arc::clone(schema));
         let filter = logical2physical(predicate, table_schema.table_schema());
         let mut opener = make_opener(Arc::clone(object_store), table_schema, Some(filter));
         opener.projection = ProjectionExprs::from_indices(&[0, 1], schema);
         opener.key_column = key_column.map(Arc::from);
+        let registry = DefaultMetricsRegistry::default();
+        opener.proven_true = ProvenTrue::new(Default::default(), &registry, 0);
         let batches = opener
             .open(file.clone())?
             .await?
@@ -1533,7 +1552,16 @@ mod tests {
             }
         }
         rows.sort();
-        Ok(rows)
+        let proven = registry
+            .snapshot()
+            .iter()
+            .filter(|metric| metric.name() == crate::CONJUNCTS_PROVEN_TRUE_METRIC)
+            .map(|metric| match metric.value() {
+                MetricValue::Counter(counter) => counter.value(),
+                _ => 0,
+            })
+            .sum();
+        Ok((rows, proven))
     }
 
     /// Reads `file` with `predicate`, projecting only `p`, and returns its values.
@@ -1656,6 +1684,84 @@ mod tests {
         assert_eq!(looked_up.len(), 3, "{looked_up:?}");
         assert_eq!((take_point_reads(), take_scans_built()), (0, 1));
 
+        Ok(())
+    }
+
+    /// A conjunct the file's statistics prove TRUE for every row is left out
+    /// beside a key lookup: the point read still runs on what remains, and a
+    /// file read with no filter left keeps the scan. The rows match a scan of
+    /// the same file without the key column, and the counts show the
+    /// conjuncts left out and the path taken.
+    #[tokio::test]
+    async fn key_lookups_with_conjuncts_proven_true() -> anyhow::Result<()> {
+        const BLOCK: i64 = 8_192;
+
+        let object_store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+        let path = "key_lookups_with_conjuncts_proven_true.vortex";
+        let keys = (0..3 * BLOCK).map(Some).collect();
+        let (schema, size) = write_keyed(Arc::clone(&object_store), path, keys).await?;
+        let file = PartitionedFile::new(path.to_string(), size);
+
+        // (predicate, rows, conjuncts left out, point reads, scans)
+        let cases = [
+            // Every `p` is `row-N`, so `p >= 'row-'` holds for every row.
+            (
+                col("a").eq(lit(5_i64)).and(col("p").gt_eq(lit("row-"))),
+                vec![(Some(5), "row-5".to_string())],
+                1,
+                1,
+                0,
+            ),
+            (
+                col("a").gt_eq(lit(0_i64)).and(col("a").eq(lit(BLOCK + 3))),
+                vec![(Some(BLOCK + 3), format!("row-{}", BLOCK + 3))],
+                1,
+                1,
+                0,
+            ),
+            // `p > 'row-1'` fails on `row-0` and `row-1`, so nothing is left out.
+            (
+                col("a").eq(lit(1_i64)).and(col("p").gt(lit("row-1"))),
+                vec![],
+                0,
+                1,
+                0,
+            ),
+        ];
+        for (predicate, expected, proven, point_reads, scans) in cases {
+            let scanned = read_keyed(&object_store, &schema, &file, &predicate, None).await?;
+            take_scans_built();
+            take_point_reads();
+            let (looked_up, left_out) =
+                read_keyed_counting(&object_store, &schema, &file, &predicate, Some("a")).await?;
+            assert_eq!(
+                looked_up, scanned,
+                "{predicate}: point read and scan disagree"
+            );
+            assert_eq!(looked_up, expected, "{predicate}");
+            assert_eq!(left_out, proven, "{predicate}: conjuncts left out");
+            assert_eq!(
+                (take_point_reads(), take_scans_built()),
+                (point_reads, scans),
+                "{predicate}: path taken"
+            );
+        }
+
+        // A file holding one key: `a = 7` is proven, nothing is left to filter,
+        // and the file is scanned whole rather than point-read.
+        let path = "key_lookup_proven_for_the_whole_file.vortex";
+        let (schema, size) =
+            write_keyed(Arc::clone(&object_store), path, vec![Some(7); 2 * 8_192]).await?;
+        let file = PartitionedFile::new(path.to_string(), size);
+        let predicate = col("a").eq(lit(7_i64));
+        take_scans_built();
+        take_point_reads();
+        let (rows, left_out) =
+            read_keyed_counting(&object_store, &schema, &file, &predicate, Some("a")).await?;
+        assert_eq!(rows.len(), 2 * 8_192);
+        assert!(rows.iter().all(|(key, _)| *key == Some(7)), "{rows:?}");
+        assert_eq!(left_out, 1);
+        assert_eq!((take_point_reads(), take_scans_built()), (0, 1));
         Ok(())
     }
 
