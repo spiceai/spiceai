@@ -1139,6 +1139,15 @@ pub struct VortexConfig {
     /// Runtime-only — `#[serde(skip)]`, never persisted in this configuration.
     #[serde(skip)]
     pub definition: Option<std::sync::Arc<crate::definition::DatasetDefinition>>,
+    /// The dataset's `partition_by` expressions, in order, as the table was written
+    /// with them. A partition records only its labels (a column name, or `expr0`,
+    /// `expr1`, ... for an expression), so this is what tells `bucket(8, id)` from
+    /// `bucket(3, id)`: pruning stored partitions by an expression their rows were not
+    /// written with would skip rows. `None` when nothing is recorded: an unpartitioned
+    /// or partition child table, or one written before this was recorded, which takes
+    /// the requested expressions on its next open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partition_by: Option<Vec<String>>,
     /// Goal-driven adaptive-tuning setpoints (each `None` = unset → the legacy
     /// signal-driven controller for that metric). When any is set, the closed loop
     /// drives that high-level SLO toward target with small incremental steps,
@@ -1626,6 +1635,7 @@ impl Default for VortexConfig {
             schema_evolution: SchemaEvolutionMode::default(),
             settings_change: SettingsChangeAction::default(),
             definition: None,
+            partition_by: None,
             goal_replication_lag_secs: None,
             goal_freshness_secs: None,
             goal_query_latency_ms: None,
@@ -1681,6 +1691,34 @@ mod tests {
             DeletionMode::Position.resolved(false),
             ResolvedDeletionMode::Position
         );
+    }
+
+    /// The recorded `partition_by` expressions survive a metastore round trip, a
+    /// config written before the field existed loads with nothing recorded, and a
+    /// table with nothing recorded writes no field, so an older release reads it as
+    /// it always has.
+    #[test]
+    fn partition_by_round_trips_and_is_absent_when_unrecorded() {
+        let recorded = VortexConfig {
+            partition_by: Some(vec!["bucket(8, id)".to_string(), "region".to_string()]),
+            ..VortexConfig::default()
+        };
+        let json = serde_json::to_string(&recorded).expect("serialize");
+        let back: VortexConfig = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(
+            back.partition_by,
+            Some(vec!["bucket(8, id)".to_string(), "region".to_string()])
+        );
+
+        let unrecorded = serde_json::to_value(VortexConfig::default()).expect("serialize");
+        assert!(
+            unrecorded.get("partition_by").is_none(),
+            "an unrecorded table writes no `partition_by`: {unrecorded}"
+        );
+
+        let older: VortexConfig = serde_json::from_str(r#"{"segment_cache_mb": 64}"#)
+            .expect("a config written before the field existed loads");
+        assert_eq!(older.partition_by, None);
     }
 
     /// `scan_concurrency` must survive a metastore round trip, and a config

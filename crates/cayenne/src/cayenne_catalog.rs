@@ -1613,6 +1613,56 @@ impl CayenneCatalog {
         Ok(applied)
     }
 
+    /// Record `expressions` as the `partition_by` expressions `table_name` is written
+    /// with, when it has none recorded yet (a table written before they were). Recorded
+    /// ones are never replaced here: a different expression is a change the next open
+    /// compares ([`identity_setting_changes`]).
+    ///
+    /// The caller records them only once it has checked that the table's stored
+    /// partitions carry the labels these expressions give, or that it has no rows: a
+    /// table refused for a different partitioning must not record the one it was
+    /// refused for, or restoring the partitioning it was written with would then be
+    /// refused too.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the table cannot be read or its configuration cannot be
+    /// written.
+    pub async fn record_partition_expressions(
+        &self,
+        table_name: &str,
+        expressions: &[String],
+    ) -> CatalogResult<()> {
+        let mut stored = self.get_table(table_name).await?;
+        if stored.vortex_config.partition_by.is_some() {
+            return Ok(());
+        }
+        stored.vortex_config.partition_by = Some(expressions.to_vec());
+        let vortex_config_json = serde_json::to_string(&stored.vortex_config).map_err(|e| {
+            CatalogError::InvalidOperation {
+                message: format!(
+                    "Failed to serialize the partition expressions of table {table_name}."
+                ),
+                source: Box::new(e),
+            }
+        })?;
+        self.metastore
+            .execute_helper(ExecuteParams {
+                sql: "UPDATE cayenne_table SET vortex_config_json = ?1 WHERE table_id = ?2",
+                params: vec![
+                    MetastoreValue::Text(vortex_config_json),
+                    MetastoreValue::Text(stored.table_id),
+                ],
+            })
+            .await
+            .map_err(|e| CatalogError::InvalidOperation {
+                message: format!(
+                    "Failed to record the partition expressions of table {table_name}."
+                ),
+                source: Box::new(e),
+            })
+    }
+
     /// Check that the data files the metastore records for `table`'s current
     /// snapshot are on disk, as the metastore recorded them, before the table is
     /// opened. A scan lists the snapshot directory, so a file removed or truncated
@@ -1687,6 +1737,19 @@ impl CayenneCatalog {
                         return Err(CatalogError::SettingsChangeRequiresRebuild {
                             table_name: table_name.to_string(),
                             changes: describe_setting_changes(&identity_changes),
+                        });
+                    }
+                    // The partitioned provider routes and prunes rows by the requested
+                    // expressions, not the stored ones, so a table kept with its stored
+                    // settings would still be pruned by an expression its partitions were
+                    // not written with and serve wrong rows. Refused rather than kept.
+                    if let Some((stored, requested)) =
+                        changed_partition_expressions(&stored_metadata, options)
+                    {
+                        return Err(CatalogError::PartitionExpressionsChanged {
+                            table_name: table_name.to_string(),
+                            stored: stored.to_vec(),
+                            requested: requested.to_vec(),
                         });
                     }
                     // Rows written with the check off may share a key, so they cannot
@@ -7152,6 +7215,16 @@ pub(crate) fn identity_setting_changes(
         ));
     }
 
+    if let Some((stored_expressions, requested_expressions)) =
+        changed_partition_expressions(stored, options)
+    {
+        changes.push(SettingChange::new(
+            "`partition_by`",
+            columns_setting_value(stored_expressions),
+            columns_setting_value(requested_expressions),
+        ));
+    }
+
     // A snapshot restore re-anchors the stored path at the reader's data directory
     // (`metastore::snapshot::import_dataset`), and re-anchoring a table rooted at that
     // directory itself appends a separator: the same location, which must not read as a
@@ -7166,6 +7239,22 @@ pub(crate) fn identity_setting_changes(
     }
 
     changes
+}
+
+/// The stored and requested `partition_by` expressions, when both are recorded and
+/// differ. A table with nothing recorded (written before the expressions were, or
+/// opened without them) is not a change: there is nothing to compare against.
+fn changed_partition_expressions<'a>(
+    stored: &'a TableMetadata,
+    options: &'a CreateTableOptions,
+) -> Option<(&'a [String], &'a [String])> {
+    match (
+        stored.vortex_config.partition_by.as_deref(),
+        options.vortex_config.partition_by.as_deref(),
+    ) {
+        (Some(stored), Some(requested)) if stored != requested => Some((stored, requested)),
+        _ => None,
+    }
 }
 
 /// The layout settings an operator configures that differ between `stored` and
@@ -12521,6 +12610,81 @@ mod tests {
         );
     }
 
+    fn partitioned_by(expressions: &[&str]) -> Vec<String> {
+        expressions.iter().map(ToString::to_string).collect()
+    }
+
+    /// Partitions record only their labels, and `bucket(8, id)` and `bucket(3, id)`
+    /// share one (`expr0`), so the recorded expressions are what tells them apart.
+    #[test]
+    fn a_partition_expression_change_defines_different_rows() {
+        let stored = make_test_metadata(
+            vec![],
+            None,
+            None,
+            "table-root",
+            crate::metadata::VortexConfig {
+                partition_by: Some(partitioned_by(&["bucket(8, id)"])),
+                ..Default::default()
+            },
+            id_schema(),
+        );
+        let requested = requested_like(&stored, |options| {
+            options.vortex_config.partition_by = Some(partitioned_by(&["bucket(3, id)"]));
+        });
+        assert_eq!(
+            described(&identity_setting_changes(&stored, &requested)),
+            vec!["`partition_by`: ['bucket(8, id)'] -> ['bucket(3, id)']"]
+        );
+        let same = requested_like(&stored, |_| {});
+        assert_eq!(
+            identity_setting_changes(&stored, &same),
+            [] as [SettingChange; 0]
+        );
+    }
+
+    /// A table written before the expressions were recorded has nothing to compare
+    /// against, and a request without them (a partition child, an unpartitioned
+    /// dataset) asks for nothing: neither may read as a change, or every such table
+    /// would be rebuilt or refused.
+    #[test]
+    fn unrecorded_partition_expressions_are_no_change() {
+        let unrecorded = make_test_metadata(
+            vec![],
+            None,
+            None,
+            "table-root",
+            crate::metadata::VortexConfig::default(),
+            id_schema(),
+        );
+        let requested = requested_like(&unrecorded, |options| {
+            options.vortex_config.partition_by = Some(partitioned_by(&["bucket(3, id)"]));
+        });
+        assert_eq!(
+            identity_setting_changes(&unrecorded, &requested),
+            [] as [SettingChange; 0]
+        );
+
+        let recorded = make_test_metadata(
+            vec![],
+            None,
+            None,
+            "table-root",
+            crate::metadata::VortexConfig {
+                partition_by: Some(partitioned_by(&["bucket(8, id)"])),
+                ..Default::default()
+            },
+            id_schema(),
+        );
+        let unrequested = requested_like(&recorded, |options| {
+            options.vortex_config.partition_by = None;
+        });
+        assert_eq!(
+            identity_setting_changes(&recorded, &unrequested),
+            [] as [SettingChange; 0]
+        );
+    }
+
     /// An earlier release recorded `DoNothing` on keyed tables, and a keyed table upserts
     /// on its key whatever it recorded, so the recorded action alone must not read as a
     /// changed setting — under `refresh_mode: full` it would rebuild every such table on
@@ -13284,6 +13448,130 @@ mod tests {
             PkConflictDetection::None
         );
         assert!(stored.on_conflict.is_none(), "{:?}", stored.on_conflict);
+
+        let db_path = test_db.strip_prefix("sqlite://").unwrap_or(&test_db);
+        let _ = std::fs::remove_file(db_path);
+        let _ = std::fs::remove_file(format!("{db_path}-shm"));
+        let _ = std::fs::remove_file(format!("{db_path}-wal"));
+    }
+
+    /// A table with no recorded `partition_by` expressions opens under any, records
+    /// them once, keeps the recorded ones from then on, and refuses a different
+    /// expression unless it is rebuilt.
+    #[tokio::test]
+    async fn partition_expressions_are_recorded_then_compared() {
+        async fn recorded(catalog: &CayenneCatalog) -> Option<Vec<String>> {
+            catalog
+                .get_table("partitioned")
+                .await
+                .expect("read the table")
+                .vortex_config
+                .partition_by
+        }
+
+        let (_table_root, base_path) = test_table_root();
+        let test_db = format!(
+            "sqlite://./.test_partition_expressions_{}.db",
+            uuid::Uuid::now_v7()
+        );
+        let catalog = CayenneCatalog::new(&test_db).expect("Failed to create catalog");
+        catalog.init().await.expect("Failed to initialize catalog");
+
+        let options = |partition_by: Option<Vec<String>>, settings_change| CreateTableOptions {
+            table_name: "partitioned".to_string(),
+            schema: id_schema(),
+            primary_key: vec![],
+            on_conflict: None,
+            base_path: base_path.clone(),
+            partition_column: None,
+            vortex_config: crate::metadata::VortexConfig {
+                settings_change,
+                partition_by,
+                ..Default::default()
+            },
+        };
+
+        // A table written before the expressions were recorded.
+        let table_id = catalog
+            .create_table(options(None, SettingsChangeAction::KeepStored))
+            .await
+            .expect("create a table with no recorded expressions");
+        assert_eq!(recorded(&catalog).await, None);
+
+        // Opens under expressions it has nothing to compare against, without recording
+        // them: only the caller knows its partitions were written with them.
+        assert_eq!(
+            catalog
+                .create_table(options(
+                    Some(partitioned_by(&["bucket(8, id)"])),
+                    SettingsChangeAction::KeepStored
+                ))
+                .await
+                .expect("an open with expressions and none recorded is no change"),
+            table_id
+        );
+        assert_eq!(recorded(&catalog).await, None);
+
+        // Recorded once; a later record keeps the first.
+        for expression in ["bucket(8, id)", "bucket(3, id)"] {
+            catalog
+                .record_partition_expressions("partitioned", &[expression.to_string()])
+                .await
+                .expect("record the expressions");
+            assert_eq!(recorded(&catalog).await, Some(partitioned_by(&["bucket(8, id)"])));
+        }
+        assert_eq!(
+            catalog
+                .create_table(options(
+                    Some(partitioned_by(&["bucket(8, id)"])),
+                    SettingsChangeAction::KeepStored
+                ))
+                .await
+                .expect("the recorded expressions open"),
+            table_id
+        );
+
+        // A different expression is refused rather than kept, naming both.
+        for settings_change in [
+            SettingsChangeAction::KeepStored,
+            SettingsChangeAction::HoldUntilSourceReadable,
+        ] {
+            let error = catalog
+                .create_table(options(Some(partitioned_by(&["bucket(3, id)"])), settings_change))
+                .await
+                .expect_err("a changed expression is refused");
+            assert!(
+                matches!(
+                    &error,
+                    CatalogError::PartitionExpressionsChanged { stored, requested, .. }
+                        if stored == &["bucket(8, id)"] && requested == &["bucket(3, id)"]
+                ),
+                "{settings_change:?}: {error:?}"
+            );
+        }
+
+        // Or rebuilt, where the caller can afford it.
+        let error = catalog
+            .create_table(options(
+                Some(partitioned_by(&["bucket(3, id)"])),
+                SettingsChangeAction::Rebuild,
+            ))
+            .await
+            .expect_err("a changed expression requires a rebuild");
+        assert_eq!(
+            error.to_string(),
+            "the existing acceleration of dataset 'partitioned' was built with settings it cannot adopt in place (`partition_by`: ['bucket(8, id)'] -> ['bucket(3, id)'])"
+        );
+
+        // An open without expressions keeps the recorded ones.
+        assert_eq!(
+            catalog
+                .create_table(options(None, SettingsChangeAction::KeepStored))
+                .await
+                .expect("an open without expressions is no change"),
+            table_id
+        );
+        assert_eq!(recorded(&catalog).await, Some(partitioned_by(&["bucket(8, id)"])));
 
         let db_path = test_db.strip_prefix("sqlite://").unwrap_or(&test_db);
         let _ = std::fs::remove_file(db_path);

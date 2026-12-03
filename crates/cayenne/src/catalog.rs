@@ -297,6 +297,24 @@ pub enum CatalogError {
     ))]
     PkConflictDetectionChangeHeld { table_name: String },
 
+    /// The table's partitions were written under different `partition_by` expressions
+    /// than the requested ones, and the caller keeps such a table rather than rebuilding
+    /// it. Its partitions cannot be served under the requested expressions, whose pruning
+    /// would skip rows, so the open is refused. The Cayenne accelerator reports this as
+    /// its own partitioning error, which names the data directories to rebuild from.
+    #[snafu(display(
+        "Failed to load table '{table_name}': its acceleration data was written partitioned by [{}], but `partition_by` is now [{}], and Cayenne does not re-partition existing acceleration data. Restore the `partition_by` it was written with, or rebuild the acceleration from its source. See: https://spiceai.org/docs/features/data-acceleration/partitioning",
+        stored.join(", "),
+        requested.join(", ")
+    ))]
+    PartitionExpressionsChanged {
+        table_name: String,
+        /// The expressions the stored partitions were written with.
+        stored: Vec<String>,
+        /// The requested `partition_by` expressions.
+        requested: Vec<String>,
+    },
+
     #[snafu(display(
         "Table '{table_name}' metadata is invalid or corrupted. Delete the acceleration, and try again. {source}"
     ))]

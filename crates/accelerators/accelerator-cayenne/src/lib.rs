@@ -137,7 +137,7 @@ pub enum Error {
     ))]
     PartitionByChanged {
         dataset: Arc<str>,
-        /// The partition columns the stored data was written with; empty when it is unpartitioned.
+        /// The partition columns, or recorded expressions, the stored data was written with; empty when it is unpartitioned.
         stored: Vec<String>,
         /// The dataset's `partition_by` expressions.
         configured: Vec<String>,
@@ -160,7 +160,7 @@ pub enum Error {
     ))]
     PartitionByChangeHeld {
         dataset: Arc<str>,
-        /// The partition columns the stored data was written with; empty when it is unpartitioned.
+        /// The partition columns, or recorded expressions, the stored data was written with; empty when it is unpartitioned.
         stored: Vec<String>,
         /// The dataset's `partition_by` expressions.
         configured: Vec<String>,
@@ -3341,6 +3341,14 @@ impl CayenneAccelerator {
                 cayenne::metadata::SettingsChangeAction::HoldUntilSourceReadable;
         }
 
+        // The table records the expressions its partitions are written with, and opens
+        // only under the same ones: partitions record only their labels, so a changed
+        // expression under the same label would otherwise be pruned by an expression
+        // its rows were not written with. Set on this table only, as above.
+        let partition_expressions = partition_expressions(acceleration);
+        vortex_config.partition_by =
+            (!partition_expressions.is_empty()).then_some(partition_expressions);
+
         // A copy in the state location records the definition it was built from,
         // and opens only for the same one (see `cayenne::DatasetDefinition`).
         if !memory_mode && Self::vnext_enabled(source)? {
@@ -3575,6 +3583,25 @@ impl CayenneAccelerator {
                 | cayenne::CatalogError::StoredDataFilesRequireRebuild { .. }),
             ) => {
                 return Err(Error::SettingsChangeRequiresRebuild { source });
+            }
+            Err(cayenne::CatalogError::PartitionExpressionsChanged {
+                stored, requested, ..
+            }) => {
+                let dataset = Arc::from(source.name().to_string());
+                if rebuild_held(acceleration) {
+                    return Err(Error::PartitionByChangeHeld {
+                        dataset,
+                        stored,
+                        configured: requested,
+                    });
+                }
+                return Err(Error::PartitionByChanged {
+                    dataset,
+                    stored,
+                    configured: requested,
+                    data_dir: dir_path.clone(),
+                    metadata_dir: metadata_dir.clone(),
+                });
             }
             Err(source) => {
                 return Err(Error::AccelerationCreationFailed {
@@ -4816,6 +4843,22 @@ impl DataAccelerator for CayenneAccelerator {
                 .boxed()
                 .context(AccelerationCreationFailedSnafu)?;
 
+            // A table written before its `partition_by` expressions were recorded
+            // records them now, once its stored partitioning was found to match them
+            // (`ensure_stored_partitioning_matches`): a later change to an expression
+            // that keeps its label is then caught at open. A change made before this
+            // cannot be detected.
+            if table_metadata.vortex_config.partition_by.is_none() {
+                catalog_concrete
+                    .record_partition_expressions(
+                        &table_name,
+                        &partition_expressions(source.acceleration()),
+                    )
+                    .await
+                    .boxed()
+                    .context(AccelerationCreationFailedSnafu)?;
+            }
+
             // Partitions agree with the stored table. One created from here on takes the
             // stored table's primary key, conflict action and data location. Those are the
             // requested ones unless the table kept its settings through a change it cannot
@@ -5399,6 +5442,19 @@ fn partitioning_setting_value(partitioning: &[String]) -> String {
     }
 }
 
+/// The dataset's `partition_by` expressions, in order, as configured.
+fn partition_expressions(acceleration: Option<&Acceleration>) -> Vec<String> {
+    acceleration
+        .map(|acceleration| {
+            acceleration
+                .partition_by
+                .iter()
+                .map(|partition| partition.expression.clone())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn restore_partition_by(stored: &[String]) -> &'static str {
     if stored.is_empty() {
         "remove 'partition_by'"
@@ -5450,16 +5506,7 @@ async fn ensure_stored_partitioning_matches(
             None => return Ok(()),
         }
     };
-    let configured = source
-        .acceleration()
-        .map(|acceleration| {
-            acceleration
-                .partition_by
-                .iter()
-                .map(|partition| partition.expression.clone())
-                .collect()
-        })
-        .unwrap_or_default();
+    let configured = partition_expressions(source.acceleration());
     if rebuilds_on_settings_change(source) {
         table.quiesce().await;
         return Err(Error::PartitionByChangeRequiresRebuild {
