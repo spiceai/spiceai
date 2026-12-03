@@ -1107,7 +1107,7 @@
     {
       "run": "object-native-replicas",
       "who": "b",
-      "key": "assert-log: {\"lacks\":[\"will have its acceleration rebuilt from the source\",\"shared replication member detached; its last applied LSN\"]}",
+      "key": "assert-log: {\"lacks\":\"will have its acceleration rebuilt from the source\"}",
       "kind": "other",
       "signature": "1 log problem in <path>",
       "group": "cayenne",
@@ -1125,7 +1125,7 @@
     {
       "run": "object-native-replicas",
       "who": "c",
-      "key": "assert-log: {\"lacks\":[\"will have its acceleration rebuilt from the source\",\"shared replication member detached; its last applied LSN\"]}",
+      "key": "assert-log: {\"lacks\":\"will have its acceleration rebuilt from the source\"}",
       "kind": "other",
       "signature": "1 log problem in <path>",
       "group": "cayenne",

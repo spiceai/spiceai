@@ -430,13 +430,12 @@ steps:
   # a lost location, and never cost a dataset a rebuild from its source (the
   # slot is never acknowledged past what a writer recorded) or a member stall
   # (a dataset that stops consuming its slot on purpose leaves it cleanly).
-  # Expected to fail until #17086 on whichever of B and C took over (may-pass
-  # for each): it finds the slot acknowledged past the recorded position and
-  # rebuilds, which also reads the source (the next check).
-  - assert-log:
-      lacks:
-        - "will have its acceleration rebuilt from the source"
-        - "shared replication member detached; its last applied LSN"
+  # The rebuild check is expected to fail until #17086 on whichever of B and C
+  # took over (may-pass for each): it finds the slot acknowledged past the
+  # recorded position and rebuilds, which also reads the source (the check
+  # after these two). No member stalls.
+  - assert-log: { lacks: "will have its acceleration rebuilt from the source" }
+  - assert-log: { lacks: "shared replication member detached; its last applied LSN" }
   # Moving a dataset reads nothing from its source: the instance taking over
   # resumes from what the location holds. Only A's first load read the nine
   # change-stream datasets; `unloaded`, refreshed in full, never loads.
