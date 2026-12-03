@@ -251,6 +251,10 @@ impl CatalogConnector for Databricks {
         self
     }
 
+    fn parameters(&self) -> Option<&Parameters> {
+        Some(&self.params)
+    }
+
     async fn refreshable_catalog_provider(
         self: Arc<Self>,
         runtime: Arc<Runtime>,

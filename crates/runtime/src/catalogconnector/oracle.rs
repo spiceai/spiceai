@@ -176,6 +176,10 @@ impl CatalogConnector for OracleCatalog {
         self
     }
 
+    fn parameters(&self) -> Option<&crate::parameters::Parameters> {
+        Some(&self.params.parameters)
+    }
+
     async fn refreshable_catalog_provider(
         self: Arc<Self>,
         _runtime: Arc<Runtime>,
