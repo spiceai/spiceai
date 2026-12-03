@@ -55,10 +55,11 @@ limitations under the License.
 //!   all proven, such as the file the window's edge cuts through, is computed
 //!   and never cached.
 //! * The plan: the partial aggregate (its groups, its aggregate functions with
-//!   their arguments, orderings and flags, its input and output schemas) and
-//!   every node between it and the file scan, with each expression they
-//!   evaluate (structural `Hash`/`Eq`) and the scan's file schema and
-//!   projection.
+//!   their arguments, orderings and flags, its input and output schemas), the
+//!   scan's file schema, and the projections, filters and casts between them,
+//!   composed into expressions over the file's columns (structural
+//!   `Hash`/`Eq`), so where the optimizer placed a projection does not change
+//!   the key.
 //!
 //! # What is cached
 //!
