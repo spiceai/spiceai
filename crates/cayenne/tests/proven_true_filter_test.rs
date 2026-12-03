@@ -353,7 +353,9 @@ fn session(target_partitions: usize) -> SessionContext {
 
 async fn build_table(fixture: &common::TestFixture) -> Arc<CayenneTableProvider> {
     let config = VortexConfig {
-        // No background compaction, so the table keeps one file per write.
+        // One writer and no background compaction, so the table keeps one
+        // file per write, holding exactly that write's rows.
+        write_concurrency: Some(1),
         compaction_background_interval_ms: 0,
         ..VortexConfig::default()
     };
