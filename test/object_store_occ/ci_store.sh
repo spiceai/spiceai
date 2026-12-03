@@ -64,13 +64,16 @@ fi
 started_container=false
 endpoint=''
 # Present from spiceio's start until its objects are purged, so a run cut off in
-# between leaves the purge to `spiceio-purge`.
+# between leaves the purge to `spiceio-purge`. It lives in the job's temporary
+# directory, so it covers a step cut off within the job, not a lost runner.
 purge_pending=$dir/purge-pending
 mkdir -p "$dir"
 
 cleanup() {
   local status=$?
   set +e
+  # A second signal must not cut the purge or the shutdown short.
+  trap '' INT TERM
   # The WAL keeps no garbage collector, and the share is shared. spiceio keeps
   # its per-key lock records by design; only the objects are removed.
   if [ "$store" = spiceio ] && [ -n "$endpoint" ] && [ -e "$purge_pending" ]; then
