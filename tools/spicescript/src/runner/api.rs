@@ -243,6 +243,9 @@ pub(super) async fn spice_cli(
     .with_context(|| format!("`spice {}` did not exit within 120s", args.join(" ")))?;
     written.with_context(|| format!("Failed to write the input of `spice {}`", args.join(" ")))?;
     let out = exited?;
+    // A command that failed assigned nothing, whatever its flags said; a
+    // change it still made to the file is adopted as usual.
+    let assigned = assigned.if_succeeded(out.status.success());
     adopt_spicepod(instance, tier, &spicepod_path, &before, assigned)?;
     let output = format!(
         "{}{}",

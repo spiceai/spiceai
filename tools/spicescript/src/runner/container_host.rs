@@ -224,6 +224,12 @@ impl Assigned {
         self.root || self.mcp
     }
 
+    /// What a command that exited with `success` assigned: nothing when it
+    /// failed, whatever its flags said.
+    pub(super) fn if_succeeded(self, success: bool) -> Self {
+        if success { self } else { Self::default() }
+    }
+
     /// Whether the command assigned the list an entry `joined`.
     fn covers(self, joined: Joined) -> bool {
         match joined {
@@ -232,10 +238,15 @@ impl Assigned {
         }
     }
 
+    /// Records the list at `segments`, a path relative to the `runtime`
+    /// section `spice runtime configure` edits: only `allowed_hosts` and
+    /// `mcp.allowed_hosts` are host lists (`params.allowed_hosts`, say, is not).
     fn add_path(&mut self, segments: &[&str]) {
         match segments {
-            [.., parent, "allowed_hosts"] if parent.trim() == "mcp" => self.mcp = true,
-            [.., last] if last.trim() == "allowed_hosts" => self.root = true,
+            [key] if key.trim() == "allowed_hosts" => self.root = true,
+            [parent, key] if parent.trim() == "mcp" && key.trim() == "allowed_hosts" => {
+                self.mcp = true;
+            }
             _ => {}
         }
     }
@@ -262,13 +273,23 @@ pub(super) fn forget_written(
     }
 }
 
-/// The host lists a `spice` command assigned itself, through `--set`,
-/// `--file`, or `--stdin`, rather than leaving an injected entry it inherited
-/// from the served file. Paths are those of the section the command edits
-/// (`runtime` for `spice runtime configure`). A flag without a value is
-/// skipped, for the CLI to reject.
+/// The host lists a `spice runtime configure` command assigned itself in the
+/// instance's `spicepod.yaml` in `cwd`, through `--set`, `--file`, or
+/// `--stdin`, rather than leaving an injected entry it inherited from the
+/// served file. Paths are relative to the `runtime` section. Any other
+/// command, or one whose `--manifest` names another file, assigns nothing
+/// here. A flag without a value is skipped, for the CLI to reject.
 pub(super) fn assigned_host_list(args: &[String], stdin: Option<&str>, cwd: &Path) -> Assigned {
     let mut assigned = Assigned::default();
+    let mut command = args.iter().filter(|arg| !arg.starts_with('-'));
+    if command.next().map(String::as_str) != Some("runtime")
+        || command.next().map(String::as_str) != Some("configure")
+    {
+        return assigned;
+    }
+    if !edits_instance_manifest(args, cwd) {
+        return assigned;
+    }
     let mut i = 0;
     while i < args.len() {
         if let Some(value) = flag_value(args, &mut i, "--set") {
@@ -285,6 +306,36 @@ pub(super) fn assigned_host_list(args: &[String], stdin: Option<&str>, cwd: &Pat
         }
     }
     assigned
+}
+
+/// Whether the command edits `cwd/spicepod.yaml`: it names no `--manifest`,
+/// or one that resolves (against `cwd`) to that file or to `cwd` itself.
+fn edits_instance_manifest(args: &[String], cwd: &Path) -> bool {
+    let mut manifest = None;
+    let mut i = 0;
+    while i < args.len() {
+        match flag_value(args, &mut i, "--manifest") {
+            Some(value) => manifest = Some(value),
+            None => i += 1,
+        }
+    }
+    let Some(manifest) = manifest else {
+        return true;
+    };
+    let resolve = |path: &Path| {
+        let path = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            cwd.join(path)
+        };
+        let path = if path.is_dir() {
+            path.join("spicepod.yaml")
+        } else {
+            path
+        };
+        std::fs::canonicalize(&path).unwrap_or(path)
+    };
+    resolve(Path::new(manifest)) == resolve(Path::new("spicepod.yaml"))
 }
 
 /// The value of `name <value>` or `name=<value>` at `args[i]`, advancing `i`
@@ -815,6 +866,101 @@ mod tests {
         assert_eq!(joined, None);
         let served: Value = yaml::from_str(&served).expect("YAML");
         assert_eq!(served["runtime"]["allowed_hosts"], json!([ENTRY]));
+    }
+
+    /// Only `allowed_hosts` and `mcp.allowed_hosts` of the instance's own
+    /// `runtime` section are host lists: a nested `params.allowed_hosts`,
+    /// another command, or another `--manifest` assigns nothing here, and a
+    /// failed command assigns nothing.
+    #[test]
+    fn only_the_instance_runtime_host_lists_count_as_assigned() {
+        let dir = std::env::temp_dir().join(format!("spicescript-manifest-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let none = Assigned::default();
+        for (list, expected) in [
+            (
+                vec![
+                    "runtime",
+                    "configure",
+                    "--set",
+                    "params.allowed_hosts=example",
+                ],
+                none,
+            ),
+            (
+                vec!["runtime", "configure", "--set", "a.mcp.allowed_hosts=[x]"],
+                none,
+            ),
+            (
+                vec![
+                    "runtime",
+                    "configure",
+                    "--set",
+                    "params={allowed_hosts: [x]}",
+                ],
+                none,
+            ),
+            (
+                vec!["dataset", "configure", "d", "--set", "allowed_hosts=[x]"],
+                none,
+            ),
+            (
+                vec![
+                    "runtime",
+                    "configure",
+                    "--manifest",
+                    "other.yaml",
+                    "--set",
+                    "allowed_hosts=[x]",
+                ],
+                none,
+            ),
+            (
+                vec![
+                    "runtime",
+                    "configure",
+                    "--manifest=../x/spicepod.yaml",
+                    "--set",
+                    "allowed_hosts=[x]",
+                ],
+                none,
+            ),
+            (
+                vec![
+                    "runtime",
+                    "configure",
+                    "--manifest",
+                    "spicepod.yaml",
+                    "--set",
+                    "allowed_hosts=[x]",
+                ],
+                ROOT,
+            ),
+            (
+                vec![
+                    "runtime",
+                    "configure",
+                    "--manifest",
+                    ".",
+                    "--set",
+                    "mcp.allowed_hosts=[x]",
+                ],
+                MCP,
+            ),
+            (
+                vec!["-v", "runtime", "configure", "--set", "allowed_hosts=[x]"],
+                ROOT,
+            ),
+        ] {
+            assert_eq!(
+                assigned_host_list(&args(&list), None, &dir),
+                expected,
+                "{list:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(ROOT.if_succeeded(false), none);
+        assert_eq!(ROOT.if_succeeded(true), ROOT);
     }
 
     /// A trailing `--set` or `--file` has no value: it assigns nothing and is
