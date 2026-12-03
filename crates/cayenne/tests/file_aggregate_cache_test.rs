@@ -40,7 +40,6 @@ use std::sync::{Arc, LazyLock};
 use arrow::array::{Array, RecordBatch, StringArray, TimestampNanosecondArray};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use arrow::util::display::array_value_to_string;
-use cayenne::file_aggregate_cache::FileAggregateCacheCounters;
 use cayenne::json_shred::CayenneJsonKeyRewrite;
 use cayenne::metadata::{CreateTableOptions, VortexConfig};
 use cayenne::optimizer_rules::CayenneFileAggregateCacheRewriter;
@@ -387,9 +386,9 @@ impl Fixture {
     /// Runs every statement over the window ending at `now` and compares each
     /// answer with the oracle's. Returns the cache counters' change over the
     /// fifteen-minute statements, the ones with whole files in their window.
-    async fn run(&self, now: &str, label: &str) -> TestResult<FileAggregateCacheCounters> {
+    async fn run(&self, now: &str, label: &str) -> TestResult<Phase> {
         let oracle = self.oracle()?;
-        let mut fifteen = FileAggregateCacheCounters::default();
+        let mut fifteen = Phase::default();
         for (name, statement) in STATEMENTS {
             let sql = statement.replace("{now}", now);
             let before = self.table.file_aggregate_cache_counters();
@@ -422,10 +421,29 @@ impl Fixture {
                 fifteen.inserts += after.inserts - before.inserts;
                 fifteen.unproven_files += after.unproven_files - before.unproven_files;
                 fifteen.fresh_files += after.fresh_files - before.fresh_files;
+                fifteen.statements.push(format!(
+                    "{name}: hits {} fills {} fresh {} unproven {}",
+                    after.hits - before.hits,
+                    after.fills - before.fills,
+                    after.fresh_files - before.fresh_files,
+                    after.unproven_files - before.unproven_files
+                ));
             }
         }
         Ok(fifteen)
     }
+}
+
+/// How the 15-minute statements of one run used the cache, in all and each.
+#[derive(Debug, Default)]
+struct Phase {
+    runs: u64,
+    hits: u64,
+    fills: u64,
+    inserts: u64,
+    unproven_files: u64,
+    fresh_files: u64,
+    statements: Vec<String>,
 }
 
 /// The estimated percentile per service: the same services, each within
