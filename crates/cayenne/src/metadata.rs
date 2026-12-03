@@ -842,7 +842,11 @@ pub fn normalize_partition_expression(expression: &str) -> String {
             }
             _ => {}
         }
-        if separated && matches!((normalized.chars().last(), c), (Some('-'), '-') | (Some('/'), '*'))
+        if separated
+            && matches!(
+                (normalized.chars().last(), c),
+                (Some('-'), '-') | (Some('/'), '*')
+            )
         {
             normalized.push(' ');
         }
@@ -1822,7 +1826,10 @@ mod tests {
             ("id - -1", "id- -1"),
             ("id -/* c */-1", "id- -1"),
             ("id --1", "id"),
-            ("concat(a, '-- not a comment')", "concat(a,'-- not a comment')"),
+            (
+                "concat(a, '-- not a comment')",
+                "concat(a,'-- not a comment')",
+            ),
             ("concat(a, \"/* kept */\")", "concat(a,\"/* kept */\")"),
         ] {
             let normalized = normalize_partition_expression(expression);
