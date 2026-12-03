@@ -84,16 +84,29 @@ async fn test_http_auth() -> Result<(), anyhow::Error> {
 
             let http_client = reqwest::Client::builder().build()?;
 
-            // Wait for the servers to start
+            // Wait for both servers this test calls. The metrics server binds in
+            // its own task, so the HTTP server answering says nothing about it.
+            // Its `/health` bypasses the metrics rate limiter, so polling it
+            // leaves the `/metrics` quota untouched.
             tracing::info!("Waiting for servers to start...");
-            wait_until_true(Duration::from_secs(10), || async {
-                http_client
-                    .get(format!("http://localhost:{http_port}/health"))
+            let servers_ready = wait_until_true(Duration::from_secs(10), || async {
+                let http_ready = http_client
+                    .get(format!("http://127.0.0.1:{http_port}/health"))
                     .send()
                     .await
-                    .is_ok()
+                    .is_ok_and(|response| response.status().is_success());
+                let metrics_ready = http_client
+                    .get(format!("http://127.0.0.1:{metrics_port}/health"))
+                    .send()
+                    .await
+                    .is_ok_and(|response| response.status().is_success());
+                http_ready && metrics_ready
             })
             .await;
+            assert!(
+                servers_ready,
+                "the HTTP server on port {http_port} and the metrics server on port {metrics_port} did not both answer /health within 10s"
+            );
 
             // HTTP is not authenticated
             let http_url = format!("http://127.0.0.1:{http_port}/health");
