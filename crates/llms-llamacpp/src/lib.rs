@@ -2070,7 +2070,7 @@ fn read_prompt<'m>(
     target: &mut impl Target<'m>,
     cache: &mut PromptCache,
     (prompt, namespace): (&str, &CacheNamespace),
-    stopping: &AtomicBool,
+    output: &Output,
     defer: usize,
 ) -> std::result::Result<PromptRead, String> {
     let tokens = model
@@ -2080,8 +2080,7 @@ fn read_prompt<'m>(
     if tokens.is_empty() {
         return Err("the rendered prompt is empty".to_string());
     }
-    let (batch, cached, decoded) =
-        read_tokens(target, cache, (&tokens, namespace), stopping, defer)?;
+    let (batch, cached, decoded) = read_tokens(target, cache, (&tokens, namespace), output, defer)?;
     Ok(PromptRead {
         tokens,
         batch,
@@ -2101,7 +2100,7 @@ fn read_tokens<'m>(
     target: &mut impl Target<'m>,
     cache: &mut PromptCache,
     (tokens, namespace): (&[Token], &CacheNamespace),
-    stopping: &AtomicBool,
+    output: &Output,
     defer: usize,
 ) -> std::result::Result<(Batch, usize, usize), String> {
     let n_ctx = usize::try_from(target.context().n_ctx()).unwrap_or(usize::MAX);
@@ -2121,7 +2120,7 @@ fn read_tokens<'m>(
     // Each span is timed to its computation's end, so the reading's cost and the save's stay
     // apart; sampling, and the save itself, wait for that computation anyway.
     let started = Instant::now();
-    decode_span(target, &mut batch, tokens, start..split, stopping)?;
+    decode_span(target, &mut batch, tokens, start..split, output)?;
     target.context_mut().synchronize();
     let mut read = started.elapsed();
     if let Some(at) = checkpoint {
@@ -2134,7 +2133,7 @@ fn read_tokens<'m>(
         return Ok((batch, start, split));
     }
     let resumed = Instant::now();
-    decode_span(target, &mut batch, tokens, split..tokens.len(), stopping)?;
+    decode_span(target, &mut batch, tokens, split..tokens.len(), output)?;
     target.context_mut().synchronize();
     read += resumed.elapsed();
     cache.read(tokens.len() - start, read);
@@ -2148,10 +2147,10 @@ fn decode_span<'m>(
     batch: &mut Batch,
     tokens: &[Token],
     span: Range<usize>,
-    stopping: &AtomicBool,
+    output: &Output,
 ) -> std::result::Result<(), String> {
     for from in span.clone().step_by(PROMPT_BATCH) {
-        if stopping.load(Ordering::Relaxed) {
+        if output.events.is_closed() || output.stopping.load(Ordering::Relaxed) {
             return Err(DECODE_STOPPED.to_string());
         }
         let to = (from + PROMPT_BATCH).min(span.end);

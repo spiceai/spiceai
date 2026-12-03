@@ -161,7 +161,10 @@ pub(crate) async fn post(
                         .is_some_and(|v| v == HeaderValue::from_static("enabled"));
                     handle_streaming(&model, req, include_stream_events).instrument(span_clone).await
                 } else {
-                    match model.chat_request(req).await {
+                    let cancelled = scopeguard::guard(&span_clone, record_chat_cancellation);
+                    let result = model.chat_request(req).await;
+                    scopeguard::ScopeGuard::into_inner(cancelled);
+                    match result {
                         Ok(response) => {
                             if let Some(ChatChoice{message: ChatCompletionResponseMessage{
                                 content: Some(content),..
@@ -206,6 +209,10 @@ pub(crate) async fn post(
     .await
 }
 
+fn record_chat_cancellation(span: &Span) {
+    tracing::error!(target: "task_history", parent: span, "Chat request cancelled");
+}
+
 /// Handle the SSE logic for when `v1/chat/completion` endpoint sets `"stream": true`.
 /// Expect the [`tracing::Span`] involved in the chat completion to be already [`Span::entered`].
 async fn handle_streaming(
@@ -222,7 +229,7 @@ async fn handle_streaming(
         .unwrap_or(false);
     let (tx, rx) = channel(100);
     let tx = Arc::new(tx);
-    let (end_completion, completion_done) = oneshot::channel::<()>();
+    let (end_completion, mut completion_done) = oneshot::channel::<()>();
 
     // Get span event stream and setup background thread to read events and write to `tx`.
     if include_stream_events {
@@ -237,15 +244,12 @@ async fn handle_streaming(
 
         let tx_clone = Arc::clone(&tx);
         tokio::spawn(async move {
-            let mut chat_completion_ended = Box::pin(futures::stream::once(async move {
-                let _ = completion_done.await;
-            }));
             loop {
                 select! {
                     Some(evnt) = events.next() =>  {
-                        let _ = tx_clone.send(create_working_stream_payload(evnt)).await;
+                        if tx_clone.send(create_working_stream_payload(evnt)).await.is_err() { break; }
                     },
-                    _ = chat_completion_ended.next() => {
+                    _ = &mut completion_done => {
                         break;
                     },
                 };
@@ -253,23 +257,38 @@ async fn handle_streaming(
         });
     }
 
-    let mut stream: ChatCompletionResponseStream = match model.chat_stream(req).await {
-        Ok(strm) => strm,
+    let cancelled = scopeguard::guard(&span, record_chat_cancellation);
+    let result = model.chat_stream(req).await;
+    scopeguard::ScopeGuard::into_inner(cancelled);
+    let mut stream = match result {
+        Ok(stream) => stream,
         Err(e) => {
             tracing::error!(target: "task_history", parent: &span, "{e}");
             tracing::error!("Error from v1/chat: {e}");
-
             return openai_error_to_response(e);
         }
     };
 
-    // Merge [`ChatCompletionResponseStream`] into joint event & LLM stream.
+    let request_span = span.clone();
     tokio::spawn(async move {
-        while let Some(pkt) = stream.next().await {
-            let _ = tx.send(pkt).await;
+        // Dropping the sender ends the progress stream on every exit path.
+        let _end_completion = end_completion;
+        let mut failed = false;
+        loop {
+            let pkt = select! {
+                biased;
+                () = tx.closed() => break,
+                pkt = stream.next() => pkt,
+            };
+            let Some(pkt) = pkt else { return };
+            failed |= pkt.is_err();
+            if tx.send(pkt).await.is_err() {
+                break;
+            }
         }
-        // Signal event stream to close.
-        let _ = end_completion.send(());
+        if !failed {
+            record_chat_cancellation(&request_span);
+        }
     });
 
     create_sse_response(
@@ -467,6 +486,7 @@ pub fn openai_error_to_response(e: OpenAIError) -> Response {
 mod tests {
     use std::collections::HashMap;
     use std::sync::Arc;
+    use std::time::Duration;
 
     use crate::{
         http::v1::chat::{SPICE_COMPLETION_PROGRESS_HEADER, post},
@@ -589,6 +609,65 @@ mod tests {
                     .clone()
             })
             .collect()
+    }
+
+    /// Models the decoder's event receiver while generation is waiting for its next token.
+    struct PendingChat(tokio::sync::Mutex<Option<ChatCompletionResponseStream>>);
+
+    #[async_trait]
+    impl Chat for PendingChat {
+        fn as_sql(&self) -> Option<&dyn SqlGeneration> {
+            None
+        }
+
+        async fn chat_stream(
+            &self,
+            _: CreateChatCompletionRequest,
+        ) -> Result<ChatCompletionResponseStream, OpenAIError> {
+            Ok(self.0.lock().await.take().expect("one request"))
+        }
+    }
+
+    #[tokio::test]
+    async fn dropping_sse_closes_the_model_receiver_between_tokens() {
+        let (sender, receiver) = tokio::sync::mpsc::channel(1);
+        let stream = Box::pin(tokio_stream::wrappers::ReceiverStream::new(receiver));
+        let pending = Arc::new(PendingChat(tokio::sync::Mutex::new(Some(stream))));
+        let model: Arc<dyn Chat> =
+            Arc::new(crate::model::ToolUsingChat::new(pending, vec![], None));
+        let req = serde_json::from_value(json!({
+            "model": "pending", "stream": true, "messages": [{"role": "user", "content": "hello"}]
+        }))
+        .expect("request");
+        let context = Arc::new(
+            runtime_request_context::RequestContext::builder(
+                runtime_request_context::Protocol::Http,
+            )
+            .build(),
+        );
+        let mut body = context
+            .scope(super::handle_streaming(&model, req, false))
+            .await
+            .into_body();
+        sender
+            .send(create_working_stream_payload("first token".to_string()))
+            .await
+            .expect("send");
+        let frame = tokio::time::timeout(Duration::from_secs(2), body.frame())
+            .await
+            .expect("first token arrives")
+            .expect("first frame")
+            .expect("response");
+        let data = frame.into_data().expect("data frame");
+        assert!(
+            std::str::from_utf8(&data)
+                .expect("utf8")
+                .contains("first token")
+        );
+        drop(body);
+        tokio::time::timeout(Duration::from_secs(2), sender.closed())
+            .await
+            .expect("model receiver dropped before another token arrives");
     }
 
     /// A chat model whose stream fails after its first chunk.

@@ -702,6 +702,9 @@ async fn handle_nsql_query(
         // long-running model inference does not pin the request after a
         // cancel/disconnect. Dropping the chat_request future tears down the
         // underlying client/network resources.
+        let cancelled = scopeguard::guard(&span, |span| {
+            record_nsql_error(span, "NSQL request cancelled")
+        });
         let chat_fut = nql_model.chat_request(req).instrument(span.clone());
         let resp = tokio::select! {
             biased;
@@ -712,13 +715,16 @@ async fn handle_nsql_query(
                     "NSQL request cancelled".to_string(),
                 );
             }
-            res = chat_fut => match res {
-                Ok(r) => r,
-                Err(e) => {
-                    record_nsql_error(&span, &format!("Error running NSQL model: {e}"));
-                    tracing::error!("Error running NQL model: {e}");
-                    return (StatusCode::INTERNAL_SERVER_ERROR, headers, e.to_string());
-                }
+            res = chat_fut => res,
+        };
+
+        scopeguard::ScopeGuard::into_inner(cancelled);
+        let resp = match resp {
+            Ok(r) => r,
+            Err(e) => {
+                record_nsql_error(&span, &format!("Error running NSQL model: {e}"));
+                tracing::error!("Error running NQL model: {e}");
+                return (StatusCode::INTERNAL_SERVER_ERROR, headers, e.to_string());
             }
         };
 

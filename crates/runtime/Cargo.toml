@@ -217,7 +217,7 @@ tokenizers.workspace = true
 tokio.workspace = true
 tokio-rustls = "0.26.0"
 tokio-stream.workspace = true
-tokio-util.workspace = true
+tokio-util = { workspace = true, features = ["rt"] }
 tonic.workspace = true
 tonic-health.workspace = true
 tools = { path = "../tools" }
