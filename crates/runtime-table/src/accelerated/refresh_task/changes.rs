@@ -2567,9 +2567,10 @@ mod tests {
     // The refusal stops a CDC dataset dead, so its wording is the operator's only account
     // of what happened and what to do. Assert the load-bearing parts rather than the shape:
     // the dataset name (quoted — it is the user's string), the reason, and BOTH recovery
-    // arms. Dropping the `file_update` arm was a real defect: `recreates_on_schema_mismatch`
-    // makes a restart rebuild the table in that mode, and telling those operators a restart
-    // will not help sends them to unnecessary manual recovery.
+    // arms. A `file_update` restart recreates the table only when a dataset checkpoint
+    // records the schema to compare against, and a `refresh_mode: changes` dataset writes
+    // one only when it creates or loads an acceleration snapshot, so the message must name
+    // that condition rather than promise the rebuild.
     #[test]
     fn partitioned_widening_refusal_names_both_recovery_arms() {
         let msg = partitioned_widening_refusal("sales.orders", "column `total` widened i32 -> i64");
@@ -2600,14 +2601,31 @@ mod tests {
         assert!(
             msg.contains("`mode: file_update`")
                 && msg.contains("`mode: file_create`")
-                && msg.contains("`mode: memory`")
                 && msg.contains("restart Spice to apply it"),
-            "restart is the cheapest remedy in every mode that does not reopen a stored table, and \
-             all three must be offered it — `file_update` recreates, `file_create` starts from an \
-             empty directory, `memory` never persisted one: {msg}"
+            "restart is the cheapest remedy in every mode that does not reopen a stored table — \
+             `file_create` starts from an empty directory, and `file_update` recreates when it \
+             can: {msg}"
+        );
+        assert!(
+            msg.contains("unless the dataset bootstraps from an acceleration snapshot"),
+            "a `file_create` restart that bootstraps from a snapshot restores the old schema and \
+             refuses again, so the restart remedy must carve that case out: {msg}"
+        );
+        assert!(
+            !msg.contains("`mode: memory`"),
+            "Cayenne refuses `mode: memory` with `partition_by` at startup, so no dataset that \
+             reaches this refusal can switch to it: {msg}"
+        );
+        assert!(
+            msg.contains("only once the dataset has created or loaded an acceleration snapshot")
+                && msg.contains("without one the restart reopens the stored table"),
+            "without a snapshot a `refresh_mode: changes` dataset has no checkpoint schema, so a \
+             `file_update` restart reopens the stored table instead of recreating it; promising the \
+             rebuild unconditionally sends the operator into a restart that does not apply the \
+             change: {msg}"
         );
         // The restart arm sits two sentences after "still holds every row it held before it".
-        // Under the two modes that are ephemeral to replication that promise and that remedy
+        // Under a mode that restarts the acceleration empty, that promise and that remedy
         // disagree whenever the source's initial snapshot is disabled: the acceleration boots
         // empty and no snapshot replays the history. Naming the cost is what keeps the
         // reassurance honest, so it is asserted rather than left to review.
@@ -2649,7 +2667,7 @@ mod tests {
         // resume snapshot for it while its recreate still empties the table (#13546) — and only
         // `connector-postgres` forces one for the ephemeral modes at all, so on MySQL and DynamoDB
         // `auto` leaves every mode holding later changes only. Asserting one arm alone let the
-        // message read as though `auto` were row-safe for `memory` and `file_create` everywhere.
+        // message read as though `auto` were row-safe for `file_create` everywhere.
         assert!(
             msg.contains("skips the snapshot under `mode: file_update` on PostgreSQL")
                 && msg.contains("skips it under every mode on MySQL and DynamoDB"),
@@ -2658,9 +2676,8 @@ mod tests {
         );
         assert!(
             msg.contains("Under `mode: file` a restart reopens the stored table and refuses again"),
-            "`mode: file` is the only mode a restart does not repair, and it must be told so or the \
-             operator loops; naming the others here instead would send them to a needless drop and \
-             recreate: {msg}"
+            "a restart does not repair `mode: file` (or `mode: file_update` without a snapshot), and \
+             the operator must be told so or loops: {msg}"
         );
         assert!(
             msg.contains("drop and recreate the dataset"),

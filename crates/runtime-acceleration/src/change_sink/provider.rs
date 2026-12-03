@@ -542,9 +542,13 @@ pub fn partitioned_widening_refusal(dataset: &str, change: &str) -> String {
          but a partitioned Cayenne acceleration cannot evolve its schema in place, so the change was refused \
          rather than applied lossily. No part of the batch was applied and the source keeps its position, \
          so the acceleration still holds every row it held before it. \
-         Under `mode: file_update`, `mode: file_create` and `mode: memory`, restart Spice to apply it: the acceleration comes back \
-         rebuilt against the new schema — dropped and recreated, started from an empty directory, or never persisted at all. \
-         Under all three that restart rebuilds the schema, but it reloads the rows only where the source can replay them. \
+         Under `mode: file_create`, restart Spice to apply it: the acceleration comes back rebuilt against the new \
+         schema, started from an empty directory, unless the dataset bootstraps from an acceleration snapshot, which \
+         restores the old schema. \
+         Under `mode: file_update` a restart drops and recreates it the same way only once the dataset has created or \
+         loaded an acceleration snapshot (a Spice Enterprise feature), which records the schema the restart compares \
+         against; without one the restart reopens the stored table, as under `mode: file` below. \
+         A restart that rebuilds the acceleration rebuilds the schema, but it reloads the rows only where the source can replay them. \
          Where the connector takes an initial-snapshot setting — `pg_replication_initial_snapshot`, \
          `mysql_replication_initial_snapshot` and `dynamodb_replication_initial_snapshot` — \
          set it to `always` before restarting if the acceleration has to come back with its history — it is the only value \
