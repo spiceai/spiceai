@@ -3125,7 +3125,11 @@ mod tests {
         }
         let service = make_test_service_with(Some(Arc::new(builder.build())), Secrets::new()).await;
 
-        let schema = Arc::new(Schema::new(vec![Field::new("region", DataType::Utf8, true)]));
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "region",
+            DataType::Utf8,
+            true,
+        )]));
         service
             .datafusion
             .ctx
