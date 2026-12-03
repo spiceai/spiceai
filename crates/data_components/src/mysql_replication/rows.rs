@@ -158,10 +158,21 @@ impl Default for TransactionBuffer {
 ///     `BinlogValue → Value` conversion itself).
 ///   - A signed `MEDIUMINT` arrives zero-extended from three bytes → its
 ///     negative value (see `sign_extend_mediumint`).
+///   - An `UNSIGNED` integer read as signed, because the table map carried no
+///     signedness → its unsigned value (see `zero_extend_unsigned`).
 ///
 /// Everything else passes through unchanged.
-pub fn normalize_binlog_value(column: &SourceColumn, value: BinlogValue<'_>) -> Result<Value> {
+pub fn normalize_binlog_value(
+    column: &SourceColumn,
+    value: BinlogValue<'_>,
+    signedness: TableMapSignedness,
+) -> Result<Value> {
     if let Some(value) = sign_extend_mediumint(column, &value) {
+        return Ok(value);
+    }
+    if signedness == TableMapSignedness::Absent
+        && let Some(value) = zero_extend_unsigned(column, &value)
+    {
         return Ok(value);
     }
 
@@ -223,15 +234,26 @@ pub fn normalize_binlog_value(column: &SourceColumn, value: BinlogValue<'_>) -> 
     })
 }
 
+/// Whether a table map marks its numeric columns signed or unsigned.
+///
+/// The marks are optional metadata. `MariaDB` writes none by default
+/// (`binlog_row_metadata = NO_LOG`), and neither does `MySQL` 5.7. Without
+/// them, every integer in the table's row images is read as signed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TableMapSignedness {
+    Present,
+    Absent,
+}
+
 /// Recover the sign of a `MEDIUMINT` row-image value, or `None` when `column`
 /// is not a signed `MEDIUMINT`.
 ///
 /// `MEDIUMINT` is stored in three bytes, and the row-image parser widens those
 /// to 64 bits without sign extension, so `-8000000` arrives as `2^24 - 8000000`.
 /// Signedness is only recoverable from the source column definition: the table
-/// map carries it in optional metadata that `binlog_row_metadata = MINIMAL`
-/// (the default) omits. A signed `MEDIUMINT` cannot exceed `2^23 - 1`, so any
-/// value at or above `2^23` is a negative one that lost its sign.
+/// map carries it in optional metadata that a source can omit. A signed
+/// `MEDIUMINT` cannot exceed `2^23 - 1`, so any value at or above `2^23` is a
+/// negative one that lost its sign.
 fn sign_extend_mediumint(column: &SourceColumn, value: &BinlogValue<'_>) -> Option<Value> {
     const SIGN_BIT: i64 = 1 << 23;
     const WIDTH: i64 = 1 << 24;
@@ -253,6 +275,50 @@ fn sign_extend_mediumint(column: &SourceColumn, value: &BinlogValue<'_>) -> Opti
     (SIGN_BIT..WIDTH)
         .contains(&raw)
         .then(|| Value::Int(raw - WIDTH))
+}
+
+/// Recover the value of an `UNSIGNED` integer column from a table map without
+/// signedness, or `None` when `column` is not an unsigned integer or the value
+/// is not one its type's signed reading produces.
+///
+/// The row-image parser then reads every integer as signed, so a value at or
+/// above the signed maximum arrives negative: `TINYINT UNSIGNED` 250 as -6. An
+/// unsigned column holds no negative value, so a negative one is the same bits
+/// read with the wrong sign. Only a table map without signedness may take this
+/// path: one that marks the column signed sends a negative value that is one.
+fn zero_extend_unsigned(column: &SourceColumn, value: &BinlogValue<'_>) -> Option<Value> {
+    const UNSIGNED: &str = "unsigned";
+
+    let BinlogValue::Value(Value::Int(raw)) = value else {
+        return None;
+    };
+    if *raw >= 0 {
+        return None;
+    }
+    let ty = column.column_type.as_str();
+    let name_len = ty
+        .bytes()
+        .position(|b| !b.is_ascii_alphabetic())
+        .unwrap_or(ty.len());
+    let bits = match ty.get(..name_len) {
+        Some(name) if name.eq_ignore_ascii_case("tinyint") => 8,
+        Some(name) if name.eq_ignore_ascii_case("smallint") => 16,
+        Some(name) if name.eq_ignore_ascii_case("mediumint") => 24,
+        Some(name) if name.eq_ignore_ascii_case("int") => 32,
+        Some(name) if name.eq_ignore_ascii_case("bigint") => 64,
+        _ => return None,
+    };
+    if !contains_ignore_ascii_case(ty, UNSIGNED) || (bits < 64 && *raw < -(1 << (bits - 1))) {
+        return None;
+    }
+    // Two's complement: the low `bits` bits of the signed value are the
+    // unsigned value's bits.
+    let unsigned = raw.cast_unsigned();
+    Some(Value::UInt(if bits == 64 {
+        unsigned
+    } else {
+        unsigned & ((1 << bits) - 1)
+    }))
 }
 
 /// ASCII-case-insensitive substring test. `COLUMN_TYPE` casing is not
@@ -1255,17 +1321,29 @@ mod tests {
     fn normalizes_enum_index_to_label() {
         let mut col = source_column("size");
         col.enum_variants = Some(Arc::from(vec!["small".to_string(), "medium".to_string()]));
-        let normalized =
-            normalize_binlog_value(&col, BinlogValue::Value(Value::Int(2))).expect("valid index");
+        let normalized = normalize_binlog_value(
+            &col,
+            BinlogValue::Value(Value::Int(2)),
+            TableMapSignedness::Present,
+        )
+        .expect("valid index");
         assert_eq!(normalized, Value::Bytes(b"medium".to_vec()));
 
         // Index 0 is MySQL's invalid-enum sentinel — the empty string.
-        let sentinel =
-            normalize_binlog_value(&col, BinlogValue::Value(Value::Int(0))).expect("sentinel");
+        let sentinel = normalize_binlog_value(
+            &col,
+            BinlogValue::Value(Value::Int(0)),
+            TableMapSignedness::Present,
+        )
+        .expect("sentinel");
         assert_eq!(sentinel, Value::Bytes(Vec::new()));
 
-        let err = normalize_binlog_value(&col, BinlogValue::Value(Value::Int(3)))
-            .expect_err("out of range index must error");
+        let err = normalize_binlog_value(
+            &col,
+            BinlogValue::Value(Value::Int(3)),
+            TableMapSignedness::Present,
+        )
+        .expect_err("out of range index must error");
         assert!(err.to_string().contains("out of range"), "got: {err}");
     }
 
@@ -1278,13 +1356,20 @@ mod tests {
             "c".to_string(),
         ]));
         // bit 0 (a) + bit 2 (c)
-        let normalized =
-            normalize_binlog_value(&col, BinlogValue::Value(Value::Bytes(vec![0b101])))
-                .expect("valid mask");
+        let normalized = normalize_binlog_value(
+            &col,
+            BinlogValue::Value(Value::Bytes(vec![0b101])),
+            TableMapSignedness::Present,
+        )
+        .expect("valid mask");
         assert_eq!(normalized, Value::Bytes(b"a,c".to_vec()));
 
-        let empty = normalize_binlog_value(&col, BinlogValue::Value(Value::Bytes(vec![0])))
-            .expect("empty mask");
+        let empty = normalize_binlog_value(
+            &col,
+            BinlogValue::Value(Value::Bytes(vec![0])),
+            TableMapSignedness::Present,
+        )
+        .expect("empty mask");
         assert_eq!(empty, Value::Bytes(Vec::new()));
     }
 
@@ -1385,34 +1470,120 @@ mod tests {
             (8_388_608, -8_388_608),
             (16_777_215, -1),
         ] {
-            let got = normalize_binlog_value(&column, BinlogValue::Value(Value::Int(raw)))
-                .expect("normalizes");
+            let got = normalize_binlog_value(
+                &column,
+                BinlogValue::Value(Value::Int(raw)),
+                TableMapSignedness::Present,
+            )
+            .expect("normalizes");
             assert_eq!(got, Value::Int(expected), "raw {raw}");
         }
 
         // Positives are already correct, and an unsigned column owns the whole
         // 24-bit range — neither may be rewritten.
-        let got = normalize_binlog_value(&column, BinlogValue::Value(Value::Int(8_388_607)))
-            .expect("normalizes");
+        let got = normalize_binlog_value(
+            &column,
+            BinlogValue::Value(Value::Int(8_388_607)),
+            TableMapSignedness::Present,
+        )
+        .expect("normalizes");
         assert_eq!(got, Value::Int(8_388_607));
 
         column.column_type = "mediumint(8) unsigned".to_string();
-        let got = normalize_binlog_value(&column, BinlogValue::Value(Value::Int(16_777_215)))
-            .expect("normalizes");
+        let got = normalize_binlog_value(
+            &column,
+            BinlogValue::Value(Value::Int(16_777_215)),
+            TableMapSignedness::Present,
+        )
+        .expect("normalizes");
         assert_eq!(got, Value::Int(16_777_215));
 
         // COLUMN_TYPE casing is not guaranteed. Missing the type would restore
         // the corruption; missing `unsigned` would invent it on a column that
         // legitimately owns the whole 24-bit range.
         column.column_type = "MEDIUMINT(9)".to_string();
-        let got = normalize_binlog_value(&column, BinlogValue::Value(Value::Int(8_777_216)))
-            .expect("normalizes");
+        let got = normalize_binlog_value(
+            &column,
+            BinlogValue::Value(Value::Int(8_777_216)),
+            TableMapSignedness::Present,
+        )
+        .expect("normalizes");
         assert_eq!(got, Value::Int(-8_000_000));
 
         column.column_type = "MEDIUMINT(8) UNSIGNED".to_string();
-        let got = normalize_binlog_value(&column, BinlogValue::Value(Value::Int(16_777_215)))
-            .expect("normalizes");
+        let got = normalize_binlog_value(
+            &column,
+            BinlogValue::Value(Value::Int(16_777_215)),
+            TableMapSignedness::Present,
+        )
+        .expect("normalizes");
         assert_eq!(got, Value::Int(16_777_215));
+    }
+
+    #[test]
+    fn an_unsigned_integer_read_as_signed_recovers_its_value() {
+        // From a table map without signedness, a value at or above its type's
+        // signed maximum can arrive negative.
+        let mut column = source_column("c_unsigned");
+        let normalize = |column: &SourceColumn, value: Value, signedness| {
+            normalize_binlog_value(column, BinlogValue::Value(value), signedness)
+                .expect("normalizes")
+        };
+        for (column_type, raw, expected) in [
+            ("tinyint(3) unsigned", -6, 250),
+            ("tinyint unsigned", -128, 128),
+            ("smallint unsigned", -536, 65_000),
+            ("mediumint(8) unsigned", -777_216, 16_000_000),
+            ("int(10) unsigned", -294_967_296, 4_000_000_000),
+            ("INT UNSIGNED ZEROFILL", -1, 4_294_967_295),
+            (
+                "bigint(20) unsigned",
+                -446_744_073_709_551_616,
+                18_000_000_000_000_000_000,
+            ),
+            ("bigint unsigned", i64::MIN, 9_223_372_036_854_775_808),
+        ] {
+            column.column_type = column_type.to_string();
+            let got = normalize(&column, Value::Int(raw), TableMapSignedness::Absent);
+            assert_eq!(got, Value::UInt(expected), "{column_type} raw {raw}");
+        }
+        column.column_type = "tinyint(3) unsigned".to_string();
+        let value = normalize(&column, Value::Int(-6), TableMapSignedness::Absent);
+        assert_eq!(value_to_unsigned::<u8>(&value, "UInt8").ok(), Some(250));
+
+        // Unchanged: a table map that marks signedness (its negative values
+        // are negative), a signed or non-integer column, a value already
+        // read as unsigned or below the signed maximum, and a negative value
+        // outside the type's signed range.
+        for (column_type, value, signedness) in [
+            (
+                "tinyint(3) unsigned",
+                Value::Int(-6),
+                TableMapSignedness::Present,
+            ),
+            ("int(11)", Value::Int(-5), TableMapSignedness::Absent),
+            ("bigint", Value::Int(i64::MIN), TableMapSignedness::Absent),
+            (
+                "decimal(10,0) unsigned",
+                Value::Int(-5),
+                TableMapSignedness::Absent,
+            ),
+            ("int unsigned", Value::Int(5), TableMapSignedness::Absent),
+            (
+                "bigint unsigned",
+                Value::UInt(u64::MAX),
+                TableMapSignedness::Absent,
+            ),
+            (
+                "tinyint unsigned",
+                Value::Int(-129),
+                TableMapSignedness::Absent,
+            ),
+        ] {
+            column.column_type = column_type.to_string();
+            let got = normalize(&column, value.clone(), signedness);
+            assert_eq!(got, value, "{column_type} {signedness:?}");
+        }
     }
 
     #[test]

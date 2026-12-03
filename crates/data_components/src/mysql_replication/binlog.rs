@@ -61,7 +61,7 @@ use super::changes::MemberLayout;
 use super::config::{BinlogPosition, ReplicationParams};
 use super::gtid::GtidSet;
 use super::metrics::MetricsCollector;
-use super::rows::{TransactionBuffer, normalize_binlog_value};
+use super::rows::{TableMapSignedness, TransactionBuffer, normalize_binlog_value};
 use super::setup::TableLayout;
 use super::{
     Error, Result, RetypeNotFollowedSnafu, RetypeRefusal, RetypeRefusalReason,
@@ -421,13 +421,19 @@ pub fn buffer_rows_event(
         }
     };
 
+    // A table map whose optional metadata does not parse is treated as marking
+    // signedness, so no value is reinterpreted on a guess.
+    let signedness = OptionalMetaExtractor::new(tme.iter_optional_meta())
+        .map_or(TableMapSignedness::Present, |extractor| {
+            table_map_signedness(&extractor)
+        });
     // `RowsEventData::rows` unifies the V1/V2 event variants.
     for row in rows_data.rows(tme) {
         let (before, after) = row.map_err(row_io_error)?;
         match op {
             RowOp::Insert => {
                 let after = required_image(after, "write", "after")?;
-                buffer.push_insert(binlog_row_to_values(after, layout)?);
+                buffer.push_insert(binlog_row_to_values(after, layout, signedness)?);
                 metrics.inc_insert();
             }
             RowOp::Update => {
@@ -435,14 +441,14 @@ pub fn buffer_rows_event(
                 let after = required_image(after, "update", "after")?;
                 buffer.push_update(
                     pk_source_indexes,
-                    binlog_row_to_values(before, layout)?,
-                    binlog_row_to_values(after, layout)?,
+                    binlog_row_to_values(before, layout, signedness)?,
+                    binlog_row_to_values(after, layout, signedness)?,
                 );
                 metrics.inc_update();
             }
             RowOp::Delete => {
                 let before = required_image(before, "delete", "before")?;
-                buffer.push_delete(binlog_row_to_values(before, layout)?);
+                buffer.push_delete(binlog_row_to_values(before, layout, signedness)?);
                 metrics.inc_delete();
             }
         }
@@ -462,6 +468,7 @@ pub fn buffer_rows_event(
 pub struct TableMapRowDecoder {
     /// Per source column: (binlog type, owned column metadata, unsigned).
     cols: Vec<(ColumnType, Vec<u8>, bool)>,
+    signedness: TableMapSignedness,
 }
 
 impl TableMapRowDecoder {
@@ -473,6 +480,7 @@ impl TableMapRowDecoder {
         let extractor = OptionalMetaExtractor::new(tme.iter_optional_meta())
             .map_err(|e| decode_err(format!("table-map optional metadata: {e}")))?;
         let mut signedness = extractor.iter_signedness();
+        let table_signedness = table_map_signedness(&extractor);
         let n = usize::try_from(tme.columns_count())
             .map_err(|_| decode_err("column count exceeds usize".to_string()))?;
         let mut cols = Vec::with_capacity(n);
@@ -489,7 +497,10 @@ impl TableMapRowDecoder {
                 .unwrap_or_default();
             cols.push((ty, meta, unsigned));
         }
-        Ok(Self { cols })
+        Ok(Self {
+            cols,
+            signedness: table_signedness,
+        })
     }
 
     /// Decode one row image off `buf`. Spice requires `binlog_row_image = FULL`
@@ -533,7 +544,7 @@ impl TableMapRowDecoder {
                             message: format!("column #{idx} (`{}`) value parse: {e}", column.name),
                         })?
                 };
-            out.push(normalize_binlog_value(column, value)?);
+            out.push(normalize_binlog_value(column, value, self.signedness)?);
         }
         Ok(out)
     }
@@ -633,8 +644,22 @@ fn required_image(image: Option<BinlogRow>, op: &str, side: &str) -> Result<Binl
     })
 }
 
+/// Whether the table map's optional metadata marks numeric columns signed or
+/// unsigned. A table without numeric columns has nothing to mark.
+fn table_map_signedness(extractor: &OptionalMetaExtractor<'_>) -> TableMapSignedness {
+    if extractor.iter_signedness().next().is_some() {
+        TableMapSignedness::Present
+    } else {
+        TableMapSignedness::Absent
+    }
+}
+
 /// Convert a full binlog row image into per-source-column [`Value`]s.
-fn binlog_row_to_values(mut row: BinlogRow, layout: &TableLayout) -> Result<Vec<Value>> {
+fn binlog_row_to_values(
+    mut row: BinlogRow,
+    layout: &TableLayout,
+    signedness: TableMapSignedness,
+) -> Result<Vec<Value>> {
     if row.len() != layout.columns.len() {
         return Err(Error::Decode {
             message: format!(
@@ -654,7 +679,7 @@ fn binlog_row_to_values(mut row: BinlogRow, layout: &TableLayout) -> Result<Vec<
                     layout.columns[idx].name
                 ),
             })?;
-            normalize_binlog_value(&layout.columns[idx], value)
+            normalize_binlog_value(&layout.columns[idx], value, signedness)
         })
         .collect()
 }
