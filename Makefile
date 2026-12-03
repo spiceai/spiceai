@@ -6,11 +6,11 @@ all: build
 
 .PHONY: build-cli
 build-cli:
-	cargo build --release -p spice
+	cargo build --locked --release -p spice
 
 .PHONY: build-cli-dev
 build-cli-dev:
-	cargo build $(CARGO_PROFILE) -p spice
+	cargo build --locked $(CARGO_PROFILE) -p spice
 
 .PHONY: build-spiced
 build-spiced:
@@ -18,43 +18,43 @@ build-spiced:
 
 .PHONY: build-spiced-dev
 build-spiced-dev:
-	cargo build -p spiced
+	cargo build --locked -p spiced
 
 .PHONY: build-validator
 build-validator:
-	cargo build --release -p spicepod-validator
+	cargo build --locked --release -p spicepod-validator
 
 .PHONY: build
 build: build-cli build-spiced
 
 .PHONY: build-dev
 build-dev:
-	cargo build -p spice
+	cargo build --locked -p spice
 	export DEV=true; make -C bin/spiced
 
 .PHONY: build-testoperator-dev
 build-testoperator-dev:
-	cargo build -p testoperator --all-features
+	cargo build --locked -p testoperator --all-features
 
 .PHONY: build-testoperator
 build-testoperator:
-	cargo build --release -p testoperator --all-features
+	cargo build --locked --release -p testoperator --all-features
 
 .PHONY: build-spidapter-dev
 build-spidapter-dev:
-	cargo build -p spidapter --all-features
+	cargo build --locked -p spidapter --all-features
 
 .PHONY: build-spidapter
 build-spidapter:
-	cargo build --release -p spidapter --all-features
+	cargo build --locked --release -p spidapter --all-features
 
 .PHONY: build-cayenne-flightsql-dev
 build-cayenne-flightsql-dev:
-	cargo build -p cayenne-flightsql --all-features
+	cargo build --locked -p cayenne-flightsql --all-features
 
 .PHONY: build-cayenne-flightsql
 build-cayenne-flightsql:
-	cargo build --release -p cayenne-flightsql --all-features
+	cargo build --locked --release -p cayenne-flightsql --all-features
 
 .PHONY: ci
 ci:
@@ -86,7 +86,7 @@ signoff-amber:
 
 .PHONY: test
 test:
-	@cargo test --all --lib
+	@cargo test --locked --all --lib
 
 # Indent these with spaces, never a tab: this block follows the `test` recipe, so
 # a tab-indented line is parsed as another command in that recipe instead of an
@@ -304,7 +304,7 @@ nextest:
 	@echo '      to run it here: cargo test -p cayenne --features result-correctness-chdb --test result_correctness_vs_chdb_test' >&2
 	@$(_WITH_LIBDUCKDB) \
 	targets="$$($(_NEXTEST_TARGETS_CMD))" || exit $$?; \
-	cargo nextest run $(NEXTEST_SELECTION) $$targets $(NEXTEST_CARGO_PROFILE) $(NEXTEST_FLAG) -E '$(_NEXTEST_FILTER)'
+	cargo nextest run --locked $(NEXTEST_SELECTION) $$targets $(NEXTEST_CARGO_PROFILE) $(NEXTEST_FLAG) -E '$(_NEXTEST_FILTER)'
 
 # The tests the gate leaves to after merge (NEXTEST_POST_MERGE_FILTER above), run
 # by `trunk_tests.yml`. Only `cayenne` holds them, so this builds that package
@@ -319,13 +319,13 @@ _POST_MERGE_SELECTION = -p cayenne --features cayenne/result-correctness-duckdb 
 nextest-post-merge:
 	@$(_WITH_LIBDUCKDB) \
 	named=$$(printf '%s' '$(NEXTEST_POST_MERGE_FILTER)' | grep -o 'test(=' | wc -l | tr -d ' '); \
-	listed=$$(cargo nextest list $(_POST_MERGE_SELECTION) --message-format json -E '$(NEXTEST_POST_MERGE_FILTER)') || exit $$?; \
+	listed=$$(cargo nextest list --locked $(_POST_MERGE_SELECTION) --message-format json -E '$(NEXTEST_POST_MERGE_FILTER)') || exit $$?; \
 	count=$$(printf '%s' "$$listed" | $(PYTHON) -c "$(_COUNT_LISTED_MATCHES)") || exit $$?; \
 	if [ "$$count" != "$$named" ]; then \
 	  echo "nextest-post-merge: NEXTEST_POST_MERGE_FILTER names $$named tests but selects $$count, so a named test was renamed or removed. Update the filter in the Makefile." >&2; \
 	  exit 1; \
 	fi; \
-	cargo nextest run $(_POST_MERGE_SELECTION) -E '$(NEXTEST_POST_MERGE_FILTER)'
+	cargo nextest run --locked $(_POST_MERGE_SELECTION) -E '$(NEXTEST_POST_MERGE_FILTER)'
 
 # Unit tests for named packages — the fail-fast pre-check scripts/signoff runs on
 # the crates a branch touched, before the full workspace gate. Same lib-only
@@ -354,7 +354,7 @@ verify-cli:
 	@out="$(TARGET_DIR)/verify-cli-artifacts.json"; \
 	mkdir -p "$(TARGET_DIR)"; \
 	targets="$$($(_NEXTEST_TARGETS_CMD))" || exit $$?; \
-	cargo test --no-run --message-format json $(CARGO_PROFILE) $$targets \
+	cargo test --no-run --locked --message-format json $(CARGO_PROFILE) $$targets \
 	  $(NEXTEST_SELECTION) $(NEXTEST_FLAG) > "$$out" || exit $$?; \
 	$(PYTHON) scripts/verify_cli_build.py "$$out" version.txt
 
@@ -362,30 +362,30 @@ verify-cli:
 nextest-packages:
 	@test -n "$(strip $(PACKAGES))" || { echo 'nextest-packages requires PACKAGES="crate1 crate2"' >&2; exit 1; }
 	@$(_WITH_LIBDUCKDB) \
-	cargo nextest run --no-tests=pass $(_LINT_PKG_FLAGS) --lib $(_FEATURES_FLAGS) $(NEXTEST_CARGO_PROFILE) $(NEXTEST_FLAG) -E 'not ($(NEXTEST_POST_MERGE_FILTER))'
+	cargo nextest run --locked --no-tests=pass $(_LINT_PKG_FLAGS) --lib $(_FEATURES_FLAGS) $(NEXTEST_CARGO_PROFILE) $(NEXTEST_FLAG) -E 'not ($(NEXTEST_POST_MERGE_FILTER))'
 
 # Also update .github/workflows/integration.yml with changes to this target
 .PHONY: test-integration
 test-integration:
 	# Test if .env file exists, and login to Spice if not
 	@test -f .env || (`spice login`)
-	@cargo nextest run -p runtime --test integration --features postgres,mysql,delta_lake,adbc --no-capture
+	@cargo nextest run --locked -p runtime --test integration --features postgres,mysql,delta_lake,adbc --no-capture
 
 .PHONY: test-integration-without-spiceai-dataset
 test-integration-without-spiceai-dataset:
-	@cargo nextest run -p runtime --test integration --features postgres,mysql,delta_lake,adbc --no-capture -E 'not test(spiceai_integration_test)'
+	@cargo nextest run --locked -p runtime --test integration --features postgres,mysql,delta_lake,adbc --no-capture -E 'not test(spiceai_integration_test)'
 
 .PHONY: test-integration-models
 test-integration-models:
-	@cargo test -p runtime --test integration_models --features models -- --nocapture
+	@cargo test --locked -p runtime --test integration_models --features models -- --nocapture
 
 .PHONY: test-integration-models-without-openai
 test-integration-models-without-openai:
-	@cargo test -p runtime --test integration_models --features models -- --nocapture --skip openai_test
+	@cargo test --locked -p runtime --test integration_models --features models -- --nocapture --skip openai_test
 
 .PHONY: test-bench
 test-bench:
-	@cargo bench -p runtime --features postgres,spark,mysql
+	@cargo bench --locked -p runtime --features postgres,spark,mysql
 
 ## Optional: PACKAGES="pkg1 pkg2" to lint specific packages instead of the whole workspace
 ## Optional: FEATURES="feat1,feat2" to override features
@@ -500,34 +500,34 @@ lint-rust:
 	## Nextest build-target generator (fast, no compile): it decides which test binaries `nextest` builds, so a parser regression would drop selected tests from the build
 	$(PYTHON) scripts/test_nextest_build_targets.py
 	## All except metal, cuda, nfs (nfs requires system libnfs library)
-	cargo clippy $(CARGO_PROFILE) --keep-going $(_LINT_TARGET_FLAGS) $(_FEATURES_FLAGS) $(_LINT_WORKSPACE_FLAGS) -- $(_CLIPPY_LINT_FLAGS)
+	cargo clippy --locked $(CARGO_PROFILE) --keep-going $(_LINT_TARGET_FLAGS) $(_FEATURES_FLAGS) $(_LINT_WORKSPACE_FLAGS) -- $(_CLIPPY_LINT_FLAGS)
 
 lint-rust-fix:
 	cargo fmt $(_FMT_FLAGS)
 	## All except metal, cuda, nfs (nfs requires system libnfs library)
-	cargo clippy $(CARGO_PROFILE) $(_LINT_TARGET_FLAGS) --fix --allow-dirty $(_FEATURES_FLAGS) $(_LINT_WORKSPACE_FLAGS) -- $(_CLIPPY_LINT_FLAGS)
+	cargo clippy --locked $(CARGO_PROFILE) $(_LINT_TARGET_FLAGS) --fix --allow-dirty $(_FEATURES_FLAGS) $(_LINT_WORKSPACE_FLAGS) -- $(_CLIPPY_LINT_FLAGS)
 
 check-rust-features:
-	cargo check $(CARGO_PROFILE) --no-default-features
-	cargo check $(CARGO_PROFILE) --no-default-features --features adbc
-	cargo check $(CARGO_PROFILE) --no-default-features --features postgres
-	cargo check $(CARGO_PROFILE) --no-default-features --features mysql
-	cargo check $(CARGO_PROFILE) --no-default-features --features keyring-secret-store
-	cargo check $(CARGO_PROFILE) --no-default-features --features flightsql
-	cargo check $(CARGO_PROFILE) --no-default-features --features http-functions
-	cargo check $(CARGO_PROFILE) --no-default-features --features wasm-functions
-	cargo check $(CARGO_PROFILE) --no-default-features --features aws-secrets-manager
-	cargo check $(CARGO_PROFILE) --no-default-features --features databricks
-	cargo check $(CARGO_PROFILE) --no-default-features --features delta_lake
-	cargo check $(CARGO_PROFILE) --no-default-features --features dremio
-	cargo check $(CARGO_PROFILE) --no-default-features --features clickhouse
-	cargo check $(CARGO_PROFILE) --no-default-features --features cosmosdb
-	cargo check $(CARGO_PROFILE) --no-default-features --features debezium
-	cargo check $(CARGO_PROFILE) --no-default-features --features runtime/openapi
-	cargo check $(CARGO_PROFILE) --no-default-features --features dynamodb
-	cargo check $(CARGO_PROFILE) --no-default-features --features oracle
-	cargo check $(CARGO_PROFILE) --no-default-features --features mongodb
-	cargo check $(CARGO_PROFILE) --no-default-features --features snapshots
+	cargo check --locked $(CARGO_PROFILE) --no-default-features
+	cargo check --locked $(CARGO_PROFILE) --no-default-features --features adbc
+	cargo check --locked $(CARGO_PROFILE) --no-default-features --features postgres
+	cargo check --locked $(CARGO_PROFILE) --no-default-features --features mysql
+	cargo check --locked $(CARGO_PROFILE) --no-default-features --features keyring-secret-store
+	cargo check --locked $(CARGO_PROFILE) --no-default-features --features flightsql
+	cargo check --locked $(CARGO_PROFILE) --no-default-features --features http-functions
+	cargo check --locked $(CARGO_PROFILE) --no-default-features --features wasm-functions
+	cargo check --locked $(CARGO_PROFILE) --no-default-features --features aws-secrets-manager
+	cargo check --locked $(CARGO_PROFILE) --no-default-features --features databricks
+	cargo check --locked $(CARGO_PROFILE) --no-default-features --features delta_lake
+	cargo check --locked $(CARGO_PROFILE) --no-default-features --features dremio
+	cargo check --locked $(CARGO_PROFILE) --no-default-features --features clickhouse
+	cargo check --locked $(CARGO_PROFILE) --no-default-features --features cosmosdb
+	cargo check --locked $(CARGO_PROFILE) --no-default-features --features debezium
+	cargo check --locked $(CARGO_PROFILE) --no-default-features --features runtime/openapi
+	cargo check --locked $(CARGO_PROFILE) --no-default-features --features dynamodb
+	cargo check --locked $(CARGO_PROFILE) --no-default-features --features oracle
+	cargo check --locked $(CARGO_PROFILE) --no-default-features --features mongodb
+	cargo check --locked $(CARGO_PROFILE) --no-default-features --features snapshots
 
 .PHONY: fmt-toml
 fmt-toml:
@@ -554,12 +554,12 @@ docker-local:
 
 .PHONY: deps-licenses
 dep-licenses:
-	@cargo install cargo-license --quiet
+	@cargo install --locked cargo-license --quiet
 	@cargo license -d
 
 .PHONY: display-deps
 display-deps:
-	@cargo install cargo-license --quiet
+	@cargo install --locked cargo-license --quiet
 	@cargo license -d  --tsv --direct-deps-only --all-features | grep -v "github.com/spiceai"
 
 

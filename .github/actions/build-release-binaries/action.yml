@@ -185,7 +185,7 @@ runs:
       if: contains(fromJSON(inputs.tags), 'default') && inputs.target_os != 'windows'
       working-directory: bin/spiced
       shell: bash -e {0}
-      run: cargo build --profile ${{ env.RUST_PROFILE }} --features "$SPICED_FEATURES" -p spiced -p spice --target-dir ../../target
+      run: cargo build --locked --profile ${{ env.RUST_PROFILE }} --features "$SPICED_FEATURES" -p spiced -p spice --target-dir ../../target
 
     - name: tar binary
       if: inputs.target_os != 'windows' && contains(fromJSON(inputs.tags), 'default')
@@ -244,7 +244,7 @@ runs:
       if: inputs.target_os != 'windows' && contains(fromJSON(inputs.tags), 'odbc')
       working-directory: bin/spiced
       shell: bash -e {0}
-      run: cargo build --release --features "$SPICED_FEATURES,odbc" -p spiced -p spice --target-dir ../../target
+      run: cargo build --locked --release --features "$SPICED_FEATURES,odbc" -p spiced -p spice --target-dir ../../target
 
     - name: tar binary (odbc)
       if: inputs.target_os != 'windows' && contains(fromJSON(inputs.tags), 'odbc')
@@ -300,7 +300,7 @@ runs:
         # step is the only `metal` build that bypasses both by calling cargo directly.
         MISTRALRS_METAL_PRECOMPILE: 0
       shell: bash -e {0}
-      run: cargo build --release --features release,models,metal --target-dir ../../target
+      run: cargo build --locked --release --features release,models,metal --target-dir ../../target
 
     - name: tar binary (metal)
       if: inputs.target_os == 'darwin'
@@ -334,7 +334,7 @@ runs:
     - name: Build spice CLI (Windows)
       if: inputs.target_os == 'windows' && contains(fromJSON(inputs.tags), 'default')
       shell: pwsh
-      run: cargo build --profile ${{ env.RUST_PROFILE }} -p spice --target-dir target
+      run: cargo build --locked --profile ${{ env.RUST_PROFILE }} -p spice --target-dir target
 
     - name: tar CLI binary (Windows)
       if: inputs.target_os == 'windows' && contains(fromJSON(inputs.tags), 'default')
