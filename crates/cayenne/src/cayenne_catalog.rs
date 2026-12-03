@@ -7271,7 +7271,7 @@ fn settings_held_warning(table_name: &str, changes: &[SettingChange]) -> String 
 /// dataset's `on_schema_change` policy does not evolve it.
 fn schema_kept_warning(table_name: &str) -> String {
     format!(
-        "Dataset '{table_name}' keeps the schema its existing acceleration was built with, so the changed schema does not take effect. Set `on_schema_change` to evolve the acceleration's schema in place, or `mode: file_update` to rebuild the acceleration with the new schema. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+        "Dataset '{table_name}' keeps the schema its existing acceleration was built with, so the changed schema does not take effect. Set `on_schema_change` to evolve the acceleration's schema in place. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
     )
 }
 
@@ -12911,7 +12911,7 @@ mod tests {
 
         assert_eq!(
             schema_kept_warning("trips"),
-            "Dataset 'trips' keeps the schema its existing acceleration was built with, so the changed schema does not take effect. Set `on_schema_change` to evolve the acceleration's schema in place, or `mode: file_update` to rebuild the acceleration with the new schema. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+            "Dataset 'trips' keeps the schema its existing acceleration was built with, so the changed schema does not take effect. Set `on_schema_change` to evolve the acceleration's schema in place. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
         );
     }
 
