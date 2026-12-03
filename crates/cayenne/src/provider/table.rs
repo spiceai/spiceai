@@ -8577,6 +8577,7 @@ impl CayenneTableProvider {
         // The blocking cleanup has finished unlinking every reported path, so
         // no valid scan can insert another segment after this exact-key sweep.
         let paths = std::mem::take(&mut *retired_cache_paths.lock());
+        context.predicate_cache().retire(&paths);
         context
             .file_format()
             .invalidate_cached_paths(context.runtime_env(), &task_table, paths)
@@ -9400,6 +9401,7 @@ impl CayenneTableProvider {
         let table_id = self.table_metadata.table_id.clone();
         let runtime_env = Arc::clone(self.context.runtime_env());
         let file_format = Arc::clone(self.context.file_format());
+        let predicate_cache = Arc::clone(self.context.predicate_cache());
         let ledger = Arc::clone(&self.retired_snapshot_dirs);
         let last_listed = Arc::clone(&self.snapshot_last_listed);
         let catalog = Arc::clone(&self.catalog);
@@ -9468,6 +9470,7 @@ impl CayenneTableProvider {
                 // Physical cleanup is complete before exact-key invalidation;
                 // the same scan-ref gate above excludes a later cache reinsert.
                 let paths = std::mem::take(&mut *retired_cache_paths.lock());
+                predicate_cache.retire(&paths);
                 file_format
                     .invalidate_cached_paths(&runtime_env, &table_id, paths)
                     .await;
@@ -9873,7 +9876,7 @@ impl CayenneTableProvider {
 
     /// Releases everything the Vortex caches still hold for files this table has
     /// retired — their decoded segments and their footers — and the dictionary
-    /// columns recorded for them.
+    /// columns and cached predicate positions recorded for them.
     ///
     /// Callers pass paths whose objects are confirmed absent. The footer cache
     /// tracks the live file set only because retirement tells it to — nothing
@@ -9881,6 +9884,7 @@ impl CayenneTableProvider {
     /// the life of the process.
     pub(crate) async fn invalidate_retired_paths(&self, paths: HashSet<ObjectStorePath>) {
         self.file_dictionary_columns.forget(&paths);
+        self.context.predicate_cache().retire(&paths);
         self.context
             .file_format()
             .invalidate_cached_paths(
@@ -13609,6 +13613,10 @@ impl CayenneTableProvider {
             observers.push(Arc::clone(index) as Arc<dyn VortexWriteObserver>);
         }
         observers.extend(write_observer);
+        // Conjuncts queries repeat are evaluated on the rows as they are
+        // written, so a new or compacted file is answered from the predicate
+        // cache on its first scan.
+        observers.extend(self.context.predicate_cache().write_observer());
         // A table in the object-native location names a snapshot's files from
         // what its writers wrote, never from a listing.
         if self.data_in_object_native_location() {
@@ -24473,6 +24481,7 @@ impl CayenneTableProvider {
                     None,
                     None,
                     &[],
+                    None,
                 )
                 .await
             }
@@ -45082,6 +45091,7 @@ impl CayenneTableProvider {
                     scan.pinned_lookup_index.clone(),
                     scan.lookup_selection.is_some().then_some(&mut explain),
                     scan.json_keys,
+                    scan.predicate_scan,
                 )
                 .await?;
 
@@ -45274,6 +45284,7 @@ impl CayenneTableProvider {
             None,
             None,
             &[],
+            None,
         )
         .await
     }
@@ -45324,6 +45335,10 @@ impl CayenneTableProvider {
         lookup_index_explain: Option<&mut super::lookup_index::LookupIndexExplain>,
         // JSON key columns appended after `projection`, which must then be set.
         json_keys: &[JsonKeyColumn],
+        // The query's predicate cache view, shared by its main and protected
+        // snapshot branches. Only a query whose filters may hold a cacheable
+        // conjunct supplies one.
+        predicate_scan: Option<&Arc<super::predicate_cache::PredicateCacheScan>>,
     ) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
         let allow_runtime_lookup = lookup_index_explain.is_some();
         // The reference schema the Vortex decode targets. Internal reads
@@ -45618,6 +45633,17 @@ impl CayenneTableProvider {
             runtime_lookup
                 .as_ref()
                 .map(|provider| Arc::clone(provider) as Arc<dyn VortexRuntimeAccessPlanProvider>);
+        // A query whose filters may hold an expensive conjunct also answers it,
+        // file by file, from the predicate cache. Its plan is intersected with
+        // the lookup's, and with the planning-time position deletes by the
+        // opener, so it can only narrow the rows read.
+        let predicate_cache_provider = predicate_scan
+            .map(|scan| scan.provider(Arc::clone(file_source.table_schema().file_schema())));
+        let runtime_provider = super::predicate_cache::IntersectedRuntimeAccessPlans::combine(
+            runtime_lookup_provider
+                .into_iter()
+                .chain(predicate_cache_provider),
+        );
         // Runtime lookup filters are populated only while a hash join executes.
         // Preserve the base scan's exact statistics here so an indexed table can
         // still use metadata-only aggregates when no runtime filter is present.
@@ -45626,13 +45652,17 @@ impl CayenneTableProvider {
         //
         // Only such a scan registers a runtime provider; every other scan opens
         // its files exactly as it is planned.
-        let plan_format: Arc<dyn FileFormat> = match (lookup_plan_provider, runtime_lookup_provider)
-        {
-            (Some(provider), _) => Arc::new(
-                self.context
+        let plan_format: Arc<dyn FileFormat> = match (lookup_plan_provider, runtime_provider) {
+            (Some(provider), runtime) => {
+                let format = self
+                    .context
                     .file_format()
-                    .with_access_plan_provider(provider),
-            ),
+                    .with_access_plan_provider(provider);
+                Arc::new(match runtime {
+                    Some(runtime) => format.with_runtime_access_plan_provider(runtime),
+                    None => format,
+                })
+            }
             (None, Some(runtime)) => Arc::new(
                 self.context
                     .file_format()
@@ -46866,6 +46896,32 @@ impl CayenneTableProvider {
                     ),
                 );
             });
+    }
+
+    /// Predicate cache accounting for this table: scans that used a cacheable
+    /// conjunct, admissions, hits, fills, and file opens that left a conjunct
+    /// out of the file's filter. Exposed so tests can require that a scan used
+    /// the cache rather than evaluating the conjunct.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn predicate_cache_counters(&self) -> crate::predicate_cache::PredicateCacheCounters {
+        self.context.predicate_cache().counters()
+    }
+
+    /// This table's predicate cache entries as `(file path, file size,
+    /// conjunct, positions)`, sorted. Exposed so tests can compare positions a
+    /// write recorded with those a scan computes for the same files.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn predicate_cache_entries(&self) -> Vec<(String, u64, String, Vec<u64>)> {
+        self.context.predicate_cache().entries()
+    }
+
+    /// Drops this table's predicate cache entries, keeping its admissions, so
+    /// the next scan fills them again. For tests.
+    #[doc(hidden)]
+    pub fn drop_predicate_cache_entries(&self) {
+        self.context.predicate_cache().drop_entries();
     }
 
     /// How many JSON key column reads this table's file scans have answered from
@@ -48671,6 +48727,12 @@ impl CayenneTableProvider {
         // out of both branches whenever this scan applies a key-deletion filter;
         // the `GlobalLimitExec` below still applies it over live rows.
         let branch_limit = if need_pk_deletion { None } else { limit };
+        // One predicate cache view for the whole query: its main and protected
+        // snapshot branches count as one use of each conjunct.
+        let predicate_scan = super::predicate_cache::PredicateCacheScan::for_filters(
+            self.context.predicate_cache(),
+            scan_filters,
+        );
         let listing_scan_start = Instant::now();
         let main_plan_result = self
             .create_snapshot_scan_plan_with_config(
@@ -48695,6 +48757,7 @@ impl CayenneTableProvider {
                 pinned_lookup_index,
                 lookup_index_explain.as_mut(),
                 json_keys,
+                predicate_scan.as_ref(),
             )
             .await;
         self.record_listing_scan_duration(listing_scan_start.elapsed());
@@ -48720,6 +48783,7 @@ impl CayenneTableProvider {
                 lookup_selection: protected_lookup_selection,
                 pinned_lookup_index: protected_pinned_lookup_index,
                 json_keys,
+                predicate_scan: predicate_scan.as_ref(),
             })
             .await?;
         // One decision for the whole scan, recorded once: a key found only in

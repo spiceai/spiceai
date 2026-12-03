@@ -67,6 +67,9 @@ pub struct CayenneContext {
     /// of spiceai/spiceai#11818. A child that cannot take the slot writes Vortex
     /// files instead, which is what every overwrite did before inlining existed.
     overwrite_inline_admission: Arc<Semaphore>,
+    /// The rows of this table's data files where expensive filter conjuncts
+    /// that queries repeat are TRUE (see [`super::predicate_cache`]).
+    predicate_cache: Arc<super::predicate_cache::PredicateCache>,
     /// Shared `RuntimeEnv` from the main Spice runtime.
     ///
     /// Cayenne uses this `RuntimeEnv` for all internal `SessionContext`
@@ -320,6 +323,7 @@ impl CayenneContext {
             session_config: util::session_state::session_config(),
             upload_semaphore: Arc::new(Semaphore::new(config.upload_concurrency.max(1))),
             overwrite_inline_admission: Arc::new(Semaphore::new(1)),
+            predicate_cache: Arc::default(),
             runtime_env,
             live_actuators,
             ingest_stats: Arc::new(IngestStats::new()),
@@ -446,6 +450,11 @@ impl CayenneContext {
     #[must_use]
     pub fn file_format(&self) -> &Arc<VortexFormat> {
         &self.vortex_format
+    }
+
+    /// This table's predicate cache.
+    pub(crate) fn predicate_cache(&self) -> &Arc<super::predicate_cache::PredicateCache> {
+        &self.predicate_cache
     }
 
     /// Get the Vortex configuration.
