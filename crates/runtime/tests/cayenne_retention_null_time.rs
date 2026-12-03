@@ -65,11 +65,11 @@ const EXPIRED_ROWS: usize = 4;
 /// Rows whose `ts` is NULL.
 const NULL_ROWS: usize = 2;
 /// The `id` of the one row that is inside the retention window at load and leaves it
-/// [`EXPIRES_AFTER`] after the fixture is written, so a retention pass must delete it.
+/// [`EXPIRES_AFTER`] after the fixture is written, after which scans must hide it.
 const EXPIRING_ID: usize = LIVE_ROWS + EXPIRED_ROWS + NULL_ROWS + 1;
 /// How long after the fixture is written the [`EXPIRING_ID`] row leaves the window.
 const EXPIRES_AFTER: Duration = Duration::from_secs(60);
-/// How long a retention pass may take to delete the expired row once it leaves the window.
+/// How long to wait for a retention pass once the expiring row has left the window.
 const RETENTION_DEADLINE: Duration = Duration::from_mins(2);
 
 fn format_ts(epoch_seconds: u64) -> String {
@@ -117,9 +117,9 @@ impl<'a> MakeWriter<'a> for CapturedLogs {
     }
 }
 
-/// Rows the retention worker reported deleting from `dataset`, summed over its
-/// `[retention] Evicted N records for <dataset>` lines.
-fn evicted(dataset: &str) -> u64 {
+/// The `[retention] Evicted N records for <dataset>` lines logged so far, one per completed
+/// retention delete pass over `dataset`, as their `N`s.
+fn retention_passes(dataset: &str) -> Vec<u64> {
     let logs = String::from_utf8_lossy(&LOGS.lock().expect("log buffer lock")).into_owned();
     let suffix = format!(" records for {dataset}");
     logs.lines()
@@ -128,7 +128,7 @@ fn evicted(dataset: &str) -> u64 {
             let count = rest.strip_suffix(&suffix)?;
             count.parse::<u64>().ok()
         })
-        .sum()
+        .collect()
 }
 
 /// A CSV with [`LIVE_ROWS`] live rows, [`EXPIRED_ROWS`] expired rows, [`NULL_ROWS`]
@@ -327,29 +327,33 @@ async fn retention_period_keeps_null_time_rows_at_load_and_after_retention_runs(
     }
 
     // Wait until the expiring row has left the window, then (bounded) until the retention
-    // worker of every case with a retention check reports deleting it. Scans already hide
-    // the expired row, so only the worker's own report is evidence of a delete.
+    // worker of every case with a retention check completes a delete pass after that. File
+    // mode deletes whole files only when every row in them is past the cutoff, and the
+    // expiring row shares its file with live and NULL rows, so a pass need not delete it;
+    // what it must do is keep the NULL rows, while scans hide the expired row.
     tokio::time::sleep(EXPIRES_AFTER.saturating_sub(written.elapsed())).await;
     let deadline = std::time::Instant::now() + RETENTION_DEADLINE;
     for case in CASES.iter().filter(|case| case.retention_check_enabled) {
-        while evicted(case.name) == 0 && std::time::Instant::now() < deadline {
+        let before = retention_passes(case.name).len();
+        while retention_passes(case.name).len() <= before && std::time::Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
-        let deleted = evicted(case.name);
+        let passes = retention_passes(case.name);
         let observed = observe(&rt, case.name).await;
         eprintln!(
-            "after a retention delete: {}: evicted={deleted} {observed:?}",
+            "after a retention pass: {}: evicted per pass = {passes:?} {observed:?}",
             case.name
         );
-        if deleted == 0 {
+        if passes.len() <= before {
             failures.push(format!(
-                "{}: the retention worker reported no deleted row within {RETENTION_DEADLINE:?}",
+                "{}: the retention worker completed no delete pass within {RETENTION_DEADLINE:?} \
+                 of the expiring row leaving the window",
                 case.name
             ));
         }
         if observed != (live + nulls, nulls, 0) {
             failures.push(format!(
-                "after a retention delete: {}: (count, nulls, expired_visible) = {observed:?}, \
+                "after a retention pass: {}: (count, nulls, expired_visible) = {observed:?}, \
                  expected ({}, {nulls}, 0)",
                 case.name,
                 live + nulls
@@ -359,7 +363,7 @@ async fn retention_period_keeps_null_time_rows_at_load_and_after_retention_runs(
     // Without a retention check no worker deletes rows: no eviction is reported, and the
     // NULL rows stay.
     for case in CASES.iter().filter(|case| !case.retention_check_enabled) {
-        let deleted = evicted(case.name);
+        let deleted: u64 = retention_passes(case.name).iter().sum();
         let (_, null_rows, _) = observe(&rt, case.name).await;
         if deleted != 0 || null_rows != nulls {
             failures.push(format!(
