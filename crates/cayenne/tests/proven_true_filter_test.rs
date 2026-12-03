@@ -44,6 +44,7 @@ use cayenne::CayenneTableProvider;
 use cayenne::metadata::VortexConfig;
 use datafusion::datasource::{MemTable, TableProvider};
 use datafusion::execution::runtime_env::RuntimeEnv;
+use datafusion::physical_plan::metrics::MetricsSet;
 use datafusion::physical_plan::{ExecutionPlan, collect, displayable};
 use datafusion::prelude::{Expr, SessionConfig, SessionContext, col, lit};
 use vortex_datafusion::CONJUNCTS_PROVEN_TRUE_METRIC;
@@ -341,7 +342,7 @@ async fn run(ctx: &SessionContext, sql: &str) -> (Vec<RecordBatch>, usize, Arc<d
         .unwrap_or_else(|e| panic!("run {sql}: {e}"));
     let proven = VortexMetricsFinder::find_all(plan.as_ref())
         .iter()
-        .flat_map(|set| set.iter())
+        .flat_map(MetricsSet::iter)
         .filter(|metric| metric.value().name() == CONJUNCTS_PROVEN_TRUE_METRIC)
         .map(|metric| metric.value().as_usize())
         .sum();
