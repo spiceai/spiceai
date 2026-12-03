@@ -5195,9 +5195,16 @@ async fn statistics_after_overwrite_race_then_restart(update_first: bool, overwr
             .expect("the overwrite reaches its commit");
         drop(hold);
         let update = start_update(Arc::clone(&table));
-        // Let the update reach the statistics it persists before the
-        // overwrite's commit answers.
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        // The update has taken the queued statistics to persist: on this
+        // single-threaded runtime it has run to the point where it waits for
+        // the overwrite's commit.
+        tokio::time::timeout(WAIT, async {
+            while table.statistics_queued() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the statistics update takes its queued statistics");
         (overwrite, update, commit)
     };
     hold_next_commit();

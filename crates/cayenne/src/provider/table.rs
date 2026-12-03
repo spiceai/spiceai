@@ -7831,6 +7831,15 @@ impl CayenneTableProvider {
         self.append_admission.try_read().is_err()
     }
 
+    /// Whether writes' statistics are queued for a maintenance pass, so a test
+    /// can tell when a pass has taken them to persist. `#[doc(hidden)]`: not a
+    /// stable API.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn statistics_queued(&self) -> bool {
+        !self.post_write_maintenance.state.lock().statistics.is_empty()
+    }
+
     /// Wait for in-flight pipelined Stage-B publishes (staged WALs, staged
     /// inline tombstones, and inline writes waiting for their record's commit)
     /// to drain, up to `timeout`. Returns `false` on timeout — the caller turns
