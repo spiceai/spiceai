@@ -307,9 +307,15 @@ attempt, while a **new attempt** has a fresh id and may carry re-planned bytes.
   still land.
 - **An unresolved attempt is reported at once; it is final only past the evidence
   horizon.** While an attempt is unresolved, for example because the destination
-  did not respond, Spice logs **commit outcome unknown** and resolves it
-  again on the next commit or on restart; the source is not acknowledged
-  meanwhile. An attempt still unresolved past the evidence horizon is *final
+  did not respond, Spice logs **commit outcome unknown**, accepts no change to the
+  dataset, and resolves it in the background; the source is not acknowledged
+  meanwhile. The background resolution reads the head and never resends: its
+  caller was told the outcome is unknown and may have dropped what it wrote. An
+  attempt the head shows accepted resumes the log with nothing replayed; any
+  other finding, the head still at version V included, reopens the log, taking
+  it over at a new generation so that a copy of the attempt still in flight
+  fails its condition, and replays what committed. Queries on that node wait
+  for the resolution meanwhile (see *Consistency* in the overview). An attempt still unresolved past the evidence horizon is *final
   unresolved*: it is never retried, as a database reports a connection dropped
   during `COMMIT`. Nothing is lost: it was never acknowledged, and a CDC position
   commits with its data, so a new owner resumes from the head and the source

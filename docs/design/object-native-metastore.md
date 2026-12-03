@@ -83,6 +83,13 @@ rules the metastore can enforce (decisions 1.10 to 1.14).
   needs, and then it fails with an error, never other rows (model:
   `dataset-query-expiry*`). With several writers (Milestones 2 and 3),
   nodes can briefly see different recent states.
+- **On the node that writes, a query waits for an unknown commit outcome.**
+  While a dataset's log resolves a commit whose outcome is unknown, its
+  queries wait for the resolution, for up to a minute, rather than answer the
+  state from before that commit: that state may lack a commit that landed, and
+  a write planned from it, such as a refresh resuming from the rows it reads,
+  would apply the commit's changes twice. The wait sends nothing to the
+  destination. A query still waiting after a minute fails with an error.
 - **Read-your-writes holds on the node that wrote.** There, buffered writes are
   queryable before they commit, as today, so a read can see a value a crash,
   a fence or an unresolved commit then drops. That value was never
