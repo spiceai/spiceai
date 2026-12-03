@@ -7837,7 +7837,12 @@ impl CayenneTableProvider {
     #[doc(hidden)]
     #[must_use]
     pub fn statistics_queued(&self) -> bool {
-        !self.post_write_maintenance.state.lock().statistics.is_empty()
+        !self
+            .post_write_maintenance
+            .state
+            .lock()
+            .statistics
+            .is_empty()
     }
 
     /// Wait for in-flight pipelined Stage-B publishes (staged WALs, staged
@@ -37803,12 +37808,18 @@ impl CayenneTableProvider {
     /// its delta may still be queued or held by a maintenance pass; once the count
     /// is written those deltas are dropped, or they would count the rows again.
     /// Survivors are stamped with `input_epoch` or later and keep theirs.
+    ///
+    /// Nothing is recorded when a count written since the capture covers the
+    /// input: an overwrite that committed after the rewrite replaced its rows.
     pub(crate) async fn persist_table_stats_after_snapshot_rewrite(
         &self,
         accumulator: &ColumnStatsAccumulator,
         input_epoch: u64,
     ) {
         let _stats_persistence_guard = self.table_statistics_persistence_lock.lock().await;
+        if input_epoch < self.post_write_maintenance.counted_below_epoch() {
+            return;
+        }
         let new_rows = accumulator.row_count();
         let measured_every_live_row =
             self.protected_snapshots.load().is_empty() && self.cached_inlined_row_count() == 0;
@@ -55555,22 +55566,43 @@ mod tests {
     /// the two publishes first, the flip then puts the compacted old rows back in
     /// the live table, and the table serves them while the catalog points at the
     /// overwrite.
+    ///
+    /// The compaction's statistics, measured from the replaced rows, must not
+    /// be recorded over the overwrite's either: a restart would serve their
+    /// count as exact.
     #[tokio::test]
     async fn full_compaction_flip_does_not_land_over_an_overwrite_committed_after_it() {
+        full_compaction_flip_vs_a_later_overwrite(false).await;
+    }
+
+    /// [`full_compaction_flip_does_not_land_over_an_overwrite_committed_after_it`]
+    /// on the object-native catalog.
+    #[tokio::test]
+    async fn full_compaction_flip_does_not_land_over_an_overwrite_committed_after_it_object_native()
+    {
+        full_compaction_flip_vs_a_later_overwrite(true).await;
+    }
+
+    async fn full_compaction_flip_vs_a_later_overwrite(object_native: bool) {
         use arrow::datatypes::{DataType, Field, Schema};
 
         const NAME: &str = "full_compaction_flip_vs_overwrite";
         let ctx = SessionContext::new();
-        let (provider, catalog, _tmp) = create_cdc_upsert_table_with_vortex_config(
-            NAME,
-            ctx.runtime_env(),
-            VortexConfig {
-                inline_max_rows: 0,
-                compaction_background_interval_ms: 3_600_000,
-                ..VortexConfig::default()
-            },
-        )
-        .await;
+        let vortex_config = VortexConfig {
+            inline_max_rows: 0,
+            compaction_background_interval_ms: 3_600_000,
+            ..VortexConfig::default()
+        };
+        let (provider, catalog, object_store, _tmp) = if object_native {
+            let (provider, catalog, object_store) =
+                create_object_native_upsert_table(NAME, &ctx, vortex_config).await;
+            (provider, catalog, Some(object_store), None)
+        } else {
+            let (provider, catalog, tmp) =
+                create_cdc_upsert_table_with_vortex_config(NAME, ctx.runtime_env(), vortex_config)
+                    .await;
+            (provider, catalog, None, Some(tmp))
+        };
         let schema = Arc::new(Schema::new(vec![
             Field::new("id", DataType::Int64, false),
             Field::new("value", DataType::Int64, false),
@@ -55666,7 +55698,22 @@ mod tests {
             vec![(100, 1000)],
             "the live table must serve the replacement, not a compaction of the rows it replaced"
         );
-        let reopened = CayenneTableProviderBuilder::new(catalog, ctx.runtime_env())
+        let table_id = provider.table_metadata.table_id.clone();
+        let persisted = catalog
+            .get_table_statistics(&table_id)
+            .await
+            .expect("read table statistics")
+            .map(|stats| (stats.num_rows, stats.num_rows_exact));
+        assert_eq!(
+            persisted,
+            Some((1, true)),
+            "the statistics record must describe the replacement's one row"
+        );
+        let mut builder = CayenneTableProviderBuilder::new(catalog, ctx.runtime_env());
+        if let Some(object_store) = object_store {
+            builder = builder.with_object_store(object_store);
+        }
+        let reopened = builder
             .open(NAME)
             .await
             .expect("reopen the table from its catalog");
@@ -55675,6 +55722,76 @@ mod tests {
             vec![(100, 1000)],
             "after a restart the table must hold the replacement's rows"
         );
+        assert_eq!(
+            reopened
+                .optimizer_table_statistics()
+                .map(|stats| stats.num_rows),
+            Some(DFPrecision::Exact(1)),
+            "after a restart the optimizer must be given the replacement's row count"
+        );
+    }
+
+    /// An upsert table keyed by `id` whose data and metastore are in the
+    /// object-native location of an in-memory store, with the store's config
+    /// for reopening it.
+    async fn create_object_native_upsert_table(
+        name: &str,
+        ctx: &SessionContext,
+        vortex_config: VortexConfig,
+    ) -> (
+        CayenneTableProvider,
+        Arc<dyn MetadataCatalog>,
+        crate::metadata::ObjectStoreConfig,
+    ) {
+        use crate::metastore::object_native::{ObjectNativeCatalog, new_dataset_folder};
+        use arrow::datatypes::{DataType, Field, Schema};
+
+        let bucket: Arc<dyn object_store::ObjectStore> =
+            Arc::new(object_store::memory::InMemory::new());
+        let catalog = ObjectNativeCatalog::open_or_create_at(
+            Arc::clone(&bucket),
+            object_store::path::Path::from("state/cayenne/v1/catalog"),
+            "s3://bucket/state/cayenne/v1",
+        )
+        .await
+        .expect("open the object-native catalog");
+        catalog.init().await.expect("init the catalog");
+        let data_url = format!(
+            "s3://bucket/{}/{}/data",
+            catalog.datasets_prefix(),
+            new_dataset_folder(name)
+        );
+        ctx.runtime_env().register_object_store(
+            &url::Url::parse("s3://bucket").expect("bucket url"),
+            Arc::clone(&bucket),
+        );
+        let object_store = crate::metadata::ObjectStoreConfig {
+            url: url::Url::parse(&data_url).expect("data url"),
+            store: bucket,
+        };
+        let catalog = Arc::new(catalog) as Arc<dyn MetadataCatalog>;
+        let provider = CayenneTableProviderBuilder::new(Arc::clone(&catalog), ctx.runtime_env())
+            .with_object_store(object_store.clone())
+            .create(CreateTableOptions {
+                table_name: name.to_string(),
+                schema: Arc::new(Schema::new(vec![
+                    Field::new("id", DataType::Int64, false),
+                    Field::new("value", DataType::Int64, false),
+                ])),
+                primary_key: vec!["id".to_string()],
+                on_conflict: Some(OnConflict::Upsert(
+                    datafusion_table_providers::util::column_reference::ColumnReference::new(vec![
+                        "id".to_string(),
+                    ]),
+                )),
+                base_path: data_url,
+                partition_column: None,
+                vortex_config,
+            })
+            .await
+            .expect("create the object-native table");
+        assert!(provider.data_in_object_native_location());
+        (provider, catalog, object_store)
     }
 
     /// A table replacement can commit its catalog pointer while a full compaction
