@@ -456,11 +456,18 @@ async fn conjuncts_proven_true_by_file_statistics_keep_answers_exact() {
                     vec![expected_count.to_string()]
                 };
                 if actual != wanted {
+                    let (have, want): (HashSet<&String>, HashSet<&String>) =
+                        (actual.iter().collect(), wanted.iter().collect());
+                    let missing = want.difference(&have).count();
+                    let extra = have.difference(&want).count();
                     failures.push(format!(
-                        "{} ({label}): `{sql}` returned {} rows, DataFusion {}",
+                        "{} ({label}): `{sql}` returned {} rows, DataFusion {} ({missing} missing, \
+                         {extra} extra; first rows {:?} vs {:?})",
                         case.name,
                         actual.len(),
-                        wanted.len()
+                        wanted.len(),
+                        actual.first(),
+                        wanted.first()
                     ));
                 }
                 if proven < low || proven > high {
