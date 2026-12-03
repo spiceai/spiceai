@@ -1558,3 +1558,132 @@ async fn headlog_checkpoint_staged_beside_commits_publishes_once_recorded() {
         );
     }
 }
+
+/// A demoted writer's checkpoint upload can outlive its demotion. Held until
+/// the next writer has checkpointed at the same batch end and published its
+/// floor, the old upload lands as an equal copy rather than a refusal or an
+/// overwrite. The old writer is fenced, a reader replays exactly the records
+/// above the floor, attempts on both sides of it resolve, and a later writer
+/// takes over from that floor and commits.
+#[tokio::test]
+async fn headlog_demoted_writers_checkpoint_upload_lands_after_the_successors() {
+    for backend in backends() {
+        let gated = Arc::new(GatedStore::new(Arc::clone(&backend.store)));
+        let gated_store: Arc<dyn ObjectStore> = Arc::clone(&gated) as Arc<dyn ObjectStore>;
+        HeadLog::create(Arc::clone(&gated_store), backend.prefix.clone(), config())
+            .await
+            .expect("create");
+        let mut old = Writer::take_over(
+            Arc::clone(&gated_store),
+            backend.prefix.clone(),
+            config(),
+            1,
+        )
+        .await
+        .expect("take over");
+        let mut payloads = vec![];
+        let mut receipts = vec![];
+        for commit in 1..=8_u8 {
+            let payload = Bytes::from(vec![commit; 10]);
+            receipts.push(append(&mut old, payload.clone()).await);
+            payloads.push(payload);
+        }
+        old.wait_for_sealing().await;
+        let at = old.state().head.batches[0];
+        assert_eq!(at, 4, "batches of four end at 4 and 8");
+        // Every writer derives a batch end's root from the same committed
+        // records, so both stage the same bytes.
+        let root = Bytes::from_static(b"root at the first batch");
+        let wal = backend.prefix.clone().join("wal");
+        gated.gate_reads(move |path| path.prefix_matches(&wal));
+        let late_upload = tokio::spawn(old.stage_checkpoint(at, root.clone()).expect("stage"));
+        gated.wait_gated(1).await;
+        let stale = old
+            .prepare(Bytes::from_static(b"stale"))
+            .await
+            .expect("prepare");
+
+        // The next writer reaches the store without the gate.
+        let mut next = Writer::take_over(
+            Arc::clone(&backend.store),
+            backend.prefix.clone(),
+            config(),
+            2,
+        )
+        .await
+        .expect("successor takes over");
+        for commit in 9..=12_u8 {
+            let payload = Bytes::from(vec![commit; 10]);
+            receipts.push(append(&mut next, payload.clone()).await);
+            payloads.push(payload);
+        }
+        next.stage_checkpoint(at, root.clone())
+            .expect("successor stages")
+            .await
+            .expect("successor uploads");
+        next.record_checkpoint(at).expect("successor records");
+        let payload = Bytes::from_static(b"publishes the floor");
+        receipts.push(append(&mut next, payload.clone()).await);
+        payloads.push(payload);
+        assert_eq!(next.state().head.floor, at);
+
+        assert!(!late_upload.is_finished(), "the old upload is still held");
+        gated.open_reads();
+        late_upload
+            .await
+            .expect("upload task")
+            .expect("the old upload lands as an equal copy");
+        assert_eq!(
+            old.commit(&stale).await.expect("fenced"),
+            Outcome::Fenced { head_lease: 2 }
+        );
+
+        let (_, opened) = Reader::open(Arc::clone(&backend.store), backend.prefix.clone())
+            .await
+            .expect("open from the successor's floor");
+        assert_eq!(opened.checkpoint_root, Some(root.clone()));
+        assert_eq!(
+            opened.records.iter().map(|r| r.commit).collect::<Vec<_>>(),
+            (5..=13).collect::<Vec<u64>>()
+        );
+        assert_eq!(
+            opened
+                .records
+                .iter()
+                .map(|r| r.record.payload.clone())
+                .collect::<Vec<_>>(),
+            payloads[4..].to_vec()
+        );
+        // Each writer resolves its own attempts: the old writer's first, now
+        // below the successor's floor, and the successor's first above it.
+        assert_eq!(
+            old.resolve(&receipts[0]).await.expect("resolve below the floor"),
+            Outcome::Accepted { commit: 1 }
+        );
+        assert_eq!(
+            next.resolve(&receipts[8])
+                .await
+                .expect("resolve above the floor"),
+            Outcome::Accepted { commit: 9 }
+        );
+
+        let mut later = Writer::take_over(
+            Arc::clone(&backend.store),
+            backend.prefix.clone(),
+            config(),
+            3,
+        )
+        .await
+        .expect("later writer takes over");
+        assert_eq!(later.state().head.floor, at);
+        append(&mut later, Bytes::from_static(b"after the race")).await;
+        let (_, reopened) = Reader::open(Arc::clone(&backend.store), backend.prefix.clone())
+            .await
+            .expect("reopen");
+        assert_eq!(
+            reopened.records.last().map(|r| r.record.payload.clone()),
+            Some(Bytes::from_static(b"after the race"))
+        );
+        assert_eq!(reopened.checkpoint_root, Some(root));
+    }
+}
