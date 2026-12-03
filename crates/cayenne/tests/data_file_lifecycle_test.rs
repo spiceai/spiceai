@@ -205,6 +205,23 @@ struct InstanceState {
     gated: AtomicUsize,
     /// Every delete request sent, as the paths it carried.
     deletes: parking_lot::Mutex<Vec<Vec<String>>>,
+    /// Requests admitted and not yet finished, counted before the death check
+    /// so [`Instance::kill`] sees every request that could still land.
+    in_flight: AtomicUsize,
+    /// Notified when [`Self::in_flight`] drops to zero.
+    settled: tokio::sync::Notify,
+}
+
+/// One admitted request, from its admission until its call into the store
+/// below returns.
+struct InFlight(Arc<InstanceState>);
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        if self.0.in_flight.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.0.settled.notify_waiters();
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -224,6 +241,8 @@ impl Instance {
                 gate: parking_lot::Mutex::new(None),
                 gated: AtomicUsize::new(0),
                 deletes: parking_lot::Mutex::new(Vec::new()),
+                in_flight: AtomicUsize::new(0),
+                settled: tokio::sync::Notify::new(),
             }),
         }
     }
@@ -235,8 +254,26 @@ impl Instance {
             .store(i64::try_from(requests).expect("budget"), Ordering::SeqCst);
     }
 
-    fn kill(&self) {
+    /// Die now, and wait until every request admitted before the death has
+    /// landed: a request sent before a crash can still reach the store after
+    /// it, and the next process's sweeps, run with no orphan age floor, must
+    /// see what it left.
+    async fn kill(&self) {
         self.state.dead.store(true, Ordering::SeqCst);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            let settled = self.state.settled.notified();
+            tokio::pin!(settled);
+            settled.as_mut().enable();
+            let in_flight = self.state.in_flight.load(Ordering::SeqCst);
+            if in_flight == 0 {
+                return;
+            }
+            assert!(
+                tokio::time::timeout_at(deadline, settled).await.is_ok(),
+                "{in_flight} requests admitted before the kill did not finish within 30s"
+            );
+        }
     }
 
     fn steps(&self) -> Vec<String> {
@@ -274,8 +311,13 @@ impl Instance {
 }
 
 impl InstanceState {
-    /// Admit one request, or fail it because this instance is dead.
-    fn admit(&self, op: &str, path: &str) -> object_store::Result<()> {
+    /// Admit one request, or fail it because this instance is dead. The
+    /// request is in flight until the returned guard drops.
+    fn admit(self: &Arc<Self>, op: &str, path: &str) -> object_store::Result<InFlight> {
+        // Counted before the death check: a kill that does not see this request
+        // in flight has already made the check below fail it.
+        self.in_flight.fetch_add(1, Ordering::SeqCst);
+        let in_flight = InFlight(Arc::clone(self));
         if self.dead.load(Ordering::SeqCst) || self.budget.fetch_sub(1, Ordering::SeqCst) <= 0 {
             self.dead.store(true, Ordering::SeqCst);
             return Err(object_store::Error::Generic {
@@ -284,7 +326,7 @@ impl InstanceState {
             });
         }
         self.steps.lock().push(format!("{op} {path}"));
-        Ok(())
+        Ok(in_flight)
     }
 }
 
@@ -304,19 +346,24 @@ struct InstanceUpload {
 #[async_trait]
 impl MultipartUpload for InstanceUpload {
     fn put_part(&mut self, data: PutPayload) -> UploadPart {
-        if let Err(error) = self.state.admit("part", &self.path) {
-            return Box::pin(async move { Err(error) });
-        }
-        self.inner.put_part(data)
+        let in_flight = match self.state.admit("part", &self.path) {
+            Ok(in_flight) => in_flight,
+            Err(error) => return Box::pin(async move { Err(error) }),
+        };
+        let part = self.inner.put_part(data);
+        Box::pin(async move {
+            let _in_flight = in_flight;
+            part.await
+        })
     }
 
     async fn complete(&mut self) -> object_store::Result<PutResult> {
-        self.state.admit("complete", &self.path)?;
+        let _in_flight = self.state.admit("complete", &self.path)?;
         self.inner.complete().await
     }
 
     async fn abort(&mut self) -> object_store::Result<()> {
-        self.state.admit("abort", &self.path)?;
+        let _in_flight = self.state.admit("abort", &self.path)?;
         self.inner.abort().await
     }
 }
@@ -329,7 +376,7 @@ impl ObjectStore for Instance {
         payload: PutPayload,
         opts: PutOptions,
     ) -> object_store::Result<PutResult> {
-        self.state.admit("put", location.as_ref())?;
+        let _in_flight = self.state.admit("put", location.as_ref())?;
         self.inner.put_opts(location, payload, opts).await
     }
 
@@ -338,7 +385,7 @@ impl ObjectStore for Instance {
         location: &Path,
         opts: PutMultipartOptions,
     ) -> object_store::Result<Box<dyn MultipartUpload>> {
-        self.state.admit("multipart", location.as_ref())?;
+        let _in_flight = self.state.admit("multipart", location.as_ref())?;
         let inner = self.inner.put_multipart_opts(location, opts).await?;
         Ok(Box::new(InstanceUpload {
             inner,
@@ -384,23 +431,32 @@ impl ObjectStore for Instance {
                     .filter_map(|path| path.as_ref().ok().map(ToString::to_string))
                     .collect(),
             );
-            if let Err(error) = state.admit("delete", &first) {
-                let failed: Vec<object_store::Result<Path>> = paths
-                    .into_iter()
-                    .map(|_| {
-                        Err(object_store::Error::Generic {
-                            store: "Instance",
-                            source: error.to_string().into(),
+            let in_flight = match state.admit("delete", &first) {
+                Ok(in_flight) => in_flight,
+                Err(error) => {
+                    let failed: Vec<object_store::Result<Path>> = paths
+                        .into_iter()
+                        .map(|_| {
+                            Err(object_store::Error::Generic {
+                                store: "Instance",
+                                source: error.to_string().into(),
+                            })
                         })
-                    })
-                    .collect();
-                return stream::iter(failed).boxed();
-            }
+                        .collect();
+                    return stream::iter(failed).boxed();
+                }
+            };
             if let Some(gate) = gate {
                 state.gated.fetch_add(1, Ordering::SeqCst);
                 let _permit = gate.acquire().await.expect("the gate stays open");
             }
-            inner.delete_stream(stream::iter(paths).boxed())
+            // In flight until every delete has reached the store.
+            let deleted: Vec<object_store::Result<Path>> = inner
+                .delete_stream(stream::iter(paths).boxed())
+                .collect()
+                .await;
+            drop(in_flight);
+            stream::iter(deleted).boxed()
         })
         .flatten()
         .boxed()
@@ -435,7 +491,7 @@ impl ObjectStore for Instance {
         to: &Path,
         options: CopyOptions,
     ) -> object_store::Result<()> {
-        self.state.admit("copy", to.as_ref())?;
+        let _in_flight = self.state.admit("copy", to.as_ref())?;
         self.inner.copy_opts(from, to, options).await
     }
 
@@ -445,7 +501,7 @@ impl ObjectStore for Instance {
         to: &Path,
         options: RenameOptions,
     ) -> object_store::Result<()> {
-        self.state.admit("rename", to.as_ref())?;
+        let _in_flight = self.state.admit("rename", to.as_ref())?;
         self.inner.rename_opts(from, to, options).await
     }
 }
@@ -853,6 +909,36 @@ impl Process {
             .collect()
     }
 
+    /// [`Self::rows`] once the dataset has read its state back after a commit
+    /// whose outcome is unknown. The read-back runs in the background, retries
+    /// with a growing wait while the store refuses it, and the dataset's reads
+    /// fail with this error until it finishes; any other error fails the test.
+    async fn rows_after_read_back(&self, name: &str) -> Vec<(i64, i64)> {
+        const READING_BACK: &str =
+            "is reading its state back after a change whose outcome is unknown";
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let scanned = self
+                .ctx
+                .sql(&format!("SELECT id, v FROM {name} ORDER BY id"))
+                .await
+                .expect("plan")
+                .collect()
+                .await;
+            match scanned {
+                Ok(batches) => return collect_rows(batches),
+                Err(error) if error.to_string().contains(READING_BACK) => {
+                    assert!(
+                        Instant::now() < deadline,
+                        "the dataset did not read its state back within 30s: {error}"
+                    );
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                Err(error) => panic!("scan: {error}"),
+            }
+        }
+    }
+
     async fn rows(&self, name: &str) -> Vec<(i64, i64)> {
         collect_rows(
             self.ctx
@@ -1227,7 +1313,7 @@ async fn a_restart_in_the_middle_of_a_sweep_finishes_it_from_the_retirement_reco
     );
 
     // The process stops.
-    first.instance.kill();
+    first.instance.kill().await;
     drop(first);
 
     let second = location
@@ -1716,7 +1802,7 @@ async fn a_reopen_restarts_the_retention() {
     assert!(retired_files.len() >= 2, "{retired_files:?}");
     first.table.sweep_retired_files_now().await;
     first.table.elapse_data_file_retention();
-    first.instance.kill();
+    first.instance.kill().await;
     drop(first);
 
     let second = location
@@ -1865,7 +1951,7 @@ async fn a_failed_overwrite_commit_leaves_its_files_to_the_orphan_sweep() {
     process.faults.clear_rules();
 
     assert_eq!(
-        process.rows("orders").await,
+        process.rows_after_read_back("orders").await,
         (0..KEYS).map(|id| (id, id)).collect::<Vec<_>>(),
         "the failed overwrite changed the rows"
     );
@@ -2464,7 +2550,7 @@ async fn kill_at_every_request(step: Step) {
         process.instance.clear_steps();
         process.instance.die_after(kill_before);
         let outcome = step.run_until_killed(&process).await;
-        process.instance.kill();
+        process.instance.kill().await;
         let sent = process.instance.steps();
         drop(process);
 

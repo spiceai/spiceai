@@ -3933,6 +3933,9 @@ pub struct CayenneTableProvider {
     retired_snapshot_generation: Arc<AtomicU64>,
     /// Guards the single in-flight follow-up of `sweep_retired_snapshot_dirs`.
     retired_snapshot_follow_up: Arc<AtomicBool>,
+    /// Wakes a follow-up waiting out the retention of retired files when
+    /// [`Self::elapse_data_file_retention`] ends it, as the clock would.
+    retention_elapsed: Arc<tokio::sync::Notify>,
     /// Per-snapshot IN-FLIGHT-SCAN ref-count: `snapshot_id -> live scan count`.
     /// A scan increments the ids it reads (under `listing_fence.read()`, via
     /// [`crate::provider::scan::SnapshotScanRef`]) and decrements when its
@@ -9335,7 +9338,12 @@ impl CayenneTableProvider {
         let table = self.clone_for_write();
         tokio::spawn(async move {
             if table.reclaims_retired_files() {
-                tokio::time::sleep(wait.max(Self::SNAPSHOT_CLEANUP_GRACE)).await;
+                // The wait may be the rest of a retired file's retention: ending
+                // the retention early ends it too.
+                tokio::select! {
+                    () = tokio::time::sleep(wait.max(Self::SNAPSHOT_CLEANUP_GRACE)) => {}
+                    () = table.retention_elapsed.notified() => {}
+                }
                 table
                     .retired_snapshot_follow_up
                     .store(false, Ordering::Release);
@@ -11012,7 +11020,7 @@ impl CayenneTableProvider {
 
     /// Test-only: end the retention of every retired file this process has
     /// observed, as if [`crate::metastore_layout::DATA_FILE_RETENTION`] had
-    /// passed.
+    /// passed, and wake the follow-up sweep waiting for it.
     #[doc(hidden)]
     pub fn elapse_data_file_retention(&self) {
         let Some(past) =
@@ -11023,6 +11031,7 @@ impl CayenneTableProvider {
         for observed in self.retired_file_timers.lock().values_mut() {
             *observed = past;
         }
+        self.retention_elapsed.notify_waiters();
     }
 
     /// Group retired snapshots' deletions into batches of at most
@@ -13180,6 +13189,7 @@ impl CayenneTableProvider {
             snapshot_cleanup_rearms_left: Arc::new(AtomicU8::new(0)),
             retired_snapshot_generation: Arc::new(AtomicU64::new(0)),
             retired_snapshot_follow_up: Arc::new(AtomicBool::new(false)),
+            retention_elapsed: Arc::new(tokio::sync::Notify::new()),
             maintained_aggregates,
             filter_column_observations: Arc::new(
                 super::predicate_stats::FilterColumnObservations::new(),
@@ -15752,6 +15762,7 @@ impl CayenneTableProvider {
             snapshot_cleanup_rearms_left: Arc::clone(&self.snapshot_cleanup_rearms_left),
             retired_snapshot_generation: Arc::clone(&self.retired_snapshot_generation),
             retired_snapshot_follow_up: Arc::clone(&self.retired_snapshot_follow_up),
+            retention_elapsed: Arc::clone(&self.retention_elapsed),
             maintained_aggregates: Arc::clone(&self.maintained_aggregates),
             filter_column_observations: Arc::clone(&self.filter_column_observations),
             maintained_aggregate_epoch: Arc::clone(&self.maintained_aggregate_epoch),
