@@ -500,13 +500,12 @@ pub(crate) fn init_tracing_with_task_history_plan_capture(
 ///
 /// `SdkTracerProvider::force_flush` blocks its thread until the batch processor
 /// finishes exporting. Under `#[tokio::test]` that thread is the only one driving
-/// the runtime, so an export that waits on work the runtime still has to do (such
-/// as the `task_history` table finishing its startup) cannot complete: the flush
-/// gives up at the processor's 30-second timeout and drops the batch. Flushing from
-/// a blocking-pool thread keeps the runtime free to finish that work.
+/// the runtime, so an export that needs the runtime to make progress stalls until
+/// the processor's 30-second timeout, which drops the batch. Flushing from a
+/// blocking-pool thread leaves the runtime free to run.
 ///
 /// A flush error is printed rather than returned, so the wait that follows still
-/// decides the test and its failure arrives with the export error that explains it.
+/// decides the test, and its failure arrives beside the error that explains it.
 pub(crate) async fn flush_task_history(provider: &SdkTracerProvider) {
     let provider = provider.clone();
     match tokio::task::spawn_blocking(move || provider.force_flush()).await {
