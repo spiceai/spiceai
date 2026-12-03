@@ -387,17 +387,18 @@ class CheckCiCachePinsTest(unittest.TestCase):
         # bash joins an empty quoted string to the word before it, so the second is still `pip install`.
         for unhashed in ('"$RUNNER_TEMP/spicescript-sqlite/bin/pip" install requests',
                          '"$RUNNER_TEMP/spicescript-sqlite/bin/pip"\'\' -q install requests',
-                         "python3 -m pip ''install requests", "pip install requests  # --require-hashes"):
+                         "python3 -m pip ''install requests"):
             with self.subTest(unhashed=unhashed):
                 path.write_text(text.replace(hashed, f"{unhashed}\n        {hashed}"))
                 result = self.run_check()
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-                self.assertIn(f"runs `{unhashed.split('  #')[0]}` without --require-hashes", result.stdout)
-        # A hashed install on the same line does not cover another command on it.
-        path.write_text(text.replace(hashed, "pip install requests && " + hashed))
+                self.assertIn(f"runs `{unhashed}` without --require-hashes", result.stdout)
+        # Quotes dropped to find an install never make up the flag.
+        path.write_text(text.replace(hashed, hashed.replace("--require-hashes", "' --require-\"\"hashes '")))
         result = self.run_check()
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-        self.assertIn("runs `pip install requests` without --require-hashes", result.stdout)
+        self.assertIn("does not install .github/requirements/sqlite_adbc.txt with `pip install --require-hashes -r`",
+                      result.stdout)
 
     def test_both_checks_read_a_pip_install_the_same_way(self):
         sys.path.insert(0, str(ROOT / ".github" / "scripts"))

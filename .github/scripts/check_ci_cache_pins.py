@@ -109,8 +109,8 @@ DUCKDB_VERSIONS = ROOT / "test" / "duckdb_versions.json"
 REQUIREMENT = re.compile(
     r"([A-Za-z0-9][A-Za-z0-9._-]*)==([A-Za-z0-9][A-Za-z0-9._+!-]*)\s*(?:;(?:(?!--hash=).)*)?((?:\s*--hash=sha256:[0-9a-f]{64})+)\s*"
 )
-# A `pip install` command, read as check_workflow_yaml.py reads it: the same pattern
-# (test_check_ci_cache_pins.py keeps the two equal), with empty quoted strings dropped first.
+# A `pip install`, found as check_workflow_yaml.py finds one: the same patterns (test_check_ci_cache_pins.py
+# keeps them equal), also matched with empty quoted strings dropped, and hashes counted only as written.
 PIP_INSTALL = re.compile(r"(?<![\w-])pip(?:3(?:\.\d+)?)?[\"']*(?:\s+-[\w-]+(?:[= ](?!install\b)[^\s-]\S*)?)*\s+install\b")
 REQUIRE_HASHES = re.compile(r"(?:^|\s)--require-hashes(?:\s|$)")
 EMPTY_QUOTES = re.compile(r"''|\"\"")
@@ -322,16 +322,15 @@ def _logical_lines(text: str) -> list:
 
 
 def _pip_installs(text: str) -> list:
-    """Each `pip install` command in a file, as (the command, whether it passes --require-hashes)."""
-    installs = []
-    for line in _logical_lines(text):
-        # A comment after the command says nothing about what pip is told.
-        line = re.sub(r"(?:^|\s)#.*$", "", line)
-        for command in re.split(r"&&|\|\||;|\|", line):
-            words = EMPTY_QUOTES.sub("", command)
-            if PIP_INSTALL.search(words):
-                installs.append((command.strip(), words, bool(REQUIRE_HASHES.search(words))))
-    return installs
+    """Each line of a file that runs `pip install`, as (the line, whether it passes --require-hashes).
+
+    Whole lines: check_workflow_yaml.py reads each command of a line on its own, in every job that
+    holds a credential and every composite action."""
+    return [
+        (line.strip(), bool(REQUIRE_HASHES.search(line)))
+        for line in _logical_lines(text)
+        if PIP_INSTALL.search(line) or PIP_INSTALL.search(EMPTY_QUOTES.sub("", line))
+    ]
 
 
 def requirements_errors() -> list:
@@ -356,9 +355,9 @@ def requirements_errors() -> list:
                 pinned.setdefault(name, {})[match.group(1).lower().replace("_", "-")] = match.group(2)
         for user in users:
             installs = _pip_installs((ROOT / user).read_text())
-            if not any(path.name in words and hashed for _, words, hashed in installs):
+            if not any(path.name in line and hashed for line, hashed in installs):
                 errors.append(f"{user} does not install {name} with `pip install --require-hashes -r`.")
-            for command, _, hashed in installs:
+            for command, hashed in installs:
                 if not hashed:
                     errors.append(
                         f"{user} runs `{command[:100]}` without --require-hashes; install from a hashed "
