@@ -4847,21 +4847,7 @@ impl DataAccelerator for CayenneAccelerator {
                 .boxed()
                 .context(AccelerationCreationFailedSnafu)?;
 
-            // A table written before its `partition_by` expressions were recorded
-            // records them now, once its stored partitioning was found to match them
-            // (`ensure_stored_partitioning_matches`): a later change to an expression
-            // that keeps its label is then caught at open. A change made before this
-            // cannot be detected.
-            if table_metadata.vortex_config.partition_by.is_none() {
-                catalog_concrete
-                    .record_partition_expressions(
-                        &table_name,
-                        &partition_expressions(source.acceleration()),
-                    )
-                    .await
-                    .boxed()
-                    .context(AccelerationCreationFailedSnafu)?;
-            }
+            let records_partition_by = table_metadata.vortex_config.partition_by.is_none();
 
             // Partitions agree with the stored table. One created from here on takes the
             // stored table's primary key, conflict action and data location. Those are the
@@ -4984,6 +4970,22 @@ impl DataAccelerator for CayenneAccelerator {
                 if let Some(partition) = partition.downcast_ref::<cayenne::CayenneTableProvider>() {
                     partition.catch_up_lookup_index().await;
                 }
+            }
+            // A table written before its `partition_by` expressions were recorded
+            // records them now, once its partitions have opened under them and their
+            // write-ahead logs have been recovered: a later change to an expression that
+            // keeps its label is then caught at open. Recording them before an open that
+            // then fails would refuse the expressions the data was written with when
+            // they are restored. A change made before this cannot be detected.
+            if records_partition_by {
+                catalog_concrete
+                    .record_partition_expressions(
+                        &table_name,
+                        &partition_expressions(source.acceleration()),
+                    )
+                    .await
+                    .boxed()
+                    .context(AccelerationCreationFailedSnafu)?;
             }
             let partition_provider =
                 Arc::new(partition_provider.with_insert_strategy(insert_strategy));

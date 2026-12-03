@@ -1619,10 +1619,9 @@ impl CayenneCatalog {
     /// ones are never replaced here: a different expression is a change the next open
     /// compares ([`identity_setting_changes`]).
     ///
-    /// The caller records them only once it has checked that the table's stored
-    /// partitions carry the labels these expressions give, or that it has no rows: a
-    /// table refused for a different partitioning must not record the one it was
-    /// refused for, or restoring the partitioning it was written with would then be
+    /// The caller records them only once the table has opened under them, its stored
+    /// partitions included: a table whose open failed under different expressions
+    /// must not record them, or restoring the ones it was written with would then be
     /// refused too.
     ///
     /// # Errors

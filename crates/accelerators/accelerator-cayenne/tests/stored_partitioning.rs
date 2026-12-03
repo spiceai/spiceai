@@ -839,3 +839,43 @@ async fn an_open_refused_for_its_partitioning_records_nothing() {
         Some(vec!["w".to_string()])
     );
 }
+
+/// A table with nothing recorded records the dataset's expressions only once its
+/// partitions have opened under them. Here the stored partitions hold string values
+/// (`x1`, `x2`) and the dataset now partitions by an integer expression under the same
+/// label, which cannot read those values, so the open fails after the label check
+/// passed. Recording the expressions it failed for would refuse the ones
+/// the data was written with when they are restored.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_open_that_fails_after_the_label_check_records_nothing() {
+    let dir = tempfile::tempdir().expect("dir");
+    store(dir.path(), &["concat('x', cast(id as varchar))"]).await;
+    forget_partition_by(dir.path()).await;
+
+    let error = table(
+        &SessionContext::new(),
+        dir.path(),
+        &["id % 2"],
+        RefreshMode::Append,
+    )
+    .await
+    .expect_err("string partition values must not open under an integer expression");
+    assert!(error.contains("partition"), "{error}");
+    assert_eq!(recorded_partition_by(dir.path()).await, None, "{error}");
+
+    let ctx = SessionContext::new();
+    let restored = table(
+        &ctx,
+        dir.path(),
+        &["concat('x', cast(id as varchar))"],
+        RefreshMode::Append,
+    )
+    .await
+    .expect("restoring the stored partitioning opens the table");
+    ctx.register_table("t", restored).expect("register");
+    assert_eq!(ids(&ctx).await, [1, 2]);
+    assert_eq!(
+        recorded_partition_by(dir.path()).await,
+        Some(vec!["concat('x', cast(id as varchar))".to_string()])
+    );
+}
