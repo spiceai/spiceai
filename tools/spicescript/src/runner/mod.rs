@@ -80,6 +80,7 @@ mod cluster;
 mod container_host;
 mod generators;
 mod load;
+mod plan;
 mod query;
 mod steps;
 mod timing;
@@ -631,6 +632,7 @@ struct Background {
     stop: Arc<std::sync::atomic::AtomicBool>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
     stats: Arc<parking_lot::Mutex<BackgroundStats>>,
+    measure: Option<crate::script::Measure>,
     /// What a `lag` sampler has seen.
     lag: Option<Arc<background::LagSampler>>,
     started: Instant,
@@ -646,6 +648,8 @@ struct BackgroundStats {
     latencies: Vec<Duration>,
     /// Every failure's time and message, in order.
     errors: Vec<(chrono::DateTime<chrono::Utc>, String)>,
+    /// The `measure` column's value in each answer.
+    measured: Vec<f64>,
 }
 
 impl Instance {
@@ -1275,6 +1279,8 @@ async fn create_instances(
     let mut instances = Vec::new();
     // Whether each binary has the HTTP `Host` policy, read once per binary.
     let mut host_policy: BTreeMap<PathBuf, bool> = BTreeMap::new();
+    // The `--spiced` target of each instance, in `instances` order.
+    let mut instance_targets: Vec<String> = Vec::new();
     // A shared source's namespace, created by the first instance.
     let mut shared_namespaces: BTreeMap<String, crate::source::Namespace> = BTreeMap::new();
     for target in &options.targets {
@@ -1310,6 +1316,11 @@ async fn create_instances(
                 };
                 let mut entry = created.extra;
                 entry.insert("namespace".into(), json!(namespace));
+                if let Some(container) = src.container()
+                    && let Some(ip) = container.bridge_ip().await?
+                {
+                    entry.insert("container_ip".into(), json!(ip));
+                }
                 let kind = sources.kinds.get(name).map_or("", String::as_str);
                 let (from_prefix, from_suffix, file_based) = table_from(kind, &entry);
                 let mut table_params = created.params.clone();
@@ -1345,11 +1356,14 @@ async fn create_instances(
             } else {
                 None
             };
+            // Spice derives replication slot names from this, so instances
+            // sharing a source do not take each other's slots.
+            let instance_id = format!("{run_id}-{index}");
             let context = json!({
                 "sources": source_ctx,
                 "matrix": combo,
                 "variant": { "name": variant_name },
-                "instance": { "name": label, "dir": dir.display().to_string(), "port": crate::docker::free_port_on(node_ip)?,
+                "instance": { "name": label, "id": instance_id, "dir": dir.display().to_string(), "port": crate::docker::free_port_on(node_ip)?,
                     "executor_port": crate::docker::free_port_on(node_ip)?, "http_port": http_port,
                     "flight_port": crate::docker::free_port_on(node_ip)?,
                     "host_from_container": host_from_container },
@@ -1437,9 +1451,7 @@ async fn create_instances(
                     );
                 }
             }
-            // Spice derives replication slot names from this, so instances
-            // sharing a source do not take each other's slots.
-            env.insert("SPICE_INSTANCE_ID".into(), format!("{run_id}-{index}"));
+            env.insert("SPICE_INSTANCE_ID".into(), instance_id.clone());
             let first_binary = options
                 .from_override
                 .as_ref()
@@ -1556,6 +1568,7 @@ async fn create_instances(
                 spiced_args.extend(scheduler.iter().cloned());
             }
             spiced.set_extra_args(spiced_args);
+            instance_targets.push(target.name.clone());
             instances.push(Instance {
                 label,
                 variant: variant_name.clone(),
@@ -1589,7 +1602,52 @@ async fn create_instances(
             });
         }
     }
+    // Every instance's steps can name every instance's `SPICE_INSTANCE_ID`,
+    // as `${instances.<name>.id}`.
+    let contexts = {
+        let identities: Vec<InstanceIdentity<'_>> = instances
+            .iter()
+            .zip(&instance_targets)
+            .map(|(instance, target)| InstanceIdentity {
+                target,
+                variant: &instance.variant,
+                id: &instance.context["instance"]["id"],
+            })
+            .collect();
+        instances_contexts(&identities)
+    };
+    for (instance, context) in instances.iter_mut().zip(contexts) {
+        instance.context["instances"] = context;
+    }
     Ok(instances)
+}
+
+/// What `${instances.<name>.id}` resolves against for one instance.
+struct InstanceIdentity<'a> {
+    /// The `--spiced` target the instance runs.
+    target: &'a str,
+    variant: &'a str,
+    id: &'a Value,
+}
+
+/// Each instance's `instances` placeholder mapping, in `identities` order:
+/// its own target's instances, by variant name. A script that names another
+/// instance runs one `--spiced` target at a time (see
+/// [`crate::script::Script::shares_state_across_instances`]), so a name never
+/// reaches another target's instance.
+fn instances_contexts(identities: &[InstanceIdentity<'_>]) -> Vec<Value> {
+    identities
+        .iter()
+        .map(|own| {
+            Value::Object(
+                identities
+                    .iter()
+                    .filter(|other| other.target == own.target)
+                    .map(|other| (other.variant.to_string(), json!({ "id": other.id })))
+                    .collect(),
+            )
+        })
+        .collect()
 }
 
 /// The sidecar of the instance whose placeholders are `context`, in a
@@ -2151,8 +2209,15 @@ async fn compare_instances(
         };
         let mut mismatches = String::new();
         for (label, answer) in rest {
-            if let Some(diff) =
-                compare::compare_async(label, &q.sql, answer, base, q.expect_empty).await?
+            if let Some(diff) = compare::compare_mode_async(
+                label,
+                &q.sql,
+                answer,
+                base,
+                q.expect_empty,
+                q.comparison,
+            )
+            .await?
             {
                 let _ = writeln!(mismatches, "{label} vs {base_label}: {diff}");
             }
@@ -2290,6 +2355,47 @@ steps: [{ start: {} }]
                 .contains("unknown placeholder '${instance.flight_port}'"),
             "{err}"
         );
+    }
+
+    /// `${instances.<variant>.id}` names that variant's instance on the
+    /// instance's own target, and never another target's.
+    #[test]
+    fn instance_names_resolve_within_the_own_target() {
+        let ids = [
+            json!("rel-a"),
+            json!("rel-b"),
+            json!("dev-a"),
+            json!("dev-b"),
+        ];
+        let identities = [
+            ("release", "a"),
+            ("release", "b"),
+            ("dev", "a"),
+            ("dev", "b"),
+        ]
+        .iter()
+        .zip(&ids)
+        .map(|(&(target, variant), id)| InstanceIdentity {
+            target,
+            variant,
+            id,
+        })
+        .collect::<Vec<_>>();
+        let contexts = instances_contexts(&identities);
+        assert_eq!(
+            contexts[1],
+            json!({ "a": { "id": "rel-a" }, "b": { "id": "rel-b" } })
+        );
+        assert_eq!(
+            contexts[3],
+            json!({ "a": { "id": "dev-a" }, "b": { "id": "dev-b" } })
+        );
+        let render = |at: usize, text: &str| {
+            crate::template::substitute_text(text, &json!({ "instances": contexts[at] }))
+                .expect("placeholder resolves")
+        };
+        assert_eq!(render(1, "${instances.a.id}"), "rel-a");
+        assert_eq!(render(3, "${instances.a.id}"), "dev-a");
     }
 
     #[test]
