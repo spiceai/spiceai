@@ -45,18 +45,6 @@
     {
       "run": "connector-errors-gaps",
       "who": "default",
-      "key": "assert-status: {\"dataset\":\"kf_bad_topic\",\"message-contains\":\"no_such_topic\",\"status\":\"Error\"}",
-      "kind": "error",
-      "signature": "expected a message containing 'no_such_topic', saw status=Error ready=false message=Failed to load the dataset kf_bad_topic (kafka). Unable to receive message from Kafka: Message consumption error: BrokerTransportFailure (Local: Broker transpor\u2026",
-      "also": [
-        "expected a message containing 'no_such_topic', saw status=Error ready=false message=Failed to load the dataset kf_bad_topic (kafka). Unable to receive message from Kafka: Message consumption error: UnknownTopicOrPartition (Broker: Unknown topic\u2026"
-      ],
-      "varies": true,
-      "group": "api-and-errors"
-    },
-    {
-      "run": "connector-errors-gaps",
-      "who": "default",
       "key": "assert-status: {\"dataset\":\"s3_bad_secret\",\"message-contains\":\"Authentication failed\",\"status\":\"Error\"}",
       "kind": "error",
       "signature": "expected a message containing 'Authentication failed', saw status=Error ready=false message=Cannot connect to the dataset s3_bad_secret (s3). Object Store error: Generic S3 error: Error performing list request: Error performing GET http://127.0.0.1:<port>\u2026",
