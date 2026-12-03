@@ -224,13 +224,15 @@ jobs:
         run: cargo build --locked --profile dev -p object_store_occ --example wal_test_driver
 
       # One step per store, each run whether or not an earlier store failed, so a
-      # run reports every store. ci_store.sh starts and stops the store itself.
+      # run reports every store. ci_store.sh starts and stops the store itself;
+      # `exec` makes it the step's process, so a cancelled step signals it
+      # rather than a wrapper shell that would leave it running.
       - name: Run the WAL suite against disk
         if: ${{ !cancelled() && steps.oracles.outcome == 'success' && steps.driver.outcome == 'success' && contains(matrix.stores, 'disk') }}
         timeout-minutes: 30
         env:
           REDIS_PORT: ${{ job.services.redis.ports['6379'] }}
-        run: bash test/object_store_occ/ci_store.sh disk
+        run: exec bash test/object_store_occ/ci_store.sh disk
       - name: Run the WAL suite against minio
         if: ${{ !cancelled() && steps.oracles.outcome == 'success' && steps.driver.outcome == 'success' && contains(matrix.stores, 'minio') }}
         timeout-minutes: 30
@@ -239,7 +241,7 @@ jobs:
           # On a self-hosted Mac, ci_store.sh keeps downloads and the MinIO build
           # on the host for the next job.
           RUNNER_ENV: ${{ runner.environment }}
-        run: bash test/object_store_occ/ci_store.sh minio
+        run: exec bash test/object_store_occ/ci_store.sh minio
       - name: Run the WAL suite against rustfs
         if: ${{ !cancelled() && steps.oracles.outcome == 'success' && steps.driver.outcome == 'success' && contains(matrix.stores, 'rustfs') }}
         timeout-minutes: 30
@@ -248,7 +250,7 @@ jobs:
           # On a self-hosted Mac, ci_store.sh keeps downloads and the MinIO build
           # on the host for the next job.
           RUNNER_ENV: ${{ runner.environment }}
-        run: bash test/object_store_occ/ci_store.sh rustfs
+        run: exec bash test/object_store_occ/ci_store.sh rustfs
       - name: Run the WAL suite against spiceio
         if: ${{ !cancelled() && steps.oracles.outcome == 'success' && steps.driver.outcome == 'success' && contains(matrix.stores, 'spiceio') }}
         timeout-minutes: 30
@@ -257,7 +259,7 @@ jobs:
           SPICEIO_SMB_USER: runner
           SPICEIO_SMB_PASS: ${{ secrets.SMB_PASSWORD }}
           SPICEIO_SMB_SHARE: ai_platform_dev
-        run: bash test/object_store_occ/ci_store.sh spiceio
+        run: exec bash test/object_store_occ/ci_store.sh spiceio
       # The WAL keeps no garbage collector, and the share is shared. The spiceio
       # step purges its own objects; this removes them when that step was
       # cancelled or timed out first, and does nothing otherwise.
@@ -269,7 +271,7 @@ jobs:
           SPICEIO_SMB_USER: runner
           SPICEIO_SMB_PASS: ${{ secrets.SMB_PASSWORD }}
           SPICEIO_SMB_SHARE: ai_platform_dev
-        run: bash test/object_store_occ/ci_store.sh spiceio-purge
+        run: exec bash test/object_store_occ/ci_store.sh spiceio-purge
 
       # Pull request and merge-queue checks keep no artifacts. To keep a failed
       # history, dispatch this workflow on the branch.

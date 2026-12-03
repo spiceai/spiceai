@@ -73,8 +73,9 @@ pub enum ModifyError<E> {
     /// the connection drops after the request went out, a write the store
     /// applied looks the same as one it never received. Calling `modify` again
     /// re-reads the object and runs `change` on whatever is there, so it is safe
-    /// only when `change` recognizes its own earlier result in the value it is
-    /// given. Otherwise the change can apply twice.
+    /// only when the value records evidence of the earlier write, such as an ID
+    /// `change` wrote, and `change` checks for it. Otherwise the outcome stays
+    /// unknown, and the change can apply twice.
     State(Error),
 }
 
@@ -206,8 +207,9 @@ where
     /// but answered with 408, 429 or 5xx is retried by the object store client,
     /// and the retry fails its condition (see
     /// [`ConditionalWriteError::Conflict`]). The next attempt then gives `change`
-    /// the value its own earlier result produced, so `change` must recognize that
-    /// result, or the change applies twice.
+    /// the value its own earlier result produced, so the value must record
+    /// evidence of that result, such as an ID `change` wrote, and `change` must
+    /// check for it, or the change applies twice.
     ///
     /// # Errors
     ///

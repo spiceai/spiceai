@@ -66,8 +66,10 @@ pub enum ConditionalWriteError {
     /// Usually another writer created or changed the object first, but it can
     /// be this write itself: the object store client retries a request the
     /// store answered with 408, 429 or 5xx, and when the first try landed the
-    /// retry fails its condition. Re-reading shows which; a change that cannot
-    /// recognize its own earlier result in what it reads can apply twice.
+    /// retry fails its condition. Re-reading tells the two apart only when the
+    /// object records evidence of this write, such as an ID it wrote; without
+    /// that, the outcome stays unknown, and a change that reapplies itself to
+    /// what it reads can apply twice.
     #[snafu(display("Another writer changed '{path}' first"))]
     Conflict { path: String },
 
@@ -86,8 +88,9 @@ pub enum ConditionalWriteError {
     ///
     /// The write may still have landed: when the connection drops or times out
     /// after the request went out, the store may have applied it, and the
-    /// object store client does not retry a conditional write then. Re-read the
-    /// object to learn the outcome before writing again.
+    /// object store client does not retry a conditional write then. Re-reading
+    /// the object settles the outcome only when it records evidence of this
+    /// write, such as an ID it wrote; otherwise the outcome stays unknown.
     #[snafu(display("Failed to write '{path}': {source}"))]
     Store {
         path: String,

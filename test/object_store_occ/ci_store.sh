@@ -69,11 +69,38 @@ endpoint=''
 purge_pending=$dir/purge-pending
 mkdir -p "$dir"
 
+# The long-running command `interruptible` started, if one is running.
+child=''
+
+# Runs a command in the background and waits for it, so a signal interrupts the
+# wait at once instead of after the command finishes, and cleanup stops it.
+interruptible() {
+  "$@" &
+  child=$!
+  local status=0
+  wait "$child" || status=$?
+  child=''
+  return "$status"
+}
+
 cleanup() {
   local status=$?
   set +e
   # A second signal must not cut the purge or the shutdown short.
   trap '' INT TERM
+  # Stop a command a signal interrupted, and its children, before anything it
+  # writes to is purged or shut down.
+  if [ -n "$child" ]; then
+    pkill -TERM -P "$child" 2> /dev/null
+    kill -TERM "$child" 2> /dev/null
+    for _ in $(seq 1 20); do
+      kill -0 "$child" 2> /dev/null || break
+      sleep 0.5
+    done
+    pkill -KILL -P "$child" 2> /dev/null
+    kill -KILL "$child" 2> /dev/null
+    wait "$child" 2> /dev/null
+  fi
   # The WAL keeps no garbage collector, and the share is shared. spiceio keeps
   # its per-key lock records by design; only the objects are removed.
   if [ "$store" = spiceio ] && [ -n "$endpoint" ] && [ -e "$purge_pending" ]; then
@@ -117,6 +144,9 @@ server_running() {
 
 start_in_container() {
   local image
+  # Armed before `docker run`: a signal can arrive after Docker creates the
+  # container and before the command returns.
+  started_container=true
   case "$store" in
     # MinIO no longer publishes images or binaries. Chainguard builds the
     # upstream source (this is its 2026-10-10 build) and runs it as a user
@@ -134,7 +164,6 @@ start_in_container() {
         "$image" /data
       ;;
   esac
-  started_container=true
   docker exec "$container" "$store" --version || echo "::warning::Could not read the $store version from $image."
   local port
   port=$(docker port "$container" 9000/tcp | head -n 1 | sed 's/.*://')
@@ -191,7 +220,7 @@ install_on_host() {
         # connection fails it. Modules that arrived stay in GOMODCACHE, so a retry
         # fetches only the rest; go checks every module against its checksum.
         local attempt=1
-        until GOBIN="$dir" GOMODCACHE="$dir/go-mod" GOCACHE="$dir/go-build" GOFLAGS=-modcacherw \
+        until interruptible env GOBIN="$dir" GOMODCACHE="$dir/go-mod" GOCACHE="$dir/go-build" GOFLAGS=-modcacherw \
           GOTOOLCHAIN=local CGO_ENABLED=0 "$dir/go/bin/go" install -tags kqueue -trimpath -ldflags "-s -w \
           -X github.com/minio/minio/cmd.Version=2025-10-15T17:29:55Z \
           -X github.com/minio/minio/cmd.ReleaseTag=RELEASE.2025-10-15T17-29-55Z \
@@ -211,8 +240,7 @@ install_on_host() {
         # shared Mac.
         rm -rf "$dir/go" "$dir/go.tar.gz" "$dir/go-mod" "$dir/go-build"
         if [ -n "$built" ]; then
-          mkdir -p "$(dirname "$built")"
-          cp "$dir/minio" "$built.$$" && mv -f "$built.$$" "$built" ||
+          { mkdir -p "$(dirname "$built")" && cp "$dir/minio" "$built.$$" && mv -f "$built.$$" "$built"; } ||
             echo "::warning::Could not keep the MinIO build at $built for the next job."
         fi
       fi
@@ -287,7 +315,7 @@ create_bucket() {
 start_spiceio() {
   # Conditional writes need spiceio's strict prefixes (spiceai/spiceio#50),
   # which no spiceio release carries yet, so this builds the commit that added them.
-  cargo install --locked --git https://github.com/spiceai/spiceio --rev 35977eac95098f348bb93bde6fc7beb498725a04 \
+  interruptible cargo install --locked --git https://github.com/spiceai/spiceio --rev 35977eac95098f348bb93bde6fc7beb498725a04 \
     --root "$dir/install" spiceio
   # spiceio refuses a conditional write outside a strict prefix. Write-back and
   # the machine-wide spill suit a cache; a WAL acknowledgement must mean the NAS
@@ -349,7 +377,7 @@ args=(--driver "$driver" --artifacts "$artifacts" --slatedb)
 if [ "$store" != disk ]; then
   export AWS_ENDPOINT=$endpoint
   echo "OCC primitives against $store"
-  AWS_S3_BUCKET=$WAL_BUCKET AWS_S3_PREFIX=$prefix/s3_integration \
+  interruptible env AWS_S3_BUCKET="$WAL_BUCKET" AWS_S3_PREFIX="$prefix/s3_integration" \
     cargo test --locked --profile dev -p object_store_occ --test integration -- --nocapture s3_integration::
   args+=(--store "s3://$WAL_BUCKET/$prefix/e2e")
 fi
@@ -357,4 +385,4 @@ if [ "$RUNNER_OS" = Linux ]; then
   args+=(--redis-url "redis://127.0.0.1:${REDIS_PORT:?Redis service port missing}/0")
 fi
 echo "Process histories against $store"
-python test/object_store_occ/e2e.py "${args[@]}"
+interruptible python test/object_store_occ/e2e.py "${args[@]}"

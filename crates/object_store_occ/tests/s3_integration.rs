@@ -738,7 +738,7 @@ async fn test_conditional_put_conflicts_on_the_wire() {
     assert_eq!(&body[..], b"v2", "the losing writes must not have landed");
 }
 
-/// The counter `test_retry_on_conflict_loses_no_concurrent_increment` writes.
+/// The counter [`concurrent_increments`] writes.
 /// `applied[w]` counts writer `w`'s increments that have landed, so a writer
 /// whose response was lost can tell from its next read whether its write applied.
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -748,25 +748,46 @@ struct Counter {
 }
 
 /// Concurrent writers incrementing one counter through `retry_on_conflict` lose
-/// no increment and apply none twice, even when a write's response is lost.
-///
-/// A conditional write whose connection drops after the request went out may or
-/// may not have landed, and the object store client does not retry it. One the
-/// store applied but answered with a 5xx is retried, and the retry reports a
-/// conflict. So each attempt reads the counter first and stops when its own
-/// increment is already there, the way a `CommitReceipt` resolves an uncertain
-/// WAL commit; only then does it write again.
+/// no increment and apply none twice against a real S3-compatible store.
+/// `fault::concurrent_increments_resolve_lost_and_retried_writes` drives the same
+/// writers through injected lost responses and retried conflicts.
 #[tokio::test]
 async fn test_retry_on_conflict_loses_no_concurrent_increment() {
     let Some(store) = create_store() else {
         return;
     };
     let path = object_store::path::Path::from(format!("{}counter/doc.json", get_test_prefix()));
-    let writers = 8;
-    let increments_per_writer: u64 = 5;
-    // Writes per increment whose outcome may be unknown before the test gives up
-    // and reports the store's error.
-    let uncertain_budget = 3;
+    let uncertain = concurrent_increments(store, &path).await;
+    eprintln!("writes with an unknown outcome: {uncertain}");
+}
+
+/// Writers whose increments `concurrent_increments` runs.
+pub(crate) const INCREMENT_WRITERS: usize = 8;
+/// Increments each of [`INCREMENT_WRITERS`] makes.
+pub(crate) const INCREMENTS_PER_WRITER: u64 = 5;
+/// Writes per increment whose outcome may be unknown before an increment gives
+/// up and reports the store's error.
+pub(crate) const UNCERTAIN_BUDGET: usize = 3;
+
+/// Runs [`INCREMENT_WRITERS`] concurrent writers, each making
+/// [`INCREMENTS_PER_WRITER`] increments of the counter at `path` through
+/// `retry_on_conflict`, then asserts that every increment landed exactly once.
+/// Returns how many writes had an unknown outcome.
+///
+/// A conditional write whose connection drops after the request went out may or
+/// may not have landed, and the object store client does not retry it. One the
+/// store applied but answered with a 5xx is retried, and the retry reports a
+/// conflict. Re-reading the object resolves either only because the counter
+/// records each writer's applied increments: each attempt reads it first and
+/// stops when its own increment is already there, the way a `CommitReceipt`
+/// resolves an uncertain WAL commit. Only then does it write again.
+pub(crate) async fn concurrent_increments(
+    store: Arc<dyn ObjectStore>,
+    path: &object_store::path::Path,
+) -> usize {
+    let writers = INCREMENT_WRITERS;
+    let increments_per_writer = INCREMENTS_PER_WRITER;
+    let uncertain_budget = UNCERTAIN_BUDGET;
     let policy = ConflictRetry {
         max_attempts: 64,
         ..ConflictRetry::default()
@@ -835,17 +856,13 @@ async fn test_retry_on_conflict_loses_no_concurrent_increment() {
     }
 
     let body = store
-        .get(&path)
+        .get(path)
         .await
         .expect("get")
         .bytes()
         .await
         .expect("body");
     let counter: Counter = serde_json::from_slice(&body).expect("counter");
-    eprintln!(
-        "writes with an unknown outcome: {}",
-        uncertain_total.load(Ordering::Relaxed)
-    );
     assert_eq!(
         counter.applied,
         vec![increments_per_writer; writers],
@@ -856,4 +873,5 @@ async fn test_retry_on_conflict_loses_no_concurrent_increment() {
         increments_per_writer * u64::try_from(writers).expect("fits"),
         "every increment must survive concurrent writers, and none may apply twice"
     );
+    uncertain_total.load(Ordering::Relaxed)
 }
