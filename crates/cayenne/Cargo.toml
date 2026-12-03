@@ -9,7 +9,6 @@ version.workspace = true
 autotests = false
 
 [dependencies]
-data-accelerator-api = { path = "../data-accelerator-api" }
 blake3 = { workspace = true }
 object_store_occ = { path = "../object_store_occ" }
 prost.workspace = true

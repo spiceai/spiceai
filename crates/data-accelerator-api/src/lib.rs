@@ -61,7 +61,7 @@ use tokio::sync::RwLock;
 
 pub mod planning;
 pub use planning::{
-    CayenneOptimizerConfig, CayenneOptimizerRules, EnginePhysicalCodec, LocalMergePlanInput,
+    CayenneOptimizerRules, EnginePhysicalCodec, LocalMergePlanInput, OptimizerConfigSettings,
 };
 
 pub mod keep_first;
@@ -638,6 +638,13 @@ pub trait DataAccelerator: Send + Sync {
     ) -> Vec<Arc<dyn datafusion::physical_planner::ExtensionPlanner + Send + Sync>>;
     fn is_engine_table(&self, provider: &dyn TableProvider) -> bool;
     fn physical_codec(&self) -> Arc<dyn EnginePhysicalCodec>;
+
+    /// Adds the engine's optimizer configuration to a session config.
+    fn with_optimizer_config(
+        &self,
+        config: datafusion::prelude::SessionConfig,
+        settings: OptimizerConfigSettings,
+    ) -> datafusion::prelude::SessionConfig;
 
     fn as_any(&self) -> &dyn Any;
 

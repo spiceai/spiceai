@@ -6424,6 +6424,13 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
                 &accelerator_cayenne::CayenneAccelerator::default(),
             )
         }
+        fn with_optimizer_config(
+            &self,
+            config: datafusion::prelude::SessionConfig,
+            _: data_accelerator_api::OptimizerConfigSettings,
+        ) -> datafusion::prelude::SessionConfig {
+            config
+        }
 
         fn configure(&self, _: &std::collections::HashMap<String, String>) {}
         fn install_budgets(&self, _: &data_accelerator_api::EngineBudgets) {}

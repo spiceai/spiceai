@@ -12,7 +12,6 @@ version.workspace = true
 [dependencies]
 datafusion-ddl = { path = "../datafusion-ddl" }
 datafusion-dml = { path = "../datafusion-dml" }
-runtime-datafusion = { path = "../runtime-datafusion" }
 app = { path = "../app" }
 spicepod = { path = "../spicepod" }
 util = { path = "../util" }

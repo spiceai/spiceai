@@ -116,8 +116,8 @@ limitations under the License.
 use arrow::compute::SortOptions;
 use arrow::datatypes::{DataType, IntervalUnit, Schema, SchemaRef};
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode};
-use datafusion::common::{JoinType, NullEquality};
-use datafusion::config::ConfigOptions;
+use datafusion::common::{JoinType, NullEquality, extensions_options};
+use datafusion::config::{ConfigExtension, ConfigOptions};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr};
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
@@ -141,7 +141,9 @@ use datafusion_physical_expr::expressions::Column;
 use datafusion_physical_plan::repartition::RepartitionExec;
 use runtime_datafusion::execution_plan::schema_cast::SchemaCastScanExec;
 use runtime_datafusion::extension::bytes_processed::BytesProcessedExec;
-use runtime_datafusion::join_accumulator::ExactLeftAccumulator;
+use runtime_datafusion::join_accumulator::{
+    DEFAULT_MAXIMUM_SHARED_INLIST_MEMORY_BYTES, ExactLeftAccumulator,
+};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
@@ -270,10 +272,37 @@ pub struct CayenneAntiJoinSortMergeRewriter;
 /// applies it — the no-pool path additionally scopes itself to same-source
 /// semi/anti joins with a `Precision::Exact` count, so this is not the whole
 /// test there.
-pub use data_accelerator_api::CayenneOptimizerConfig;
-
-#[cfg(test)]
 const ANTI_JOIN_SORT_MERGE_MIN_ROWS: usize = 10_000_000;
+const ANTI_JOIN_SORT_MERGE_MEMORY_POOL_FRACTION: f64 = 0.125;
+const EXACT_JOIN_FILTER_MIN_PROBE_ROWS: usize = 100_000;
+const EXACT_JOIN_FILTER_MIN_PROBE_TO_BUILD_RATIO: usize = 10;
+
+extensions_options! {
+    /// Cayenne optimizer configuration.
+    pub struct CayenneOptimizerConfig {
+        /// Minimum LEFT/build-side row count before rewriting a hash join to sort-merge. A build side estimated past `sort_merge_memory_pool_fraction` of the pool is rewritten whatever its row count; below that, a build side exceeding only its even share of the pool must also clear this floor.
+        pub sort_merge_min_rows: usize, default = ANTI_JOIN_SORT_MERGE_MIN_ROWS
+
+        /// Fraction of the query memory pool that the estimated hash-join build side must exceed before rewriting to sort-merge. Set to 0 to disable the memory gate.
+        pub sort_merge_memory_pool_fraction: f64, default = ANTI_JOIN_SORT_MERGE_MEMORY_POOL_FRACTION
+
+        /// Effective query memory pool size in bytes. Runtime wiring sets this from `runtime.query.memory_limit`; direct DataFusion users can leave it unset to use the row-count gate only.
+        pub sort_merge_memory_pool_bytes: Option<usize>, default = None
+
+        /// Maximum estimated LEFT/build-side join-key bytes before preserving DataFusion's default hash-join accumulator instead of using Cayenne's exact in-list accumulator.
+        pub exact_join_filter_max_bytes: usize, default = DEFAULT_MAXIMUM_SHARED_INLIST_MEMORY_BYTES
+
+        /// Minimum known RIGHT/probe-side row count before using Cayenne's exact in-list accumulator.
+        pub exact_join_filter_min_probe_rows: usize, default = EXACT_JOIN_FILTER_MIN_PROBE_ROWS
+
+        /// Minimum known RIGHT/probe-side to LEFT/build-side row-count ratio before using Cayenne's exact in-list accumulator. Set to 0 to disable the ratio gate.
+        pub exact_join_filter_min_probe_to_build_ratio: usize, default = EXACT_JOIN_FILTER_MIN_PROBE_TO_BUILD_RATIO
+    }
+}
+
+impl ConfigExtension for CayenneOptimizerConfig {
+    const PREFIX: &'static str = "cayenne";
+}
 
 impl CayenneAntiJoinSortMergeRewriter {
     /// Create a new `CayenneAntiJoinSortMergeRewriter` optimizer rule.

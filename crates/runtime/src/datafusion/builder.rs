@@ -35,7 +35,7 @@ use crate::{dataaccelerator::AcceleratorEngineRegistry, datafusion::SPICE_SCP_SC
 use cache::Caching;
 pub(crate) use data_accelerator_api::CayenneOptimizerRules;
 use data_accelerator_api::upsert_dedup::UpsertDedupTableProvider;
-use data_accelerator_api::{CayenneOptimizerConfig, DataAccelerator};
+use data_accelerator_api::DataAccelerator;
 use data_components::poly::PolyTableProvider;
 use datafusion::catalog::TableProvider;
 use datafusion::logical_expr::ScalarUDF;
@@ -814,12 +814,17 @@ impl DataFusionBuilder {
         // the `exact_join_filter` rule is registered below.
         let exact_join_filter_memory_limit = exact_join_filter_memory_limit(effective_memory_limit);
 
-        config = config.with_option_extension(cayenne_optimizer_config(
-            self.cayenne_sort_merge_min_rows,
-            self.cayenne_sort_merge_memory_pool_fraction,
-            effective_memory_limit,
-            exact_join_filter_memory_limit,
-        ));
+        if let Some(engine) = &self.accelerator_engine {
+            config = engine.with_optimizer_config(
+                config,
+                data_accelerator_api::OptimizerConfigSettings {
+                    sort_merge_min_rows: self.cayenne_sort_merge_min_rows,
+                    sort_merge_memory_pool_fraction: self.cayenne_sort_merge_memory_pool_fraction,
+                    effective_memory_limit,
+                    exact_join_filter_memory_limit,
+                },
+            );
+        }
 
         let datafusion_ref = super::iceberg_ddl::new_shared_datafusion_ref();
 
@@ -1570,26 +1575,6 @@ pub(crate) fn coordinated_mem_tier_budget(
     remainder.clamp(floor, ceiling)
 }
 
-fn cayenne_optimizer_config(
-    sort_merge_min_rows: Option<usize>,
-    sort_merge_memory_pool_fraction: Option<f64>,
-    effective_memory_limit: u64,
-    exact_join_filter_memory_limit: usize,
-) -> CayenneOptimizerConfig {
-    let mut config = CayenneOptimizerConfig::default();
-    if let Some(sort_merge_min_rows) = sort_merge_min_rows {
-        config.sort_merge_min_rows = sort_merge_min_rows;
-    }
-    if let Some(sort_merge_memory_pool_fraction) = sort_merge_memory_pool_fraction {
-        config.sort_merge_memory_pool_fraction = sort_merge_memory_pool_fraction;
-    }
-    config.sort_merge_memory_pool_bytes = Some(match usize::try_from(effective_memory_limit) {
-        Ok(limit) => limit,
-        Err(_) => usize::MAX,
-    });
-    config.exact_join_filter_max_bytes = exact_join_filter_memory_limit;
-    config
-}
 
 /// Fraction (1/N) of the runtime memory limit budgeted for the opt-in
 /// `CayenneJoinRewriter` exact in-list join accumulator.

@@ -4122,7 +4122,7 @@ impl DataAccelerator for CayenneAccelerator {
         on_keys: &[(String, String)],
         assignment_sql: &[(String, String)],
     ) -> datafusion::error::Result<LocalMergePlanInput> {
-        cayenne::ddl::build_local_merge_plan_input(
+        let input = cayenne::ddl::build_local_merge_plan_input(
             session,
             default_catalog,
             default_schema,
@@ -4133,7 +4133,11 @@ impl DataAccelerator for CayenneAccelerator {
             on_keys,
             assignment_sql,
         )
-        .await
+        .await?;
+        Ok(LocalMergePlanInput {
+            params: input.params,
+            projected_input: input.projected_input,
+        })
     }
     fn install_logical_rules(
         &self,
@@ -4205,6 +4209,24 @@ impl DataAccelerator for CayenneAccelerator {
     }
     fn physical_codec(&self) -> Arc<dyn data_accelerator_api::EnginePhysicalCodec> {
         Arc::new(CayennePhysicalCodec)
+    }
+
+    fn with_optimizer_config(
+        &self,
+        config: datafusion::prelude::SessionConfig,
+        settings: data_accelerator_api::OptimizerConfigSettings,
+    ) -> datafusion::prelude::SessionConfig {
+        let mut optimizer = cayenne::optimizer_rules::CayenneOptimizerConfig::default();
+        if let Some(sort_merge_min_rows) = settings.sort_merge_min_rows {
+            optimizer.sort_merge_min_rows = sort_merge_min_rows;
+        }
+        if let Some(fraction) = settings.sort_merge_memory_pool_fraction {
+            optimizer.sort_merge_memory_pool_fraction = fraction;
+        }
+        optimizer.sort_merge_memory_pool_bytes =
+            Some(usize::try_from(settings.effective_memory_limit).unwrap_or(usize::MAX));
+        optimizer.exact_join_filter_max_bytes = settings.exact_join_filter_memory_limit;
+        config.with_option_extension(optimizer)
     }
 
     fn install_budgets(&self, budgets: &data_accelerator_api::EngineBudgets) {
