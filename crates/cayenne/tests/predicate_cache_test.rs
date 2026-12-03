@@ -403,11 +403,12 @@ async fn rows_deleted_after_the_positions_were_cached_stay_excluded() -> TestRes
     Ok(())
 }
 
-/// Files written after a conjunct was admitted are filled on their first scan,
-/// compaction's outputs likewise, and the entries of the files compaction
-/// retired are dropped when the files are.
+/// Files written after a conjunct was admitted, by an insert or by compaction,
+/// are evaluated as they are written, so their first scan already finds them
+/// answered; the entries of the files compaction retired are dropped when the
+/// files are.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn new_and_compacted_files_are_filled_and_retired_files_dropped() -> TestResult {
+async fn new_and_compacted_files_are_filled_as_written_and_retired_files_dropped() -> TestResult {
     let mut fixture = Fixture::new("pc_lifecycle").await?;
     fixture.insert(rows(0..2_000)?).await?;
     fixture.insert(rows(2_000..4_000)?).await?;
@@ -415,33 +416,44 @@ async fn new_and_compacted_files_are_filled_and_retired_files_dropped() -> TestR
         fixture.check(LIKE).await?;
     }
     let admitted = fixture.counters();
+    assert_eq!(admitted.fills, 2, "precondition: the admitting scan filled both files");
 
     fixture.insert(rows(4_000..6_000)?).await?;
+    let written = fixture.counters();
+    assert_eq!(
+        written.write_fills,
+        admitted.write_fills + 1,
+        "the insert evaluates the admitted conjunct on the rows it writes"
+    );
     fixture.check(LIKE).await?;
     let grown = fixture.counters();
-    assert_eq!(
-        grown.fills,
-        admitted.fills + 1,
-        "only the new file is evaluated"
-    );
-    assert_eq!(grown.hits, admitted.hits + 2);
+    assert_eq!(grown.fills, admitted.fills, "no file is evaluated by the scan");
+    assert_eq!(grown.hits, admitted.hits + 3, "all three files are answered");
 
     assert!(
         fixture.table.force_full_compaction().await?,
         "precondition: compaction rewrites the files"
     );
+    let compacted_writes = fixture.counters().write_fills - grown.write_fills;
+    assert!(
+        compacted_writes > 0,
+        "compaction evaluates the conjunct on the files it writes"
+    );
     fixture.check(LIKE).await?;
     let compacted = fixture.counters();
-    assert!(
-        compacted.fills > grown.fills,
-        "compaction's output files are evaluated: {grown:?} -> {compacted:?}"
-    );
+    assert_eq!(compacted.fills, grown.fills, "no file is evaluated by the scan");
+    assert_eq!(compacted.hits, grown.hits + compacted_writes);
 
     fixture.table.reclaim_retired_snapshots_now().await;
     let live = fixture.vortex_files().await?;
     assert_eq!(
-        usize::try_from(fixture.counters().resident_entries)?,
-        live,
+        u64::try_from(live)?,
+        compacted_writes,
+        "precondition: only compaction's files are left"
+    );
+    assert_eq!(
+        fixture.counters().resident_entries,
+        compacted_writes,
         "only the live files keep entries"
     );
     fixture.check(LIKE).await?;

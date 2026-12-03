@@ -13604,6 +13604,10 @@ impl CayenneTableProvider {
             observers.push(Arc::clone(index) as Arc<dyn VortexWriteObserver>);
         }
         observers.extend(write_observer);
+        // Conjuncts queries repeat are evaluated on the rows as they are
+        // written, so a new or compacted file is answered from the predicate
+        // cache on its first scan.
+        observers.extend(self.context.predicate_cache().write_observer());
         // A table in the object-native location names a snapshot's files from
         // what its writers wrote, never from a listing.
         if self.data_in_object_native_location() {

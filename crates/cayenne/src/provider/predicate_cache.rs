@@ -83,9 +83,11 @@ use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, OnceLock};
 
+use arrow::array::{Array, BooleanArray, RecordBatch};
 use arrow_schema::{FieldRef, Schema};
 use async_trait::async_trait;
 use datafusion::logical_expr::{Expr, Operator, Volatility};
+use datafusion::physical_expr_adapter::{DefaultPhysicalExprAdapterFactory, PhysicalExprAdapterFactory};
 use datafusion::scalar::ScalarValue;
 use datafusion_datasource::PartitionedFile;
 use datafusion_physical_expr::expressions::{
@@ -100,7 +102,7 @@ use object_store::path::Path;
 use parking_lot::Mutex;
 use roaring::RoaringTreemap;
 use vortex_datafusion::{
-    VortexAccessPlan, VortexConjunctEvaluator, VortexRuntimeAccessPlanProvider,
+    VortexAccessPlan, VortexConjunctEvaluator, VortexRuntimeAccessPlanProvider, VortexWriteObserver,
 };
 use vortex_scan::selection::Selection;
 
@@ -270,28 +272,50 @@ fn entry_bytes(positions: &RoaringTreemap) -> usize {
 #[derive(Default)]
 struct SeenConjuncts {
     clock: u64,
-    seen: HashMap<Arc<ConjunctKey>, (u32, u64)>,
+    seen: HashMap<Arc<ConjunctKey>, Seen>,
+}
+
+struct Seen {
+    scans: u32,
+    last: u64,
+    /// The scan file schema the conjunct's columns index into, which a write
+    /// adapts the conjunct from.
+    schema: Arc<Schema>,
 }
 
 impl SeenConjuncts {
-    /// Records one more scan that used `key` and returns how many have.
-    fn record(&mut self, key: &Arc<ConjunctKey>) -> u32 {
+    /// Records one more scan that used `key` over `schema` and returns how many
+    /// have.
+    fn record(&mut self, key: &Arc<ConjunctKey>, schema: &Arc<Schema>) -> u32 {
         self.clock += 1;
         let clock = self.clock;
         if !self.seen.contains_key(key) && self.seen.len() >= MAX_TRACKED_CONJUNCTS {
             let oldest = self
                 .seen
                 .iter()
-                .min_by_key(|(_, (_, last))| *last)
+                .min_by_key(|(_, seen)| seen.last)
                 .map(|(key, _)| Arc::clone(key));
             if let Some(oldest) = oldest {
                 self.seen.remove(&oldest);
             }
         }
-        let entry = self.seen.entry(Arc::clone(key)).or_insert((0, clock));
-        entry.0 = entry.0.saturating_add(1);
-        entry.1 = clock;
-        entry.0
+        let entry = self.seen.entry(Arc::clone(key)).or_insert_with(|| Seen {
+            scans: 0,
+            last: clock,
+            schema: Arc::clone(schema),
+        });
+        entry.scans = entry.scans.saturating_add(1);
+        entry.last = clock;
+        entry.scans
+    }
+
+    /// The admitted conjuncts, with the schema each was planned against.
+    fn admitted(&self) -> Vec<(Arc<ConjunctKey>, Arc<Schema>)> {
+        self.seen
+            .iter()
+            .filter(|(_, seen)| seen.scans >= ADMIT_AFTER_SCANS)
+            .map(|(key, seen)| (Arc::clone(key), Arc::clone(&seen.schema)))
+            .collect()
     }
 }
 
@@ -313,8 +337,11 @@ pub struct PredicateCacheCounters {
     pub fills_declined: u64,
     /// File opens that left at least one conjunct out of the file's filter.
     pub files_decided: u64,
-    /// Entries this table kept in the store.
+    /// Entries this table kept in the store, from scans and from writes.
     pub inserts: u64,
+    /// Entries a write filled from the batches it wrote, so no scan had to
+    /// evaluate the file.
+    pub write_fills: u64,
     /// Entries of this table the store holds now (eviction and retirement
     /// remove them).
     pub resident_entries: u64,
@@ -329,6 +356,7 @@ struct Counters {
     fills_declined: AtomicU64,
     files_decided: AtomicU64,
     inserts: AtomicU64,
+    write_fills: AtomicU64,
 }
 
 type Fill = Shared<BoxFuture<'static, Option<Arc<RoaringTreemap>>>>;
@@ -402,6 +430,7 @@ impl PredicateCache {
             fills_declined: load(&self.counters.fills_declined),
             files_decided: load(&self.counters.files_decided),
             inserts: load(&self.counters.inserts),
+            write_fills: load(&self.counters.write_fills),
         }
     }
 
@@ -410,7 +439,7 @@ impl PredicateCache {
     fn observe_scan(
         &self,
         predicate: Option<&PhysicalExprRef>,
-        file_schema: &Schema,
+        file_schema: &Arc<Schema>,
     ) -> Vec<AdmittedConjunct> {
         let Some(predicate) = predicate else {
             return Vec::new();
@@ -439,7 +468,7 @@ impl PredicateCache {
             let mut seen = self.seen.lock();
             candidates
                 .into_iter()
-                .filter(|candidate| seen.record(&candidate.key) >= ADMIT_AFTER_SCANS)
+                .filter(|candidate| seen.record(&candidate.key, file_schema) >= ADMIT_AFTER_SCANS)
                 .collect()
         };
         self.counters
@@ -526,6 +555,143 @@ impl PredicateCache {
             }
         }
         positions
+    }
+}
+
+impl PredicateCache {
+    /// An observer that evaluates this table's admitted conjuncts on the
+    /// batches a write emits and keeps each finished file's positions, or
+    /// `None` when no conjunct is admitted.
+    ///
+    /// Steady-state queries under ingest then find every new file, and every
+    /// file compaction writes, already answered.
+    pub(crate) fn write_observer(self: &Arc<Self>) -> Option<Arc<dyn VortexWriteObserver>> {
+        let conjuncts: Vec<WriteConjunct> = self
+            .seen
+            .lock()
+            .admitted()
+            .into_iter()
+            .map(|(key, schema)| WriteConjunct { key, schema })
+            .collect();
+        (!conjuncts.is_empty()).then(|| {
+            Arc::new(PredicateCacheWriteObserver {
+                cache: Arc::clone(self),
+                conjuncts,
+                files: Mutex::default(),
+            }) as Arc<dyn VortexWriteObserver>
+        })
+    }
+}
+
+struct WriteConjunct {
+    key: Arc<ConjunctKey>,
+    /// The schema the conjunct's columns index into.
+    schema: Arc<Schema>,
+}
+
+/// Evaluates admitted conjuncts on the batches of one write.
+struct PredicateCacheWriteObserver {
+    cache: Arc<PredicateCache>,
+    conjuncts: Vec<WriteConjunct>,
+    /// Per file being written, each conjunct's TRUE positions so far, or `None`
+    /// once evaluating it on one of the file's batches failed.
+    files: Mutex<HashMap<Path, Vec<Option<RoaringTreemap>>>>,
+}
+
+impl fmt::Debug for PredicateCacheWriteObserver {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PredicateCacheWriteObserver")
+            .field("conjuncts", &self.conjuncts.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl PredicateCacheWriteObserver {
+    /// The rows of `batch` for which `conjunct` is TRUE (FALSE and NULL
+    /// excluded), with `conjunct` rewritten from the schema it was planned
+    /// against to the batch's, the way a scan's adapter rewrites it for a file.
+    fn true_rows(
+        conjunct: &WriteConjunct,
+        batch: &RecordBatch,
+    ) -> datafusion_common::Result<Vec<usize>> {
+        let adapter = DefaultPhysicalExprAdapterFactory
+            .create(Arc::clone(&conjunct.schema), batch.schema())?;
+        let expr = adapter.rewrite(Arc::clone(&conjunct.key.conjunct))?;
+        let values = expr.evaluate(batch)?.into_array(batch.num_rows())?;
+        let values = values
+            .as_any()
+            .downcast_ref::<BooleanArray>()
+            .ok_or_else(|| {
+                datafusion_common::DataFusionError::Internal(format!(
+                    "predicate {} did not evaluate to booleans",
+                    conjunct.key.conjunct
+                ))
+            })?;
+        let truth = match values.nulls() {
+            Some(nulls) => values.values() & nulls.inner(),
+            None => values.values().clone(),
+        };
+        Ok(truth.set_indices().collect())
+    }
+}
+
+impl VortexWriteObserver for PredicateCacheWriteObserver {
+    fn batch_written(&self, file_path: &Path, first_row_position: u64, batch: &RecordBatch) {
+        let rows: Vec<Option<Vec<usize>>> = self
+            .conjuncts
+            .iter()
+            .map(|conjunct| match Self::true_rows(conjunct, batch) {
+                Ok(rows) => Some(rows),
+                Err(error) => {
+                    tracing::debug!(
+                        file = %file_path,
+                        conjunct = %conjunct.key.conjunct,
+                        %error,
+                        "Predicate cache could not evaluate a conjunct on a written batch; a scan evaluates the file instead"
+                    );
+                    None
+                }
+            })
+            .collect();
+        let mut files = self.files.lock();
+        let positions = files
+            .entry(file_path.clone())
+            .or_insert_with(|| vec![Some(RoaringTreemap::new()); self.conjuncts.len()]);
+        for (slot, rows) in positions.iter_mut().zip(rows) {
+            match (slot.as_mut(), rows) {
+                (Some(bitmap), Some(rows)) => {
+                    for row in rows {
+                        bitmap.insert(first_row_position + row as u64);
+                    }
+                }
+                _ => *slot = None,
+            }
+        }
+    }
+
+    fn file_written(&self, file_path: &Path, size: u64) {
+        let Some(positions) = self.files.lock().remove(file_path) else {
+            return;
+        };
+        let mut store = self.cache.store.lock();
+        for (conjunct, positions) in self.conjuncts.iter().zip(positions) {
+            let Some(positions) = positions else {
+                continue;
+            };
+            let key = EntryKey {
+                cache: self.cache.id,
+                path: file_path.clone(),
+                size,
+                conjunct: Arc::clone(&conjunct.key),
+            };
+            if store.insert(key, Arc::new(positions)) {
+                self.cache.counters.inserts.fetch_add(1, Ordering::Relaxed);
+                self.cache
+                    .counters
+                    .write_fills
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+        }
     }
 }
 
@@ -1000,7 +1166,7 @@ pub(crate) mod tests {
     #[test]
     fn a_conjunct_is_admitted_on_its_second_scan() {
         let cache = PredicateCache::default();
-        let schema = schema();
+        let schema = Arc::new(schema());
         let predicate = physical(
             &col("body")
                 .like(lit("%timeout%"))
