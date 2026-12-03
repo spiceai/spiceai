@@ -1122,6 +1122,73 @@ mod tests {
         );
     }
 
+    /// A take-over that lost the race to another scheduler is not claimed, whether its answer
+    /// arrives or is lost: its write reaches storage after the winner's and fails its
+    /// condition, and reading the job back finds the winner.
+    #[tokio::test]
+    async fn a_take_over_that_lost_the_race_is_not_claimed() {
+        use object_store_sim::fault::{Fault, FaultStore};
+        for drop_answer in [false, true] {
+            let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+            let gone = JobStore::new(Arc::clone(&inner), "test", "node-gone");
+            let job = gone
+                .create_job(make_request("SELECT 1"), false, test_owner())
+                .await
+                .expect("to create job");
+
+            // The loser reads the job while it is still the stopped scheduler's, and its write
+            // is held until the winner has taken the job over.
+            let faults = Arc::new(FaultStore::new(Arc::clone(&inner)));
+            faults.arm(object_store_sim::Op::Cas, |_| true, Fault::Hold);
+            let loser = JobStore::new(
+                Arc::clone(&faults) as Arc<dyn ObjectStore>,
+                "test",
+                "node-1",
+            );
+            let observed = job.clone();
+            let attempt = tokio::spawn(async move { loser.take_over_pending_job(&observed).await });
+            let held = tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    if let Some(id) = faults.held_ids().first().copied() {
+                        return id;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("the loser's take-over write is held");
+
+            let winner = JobStore::new(Arc::clone(&inner), "test", "node-2");
+            assert!(
+                winner
+                    .take_over_pending_job(&job)
+                    .await
+                    .expect("the winner's take-over")
+                    .is_some()
+            );
+            assert!(
+                faults.deliver(held).await.is_err(),
+                "the loser's write fails its condition"
+            );
+            if drop_answer {
+                faults.drop_response(held).expect("drop the answer");
+            } else {
+                faults.respond(held).expect("release the answer");
+            }
+            let lost = attempt.await.expect("the loser's task");
+            assert!(
+                !matches!(lost, Ok(Some(_))),
+                "drop_answer={drop_answer}: the scheduler that lost the race does not claim the job: {lost:?}"
+            );
+            let stored = gone.get_job(&job.job_id).await.expect("to get job");
+            assert_eq!(
+                (stored.status, stored.scheduler_node.as_deref()),
+                (JobStatus::Pending, Some("node-2")),
+                "drop_answer={drop_answer}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn test_create_and_get_job() {
         let store = Arc::new(InMemory::new());
