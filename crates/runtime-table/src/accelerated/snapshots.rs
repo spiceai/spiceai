@@ -634,6 +634,28 @@ async fn create_checkpoint_and_snapshot_once(
         Some(CayenneWriteTarget::Staged(table)) => Some(table),
         _ => None,
     };
+    // Read before the checkpoint below: every change counted by this value is then in
+    // the archive, so `on_change` never skips a snapshot that is still missing one.
+    let updated_at = match last_updated_at.load(Ordering::Acquire) {
+        0 => None,
+        i => Some(i),
+    };
+    // CDC changes sit in the in-memory tier until a checkpoint writes them to data
+    // files, and the archive holds only files. Taken before the write lock: CDC
+    // applies do not take it, and the checkpoint acknowledges the source.
+    if snapshot_manager.is_some()
+        && let Some(table) = &cayenne_table
+        && table.is_cdc_memory_mode()
+        && !table.is_memory_resident_mode()
+    {
+        table
+            .checkpoint_mem_tier()
+            .await
+            .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)
+            .context(CheckpointSnafu {
+                dataset: dataset_name.clone(),
+            })?;
+    }
     // Keeps Cayenne maintenance from deleting files until the archive is written.
     // Taken before the write lock, so writers never wait on a sweep batch.
     let file_deletion_hold = match &cayenne_table {
@@ -664,10 +686,6 @@ async fn create_checkpoint_and_snapshot_once(
 
     let Some(snapshot_manager) = snapshot_manager else {
         return Ok(());
-    };
-    let updated_at = match last_updated_at.load(Ordering::Acquire) {
-        0 => None,
-        i => Some(i),
     };
     // Counted under the write lock so it describes the archived data.
     let row_count = if let Some(accelerator) = accelerator {
