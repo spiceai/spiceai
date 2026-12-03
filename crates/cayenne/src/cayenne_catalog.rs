@@ -7242,10 +7242,10 @@ pub(crate) fn identity_setting_changes(
 }
 
 /// The stored and requested `partition_by` expressions, when both are recorded and
-/// differ other than in whitespace outside quotes
-/// ([`crate::metadata::normalize_partition_expression`]). A table with nothing recorded (written
-/// before the expressions were, or opened without them) is not a change: there is
-/// nothing to compare against.
+/// differ other than in whitespace or comments between SQL tokens
+/// ([`crate::metadata::same_partition_expression`]). A table with nothing recorded
+/// (written before the expressions were, or opened without them) is not a change: there
+/// is nothing to compare against.
 fn changed_partition_expressions<'a>(
     stored: &'a TableMetadata,
     options: &'a CreateTableOptions,
@@ -7257,8 +7257,7 @@ fn changed_partition_expressions<'a>(
         (Some(stored), Some(requested))
             if stored.len() != requested.len()
                 || stored.iter().zip(requested).any(|(stored, requested)| {
-                    crate::metadata::normalize_partition_expression(stored)
-                        != crate::metadata::normalize_partition_expression(requested)
+                    !crate::metadata::same_partition_expression(stored, requested)
                 }) =>
         {
             Some((stored, requested))

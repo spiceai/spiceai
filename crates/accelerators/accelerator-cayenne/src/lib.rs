@@ -3346,7 +3346,7 @@ impl CayenneAccelerator {
         // expression under the same label would otherwise be pruned by an expression
         // its rows were not written with. Set on this table only, as above.
         // Recorded as written, so a refusal names them as the dataset wrote them; the
-        // comparison normalizes both sides (`cayenne::metadata::normalize_partition_expression`).
+        // comparison reads both sides as SQL tokens (`cayenne::metadata::same_partition_expression`).
         let configured_expressions = partition_expressions(acceleration);
         vortex_config.partition_by =
             (!configured_expressions.is_empty()).then_some(configured_expressions);

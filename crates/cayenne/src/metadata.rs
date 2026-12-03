@@ -786,90 +786,42 @@ mod scan_concurrency_serde {
     }
 }
 
-/// A `partition_by` expression in the form two expressions are compared in: the
-/// configured text with each run of comments (`--` to the end of the line,
-/// `/* ... */`) and ASCII whitespace outside single-quoted string literals and
-/// double-quoted identifiers treated as one separator, which is dropped unless it
-/// keeps two tokens apart. So `bucket(8, id)`, `bucket( 8 ,id )` and
-/// `bucket(8,id) -- eight` are the same expression, while `id is null` keeps its spaces.
-/// Literals and quoted identifiers are kept byte for byte, and nothing is case-folded,
-/// since their case matters. The text is normalized rather than parsed: a parsed
-/// expression's display can change between `DataFusion` releases, which would read
-/// every recorded expression as changed.
+/// Whether two `partition_by` expressions are the same expression: the same SQL
+/// tokens, read by the tokenizer of the dialect the runtime parses them with
+/// (PostgreSQL), ignoring whitespace and comments between tokens. So `bucket(8, id)`,
+/// `bucket( 8 ,id )` and `bucket(8,id) -- eight` are the same expression, while
+/// `id is null` and `idisnull` are not, and nothing inside a string, quoted identifier
+/// or other token is ignored. The expressions are recorded as written and tokenized on
+/// each comparison, so nothing compared depends on how an earlier release tokenized
+/// them.
 ///
-/// A separator is kept as one space between two word characters (letters, digits,
-/// `_`, `$`, any non-ASCII character) or quotes, which it keeps from joining into one
-/// token (`1 e5`, `x 'ab'`, `'a' 'b'`), and where dropping it would open a comment
-/// (`- -1`, `/ *`). That also makes normalizing idempotent, since a normalized
-/// expression is normalized again when compared.
+/// When either expression does not tokenize, the two are compared exactly as written:
+/// any difference then reads as a change, which refuses or rebuilds the table rather
+/// than missing one.
 #[must_use]
-pub fn normalize_partition_expression(expression: &str) -> String {
-    let mut normalized = String::with_capacity(expression.len());
-    let mut chars = expression.chars().peekable();
-    let mut quote: Option<char> = None;
-    let mut separated = false;
-    while let Some(c) = chars.next() {
-        if let Some(open) = quote {
-            // A doubled quote inside a quoted run (`'it''s'`) closes and reopens it,
-            // which keeps both characters and stays quoted.
-            if c == open {
-                quote = None;
-            }
-            normalized.push(c);
-            continue;
-        }
-        match (c, chars.peek()) {
-            ('-', Some('-')) => {
-                for skipped in chars.by_ref() {
-                    if skipped == '\n' {
-                        break;
-                    }
-                }
-                separated = true;
-                continue;
-            }
-            ('/', Some('*')) => {
-                chars.next();
-                let mut previous = '\0';
-                for skipped in chars.by_ref() {
-                    if previous == '*' && skipped == '/' {
-                        break;
-                    }
-                    previous = skipped;
-                }
-                separated = true;
-                continue;
-            }
-            (c, _) if c.is_ascii_whitespace() => {
-                separated = true;
-                continue;
-            }
-            _ => {}
-        }
-        if separated
-            && normalized
-                .chars()
-                .last()
-                .is_some_and(|previous| separator_keeps_apart(previous, c))
-        {
-            normalized.push(' ');
-        }
-        separated = false;
-        if c == '\'' || c == '"' {
-            quote = Some(c);
-        }
-        normalized.push(c);
+pub fn same_partition_expression(left: &str, right: &str) -> bool {
+    match (sql_tokens(left), sql_tokens(right)) {
+        (Some(left), Some(right)) => left == right,
+        _ => left == right,
     }
-    normalized
 }
 
-/// Whether a separator between `previous` and `next` keeps two tokens apart, so
-/// [`normalize_partition_expression`] keeps it as one space.
-fn separator_keeps_apart(previous: char, next: char) -> bool {
-    let joins = |c: char| {
-        c.is_alphanumeric() || c == '_' || c == '$' || c == '\'' || c == '"' || !c.is_ascii()
+/// The SQL tokens of `expression` without whitespace and comments, or `None` when it
+/// does not tokenize.
+fn sql_tokens(expression: &str) -> Option<Vec<datafusion::sql::sqlparser::tokenizer::Token>> {
+    use datafusion::sql::sqlparser::{
+        dialect::PostgreSqlDialect,
+        tokenizer::{Token, Tokenizer},
     };
-    (joins(previous) && joins(next)) || matches!((previous, next), ('-', '-') | ('/', '*'))
+    let tokens = Tokenizer::new(&PostgreSqlDialect {}, expression)
+        .tokenize()
+        .ok()?;
+    Some(
+        tokens
+            .into_iter()
+            .filter(|token| !matches!(token, Token::Whitespace(_)))
+            .collect(),
+    )
 }
 
 /// Configuration for Vortex encodings to optimize compression and performance.
@@ -1752,8 +1704,7 @@ impl Default for VortexConfig {
 )]
 mod tests {
     use super::{
-        DeletionMode, PkConflictDetection, ScanConcurrency, VortexConfig,
-        normalize_partition_expression,
+        DeletionMode, PkConflictDetection, ScanConcurrency, VortexConfig, same_partition_expression,
     };
 
     #[test]
@@ -1782,121 +1733,48 @@ mod tests {
         );
     }
 
-    /// Whitespace outside quotes is cosmetic; inside a string literal or a quoted
-    /// identifier it is part of the value, as is case everywhere.
+    /// Two `partition_by` expressions are the same when they are the same SQL tokens:
+    /// whitespace and comments between tokens are cosmetic, and nothing inside a
+    /// token is. PostgreSQL block comments nest, as the parser reads them, so
+    /// `/* outer /* inner */ +1 -- */` is one comment.
     #[test]
-    fn normalize_partition_expression_drops_only_unquoted_whitespace() {
-        for (expression, expected) in [
-            ("bucket(8, id)", "bucket(8,id)"),
-            ("  bucket( 8 ,\tid )\n", "bucket(8,id)"),
-            ("bucket(8,id)", "bucket(8,id)"),
-            ("bucket(3, id)", "bucket(3,id)"),
-            ("BUCKET(8, Id)", "BUCKET(8,Id)"),
-            (
-                "date_part('month', order_date)",
-                "date_part('month',order_date)",
-            ),
-            ("concat(a, ' x  y ')", "concat(a,' x  y ')"),
-            ("concat(a, 'it''s a', b)", "concat(a,'it''s a',b)"),
-            ("bucket(4, \"My Col\")", "bucket(4,\"My Col\")"),
-            ("bucket(4, \"a \"\" b\")", "bucket(4,\"a \"\" b\")"),
-            ("concat('a\"b', \" c'd \")", "concat('a\"b',\" c'd \")"),
-            ("", ""),
-        ] {
-            assert_eq!(
-                normalize_partition_expression(expression),
-                expected,
-                "{expression:?}"
-            );
-        }
-        assert_ne!(
-            normalize_partition_expression("concat(a, ' x')"),
-            normalize_partition_expression("concat(a, 'x')")
-        );
-        assert_ne!(
-            normalize_partition_expression("bucket(4, \"My Col\")"),
-            normalize_partition_expression("bucket(4, \"MyCol\")")
-        );
-    }
-
-    /// Whitespace that separates two words is part of the expression: dropping it
-    /// would join them into one (`id is null` into `idisnull`, `1 e5` into the number
-    /// `1e5`, `x 'ab'` into the hex literal `x'ab'`). Only whitespace beside
-    /// punctuation is cosmetic.
-    #[test]
-    fn normalize_partition_expression_keeps_token_boundaries() {
+    fn same_partition_expression_compares_sql_tokens() {
+        let mut wrong = Vec::new();
         for (left, right) in [
+            ("bucket(8, id)", "bucket( 8 ,id )"),
+            ("bucket(8, id)", "bucket(8,id)"),
+            ("bucket(8, id)", "bucket(8, id) -- eight"),
+            ("bucket(8, id)", "bucket(8, /* c */ id)"),
+            ("bucket(8, id)", "\n bucket(8,\tid) /* c */"),
+            ("abs(id /* outer /* inner */ +1 -- */\n)", "abs(id)"),
+        ] {
+            if !same_partition_expression(left, right) {
+                wrong.push(format!("{left:?} and {right:?} are the same expression"));
+            }
+        }
+        for (left, right) in [
+            ("bucket(8, id)", "bucket(3, id)"),
             ("cast(id is null as int)", "cast(idisnull as int)"),
             ("a or b", "aor b"),
-            ("1 e5", "1e5"),
-            ("x 'ab'", "x'ab'"),
+            ("abs(id --+1\n)", "abs(id --\n+1)"),
+            ("id || $$a + b$$", "id || $$a+b$$"),
+            ("E'a\\n'", "E'a n'"),
+            ("abs(id /* outer /* inner */ +1 -- */\n)", "abs(id +1)"),
             ("concat('a' 'b')", "concat('a''b')"),
-            ("\"a\" \"b\"", "\"a\"\"b\""),
-            ("é é", "éé"),
+            ("concat(a, ' x')", "concat(a, 'x')"),
+            ("bucket(4, \"My Col\")", "bucket(4, \"MyCol\")"),
+            ("BUCKET(8, Id)", "bucket(8, id)"),
         ] {
-            assert_ne!(
-                normalize_partition_expression(left),
-                normalize_partition_expression(right),
-                "{left:?} and {right:?}"
-            );
+            if same_partition_expression(left, right) {
+                wrong.push(format!("{left:?} and {right:?} are different expressions"));
+            }
         }
-        for (expression, expected) in [
-            ("bucket(8, id)", "bucket(8,id)"),
-            ("bucket( 8 ,id )", "bucket(8,id)"),
-            ("bucket(8,id)", "bucket(8,id)"),
-            (" cast( id  is \n null as int ) ", "cast(id is null as int)"),
-            ("a or/* c */b", "a or b"),
-            ("a or-- c\nb", "a or b"),
-            ("a + b", "a+b"),
-        ] {
-            let normalized = normalize_partition_expression(expression);
-            assert_eq!(normalized, expected, "{expression:?}");
-            assert_eq!(
-                normalize_partition_expression(&normalized),
-                normalized,
-                "normalizing {expression:?} twice"
-            );
-        }
-    }
+        assert!(wrong.is_empty(), "{wrong:#?}");
 
-    /// A comment ends at its line or its `*/`, so removing the whitespace around it
-    /// must not move text into or out of it: `abs(id --+1\n)` is `abs(id)` and
-    /// `abs(id --\n+1)` is `abs(id+1)`. Comments are dropped as separators, and two
-    /// tokens that would then read as a comment opener (`- -1`, `/ *`) keep one space,
-    /// so normalizing a normalized expression changes nothing.
-    #[test]
-    fn normalize_partition_expression_drops_comments_not_code() {
-        assert_ne!(
-            normalize_partition_expression("abs(id --+1\n)"),
-            normalize_partition_expression("abs(id --\n+1)")
-        );
-        for (expression, expected) in [
-            ("abs(id --+1\n)", "abs(id)"),
-            ("abs(id --\n+1)", "abs(id+1)"),
-            ("bucket(8, id) -- x", "bucket(8,id)"),
-            ("bucket(8, /* eight */ id)", "bucket(8,id)"),
-            ("bucket(8, id) /* unterminated", "bucket(8,id)"),
-            ("id - -1", "id- -1"),
-            ("id -/* c */-1", "id- -1"),
-            ("id --1", "id"),
-            (
-                "concat(a, '-- not a comment')",
-                "concat(a,'-- not a comment')",
-            ),
-            ("concat(a, \"/* kept */\")", "concat(a,\"/* kept */\")"),
-        ] {
-            let normalized = normalize_partition_expression(expression);
-            assert_eq!(normalized, expected, "{expression:?}");
-            assert_eq!(
-                normalize_partition_expression(&normalized),
-                normalized,
-                "normalizing {expression:?} twice"
-            );
-        }
-        assert_eq!(
-            normalize_partition_expression("bucket(8, id) -- x"),
-            normalize_partition_expression("bucket(8, id)")
-        );
+        // Text that does not tokenize (an unterminated comment) is compared exactly as
+        // written, so any difference reads as a change.
+        assert!(same_partition_expression("abs(id /* x", "abs(id /* x"));
+        assert!(!same_partition_expression("abs(id /* x", "abs(id  /* x"));
     }
 
     /// The recorded `partition_by` expressions survive a metastore round trip, a
