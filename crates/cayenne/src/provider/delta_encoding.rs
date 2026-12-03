@@ -70,14 +70,18 @@ use arrow::array::{ArrayRef, AsArray, RecordBatch};
 use arrow::datatypes::DataType;
 
 use vortex::VortexSessionDefault;
-use vortex::array::ArrayId;
-use vortex::dtype::FieldPath;
+use vortex::array::arrays::{VarBin, VarBinView};
+use vortex::array::builders::dict::{DictConstraints, dict_encode_with_constraints};
+use vortex::array::{ArrayId, ExecutionCtx, IntoArray};
+use vortex::dtype::{DType, FieldPath};
 use vortex::editions::{ComponentKind, EditionSessionExt};
+use vortex::error::VortexResult;
 use vortex::file::WriteStrategyBuilder;
 use vortex::layout::LayoutStrategy;
+use vortex::layout::layouts::compressed::CompressorPlugin;
 use vortex::utils::aliases::hash_set::HashSet;
 use vortex_btrblocks::schemes::{float, integer, string};
-use vortex_btrblocks::{BtrBlocksCompressorBuilder, Scheme, SchemeExt};
+use vortex_btrblocks::{BtrBlocksCompressor, BtrBlocksCompressorBuilder, Scheme, SchemeExt};
 use vortex_session::VortexSession;
 
 /// Keep only the schemes in `compressor` whose encodings a Cayenne write may
@@ -159,13 +163,12 @@ use crate::metadata::{
 ///   otherwise frame of reference and bit packing. The writer tries a dictionary
 ///   for a whole column (its first chunk decides), never per chunk.
 ///
-/// Run-end matters for a dictionary's codes. A logs table's resource attributes
-/// (a pod's name, its service) repeat on every record of an export, so a block
-/// holds a few long runs of a few values. With codes only bit-packed, Zstd
-/// frames of the strings are smaller than the dictionary, the first chunk
-/// compresses to Zstd, and the column is written as Zstd frames, which a scan
-/// decompresses in full for any row it reads and cannot hand over as a
-/// dictionary. Run-end codes make the dictionary the smaller of the two.
+/// Whether a string column is a dictionary does not follow from these schemes'
+/// sizes: [`FewValuesDictionaryProbe`] makes every string column whose first
+/// chunk holds few distinct values a dictionary. Run-end still matters for a
+/// dictionary's codes: a logs table's resource attributes (a pod's name, its
+/// service) repeat on every record of an export, so a block holds a few long
+/// runs of a few values, which run-end codes store in a few bytes.
 /// - Floats (`json_get_float` answers): ALP, which turns the decimal numbers a
 ///   JSON document spells into integers, then packs those.
 /// - Booleans (`json_get_bool` answers): canonical, a bit per value.
@@ -189,8 +192,94 @@ fn stored_json_column_schemes() -> BtrBlocksCompressorBuilder {
 /// ([`stored_json_column_schemes`], with the table columns' data block cap).
 /// Built once: a strategy holds no state of its own, so every column of every
 /// write shares it, as a file's columns share the table columns' strategy.
-static STORED_JSON_COLUMN_STRATEGY: LazyLock<Arc<dyn LayoutStrategy>> =
-    LazyLock::new(|| write_strategy(stored_json_column_schemes()).build());
+static STORED_JSON_COLUMN_STRATEGY: LazyLock<Arc<dyn LayoutStrategy>> = LazyLock::new(|| {
+    write_strategy(stored_json_column_schemes())
+        .with_probe_compressor(FewValuesDictionaryProbe {
+            schemes: permitted_schemes(stored_json_column_schemes()).build(),
+        })
+        .build()
+});
+
+/// The most bytes of values one dictionary of a stored string column's first
+/// chunk may hold for [`FewValuesDictionaryProbe`] to call the column one of few
+/// values: the Vortex dictionary layout's own bound on a dictionary's values.
+const PROBE_DICTIONARY_MAX_BYTES: usize = 1 << 20;
+
+/// Decides which stored string columns the Vortex writer stores as dictionary
+/// layouts: every column whose first chunk holds at most one distinct value per
+/// [`REPEATS_PER_VALUE`] values, whatever another encoding would save.
+///
+/// The writer's dictionary layout probes a column's first chunk with this
+/// compressor and keeps the dictionary layout for the whole column only when the
+/// result is a dictionary; otherwise it writes the column with the scheme set as
+/// it is. Left to the scheme set, the choice follows size alone. For values that
+/// come in long runs, Zstd frames of the strings can be smaller than a
+/// dictionary even with run-end codes (five short node names over 30,000 rows),
+/// and a first chunk of one value compresses to a constant, not a dictionary.
+/// Either way the whole column became Zstd frames, which a scan decompresses in
+/// full for any row it reads and cannot return as an Arrow dictionary, so a
+/// `GROUP BY` of the answer grouped on expanded strings. A stored column exists
+/// to make reads cheap, so a column of few values is always a dictionary; a
+/// column of many values (an id, a message) is probed by the scheme set as
+/// before and stays Zstd frames.
+///
+/// The answer is a dictionary encoding of the first chunk, which the writer
+/// only inspects for its kind: the layout encodes every chunk itself. Integer
+/// columns keep the scheme set's own choice, which tries a dictionary of its
+/// own (`IntDictScheme`).
+struct FewValuesDictionaryProbe {
+    schemes: BtrBlocksCompressor,
+}
+
+impl FewValuesDictionaryProbe {
+    /// `chunk` as a dictionary when it is a canonical string or binary array of
+    /// at most one distinct value per [`REPEATS_PER_VALUE`] values, else `None`.
+    fn few_values_dictionary(
+        chunk: &vortex::array::ArrayRef,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<vortex::array::ArrayRef>> {
+        if !matches!(chunk.dtype(), DType::Utf8(_) | DType::Binary(_))
+            || !(chunk.is::<VarBinView>() || chunk.is::<VarBin>())
+        {
+            return Ok(None);
+        }
+        let constraints = DictConstraints {
+            max_bytes: PROBE_DICTIONARY_MAX_BYTES,
+            max_len: (chunk.len() / REPEATS_PER_VALUE).max(1),
+        };
+        // A constrained encoder stops at the first value past either bound, so a
+        // column of many values costs this check a prefix of its first chunk.
+        let dictionary = dict_encode_with_constraints(chunk, &constraints, ctx)?;
+        Ok((dictionary.len() == chunk.len()).then(|| dictionary.into_array()))
+    }
+}
+
+impl CompressorPlugin for FewValuesDictionaryProbe {
+    fn compress_chunk(
+        &self,
+        chunk: &vortex::array::ArrayRef,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<vortex::array::ArrayRef> {
+        match Self::few_values_dictionary(chunk, ctx)? {
+            Some(dictionary) => Ok(dictionary),
+            None => self.schemes.compress_chunk(chunk, ctx),
+        }
+    }
+
+    /// Each chunk is decided on its own: the probe's answer is a property of the
+    /// chunk's values, not an encoding search a group of chunks could share, and
+    /// the writer probes only one chunk.
+    fn compress_chunks(
+        &self,
+        chunks: &[vortex::array::ArrayRef],
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Vec<vortex::array::ArrayRef>> {
+        chunks
+            .iter()
+            .map(|chunk| self.compress_chunk(chunk, ctx))
+            .collect()
+    }
+}
 
 /// `strategy`, writing each of `columns` (the names of a write's stored JSON key
 /// and answer columns, and of its string columns at the light level; top-level
@@ -227,8 +316,9 @@ pub fn write_strategy_for<'a>(
 /// [`write_strategy_for`] for a write whose top-level string columns of few
 /// values are `string_columns` ([`repeating_string_columns`]). At
 /// [`AUTO_LIGHT_LEVEL`] each of them is written with the stored columns' scheme
-/// set ([`stored_json_column_schemes`]): a dictionary, its codes run-end encoded
-/// or bit-packed, or Zstd where that is smaller. The level's own set, Zstd alone, would store
+/// set ([`stored_json_column_schemes`]): a dictionary when its first chunk holds
+/// few values ([`FewValuesDictionaryProbe`]), its codes run-end encoded or
+/// bit-packed, otherwise Zstd. The level's own set, Zstd alone, would store
 /// a column of few values as Zstd frames of its strings, which a scan expands
 /// row by row; as a dictionary the column is smaller and a scan can hand it
 /// over as an Arrow dictionary (`JsonKeyColumn::table_column_dictionary`). The
