@@ -53,6 +53,8 @@ runs:
         fi
         export GIT_DIR="$snap_git" GIT_WORK_TREE="$workspace" GIT_INDEX_FILE="$snap_git/index" \
           XDG_CONFIG_HOME="$snap_git/xdg"
+        # gh takes the repository from the git repository it runs in, and this one has no remotes.
+        export GH_REPO="$GITHUB_REPOSITORY"
         if ! git cat-file -e "${base}^{commit}" 2>/dev/null; then
           echo "::error::The checkout does not hold $base, the commit this run tested; not pushing."
           exit 1
@@ -79,6 +81,17 @@ runs:
           GIT_COMMITTER_NAME='Spice Snapshot Update Bot' GIT_COMMITTER_EMAIL='spiceaibot@spice.ai' \
           git commit-tree "$(git write-tree)" -p "$base" -m "${PR_TITLE}")"
 
+        BODY="${PR_DESCRIPTION}"
+        if [[ -z "${BODY}" ]]; then
+          BODY="$(printf 'Automated snapshot update from workflow run [#%s](%s/%s/actions/runs/%s).\n\n<!-- spice-snapshot-update -->' "${GITHUB_RUN_ID}" "${GITHUB_SERVER_URL}" "${GITHUB_REPOSITORY}" "${GITHUB_RUN_ID}")"
+        fi
+        # Attestation checks the description's Evidence section (.github/scripts/pr_evidence.mjs),
+        # which names the commit at HEAD: the snapshot commit, in this step's repository. Built
+        # before the push, and in an assignment of its own so that its failure fails the step.
+        git update-ref --no-deref HEAD "$commit"
+        evidence="$(bash "$GITHUB_ACTION_PATH/../../scripts/bot_pr_evidence.sh" section "${GITHUB_WORKFLOW}: ${GITHUB_JOB} snapshot update")"
+        BODY="$(printf '%s\n\n%s' "${BODY}" "${evidence}")"
+
         # The token reaches git as a header for each push, never in a file or a URL.
         server="${GITHUB_SERVER_URL:-https://github.com}"
         remote="$server/${GITHUB_REPOSITORY}.git"
@@ -95,12 +108,6 @@ runs:
         }
         push "${commit}:refs/heads/${BRANCH_NAME}"
 
-        BODY="${PR_DESCRIPTION}"
-        if [[ -z "${BODY}" ]]; then
-          BODY="$(printf 'Automated snapshot update from workflow run [#%s](%s/%s/actions/runs/%s).\n\n<!-- spice-snapshot-update -->' "${GITHUB_RUN_ID}" "${GITHUB_SERVER_URL}" "${GITHUB_REPOSITORY}" "${GITHUB_RUN_ID}")"
-        fi
-        # Attestation checks the description's Evidence section (.github/scripts/pr_evidence.mjs).
-        BODY="$(printf '%s\n\n%s' "${BODY}" "$(bash .github/scripts/bot_pr_evidence.sh section "${GITHUB_WORKFLOW}: ${GITHUB_JOB} snapshot update")")"
         # enforce-pull-with-spice, a required check, fails a PR without both a kind/ and an
         # area/ label.
         PR_URL="$(gh pr create --title "${PR_TITLE}" --body "${BODY}" --base "${BASE_BRANCH}" --head "${BRANCH_NAME}" --label kind/bug --label area/tests)"

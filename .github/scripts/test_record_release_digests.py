@@ -214,6 +214,15 @@ class RecordDigestsJobTest(unittest.TestCase):
         self.assertEqual(self.remote_branch(), "", "nothing is pushed")
         self.assertNotIn("gh pr create", self.log.read_text())
 
+    def test_a_fork_pull_request_from_a_branch_of_the_same_name_is_not_the_recording_one(self):
+        # `gh pr list --head` matches a branch name in any fork too.
+        proc = self.open_pr(self.checkout("attempt"), FAKE_PR_LIST_JSON=(
+            '[{"url": "https://github.com/spiceai/spiceai/pull/8", "isCrossRepository": true}]'))
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertTrue(self.remote_branch(), "the recording branch is pushed")
+        self.assertIn(f"gh pr create --repo spiceai/spiceai --base trunk --head release-digests/{self.TAG}",
+                      self.log.read_text())
+
     def test_a_pushed_branch_with_other_digests_is_refused(self):
         other = self.checkout("other")
         digests = json.loads((other / ".github" / "release-digests.json").read_text())

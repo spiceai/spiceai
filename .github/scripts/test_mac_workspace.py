@@ -159,17 +159,29 @@ class PushSnapChangesConfigTest(unittest.TestCase):
         self.marker = self.tmp / "ran"
         # The checkout's copy of the approval script must never run; the action's own does.
         (self.repo / ".github" / "scripts").mkdir(parents=True)
-        (self.repo / ".github" / "scripts" / "approve_bot_pr_runs.sh").write_text(f"touch '{self.marker}'\n")
+        for script in ("approve_bot_pr_runs.sh", "bot_pr_evidence.sh"):
+            (self.repo / ".github" / "scripts" / script).write_text(f"touch '{self.marker}'\n")
         self.action = self.tmp / "action" / ".github" / "actions" / "push-snap-changes"
         self.action.mkdir(parents=True)
-        (self.tmp / "action" / ".github" / "scripts").mkdir()
-        (self.tmp / "action" / ".github" / "scripts" / "approve_bot_pr_runs.sh").write_text(
+        self.action_scripts = self.tmp / "action" / ".github" / "scripts"
+        self.action_scripts.mkdir()
+        (self.action_scripts / "approve_bot_pr_runs.sh").write_text(
             f'echo "approve $*" >> "{self.tmp / "calls"}"\n')
+        shutil.copy(ROOT / ".github" / "scripts" / "bot_pr_evidence.sh", self.action_scripts)
         (self.tmp / "temp").mkdir()
         self.bin = self.tmp / "bin"
         self.bin.mkdir()
         self.calls = self.tmp / "calls"
-        (self.bin / "gh").write_text(f'#!/bin/sh\necho "gh $*" >> "{self.calls}"\n')
+        # Like gh, which takes the repository from --repo, then GH_REPO, then the remotes of
+        # the git repository it runs in, and fails with this message when none names one.
+        (self.bin / "gh").write_text(
+            "#!/bin/sh\n"
+            f'echo "gh $*" >> "{self.calls}"\n'
+            f'echo "repo=${{GH_REPO:-}}" >> "{self.calls}"\n'
+            'case " $* " in *" --repo "*|*" -R "*) exit 0 ;; esac\n'
+            'if [ -z "${GH_REPO:-}" ] && [ -z "$(git remote 2>/dev/null)" ]; then\n'
+            '  echo "no git remotes found" >&2; exit 1\n'
+            "fi\n")
         (self.bin / "gh").chmod(0o755)
 
     def run_step(self, workspace=None):
@@ -177,7 +189,7 @@ class PushSnapChangesConfigTest(unittest.TestCase):
         env.update({"PATH": f"{self.bin}{os.pathsep}{os.environ['PATH']}", "RUNNER_TEMP": str(self.tmp / "temp"),
                     "HOME": str(self.tmp), "GH_TOKEN": "the-token", "GITHUB_REPOSITORY": "owner/repo",
                     "GITHUB_SERVER_URL": f"file://{self.server}", "GITHUB_RUN_ID": "7", "GITHUB_JOB": "job",
-                    "GITHUB_REF_NAME": "trunk", "PR_TITLE": "x", "PR_DESCRIPTION": "",
+                    "GITHUB_REF_NAME": "trunk", "GITHUB_WORKFLOW": "flow", "PR_TITLE": "x", "PR_DESCRIPTION": "",
                     "GITHUB_SHA": self.base, "GITHUB_ACTION_PATH": str(self.action)})
         return subprocess.run(["bash", "-e", "-c", step("push-snap-changes", "Upload snapshots to branch")],
                               cwd=workspace or self.repo, env=env, capture_output=True, text=True, timeout=60)
@@ -229,6 +241,30 @@ class PushSnapChangesConfigTest(unittest.TestCase):
         self.assertIn("gh pr create", self.calls.read_text())
         commit = git(server, "rev-parse", "snapshot-update/job-7").strip()
         self.assertIn(f"approve snapshot-update/job-7 {commit}", self.calls.read_text())
+
+    def test_the_pull_request_names_the_repository_and_carries_the_snapshot_commits_evidence(self):
+        (self.repo / "a.snap").write_text("updated\n")
+        proc = self.run_step()
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        commit = git(self.server / "owner" / "repo.git", "rev-parse", "snapshot-update/job-7").strip()
+        calls = self.calls.read_text()
+        # gh runs outside the checkout's repository, so each call names the repository itself.
+        repos = [line for line in calls.splitlines() if line.startswith("repo=")]
+        self.assertGreaterEqual(len(repos), 3, calls)
+        self.assertEqual(set(repos), {"repo=owner/repo"}, calls)
+        create = calls[calls.index("gh pr create"):calls.index("gh pr merge")]
+        self.assertIn("## 🧪 Evidence", create)
+        self.assertIn(f"Generated at {commit[:12]} by file://{self.server}/owner/repo/actions/runs/7:", create)
+        self.assertIn(f"$ flow: job snapshot update\ncommitted {commit[:12]}\n```", create)
+        self.assertFalse(self.marker.exists(), "the checkout's copy of a script ran")
+
+    def test_an_evidence_section_that_fails_pushes_nothing_and_opens_no_pull_request(self):
+        (self.action_scripts / "bot_pr_evidence.sh").write_text("echo partial; exit 3\n")
+        (self.repo / "a.snap").write_text("updated\n")
+        proc = self.run_step()
+        self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(self.pushed(), ["refs/heads/trunk"])
+        self.assertFalse(self.calls.exists(), self.calls.read_text() if self.calls.exists() else "")
 
     def test_hooks_defined_in_config_do_not_run(self):
         # git 2.54's `hook.<name>.command` runs whatever core.hooksPath says.

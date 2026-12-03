@@ -229,8 +229,9 @@ jobs:
           remote_git() { git -c credential.helper='' -c credential.interactive=false "$@"; }
           # A retry finds what an earlier attempt left: its pull request, or its branch, pushed
           # before `gh pr create` failed. A new commit pushed over that branch would be refused.
+          # `--head` also matches a fork's branch of the same name, which is not this job's.
           open_pr="$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$branch" --base trunk --state open \
-            --json url --jq '.[0].url // ""')"
+            --json url,isCrossRepository --jq '[.[] | select(.isCrossRepository | not)][0].url // ""')"
           if [ -n "$open_pr" ]; then
             echo "The pull request that records $RELEASE_TAG is already open: $open_pr"
             exit 0

@@ -287,7 +287,7 @@ runs:
         }
         $configDir = Split-Path $configPath -Parent
         New-Item -ItemType Directory -Force -Path $configDir | Out-Null
-        $config = "[cache.s3]`nbucket = `"sccache`"`nkey_prefix = `"$($env:CI_STORE_PREFIX.TrimEnd('/'))`"`nendpoint = `"${env:INPUT_MINIO_ENDPOINT}`"`nuse_ssl = false`nserver_side_encryption = false`nno_credentials = false`nregion = `"us-east-1`""
+        $config = "[cache.s3]`nbucket = `"sccache`"`nkey_prefix = `"$("$env:CI_STORE_PREFIX".TrimEnd('/'))`"`nendpoint = `"${env:INPUT_MINIO_ENDPOINT}`"`nuse_ssl = false`nserver_side_encryption = false`nno_credentials = false`nregion = `"us-east-1`""
         $config | Out-File -FilePath $configPath -Encoding utf8
 
     - name: Confirm the compiler cache answers before wrapping rustc
