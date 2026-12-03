@@ -76,6 +76,8 @@
 # Remote alternative to local `make signoff` (both dispatch GitHub Actions):
 #   make signoff-remote
 #   gh workflow run signoff.yml -f branch=<branch>
+# Or run the checks in your own Amber box and attest from this machine:
+#   make signoff-amber            (scripts/signoff-amber)
 
 set -euo pipefail
 
@@ -132,11 +134,11 @@ readonly REQUIRED_CHECKS=(
   "enforce-pull-with-spice"  # PR hygiene (enforce-pulls-with-spice.yml)
   "Rust Lint"                # pr.yml
   "Build and Test"           # pr.yml
-  "Build (release profile)"  # pr.yml
   "Integration Tests (part 1)"
   "Integration Tests (part 2)"
   "Integration Tests (part 3)"
-  "ADBC Integration Tests"   # integration_adbc.yml
+  "ADBC Integration Tests"   # e2e_test_ci.yml — shared spicescript gate
+  "Trunk Health"             # trunk_health.yml — blocks merging while a post-merge failure goes unaddressed
   # `Features Check` (features.yml) is deliberately absent. That workflow is
   # disabled, so no run reports the context, and a required check nothing
   # reports blocks every pull request rather than passing it — which is what
@@ -447,9 +449,11 @@ changed_files_vs_trunk() {
   printf '%s\n' "$files"
 }
 
-# Map changed file paths (stdin, one per line) to workspace package names.
-# Uses `cargo metadata` so package names match what `-p` expects (including
-# nested members under crates/data-connectors/*).
+# Map changed file paths (stdin, one per line) to workspace package specs for
+# `-p`. Uses `cargo metadata` so names match the members (including nested
+# members under crates/data-connectors/*). A member whose name another package in
+# Cargo.lock also uses prints as `name@version`, because a bare `-p name` is then
+# ambiguous and cargo refuses it.
 packages_for_changed_files() {
   command -v cargo >/dev/null 2>&1 || fail "cargo not found — required for sign-off checks"
   # Targeted pre-lint is an optional fail-fast step: without python3, skip it
@@ -472,7 +476,8 @@ packages_for_changed_files() {
   # its own error (missing rustc, bad manifest, …) stays visible.
   cargo metadata --no-deps --format-version 1 \
     | CHANGED_FILES="$files" SIGNOFF_LINT_EXCLUDED="$LINT_EXCLUDED_PACKAGES" python3 -c '
-import json, os, sys
+import json, os, re, sys
+from collections import Counter
 from pathlib import Path
 
 try:
@@ -481,6 +486,11 @@ except ValueError:
     raise SystemExit("cargo metadata failed — is this a Cargo workspace?")
 excluded = set(os.environ.get("SIGNOFF_LINT_EXCLUDED", "").split())
 workspace_root = Path(meta["workspace_root"]).resolve()
+try:
+    lockfile = (workspace_root / "Cargo.lock").read_text()
+except OSError:
+    lockfile = ""
+locked_names = Counter(re.findall(r"^\[\[package\]\]\nname = \"([^\"]+)\"$", lockfile, re.M))
 
 # Longest package root first so nested members (connector-postgres) win over
 # a parent path if both ever appeared (they should not for exclusive members).
@@ -494,7 +504,8 @@ for p in meta["packages"]:
         root.relative_to(workspace_root)
     except ValueError:
         continue
-    packages.append((str(root) + os.sep, name))
+    spec = name + "@" + p["version"] if locked_names[name] > 1 else name
+    packages.append((str(root) + os.sep, spec))
 packages.sort(key=lambda x: len(x[0]), reverse=True)
 
 found = set()
@@ -506,13 +517,13 @@ for raw in os.environ["CHANGED_FILES"].splitlines():
     # avoid matching sibling packages that share a prefix (runtime vs
     # runtime-auth).
     abs_path = str((workspace_root / path).resolve())
-    for root, name in packages:
+    for root, spec in packages:
         if abs_path == root.rstrip(os.sep) or abs_path.startswith(root):
-            found.add(name)
+            found.add(spec)
             break
 
-for name in sorted(found):
-    print(name)
+for spec in sorted(found):
+    print(spec)
 '
 }
 
@@ -580,14 +591,18 @@ except ValueError:
 
 wanted = set(sys.argv[1].split())
 # Match on workspace members only: a dependency can share a name with a member.
+# A spec is `name` or, when the name is ambiguous, `name@version`.
 members = set(meta.get("workspace_members", []))
-names = {p["id"]: p["name"] for p in meta["packages"]}
+packages = {p["id"]: p for p in meta["packages"]}
 
 features = []
 for node in meta.get("resolve", {}).get("nodes", []):
-    if node["id"] not in members or names.get(node["id"]) not in wanted:
+    package = packages.get(node["id"])
+    if node["id"] not in members or package is None:
         continue
-    name = names[node["id"]]
+    name = package["name"]
+    if name not in wanted and name + "@" + package["version"] not in wanted:
+        continue
     # `default` is already on -- nothing here passes --no-default-features.
     features.extend(
         f"{name}/{feat}" for feat in sorted(node["features"]) if feat != "default"
@@ -608,7 +623,11 @@ features_for_packages() {
 
   awk -v feats="$features" -v pkgs="$packages" 'BEGIN {
     n = split(pkgs, selected, /[ \t\n]+/)
-    for (i = 1; i <= n; i++) if (selected[i] != "") keep[selected[i]] = 1
+    for (i = 1; i <= n; i++) {
+      if (selected[i] == "") continue
+      at = index(selected[i], "@")
+      keep[at ? substr(selected[i], 1, at - 1) : selected[i]] = 1
+    }
 
     m = split(feats, entries, /,/)
     out = ""
@@ -654,13 +673,15 @@ candidates = set(sys.argv[1].split())
 # A proc-macro crate lib target is what `--lib` selects for it, so it counts.
 LIB_KINDS = {"lib", "rlib", "proc-macro"}
 
-with_lib = sorted(
-    p["name"]
-    for p in meta["packages"]
-    if p["name"] in candidates
-    and any(LIB_KINDS & set(t["kind"]) for t in p["targets"])
-)
-print(" ".join(with_lib))
+with_lib = []
+for p in meta["packages"]:
+    if not any(LIB_KINDS & set(t["kind"]) for t in p["targets"]):
+        continue
+    # Keep the spec as given: `name@version` stays qualified for `-p`.
+    for spec in (p["name"], p["name"] + "@" + p["version"]):
+        if spec in candidates:
+            with_lib.append(spec)
+print(" ".join(sorted(with_lib)))
 ' "$packages" || return 0
 }
 
@@ -822,7 +843,7 @@ post_pending_status() {
 # sync with `rustAffecting` in .github/workflows/pr.yml and covered by the
 # check-code-changes filter; `scripts/check_rust_gate_paths.py` enforces both,
 # and docs/dev/ci_signoff.md explains why each path is here.
-RUST_AFFECTING_PATH_PATTERN='(^(crates|bin|tools|vendor)/|\.(rs|snap|proto)$|(^|/)Cargo\.(toml|lock)$|(^|/)rust-toolchain(\.toml)?$|(^|/)\.cargo/|(^|/)\.?(clippy|rustfmt)\.toml$|(^|/)nextest\.toml$|(^|/)layers\.toml$|^scripts/(test_)?check_(crate_layers|table_layers|rust_gate_paths|module_reachability|fork_patches|bench_mysql_load_nulls|cayenne_data_path_fs)\.py$|^scripts/cayenne_data_path_fs_allowlist\.json$|^scripts/(test_)?rust_guard_common\.py$|^scripts/(test_)?nextest_build_targets\.py$|^docs/dev/fork_patches\.md$|^(Makefile|version\.txt)$|^test/tpc-bench/(Makefile|mysql-null-spec\.awk)$|^test/tls/|^test/spicepods/tpch/sf1/accelerated/postgres\[catalog\]\[changes\]\.yaml$|^test/source_versions\.json$)'
+RUST_AFFECTING_PATH_PATTERN='(^(crates|bin|tools|vendor)/|\.(rs|snap|proto)$|(^|/)Cargo\.(toml|lock)$|(^|/)rust-toolchain(\.toml)?$|(^|/)\.cargo/|(^|/)\.?(clippy|rustfmt)\.toml$|(^|/)nextest\.toml$|(^|/)layers\.toml$|^scripts/(test_)?check_(crate_layers|table_layers|rust_gate_paths|module_reachability|fork_patches|bench_mysql_load_nulls|cayenne_data_path_fs)\.py$|^scripts/cayenne_data_path_fs_allowlist\.json$|^scripts/(test_)?rust_guard_common\.py$|^scripts/(test_)?nextest_build_targets\.py$|^docs/dev/fork_patches\.md$|^(Makefile|version\.txt)$|^test/tpc-bench/(Makefile|mysql-null-spec\.awk)$|^test/tls/|^test/spicepods/tpch/sf1/accelerated/postgres\[catalog\]\[changes\]\.yaml$|^test/source_versions\.json$|^\.schema/spicepod\.schema\.json$)'
 
 # True when the branch delta vs trunk can affect Rust lint/build/tests.
 # Prints nothing. Exit 0 = has Rust-affecting changes (or unknown — run checks).
@@ -1667,12 +1688,17 @@ make_target_exists() {
 # fail. Saying so now, naming the remedy, is strictly better than saying it
 # after the build.
 preflight_make_targets() {
-  local target
+  local target targets
   local -a missing=()
 
+  # A here-string, not process substitution: `<(…)` needs /dev/fd, which some
+  # sandboxes (Amber boxes) do not have. Like the process substitution before
+  # it, this does not act on signoff_make_targets' exit status.
+  targets=$(signoff_make_targets || true)
   while IFS= read -r target; do
+    [[ -n "$target" ]] || continue
     make_target_exists "$target" || missing+=("$target")
-  done < <(signoff_make_targets)
+  done <<<"$targets"
 
   if (( ${#missing[@]} == 0 )); then
     debug "every sign-off make target resolves in this branch's Makefile"
@@ -2060,9 +2086,10 @@ run_checks() {
   # the graph at a selection no other phase shares, to relink a binary that was
   # already there. `verify-cli` asserts it exists and runs, so the day cargo stops
   # producing it the gate says so instead of quietly dropping CLI coverage.
-  # The merge queue's required `Build (release profile)` job builds the CLI,
-  # spiced, and the release install for real, so release-only breakage — and the
-  # `-p spice` resolution this no longer exercises — is still caught before trunk.
+  # The merge queue's required `E2E Test CI` builds the CLI and spiced in the
+  # release profile for real (`build_linux` and `build_macos`), so release-only
+  # breakage — and the `-p spice` resolution this no longer exercises — is still
+  # caught before trunk.
   info "Running unit tests and verifying the CLI (make nextest verify-cli)…"
   # Lighter Cayenne fuzz/race depth for the PR gate (see
   # crates/cayenne/tests/mutation_property_test.rs and common::env_scale); both
@@ -2336,11 +2363,15 @@ cmd_signoff() {
 # HEAD need not be pushed: scripts/signoff-batch runs this on a local merge of
 # several PRs, and then attests each PR head itself.
 cmd_verify() {
+  local verdict_file=""
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --skip-targeted)
         export SIGNOFF_SKIP_TARGETED_LINT=1 SIGNOFF_SKIP_TARGETED_TESTS=1
         shift ;;
+      --verdict-file)
+        [[ $# -ge 2 && -n "$2" ]] || fail "--verdict-file needs a path"
+        verdict_file="$2"; shift 2 ;;
       -h|--help)      cmd_help; exit 0 ;;
       *)              fail "unknown option: $1 (see: scripts/signoff --help)" ;;
     esac
@@ -2348,9 +2379,24 @@ cmd_verify() {
   is_remote_run && fail "verify posts no status, so it has no place in a remote sign-off run"
 
   detect_vcs
-  local revision sha start elapsed check_status=0
+  local revision sha start elapsed check_status=0 user
   revision=$(current_revision true)
   sha=$(revision_sha "$revision") || fail "could not resolve ${revision}"
+  if [[ -n "$verdict_file" ]]; then
+    # Written before the checks start, so a run that dies without reaching a
+    # verdict leaves `incomplete` behind, never a file from an earlier run. A
+    # verdict this run cannot record must not run checks at all: an earlier
+    # success left at the path would be attested in its place.
+    write_verdict "$verdict_file" "$sha" incomplete 0 "" "" \
+      || fail "could not write the verdict file ${verdict_file} — no checks run"
+    # The checks run somewhere else on someone's behalf (scripts/signoff-amber),
+    # so watch their output as a remote run does: a full disk or an unreachable
+    # cache is then reported as the machine's fault, not the branch's.
+    SIGNOFF_DISK_WATCH=1
+  fi
+  # Who the failure description names. SIGNOFF_ACTOR lets a caller that runs
+  # verify on someone's behalf (scripts/signoff-amber) attribute it to them.
+  user="${SIGNOFF_ACTOR:-$(local_user_name || true)}"
   SIGNOFF_CHECK_SUMMARY="lint+test passed"
   start=$(date +%s)
   # Same status capture as cmd_signoff: no `if`/`||`, so set -e stays on inside.
@@ -2360,10 +2406,137 @@ cmd_verify() {
   set -e
   elapsed=$(( $(date +%s) - start ))
   if [[ "$check_status" -ne 0 || -n "$SIGNOFF_SIGNALLED" ]]; then
-    describe_check_failure "$check_status" "$elapsed" "$(local_user_name || true)"
+    describe_check_failure "$check_status" "$elapsed" "$user"
+    if [[ -n "$verdict_file" ]]; then
+      # An empty status description is describe_check_failure's way of saying
+      # the checks reached no verdict (a signal), so that stays `incomplete`.
+      if [[ -n "$SIGNOFF_FAILURE_STATUS_DESC" ]]; then
+        write_verdict "$verdict_file" "$sha" failure "$elapsed" "$SIGNOFF_FAILURE_STATUS_DESC" "$SIGNOFF_FAILURE_MESSAGE" \
+          || fail "${SIGNOFF_FAILURE_MESSAGE}, and the verdict could not be recorded in ${verdict_file}"
+      else
+        write_verdict "$verdict_file" "$sha" incomplete "$elapsed" "" "$SIGNOFF_FAILURE_MESSAGE" \
+          || fail "${SIGNOFF_FAILURE_MESSAGE}, and the verdict could not be recorded in ${verdict_file}"
+      fi
+    fi
     fail "${SIGNOFF_FAILURE_MESSAGE} (no status posted)"
   fi
+  [[ -z "$verdict_file" ]] || write_verdict "$verdict_file" "$sha" success "$elapsed" "$SIGNOFF_CHECK_SUMMARY" "" \
+    || fail "the checks passed, but the verdict could not be recorded in ${verdict_file} — nothing to attest"
   echo "${OK} Verified ${sha:0:12} — ${SIGNOFF_CHECK_SUMMARY} in ${elapsed}s (no status posted)"
+}
+
+# The verdict of a `verify` run, for `attest` to post from another machine.
+# One `key=value` per line; values are single-line by construction (newlines are
+# replaced), and the file is replaced atomically so a reader never sees half.
+# Returns non-zero when the verdict could not be recorded. Then whatever was at
+# the path has been emptied where possible, so no earlier verdict stands in
+# for this one: `attest` refuses a file with no sha.
+#   sha=<40 hex>  verdict=success|failure|incomplete  elapsed=<seconds>
+#   description=<success: the check summary; failure: the status description>
+#   message=<the failure message, for the terminal>
+write_verdict() {
+  local file="$1" sha="$2" verdict="$3" elapsed="$4" description="$5" message="$6"
+  local tmp="${file}.tmp.$$"
+  {
+    printf 'sha=%s\n' "$sha"
+    printf 'verdict=%s\n' "$verdict"
+    printf 'elapsed=%s\n' "$elapsed"
+    printf 'description=%s\n' "${description//$'\n'/ }"
+    printf 'message=%s\n' "${message//$'\n'/ }"
+  } >"$tmp" 2>/dev/null && mv -f "$tmp" "$file" 2>/dev/null && return 0
+  rm -f "$tmp" 2>/dev/null
+  # The directory may refuse a new file but still let an old one be emptied.
+  [[ ! -e "$file" ]] || : >"$file" 2>/dev/null || rm -f "$file" 2>/dev/null || true
+  info "warning: could not write the verdict file ${file}"
+  return 1
+}
+
+# Read one key from a verdict file. Fails when the key is absent.
+read_verdict_key() {
+  local file="$1" key="$2" line
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    if [[ "$line" == "${key}="* ]]; then
+      printf '%s' "${line#"${key}="}"
+      return 0
+    fi
+  done <"$file"
+  return 1
+}
+
+# Post the verdict a `verify --verdict-file` run wrote, on the commit it names.
+# For checks that ran somewhere other than this machine (scripts/signoff-amber):
+# the checks and the attestation are split, so the attestation names where the
+# checks ran (`--via`), and is posted with this machine's `gh` login.
+#
+#   success     → signoff=success, then refresh Attestation (as cmd_signoff)
+#   failure     → signoff=failure, then force-refresh Attestation (as cmd_signoff)
+#   incomplete  → nothing posted: the checks reached no verdict
+#
+# The commit is the verdict's, not HEAD: the checks can run for hours while the
+# checkout here moves on.
+cmd_attest() {
+  local file="" via="" note=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --via)
+        [[ $# -ge 2 && -n "$2" ]] || fail "--via needs a value"
+        via="$2"; shift 2 ;;
+      --note)
+        [[ $# -ge 2 ]] || fail "--note needs a value"
+        note="$2"; shift 2 ;;
+      -h|--help) cmd_help; exit 0 ;;
+      -*) fail "unknown option: $1 (see: scripts/signoff --help)" ;;
+      *)
+        [[ -z "$file" ]] || fail "attest takes one verdict file"
+        file="$1"; shift ;;
+    esac
+  done
+  [[ -n "$file" ]] || fail "usage: scripts/signoff attest VERDICT_FILE --via WHERE [--note TEXT]"
+  [[ -n "$via" ]] || fail "attest needs --via WHERE: the status must say where the checks ran"
+  [[ "$via" =~ ^[A-Za-z0-9._-]{1,32}$ ]] || fail "invalid --via value: '${via}'"
+  [[ -f "$file" ]] || fail "verdict file not found: ${file}"
+
+  local sha verdict elapsed description message
+  sha=$(read_verdict_key "$file" sha) || fail "verdict file ${file} has no sha"
+  verdict=$(read_verdict_key "$file" verdict) || fail "verdict file ${file} has no verdict"
+  elapsed=$(read_verdict_key "$file" elapsed) || fail "verdict file ${file} has no elapsed"
+  description=$(read_verdict_key "$file" description || true)
+  message=$(read_verdict_key "$file" message || true)
+  [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || fail "verdict file ${file} names an invalid commit: '${sha}'"
+  [[ "$elapsed" =~ ^[0-9]+$ ]] || fail "verdict file ${file} has an invalid elapsed: '${elapsed}'"
+
+  require_tools
+  local repo user
+  repo=$(repo_slug)
+  user="${SIGNOFF_ACTOR:-}"
+  if [[ -z "$user" ]]; then
+    user=$(gh api user --jq .login 2>/dev/null || true)
+    [[ "$user" =~ ^[A-Za-z0-9-]{1,39}$ ]] || user="$(local_user_name 2>/dev/null || true)"
+  fi
+  [[ -n "$user" ]] || user="unknown"
+
+  case "$verdict" in
+    success)
+      [[ -n "$description" ]] || description="lint+test passed"
+      local status_desc="Signed off by ${user} via ${via} — ${description} in ${elapsed}s"
+      [[ -z "$note" ]] || status_desc+=" — ${note}"
+      post_commit_status "$repo" "$sha" success "$status_desc" \
+        || fail "failed to post the sign-off status (do you have write access to ${repo}?)"
+      echo "${OK} Signed off on ${sha:0:12} — ${status_desc}"
+      refresh_attestation_check "$sha" "$repo"
+      ;;
+    failure)
+      [[ -n "$description" ]] || description="Sign-off checks failed after ${elapsed}s (via ${via})"
+      post_failure_status "$repo" "$sha" "$description"
+      fail "${message:-sign-off checks failed} (ran via ${via})"
+      ;;
+    incomplete)
+      fail "${message:-the checks reached no verdict} (ran via ${via}) — no status posted; sign off again"
+      ;;
+    *)
+      fail "verdict file ${file} has an unknown verdict: '${verdict}'"
+      ;;
+  esac
 }
 
 # Pick the current STATUS_CONTEXT state out of a combined-status payload. The
@@ -3007,9 +3180,21 @@ cmd_remote() {
   info "Dispatching GitHub Actions Remote Sign-off for ${branch} on ${repo}…"
   # --repo so non-colocated JJ workspaces (no .git) still resolve the remote;
   # --raw-field avoids shell re-quoting pitfalls; the branch was validated above.
-  gh workflow run signoff.yml --repo "$repo" --ref "${branch}" --raw-field "branch=${branch}" \
-    || fail "failed to dispatch signoff.yml"
-  echo "${OK} Dispatched. Watch with: gh run watch --repo ${repo} --workflow signoff.yml"
+  local dispatched run_id
+  if ! dispatched=$(gh workflow run signoff.yml --repo "$repo" --ref "${branch}" --raw-field "branch=${branch}" 2>&1); then
+    printf '%s\n' "$dispatched" >&2
+    fail "failed to dispatch signoff.yml"
+  fi
+  [[ -z "$dispatched" ]] || printf '%s\n' "$dispatched"
+  # `gh run watch` takes a run ID, not a workflow. `gh workflow run` prints the
+  # created run's URL when GitHub returns it; otherwise find the newest run by
+  # the title `signoff.yml` gives a branch dispatch.
+  run_id=$(grep -oE '/actions/runs/[0-9]+' <<<"$dispatched" | head -n 1 | grep -oE '[0-9]+$' || true)
+  if [[ -n "$run_id" ]]; then
+    echo "${OK} Dispatched. Watch with: gh run watch --repo ${repo} ${run_id}"
+  else
+    echo "${OK} Dispatched. Watch with: gh run watch --repo ${repo} \"\$(gh run list --repo ${repo} --workflow signoff.yml --limit 50 --json databaseId,displayTitle --jq '[.[] | select(.displayTitle == \"Remote Sign-off (${branch})\")][0].databaseId')\""
+  fi
 }
 
 cmd_help() {
@@ -3025,9 +3210,14 @@ Developers:
   scripts/signoff --note TEXT  Add TEXT to the sign-off description; with
                                --no-verify it replaces "(checks not verified
                                locally)", so say where the checks ran
-  scripts/signoff verify [--skip-targeted]
+  scripts/signoff verify [--skip-targeted] [--verdict-file FILE]
                                Run the checks on HEAD, post no status. HEAD need
-                               not be pushed (see scripts/signoff-batch)
+                               not be pushed (see scripts/signoff-batch). With
+                               --verdict-file, also write the verdict to FILE
+  scripts/signoff attest FILE --via WHERE [--note TEXT]
+                               Post the verdict in FILE (from verify
+                               --verdict-file) on the commit it names, saying the
+                               checks ran via WHERE (see scripts/signoff-amber)
   scripts/signoff --skip-targeted
                                Skip the branch-scoped pre-lint and unit tests
                                (steps 1-2); the full gate still runs
@@ -3086,8 +3276,10 @@ Checks (when verify is on):
   the GitHub compare API when the clone is too shallow for merge-base.
 
   make signoff-remote dispatches signoff.yml on GitHub Actions (self-hosted
-  runner) for the current branch. Sign-off runs only where it is accountable:
-  this machine, or the runner — never ad-hoc SSH hosts.
+  runner) for the current branch. make signoff-amber runs the checks in your
+  own Amber box and attests from this machine. Sign-off runs only where it is
+  accountable: this machine, your Amber box, or the runner — never ad-hoc SSH
+  hosts.
 
 The sign-off is a '${STATUS_CONTEXT}' commit status bound to the exact commit you
 pushed. Sign off again after any code change or manual conflict resolution. The
@@ -3101,6 +3293,7 @@ main() {
     ""|signoff) shift || true; cmd_signoff "$@" ;;
     -f|--force|--no-verify|--skip-targeted|--note) cmd_signoff "$@" ;;
     verify)   shift; cmd_verify "$@" ;;
+    attest)   shift; cmd_attest "$@" ;;
     remote)   shift; cmd_remote "$@" ;;
     status)   shift; cmd_status "$@" ;;
     mine)     shift; cmd_mine "$@" ;;

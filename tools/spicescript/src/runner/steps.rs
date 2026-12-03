@@ -24,13 +24,13 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde_json::Value;
 
 use crate::reap::PID_FILE;
-use crate::script::{Action, KillSignal, LoadEnd, Script, Step, Tier};
+use crate::script::{Action, KillSignal, LoadEnd, ProxyFault, Script, Step, Tier};
 use crate::spiced::Spiced;
 use crate::{compare, template};
 
 use super::{
     DEFAULT_READY_TIMEOUT, Instance, POLL, STOP_TIMEOUT, SourceState, Sources, apply_patch,
-    assert_files, assert_log, assert_status, check_error_text, explain, http_step, max_wait,
+    assert_files, assert_log, assert_status, check_error_text, explain, http_step, mark_files,
     namespace, random_queries, refresh, run_query, run_slt, source_query, spice_cli,
     start_background, start_executors, stop_background, tlp, wait_metric,
 };
@@ -40,8 +40,19 @@ pub(super) fn describe(action: &Action) -> String {
         Action::Start { .. } => "start".into(),
         Action::Stop => "stop".into(),
         Action::Kill { signal } => format!("kill-spiced ({signal:?})"),
-        Action::Restart { kill, upgrade, .. } => {
-            let name = if *upgrade { "upgrade" } else { "restart" };
+        Action::Restart {
+            kill,
+            upgrade,
+            downgrade,
+            ..
+        } => {
+            let name = if *upgrade {
+                "upgrade"
+            } else if *downgrade {
+                "downgrade"
+            } else {
+                "restart"
+            };
             match kill {
                 Some(signal) => format!("{name} (kill {signal:?})"),
                 None => name.into(),
@@ -60,6 +71,13 @@ pub(super) fn describe(action: &Action) -> String {
         Action::StopSource(s) => format!("stop-source {s}"),
         Action::PauseSource(s) => format!("pause-source {s}"),
         Action::UnpauseSource(s) => format!("unpause-source {s}"),
+        Action::ProxyFault { source, fault } => match fault {
+            ProxyFault::Partition => format!("partition-source {source}"),
+            ProxyFault::Heal => format!("heal-source {source}"),
+            ProxyFault::Stall => format!("stall-source {source}"),
+            ProxyFault::Throttle(rate) => format!("throttle-source {source}: {rate} B/s"),
+            ProxyFault::Unthrottle => format!("unthrottle-source {source}"),
+        },
         Action::Write { source, sql, .. } => {
             format!("write {source}: {}", one_line(&sql.join("; "), 70))
         }
@@ -106,6 +124,7 @@ pub(super) fn describe(action: &Action) -> String {
         ),
         Action::SpiceCli { args, .. } => format!("spice {}", one_line(&args.join(" "), 80)),
         Action::MarkMetrics(m) => format!("mark-metrics {m}"),
+        Action::MarkFiles { id, .. } => format!("mark-files {id}"),
         Action::AssertObjects {
             source,
             prefix,
@@ -232,19 +251,21 @@ pub(super) fn one_line(s: &str, max: usize) -> String {
 }
 
 pub(super) async fn run_source_step(action: &Action, sources: &mut Sources) -> Result<String> {
+    let started = Instant::now();
     match action {
         Action::StartSource(name) | Action::UnpauseSource(name) => {
             sources.set(name, SourceState::Running).await
         }
         Action::StopSource(name) => sources.set(name, SourceState::Stopped).await,
         Action::PauseSource(name) => sources.set(name, SourceState::Paused).await,
+        Action::ProxyFault { source, fault } => sources.inject_fault(source, *fault),
         Action::Sleep(d) => {
             tokio::time::sleep(*d).await;
             Ok(())
         }
         _ => unreachable!("only source steps reach here"),
     }
-    .map(|()| String::new())
+    .map(|()| format!(" ({:.1}s)", started.elapsed().as_secs_f64()))
 }
 
 /// Runs a step on the `spiced` it reaches. Without a sidecar, that is the
@@ -267,7 +288,7 @@ pub(super) async fn run_instance_step(
         return super::load::run_load(script, instance, load, tier, sources).await;
     }
     match tier {
-        Tier::Upstream => run_step(script, instance, step, sources).await,
+        Tier::Upstream => run_step(script, instance, step, sources, tier).await,
         Tier::Sidecar if step.action.is_lifecycle() => {
             let started = Instant::now();
             sidecar_lifecycle(script, instance, step).await?;
@@ -275,7 +296,7 @@ pub(super) async fn run_instance_step(
         }
         Tier::Sidecar => {
             swap_sidecar(instance);
-            let outcome = run_step(script, instance, step, sources).await;
+            let outcome = run_step(script, instance, step, sources, tier).await;
             swap_sidecar(instance);
             outcome
         }
@@ -291,14 +312,15 @@ fn swap_sidecar(instance: &mut Instance) {
     }
 }
 
-/// The readiness wait a start allows when it names none.
+/// The readiness wait a start allows when it names none. `--max-wait` does not
+/// cap it: getting `spiced` ready is setup, not a check a known-failing script
+/// is expected to fail, and a readiness wait that is normally a second can run
+/// past a 30 s cap on a loaded host.
 fn ready_default(script: &Script) -> Duration {
-    max_wait(
-        script
-            .defaults
-            .ready_timeout
-            .unwrap_or(DEFAULT_READY_TIMEOUT),
-    )
+    script
+        .defaults
+        .ready_timeout
+        .unwrap_or(DEFAULT_READY_TIMEOUT)
 }
 
 /// Starts the sidecar unless it is running, once its upstream is up, and
@@ -336,7 +358,7 @@ async fn sidecar_lifecycle(script: &Script, instance: &mut Instance, step: &Step
             wait_ready,
             ..
         } => {
-            let timeout = max_wait(ready_timeout.unwrap_or(ready_default));
+            let timeout = ready_timeout.unwrap_or(ready_default);
             start_sidecar(instance, timeout, *wait_ready).await?;
         }
         Action::Stop => spiced.stop(STOP_TIMEOUT).await.context("the sidecar")?,
@@ -355,7 +377,7 @@ async fn sidecar_lifecycle(script: &Script, instance: &mut Instance, step: &Step
                 None => spiced.stop(STOP_TIMEOUT).await,
             }
             .context("the sidecar")?;
-            let timeout = max_wait(ready_timeout.unwrap_or(ready_default));
+            let timeout = ready_timeout.unwrap_or(ready_default);
             start_sidecar(instance, timeout, *wait_ready).await?;
         }
         Action::WaitReady { timeout } => {
@@ -373,6 +395,7 @@ async fn run_step(
     instance: &mut Instance,
     step: &Step,
     sources: &Sources,
+    tier: Tier,
 ) -> Result<String> {
     let ready_default = ready_default(script);
     let started = Instant::now();
@@ -380,11 +403,24 @@ async fn run_step(
         Action::Start {
             ready_timeout,
             wait_ready,
+            wait,
             patch,
+            exits,
         } => {
+            ensure!(
+                *wait || (instance.executors.is_empty() && instance.sidecar.is_none()),
+                "`start` with `wait: false` starts one `spiced`, and this instance also runs executors or a sidecar"
+            );
             apply_patch(instance, patch.as_ref())?;
             instance.spiced.start(&instance.spicepod_yaml)?;
-            let timeout = max_wait(ready_timeout.unwrap_or(ready_default));
+            if !*wait {
+                return Ok(format!(" ({:.1}s)", started.elapsed().as_secs_f64()));
+            }
+            let timeout = ready_timeout.unwrap_or(ready_default);
+            if let Some(pattern) = exits {
+                instance.spiced.wait_exit(timeout, pattern).await?;
+                return Ok(format!(" ({:.1}s)", started.elapsed().as_secs_f64()));
+            }
             // A scheduler with accelerations is ready only once an executor
             // has joined and loaded them, so the executor starts first.
             instance.spiced.wait_http(timeout).await?;
@@ -421,6 +457,7 @@ async fn run_step(
             wait_ready,
             patch,
             upgrade,
+            downgrade,
         } => {
             match kill {
                 Some(signal) => {
@@ -431,16 +468,24 @@ async fn run_step(
                 }
                 None => instance.spiced.stop(STOP_TIMEOUT).await?,
             }
-            if *upgrade {
-                instance.spiced.binary.clone_from(&instance.target_binary);
+            let binary = if *upgrade {
+                Some(instance.target_binary.clone())
+            } else if *downgrade {
+                Some(instance.first_binary.clone())
+            } else {
+                None
+            };
+            if let Some(binary) = binary {
+                instance.spiced.binary.clone_from(&binary);
                 for executor in &mut instance.executors {
                     executor.stop(STOP_TIMEOUT).await?;
-                    executor.binary.clone_from(&instance.target_binary);
+                    executor.binary.clone_from(&binary);
                 }
             }
             apply_patch(instance, patch.as_ref())?;
+            let starting = Instant::now();
             instance.spiced.start(&instance.spicepod_yaml)?;
-            let timeout = max_wait(ready_timeout.unwrap_or(ready_default));
+            let timeout = ready_timeout.unwrap_or(ready_default);
             // A scheduler with accelerations is ready only once an executor
             // has joined and loaded them, so the executor starts first.
             instance.spiced.wait_http(timeout).await?;
@@ -448,9 +493,17 @@ async fn run_step(
             if *wait_ready {
                 instance.spiced.wait_ready(timeout).await?;
             }
+            let ready = starting.elapsed();
             // A running sidecar rides out the upstream's restart, as an
             // application's would; one a `stop` stopped starts again.
             start_sidecar(instance, timeout, *wait_ready).await?;
+            // The start alone: the step's own time also counts the stop.
+            let what = if *wait_ready { "ready" } else { "serving HTTP" };
+            return Ok(format!(
+                " ({:.1}s) {what} {:.1}s after start",
+                started.elapsed().as_secs_f64(),
+                ready.as_secs_f64()
+            ));
         }
         Action::WaitReady { timeout } => instance.spiced.wait_ready(*timeout).await?,
         Action::KillExecutor(n) => {
@@ -475,6 +528,7 @@ async fn run_step(
             dataset,
             rows,
             from_source,
+            columns,
             times,
             key,
             expect_error,
@@ -501,7 +555,10 @@ async fn run_step(
             };
             let mut outcome = Ok(());
             for _ in 0..*times {
-                outcome = instance.spiced.flight_put(dataset, &rows, key).await;
+                outcome = instance
+                    .spiced
+                    .flight_put(dataset, &rows, columns.clone(), key)
+                    .await;
                 if outcome.is_err() {
                     break;
                 }
@@ -516,6 +573,37 @@ async fn run_step(
         Action::FlightExec {
             sql,
             count,
+            times: Some(times),
+            key,
+            ..
+        } => {
+            // One connection for every run, so no sample includes connecting.
+            let mut client = instance.spiced.flight_sql_client(key).await?;
+            let mut samples = Vec::with_capacity(*times);
+            for (run, sql) in numbered_runs(instance, sql, *times)?.iter().enumerate() {
+                let began = Instant::now();
+                let n = client
+                    .execute_update(sql.clone(), None)
+                    .await
+                    .map_err(anyhow::Error::from)
+                    .with_context(|| {
+                        format!("run {} of {times}: Spice rejected the statement", run + 1)
+                    })?;
+                samples.push(began.elapsed());
+                if let Some(count) = count {
+                    ensure!(
+                        n == *count,
+                        "run {} of {times}: ExecuteUpdate reported {n} rows affected, not {count}",
+                        run + 1
+                    );
+                }
+            }
+            return Ok(timed(instance, started, samples, "runs"));
+        }
+        Action::FlightExec {
+            sql,
+            count,
+            times: None,
             key,
             expect_error,
             error_contains,
@@ -613,15 +701,66 @@ async fn run_step(
         }
         Action::Refresh {
             dataset,
-            expect_error,
             wait: true,
             refresh_sql,
+            times: Some(times),
+            drive,
+            ..
         } => {
             let refresh_sql = refresh_sql
                 .as_deref()
                 .map(|sql| instance.sql(sql))
                 .transpose()?;
-            refresh(instance, dataset, *expect_error, refresh_sql.as_deref()).await?;
+            let drive = match drive {
+                Some((source, sql)) => Some((
+                    sources.get(source)?,
+                    namespace(instance, source)?,
+                    numbered_runs(instance, sql, *times)?,
+                )),
+                None => None,
+            };
+            let mut samples = Vec::with_capacity(*times);
+            for run in 1..=*times {
+                if let Some((source, namespace, sql)) = &drive {
+                    source
+                        .exec(namespace, &sql[run - 1])
+                        .await
+                        .with_context(|| format!("the write before refresh {run} of {times}"))?;
+                }
+                // Polled often, so the poll adds little to what is measured.
+                let took = refresh(
+                    instance,
+                    dataset,
+                    false,
+                    refresh_sql.as_deref(),
+                    Duration::from_millis(10),
+                )
+                .await
+                .with_context(|| format!("refresh {run} of {times}"))?;
+                samples.push(took);
+            }
+            return Ok(timed(instance, started, samples, "refreshes"));
+        }
+        Action::Refresh {
+            dataset,
+            expect_error,
+            wait: true,
+            refresh_sql,
+            times: None,
+            ..
+        } => {
+            let refresh_sql = refresh_sql
+                .as_deref()
+                .map(|sql| instance.sql(sql))
+                .transpose()?;
+            refresh(
+                instance,
+                dataset,
+                *expect_error,
+                refresh_sql.as_deref(),
+                Duration::from_millis(100),
+            )
+            .await?;
         }
         Action::Refresh {
             dataset,
@@ -656,8 +795,24 @@ async fn run_step(
         }
         Action::SpiceExec {
             sql,
+            times: Some(times),
+            ..
+        } => {
+            let mut samples = Vec::with_capacity(*times);
+            for (run, sql) in numbered_runs(instance, sql, *times)?.iter().enumerate() {
+                let began = Instant::now();
+                instance.spiced.exec(sql).await.with_context(|| {
+                    format!("run {} of {times}: Spice rejected the statement", run + 1)
+                })?;
+                samples.push(began.elapsed());
+            }
+            return Ok(timed(instance, started, samples, "runs"));
+        }
+        Action::SpiceExec {
+            sql,
             expect_error,
             error_contains,
+            times: None,
         } => {
             let sql = instance.sql(sql)?;
             match (instance.spiced.exec(&sql).await, expect_error) {
@@ -785,6 +940,19 @@ async fn run_step(
             let text = instance.spiced.metrics().await?;
             instance.metric_marks.insert(id.clone(), text);
         }
+        Action::MarkFiles { id, matching } => {
+            let mut marks = mark_files(&instance.spiced.dir)?;
+            if !matching.is_empty() {
+                marks.retain(|file, _| matching.iter().any(|pattern| pattern.is_match(file)));
+            }
+            ensure!(
+                !marks.is_empty(),
+                "`mark-files: {id}` found no file to record"
+            );
+            let shown = format!(" {} files", marks.len());
+            instance.file_marks.insert(id.clone(), marks);
+            return Ok(shown);
+        }
         Action::WaitMetric(w) => {
             let shown = wait_metric(instance, w, sources).await?;
             return Ok(format!(
@@ -808,11 +976,19 @@ async fn run_step(
         }
         Action::SpiceCli {
             args,
+            input,
             output_contains,
             expect_error,
         } => {
-            let shown =
-                spice_cli(instance, args, output_contains.as_deref(), *expect_error).await?;
+            let shown = spice_cli(
+                instance,
+                tier,
+                args,
+                input.as_deref(),
+                output_contains.as_deref(),
+                *expect_error,
+            )
+            .await?;
             return Ok(format!(
                 " ({:.1}s) {shown}",
                 started.elapsed().as_secs_f64()
@@ -876,8 +1052,17 @@ async fn run_step(
             contains,
             lacks,
             lacks_dirs,
+            unchanged_since,
         } => {
-            let shown = assert_files(&instance.spiced.dir, contains, lacks, lacks_dirs)?;
+            let unchanged = unchanged_since
+                .as_ref()
+                .map(|id| {
+                    instance.file_marks.get(id).with_context(|| {
+                        format!("`unchanged-since: {id}` names no earlier `mark-files: {id}`")
+                    })
+                })
+                .transpose()?;
+            let shown = assert_files(&instance.spiced.dir, contains, lacks, lacks_dirs, unchanged)?;
             return Ok(format!(
                 " ({:.1}s) {shown}",
                 started.elapsed().as_secs_f64()
@@ -898,8 +1083,21 @@ async fn run_step(
                 started.elapsed().as_secs_f64()
             ));
         }
-        Action::StopBackground { id, allow } => {
-            let shown = stop_background(instance, id, allow).await?;
+        Action::StopBackground {
+            id,
+            allow,
+            expect_samples,
+            writer,
+        } => {
+            let shown = stop_background(
+                instance,
+                id,
+                allow,
+                expect_samples.as_ref(),
+                writer.as_deref(),
+                sources,
+            )
+            .await?;
             return Ok(format!(
                 " ({:.1}s) {shown}",
                 started.elapsed().as_secs_f64()
@@ -917,9 +1115,32 @@ async fn run_step(
         | Action::StopSource(_)
         | Action::PauseSource(_)
         | Action::UnpauseSource(_)
+        | Action::ProxyFault { .. }
         | Action::Sleep(_) => unreachable!("source steps run once, not per instance"),
     }
     Ok(format!(" ({:.1}s)", started.elapsed().as_secs_f64()))
+}
+
+/// A `times:` step's statement for each run, `${i}` in it the run's number,
+/// from 1.
+fn numbered_runs(instance: &Instance, sql: &str, times: usize) -> Result<Vec<String>> {
+    // Through a marker, since `${i}` is not one of the instance's placeholders.
+    const RUN: &str = "\u{0}i\u{0}";
+    let sql = instance.sql(&sql.replace("${i}", RUN))?;
+    Ok((1..=times)
+        .map(|run| sql.replace(RUN, &run.to_string()))
+        .collect())
+}
+
+/// A timed step's report, its samples kept for `--results`.
+fn timed(instance: &mut Instance, started: Instant, samples: Vec<Duration>, noun: &str) -> String {
+    let shown = format!(
+        " ({:.1}s) {}",
+        started.elapsed().as_secs_f64(),
+        super::timing::summary(&samples, noun)
+    );
+    instance.samples = Some(samples.into());
+    shown
 }
 
 /// The bounds of a `sample-objects` step, for its failure message.

@@ -21,7 +21,6 @@ use super::refresh_completion::RefreshRequestId;
 use super::sink::AccelerationSink;
 use super::synchronized_table::SynchronizedTable;
 use crate::accelerated::caching::CacheRefreshHelper;
-use crate::accelerated::retention;
 use crate::accelerated::timestamp_metrics_utils::with_find_max_timestamp_in_stream;
 use crate::federated::FederatedTable;
 use crate::filter_converter::TimestampFilterConvert;
@@ -67,7 +66,7 @@ use datafusion_table_providers::util::retriable_error::{
 };
 use futures::{StreamExt, stream};
 use opentelemetry::KeyValue;
-use runtime_acceleration::dataupdate::{StreamingDataUpdate, UpdateType};
+use runtime_acceleration::dataupdate::{DataUpdatePublisher, StreamingDataUpdate, UpdateType};
 use runtime_acceleration::{SnapshotPoll, SnapshotPollOutcome};
 use runtime_component::dataset::TimeFormat;
 use runtime_component::dataset::acceleration::RefreshMode;
@@ -118,6 +117,7 @@ pub mod changes;
 #[cfg(test)]
 mod deletion;
 mod latest_by_time;
+mod published_append;
 mod slow_refresh;
 
 /// The largest UTC offset a time may carry (+14:00), in nanoseconds.
@@ -290,6 +290,9 @@ pub struct RefreshTaskBuilder {
     /// Where an append refresh keeps the source snapshot it last loaded; `None` for a
     /// refresh that never follows snapshots.
     append_cursor_store: Option<AppendCursorStore>,
+    /// Forwards committed append refreshes to the dataset's `DoExchange`
+    /// subscribers.
+    data_update_publisher: Option<DataUpdatePublisher>,
 }
 
 impl RefreshTaskBuilder {
@@ -331,7 +334,19 @@ impl RefreshTaskBuilder {
                 std::collections::HashMap::new(),
             )),
             append_cursor_store: None,
+            data_update_publisher: None,
         }
+    }
+
+    /// Forward each committed append refresh to the dataset's `DoExchange`
+    /// subscribers, so an append stream sees refresh-driven appends.
+    #[must_use]
+    pub fn with_data_update_publisher(
+        mut self,
+        publisher: Option<DataUpdatePublisher>,
+    ) -> RefreshTaskBuilder {
+        self.data_update_publisher = publisher;
+        self
     }
 
     #[must_use]
@@ -561,6 +576,7 @@ impl RefreshTaskBuilder {
             reload_requests: parking_lot::Mutex::new(self.reload_requests),
             in_flight_revalidations: self.in_flight_revalidations,
             append_cursor_store: self.append_cursor_store,
+            data_update_publisher: self.data_update_publisher,
             last_append_fallback: parking_lot::Mutex::new(None),
             session_state,
         }
@@ -658,6 +674,9 @@ pub struct RefreshTask {
     in_flight_revalidations: super::caching::InFlightRevalidations,
     /// Where an append refresh keeps the source snapshot it last loaded.
     append_cursor_store: Option<AppendCursorStore>,
+    /// Forwards committed append refreshes to the dataset's `DoExchange`
+    /// subscribers.
+    data_update_publisher: Option<DataUpdatePublisher>,
     /// The reason the last append refresh read by time instead of following its
     /// source's commits, so the warning repeats only when the reason changes.
     last_append_fallback: parking_lot::Mutex<Option<&'static str>>,
@@ -756,8 +775,6 @@ impl RefreshTask {
                     Arc::clone(&self.accelerator),
                 );
                 context.write_lock = Arc::clone(&self.accelerator_write_mutex);
-                let federated = Arc::clone(&self.federated);
-                context.external_indexes = Arc::new(move || indexes_from_federated(&federated));
                 ChangeSink::new(
                     Arc::new(ProviderChangeSinkBackend::new(context)),
                     util::session_state::session_context(),
@@ -1106,7 +1123,6 @@ impl RefreshTask {
                 Some(start_time),
                 streaming_data_update,
                 refresh.display_sql().as_deref(),
-                refresh.write_retention_sql_delete_expr.clone(),
             )
             .await
         {
@@ -1271,7 +1287,6 @@ impl RefreshTask {
         start_time: Option<SystemTime>,
         data_update: StreamingDataUpdate,
         sql: Option<&str>,
-        retention_sql_delete_expr: Option<Expr>,
     ) -> Result<(), RetryError<super::Error>> {
         let dataset_name = self.dataset_name.clone();
 
@@ -1293,6 +1308,17 @@ impl RefreshTask {
         // holding it, and every refresh queued behind it, for ever.
         let source =
             super::source_stall::with_stall_timeout(data_update.data, dataset_name.to_string());
+        // Fence the commit before deciding whether to keep its rows, so no
+        // subscriber can arrive between that decision and the publish.
+        let commit_guard = self.begin_forwarded_commit(&data_update.update_type).await;
+        let published_append = match &commit_guard {
+            Some(_) => self.published_append_for(&data_update.update_type).await,
+            None => None,
+        };
+        let source = match &published_append {
+            Some(published) => published.keep(source),
+            None => source,
+        };
         let observed_record_batch_stream = RecordBatchStreamAdapter::new(
             Arc::clone(&schema),
             stream::unfold(
@@ -1430,20 +1456,6 @@ impl RefreshTask {
             return Err(e);
         }
 
-        let retention_error = if let Some(retention_sql_delete_expr) = retention_sql_delete_expr {
-            retention::apply_retention_filters_once(
-                &self.dataset_name,
-                &self.accelerator,
-                &self.federated,
-                retention_sql_delete_expr,
-                &self.io_runtime,
-            )
-            .await
-            .err()
-        } else {
-            None
-        };
-
         // Rows the table did not keep, counted only once the write succeeded:
         // a failed refresh changes nothing.
         super::superseded::record(&self.dataset_metric_labels, &superseded);
@@ -1465,26 +1477,14 @@ impl RefreshTask {
 
         let num_rows = refresh_stat.as_ref().map_or(0, |s| s.num_rows);
 
-        if let Some(error) = retention_error {
-            self.maybe_update_last_updated_at(&data_update.update_type, num_rows);
-
-            let error_message = format!(
-                "Failed to apply retention_sql after writing data for dataset {}: {}",
-                self.dataset_name,
-                format_datafusion_error(&error)
-            );
-            self.set_refresh_status(
-                sql,
-                status::ComponentStatus::error_with_message(error_message),
-            )
+        // The rows are committed: forward them to the dataset's append-stream
+        // subscribers.
+        self.publish_written_append(commit_guard, published_append, schema)
             .await;
 
-            return Err(RetryError::permanent(
-                super::Error::FailedToApplyRetentionSql {
-                    dataset_name: self.dataset_name.to_string(),
-                    source: error,
-                },
-            ));
+        if data_update.update_type == UpdateType::Overwrite {
+            self.runtime_status
+                .clear_changes_decode_degraded(&self.dataset_name);
         }
 
         self.set_refresh_status(sql, status::ComponentStatus::Ready)
@@ -1493,6 +1493,78 @@ impl RefreshTask {
         self.maybe_update_last_updated_at(&data_update.update_type, num_rows);
 
         Ok(())
+    }
+
+    /// Whether a write of `update_type` is forwarded to append-stream
+    /// subscribers: an append to an acceleration without a primary key or
+    /// unique constraint. With one, the accelerator's conflict handling can
+    /// drop or replace input rows, so the rows the refresh read are not
+    /// necessarily the rows it committed, and forwarding them could tell a
+    /// subscriber about values the dataset never held.
+    fn forwards_appends(&self, update_type: &UpdateType) -> bool {
+        *update_type == UpdateType::Append
+            && self
+                .accelerator
+                .constraints()
+                .is_none_or(|constraints| constraints.is_empty())
+    }
+
+    /// Fences an append write that is forwarded to the dataset's append-stream
+    /// subscribers; see [`DataUpdatePublisher::begin_commit`]. A subscriber that
+    /// arrives while the write runs waits for it, then reads a snapshot that
+    /// holds its rows, so it neither misses them nor receives them twice.
+    async fn begin_forwarded_commit(
+        &self,
+        update_type: &UpdateType,
+    ) -> Option<runtime_acceleration::dataupdate::CommitGuard> {
+        if !self.forwards_appends(update_type) {
+            return None;
+        }
+        Some(self.data_update_publisher.as_ref()?.begin_commit().await)
+    }
+
+    /// Keeps the rows of an append write for the dataset's `DoExchange`
+    /// subscribers, when it has any. `None` when nothing is to be forwarded.
+    async fn published_append_for(
+        &self,
+        update_type: &UpdateType,
+    ) -> Option<published_append::PublishedAppend> {
+        if !self.forwards_appends(update_type) {
+            return None;
+        }
+        let publisher = self.data_update_publisher.as_ref()?;
+        publisher
+            .has_subscribers()
+            .await
+            .then(published_append::PublishedAppend::new)
+    }
+
+    /// Sends a committed append write to the dataset's `DoExchange`
+    /// subscribers, and ends its fenced commit.
+    async fn publish_written_append(
+        &self,
+        commit_guard: Option<runtime_acceleration::dataupdate::CommitGuard>,
+        published_append: Option<published_append::PublishedAppend>,
+        schema: SchemaRef,
+    ) {
+        let (Some(commit_guard), Some(publisher)) =
+            (commit_guard, self.data_update_publisher.as_ref())
+        else {
+            return;
+        };
+        // Without kept rows, no one was subscribed when the write started, and
+        // the fence kept anyone from subscribing since: dropping the guard ends
+        // the commit with nothing to send.
+        if let Some(kept_rows) = published_append {
+            published_append::publish_committed_append(
+                publisher,
+                commit_guard,
+                &self.dataset_name,
+                schema,
+                kept_rows.take(),
+            )
+            .await;
+        }
     }
 
     /// Builds the data update for this refresh — a full snapshot, or the
@@ -2485,6 +2557,8 @@ impl RefreshTask {
             );
         }
 
+        self.runtime_status
+            .clear_changes_decode_degraded(&self.dataset_name);
         self.set_refresh_status(None, status::ComponentStatus::Ready)
             .await;
         Ok(RefreshOutcome::Refreshed)
@@ -2652,6 +2726,7 @@ impl RefreshTask {
                         io_runtime,
                     )
                     .await;
+                    mark_refresh_update_type(&ctx, &update_type_for_runtime);
 
                     let data = get_data(
                         &mut ctx,
@@ -2688,6 +2763,7 @@ impl RefreshTask {
             self.io_runtime.clone(),
         )
         .await;
+        mark_refresh_update_type(&ctx, &update_type);
 
         let get_data_result = get_data(
             &mut ctx,
@@ -3490,8 +3566,7 @@ impl RefreshTask {
             | super::Error::UnableToScanTableProvider { source }
             | super::Error::UnableToCreateMemTableFromUpdate { source }
             | super::Error::FailedToQueryLatestTimestamp { source }
-            | super::Error::FailedToWriteData { source }
-            | super::Error::FailedToApplyRetentionSql { source, .. } => {
+            | super::Error::FailedToWriteData { source } => {
                 // Match against an Internal error with the message "Non Panic Task error":
                 // <https://github.com/apache/datafusion/blob/f6c92fecb23c927bdc6a9feb058f03a2fb61d63f/datafusion/physical-plan/src/stream.rs#L132>
                 if let DataFusionError::Internal(msg) = &source
@@ -3558,6 +3633,18 @@ impl RefreshTask {
 
     fn update_last_updated_at(&self) {
         super::AcceleratedTable::set_timestamp_to_now(&self.last_updated_at);
+    }
+}
+
+/// Marks a refresh session whose scan results are appended, so a file source with no data
+/// files yet is an empty append rather than an error. A full refresh keeps the default
+/// marking, under which an empty listing fails the scan instead of replacing the
+/// accelerated data with nothing.
+fn mark_refresh_update_type(ctx: &SessionContext, update_type: &UpdateType) {
+    if *update_type == UpdateType::Append {
+        data_components::file_schema_drift::mark_appending_acceleration_refresh(
+            ctx.state_ref().write().config_mut(),
+        );
     }
 }
 
@@ -4153,6 +4240,16 @@ pub(crate) fn retry_from_df_error(error: DataFusionError) -> RetryError<super::E
     if let Some(message) = latest_by_time::not_applied_message(&error) {
         return RetryError::permanent(super::Error::RefreshNotApplied { message });
     }
+    // Data a connector refused as a compression bomb would expand as far again, and a
+    // query over the request bound would be refused again, so neither is asked for again,
+    // however the scan marked the failure.
+    if data_components::refusal::is_compression_refusal(&error)
+        || data_components::refusal::is_request_bound_refusal(&error)
+    {
+        return RetryError::permanent(super::Error::FailedToRefreshDataset {
+            source: find_datafusion_root(error),
+        });
+    }
     if is_retriable_error(&error) || is_object_generation_changed_error(&error) {
         return RetryError::transient(super::Error::UnableToGetDataFromConnector {
             source: find_datafusion_root(error),
@@ -4416,7 +4513,7 @@ mod tests {
     use datafusion::prelude::SessionContext;
     use opentelemetry::KeyValue;
     use prometheus::proto::MetricType;
-    use runtime_acceleration::dataupdate::{StreamingDataUpdate, UpdateType};
+    use runtime_acceleration::dataupdate::{DataUpdatePublisher, StreamingDataUpdate, UpdateType};
     use runtime_metrics::acceleration as metrics;
     use spice_table::IndexLayer;
     use std::sync::Arc;
@@ -4639,6 +4736,42 @@ mod tests {
         // Should not match partial error names
         assert!(!is_s3_express_upload_speed_error("ClientUpload"));
         assert!(!is_s3_express_upload_speed_error("SpeedTooSlow"));
+    }
+
+    /// A refresh does not ask again for data a connector refused as a compression bomb,
+    /// even when the scan marked the failure retriable.
+    #[test]
+    fn a_compression_refusal_is_a_permanent_refresh_error() {
+        let refusal = http_body_limit::Error::CompressionRatio {
+            codec: http_body_limit::Codec::Gzip,
+            input: http_body_limit::Input::Response,
+            decoded: 67_200_000,
+            received: 33_600,
+        };
+        let typed = http_body_limit::CompressionRefusal::new("refused".to_string(), &refusal)
+            .expect("a compression refusal");
+        let marked =
+            datafusion_table_providers::util::retriable_error::check_and_mark_retriable_error(
+                DataFusionError::External(Box::new(typed)),
+            );
+        assert!(is_retriable_error(&marked), "the scan marks it retriable");
+        assert!(
+            matches!(retry_from_df_error(marked), RetryError::Permanent(_)),
+            "a compression refusal is not asked for again"
+        );
+
+        let bound =
+            datafusion_table_providers::util::retriable_error::check_and_mark_retriable_error(
+                DataFusionError::External(Box::new(
+                    data_components::http::provider::Error::TooManyRequests {
+                        message: "too many requests".to_string(),
+                    },
+                )),
+            );
+        assert!(
+            matches!(retry_from_df_error(bound), RetryError::Permanent(_)),
+            "a query over the request bound is not asked for again"
+        );
     }
 
     #[test]
@@ -5276,6 +5409,47 @@ mod tests {
         );
     }
 
+    /// Only an append marks its session as appending: a file source with no data files is
+    /// then an empty append, while a full refresh still fails rather than replacing the
+    /// accelerated data with nothing.
+    #[tokio::test]
+    async fn only_an_append_refresh_session_is_marked_as_appending() {
+        use data_components::file_schema_drift::{
+            is_acceleration_refresh, is_appending_acceleration_refresh,
+        };
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        for (update_type, appends) in [
+            (UpdateType::Append, true),
+            (UpdateType::Overwrite, false),
+            (UpdateType::Changes, false),
+        ] {
+            let source = Arc::new(
+                MemTable::try_new(Arc::clone(&schema), vec![vec![]])
+                    .expect("source mem table should be created"),
+            ) as Arc<dyn TableProvider>;
+            let accelerator = Arc::new(
+                MemTable::try_new(Arc::clone(&schema), vec![vec![]])
+                    .expect("accelerator mem table should be created"),
+            ) as Arc<dyn TableProvider>;
+            let ctx = RefreshTask::create_refresh_df_context(
+                source,
+                &TableReference::bare("append_marked_refresh"),
+                &accelerator,
+                false,
+                Handle::current(),
+            )
+            .await;
+            mark_refresh_update_type(&ctx, &update_type);
+            let state = ctx.state();
+            assert!(is_acceleration_refresh(&state), "{update_type:?}");
+            assert_eq!(
+                is_appending_acceleration_refresh(&state),
+                appends,
+                "{update_type:?}"
+            );
+        }
+    }
+
     /// The missing-column refresh error is permanent: retrying cannot bring the column back,
     /// and the refresh must not write NULLs over the loaded data.
     #[test]
@@ -5538,7 +5712,7 @@ mod tests {
         let started = tokio::time::Instant::now();
         let Err(error) = tokio::time::timeout(
             timeout * 2,
-            task.write_streaming_data_update(None, update, None, None),
+            task.write_streaming_data_update(None, update, None),
         )
         .await
         .expect("a refresh whose source went silent must not wait for ever") else {
@@ -5562,76 +5736,257 @@ mod tests {
         assert_eq!(started.elapsed(), timeout, "fails at the stall timeout");
     }
 
-    #[tokio::test]
-    async fn test_retention_failure_after_insert_is_permanent_and_advances_watermark() {
-        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+    /// A task over an empty `MemTable` accelerator that forwards its appends to
+    /// `broadcaster`'s subscribers of `table`.
+    fn publishing_task(
+        schema: &SchemaRef,
+        table: &TableReference,
+        broadcaster: &runtime_acceleration::dataupdate::DataUpdateBroadcaster,
+    ) -> RefreshTask {
+        let accelerator = Arc::new(
+            MemTable::try_new(Arc::clone(schema), vec![vec![]])
+                .expect("accelerator mem table should be created"),
+        ) as Arc<dyn TableProvider>;
+        let federated_table = Arc::new(
+            MemTable::try_new(Arc::clone(schema), vec![vec![]])
+                .expect("federated mem table should be created"),
+        ) as Arc<dyn TableProvider>;
+        RefreshTaskBuilder::new(
+            runtime_status::RuntimeStatus::new(),
+            table.clone(),
+            Arc::new(FederatedTable::new_unchecked(federated_table)),
+            None,
+            accelerator,
+            Handle::current(),
+            Arc::new(Mutex::new(())),
+        )
+        .with_data_update_publisher(Some(DataUpdatePublisher::new(
+            broadcaster.clone(),
+            table.clone(),
+        )))
+        .build()
+    }
 
+    fn id_update(
+        schema: &SchemaRef,
+        ids: Vec<i32>,
+        update_type: UpdateType,
+    ) -> StreamingDataUpdate {
+        let batch = RecordBatch::try_new(Arc::clone(schema), vec![Arc::new(Int32Array::from(ids))])
+            .expect("update batch should be created");
+        let stream: SendableRecordBatchStream = Box::pin(
+            MemoryStream::try_new(vec![batch], Arc::clone(schema), None)
+                .expect("update stream should be created"),
+        );
+        StreamingDataUpdate::new(stream, update_type)
+    }
+
+    /// An append refresh forwards the rows it committed to the dataset's
+    /// `DoExchange` subscribers. Without it an append stream from an
+    /// accelerated `refresh_mode: append` dataset delivers its initial snapshot
+    /// and then nothing.
+    #[tokio::test]
+    async fn an_append_refresh_reaches_append_stream_subscribers() {
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let table = TableReference::bare("events");
+        let broadcaster = runtime_acceleration::dataupdate::DataUpdateBroadcaster::new();
+        let mut subscriber = broadcaster.subscribe(&table).await;
+        let task = publishing_task(&schema, &table, &broadcaster);
+
+        task.write_streaming_data_update(
+            None,
+            id_update(&schema, vec![1001, 1002, 1003], UpdateType::Append),
+            None,
+        )
+        .await
+        .expect("append refresh should write");
+
+        let update = tokio::time::timeout(Duration::from_secs(5), subscriber.recv())
+            .await
+            .expect("the subscriber should receive the append")
+            .expect("an update");
+        assert_eq!(update.update_type, UpdateType::Append);
+        let ids: Vec<i32> = update
+            .data
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .expect("ids")
+                    .values()
+                    .to_vec()
+            })
+            .collect();
+        assert_eq!(ids, vec![1001, 1002, 1003]);
+    }
+
+    /// A subscriber that joins while an append refresh writes read its snapshot
+    /// before the rows committed and was not there to have them kept, so it
+    /// would miss them for good. Its subscription is ended instead, for it to
+    /// resubscribe from a snapshot that has them.
+    #[tokio::test]
+    async fn a_subscriber_arriving_mid_commit_reads_the_rows_once() {
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let table = TableReference::bare("events");
+        let broadcaster = runtime_acceleration::dataupdate::DataUpdateBroadcaster::new();
+        let task = publishing_task(&schema, &table, &broadcaster);
+        let accelerator = Arc::clone(&task.accelerator);
+        // An earlier subscriber, so the refresh keeps and publishes its rows.
+        let (mut earlier, _) = broadcaster.subscribe_at_snapshot(&table).await;
+
+        let (send_later, take_later) = tokio::sync::oneshot::channel();
+        let join_broadcaster = broadcaster.clone();
+        let join_table = table.clone();
+        let join_accelerator = Arc::clone(&accelerator);
+        let batch_schema = Arc::clone(&schema);
+        let source = futures::stream::once(async move {
+            // A later subscriber arrives once the write has started reading
+            // rows, and opens its snapshot as `DoExchange` does.
+            tokio::spawn(async move {
+                let (receiver, fence) = join_broadcaster.subscribe_at_snapshot(&join_table).await;
+                let ctx = datafusion::prelude::SessionContext::new();
+                let snapshot = ctx
+                    .read_table(join_accelerator)
+                    .expect("read the snapshot")
+                    .collect()
+                    .await
+                    .expect("collect the snapshot");
+                let rows: usize = snapshot.iter().map(RecordBatch::num_rows).sum();
+                let sequence = fence.sequence;
+                drop(fence);
+                let _ = send_later.send((receiver, sequence, rows));
+            });
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            RecordBatch::try_new(batch_schema, vec![Arc::new(Int32Array::from(vec![5, 6]))])
+                .map_err(DataFusionError::from)
+        });
+        let source: SendableRecordBatchStream =
+            Box::pin(RecordBatchStreamAdapter::new(Arc::clone(&schema), source));
+
+        task.write_streaming_data_update(
+            None,
+            StreamingDataUpdate::new(source, UpdateType::Append),
+            None,
+        )
+        .await
+        .expect("append refresh should write");
+
+        let published = tokio::time::timeout(Duration::from_secs(5), earlier.recv_sequenced())
+            .await
+            .expect("the earlier subscriber gets the append")
+            .expect("an update");
+        let (mut later, later_snapshot_sequence, later_snapshot_rows) =
+            tokio::time::timeout(Duration::from_secs(5), take_later)
+                .await
+                .expect("the later subscriber subscribes once the commit is published")
+                .expect("the later subscriber reports");
+        assert_eq!(later_snapshot_rows, 2, "its snapshot holds the commit");
+        assert_eq!(later_snapshot_sequence, published.sequence);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), later.recv())
+                .await
+                .is_err(),
+            "the later subscriber is not sent the rows again"
+        );
+    }
+
+    /// An acceleration with a primary key resolves conflicts as it writes, so
+    /// the rows a refresh read may not be the rows it committed. They are not
+    /// forwarded.
+    #[tokio::test]
+    async fn appends_to_a_keyed_acceleration_are_not_forwarded() {
+        use datafusion::common::{Constraint, Constraints};
+
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let table = TableReference::bare("events");
+        let broadcaster = runtime_acceleration::dataupdate::DataUpdateBroadcaster::new();
+        let mut subscriber = broadcaster.subscribe(&table).await;
         let accelerator = Arc::new(
             MemTable::try_new(Arc::clone(&schema), vec![vec![]])
-                .expect("accelerator mem table should be created"),
+                .expect("accelerator mem table should be created")
+                .try_with_constraints(Constraints::new_unverified(vec![Constraint::PrimaryKey(
+                    vec![0],
+                )]))
+                .await
+                .expect("primary key should apply"),
         ) as Arc<dyn TableProvider>;
         let federated_table = Arc::new(
             MemTable::try_new(Arc::clone(&schema), vec![vec![]])
                 .expect("federated mem table should be created"),
         ) as Arc<dyn TableProvider>;
-        let federated = Arc::new(FederatedTable::new_unchecked(federated_table));
-
         let task = RefreshTaskBuilder::new(
             runtime_status::RuntimeStatus::new(),
-            TableReference::bare("retention_failure_after_insert"),
-            federated,
+            table.clone(),
+            Arc::new(FederatedTable::new_unchecked(federated_table)),
             None,
-            Arc::clone(&accelerator),
+            accelerator,
             Handle::current(),
             Arc::new(Mutex::new(())),
         )
+        .with_data_update_publisher(Some(DataUpdatePublisher::new(
+            broadcaster.clone(),
+            table.clone(),
+        )))
         .build();
 
-        let update_batch = RecordBatch::try_new(
-            Arc::clone(&schema),
-            vec![Arc::new(Int32Array::from(vec![1]))],
+        task.write_streaming_data_update(
+            None,
+            id_update(&schema, vec![1, 2], UpdateType::Append),
+            None,
         )
-        .expect("update batch should be created");
-        let update_stream: SendableRecordBatchStream = Box::pin(
-            MemoryStream::try_new(vec![update_batch], Arc::clone(&schema), None)
-                .expect("update stream should be created"),
-        );
-        let update = StreamingDataUpdate::new(update_stream, UpdateType::Append);
+        .await
+        .expect("append refresh should write");
 
-        let result = task
-            .write_streaming_data_update(
-                None,
-                update,
-                None,
-                Some(col("missing_retention_column").eq(datafusion::prelude::lit(1_i32))),
-            )
-            .await;
-
-        let Err(RetryError::Permanent(super::super::Error::FailedToApplyRetentionSql {
-            dataset_name,
-            ..
-        })) = result
-        else {
-            panic!("retention failure after insert should return a permanent retention error");
-        };
-        assert_eq!(dataset_name, "retention_failure_after_insert");
         assert!(
-            task.last_updated_at
-                .load(std::sync::atomic::Ordering::Relaxed)
-                > 0,
-            "append watermark should advance after the insert commits"
+            tokio::time::timeout(Duration::from_millis(200), subscriber.recv())
+                .await
+                .is_err(),
+            "nothing was forwarded and the subscription stays open"
+        );
+    }
+
+    /// A full refresh is not forwarded as an append, and a failed write
+    /// forwards nothing.
+    #[tokio::test]
+    async fn only_committed_appends_reach_append_stream_subscribers() {
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let table = TableReference::bare("events");
+        let broadcaster = runtime_acceleration::dataupdate::DataUpdateBroadcaster::new();
+        let mut subscriber = broadcaster.subscribe(&table).await;
+        let task = publishing_task(&schema, &table, &broadcaster);
+
+        task.write_streaming_data_update(
+            None,
+            id_update(&schema, vec![1], UpdateType::Overwrite),
+            None,
+        )
+        .await
+        .expect("full refresh should write");
+
+        let failing = futures::stream::iter(vec![Err(DataFusionError::Execution(
+            "source failed".to_string(),
+        ))]);
+        let failing: SendableRecordBatchStream =
+            Box::pin(RecordBatchStreamAdapter::new(Arc::clone(&schema), failing));
+        assert!(
+            task.write_streaming_data_update(
+                None,
+                StreamingDataUpdate::new(failing, UpdateType::Append),
+                None,
+            )
+            .await
+            .is_err(),
+            "a failing source fails the append"
         );
 
-        let ctx = SessionContext::new();
-        let plan = accelerator
-            .scan(&ctx.state(), None, &[], None)
-            .await
-            .expect("accelerator scan should succeed");
-        let batches = collect(plan, ctx.task_ctx())
-            .await
-            .expect("accelerator rows should be collected");
-        let row_count = batches.iter().map(RecordBatch::num_rows).sum::<usize>();
-        assert_eq!(row_count, 1, "insert should remain committed");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), subscriber.recv())
+                .await
+                .is_err(),
+            "nothing was forwarded"
+        );
     }
 
     /// The ids an acceleration holds after `refresh`, when it held ids 7 to 12 (ts 107 to 112)

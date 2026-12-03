@@ -130,6 +130,104 @@ async fn a_failed_send_is_retried_with_the_same_attempt() {
     assert_eq!(head_commit(&store).await, before + 1);
 }
 
+/// A read during a commit whose head write is held answers the state before
+/// the commit without waiting for it. When the write lands but its outcome
+/// cannot be confirmed, reads answer that state or the stopped log's error,
+/// never the unconfirmed change, until the log is reopened from storage; then
+/// they answer the reopened state, which holds the change that landed.
+#[tokio::test]
+async fn reads_never_see_a_commit_before_it_returns() {
+    let faults = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
+    let store: Arc<dyn ObjectStore> = Arc::clone(&faults) as Arc<dyn ObjectStore>;
+    let catalog = Arc::new(
+        ObjectNativeCatalog::create_with_config(
+            Arc::clone(&store),
+            Path::from("catalog"),
+            cayenne::metastore::object_native::NativeCatalogConfig {
+                publish_attempts: 2,
+                retry_delay: std::time::Duration::from_millis(10),
+                ..cayenne::metastore::object_native::NativeCatalogConfig::default()
+            },
+        )
+        .await
+        .expect("create the catalog"),
+    );
+    catalog
+        .set_sidecar_value("position", Some(b"1".to_vec()))
+        .await
+        .expect("first commit");
+
+    faults.arm(Op::Cas, is_head, Fault::Hold);
+    let commit = tokio::spawn({
+        let catalog = Arc::clone(&catalog);
+        async move {
+            catalog
+                .set_sidecar_value("position", Some(b"2".to_vec()))
+                .await
+        }
+    });
+    let held = faults.wait_held(None).await;
+    let during = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        catalog.sidecar_value("position"),
+    )
+    .await
+    .expect("a read does not wait for the held head write")
+    .expect("read during the commit");
+    assert_eq!(during, Some(b"1".to_vec()));
+
+    // The write lands, its response is lost, and every head read fails: the
+    // commit's outcome stays unknown and the log stops.
+    faults.fail_while(Op::Get, is_head);
+    faults
+        .deliver(held)
+        .await
+        .expect("the held head write lands");
+    faults.drop_response(held).expect("lose its response");
+    let outcome = commit.await.expect("the commit task");
+    assert!(
+        outcome
+            .as_ref()
+            .is_err_and(|error| error.to_string().contains(
+                "The outcome of this change to the Cayenne object-native metastore is unknown"
+            )),
+        "the commit's outcome is unknown: {outcome:?}"
+    );
+    for _ in 0..20 {
+        match catalog.sidecar_value("position").await {
+            Ok(value) => assert_eq!(
+                value,
+                Some(b"1".to_vec()),
+                "a read saw the unconfirmed change"
+            ),
+            Err(error) => assert!(
+                error
+                    .to_string()
+                    .contains("is reading its state back after a change whose outcome is unknown"),
+                "a stopped log's read fails with its own error: {error}"
+            ),
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+
+    faults.clear_rules();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let reopened = loop {
+        if let Ok(value) = catalog.sidecar_value("position").await
+            && value == Some(b"2".to_vec())
+        {
+            break value;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the log was not reopened with the landed change; last read: {:?}",
+            catalog.sidecar_value("position").await
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    };
+    assert_eq!(reopened, Some(b"2".to_vec()));
+}
+
 /// Another writer took the log over: the old catalog's commit is fenced, it
 /// refuses further work, and its change is not in the log.
 #[tokio::test]
@@ -154,7 +252,7 @@ async fn a_fenced_catalog_stops_and_its_change_is_absent() {
         .expect_err("a fenced catalog refuses later work");
     assert_eq!(
         refused.to_string(),
-        "Invalid operation: The Cayenne object-native metastore stopped writing, because another Spice instance now writes its state; this instance keeps answering queries from the state saved so far. Restart this instance to make it the writer again."
+        "Invalid operation: The Cayenne object-native metastore is written by another Spice instance; this instance serves its queries from the saved state and accepts no change."
     );
 
     assert_eq!(head_commit(&store).await, before);
@@ -172,11 +270,26 @@ async fn a_fenced_catalog_stops_and_its_change_is_absent() {
     );
 }
 
+/// The catalog actions of one record of a head's window.
+fn record_actions(encoded: &[u8]) -> Vec<cayenne_metastore_actions::Action> {
+    use prost::Message;
+    let record = object_store_occ::headlog::Record::decode(encoded).expect("log record");
+    object_store_occ::headlog::Group::decode(record.payload)
+        .expect("group")
+        .payloads
+        .into_iter()
+        .flat_map(|payload| {
+            cayenne_metastore_actions::Record::decode(payload)
+                .expect("catalog record")
+                .actions
+        })
+        .collect()
+}
+
 /// The source positions each record committed to `dataset`'s log holds, oldest
 /// first, from the head's window (these tests commit too few records to seal a
 /// batch).
 async fn committed_positions(store: &Arc<dyn ObjectStore>, dataset: &str) -> Vec<Vec<String>> {
-    use prost::Message;
     let log = cayenne::metastore::object_native::dataset_log_at(
         Arc::clone(store),
         &Path::from("catalog"),
@@ -194,17 +307,8 @@ async fn committed_positions(store: &Arc<dyn ObjectStore>, dataset: &str) -> Vec
         .window
         .iter()
         .map(|entry| {
-            let record = object_store_occ::headlog::Record::decode(entry.encoded.as_slice())
-                .expect("log record");
-            object_store_occ::headlog::Group::decode(record.payload)
-                .expect("group")
-                .payloads
+            record_actions(&entry.encoded)
                 .into_iter()
-                .flat_map(|payload| {
-                    cayenne_metastore_actions::Record::decode(payload)
-                        .expect("catalog record")
-                        .actions
-                })
                 .filter_map(|action| match action.kind {
                     Some(cayenne_metastore_actions::Kind::AdvanceSourcePosition(position)) => {
                         Some(position.source)
@@ -845,7 +949,7 @@ mod data_path {
             .expect_err("the fenced instance's write is not saved");
         assert!(
             fenced.to_string().contains(
-                "Dataset 'orders' (cayenne) stopped writing, because another Spice instance now writes its state; this instance keeps answering queries from the state saved so far. Restart this instance to make it the writer again."
+                "Dataset 'orders' (cayenne) is now written by another instance. This instance keeps serving queries, and takes over again if that instance stops. The change was not saved"
             ),
             "unexpected error: {fenced}"
         );
@@ -860,6 +964,13 @@ mod data_path {
             .await
             .expect("the new writer writes");
         assert_eq!(count(&successor.ctx, "orders").await.expect("count"), 1500);
+        assert_eq!(
+            count(&placed.ctx, "orders")
+                .await
+                .expect("the fenced instance reads"),
+            1500,
+            "the fenced instance follows the new writer's commits"
+        );
     }
 
     /// Arms the dataset's head so the next commit lands with its response lost
@@ -1111,6 +1222,8 @@ mod data_path {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
         let swept = swept.expect("the orphan sweep runs once the outcome is resolved");
+        // What it retired, the retirement sweep deletes.
+        placed.table.reclaim_retired_snapshots_now().await;
         let table_id = placed.table.table_id().to_string();
         let data_prefix = placed
             .data_url
@@ -1140,8 +1253,8 @@ mod data_path {
             .collect();
         assert_eq!(
             stored, named,
-            "nth={nth} landed={landed}: after the orphan sweep the stored data files are the named ones (it deleted {:?})",
-            swept.deleted
+            "nth={nth} landed={landed}: after the orphan sweep the stored data files are the named ones (it retired {:?})",
+            swept.retired
         );
         assert_eq!(
             keyed_totals(&placed.ctx, "events").await,
@@ -1187,31 +1300,40 @@ mod data_path {
         nth: usize,
         landed: bool,
     ) -> Arc<std::sync::atomic::AtomicBool> {
+        let seen = std::sync::atomic::AtomicUsize::new(0);
+        lose_a_commit(faults, head, landed, move |_| {
+            seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1 == nth
+        })
+    }
+
+    /// Arms the first commit on `head` that `select` picks (asked of each one
+    /// in turn) to land with its response lost (`landed`) or to fail before it
+    /// lands, with every read of the head failing meanwhile; returns whether it
+    /// fired.
+    fn lose_a_commit(
+        faults: &FaultStore,
+        head: &Path,
+        landed: bool,
+        select: impl Fn(&object_store::PutPayload) -> bool + Send + Sync + 'static,
+    ) -> Arc<std::sync::atomic::AtomicBool> {
         let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let cas_head = head.clone();
         let get_head = head.clone();
         let fired_flag = Arc::clone(&fired);
-        let fault = if landed {
-            Fault::DropResponse
-        } else {
-            Fault::Fail
-        };
-        faults.arm(
+        faults.arm_put(
             Op::Cas,
-            move |path: &Path| {
-                if path != &cas_head {
-                    return false;
-                }
-                let n = seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-                if n == nth {
+            move |path: &Path, payload: &object_store::PutPayload| {
+                let matches = path == &cas_head && select(payload);
+                if matches {
                     fired_flag.store(true, std::sync::atomic::Ordering::SeqCst);
-                    true
-                } else {
-                    false
                 }
+                matches
             },
-            fault,
+            if landed {
+                Fault::DropResponse
+            } else {
+                Fault::Fail
+            },
         );
         let gate = Arc::clone(&fired);
         faults.fail_while(Op::Get, move |path: &Path| {
@@ -1311,94 +1433,229 @@ mod data_path {
     #[tokio::test]
     async fn a_keyed_upsert_whose_commit_landed_unconfirmed_serves_what_the_store_holds_after_a_background_reopen()
      {
-        let mut fired = 0;
-        for nth in 1..=4 {
-            fired += usize::from(keyed_upsert_after_a_background_reopen(nth, true).await);
-        }
+        // The upsert commits once: its scans of the table commit nothing.
         assert!(
-            fired >= 2,
-            "the upsert's commits lost their responses ({fired} fired)"
+            keyed_upsert_after_a_background_reopen(1, true).await,
+            "the upsert's commit lost its response"
         );
     }
 
     #[tokio::test]
     async fn a_keyed_upsert_whose_commit_did_not_land_serves_what_the_store_holds_after_a_background_reopen()
      {
-        let mut fired = 0;
-        for nth in 1..=4 {
-            fired += usize::from(keyed_upsert_after_a_background_reopen(nth, false).await);
-        }
+        // The upsert commits once: its scans of the table commit nothing.
         assert!(
-            fired >= 2,
-            "the upsert's commits failed unconfirmed ({fired} fired)"
+            keyed_upsert_after_a_background_reopen(1, false).await,
+            "the upsert's commit failed unconfirmed"
         );
     }
 
+    /// Runs a rewrite of `facts` (5000 rows in five files), of the whole table
+    /// (`whole`) or of its small files, with the fault `arm` sets on the
+    /// dataset's head, restores the store once the fault has fired and the
+    /// dataset reads its state back (or the rewrite returned without it), then
+    /// appends 2000 more rows in four acknowledged appends, which a compaction
+    /// rewrites when `compacts` and nothing rewrites otherwise. Every
+    /// row is there once, and a restart from the store serves the same rows.
+    /// Returns whether the fault fired.
+    async fn appends_after_a_rewrite_with_an_unknown_outcome(
+        inner: Arc<dyn ObjectStore>,
+        whole: bool,
+        arm: impl FnOnce(&FaultStore, &Path) -> Arc<std::sync::atomic::AtomicBool>,
+        compacts: bool,
+        what: &str,
+    ) -> bool {
+        let faults = Arc::new(FaultStore::new(inner));
+        let store: Arc<dyn ObjectStore> = Arc::clone(&faults) as Arc<dyn ObjectStore>;
+        let native = Arc::new(catalog(&store).await);
+        let shared: Arc<dyn MetadataCatalog> = Arc::clone(&native) as Arc<dyn MetadataCatalog>;
+        let placed =
+            place_with_config(&store, &shared, "facts", true, None, false, compactable()).await;
+        // Held, so the five files stay small and the rewrite below is the first.
+        let held = placed.table.hold_compaction().await;
+        for i in 0..5 {
+            insert(&placed.ctx, "facts", i * 1000 + 1, (i + 1) * 1000)
+                .await
+                .expect("append");
+        }
+        drop(held);
+        let armed = arm(&faults, &dataset_head(&native, "facts"));
+        // A small-file pass declines while the appends' maintenance is still in
+        // flight, so it is retried until it rewrites or the fault fires.
+        let rewrite = {
+            let table = Arc::clone(&placed.table);
+            let fired = Arc::clone(&armed);
+            tokio::spawn(async move {
+                let mut attempts = 0;
+                loop {
+                    let rewritten = if whole {
+                        table.force_full_compaction().await
+                    } else {
+                        table.compact_current_snapshot_small_files().await
+                    };
+                    attempts += 1;
+                    if !matches!(rewritten, Ok(false))
+                        || fired.load(std::sync::atomic::Ordering::SeqCst)
+                        || attempts == 50
+                    {
+                        return rewritten;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+            })
+        };
+        eventually("the fault fires or the rewrite returns", || async {
+            armed.load(std::sync::atomic::Ordering::SeqCst) || rewrite.is_finished()
+        })
+        .await;
+        // The rewrite may wait for the dataset to read its state back, which it
+        // can do once the store answers again.
+        if armed.load(std::sync::atomic::Ordering::SeqCst) {
+            eventually("the dataset reads its state back", || async {
+                reading_back(native.as_ref(), "facts").await || rewrite.is_finished()
+            })
+            .await;
+        }
+        faults.clear_rules();
+        let _ = rewrite.await.expect("join the rewrite");
+        let held = if compacts {
+            None
+        } else {
+            Some(placed.table.hold_compaction().await)
+        };
+        let current = || async {
+            shared
+                .get_table("facts")
+                .await
+                .expect("the dataset reads")
+                .current_snapshot_id
+        };
+        eventually("the dataset accepts appends again", || async {
+            insert(&placed.ctx, "facts", 5001, 5500).await.is_ok()
+        })
+        .await;
+        let before_appends = current().await;
+        for first in [5501, 6001, 6501] {
+            insert(&placed.ctx, "facts", first, first + 499)
+                .await
+                .expect("an acknowledged append");
+        }
+        let expected = vec![7000, 7000, sum_v(1, 7000, 0)];
+        assert_eq!(
+            keyed_totals(&placed.ctx, "facts").await,
+            expected,
+            "{what}: after the resume"
+        );
+        if let Some(held) = held {
+            // Closed to maintenance before the hold is released, so nothing
+            // rewrites the appends before the restart.
+            let mut quiesce = std::pin::pin!(placed.table.quiesce());
+            let _ = futures::poll!(quiesce.as_mut());
+            drop(held);
+            quiesce.await;
+        } else {
+            placed
+                .table
+                .drain_in_flight_maintenance()
+                .await
+                .expect("drain");
+            placed.table.quiesce().await;
+        }
+        assert_eq!(
+            keyed_totals(&placed.ctx, "facts").await,
+            expected,
+            "{what}: after maintenance"
+        );
+        let compacted = current().await != before_appends;
+        let data_url = placed.data_url.clone();
+        drop((placed, shared, native));
+        let reopened: Arc<dyn MetadataCatalog> = Arc::new(catalog(&store).await);
+        let placed = place(&store, &reopened, "facts", false, Some(data_url)).await;
+        assert_eq!(
+            keyed_totals(&placed.ctx, "facts").await,
+            expected,
+            "{what}: after a restart"
+        );
+        assert_eq!(
+            compacted, compacts,
+            "{what}: a compaction rewrote the appends"
+        );
+        armed.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// A whole-table rewrite one of whose commits has an unknown outcome (the
-    /// `nth` of the pass, landed or not): after the background reopen, appends land in
-    /// the snapshot the state points at, every row is there once, and a restart
-    /// from the store serves the same rows.
+    /// `nth` of the pass, landed or not) keeps every row.
     #[tokio::test]
     async fn appends_after_a_compaction_with_an_unknown_outcome_keep_every_row() {
         let mut fired = 0;
         for landed in [true, false] {
             for nth in 1..=3 {
-                let faults = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
-                let store: Arc<dyn ObjectStore> = Arc::clone(&faults) as Arc<dyn ObjectStore>;
-                let native = Arc::new(catalog(&store).await);
-                let shared: Arc<dyn MetadataCatalog> =
-                    Arc::clone(&native) as Arc<dyn MetadataCatalog>;
-                let placed =
-                    place_with_config(&store, &shared, "facts", true, None, false, compactable())
-                        .await;
-                for i in 0..5 {
-                    insert(&placed.ctx, "facts", i * 1000 + 1, (i + 1) * 1000)
-                        .await
-                        .expect("append");
-                }
-                placed
-                    .table
-                    .drain_in_flight_maintenance()
-                    .await
-                    .expect("drain");
-                let armed =
-                    lose_the_nth_commit(&faults, &dataset_head(&native, "facts"), nth, landed);
-                // A whole-table rewrite: its commits are the ones that lose.
-                let _ = placed.table.sort_and_rewrite_data(64 * 1024 * 1024).await;
-                fired += usize::from(armed.load(std::sync::atomic::Ordering::SeqCst));
-                faults.clear_rules();
-                eventually("the dataset accepts appends again", || async {
-                    insert(&placed.ctx, "facts", 5001, 6000).await.is_ok()
-                })
-                .await;
-                insert(&placed.ctx, "facts", 6001, 7000)
-                    .await
-                    .expect("another append");
-                placed
-                    .table
-                    .drain_in_flight_maintenance()
-                    .await
-                    .expect("drain");
-                let expected = vec![7000, 7000, sum_v(1, 7000, 0)];
-                assert_eq!(
-                    keyed_totals(&placed.ctx, "facts").await,
-                    expected,
-                    "nth={nth} landed={landed}: after the resume"
-                );
-                let data_url = placed.data_url.clone();
-                drop((placed, shared, native));
-                let reopened: Arc<dyn MetadataCatalog> = Arc::new(catalog(&store).await);
-                let placed = place(&store, &reopened, "facts", false, Some(data_url)).await;
-                assert_eq!(
-                    keyed_totals(&placed.ctx, "facts").await,
-                    expected,
-                    "nth={nth} landed={landed}: after a restart"
+                fired += usize::from(
+                    appends_after_a_rewrite_with_an_unknown_outcome(
+                        Arc::new(InMemory::new()),
+                        true,
+                        |faults, head| lose_the_nth_commit(faults, head, nth, landed),
+                        true,
+                        &format!("nth={nth} landed={landed}"),
+                    )
+                    .await,
                 );
             }
         }
         assert!(
             fired >= 2,
             "the compaction's commits lost their outcome ({fired} fired)"
+        );
+    }
+
+    /// Whether a head write's newest record sets a table's current snapshot,
+    /// as a rewrite's own commit does.
+    fn sets_the_current_snapshot(payload: &object_store::PutPayload) -> bool {
+        use prost::Message;
+        let head = object_store_occ::headlog::Head::decode(payload.as_ref().concat().as_slice())
+            .expect("a head");
+        head.window.last().is_some_and(|newest| {
+            record_actions(&newest.encoded).iter().any(|action| {
+                matches!(
+                    action.kind,
+                    Some(cayenne_metastore_actions::Kind::SetCurrentSnapshot(_))
+                )
+            })
+        })
+    }
+
+    /// A rewrite, of the whole table or of its small files, whose own commit,
+    /// the one that makes its output current, has an unknown outcome (landed or
+    /// not) keeps every row, with and without a compaction of the appends that
+    /// follow it, in memory and in a local directory.
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn appends_after_a_rewrite_whose_own_commit_has_an_unknown_outcome_keep_every_row(
+        #[values(false, true)] local: bool,
+        #[values(true, false)] whole: bool,
+        #[values(true, false)] landed: bool,
+        #[values(true, false)] compacts: bool,
+    ) {
+        let directory = tempfile::tempdir().expect("a directory");
+        let inner: Arc<dyn ObjectStore> = if local {
+            Arc::new(
+                object_store_occ::LocalConditionalPut::new_durable(directory.path())
+                    .expect("a local store"),
+            )
+        } else {
+            Arc::new(InMemory::new())
+        };
+        let what = format!("local={local} whole={whole} landed={landed} compacts={compacts}");
+        assert!(
+            appends_after_a_rewrite_with_an_unknown_outcome(
+                inner,
+                whole,
+                |faults, head| lose_a_commit(faults, head, landed, sets_the_current_snapshot),
+                compacts,
+                &what,
+            )
+            .await,
+            "{what}: the rewrite's commit lost its outcome"
         );
     }
 
@@ -1507,7 +1764,7 @@ async fn retired_files_are_answered_from_committed_state_only() {
     cayenne::catalog::with_deferred_commits(async {
         assert!(
             catalog
-                .swap_protected_snapshots(&orders, std::slice::from_ref(&first), &merged, 6)
+                .swap_protected_snapshots(&orders, std::slice::from_ref(&first), &merged, 6, None)
                 .await
                 .expect("merge"),
             "the merge replaces the protected snapshot"
@@ -1590,4 +1847,117 @@ async fn retired_files_are_answered_from_committed_state_only() {
         Some(vec![]),
         "the forget is committed"
     );
+}
+
+/// The commit number of the head of `dataset`'s log.
+async fn dataset_head_commit(store: &Arc<dyn ObjectStore>, dataset: &str) -> u64 {
+    let log = cayenne::metastore::object_native::dataset_log_at(
+        Arc::clone(store),
+        &Path::from("catalog"),
+        dataset,
+    )
+    .await
+    .expect("read the registry")
+    .expect("the dataset has a log");
+    head_commit_at(store, log).await
+}
+
+async fn head_commit_at(store: &Arc<dyn ObjectStore>, log: Path) -> u64 {
+    let (reader, _) = Reader::open(Arc::clone(store), log)
+        .await
+        .expect("open the head log");
+    reader.state().head.commit
+}
+
+/// A statistics update uploads its blobs before taking the log's state, so
+/// another change to the same table commits while the statistics blob's upload
+/// is held, and the update then commits a record that names the uploaded blob.
+#[tokio::test]
+async fn a_commit_does_not_wait_for_a_statistics_blob_upload() {
+    use cayenne::MetadataCatalog;
+    use cayenne::metadata::TableStatistics;
+    let (faults, store, catalog) = setup().await;
+    let catalog = Arc::new(catalog);
+    let orders = create(&catalog, "orders").await;
+    let before = dataset_head_commit(&store, "orders").await;
+
+    let statistics_blob = b"statistics whose upload is held".to_vec();
+    let ndv_sketches = b"ndv sketches uploaded alongside".to_vec();
+    // Hold both blob uploads, so a commit waiting on either one shows. A rule
+    // holds one request, so each blob gets its own.
+    for blob in [&statistics_blob, &ndv_sketches] {
+        let digest = blake3::hash(blob).to_hex().to_string();
+        faults.arm(
+            Op::Put,
+            move |path| {
+                path.as_ref().contains("/objects/blobs/")
+                    && path.as_ref().ends_with(digest.as_str())
+            },
+            Fault::Hold,
+        );
+    }
+    let update = tokio::spawn({
+        let catalog = Arc::clone(&catalog);
+        let stats = TableStatistics {
+            table_id: orders.clone(),
+            statistics_blob: statistics_blob.clone(),
+            num_rows: 7,
+            num_rows_exact: true,
+            ndv_sketches: Some(ndv_sketches.clone()),
+        };
+        async move { catalog.upsert_table_statistics(&stats).await }
+    });
+    // `wait_held(after)` returns the lowest held id above `after`, so pass the last one.
+    let mut held = Vec::new();
+    for _ in 0..2 {
+        held.push(
+            tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                faults.wait_held(held.last().copied()),
+            )
+            .await
+            .expect("both blob uploads start together, before the commit slot"),
+        );
+    }
+
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        catalog.clear_table_statistics(&orders),
+    )
+    .await
+    .expect("a commit does not wait for another writer's statistics blob upload")
+    .expect("clear the statistics");
+    assert_eq!(dataset_head_commit(&store, "orders").await, before + 1);
+    let mut still_held = faults.held_ids();
+    still_held.sort_unstable();
+    assert_eq!(still_held, held, "both uploads are still held");
+    assert!(
+        catalog
+            .get_table_statistics(&orders)
+            .await
+            .expect("read the statistics")
+            .is_none(),
+        "the cleared record is committed"
+    );
+
+    for id in held {
+        faults.deliver(id).await.expect("the held blob lands");
+        faults.respond(id).expect("release its response");
+    }
+    update
+        .await
+        .expect("the update task")
+        .expect("the statistics update commits");
+
+    assert_eq!(dataset_head_commit(&store, "orders").await, before + 2);
+    let stored = catalog
+        .get_table_statistics(&orders)
+        .await
+        .expect("read the statistics")
+        .expect("the update's record");
+    assert_eq!(stored.table_id, orders);
+    assert_eq!(stored.statistics_blob, statistics_blob);
+    assert_eq!(stored.ndv_sketches, Some(ndv_sketches));
+    assert_eq!(stored.num_rows, 7);
+    assert!(stored.num_rows_exact);
 }

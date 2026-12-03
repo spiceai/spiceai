@@ -361,10 +361,8 @@ async fn recover_orphaned_jobs(
         live
     };
 
-    let jobs = match job_executor
-        .list_all_jobs(Some(crate::jobs::JobStatus::Running))
-        .await
-    {
+    // One listing serves both the takeover of running jobs below and of queued ones after it.
+    let jobs = match job_executor.list_all_jobs(None).await {
         Ok(jobs) => jobs,
         Err(err) => {
             tracing::warn!("Failed to list jobs during recovery sweep: {err}");
@@ -372,7 +370,10 @@ async fn recover_orphaned_jobs(
         }
     };
 
-    for job in jobs {
+    for job in jobs
+        .iter()
+        .filter(|job| job.status == crate::jobs::JobStatus::Running)
+    {
         let driven = job
             .scheduler_node
             .as_ref()
@@ -383,9 +384,11 @@ async fn recover_orphaned_jobs(
                 scheduler_node = ?job.scheduler_node,
                 "Recovering job orphaned by a lost scheduler"
             );
-            job_executor.resume(&job).await;
+            job_executor.resume(job).await;
         }
     }
+
+    job_executor.recover_queued(&jobs, &live).await;
 }
 
 impl SchedulerRegistryRunner {
@@ -3128,7 +3131,10 @@ mod tests {
                 .expect("list alive")
                 .contains("test:50051")
         );
-        assert!(peer_reaper.tick().await.expect("tick").evicted.is_empty());
+        assert_eq!(
+            peer_reaper.tick().await.expect("tick").evicted,
+            [] as [String; 0]
+        );
 
         // Its next beat writes the file again.
         tokio::time::advance(Duration::from_secs(10)).await;
@@ -3147,7 +3153,10 @@ mod tests {
                 .expect("list alive")
                 .contains("test:50051")
         );
-        assert!(peer_reaper.tick().await.expect("tick").evicted.is_empty());
+        assert_eq!(
+            peer_reaper.tick().await.expect("tick").evicted,
+            [] as [String; 0]
+        );
         assert_eq!(
             snap.schedulers
                 .get("test:50051")

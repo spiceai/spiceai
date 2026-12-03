@@ -47,8 +47,8 @@ mod mcp {
     /// The `sql` tool's error for an INSERT by a read-only API key.
     const READ_ONLY_SQL_REJECTION: &str = "Query execution failed: External error: Failed to execute query: Error during planning: Insert Into operations are not allowed in read-only SQL context.";
 
-    /// The `store_memory` tool's error for a read-only API key.
-    const READ_ONLY_STORE_MEMORY_REJECTION: &str = "Failed to store memories: the API key on this request does not allow write access. Retry with a read-write API key (a `runtime.auth.api-key.keys` entry ending in `:rw`). See https://spiceai.org/docs/api/auth";
+    /// The refusal of the read-write `store_memory` tool for a read-only API key.
+    const READ_ONLY_STORE_MEMORY_REJECTION: &str = "Failed to call tool 'store_memory': the tool can change data or act outside Spice, and the credentials on this request do not allow write access. Retry with a read-write API key (a `runtime.auth.api-key.keys` entry ending in `:rw`). See https://spiceai.org/docs/api/auth";
 
     /// Test that spiced can run a stdio MCP server, and exposes its tool under the server's name.
     ///
@@ -749,11 +749,12 @@ params:
         Ok(())
     }
 
-    /// A legacy (`2025-03-26`) session keeps one rmcp worker across requests, so
-    /// the API key that opened it must not carry over: every `tools/call` on the
-    /// session runs as the key on that request.
+    /// A legacy (`2025-03-26`) session answers only the API key that opened it:
+    /// another key's `tools/call` on the session gets the 404 an unknown session
+    /// gets, so its write never runs, and the session keeps working for its
+    /// opener. A read-only key's own session refuses its writes.
     #[tokio::test]
-    async fn test_mcp_legacy_session_enforces_each_request_api_key() -> Result<(), anyhow::Error> {
+    async fn test_mcp_legacy_session_answers_only_its_opener() -> Result<(), anyhow::Error> {
         let (http_server_url, rt) = start_spiced_with_memory_dataset().await?;
         let client = reqwest::Client::new();
         let session_id = initialize_legacy_session(&client, &http_server_url, TEST_API_KEY).await?;
@@ -773,31 +774,38 @@ params:
             serde_json::json!({ "columns": ["count"], "rows": [[1]] })
         );
 
-        let denied = call_tool_legacy(
-            &client,
-            &http_server_url,
-            TEST_READ_ONLY_API_KEY,
-            &session_id,
-            3,
-            "sql",
-            serde_json::json!({ "query": insert_memory_sql("sql insert by read-only key") }),
-        )
-        .await?;
-        assert_read_only_rejection(&denied, READ_ONLY_SQL_REJECTION);
+        for (id, tool, arguments) in [
+            (
+                3,
+                "sql",
+                serde_json::json!({ "query": insert_memory_sql("sql insert by read-only key") }),
+            ),
+            (
+                4,
+                "store_memory",
+                serde_json::json!({ "thoughts": ["store_memory by read-only key"] }),
+            ),
+        ] {
+            let refused = send_tool_legacy(
+                &client,
+                &http_server_url,
+                TEST_READ_ONLY_API_KEY,
+                &session_id,
+                id,
+                tool,
+                arguments,
+            )
+            .await?;
+            assert_eq!(
+                (refused.status(), refused.text().await?),
+                (
+                    reqwest::StatusCode::NOT_FOUND,
+                    "Not Found: Session not found".to_string()
+                ),
+                "another API key's {tool} call on the session"
+            );
+        }
 
-        let denied = call_tool_legacy(
-            &client,
-            &http_server_url,
-            TEST_READ_ONLY_API_KEY,
-            &session_id,
-            4,
-            "store_memory",
-            serde_json::json!({ "thoughts": ["store_memory by read-only key"] }),
-        )
-        .await?;
-        assert_read_only_rejection(&denied, READ_ONLY_STORE_MEMORY_REJECTION);
-
-        // The read-only calls must not leave the session read-only either.
         let stored = call_tool_legacy(
             &client,
             &http_server_url,
@@ -810,13 +818,38 @@ params:
         .await?;
         assert_eq!(tool_result_text(&stored)?, "null");
 
+        let read_only_session =
+            initialize_legacy_session(&client, &http_server_url, TEST_READ_ONLY_API_KEY).await?;
+        let denied = call_tool_legacy(
+            &client,
+            &http_server_url,
+            TEST_READ_ONLY_API_KEY,
+            &read_only_session,
+            6,
+            "sql",
+            serde_json::json!({ "query": insert_memory_sql("sql insert by read-only key") }),
+        )
+        .await?;
+        assert_read_only_rejection(&denied, READ_ONLY_SQL_REJECTION);
+        let denied = call_tool_legacy(
+            &client,
+            &http_server_url,
+            TEST_READ_ONLY_API_KEY,
+            &read_only_session,
+            7,
+            "store_memory",
+            serde_json::json!({ "thoughts": ["store_memory by read-only key"] }),
+        )
+        .await?;
+        assert_read_only_rejection(&denied, READ_ONLY_STORE_MEMORY_REJECTION);
+
         assert_eq!(
             memory_values(&rt).await?,
             vec![
                 "sql insert by read-write key".to_string(),
                 "store_memory by read-write key".to_string(),
             ],
-            "only the read-write key's writes may land on a shared session"
+            "only the read-write key's writes may land"
         );
 
         Ok(())
@@ -1041,7 +1074,7 @@ params:
             .read_app()
             .await
             .ok_or_else(|| anyhow::anyhow!("App not loaded"))?;
-        let endpoint_auth = EndpointAuth::new(rt.secrets(), &app_arc).await;
+        let endpoint_auth = EndpointAuth::new(rt.secrets(), &app_arc).await?;
 
         let rt_ref_copy = Arc::clone(&rt);
         tokio::spawn(async move {
@@ -1153,6 +1186,35 @@ params:
         Ok(session_id)
     }
 
+    /// Sends a legacy `tools/call` on `session_id` as `api_key`.
+    async fn send_tool_legacy(
+        client: &reqwest::Client,
+        http_server_url: &str,
+        api_key: &str,
+        session_id: &str,
+        id: u64,
+        tool: &str,
+        arguments: Value,
+    ) -> anyhow::Result<reqwest::Response> {
+        let body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": { "name": tool, "arguments": arguments },
+        });
+        post_mcp_as(
+            client,
+            http_server_url,
+            api_key,
+            &[
+                ("MCP-Protocol-Version", LEGACY_PROTOCOL_VERSION),
+                ("mcp-session-id", session_id),
+            ],
+            &body,
+        )
+        .await
+    }
+
     /// Sends a legacy `tools/call` on `session_id` as `api_key` and returns its
     /// JSON-RPC response.
     async fn call_tool_legacy(
@@ -1164,21 +1226,14 @@ params:
         tool: &str,
         arguments: Value,
     ) -> anyhow::Result<Value> {
-        let body = serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": "tools/call",
-            "params": { "name": tool, "arguments": arguments },
-        });
-        let resp = post_mcp_as(
+        let resp = send_tool_legacy(
             client,
             http_server_url,
             api_key,
-            &[
-                ("MCP-Protocol-Version", LEGACY_PROTOCOL_VERSION),
-                ("mcp-session-id", session_id),
-            ],
-            &body,
+            session_id,
+            id,
+            tool,
+            arguments,
         )
         .await?;
         jsonrpc_response(resp).await
@@ -1313,7 +1368,7 @@ params:
             .read_app()
             .await
             .ok_or_else(|| anyhow::anyhow!("App not loaded"))?;
-        let endpoint_auth = EndpointAuth::new(rt.secrets(), &app_arc).await;
+        let endpoint_auth = EndpointAuth::new(rt.secrets(), &app_arc).await?;
 
         let rt_ref_copy = Arc::clone(&rt);
         tokio::spawn(async move {

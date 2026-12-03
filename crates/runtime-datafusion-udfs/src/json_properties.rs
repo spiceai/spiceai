@@ -98,8 +98,8 @@ use arrow::compute::kernels::cast::cast;
 use arrow_schema::{DataType, Field, Fields, Schema, SchemaRef};
 use async_trait::async_trait;
 use datafusion::arrow::record_batch::RecordBatch;
-use datafusion::catalog::{Session, TableFunctionImpl, TableProvider};
-use datafusion::common::Result as DataFusionResult;
+use datafusion::catalog::{Session, TableFunctionArgs, TableFunctionImpl, TableProvider};
+use datafusion::common::{DFSchema, Result as DataFusionResult};
 use datafusion::datasource::TableType;
 use datafusion::error::DataFusionError;
 use datafusion::logical_expr::simplify::{ExprSimplifyResult, SimplifyContext};
@@ -107,6 +107,7 @@ use datafusion::logical_expr::{
     ColumnarValue, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility,
 };
 use datafusion::physical_plan::ExecutionPlan;
+use datafusion::physical_plan::table_function::TableFunctionBinding;
 use datafusion::prelude::Expr;
 use datafusion::scalar::ScalarValue;
 use datafusion_datasource::memory::MemorySourceConfig;
@@ -115,6 +116,8 @@ use opentelemetry::KeyValue;
 use opentelemetry::global;
 use opentelemetry::metrics::{Counter, Meter};
 use serde_json::Value;
+
+use crate::lateral::{NullRows, bind_per_row};
 
 pub const FLATTEN_JSON_PROPERTIES_UDTF_NAME: &str = "flatten_json_properties";
 runtime_udfs_api::register_spice_function!(
@@ -908,6 +911,23 @@ impl Debug for FlattenJsonPropertiesTableFunc {
 }
 
 impl TableFunctionImpl for FlattenJsonPropertiesTableFunc {
+    /// Flattens the JSON Schema of each row of a `LATERAL` input, as in
+    /// `FROM docs d CROSS JOIN LATERAL flatten_json_properties(d.body)`. A NULL document gives
+    /// no rows.
+    fn bind_with_input(
+        &self,
+        args: TableFunctionArgs,
+        input: &DFSchema,
+    ) -> DataFusionResult<Option<TableFunctionBinding>> {
+        bind_per_row(
+            FLATTEN_JSON_PROPERTIES_UDTF_NAME,
+            Arc::new(self.clone()),
+            &args,
+            input,
+            NullRows::Call,
+        )
+    }
+
     fn call(&self, exprs: &[Expr]) -> DataFusionResult<Arc<dyn TableProvider>> {
         let parsed = parse_udtf_args(exprs)?;
         let rows = parsed
@@ -1906,9 +1926,9 @@ mod tests {
 
     #[test]
     fn malformed_input_yields_zero_rows() {
-        assert!(flatten("not json").is_empty());
-        assert!(flatten("{broken").is_empty());
-        assert!(flatten("").is_empty());
+        assert_eq!(flatten("not json"), [] as [PropertyRow; 0]);
+        assert_eq!(flatten("{broken"), [] as [PropertyRow; 0]);
+        assert_eq!(flatten(""), [] as [PropertyRow; 0]);
     }
 
     #[test]
@@ -1919,7 +1939,7 @@ mod tests {
         };
         let big = r#"{"properties": {"a": {"type": "string"}, "b": {"type": "integer"}}}"#;
         assert!(big.len() > 32);
-        assert!(flatten_with_options(big, &opts).is_empty());
+        assert_eq!(flatten_with_options(big, &opts), [] as [PropertyRow; 0]);
     }
 
     #[test]
@@ -1981,7 +2001,7 @@ mod tests {
         };
         assert!(json.len() <= opts.max_bytes);
         let rows = flatten_with_options(&json, &opts);
-        assert!(!rows.is_empty());
+        assert_ne!(rows, [] as [PropertyRow; 0]);
         assert!(
             rows.len() < 64,
             "{} rows of 512 empty enum values each",
@@ -2009,9 +2029,9 @@ mod tests {
 
     #[test]
     fn documents_without_properties_yield_zero_rows() {
-        assert!(flatten(r#"{"foo": "bar"}"#).is_empty());
-        assert!(flatten(r#"{"properties": {}}"#).is_empty());
-        assert!(flatten(r"[1, 2, 3]").is_empty());
+        assert_eq!(flatten(r#"{"foo": "bar"}"#), [] as [PropertyRow; 0]);
+        assert_eq!(flatten(r#"{"properties": {}}"#), [] as [PropertyRow; 0]);
+        assert_eq!(flatten(r"[1, 2, 3]"), [] as [PropertyRow; 0]);
     }
 
     #[tokio::test]
@@ -2389,7 +2409,7 @@ mod tests {
             ..FlattenOptions::default()
         };
         let rows = flatten_with_options(&doc, &opts);
-        assert!(!rows.is_empty());
+        assert_ne!(rows, [] as [PropertyRow; 0]);
         for row in &rows {
             assert!(row.path.matches("[*]").count() <= 5, "path {}", row.path);
         }

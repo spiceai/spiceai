@@ -1132,6 +1132,13 @@ pub struct VortexConfig {
     /// — `#[serde(skip)]`, never persisted and never compared.
     #[serde(skip)]
     pub settings_change: SettingsChangeAction,
+    /// The settings that define the dataset's stored rows, as the Spicepod declares
+    /// them. In a shared state location, the copy records the definition it was built
+    /// from, and a table opens only a copy built from the same one. `None` for a
+    /// table no Spicepod defines (DDL, tests): nothing is recorded or compared.
+    /// Runtime-only — `#[serde(skip)]`, never persisted in this configuration.
+    #[serde(skip)]
+    pub definition: Option<std::sync::Arc<crate::definition::DatasetDefinition>>,
     /// Goal-driven adaptive-tuning setpoints (each `None` = unset → the legacy
     /// signal-driven controller for that metric). When any is set, the closed loop
     /// drives that high-level SLO toward target with small incremental steps,
@@ -1618,6 +1625,7 @@ impl Default for VortexConfig {
             scan_from_manifest: false,
             schema_evolution: SchemaEvolutionMode::default(),
             settings_change: SettingsChangeAction::default(),
+            definition: None,
             goal_replication_lag_secs: None,
             goal_freshness_secs: None,
             goal_query_latency_ms: None,
@@ -1821,7 +1829,7 @@ mod tests {
             write_concurrency: Some(8),
             ..VortexConfig::default()
         };
-        assert!(ok.config_warnings(8).is_empty());
+        assert_eq!(ok.config_warnings(8), [] as [String; 0]);
     }
 
     #[test]
@@ -2071,6 +2079,25 @@ pub struct SnapshotFile {
     /// when `integrity_checksums` is enabled. See
     /// [`crate::provider::file_digest`].
     pub digest: Option<String>,
+    /// The file's footer statistics as its writer recorded them; `None` for a
+    /// file written without them, or in the SQLite metastore, which keeps none.
+    /// With them, `row_count` is their `rows`.
+    pub recorded_statistics: Option<RecordedFileStatistics>,
+}
+
+/// A data file's footer statistics as the writer that wrote it computed them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordedFileStatistics {
+    /// The footer's row count.
+    pub rows: i64,
+    /// Serialized as [`SnapshotFileStatistics::statistics_blob`] is, with no
+    /// deletion applied.
+    pub blob: bytes::Bytes,
+    /// [`crate::stats::schema_identity`] of the table schema `blob` is laid out
+    /// as. A scan of any other schema reads the file's footer instead: bounds
+    /// decode by the scan's column types, and a decimal's unscaled bounds would
+    /// decode at another scale.
+    pub schema: u64,
 }
 
 /// One row of the cold-tier object-store manifest (`cayenne_cold_tier_file`).

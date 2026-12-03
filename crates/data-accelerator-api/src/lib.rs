@@ -118,10 +118,6 @@ pub struct CayenneRuntimeConfig {
 /// it — including each engine's own constructor — is total.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AcceleratorRuntimeConfig {
-    Arrow,
-    PartitionedArrow,
-    Sqlite,
-    PostgreSQL,
     Cayenne(CayenneRuntimeConfig),
 }
 
@@ -130,10 +126,6 @@ impl AcceleratorRuntimeConfig {
     #[must_use]
     pub fn engine(&self) -> Engine {
         match self {
-            Self::Arrow => Engine::Arrow,
-            Self::PartitionedArrow => Engine::PartitionedArrow,
-            Self::Sqlite => Engine::Sqlite,
-            Self::PostgreSQL => Engine::PostgreSQL,
             Self::Cayenne(_) => Engine::Cayenne,
         }
     }
@@ -146,10 +138,6 @@ impl AcceleratorRuntimeConfig {
     #[must_use]
     pub fn default_for(engine: Engine) -> Self {
         match engine {
-            Engine::Arrow => Self::Arrow,
-            Engine::PartitionedArrow => Self::PartitionedArrow,
-            Engine::Sqlite => Self::Sqlite,
-            Engine::PostgreSQL => Self::PostgreSQL,
             Engine::Cayenne => Self::Cayenne(CayenneRuntimeConfig::default()),
         }
     }
@@ -211,8 +199,7 @@ pub static DATA_ACCELERATOR_REGISTRATIONS: [AcceleratorRegistration] = [..];
 /// `acceleration.engine`, sorted and de-duplicated.
 ///
 /// Reads the registration slice rather than a hand-maintained list, so a build that
-/// omits an engine crate cannot advertise it. `Engine::Arrow` and
-/// `Engine::PartitionedArrow` both spell "arrow", which is why this de-duplicates.
+/// omits an engine crate cannot advertise it.
 #[must_use]
 pub fn registered_engine_names() -> Vec<String> {
     let mut names: Vec<String> = DATA_ACCELERATOR_REGISTRATIONS
@@ -224,7 +211,7 @@ pub fn registered_engine_names() -> Vec<String> {
     names
 }
 
-/// [`registered_engine_names`] as a user-facing list — `"arrow, duckdb, and sqlite"`.
+/// [`registered_engine_names`] as a user-facing list — `"cayenne"`.
 ///
 /// Separate from the message that embeds it so the wording can be asserted directly;
 /// the link order of the registration slice is not stable, hence the sort above.
@@ -299,17 +286,12 @@ macro_rules! register_data_accelerator {
         fn $fn_name(
             config: &$crate::AcceleratorRuntimeConfig,
         ) -> $crate::Result<::std::sync::Arc<dyn $crate::DataAccelerator>> {
-            // The only fallible step: once the engine's own settings are in hand, building
-            // it is total, and that `&`-reference is what gets passed on.
+            // Matched without a catch-all arm: a second `AcceleratorRuntimeConfig` variant
+            // makes this fail to compile until the mismatch is handled.
             match config {
                 $crate::AcceleratorRuntimeConfig::$variant(engine_config) => Ok(
                     ::std::sync::Arc::new(<$accelerator>::from_runtime_config(engine_config)),
                 ),
-                mismatched => $crate::MismatchedEngineConfigSnafu {
-                    expected: $engine,
-                    actual: mismatched.engine(),
-                }
-                .fail(),
             }
         }
 
@@ -351,7 +333,7 @@ pub enum Error {
     InvalidConfiguration { msg: String },
 
     #[snafu(display(
-        "Unknown acceleration engine '{engine}'. Valid engines are: arrow, sqlite, postgres/postgresql, cayenne/vortex. Docs: https://spiceai.org/docs/components/data-accelerators"
+        "Unknown acceleration engine '{engine}'. Valid engines are: cayenne/vortex. Docs: https://spiceai.org/docs/components/data-accelerators"
     ))]
     UnknownEngine { engine: Arc<str> },
 
@@ -374,12 +356,6 @@ pub enum Error {
     RebuildRequired {
         source: Box<dyn std::error::Error + Send + Sync>,
     },
-
-    // Worded as the cause clause it appears as: the messages that embed it supply the
-    // impact and where to report it. Reaching this means a caller paired an engine's
-    // registration with another engine's settings, which every path here chooses by engine.
-    #[snafu(display("the {expected} engine was given {actual} configuration"))]
-    MismatchedEngineConfig { expected: Engine, actual: Engine },
 }
 
 #[derive(Debug, Snafu)]
@@ -433,24 +409,6 @@ impl AcceleratorEngineRegistry {
     ) -> Result<Arc<dyn TableProvider>> {
         let engine = acceleration_settings.engine;
 
-        // Normalize Dictionary-encoded types to their value types only for
-        // accelerator engines that do not natively support Arrow Dictionary
-        // encoding (SQLite).  Other engines (Arrow, Cayenne,
-        // PostgreSQL) handle Dictionary types natively and benefit from the
-        // compact encoding.
-        let needs_dictionary_normalization = matches!(engine.to_unpartitioned(), Engine::Sqlite);
-        let schema = if needs_dictionary_normalization
-            && arrow_tools::schema::has_dictionary_types(&schema)
-        {
-            let normalized = arrow_tools::type_rewrite::normalize_dictionary_types(&schema);
-            tracing::debug!(
-                "Normalized Arrow Dictionary types in schema for {engine} acceleration"
-            );
-            Arc::new(normalized)
-        } else {
-            schema
-        };
-
         let accelerator = self
             .get_accelerator_engine(acceleration_settings.engine)
             .await
@@ -485,14 +443,11 @@ impl AcceleratorEngineRegistry {
         // For example, Table {schema: "schema", table: "table_name"} is converted to Table {table: "schema.table_name"}.
         let accelerated_table_name = TableReference::bare(table_name.to_string());
 
-        let mut external_table_builder = AcceleratorExternalTableBuilder::new(
-            accelerated_table_name,
-            Arc::clone(&schema),
-            engine,
-        )
-        .mode(acceleration_settings.mode)
-        .options(params)
-        .indexes(acceleration_settings.indexes.clone());
+        let mut external_table_builder =
+            AcceleratorExternalTableBuilder::new(accelerated_table_name, Arc::clone(&schema))
+                .mode(acceleration_settings.mode)
+                .options(params)
+                .indexes(acceleration_settings.indexes.clone());
         let suppress_auto_on_conflict = cayenne_pk_conflict_detection_none(acceleration_settings);
         // Cayenne keeps the last version of each key whatever `on_conflict` says: a
         // primary key alone makes its table upsert on that key. The setting still
@@ -594,6 +549,17 @@ impl AcceleratorEngineRegistry {
 
         Ok(table_provider)
     }
+}
+
+/// Which instance writes an acceleration shared with other instances; see
+/// [`DataAccelerator::writer_role`].
+#[derive(Clone, Debug)]
+pub struct WriterRole {
+    /// `true` while this instance writes the acceleration.
+    pub writes: tokio::sync::watch::Receiver<bool>,
+    /// The instance that writes it, by its instance ID (`SPICE_INSTANCE_ID`):
+    /// this instance's own while it writes. `None` while it is not known.
+    pub writer: tokio::sync::watch::Receiver<Option<Arc<str>>>,
 }
 
 /// A `DataAccelerator` knows how to read, write and create new tables.
@@ -769,6 +735,18 @@ pub trait DataAccelerator: Send + Sync {
         None
     }
 
+    /// Whether the stored table's data lives in a location other instances may serve.
+    /// Recreating such a table must not remove another instance's copy. This asks
+    /// about the stored table, rather than the placement of a newly created table.
+    /// Decorators must forward this method.
+    ///
+    /// # Errors
+    /// Returns an error if the stored table's placement cannot be determined.
+    async fn stored_data_is_shared(
+        &self,
+        source: &dyn AccelerationSource,
+    ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>>;
+
     /// Drops an existing table from the acceleration engine.
     ///
     /// Used by `file_update` mode to remove a table whose schema is incompatible with
@@ -922,6 +900,42 @@ pub trait DataAccelerator: Send + Sync {
     ) -> Option<Arc<dyn runtime_acceleration::snapshot::engine::SnapshotEngine>> {
         None
     }
+
+    /// Whether this instance writes `source`'s acceleration, for an engine
+    /// whose accelerations several instances share through one location:
+    /// `true` while it does, changing when another instance takes it over or
+    /// this one does. An instance that does not write an acceleration serves
+    /// its queries but runs no refresh and consumes no change stream.
+    ///
+    /// `None` when this instance always writes the acceleration (it is the
+    /// only one that can). No default, so every engine states which it is.
+    async fn writer_role(&self, source: &dyn AccelerationSource) -> Option<WriterRole>;
+
+    /// The identity of the location through which `source`'s acceleration is
+    /// shared with other instances, when it is: the same for every instance on
+    /// that location however it reaches it, and different for any other
+    /// location. A change source's consumer (a `PostgreSQL` replication slot) is
+    /// named for it, so the instances sharing the acceleration share exactly
+    /// one consumer, which only the writer consumes. `None` when this instance
+    /// alone writes the acceleration. Decided by where the engine places the
+    /// acceleration, not by whether it is open yet. No default, so every engine
+    /// states which it is.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the location's identity cannot be read.
+    async fn shared_location_id(
+        &self,
+        source: &dyn AccelerationSource,
+    ) -> Result<Option<String>, Box<dyn std::error::Error + Send + Sync>>;
+
+    /// Hand every acceleration this instance writes for other instances
+    /// sharing its location back to them, each at a commit boundary, so they
+    /// take over at once rather than once a lease lapses; this instance writes
+    /// none of them afterwards. Called first on a graceful shutdown. A no-op
+    /// for an engine whose accelerations no other instance writes. No default,
+    /// so every engine states which it is.
+    async fn release_writer_leases(&self);
 }
 
 /// Factory that re-runs the `create_accelerator_table` registry flow to
@@ -969,7 +983,6 @@ pub struct SchemaEvolutionUnsupported {
 pub struct AcceleratorExternalTableBuilder {
     table_name: TableReference,
     schema: SchemaRef,
-    engine: Engine,
     mode: Mode,
     options: Option<Parameters>,
     indexes: HashMap<ColumnReference, IndexType>,
@@ -980,11 +993,10 @@ pub struct AcceleratorExternalTableBuilder {
 
 impl AcceleratorExternalTableBuilder {
     #[must_use]
-    pub fn new(table_name: TableReference, schema: SchemaRef, engine: Engine) -> Self {
+    pub fn new(table_name: TableReference, schema: SchemaRef) -> Self {
         Self {
             table_name,
             schema,
-            engine,
             mode: Mode::Memory,
             options: None,
             indexes: HashMap::new(),
@@ -1030,23 +1042,6 @@ impl AcceleratorExternalTableBuilder {
         self
     }
 
-    fn validate_arrow(&self) -> Result<(), Error> {
-        if matches!(self.mode, Mode::File | Mode::FileUpdate) {
-            InvalidConfigurationSnafu {
-                msg: "File mode not supported for Arrow engine".to_string(),
-            }
-            .fail()?;
-        }
-        Ok(())
-    }
-
-    fn validate(&self) -> Result<(), Error> {
-        match self.engine {
-            Engine::Arrow => self.validate_arrow(),
-            _ => Ok(()),
-        }
-    }
-
     /// Builds the `CREATE EXTERNAL TABLE` command from the accumulated builder state.
     ///
     /// # Errors
@@ -1054,8 +1049,6 @@ impl AcceleratorExternalTableBuilder {
     /// Returns an error if the accumulated acceleration settings are invalid for the
     /// selected engine.
     pub fn build(self) -> Result<CreateExternalTable> {
-        self.validate()?;
-
         let mut options: HashMap<String, String> = self
             .options
             .map(|x| x.to_secret_map())
@@ -1373,8 +1366,8 @@ mod tests {
         ]))
     }
 
-    fn builder(engine: Engine) -> AcceleratorExternalTableBuilder {
-        AcceleratorExternalTableBuilder::new(TableReference::bare("orders"), schema(), engine)
+    fn builder() -> AcceleratorExternalTableBuilder {
+        AcceleratorExternalTableBuilder::new(TableReference::bare("orders"), schema())
     }
 
     fn pk(columns: Vec<usize>) -> Constraints {
@@ -1394,7 +1387,7 @@ mod tests {
                 .with_remove_duplicates(true)
                 .with_last_write_wins(true),
         ] {
-            let table = builder(Engine::Sqlite)
+            let table = builder()
                 .upsert_options(options.clone())
                 .build()
                 .expect("build succeeds");
@@ -1415,7 +1408,7 @@ mod tests {
     /// on the same "no deduplication" answer.
     #[test]
     fn no_upsert_options_means_no_keys_written_and_none_read_back() {
-        let table = builder(Engine::Sqlite).build().expect("build succeeds");
+        let table = builder().build().expect("build succeeds");
 
         assert!(!table.options.contains_key("upsert_remove_duplicates"));
         assert!(!table.options.contains_key("upsert_last_write_wins"));
@@ -1429,7 +1422,7 @@ mod tests {
     /// upserts on. Dropping them turns every upsert into a blind append.
     #[test]
     fn constraints_reach_the_created_table() {
-        let table = builder(Engine::Sqlite)
+        let table = builder()
             .constraints(pk(vec![0, 1]))
             .build()
             .expect("build succeeds");
@@ -1439,13 +1432,13 @@ mod tests {
 
     #[test]
     fn a_table_built_without_constraints_has_none_rather_than_a_stale_key() {
-        let table = builder(Engine::Sqlite).build().expect("build succeeds");
+        let table = builder().build().expect("build succeeds");
         assert!(table.constraints.is_empty());
     }
 
     #[test]
     fn the_on_conflict_behavior_reaches_the_created_table() {
-        let table = builder(Engine::Sqlite)
+        let table = builder()
             .on_conflict(OnConflict::Upsert(
                 datafusion_table_providers::util::column_reference::ColumnReference::try_from("id")
                     .expect("column reference"),
@@ -1461,30 +1454,9 @@ mod tests {
 
     #[test]
     fn the_write_mode_reaches_the_created_table() {
-        let table = builder(Engine::Sqlite)
-            .mode(Mode::File)
-            .build()
-            .expect("build succeeds");
+        let table = builder().mode(Mode::File).build().expect("build succeeds");
 
         assert_eq!(table.options.get("mode"), Some(&Mode::File.to_string()));
-    }
-
-    /// The Arrow engine is in-memory only. Accepting file mode would produce a
-    /// table that silently loses every row on restart.
-    #[test]
-    fn the_arrow_engine_rejects_file_mode() {
-        builder(Engine::Arrow)
-            .mode(Mode::File)
-            .build()
-            .expect_err("file mode must be rejected for the Arrow engine");
-        builder(Engine::Arrow)
-            .mode(Mode::FileUpdate)
-            .build()
-            .expect_err("file-update mode must be rejected for the Arrow engine");
-        builder(Engine::Arrow)
-            .mode(Mode::Memory)
-            .build()
-            .expect("memory mode is valid for the Arrow engine");
     }
 
     #[test]
@@ -1500,19 +1472,22 @@ mod tests {
     #[test]
     fn unique_constraints_are_not_reported_as_primary_keys() {
         let constraints = Constraints::new_unverified(vec![Constraint::Unique(vec![2])]);
-        assert!(get_primary_keys_from_constraints(&constraints, &schema()).is_empty());
+        assert_eq!(
+            get_primary_keys_from_constraints(&constraints, &schema()),
+            [] as [String; 0]
+        );
     }
 
     #[test]
     fn no_constraints_yields_no_primary_keys() {
-        assert!(get_primary_keys_from_constraints(&Constraints::default(), &schema()).is_empty());
+        assert_eq!(
+            get_primary_keys_from_constraints(&Constraints::default(), &schema()),
+            [] as [String; 0]
+        );
     }
 
-    /// Turning primary-key conflict detection off is a Cayenne-only escape
-    /// hatch. Reading it on another engine would disable a check that engine
-    /// still depends on.
     #[test]
-    fn pk_conflict_detection_none_is_recognised_only_for_cayenne() {
+    fn pk_conflict_detection_none_is_recognised() {
         for key in ["cayenne_pk_conflict_detection", "pk_conflict_detection"] {
             for value in ["none", "NONE", "None"] {
                 let mut acceleration = Acceleration {
@@ -1525,16 +1500,6 @@ mod tests {
                 assert!(
                     cayenne_pk_conflict_detection_none(&acceleration),
                     "{key}={value} must disable pk conflict detection"
-                );
-
-                let other_engine = Acceleration {
-                    engine: Engine::Sqlite,
-                    params: acceleration.params.clone(),
-                    ..Acceleration::default()
-                };
-                assert!(
-                    !cayenne_pk_conflict_detection_none(&other_engine),
-                    "{key}={value} must not apply to a non-Cayenne engine"
                 );
             }
         }
@@ -1637,19 +1602,12 @@ mod tests {
     /// fails to compile in `engine`.
     #[test]
     fn the_default_config_for_an_engine_is_that_engines_own_variant() {
-        for engine in [
-            Engine::Arrow,
-            Engine::PartitionedArrow,
-            Engine::Sqlite,
-            Engine::PostgreSQL,
-            Engine::Cayenne,
-        ] {
-            assert_eq!(
-                AcceleratorRuntimeConfig::default_for(engine).engine(),
-                engine,
-                "default_for({engine}) must produce the {engine} variant"
-            );
-        }
+        let engine = Engine::Cayenne;
+        assert_eq!(
+            AcceleratorRuntimeConfig::default_for(engine).engine(),
+            engine,
+            "default_for({engine}) must produce the {engine} variant"
+        );
     }
 }
 

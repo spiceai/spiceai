@@ -71,10 +71,23 @@ impl std::fmt::Display for ConnectorComponent {
     }
 }
 
+/// Dataset and catalog errors reach the status API, logs, and task history
+/// through `Display`. URL credentials and S3 error-body fields are stripped
+/// here even when construction-time value-based redaction did not run.
+fn redacted_source(source: impl std::fmt::Display) -> String {
+    redact::redact_message_credentials(&source.to_string())
+}
+
 #[derive(Debug, Snafu)]
 #[snafu(visibility(pub))]
 pub enum DataConnectorError {
-    #[snafu(display("Cannot connect to the {connector_component} ({dataconnector}). {source}"))]
+    /// The connector's error can quote the URL it failed to reach, an object store's
+    /// `Error performing GET http://user:password@host/...` among them, so URL credentials
+    /// are removed from it: the message is logged and kept as the component's status.
+    #[snafu(display(
+        "Cannot connect to the {connector_component} ({dataconnector}). {}",
+        redact::redact_message_credentials(&source.to_string())
+    ))]
     UnableToConnectInternal {
         dataconnector: String,
         connector_component: ConnectorComponent,
@@ -112,14 +125,20 @@ pub enum DataConnectorError {
         connector_component: ConnectorComponent,
     },
 
-    #[snafu(display("Failed to load the {connector_component} ({dataconnector}). {source}"))]
+    #[snafu(display(
+        "Failed to load the {connector_component} ({dataconnector}). {}",
+        redacted_source(source)
+    ))]
     UnableToGetReadProvider {
         dataconnector: String,
         connector_component: ConnectorComponent,
         source: Box<dyn std::error::Error + Send + Sync>,
     },
 
-    #[snafu(display("Failed to load the {connector_component} ({dataconnector}). {source}"))]
+    #[snafu(display(
+        "Failed to load the {connector_component} ({dataconnector}). {}",
+        redacted_source(source)
+    ))]
     UnableToGetReadWriteProvider {
         dataconnector: String,
         connector_component: ConnectorComponent,
@@ -127,7 +146,8 @@ pub enum DataConnectorError {
     },
 
     #[snafu(display(
-        "Failed to set up durable write-back delivery for the {connector_component} ({dataconnector}). {source}"
+        "Failed to set up durable write-back delivery for the {connector_component} ({dataconnector}). {}",
+        redacted_source(source)
     ))]
     UnableToGetWriteBackDeliverer {
         dataconnector: String,
@@ -135,7 +155,10 @@ pub enum DataConnectorError {
         source: Box<dyn std::error::Error + Send + Sync>,
     },
 
-    #[snafu(display("Failed to setup the {connector_component} ({dataconnector}). {source}"))]
+    #[snafu(display(
+        "Failed to setup the {connector_component} ({dataconnector}). {}",
+        redacted_source(source)
+    ))]
     UnableToGetCatalogProvider {
         dataconnector: String,
         connector_component: ConnectorComponent,
@@ -143,7 +166,8 @@ pub enum DataConnectorError {
     },
 
     #[snafu(display(
-        "The {connector_component} ({dataconnector}) has been rate limited. {source}"
+        "The {connector_component} ({dataconnector}) has been rate limited. {}",
+        redacted_source(source)
     ))]
     RateLimited {
         dataconnector: String,
@@ -151,8 +175,11 @@ pub enum DataConnectorError {
         source: Box<dyn std::error::Error + Send + Sync>,
     },
 
+    /// The `InvalidConfiguration*` messages often quote the source URL (`... is not a valid
+    /// URL`), which can hold credentials, so they are redacted like `UnableToConnectInternal`.
     #[snafu(display(
-        "Cannot setup the {connector_component} ({dataconnector}) with an invalid configuration. {message}"
+        "Cannot setup the {connector_component} ({dataconnector}) with an invalid configuration. {}",
+        redact::redact_message_credentials(message)
     ))]
     InvalidConfiguration {
         dataconnector: String,
@@ -162,7 +189,8 @@ pub enum DataConnectorError {
     },
 
     #[snafu(display(
-        "Cannot setup the {connector_component} ({dataconnector}) with an invalid configuration. {source}"
+        "Cannot setup the {connector_component} ({dataconnector}) with an invalid configuration. {}",
+        redact::redact_message_credentials(&source.to_string())
     ))]
     InvalidConfigurationSourceOnly {
         dataconnector: String,
@@ -171,7 +199,8 @@ pub enum DataConnectorError {
     },
 
     #[snafu(display(
-        "Cannot setup the {connector_component} ({dataconnector}) with an invalid configuration. {message}"
+        "Cannot setup the {connector_component} ({dataconnector}) with an invalid configuration. {}",
+        redact::redact_message_credentials(message)
     ))]
     InvalidConfigurationNoSource {
         dataconnector: String,
@@ -185,7 +214,8 @@ pub enum DataConnectorError {
     // runtime starts, so the dataset load must keep retrying until the files
     // appear rather than failing permanently. See `is_retriable`.
     #[snafu(display(
-        "No data files are yet available for the {connector_component} ({dataconnector}). {message} The runtime will keep retrying until the source data becomes available."
+        "No data files are yet available for the {connector_component} ({dataconnector}). {} The runtime will keep retrying until the source data becomes available.",
+        redact::redact_message_credentials(message)
     ))]
     ObjectStoreNoFilesAvailable {
         dataconnector: String,
@@ -230,7 +260,8 @@ pub enum DataConnectorError {
     },
 
     #[snafu(display(
-        "Failed to load the {connector_component} ({dataconnector}). An unknown Data Connector Error occurred: {source} Report a bug on GitHub: https://github.com/spiceai/spiceai/issues"
+        "Failed to load the {connector_component} ({dataconnector}). An unknown Data Connector Error occurred: {} Report a bug on GitHub: https://github.com/spiceai/spiceai/issues",
+        redacted_source(source)
     ))]
     InternalWithSource {
         dataconnector: String,
@@ -249,7 +280,8 @@ pub enum DataConnectorError {
     },
 
     #[snafu(display(
-        "Failed to load the {connector_component} ({dataconnector}). Failed to infer the table schema. Report a bug on GitHub (https://github.com/spiceai/spiceai/issues) and reference the error: {source}"
+        "Failed to load the {connector_component} ({dataconnector}). Failed to infer the table schema. Report a bug on GitHub (https://github.com/spiceai/spiceai/issues) and reference the error: {}",
+        redacted_source(source)
     ))]
     UnableToGetSchemaInternal {
         dataconnector: String,
@@ -308,7 +340,8 @@ pub enum DataConnectorError {
     },
 
     #[snafu(display(
-        "Insufficient permissions to access the {connector_component} ({dataconnector}). {source}"
+        "Insufficient permissions to access the {connector_component} ({dataconnector}). {}",
+        redacted_source(source)
     ))]
     InsufficientPermissions {
         dataconnector: String,
@@ -346,3 +379,96 @@ impl DataConnectorError {
 pub type Result<T, E = DataConnectorError> = std::result::Result<T, E>;
 pub type AnyErrorResult<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 pub type DataConnectorResult<T> = std::result::Result<T, DataConnectorError>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalid_configuration_messages_hide_url_credentials() {
+        let component = ConnectorComponent::from(&DatasetSpec::new(
+            "https://example.com/data.csv",
+            "d".into(),
+        ));
+        let message =
+            "https://alice:FAKEPASSWORD@example.com:bad/data.csv is not a valid URL.".to_string();
+        let errors = [
+            DataConnectorError::InvalidConfiguration {
+                dataconnector: "https".to_string(),
+                connector_component: component.clone(),
+                message: message.clone(),
+                source: message.clone().into(),
+            },
+            DataConnectorError::InvalidConfigurationSourceOnly {
+                dataconnector: "https".to_string(),
+                connector_component: component.clone(),
+                source: message.clone().into(),
+            },
+            DataConnectorError::InvalidConfigurationNoSource {
+                dataconnector: "https".to_string(),
+                connector_component: component,
+                message,
+            },
+        ];
+        for error in errors {
+            let shown = error.to_string();
+            assert!(!shown.contains("FAKEPASSWORD"), "{shown}");
+            assert!(
+                shown.ends_with(
+                    "with an invalid configuration. https://example.com:bad/data.csv is not a valid URL."
+                ),
+                "{shown}"
+            );
+        }
+    }
+
+    fn s3_connect_error(body: String) -> DataConnectorError {
+        DataConnectorError::UnableToConnectInternal {
+            dataconnector: "s3".to_string(),
+            connector_component: ConnectorComponent::from(&DatasetSpec::new(
+                "s3://spiceai-demo-datasets/tpch/nation/",
+                "nation".into(),
+            )),
+            source: body.into(),
+        }
+    }
+
+    #[test]
+    fn s3_error_body_hides_access_key_id_in_connect_error() {
+        const KEY: &str = "AKIAMINREPRO0000TEST";
+        let body = format!(
+            "Generic {{ store: S3 }}: Server returned non-2xx status code: 403 Forbidden: \
+             <Error><Code>InvalidAccessKeyId</Code>\
+             <Message>The AWS Access Key Id you provided does not exist in our records.</Message>\
+             <AWSAccessKeyId>{KEY}</AWSAccessKeyId></Error>"
+        );
+        let shown = s3_connect_error(body).to_string();
+        assert!(!shown.contains(KEY), "{shown}");
+        assert!(
+            shown.contains("<AWSAccessKeyId>***</AWSAccessKeyId>"),
+            "{shown}"
+        );
+        assert!(shown.contains("InvalidAccessKeyId"), "{shown}");
+    }
+
+    #[test]
+    fn s3_error_body_hides_signature_does_not_match_material() {
+        const KEY: &str = "AKIAMINREPRO0000TEST";
+        const SIGNATURE: &str = "7a9c3e1f0b2d4e6a8c0e1f3b5d7a9c1e2f4b6d8a";
+        let body = format!(
+            "Generic {{ store: S3 }}: Server returned non-2xx status code: 403 Forbidden: \
+             <Error><Code>SignatureDoesNotMatch</Code>\
+             <Message>The request signature we calculated does not match the signature you provided.</Message>\
+             <AWSAccessKeyId>{KEY}</AWSAccessKeyId>\
+             <SignatureProvided>{SIGNATURE}</SignatureProvided></Error>"
+        );
+        let shown = s3_connect_error(body).to_string();
+        assert!(!shown.contains(KEY), "{shown}");
+        assert!(!shown.contains(SIGNATURE), "{shown}");
+        assert!(
+            shown.contains("<SignatureProvided>***</SignatureProvided>"),
+            "{shown}"
+        );
+        assert!(shown.contains("SignatureDoesNotMatch"), "{shown}");
+    }
+}

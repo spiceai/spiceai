@@ -434,7 +434,7 @@ pub(crate) async fn load_app(args: &CommonArgs) -> anyhow::Result<App> {
     let mut dependencies = Vec::new();
     if let Some(dependencies_root) = &args.spicepod_dependencies {
         for dependency in &spicepod.dependencies {
-            dependencies.push(Spicepod::load(&dependencies_root.join(dependency)).await?);
+            dependencies.push(Spicepod::load(&dependencies_root.join(dependency.from())).await?);
         }
     }
     spicepod.dependencies = vec![];
@@ -444,6 +444,46 @@ pub(crate) async fn load_app(args: &CommonArgs) -> anyhow::Result<App> {
         app_builder = app_builder.with_spicepod_dependency(dependent_spicepod);
     }
     Ok(app_builder.build())
+}
+
+/// `text` with each `${ env:NAME }` replaced by `lookup(NAME)`. `spiced` reads
+/// `runtime.state.location` as written, so testoperator resolves these there: a
+/// CI spicepod scopes its state to the run with `${ env:GITHUB_RUN_ID }`. Any
+/// other reference, or an unset or empty variable, is an error, never left in place.
+fn resolve_env_references(
+    text: &str,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> anyhow::Result<String> {
+    let mut resolved = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find("${") {
+        resolved.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        let end = after
+            .find('}')
+            .ok_or_else(|| anyhow::anyhow!("unclosed `${{` in '{text}'"))?;
+        let reference = after[..end].trim();
+        let name = reference
+            .strip_prefix("env:")
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "only `${{ env:NAME }}` references are resolved here, not `${{{reference}}}`"
+                )
+            })?;
+        let value = lookup(name)
+            .ok_or_else(|| anyhow::anyhow!("environment variable `{name}` is not set"))?;
+        // An empty value would collapse the run's own prefix into one every run shares.
+        anyhow::ensure!(
+            !value.is_empty(),
+            "environment variable `{name}` is set but empty"
+        );
+        resolved.push_str(&value);
+        rest = &after[end + 1..];
+    }
+    resolved.push_str(rest);
+    Ok(resolved)
 }
 
 pub(crate) async fn get_app_and_start_request(
@@ -524,7 +564,17 @@ async fn start_request_from_app(args: &CommonArgs, app: App) -> anyhow::Result<S
     spicepod.version = Spicepod::load_exact(args.spicepod_path.clone())
         .await?
         .version;
-    let mut start_request = StartRequest::new(args.spiced_path_buf(), spicepod)?;
+    if let Some(state) = spicepod.runtime.state.as_mut() {
+        state.location = resolve_env_references(&state.location, |name| std::env::var(name).ok())
+            .map_err(|e| {
+            anyhow::anyhow!(
+                "Failed to resolve `runtime.state.location` of '{}': {e}",
+                spicepod.name
+            )
+        })?;
+    }
+    let mut start_request =
+        StartRequest::new(args.spiced_path_buf(), spicepod)?.with_ports(args.spiced_ports());
 
     if let Some(ref data_dir) = args.data_dir {
         start_request = start_request.with_data_dir(data_dir.clone());
@@ -798,6 +848,55 @@ mod tests {
     use super::*;
     use crate::args::dispatch::DispatchTestFile;
 
+    #[test]
+    fn resolves_env_references_and_refuses_anything_else() {
+        let lookup = |name: &str| match name {
+            "RUN" => Some("42".to_string()),
+            "ATTEMPT" => Some("1".to_string()),
+            "EMPTY" => Some(String::new()),
+            _ => None,
+        };
+        assert_eq!(
+            resolve_env_references("s3://b/state/${env:RUN}-${env:ATTEMPT}/", lookup)
+                .expect("resolves"),
+            "s3://b/state/42-1/"
+        );
+        assert_eq!(
+            resolve_env_references("s3://b/state/${env:RUN}/", lookup).expect("resolves"),
+            "s3://b/state/42/"
+        );
+        assert_eq!(
+            resolve_env_references("s3://b/${ env:RUN }/${env: RUN}", lookup).expect("resolves"),
+            "s3://b/42/42"
+        );
+        assert_eq!(
+            resolve_env_references("file:///tmp/state", lookup).expect("no references"),
+            "file:///tmp/state"
+        );
+        for (text, error) in [
+            (
+                "s3://b/${env:MISSING}/",
+                "environment variable `MISSING` is not set",
+            ),
+            (
+                "s3://b/${env:EMPTY}/",
+                "environment variable `EMPTY` is set but empty",
+            ),
+            (
+                "s3://b/${secrets:RUN}/",
+                "only `${ env:NAME }` references are resolved here, not `${secrets:RUN}`",
+            ),
+            (
+                "s3://b/${env:}/",
+                "only `${ env:NAME }` references are resolved here, not `${env:}`",
+            ),
+            ("s3://b/${env:RUN", "unclosed `${` in 's3://b/${env:RUN'"),
+        ] {
+            let err = resolve_env_references(text, lookup).expect_err(text);
+            assert_eq!(err.to_string(), error, "{text}");
+        }
+    }
+
     fn validation_args(query_set: &str) -> DatasetTestArgs {
         validation_args_at_scale(query_set, "100")
     }
@@ -1028,12 +1127,12 @@ mod tests {
     /// - `mssql`, `mssql[catalog]` and `odbc[athena]`: their TPC-H tables hold
     ///   different text columns than the parquet the TPC-H answer files were
     ///   computed from, so no answer file is their oracle.
-    /// - The TPC-H sources that hold `DuckDB` 1.x data — Databricks, Glue, Oracle,
-    ///   Spice Cloud, Snowflake, `DynamoDB` and `BigQuery`: `DuckDB` 1.x writes
+    /// - The TPC-H sources that hold `DuckDB` 1.x data — Glue, Spice Cloud,
+    ///   Snowflake and `BigQuery`: `DuckDB` 1.x writes
     ///   different free-text columns than `dbgen`, so Q2, Q10, Q13 and Q20 cannot
     ///   match the answer files.
     ///
-    /// - The three `ClickBench` arms whose acceleration holds only part of the
+    /// - The two `ClickBench` arms whose acceleration holds only part of the
     ///   source, because a runner cannot hold all of it: their `refresh_sql` keeps
     ///   a subset, while the `__test_reference.*` clone drops acceleration and
     ///   reads every row, so it answers a different question. A `LIMIT` subset
@@ -1042,16 +1141,9 @@ mod tests {
     /// Every other scale factor 1 TPC-H, TPC-DS and `ClickBench` dispatch must
     /// validate against an oracle.
     const BENCH_DISPATCHES_THAT_SKIP_RESULT_VALIDATION: &[&str] = &[
-        "clickbench/sf1/accelerated/s3[parquet]-arrow.yaml",
-        "clickbench/sf1/accelerated/s3[parquet]-arrow-partitioned.yaml",
+        "clickbench/sf1/accelerated/s3[parquet]-cayenne[file]-partitioned.yaml",
         "clickbench/sf1/accelerated/s3[parquet]-cayenne[memory].yaml",
-        "tpch/sf1/accelerated/databricks[delta_lake]-cayenne[file].yaml",
         "tpch/sf1/federated/adbc[bigquery].yaml",
-        "tpch/sf1/federated/databricks[catalog].yaml",
-        "tpch/sf1/federated/databricks[delta_lake].yaml",
-        "tpch/sf1/federated/databricks[spark_connect].yaml",
-        "tpch/sf1/federated/databricks[sql_warehouse].yaml",
-        "tpch/sf1/federated/dynamodb.yaml",
         "tpch/sf1/federated/glue[catalog].yaml",
         "tpch/sf1/federated/glue[csv].yaml",
         "tpch/sf1/federated/glue[parquet].yaml",
@@ -1059,8 +1151,6 @@ mod tests {
         "tpch/sf1/federated/mssql.yaml",
         "tpch/sf1/federated/mssql[catalog].yaml",
         "tpch/sf1/federated/odbc[athena].yaml",
-        "tpch/sf1/federated/oracle.yaml",
-        "tpch/sf1/federated/oracle[catalog].yaml",
         "tpch/sf1/federated/snowflake[catalog].yaml",
         "tpch/sf1/federated/spicecloud.yaml",
         "tpch/sf1/federated/spicecloud[catalog].yaml",

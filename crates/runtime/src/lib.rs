@@ -29,7 +29,7 @@ use ::tools::rename::with_name;
 use async_stream::stream;
 use datafusion_expr::Expr;
 use datafusion_proto::bytes::Serializeable;
-use init::scheduler::ScheduleRegistry;
+use init::scheduler::{DatasetScheduleWaiters, ScheduleRegistry};
 use spicepod::component::runtime::TelemetryConfig;
 use std::collections::HashSet;
 use std::fmt::Debug;
@@ -117,6 +117,7 @@ pub mod extension;
 pub use runtime_table::federated;
 pub mod flight;
 mod http;
+pub use http::host_policy::no_authentication_message as http_no_authentication_message;
 pub use http::v1::datasets::dataset_infos_with_status;
 
 pub mod http_types {
@@ -789,6 +790,7 @@ pub struct Runtime {
     token_provider_registry: Arc<TokenProviderRegistry>,
 
     schedulers: Arc<ScheduleRegistry>,
+    dataset_schedule_waiters: Arc<DatasetScheduleWaiters>,
 
     /// When the runtime is part of a distributed cluster, this holds the node-specific information. It is `None` for stand-alone runtimes.
     distributed: Option<DistributedNode>,
@@ -815,6 +817,9 @@ pub struct Runtime {
     embedding_loads: Arc<init::model::LoadTasks>,
     /// The reranker loads in progress.
     reranker_loads: Arc<init::model::LoadTasks>,
+    /// The catalog loads in progress, so a Spicepod change can stop the load of a
+    /// configuration it replaces or removes.
+    catalog_loads: Arc<init::model::LoadTasks>,
     /// Names of the SQL functions registered for `as_sql` tools.
     tool_udfs: Arc<parking_lot::Mutex<HashSet<String>>>,
     /// The installed app's `row_id` keys, read by `/v1/search` and `vector_search`.
@@ -1749,6 +1754,16 @@ impl Runtime {
         tls_config: Option<Arc<TlsConfig>>,
         endpoint_auth: EndpointAuth,
     ) -> Result<()> {
+        // A request with no principal may call read-write tools only when the runtime
+        // authenticates no caller, as it may then write through `/v1/sql`.
+        ::tools::set_runtime_authenticates_callers(
+            endpoint_auth.http_auth.is_some()
+                || !matches!(
+                    endpoint_auth.identity_source,
+                    runtime_auth::IdentitySource::Anonymous
+                ),
+        );
+
         // Executors: mark cluster status Initializing before any await so a
         // concurrent `load_components` cannot report ready from dataset-only
         // status while task slots are still closed (Fix B for #11758).
@@ -2223,6 +2238,17 @@ impl Runtime {
     pub async fn load_components(self: Arc<Self>) {
         self.secrets_preflight().await;
 
+        // Object-store URL tables borrow credentials only from the Spicepod's datasets.
+        self.df.set_url_table_datasets(Arc::new(
+            crate::datafusion::url_table_datasets::RuntimeUrlTableDatasets::new(Arc::downgrade(
+                &self,
+            )),
+        ));
+
+        if let Some(app) = self.read_app().await {
+            log_refused_components(&app, None);
+        }
+
         let hold_ready_for_warmup = self.df.results_cache_warmup_holds_ready();
         if hold_ready_for_warmup {
             tracing::info!(
@@ -2257,6 +2283,15 @@ impl Runtime {
         // Must be loaded before datasets
         self.load_embeddings().await;
         self.load_rerankers().await;
+
+        // A dataset whose writer changes (another instance took its shared
+        // acceleration over, or this one did) reloads.
+        if let Some(changes) = self.df.take_writer_role_changes() {
+            tokio::spawn(Self::reload_on_writer_changes(
+                Arc::downgrade(&self),
+                changes,
+            ));
+        }
 
         // Spawn each remaining component load in its own task to run in parallel
         let datasets = tokio::spawn({
@@ -2394,6 +2429,13 @@ impl Runtime {
 
         self.status.mark_shutdown();
 
+        let shutdown_timeout: Duration = self.read_app().await.and_then(|app| {
+            app.runtime.shutdown_timeout().unwrap_or_else(|err| {
+                tracing::warn!("Invalid shutdown timeout: {err}. Using default: {RUNTIME_DEFAULT_SHUTDOWN_TIMEOUT:?}");
+                Some(RUNTIME_DEFAULT_SHUTDOWN_TIMEOUT)
+            })
+        }).unwrap_or(RUNTIME_DEFAULT_SHUTDOWN_TIMEOUT);
+
         // Tell CDC sources to release their upstream resources NOW, before
         // the connection-drain phase below: a Postgres replication connection
         // holds a single-consumer slot, and releasing it at shutdown start
@@ -2401,13 +2443,6 @@ impl Runtime {
         // during a rolling deploy instead of retrying against "slot is
         // active".
         data_components::cdc::begin_shutdown();
-
-        let shutdown_timeout: Duration = self.read_app().await.and_then(|app| {
-            app.runtime.shutdown_timeout().unwrap_or_else(|err| {
-                tracing::warn!("Invalid shutdown timeout: {err}. Using default: {RUNTIME_DEFAULT_SHUTDOWN_TIMEOUT:?}");
-                Some(RUNTIME_DEFAULT_SHUTDOWN_TIMEOUT)
-            })
-        }).unwrap_or(RUNTIME_DEFAULT_SHUTDOWN_TIMEOUT);
         tracing::info!(
             "Shutdown initiated; waiting up to {shutdown_timeout:?} for connections to drain"
         );
@@ -2495,6 +2530,25 @@ impl Runtime {
                     "Timed out waiting for Cayenne compaction passes during shutdown"
                 );
             }
+        }
+
+        // Every acceleration has closed and its pending work (a write's deferred
+        // deletes, a compaction) has landed under this instance's writer
+        // leases, so writing of shared accelerations is handed to the other
+        // instances now, each at a commit boundary: they resume ingesting at
+        // their next renewal instead of after a lease lapses. Handing over
+        // earlier would leave that work refused by the write gate and lost
+        // when the process exits.
+        if let Some(allowed) = hand_over_within(
+            start_time,
+            shutdown_timeout,
+            self.accelerator_engine_registry.release_writer_leases(),
+        )
+        .await
+        {
+            tracing::warn!(
+                "Shutdown gave up handing writing of shared accelerations to other instances after {allowed:?}, what remained of its {shutdown_timeout:?} wait once its accelerations had closed; the other instances take those datasets over only once their writer leases lapse"
+            );
         }
 
         // `dataconnector`, `catalogconnector`, and `document_parse` hold only
@@ -2585,7 +2639,12 @@ impl Runtime {
             && let Some(Tooling::Catalog { tools: catalog, .. }) = tools.get(&catalog_name)
             && let Some(tool) = catalog.get(&name).await
         {
-            return Some(tool);
+            // Under the name it is listed as, as `list_all_tools` returns it, so the tool is
+            // named the same in its errors and `task_history` whichever path called it.
+            return Some(with_name(
+                &tool,
+                encode_tool_name(&catalog_name, &name).as_str(),
+            ));
         }
         // Fall back to a direct (non-catalog) lookup — covers top-level tools
         // whose names legitimately contain the `__` catalog separator.
@@ -2618,5 +2677,81 @@ impl From<runtime_acceleration::AccelerationParseError> for Error {
         Error::InvalidAccelerationConfiguration {
             source: Box::new(err),
         }
+    }
+}
+
+/// Log each component a Spicepod dependency declared but may not load because
+/// `spicepod.yaml` does not trust it to run programs on the host. Each is
+/// logged once: `previous` is the app already loaded, whose refusals were
+/// logged when it loaded.
+pub(crate) fn log_refused_components(app: &App, previous: Option<&App>) {
+    for refused in &app.refused_components {
+        if previous.is_some_and(|previous| previous.refused_components.contains(refused)) {
+            continue;
+        }
+        tracing::error!("{}", refused.message());
+    }
+}
+
+/// Hands writing of shared accelerations to other instances (`hand_over`),
+/// giving it only what remains of `shutdown_timeout` since `start`. Returns how
+/// long the hand-over was allowed if it did not finish in it.
+async fn hand_over_within(
+    start: Instant,
+    shutdown_timeout: Duration,
+    hand_over: impl Future<Output = ()>,
+) -> Option<Duration> {
+    let allowed = shutdown_timeout.saturating_sub(start.elapsed());
+    let gave_up = tokio::time::timeout(allowed, hand_over).await.is_err();
+    gave_up.then_some(allowed)
+}
+
+#[cfg(test)]
+mod shutdown_budget_tests {
+    use super::hand_over_within;
+    use std::time::Duration;
+    use tokio::time::Instant;
+
+    const TIMEOUT: Duration = Duration::from_secs(30);
+
+    /// Spends `drain_for` on the rest of shutdown, then runs a hand-over that
+    /// never finishes, and returns the hand-over's reported allowance and the
+    /// shutdown's total time.
+    async fn run(drain_for: Duration) -> (Option<Duration>, Duration) {
+        let start = Instant::now();
+        tokio::time::sleep(drain_for).await;
+        let allowed = hand_over_within(start, TIMEOUT, std::future::pending()).await;
+        (allowed, start.elapsed())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_hand_over_gets_what_the_drain_left() {
+        let (allowed, total) = run(Duration::from_secs(10)).await;
+        assert_eq!(allowed, Some(Duration::from_secs(20)));
+        assert_eq!(total, TIMEOUT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_drain_that_spends_the_budget_leaves_the_hand_over_none() {
+        let (allowed, total) = run(TIMEOUT).await;
+        assert_eq!(allowed, Some(Duration::ZERO));
+        assert_eq!(total, TIMEOUT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_drain_over_budget_leaves_the_hand_over_none() {
+        let (allowed, total) = run(TIMEOUT + Duration::from_secs(5)).await;
+        assert_eq!(allowed, Some(Duration::ZERO));
+        assert_eq!(total, TIMEOUT + Duration::from_secs(5));
+    }
+
+    /// A hand-over that finishes at once still runs when the drain spent the
+    /// whole budget, and reports no give-up.
+    #[tokio::test(start_paused = true)]
+    async fn a_ready_hand_over_finishes_after_a_spent_budget() {
+        let start = Instant::now();
+        tokio::time::sleep(TIMEOUT).await;
+        let allowed = hand_over_within(start, TIMEOUT, async {}).await;
+        assert_eq!(allowed, None);
     }
 }

@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 use crate::changes::Indexes;
-use crate::changes::index_change_envelope;
+use crate::changes::{index_change_envelope, unapplied};
 use crate::component::ComponentInitialization;
 use crate::component::dataset::DatasetSpec;
 use crate::dataconnector::ConnectorContext;
@@ -217,13 +217,17 @@ impl EmbeddingConnector {
             tracing::debug!("Error in underlying base stream: {e:?}");
             e
         })?;
+        let redelivered = envelope.redelivered_when_dropped();
 
         // Materializes a deferred batch here, on the embedding wrapper's task —
         // this wrapper sits between a (possibly multiplexed) source and the
         // accelerator, so it must build the deferred rows before augmenting them.
         // Offload the synchronous build so a large burst can't stall this worker.
-        let (change_committer, batch, is_dataset_ready, history_unavailable) =
-            envelope.into_parts_offloaded().await?;
+        let (change_committer, batch, is_dataset_ready, history_unavailable, snapshot_rows) =
+            envelope
+                .into_parts_offloaded()
+                .await
+                .map_err(|e| unapplied(redelivered, e.to_string()))?;
         let data_batch = batch.data_batch();
 
         let embeddings = compute_additional_embedding_columns(
@@ -234,7 +238,7 @@ impl EmbeddingConnector {
         .await
         .map_err(|e| {
             tracing::debug!("Error when getting embedding columns: {e:?}");
-            StreamError::Arrow(e.to_string())
+            unapplied(redelivered, e.to_string())
         })?;
 
         for (column_name, embeddings) in &embeddings {
@@ -246,10 +250,10 @@ impl EmbeddingConnector {
 
         let embedded_batch =
             construct_record_batch(&data_batch, &embedding_table.schema(), &embeddings)
-                .map_err(|e| StreamError::Arrow(e.to_string()))?;
+                .map_err(|e| unapplied(redelivered, e.to_string()))?;
 
         let new_change_batch = replace_change_batch_data(&embedded_batch, &batch)
-            .map_err(|e| StreamError::Arrow(e.to_string()))?;
+            .map_err(|e| unapplied(redelivered, e.to_string()))?;
 
         // `from_parts` rather than `new`, so every envelope flag survives this
         // wrapper — see the same forwarding in `crate::changes`.
@@ -258,6 +262,7 @@ impl EmbeddingConnector {
             new_change_batch,
             is_dataset_ready,
             history_unavailable,
+            snapshot_rows,
         ))
     }
 }
@@ -305,6 +310,13 @@ impl DataConnector for EmbeddingConnector {
         self.inner_connector.metadata_provider(dataset).await
     }
 
+    async fn object_store_scope(
+        &self,
+        dataset: &DatasetSpec,
+    ) -> DataConnectorResult<Option<data_connector_api::ObjectStoreScope>> {
+        self.inner_connector.object_store_scope(dataset).await
+    }
+
     async fn register_object_stores(
         &self,
         dataset: &DatasetSpec,
@@ -317,6 +329,10 @@ impl DataConnector for EmbeddingConnector {
 
     fn initialization(&self) -> ComponentInitialization {
         self.inner_connector.initialization()
+    }
+
+    fn user_token_client_id(&self) -> Option<&str> {
+        self.inner_connector.user_token_client_id()
     }
 
     fn metrics_provider(&self) -> Option<Arc<dyn MetricsProvider>> {

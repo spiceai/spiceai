@@ -60,7 +60,6 @@ use tonic::Request;
 use tonic::Response;
 use tonic::Status;
 use tonic::async_trait;
-use tonic::codec::CompressionEncoding;
 
 use crate::Runtime;
 use crate::opentelemetry_store::{
@@ -1628,7 +1627,7 @@ fn append_null_to_column(field: &Field, column: &mut DimensionColumn) {
 /// Builds the OpenTelemetry metrics ingest [`Service`] (the `MetricsService::export` handler).
 ///
 /// Exposed so the ingest handler can be driven directly (e.g. in tests) without standing up a
-/// gRPC transport; production wiring goes through [`create_metrics_service`].
+/// gRPC transport; production wiring goes through `create_metrics_service`.
 #[must_use]
 pub fn build_metrics_service(
     datafusion: Arc<dyn QueryEngine>,
@@ -1646,12 +1645,11 @@ pub fn build_metrics_service(
 ///
 /// This is used to add OpenTelemetry metrics ingestion to the Flight gRPC server.
 #[must_use]
-pub fn create_metrics_service(
+pub(crate) fn create_metrics_service(
     datafusion: Arc<dyn QueryEngine>,
     runtime: Option<Weak<Runtime>>,
-) -> MetricsServiceServer<Service> {
-    MetricsServiceServer::new(build_metrics_service(datafusion, runtime))
-        .accept_compressed(CompressionEncoding::Gzip)
+) -> crate::http::v1::otlp::GrpcService<Service> {
+    crate::http::v1::otlp::GrpcService::new(build_metrics_service(datafusion, runtime), None)
 }
 
 #[cfg(test)]
@@ -2063,9 +2061,15 @@ mod tests {
             vec!["tier".to_string()]
         );
         // No new columns -> empty (no evolution trigger).
-        assert!(detect_added_columns(&existing, &existing).is_empty());
+        assert_eq!(
+            detect_added_columns(&existing, &existing),
+            [] as [String; 0]
+        );
         // A subset (missing column) reports nothing added, even though it differs.
-        assert!(detect_added_columns(&incoming, &existing).is_empty());
+        assert_eq!(
+            detect_added_columns(&incoming, &existing),
+            [] as [String; 0]
+        );
     }
 
     #[test]
@@ -3007,7 +3011,7 @@ mod tests {
             Field::new("a", DataType::Utf8, true),
             Field::new("b", DataType::Int64, true),
         ]);
-        assert!(duplicate_column_names(&well_formed).is_empty());
+        assert_eq!(duplicate_column_names(&well_formed), [] as [&str; 0]);
     }
 
     /// A metric table can hold two columns of the same name, because Arrow permits duplicate
@@ -3566,7 +3570,7 @@ mod tests {
         assert_eq!(status.code(), tonic::Code::PermissionDenied);
         assert_eq!(status.message(), "API key does not allow write access");
         assert_eq!(engine.rows_written(), 0);
-        assert!(engine.tables_written().is_empty());
+        assert_eq!(engine.tables_written(), [] as [String; 0]);
     }
 
     /// A read-write API key still stores the export.

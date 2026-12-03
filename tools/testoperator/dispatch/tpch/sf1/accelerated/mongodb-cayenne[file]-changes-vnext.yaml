@@ -1,0 +1,8 @@
+# mongodb-cayenne[file]-changes.yaml on `cayenne_vnext` (bench only).
+tests:
+  bench:
+    spicepod_path: accelerated/mongodb-cayenne[file]-changes-vnext.yaml
+    query_set: tpch
+    runner_type: spiceai-dev-runners
+    ready_wait: 600
+    validate_results: true

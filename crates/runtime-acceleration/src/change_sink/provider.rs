@@ -15,6 +15,11 @@ limitations under the License.
 */
 
 //! Execution through the composed provider's insert and delete methods.
+//!
+//! `ProviderChangeSinkBackend` is the generic backend. It works with any
+//! accelerator engine and is the fallback when an engine supplies no native
+//! backend. The public helpers here (index deletion, index maintenance, Arrow
+//! row deletion) are also used by native backends.
 
 #[path = "cdc.rs"]
 pub mod cdc;
@@ -52,9 +57,9 @@ use runtime_table_partition::provider::PartitionTableProvider;
 use spice_table::{LayerWalk, SpiceTable, find_concrete};
 
 use super::{
-    BackendWrite, ChangeBatch, ChangeCapabilities, ChangeIndexes, ChangePayload, ChangeSinkBackend,
-    ChangeSinkContext, DurabilityObserver, ReplacementSupport, SchemaEvolutionSupport, ScopedInput,
-    StorageDurability, WriteOptions, replaced_scope_filters,
+    BackendWrite, ChangeCapabilities, ChangeIndexes, ChangeSinkBackend, ChangeSinkContext,
+    ChangeWrite, DurabilityObserver, ReplacementSupport, RowsWrite, SchemaEvolutionSupport,
+    ScopeKind, StorageDurability, WriteOptions, replaced_scope_filters,
 };
 use crate::dataupdate::StreamingDataUpdateExecutionPlan;
 use cdc::{CdcMetrics, ChangeOperationType, group_into_sub_batches, select_rows};
@@ -108,6 +113,10 @@ impl InsertPlanCache {
 
 /// Provider execution selected at binding when no native backend is available.
 /// Plan completion does not establish a storage durability guarantee.
+///
+/// Every write returns `StorageDurability::NotPromised` and no finalizer. By
+/// default it refuses set replacement and reports `SchemaEvolutionSupport::Restart`
+/// (`Recreate` for a partitioned Cayenne table).
 pub struct ProviderChangeSinkBackend {
     context: ChangeSinkContext,
     insert_plan: Mutex<Option<InsertPlanCache>>,
@@ -170,13 +179,16 @@ impl ProviderChangeSinkBackend {
     /// A failure after mutation starts does not roll back prior changes.
     pub async fn apply_rows(
         &self,
-        schema: SchemaRef,
-        batches: Vec<RecordBatch>,
-        scoped_inputs: Vec<ScopedInput>,
+        write: RowsWrite,
         options: WriteOptions,
         ctx: &SessionContext,
         key_delete: Option<&dyn PrimaryKeyDelete>,
     ) -> Result<bool> {
+        let (rows, scoped_inputs) = match write {
+            RowsWrite::Unscoped(rows) => (rows, Vec::new()),
+            RowsWrite::Scoped(write) => write.into_parts(),
+        };
+        let (schema, batches) = rows.into_parts();
         let _guard = self.context.write_lock.lock().await;
         let state = ctx.state();
         let target_schema = self.context.table.schema();
@@ -196,7 +208,10 @@ impl ProviderChangeSinkBackend {
             tracing::debug!(
                 dataset = %self.context.dataset_name,
                 inputs,
-                replaced = scoped_inputs.iter().filter(|input| input.replaces()).count(),
+                replaced = scoped_inputs
+                    .iter()
+                    .filter(|input| input.kind() == ScopeKind::Replace)
+                    .count(),
                 chunks,
                 rows,
                 "ChangeSink scoped write preflight"
@@ -401,7 +416,6 @@ impl ProviderChangeSinkBackend {
                 &self.context.dataset_name.to_string(),
             )? {
                 self.delete_filter(filter, ctx).await?;
-                delete_index_keys(&self.context, batch, chunk, false).await?;
             }
         }
         self.metrics.fixed_cost("durable_delete_apply", apply_start);
@@ -456,30 +470,23 @@ impl ChangeSinkBackend for ProviderChangeSinkBackend {
 
     async fn apply(
         &self,
-        batch: ChangeBatch,
+        write: ChangeWrite,
         options: WriteOptions,
         ctx: &SessionContext,
         // A generic provider commits each write on its own; the committer saves
         // the position afterwards.
         _positions: Vec<super::PositionWrite>,
     ) -> Result<BackendWrite> {
-        if batch.replaced_scopes().next().is_some()
+        if write.replaced_scopes().next().is_some()
             && self.replacement == ReplacementSupport::Unsupported
         {
             return Err(before_mutation(DataFusionError::NotImplemented(
                 "Set replacement is not enabled for this accelerator".into(),
             )));
         }
-        let changed = match batch.into_payload() {
-            ChangePayload::Rows {
-                schema,
-                batches,
-                scoped_inputs,
-            } => {
-                self.apply_rows(schema, batches, scoped_inputs, options, ctx, None)
-                    .await?
-            }
-            ChangePayload::Cdc(rows) => {
+        let changed = match write {
+            ChangeWrite::Rows(write) => self.apply_rows(write, options, ctx, None).await?,
+            ChangeWrite::Cdc(rows) => {
                 let batch = rows.into_built().map_err(before_mutation)?;
                 let groups = group_into_sub_batches(&batch);
                 reject_unknown_operations(&groups)?;
@@ -526,6 +533,8 @@ impl ChangeSinkBackend for ProviderChangeSinkBackend {
     }
 }
 
+/// The error text when a partitioned Cayenne table refuses a widening schema
+/// change. It tells the user how to rebuild the dataset for each mode.
 #[must_use]
 pub fn partitioned_widening_refusal(dataset: &str, change: &str) -> String {
     format!(
@@ -591,8 +600,11 @@ fn primary_key_batch(
     Ok(RecordBatch::try_new(key_schema, arrays)?)
 }
 
-/// Native deletes bypass accelerator index wrappers; provider deletes do not.
-/// Both must also maintain source-side external indexes.
+/// Delete the primary keys of `rows` from the accelerator's own indexes after a
+/// native delete, which bypasses the index wrappers a provider delete goes through.
+///
+/// Source-side indexes are not touched: the change stream that carried the batch
+/// maintains them, in the order of its rows.
 ///
 /// # Errors
 /// Returns an error if primary-key projection fails. Individual index deletion
@@ -601,9 +613,8 @@ pub async fn delete_index_keys(
     context: &ChangeSinkContext,
     batch: &CdcBatch,
     rows: &[usize],
-    include_accelerator: bool,
 ) -> Result<()> {
-    let indexes = change_indexes(context, true, include_accelerator);
+    let indexes = accelerator_indexes(context);
     if indexes.is_empty() {
         return Ok(());
     }
@@ -618,30 +629,17 @@ pub async fn delete_index_keys(
 /// delete, which bypasses the index wrappers a provider delete goes through.
 /// `keys` holds the table's primary-key columns.
 pub async fn delete_accelerator_index_keys(context: &ChangeSinkContext, keys: &RecordBatch) {
-    let indexes = change_indexes(context, false, true);
+    let indexes = accelerator_indexes(context);
     if !indexes.is_empty() {
         delete_keys_from_indexes(context, indexes, keys).await;
     }
 }
 
-fn change_indexes(
-    context: &ChangeSinkContext,
-    include_external: bool,
-    include_accelerator: bool,
-) -> ChangeIndexes {
-    let mut indexes: ChangeIndexes = if include_external {
-        (context.external_indexes)()
-    } else {
-        ChangeIndexes::new()
-    };
-    if include_accelerator {
-        indexes.extend(
-            spice_table::nodes(context.table.as_ref(), LayerWalk::Read)
-                .flat_map(SpiceTable::indexes)
-                .map(Arc::clone),
-        );
-    }
-    indexes
+fn accelerator_indexes(context: &ChangeSinkContext) -> ChangeIndexes {
+    spice_table::nodes(context.table.as_ref(), LayerWalk::Read)
+        .flat_map(SpiceTable::indexes)
+        .map(Arc::clone)
+        .collect()
 }
 
 /// Best effort: a failing index is logged and the rest are still maintained.
