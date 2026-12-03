@@ -34,5 +34,3 @@ The workspace Clippy rules flag calls to `PreparedCommit::commit_future`,
 `commit()` for commits. If explicit merge or garbage collection is needed,
 consume the result with `.wait()` on a blocking thread and explain the
 synchronous wait in a local `#[expect(clippy::disallowed_methods, reason = "...")]`.
-Run `make check-tantivy-features` to check the resolved `spiced` dependency
-graph for `quickwit`. CI runs the same check through `make lint-rust`.
