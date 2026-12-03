@@ -14,27 +14,34 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-use std::{num::NonZeroU32, sync::Arc, time::Duration};
+use std::{collections::HashMap, num::NonZeroU32, path::Path, sync::Arc, time::Duration};
 
 use crate::{
     flight::{
         RepeatingStream, create_flight_client, large_test_record_batch, start_spice_test_app,
         start_spice_test_app_with_metrics_port, test_record_batch, write_record_batches,
+        write_record_batches_to,
     },
     init_tracing,
     utils::test_request_context,
 };
-use arrow::array::RecordBatch;
+use arrow::array::{Int64Array, RecordBatch};
 use arrow_flight::{
     FlightDescriptor, PutResult, encode::FlightDataEncoderBuilder, error::FlightError,
     sql::client::FlightSqlServiceClient,
 };
+use arrow_schema::{DataType, Field, Schema};
+use datafusion::assert_batches_eq;
 
 use futures::stream::{self, TryStreamExt};
 use governor::Quota;
-use runtime::flight::RateLimits;
+use runtime::{datafusion::DataFusion, flight::RateLimits};
 use runtime_auth::{FlightBasicAuth, api_key::ApiKeyAuth};
-use spicepod::component::runtime::ApiKey;
+use spicepod::{
+    acceleration::{Acceleration, Mode},
+    component::{access::AccessMode, dataset::Dataset, runtime::ApiKey},
+    param::Params,
+};
 use tokio::time::{sleep, timeout};
 use tokio_stream::StreamExt;
 
@@ -447,4 +454,153 @@ async fn test_do_put_read_timeout() -> Result<(), Box<dyn std::error::Error>> {
     insta::assert_snapshot!("read_timeout_table_content", results_str);
 
     Ok(())
+}
+
+/// A `sink` dataset that takes writes, stored by Cayenne in files under `dir`. It has no
+/// schema until its first write.
+fn read_write_sink_dataset(name: &str, dir: &Path) -> Dataset {
+    let mut dataset = Dataset::new(format!("sink:{name}"), name.to_string());
+    dataset.access = AccessMode::ReadWrite;
+    dataset.acceleration = Some(Acceleration {
+        enabled: true,
+        engine: Some("cayenne".to_string()),
+        mode: Mode::File,
+        params: Some(Params::from_string_map(HashMap::from([
+            (
+                "cayenne_file_path".to_string(),
+                dir.join("data").to_string_lossy().to_string(),
+            ),
+            (
+                "cayenne_metadata_dir".to_string(),
+                dir.join("metadata").to_string_lossy().to_string(),
+            ),
+        ]))),
+        ..Acceleration::default()
+    });
+    dataset
+}
+
+async fn run_sql(df: &Arc<DataFusion>, sql: &str) -> Result<Vec<RecordBatch>, anyhow::Error> {
+    let result = df.query_builder(sql).build().run().await?;
+    Ok(result.data.try_collect::<Vec<RecordBatch>>().await?)
+}
+
+/// A `sink` dataset is registered by its first write, with that write's schema. A Flight
+/// `DoPut` must be able to be that first write, after which the dataset takes further
+/// `DoPut`s and SQL writes like any other writable dataset.
+#[tokio::test]
+async fn test_flight_do_put_first_write_registers_sink_dataset() -> Result<(), anyhow::Error> {
+    let _tracing = init_tracing(Some("integration=debug,info"));
+
+    test_request_context()
+        .scope(async {
+            let dir = tempfile::tempdir()?;
+            let auth = Arc::new(ApiKeyAuth::new(vec![ApiKey::parse_str("valid:rw")]))
+                as Arc<dyn FlightBasicAuth + Send + Sync>;
+            let (channel, df) = start_spice_test_app(
+                Some(auth),
+                None,
+                Some(read_write_sink_dataset("sink_table", dir.path())),
+            )
+            .await?;
+            let mut client = create_flight_client(channel, Some("valid"))?;
+
+            write_record_batches_to(&mut client, "sink_table", [test_record_batch()?]).await?;
+            assert_batches_eq!(
+                [
+                    "+---+---+",
+                    "| a | b |",
+                    "+---+---+",
+                    "| 1 | a |",
+                    "| 2 | b |",
+                    "| 3 | c |",
+                    "+---+---+",
+                ],
+                &run_sql(&df, "SELECT a, b FROM sink_table ORDER BY a").await?
+            );
+
+            write_record_batches_to(&mut client, "sink_table", [test_record_batch()?]).await?;
+            run_sql(
+                &df,
+                "INSERT INTO sink_table SELECT CAST(4 AS INT) AS a, 'd' AS b",
+            )
+            .await?;
+            assert_batches_eq!(
+                [
+                    "+---+---+",
+                    "| a | b |",
+                    "+---+---+",
+                    "| 1 | a |",
+                    "| 1 | a |",
+                    "| 2 | b |",
+                    "| 2 | b |",
+                    "| 3 | c |",
+                    "| 3 | c |",
+                    "| 4 | d |",
+                    "+---+---+",
+                ],
+                &run_sql(&df, "SELECT a, b FROM sink_table ORDER BY a, b").await?
+            );
+
+            // The first write fixed the schema, so a write of another shape is refused by
+            // the schema check rather than failing to find the dataset.
+            let other_shape = RecordBatch::try_new(
+                Arc::new(Schema::new(vec![Field::new("c", DataType::Int64, false)])),
+                vec![Arc::new(Int64Array::from(vec![1]))],
+            )?;
+            let refused = write_record_batches_to(&mut client, "sink_table", [other_shape])
+                .await
+                .expect_err("a write that does not match the registered schema is refused");
+            assert!(
+                refused.to_string().contains("Schema validation error"),
+                "expected a schema validation error, got: {refused}"
+            );
+
+            Ok(())
+        })
+        .await
+}
+
+/// Concurrent first `DoPut`s to one `sink` dataset register it once, and every row of
+/// both writes is stored.
+#[tokio::test]
+async fn test_flight_do_put_concurrent_first_writes_to_sink_dataset() -> Result<(), anyhow::Error> {
+    let _tracing = init_tracing(Some("integration=debug,info"));
+
+    test_request_context()
+        .scope(async {
+            let dir = tempfile::tempdir()?;
+            let auth = Arc::new(ApiKeyAuth::new(vec![ApiKey::parse_str("valid:rw")]))
+                as Arc<dyn FlightBasicAuth + Send + Sync>;
+            let (channel, df) = start_spice_test_app(
+                Some(auth),
+                None,
+                Some(read_write_sink_dataset("sink_table", dir.path())),
+            )
+            .await?;
+            let mut first = create_flight_client(channel.clone(), Some("valid"))?;
+            let mut second = create_flight_client(channel, Some("valid"))?;
+
+            let batch = test_record_batch()?;
+            let (first_write, second_write) = tokio::join!(
+                write_record_batches_to(&mut first, "sink_table", [batch.clone()]),
+                write_record_batches_to(&mut second, "sink_table", [batch]),
+            );
+            first_write?;
+            second_write?;
+
+            assert_batches_eq!(
+                [
+                    "+-----------+",
+                    "| row_count |",
+                    "+-----------+",
+                    "| 6         |",
+                    "+-----------+",
+                ],
+                &run_sql(&df, "SELECT count(*) AS row_count FROM sink_table").await?
+            );
+
+            Ok(())
+        })
+        .await
 }

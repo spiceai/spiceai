@@ -946,11 +946,13 @@ impl Spiced {
 
     /// Runs a query presenting `key` on a connection of its own.
     /// Writes `rows` (values as text, `null` for NULL) to `dataset` with a
-    /// Flight `DoPut`, each column cast to the dataset's type.
+    /// Flight `DoPut`, each column cast to its type in `columns`, or in the dataset's
+    /// schema when `columns` is `None`.
     pub async fn flight_put(
         &self,
         dataset: &str,
         rows: &[Vec<serde_json::Value>],
+        columns: Option<arrow::datatypes::SchemaRef>,
         key: &Key,
     ) -> Result<()> {
         use arrow::array::{ArrayRef, StringArray};
@@ -960,10 +962,15 @@ impl Spiced {
             Key::Given(k) => Some(k.clone()),
         };
         let mut client = self.connect_flight(key.as_deref()).await?;
-        let schema = client
-            .get_schema(vec![dataset.to_string()])
-            .await
-            .with_context(|| format!("Failed to read the schema of '{dataset}'"))?;
+        let schema = match columns {
+            Some(columns) => columns,
+            None => Arc::new(
+                client
+                    .get_schema(vec![dataset.to_string()])
+                    .await
+                    .with_context(|| format!("Failed to read the schema of '{dataset}'"))?,
+            ),
+        };
         let mut columns: Vec<ArrayRef> = Vec::new();
         for (i, field) in schema.fields().iter().enumerate() {
             let texts: Vec<Option<String>> = rows
@@ -985,7 +992,7 @@ impl Spiced {
                 })?,
             );
         }
-        let batch = RecordBatch::try_new(Arc::new(schema), columns)?;
+        let batch = RecordBatch::try_new(schema, columns)?;
         client.publish(dataset, vec![batch]).await?;
         Ok(())
     }
@@ -1074,6 +1081,7 @@ impl Spiced {
                     serde_json::Value::Number(n) if n.is_i64() => arrow::datatypes::DataType::Int64,
                     serde_json::Value::Number(_) => arrow::datatypes::DataType::Float64,
                     serde_json::Value::Bool(_) => arrow::datatypes::DataType::Boolean,
+                    serde_json::Value::Object(_) => arrow::datatypes::DataType::Binary,
                     serde_json::Value::Null => arrow::datatypes::DataType::Null,
                     _ => arrow::datatypes::DataType::Utf8,
                 };
@@ -1081,7 +1089,30 @@ impl Spiced {
                     Some(arrow::datatypes::DataType::Null) | None => from_value,
                     Some(declared) => declared,
                 };
-                let column: ArrayRef = if text.is_none() {
+                let column: ArrayRef = if let Some(binary) = value.as_object() {
+                    ensure!(
+                        binary.len() == 1,
+                        "a binary parameter has only a `binary` key"
+                    );
+                    let hex = binary
+                        .get("binary")
+                        .and_then(serde_json::Value::as_str)
+                        .context("a binary parameter is {binary: <hex string>}")?;
+                    let bytes = hex::decode(hex).context("invalid hexadecimal binary parameter")?;
+                    let raw: ArrayRef =
+                        Arc::new(arrow::array::BinaryArray::from(vec![bytes.as_slice()]));
+                    ensure!(
+                        matches!(
+                            target,
+                            arrow::datatypes::DataType::Binary
+                                | arrow::datatypes::DataType::LargeBinary
+                                | arrow::datatypes::DataType::BinaryView
+                        ),
+                        "binary parameter {} has incompatible declared type {target}",
+                        i + 1
+                    );
+                    arrow::compute::cast(&raw, &target)?
+                } else if text.is_none() {
                     arrow::array::new_null_array(&target, 1)
                 } else {
                     let raw: ArrayRef = Arc::new(StringArray::from(vec![text]));

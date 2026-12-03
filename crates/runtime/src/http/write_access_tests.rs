@@ -34,8 +34,8 @@ use tower::ServiceExt;
 
 use crate::{Runtime, config::Config};
 
-const READ_ONLY_KEY: &str = "read-only-test-key";
-const READ_WRITE_KEY: &str = "read-write-test-key";
+pub(super) const READ_ONLY_KEY: &str = "read-only-test-key";
+pub(super) const READ_WRITE_KEY: &str = "read-write-test-key";
 const WRITE_REFUSAL: &str = "API key does not allow write access";
 
 /// Every route that needs write access, with whether its handler parses a JSON body.
@@ -76,7 +76,7 @@ const EMPTY_OBJECT: (&str, &str) = ("application/json", "{}");
 
 /// The runtime's HTTP routes, with API key authentication when `auth` is set, on a listener
 /// bound only to loopback.
-async fn routes(auth: bool) -> Router {
+pub(super) async fn routes(auth: bool) -> Router {
     routes_on(auth, "127.0.0.1:8090").await
 }
 

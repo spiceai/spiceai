@@ -70,6 +70,17 @@ def main() -> int:
                 f"cargo-deny-{deny['version']}-{target}.tar.gz from the release."
             )
 
+    sccache = pins["sccache"]
+    if not re.fullmatch(r"v\d+\.\d+\.\d+", sccache["version"]):
+        errors.append(f"sccache.version '{sccache['version']}' is not a release tag such as v0.9.1.")
+    if "{version}" not in sccache["url"] or "{target}" not in sccache["url"]:
+        errors.append("sccache.url must contain {version} and {target}.")
+    if not SHA256.fullmatch(sccache["sha256"].get("x86_64-unknown-linux-musl", "")):
+        errors.append(
+            "sccache.sha256.x86_64-unknown-linux-musl, which setup-sccache installs on Linux, is not a "
+            "lowercase hex SHA-256."
+        )
+
     pdfium = pins["pdfium"]
     if not re.fullmatch(r"\d+\.\d+\.\d+", pdfium["crate_version"]):
         errors.append(f"pdfium.crate_version '{pdfium['crate_version']}' is not a release version.")
@@ -94,12 +105,26 @@ def main() -> int:
                 f"{pdfium['tag']} (the asset's digest on the release page)."
             )
 
+    # test/object_store_occ/ci_store.sh reads these on the macOS WAL E2E job.
+    stores = pins["wal-e2e-stores"]
+    for name in ("go", "rustfs"):
+        pin = stores.get(name)
+        if pin is None:
+            errors.append(f"wal-e2e-stores.{name} is missing; ci_store.sh downloads it on macOS.")
+            continue
+        if not re.fullmatch(r"\d+\.\d+\.\d+", pin.get("version", "")):
+            errors.append(f"wal-e2e-stores.{name}.version '{pin.get('version')}' is not a release version.")
+        if "{version}" not in pin.get("url", ""):
+            errors.append(f"wal-e2e-stores.{name}.url must contain {{version}}.")
+        if not SHA256.fullmatch(pin.get("sha256", "")):
+            errors.append(f"wal-e2e-stores.{name}.sha256 is not a lowercase hex SHA-256.")
+
     for error in errors:
         print(f"::error file={PINS_PATH.relative_to(ROOT)}::{error}")
     if not errors:
         print(
             f"OK: {PINS_PATH.relative_to(ROOT)} pins Rust {', '.join(rust['toolchains'])}, "
-            f"cargo-deny {deny['version']} and PDFium {pdfium['tag']}."
+            f"cargo-deny {deny['version']}, sccache {sccache['version']} and PDFium {pdfium['tag']}."
         )
     return 1 if errors else 0
 

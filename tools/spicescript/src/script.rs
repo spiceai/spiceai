@@ -22,7 +22,7 @@ limitations under the License.
 //! parsed by hand from a [`Value`] rather than with an externally tagged serde
 //! enum, because an externally tagged enum cannot carry sibling keys.
 
-use std::{collections::BTreeMap, num::NonZeroU64, path::Path, time::Duration};
+use std::{collections::BTreeMap, num::NonZeroU64, path::Path, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use clap::ValueEnum as _;
@@ -106,6 +106,12 @@ pub struct Script {
     /// [`Script::select`]).
     #[serde(skip)]
     pub left_out: LeftOut,
+    /// The script names state its instances share: a `shared: true` source's
+    /// namespace, an object store's `.shared_bucket`, or another instance's
+    /// `${instances.<name>.id}`. Such a script runs one `--spiced` target at a
+    /// time (see [`Script::shares_state_across_instances`]).
+    #[serde(skip)]
+    pub names_shared_state: bool,
 }
 
 /// `--matrix` and `--variant`: the matrix values and variants a run keeps.
@@ -507,6 +513,10 @@ pub enum Action {
         rows: Vec<Vec<Value>>,
         /// Rows a source query returns instead: (source, SQL).
         from_source: Option<(String, String)>,
+        /// The columns to write, in order. `None` writes the dataset's own schema, read
+        /// with `GetSchema`; a dataset with no schema yet (a `sink` before its first
+        /// write) needs them.
+        columns: Option<arrow::datatypes::SchemaRef>,
         /// Send the same rows this many times; with `expect-error`, one of
         /// them must be refused.
         times: usize,
@@ -838,6 +848,8 @@ pub enum MetricCondition {
         amount: f64,
         since: Option<String>,
     },
+    /// No series with this name and labels is published.
+    Absent,
 }
 
 #[derive(Debug, Clone)]
@@ -863,6 +875,9 @@ pub struct StatusStep {
     /// Fields of the dataset's status that must be set, or must be absent.
     pub has: Vec<String>,
     pub lacks: Vec<String>,
+    /// Fields of the dataset's status that must equal these strings, which
+    /// take placeholders (`${instances.<variant>.id}`).
+    pub fields: BTreeMap<String, String>,
     pub timing: Timing,
 }
 
@@ -922,6 +937,18 @@ pub struct BackgroundStep {
     /// invariant that a concurrent change could break is checked on every
     /// iteration.
     pub expect: Option<BTreeMap<String, Option<String>>>,
+    /// For a query: a numeric column of its one row to sample on every
+    /// iteration; `stop-background` prints the samples' count, P99, P99.9 and
+    /// maximum, and fails when one reached `below`.
+    pub measure: Option<Measure>,
+}
+
+/// A numeric column a background query samples.
+#[derive(Debug, Clone)]
+pub struct Measure {
+    pub column: String,
+    /// Every sample must be under this.
+    pub below: Option<f64>,
 }
 
 #[derive(Debug, Clone)]
@@ -1053,6 +1080,14 @@ pub enum KillSignal {
     StopThenKill,
 }
 
+#[derive(Debug, Clone, Copy, Default, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Comparison {
+    #[default]
+    Approximate,
+    Exact,
+}
+
 #[derive(Debug, Clone)]
 pub struct QueryStep {
     /// Compare this query over these transports; omitted keeps the existing path.
@@ -1060,6 +1095,8 @@ pub struct QueryStep {
     /// Names the answer, so a later query can expect `same-as` it.
     pub id: Option<String>,
     pub sql: String,
+    /// Stored values can require exact equality instead of floating tolerance.
+    pub comparison: Comparison,
     /// The SQL to send to the oracle, when its dialect needs a different text.
     pub oracle_sql: Option<String>,
     pub expect: Option<Expect>,
@@ -1084,12 +1121,22 @@ pub struct QueryStep {
     pub session: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanEvaluation {
+    Federated,
+    Cayenne,
+}
+
 /// At a place (variant and matrix conditions), what the query's plan, or the
 /// SQL it sends to its source, must contain: a fragment (`sends`, `plan-has`),
 /// no such fragment (`keeps`, `plan-lacks`), or the fragment exactly `count`
 /// times (`plan-count`).
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
 pub struct SentCheck {
+    /// A structural requirement on every operator / source of the physical plan.
+    #[serde(default)]
+    pub evaluation: Option<PlanEvaluation>,
     pub place: Vec<String>,
     pub fragment: String,
     /// Whether the fragment must appear (`count` takes precedence).
@@ -1111,6 +1158,15 @@ pub enum Timing {
 }
 
 impl Script {
+    /// Whether the script's instances act on shared state: they share a
+    /// source's namespace, an object store's shared bucket, or name each
+    /// other's instance ids, as replicas of one acceleration do. Instances of
+    /// two `--spiced` targets would then join one replica set, so such a
+    /// script runs one target at a time.
+    pub fn shares_state_across_instances(&self) -> bool {
+        self.names_shared_state || self.sources.values().any(|source| source.shared)
+    }
+
     /// Loads a script file. It must record its run time (`duration`), unless
     /// `duration_optional` (a run that records durations, which is how a new
     /// script gets one).
@@ -1248,8 +1304,17 @@ impl Script {
             .remove("steps")
             .context("A script needs `steps`")?;
         expand_shared_variants(&mut root, shared)?;
+        // The script's own text holds its steps; the expanded tree holds what a
+        // named variant from the variants file brings in.
+        let names_shared_state = {
+            let expanded = root.to_string();
+            [text, expanded.as_str()]
+                .iter()
+                .any(|source| source.contains(".shared_bucket") || source.contains("${instances."))
+        };
         let has_tags = root.as_object().is_some_and(|map| map.contains_key("tags"));
         let mut script: Script = serde_json::from_value(root)?;
+        script.names_shared_state = names_shared_state;
         if has_tags {
             check_tags_on_one_line(text)?;
         }
@@ -1700,6 +1765,8 @@ fn corpus_statements(text: &str, path: &Path) -> Result<Vec<Map<String, Value>>>
             let comment = comment.trim();
             if comment == "expect-empty" || comment == "expect-error" {
                 directives.insert(comment.into(), Value::Bool(true));
+            } else if let Some(mode) = comment.strip_prefix("comparison:") {
+                directives.insert("comparison".into(), Value::String(mode.trim().to_string()));
             } else if let Some(oracle) = comment.strip_prefix("oracle-sql:") {
                 directives.insert(
                     "oracle-sql".into(),
@@ -1732,6 +1799,7 @@ fn corpus_statements(text: &str, path: &Path) -> Result<Vec<Map<String, Value>>>
                     (None, fragment)
                 };
                 let check = SentCheck {
+                    evaluation: None,
                     place: place
                         .split('&')
                         .map(|c| c.trim().to_string())
@@ -2026,12 +2094,14 @@ fn parse_step(index: usize, step: Value, base: &Path) -> Result<Step> {
             let times = inner
                 .parse("times", "`times` must be a number")?
                 .unwrap_or(1);
+            let columns = inner.take("columns").map(flight_put_columns).transpose()?;
             inner.finish()?;
             let (expect_error, error_contains) = opts.expected_error("expect-error")?;
             Action::FlightPut {
                 dataset,
                 rows,
                 from_source,
+                columns,
                 times,
                 key: api_key_choice(opts.string("api-key")?),
                 expect_error,
@@ -2173,6 +2243,9 @@ fn parse_step(index: usize, step: Value, base: &Path) -> Result<Step> {
                 protocols,
                 id: opts.string("id")?,
                 sql,
+                comparison: opts
+                    .parse("comparison", "comparison must be approximate or exact")?
+                    .unwrap_or_default(),
                 oracle_sql: opts.string("oracle-sql")?,
                 expect: opts.parse("expect", "invalid `expect`")?,
                 timing,
@@ -2227,6 +2300,9 @@ fn parse_step(index: usize, step: Value, base: &Path) -> Result<Step> {
             let lacks = inner
                 .parse("lacks", "`lacks` must be a list of field names")?
                 .unwrap_or_default();
+            let fields = inner
+                .parse("fields", "`fields` must map field names to string values")?
+                .unwrap_or_default();
             inner.finish()?;
             let timing = opts.timing("a check")?;
             Action::AssertStatus(StatusStep {
@@ -2236,6 +2312,7 @@ fn parse_step(index: usize, step: Value, base: &Path) -> Result<Step> {
                 ready,
                 has,
                 lacks,
+                fields,
                 timing,
             })
         }
@@ -2456,6 +2533,29 @@ fn parse_step(index: usize, step: Value, base: &Path) -> Result<Step> {
                 expect.is_none() || matches!(work, BackgroundWork::Query(_)),
                 "background `expect` applies to a `query`"
             );
+            let measure = match inner.take("measure") {
+                None => None,
+                Some(Value::String(column)) => Some(Measure {
+                    column,
+                    below: None,
+                }),
+                Some(Value::Object(m)) => {
+                    let mut m = Opts(m);
+                    let column = m
+                        .string("column")?
+                        .context("background `measure` needs a `column`")?;
+                    let below = m.parse("below", "`below` must be a number")?;
+                    m.finish()?;
+                    Some(Measure { column, below })
+                }
+                Some(_) => bail!(
+                    "background `measure` takes a column name, or a mapping with `column` and `below`"
+                ),
+            };
+            ensure!(
+                measure.is_none() || matches!(work, BackgroundWork::Query(_)),
+                "background `measure` applies to a `query`"
+            );
             if matches!(work, BackgroundWork::Lag(_)) {
                 ensure!(
                     concurrency == 1 && every.is_some(),
@@ -2469,6 +2569,7 @@ fn parse_step(index: usize, step: Value, base: &Path) -> Result<Step> {
                 concurrency,
                 every,
                 expect,
+                measure,
             })
         }
         "stop-background" => {
@@ -2821,6 +2922,9 @@ fn parse_step(index: usize, step: Value, base: &Path) -> Result<Step> {
             if inner.bool("increases")? {
                 conditions.push(MetricCondition::Increases);
             }
+            if inner.bool("absent")? {
+                conditions.push(MetricCondition::Absent);
+            }
             if let Some(v) = inner.take("increased-by") {
                 conditions.push(MetricCondition::IncreasedBy {
                     amount: number(v, "increased-by")?,
@@ -3104,6 +3208,33 @@ fn patch(arg: &Value) -> Result<Option<VariantSpec>> {
 }
 
 /// The one `key: value` entry of a mapping such as `<source>: <sql>`.
+/// `flight-put`'s `columns`: a list of `{ <name>: <Arrow type> }`, such as `[{ id: Int64 }]`.
+fn flight_put_columns(value: Value) -> Result<arrow::datatypes::SchemaRef> {
+    const SHAPE: &str =
+        "`columns` is a list of `{ <name>: <Arrow type> }`, such as `[{ id: Int64 }]`";
+    let Value::Array(columns) = value else {
+        bail!("{SHAPE}");
+    };
+    let fields = columns
+        .into_iter()
+        .map(|column| {
+            let Value::Object(m) = column else {
+                bail!("{SHAPE}");
+            };
+            let (name, data_type) = single_entry(m, SHAPE)?;
+            let Value::String(data_type) = data_type else {
+                bail!("{SHAPE}");
+            };
+            let data_type = data_type
+                .parse::<arrow::datatypes::DataType>()
+                .with_context(|| format!("column `{name}`: `{data_type}` is not an Arrow type"))?;
+            Ok(arrow::datatypes::Field::new(name, data_type, true))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    ensure!(!fields.is_empty(), "{SHAPE}");
+    Ok(Arc::new(arrow::datatypes::Schema::new(fields)))
+}
+
 fn single_entry(map: Map<String, Value>, error: &str) -> Result<(String, Value)> {
     let [entry] = map
         .into_iter()
@@ -4135,6 +4266,33 @@ steps:
             let mut script = Script::parse(text).expect("parses");
             assert!(!script.select(&selection), "{}", selection.describe());
         }
+    }
+
+    /// A `.shared_bucket` a named variant brings in from the variants file
+    /// makes the script share state, as the same patch written inline does.
+    #[test]
+    fn a_named_variant_can_make_a_script_share_state() {
+        let shared = SharedVariants::parse(
+            "replica: { spicepod: { runtime: { state: { location: 's3://${sources.lake.shared_bucket}/state/' } } } }\n",
+            "variants.yaml".into(),
+        )
+        .expect("the variants file parses");
+        let named = "name: s\nspicepod: {}\nvariants: { a: replica }\nsteps: [{ start: {} }]\n";
+        let inline = "name: s\nspicepod: {}\nvariants: { a: { spicepod: { runtime: { state: { location: 's3://${sources.lake.shared_bucket}/state/' } } } } }\nsteps: [{ start: {} }]\n";
+        let alone = "name: s\nspicepod: {}\nvariants: { a: {} }\nsteps: [{ start: {} }]\n";
+        let shares_state = |text: &str| {
+            Script::parse_in(text, Path::new("."), &shared)
+                .expect("script parses")
+                .shares_state_across_instances()
+        };
+        assert_eq!(
+            (
+                shares_state(named),
+                shares_state(inline),
+                shares_state(alone)
+            ),
+            (true, true, false)
+        );
     }
 
     #[test]

@@ -267,6 +267,14 @@ class CachedFetchTest(unittest.TestCase):
         self.assertEqual(self.source.count(SOURCE_PATH), 4)
         self.assertIn("after 4 attempts", proc.stdout)
 
+    def test_source_nonstandard_status_is_retried(self):
+        # GitHub's release downloads have answered 618 for a while and then served the
+        # same URL again; a status outside the HTTP standard's 1xx-5xx says nothing about
+        # the request, so it is retried like a server error.
+        self.source.script[SOURCE_PATH] = [618, 618, CONTENT]
+        self.assert_fetched(self.run_fetch(cache=False))
+        self.assertEqual(self.source.count(SOURCE_PATH), 3)
+
     def test_source_not_found_is_not_retried(self):
         self.source.script[SOURCE_PATH] = [404]
         proc = self.run_fetch(cache=False)
