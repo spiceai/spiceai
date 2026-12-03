@@ -107,13 +107,22 @@ impl EgressAccount {
     }
 }
 
+/// Why [`collect_reserved`] stopped before the end of its stream.
+#[derive(Debug)]
+pub(crate) enum CollectError {
+    /// The stream failed: the query itself, which can also run out of memory.
+    Stream(DataFusionError),
+    /// The reservation refused a batch: the complete result does not fit in the
+    /// pool.
+    Refused(DataFusionError),
+}
+
 /// Collects a result that is sent only once complete, growing `reservation` by
-/// each batch's size and failing with the pool's resources-exhausted error when
-/// the pool refuses. Hold `reservation` for as long as the batches live.
+/// each batch's size. Hold `reservation` for as long as the batches live.
 pub(crate) async fn collect_reserved<S, B>(
     batches: S,
     reservation: &MemoryReservation,
-) -> Result<Vec<RecordBatch>, DataFusionError>
+) -> Result<Vec<RecordBatch>, CollectError>
 where
     S: Stream<Item = Result<B, DataFusionError>>,
     B: Borrow<RecordBatch>,
@@ -121,9 +130,11 @@ where
     let mut batches = std::pin::pin!(batches);
     let mut data = Vec::new();
     while let Some(batch) = batches.next().await {
-        let batch = batch?;
+        let batch = batch.map_err(CollectError::Stream)?;
         let batch: &RecordBatch = batch.borrow();
-        reservation.try_grow(batch.get_array_memory_size())?;
+        reservation
+            .try_grow(batch.get_array_memory_size())
+            .map_err(CollectError::Refused)?;
         data.push(batch.clone());
     }
     Ok(data)
