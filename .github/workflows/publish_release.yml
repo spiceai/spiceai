@@ -219,7 +219,8 @@ jobs:
           GIT_TERMINAL_PROMPT: '0'
         run: |
           set -euo pipefail
-          python3 .github/scripts/record_release_digests.py --tag "$RELEASE_TAG" --sums "$RUNNER_TEMP/release/SHA256SUMS"
+          sums="$RUNNER_TEMP/release/SHA256SUMS"
+          python3 .github/scripts/record_release_digests.py --tag "$RELEASE_TAG" --sums "$sums"
           if git diff --quiet -- .github/release-digests.json; then
             echo "$RELEASE_TAG is already recorded on trunk."
             exit 0
@@ -227,25 +228,68 @@ jobs:
           branch="release-digests/$RELEASE_TAG"
           remote="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
           remote_git() { git -c credential.helper='' -c credential.interactive=false "$@"; }
+          # Anyone who can push to this repository can push this branch, so a commit on it is used
+          # only when the pull request it heads changes exactly what this job changes: one commit,
+          # on a trunk commit, that records this release in the digests file and changes nothing
+          # else. Prints why a commit is not that, and nothing when it is.
+          why_not_the_recording() {
+            local commit="$1" ids parent expected status
+            read -r -a ids <<<"$(git rev-list --parents -n 1 "$commit")"
+            if [ "${#ids[@]}" -ne 2 ]; then
+              echo "$commit is not one commit on another"
+              return
+            fi
+            parent="${ids[1]}"
+            if [ "$(git diff --name-only "$parent" "$commit")" != .github/release-digests.json ]; then
+              echo "$commit changes files other than .github/release-digests.json"
+              return
+            fi
+            expected="$RUNNER_TEMP/expected-release-digests.json"
+            if ! git show "$parent:.github/release-digests.json" > "$expected" \
+              || ! python3 .github/scripts/record_release_digests.py --tag "$RELEASE_TAG" --sums "$sums" \
+                --digests "$expected" > /dev/null \
+              || ! git show "$commit:.github/release-digests.json" | cmp -s - "$expected"; then
+              echo "$commit changes .github/release-digests.json other than recording $RELEASE_TAG from its SHA256SUMS"
+              return
+            fi
+            # A pull request shows the changes since its merge base with trunk, so the parent must be on trunk.
+            if ! status="$(gh api "repos/$GITHUB_REPOSITORY/compare/$parent...trunk" --jq .status)"; then
+              echo "::error::Could not compare $parent with trunk on GitHub (the error above says why). Run this job again." >&2
+              exit 1
+            fi
+            if [ "$status" != identical ] && [ "$status" != ahead ]; then
+              echo "$commit is not on trunk: its parent $parent is not a trunk commit"
+            fi
+          }
           # A retry finds what an earlier attempt left: its pull request, or its branch, pushed
           # before `gh pr create` failed. A new commit pushed over that branch would be refused.
           # `--head` also matches a fork's branch of the same name, which is not this job's.
-          open_pr="$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$branch" --base trunk --state open \
-            --json url,isCrossRepository --jq '[.[] | select(.isCrossRepository == false)][0].url // ""')"
-          if [ -n "$open_pr" ]; then
-            echo "The pull request that records $RELEASE_TAG is already open: $open_pr"
+          commit=""
+          if [ -n "$(remote_git ls-remote --heads "$remote" "refs/heads/$branch")" ]; then
+            remote_git fetch -q --depth 2 "$remote" "+refs/heads/$branch:refs/remotes/pushed/$branch"
+            commit="$(git rev-parse "refs/remotes/pushed/$branch")"
+          fi
+          open="$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$branch" --base trunk --state open \
+            --json url,headRefOid,isCrossRepository \
+            --jq '[.[] | select(.isCrossRepository == false)][0] // empty | "\(.url) \(.headRefOid)"')"
+          if [ -n "$open" ]; then
+            read -r url head <<<"$open"
+            if [ "$head" != "$commit" ]; then
+              why="its head $head is not the tip of $branch (${commit:-no branch})"
+            else
+              why="$(why_not_the_recording "$head")"
+            fi
+            if [ -n "$why" ]; then
+              echo "::error::Pull request $url is open from $branch, but it does not only record $RELEASE_TAG: $why. Close it and delete the branch, then run this job again."
+              exit 1
+            fi
+            echo "The pull request that records $RELEASE_TAG is already open: $url"
             exit 0
           fi
-          if [ -n "$(remote_git ls-remote --heads "$remote" "refs/heads/$branch")" ]; then
-            # Reuse the branch only if it records this release with these digests.
-            remote_git fetch -q --depth 1 "$remote" "+refs/heads/$branch:refs/remotes/pushed/$branch"
-            pushed="$RUNNER_TEMP/pushed-release-digests.json"
-            git show "refs/remotes/pushed/$branch:.github/release-digests.json" > "$pushed"
-            before="$(git hash-object "$pushed")"
-            python3 .github/scripts/record_release_digests.py --tag "$RELEASE_TAG" \
-              --sums "$RUNNER_TEMP/release/SHA256SUMS" --digests "$pushed"
-            if [ "$(git hash-object "$pushed")" != "$before" ]; then
-              echo "::error::Branch $branch exists but does not record $RELEASE_TAG. Delete the branch, then run this job again."
+          if [ -n "$commit" ]; then
+            why="$(why_not_the_recording "$commit")"
+            if [ -n "$why" ]; then
+              echo "::error::Branch $branch exists, but it does not only record $RELEASE_TAG: $why. Delete the branch, then run this job again."
               exit 1
             fi
             echo "Opening the pull request from $branch, which an earlier attempt pushed."
@@ -255,11 +299,22 @@ jobs:
             git switch -c "$branch"
             git add .github/release-digests.json
             git commit -q -m "ci: record $RELEASE_TAG's spiced digests"
+            commit="$(git rev-parse HEAD)"
             remote_git push -q "$remote" "HEAD:refs/heads/$branch"
           fi
-          gh pr create --repo "$GITHUB_REPOSITORY" --base trunk --head "$branch" \
+          url="$(gh pr create --repo "$GITHUB_REPOSITORY" --base trunk --head "$branch" \
             --title "ci: record $RELEASE_TAG's spiced digests" \
-            --body "Records the spiced archive digests of $RELEASE_TAG from its attested SHA256SUMS in .github/release-digests.json, so trunk's upgrade scripts and benchmarks can run it. Opened by publish_release run $GITHUB_RUN_ID."
+            --body "Records the spiced archive digests of $RELEASE_TAG from its attested SHA256SUMS in .github/release-digests.json, so trunk's upgrade scripts and benchmarks can run it. Opened by publish_release run $GITHUB_RUN_ID.")"
+          # The branch can move between the check above and the pull request, so the pull request
+          # stays open only at the commit this job pushed or checked.
+          head="$(gh pr view "$url" --repo "$GITHUB_REPOSITORY" --json headRefOid --jq .headRefOid)"
+          if [ "$head" != "$commit" ]; then
+            gh pr close "$url" --repo "$GITHUB_REPOSITORY" \
+              --comment "Closed by publish_release run $GITHUB_RUN_ID: $branch moved to $head while this pull request was opened from $commit, which records $RELEASE_TAG."
+            echo "::error::$branch moved to $head while this job opened $url from $commit, so this job closed it. Delete the branch, then run this job again."
+            exit 1
+          fi
+          echo "Opened $url, which records $RELEASE_TAG."
 
   install-site:
     environment: secret-free

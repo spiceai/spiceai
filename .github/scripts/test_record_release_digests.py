@@ -14,23 +14,44 @@ import record_release_digests as r
 DIGESTS = Path(__file__).resolve().parents[1] / "release-digests.json"
 WORKFLOW = Path(__file__).resolve().parents[1] / "workflows" / "publish_release.yml"
 
-# A `gh` that answers from the environment: `release view` and `pr list` print FAKE_RELEASE_JSON and
-# FAKE_PR_LIST_JSON through the call's own `--jq`, and `pr create` fails while FAKE_CREATE_FAILS is 1.
-# Each call is logged to FAKE_GH_LOG.
+# A `gh` that answers from the environment and from the local remote FAKE_REMOTE: `release view`
+# and `pr list` print FAKE_RELEASE_JSON and FAKE_PR_LIST_JSON through the call's own `--jq`.
+# `pr create` fails while FAKE_CREATE_FAILS is 1, and otherwise runs FAKE_CREATE_HOOK first, as
+# someone who pushes while the pull request is opened. `pr view` reads the created pull request's
+# head from the remote, and `api .../compare/A...B` answers GitHub's `status` from the remote's
+# history. Each call is logged to FAKE_GH_LOG.
 FAKE_GH = """#!/usr/bin/env bash
 set -euo pipefail
 echo "gh $*" >> "$FAKE_GH_LOG"
 jq_expr=""
+head=""
 args=("$@")
 for ((i = 0; i < ${#args[@]}; i++)); do
   if [ "${args[$i]}" = --jq ]; then jq_expr="${args[$((i + 1))]}"; fi
+  if [ "${args[$i]}" = --head ]; then head="${args[$((i + 1))]}"; fi
 done
+remote() { git --git-dir="$FAKE_REMOTE" "$@"; }
 case "$1 $2" in
   "release view") jq -r "$jq_expr" <<<"$FAKE_RELEASE_JSON" ;;
   "pr list") jq -r "$jq_expr" <<<"$FAKE_PR_LIST_JSON" ;;
   "pr create")
     if [ "${FAKE_CREATE_FAILS:-0}" = 1 ]; then echo "HTTP 502" >&2; exit 1; fi
+    if [ -n "${FAKE_CREATE_HOOK:-}" ]; then bash -c "$FAKE_CREATE_HOOK" >&2; fi
+    echo "$head" > "$FAKE_GH_LOG.head"
     echo "https://github.com/spiceai/spiceai/pull/1" ;;
+  "pr view")
+    oid="$(remote rev-parse "refs/heads/$(cat "$FAKE_GH_LOG.head")")"
+    jq -n --arg oid "$oid" '{headRefOid: $oid}' | jq -r "$jq_expr" ;;
+  "pr close") ;;
+  "api repos/spiceai/spiceai/compare/"*)
+    range="${2##*/compare/}"
+    base="$(remote rev-parse "${range%%...*}^{commit}")"
+    tip="$(remote rev-parse "${range##*...}^{commit}")"
+    if [ "$base" = "$tip" ]; then status=identical
+    elif remote merge-base --is-ancestor "$base" "$tip"; then status=ahead
+    elif remote merge-base --is-ancestor "$tip" "$base"; then status=behind
+    else status=diverged; fi
+    jq -n --arg status "$status" '{status: $status}' | jq -r "$jq_expr" ;;
   *) echo "unexpected gh call: $*" >&2; exit 2 ;;
 esac
 """
@@ -165,6 +186,7 @@ class RecordDigestsJobTest(unittest.TestCase):
             "RUNNER_TEMP": str(self.runner_temp),
             "RELEASE_TAG": self.TAG,
             "FAKE_GH_LOG": str(self.log),
+            "FAKE_REMOTE": str(self.remote),
             "FAKE_RELEASE_JSON": '{"isDraft": false, "isPrerelease": false}',
             "FAKE_PR_LIST_JSON": "[]",
         })
@@ -181,9 +203,9 @@ class RecordDigestsJobTest(unittest.TestCase):
                               capture_output=True, text=True, timeout=60)
 
     def checkout(self, name):
-        """A fresh checkout of trunk, as each attempt of the job makes."""
+        """A fresh checkout of trunk's tip alone, as actions/checkout makes for each attempt of the job."""
         path = self.tmp / name
-        self.git(self.tmp, "clone", "-q", "-b", "trunk", str(self.remote), str(path))
+        self.git(self.tmp, "clone", "-q", "--depth", "1", "-b", "trunk", self.remote.as_uri(), str(path))
         return path
 
     def open_pr(self, cwd, **env):
@@ -206,13 +228,130 @@ class RecordDigestsJobTest(unittest.TestCase):
         self.assertEqual(len(creates), 2, creates)
         self.assertIn(f"--head release-digests/{self.TAG}", creates[-1])
 
+    def test_a_retry_after_trunk_moved_on_reuses_the_branch(self):
+        first = self.open_pr(self.checkout("attempt-1"), FAKE_CREATE_FAILS="1")
+        self.assertNotEqual(first.returncode, 0, first.stdout + first.stderr)
+        pushed = self.remote_branch()
+        mover = self.tmp / "mover"
+        self.git(self.tmp, "clone", "-q", "-b", "trunk", str(self.remote), str(mover))
+        (mover / "README.md").write_text("trunk moved on\n")
+        self.git(mover, "add", "README.md")
+        self.git(mover, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "-m", "later")
+        self.git(mover, "push", "-q", "origin", "trunk")
+        second = self.open_pr(self.checkout("attempt-2"))
+        self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
+        self.assertIn("which an earlier attempt pushed", second.stdout)
+        self.assertEqual(self.remote_branch(), pushed, "the retry reuses the branch it finds")
+        self.assertIn("gh api repos/spiceai/spiceai/compare/", self.log.read_text())
+
     def test_an_open_recording_pull_request_is_left_as_it_is(self):
-        proc = self.open_pr(self.checkout("attempt"),
-                            FAKE_PR_LIST_JSON='[{"url": "https://github.com/spiceai/spiceai/pull/7", "isCrossRepository": false}]')
+        first = self.open_pr(self.checkout("attempt-1"))
+        self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+        pushed = self.remote_branch()
+        self.log.write_text("")
+        proc = self.open_pr(self.checkout("attempt-2"), FAKE_PR_LIST_JSON=json.dumps(
+            [{"url": "https://github.com/spiceai/spiceai/pull/7", "headRefOid": pushed, "isCrossRepository": False}]))
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertIn("https://github.com/spiceai/spiceai/pull/7", proc.stdout)
-        self.assertEqual(self.remote_branch(), "", "nothing is pushed")
+        self.assertEqual(self.remote_branch(), pushed, "nothing is pushed")
         self.assertNotIn("gh pr create", self.log.read_text())
+
+    def push_branch(self, edit, parent="trunk"):
+        """Push release-digests/<tag> as someone else could: one commit on `parent`, made by `edit`."""
+        other = self.tmp / "other"
+        if not other.exists():
+            self.git(self.tmp, "clone", "-q", str(self.remote), str(other))
+        self.git(other, "checkout", "-q", "--detach", f"origin/{parent}" if parent == "trunk" else parent)
+        edit(other)
+        self.git(other, "add", "-A")
+        self.git(other, "-c", "user.name=github-actions[bot]",
+                 "-c", "user.email=41898282+github-actions[bot]@users.noreply.github.com",
+                 "commit", "-q", "-m", f"ci: record {self.TAG}'s spiced digests")
+        self.git(other, "push", "-q", "origin", f"HEAD:refs/heads/release-digests/{self.TAG}")
+        return self.remote_branch()
+
+    def record_the_tag(self, checkout, **changes):
+        """Record this release's true digests in `checkout`, with `changes` to other releases."""
+        path = checkout / ".github" / "release-digests.json"
+        document = json.loads(path.read_text())
+        document = r.record(document, self.TAG, (self.runner_temp / "release" / "SHA256SUMS").read_text())
+        for tag, entry in changes.items():
+            document["releases"][tag] = entry
+        path.write_text(json.dumps(document, indent=2) + "\n")
+
+    def assert_refused(self, proc, reason):
+        self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn(reason, proc.stdout + proc.stderr)
+        self.assertNotIn("gh pr create", self.log.read_text())
+
+    def test_a_pushed_branch_that_changes_another_release_is_refused(self):
+        oldest = next(iter(json.loads(DIGESTS.read_text())["releases"]))
+        self.push_branch(lambda co: self.record_the_tag(
+            co, **{oldest: {asset: "f" * 64 for asset in r.ASSETS}, "v2.4.99": {asset: "e" * 64 for asset in r.ASSETS}}))
+        self.assert_refused(self.open_pr(self.checkout("attempt")),
+                            f"changes .github/release-digests.json other than recording {self.TAG}")
+
+    def test_a_pushed_branch_that_changes_another_file_is_refused(self):
+        def edit(co):
+            self.record_the_tag(co)
+            (co / ".github" / "workflows").mkdir(parents=True, exist_ok=True)
+            (co / ".github" / "workflows" / "other.yml").write_text("on: push\n")
+        self.push_branch(edit)
+        self.assert_refused(self.open_pr(self.checkout("attempt")), "changes files other than .github/release-digests.json")
+
+    def test_a_pushed_branch_on_a_commit_off_trunk_is_refused(self):
+        # The parent changes an older release, and the branch's own commit only records this one, so the
+        # pull request, which compares with trunk, would change both.
+        oldest = next(iter(json.loads(DIGESTS.read_text())["releases"]))
+        other = self.tmp / "other"
+        self.git(self.tmp, "clone", "-q", str(self.remote), str(other))
+        path = other / ".github" / "release-digests.json"
+        document = json.loads(path.read_text())
+        document["releases"][oldest] = {asset: "f" * 64 for asset in r.ASSETS}
+        path.write_text(json.dumps(document, indent=2) + "\n")
+        self.git(other, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "-am", "off trunk")
+        self.push_branch(self.record_the_tag, parent="HEAD")
+        self.assert_refused(self.open_pr(self.checkout("attempt")), "is not on trunk")
+
+    def test_a_pushed_branch_of_more_than_one_commit_is_refused(self):
+        self.push_branch(lambda co: (co / "README.md").write_text("x\n"))
+        self.push_branch(self.record_the_tag, parent="HEAD")
+        self.assert_refused(self.open_pr(self.checkout("attempt")), "is not on trunk")
+
+    def test_a_pushed_merge_commit_is_refused(self):
+        # Its tree is trunk's with this release recorded, but it brings another history with it.
+        other = self.tmp / "other"
+        self.git(self.tmp, "clone", "-q", str(self.remote), str(other))
+        self.git(other, "checkout", "-q", "--orphan", "elsewhere")
+        self.git(other, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "-m", "elsewhere")
+        self.git(other, "checkout", "-q", "--detach", "origin/trunk")
+        self.record_the_tag(other)
+        self.git(other, "add", "-A")
+        tree = self.git(other, "write-tree").strip()
+        merge = self.git(other, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit-tree", tree,
+                         "-p", "origin/trunk", "-p", "elsewhere", "-m", f"ci: record {self.TAG}'s spiced digests").strip()
+        self.git(other, "push", "-q", "origin", f"{merge}:refs/heads/release-digests/{self.TAG}")
+        self.assert_refused(self.open_pr(self.checkout("attempt")), "is not one commit on another")
+
+    def test_an_open_pull_request_from_a_branch_that_does_not_only_record_the_release_fails(self):
+        oldest = next(iter(json.loads(DIGESTS.read_text())["releases"]))
+        head = self.push_branch(lambda co: self.record_the_tag(co, **{oldest: {asset: "f" * 64 for asset in r.ASSETS}}))
+        proc = self.open_pr(self.checkout("attempt"), FAKE_PR_LIST_JSON=json.dumps(
+            [{"url": "https://github.com/spiceai/spiceai/pull/7", "headRefOid": head, "isCrossRepository": False}]))
+        self.assert_refused(proc, "https://github.com/spiceai/spiceai/pull/7")
+        self.assertIn(f"changes .github/release-digests.json other than recording {self.TAG}", proc.stdout + proc.stderr)
+
+    def test_a_branch_that_moves_while_its_pull_request_is_opened_closes_it(self):
+        mover = self.tmp / "mover"
+        self.git(self.tmp, "clone", "-q", str(self.remote), str(mover))
+        hook = (f"cd {mover} && git fetch -q origin && git checkout -q --detach origin/release-digests/{self.TAG}"
+                " && echo x > other.txt && git add other.txt"
+                " && git -c user.name=t -c user.email=t@example.invalid commit -q -m moved"
+                f" && git push -q origin HEAD:refs/heads/release-digests/{self.TAG}")
+        proc = self.open_pr(self.checkout("attempt"), FAKE_CREATE_HOOK=hook)
+        self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("so this job closed it", proc.stdout + proc.stderr)
+        self.assertIn("gh pr close https://github.com/spiceai/spiceai/pull/1", self.log.read_text())
 
     def test_a_fork_pull_request_from_a_branch_of_the_same_name_is_not_the_recording_one(self):
         # `gh pr list --head` matches a branch name in any fork too.
@@ -239,10 +378,8 @@ class RecordDigestsJobTest(unittest.TestCase):
         (other / ".github" / "release-digests.json").write_text(json.dumps(digests, indent=2) + "\n")
         self.git(other, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "-am", "other")
         self.git(other, "push", "-q", "origin", f"HEAD:refs/heads/release-digests/{self.TAG}")
-        proc = self.open_pr(self.checkout("attempt"))
-        self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        self.assertIn("already recorded with other digests", proc.stderr)
-        self.assertNotIn("gh pr create", self.log.read_text())
+        self.assert_refused(self.open_pr(self.checkout("attempt")),
+                            f"changes .github/release-digests.json other than recording {self.TAG}")
 
     def test_only_a_full_release_on_github_is_recorded(self):
         gate = "steps.release.outputs.record == 'true'"
