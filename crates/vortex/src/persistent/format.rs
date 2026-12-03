@@ -86,6 +86,7 @@ use super::segment_cache;
 use super::segment_cache::SharedSegmentCache;
 use super::sink::{FileWriterConfig, ShardSpec, VortexSink};
 use super::source::VortexSource;
+use super::upload::FileUpload;
 use super::write_observer::VortexWriteObserver;
 use crate::PrecisionExt as _;
 use crate::convert::TryToDataFusion;
@@ -314,6 +315,7 @@ pub struct VortexFormat {
     segment_cache: Option<Arc<SharedSegmentCache>>,
     write_shard: Option<WriteShardConfig>,
     write_strategy: Option<Arc<dyn LayoutStrategy>>,
+    file_upload: FileUpload,
 }
 
 impl Debug for VortexFormat {
@@ -340,6 +342,7 @@ impl Debug for VortexFormat {
                 "write_strategy",
                 &self.write_strategy.as_ref().map(|_| "configured"),
             )
+            .field("file_upload", &self.file_upload)
             .finish_non_exhaustive()
     }
 }
@@ -526,6 +529,7 @@ impl VortexFormat {
             segment_cache,
             write_shard: None,
             write_strategy: None,
+            file_upload: FileUpload::default(),
         }
     }
 
@@ -716,6 +720,15 @@ impl VortexFormat {
     pub fn with_write_strategy(&self, strategy: WriteStrategyBuilder) -> Self {
         Self {
             write_strategy: Some(strategy.build()),
+            ..self.clone()
+        }
+    }
+
+    /// Returns a format whose writes upload each file as `upload` says.
+    #[must_use]
+    pub fn with_file_upload(&self, upload: FileUpload) -> Self {
+        Self {
+            file_upload: upload,
             ..self.clone()
         }
     }
@@ -1120,6 +1133,7 @@ impl FileFormat for VortexFormat {
             FileWriterConfig {
                 session: self.session.clone(),
                 strategy: self.write_strategy.clone(),
+                upload: self.file_upload,
             },
             target_file_size,
             shard_spec,

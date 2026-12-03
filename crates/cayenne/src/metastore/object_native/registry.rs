@@ -131,6 +131,8 @@ pub struct ObjectNativeCatalog {
     routes: RwLock<Routes>,
     /// [`Self::location_id`], once read: it never changes after it is recorded.
     location_id: std::sync::OnceLock<String>,
+    /// The write units and their leases, under [`super::Access::Leased`].
+    units: Option<Arc<super::unit::Units>>,
     /// Serializes creating and dropping datasets, and deleting a dropped
     /// dataset's folder.
     pub(super) ddl: Arc<tokio::sync::Mutex<()>>,
@@ -184,22 +186,25 @@ fn sibling(prefix: &Path, name: &str) -> Path {
     Path::from_iter(parts).join(name)
 }
 
-/// Keep `domain`'s writer lease, under [`super::Access::Leased`], for as long
-/// as the catalog holds the log: renew it, or take over once it lapses.
-fn keep_lease_while_open(domain: &Arc<Domain>) {
-    let Some(every) = domain.lease_interval() else {
-        return;
-    };
-    let domain = Arc::downgrade(domain);
-    tokio::spawn(async move {
-        loop {
-            tokio::time::sleep(every).await;
-            let Some(domain) = domain.upgrade() else {
-                break;
-            };
-            domain.keep_lease().await;
-        }
-    });
+/// The write units of a catalog at `prefix` opened with `config`: `None`
+/// unless a writer lease decides which instance writes each log.
+fn units_for(
+    store: &Arc<dyn ObjectStore>,
+    prefix: &Path,
+    config: NativeCatalogConfig,
+    groups: super::WriteUnits,
+    anchor: Option<&Arc<str>>,
+) -> Option<Arc<super::unit::Units>> {
+    match config.access {
+        super::Access::Leased(settings) => Some(super::unit::Units::new(
+            Arc::clone(store),
+            sibling(prefix, "leases"),
+            settings,
+            groups,
+            anchor.map_or_else(|| Arc::from(prefix.as_ref()), Arc::clone),
+        )),
+        super::Access::Writer | super::Access::Replica => None,
+    }
 }
 
 /// A folder name a person browsing the bucket can match to its dataset.
@@ -275,7 +280,7 @@ impl ObjectNativeCatalog {
         prefix: Path,
         config: NativeCatalogConfig,
     ) -> CatalogResult<Self> {
-        Self::create_at(store, prefix, config, None).await
+        Self::create_at(store, prefix, config, None, super::WriteUnits::default()).await
     }
 
     /// Open the catalog kept in a local directory, creating it on first use. The
@@ -329,7 +334,7 @@ impl ObjectNativeCatalog {
         prefix: Path,
         config: NativeCatalogConfig,
     ) -> CatalogResult<Self> {
-        Self::open_at(store, prefix, config, None).await
+        Self::open_at(store, prefix, config, None, super::WriteUnits::default()).await
     }
 
     /// Open the log of every dataset the registry names, route each table to its
@@ -340,11 +345,12 @@ impl ObjectNativeCatalog {
         config: NativeCatalogConfig,
         registry: Domain,
         anchor: Option<Arc<str>>,
+        units: Option<Arc<super::unit::Units>>,
     ) -> CatalogResult<Self> {
         let datasets = sibling(&prefix, "datasets");
         let transactions = sibling(&prefix, "transactions");
         let registry = Arc::new(registry);
-        keep_lease_while_open(&registry);
+        registry.join_unit().await;
         let mut routes = Routes::default();
         routes.refresh(&registry, registry.tables().await);
         let entries = registry.positions_under(REGISTRY).await;
@@ -352,6 +358,7 @@ impl ObjectNativeCatalog {
             let store = Arc::clone(&store);
             let datasets = datasets.clone();
             let anchor = anchor.clone();
+            let units = units.clone();
             async move {
                 let folder = registered_folder(&name, &folder)?;
                 let prefix = datasets.join(folder.as_str());
@@ -368,6 +375,7 @@ impl ObjectNativeCatalog {
                     config.commit_each_change,
                     anchor,
                     &name,
+                    units.as_ref(),
                 )
                 .await?;
                 domain.folder = folder;
@@ -382,9 +390,12 @@ impl ObjectNativeCatalog {
                 continue;
             };
             let domain = Arc::new(domain);
-            keep_lease_while_open(&domain);
+            domain.join_unit().await;
             routes.refresh(&domain, domain.tables().await);
             routes.datasets.insert(name, domain);
+        }
+        if let Some(units) = &units {
+            units.balance_while_open();
         }
         // Only the instance that writes the registry removes its stale entries.
         if registry.data_writes.allows() {
@@ -400,6 +411,7 @@ impl ObjectNativeCatalog {
             transactions,
             routes: RwLock::new(routes),
             location_id: std::sync::OnceLock::new(),
+            units,
             ddl: Arc::new(tokio::sync::Mutex::new(())),
             dropping: Arc::new(parking_lot::Mutex::new(HashSet::new())),
             deletion_holds: parking_lot::Mutex::new(HashMap::new()),
@@ -535,36 +547,48 @@ impl ObjectNativeCatalog {
             self.config.commit_each_change,
             self.anchor.clone(),
             &name,
+            self.units.as_ref(),
         )
         .await?;
         domain.folder.clone_from(&folder);
         let domain = Arc::new(domain);
-        keep_lease_while_open(&domain);
+        domain.join_unit().await;
         let definition = options.vortex_config.definition.clone();
-        let id = domain.create_table(options).await?;
-        // The dataset's bookkeeping kept while it had no log moves to its log,
-        // which commits before the registry names it: a crash between leaves a
-        // log nothing names and the values where they were.
-        let moved = self.registry.positions_of(&name).await;
-        // The copy records the definition it is built from in the same commit.
-        domain
-            .commit_actions(
-                moved
-                    .iter()
-                    .map(|((source, partition), value)| {
-                        position(source, partition, Some(value.clone()))
-                    })
-                    .chain(definition.as_deref().map(|definition| {
-                        position(
-                            DEFINITION_KEY,
-                            "",
-                            Some(definition.record().encode_to_vec()),
-                        )
-                    }))
-                    .collect(),
-            )
-            .await?;
-        domain.commit_pending().await?;
+        // While another dataset on its consumer is refused its copy here, the
+        // new log is created under its own lease, then followed as a replica.
+        let alone = domain.write_alone().await?;
+        let created = async {
+            let id = domain.create_table(options).await?;
+            // The dataset's bookkeeping kept while it had no log moves to its log,
+            // which commits before the registry names it: a crash between leaves a
+            // log nothing names and the values where they were.
+            let moved = self.registry.positions_of(&name).await;
+            // The copy records the definition it is built from in the same commit.
+            domain
+                .commit_actions(
+                    moved
+                        .iter()
+                        .map(|((source, partition), value)| {
+                            position(source, partition, Some(value.clone()))
+                        })
+                        .chain(definition.as_deref().map(|definition| {
+                            position(
+                                DEFINITION_KEY,
+                                "",
+                                Some(definition.record().encode_to_vec()),
+                            )
+                        }))
+                        .collect(),
+                )
+                .await?;
+            domain.commit_pending().await?;
+            Ok::<_, CatalogError>((id, moved))
+        }
+        .await;
+        if alone {
+            domain.end_alone().await;
+        }
+        let (id, moved) = created?;
         let mut register = vec![position(
             REGISTRY,
             &name,
@@ -686,13 +710,23 @@ impl ObjectNativeCatalog {
             return self.registry.drop_table(name).await;
         };
         domain.reclaim_declined_lease().await;
+        // A drop replaces this dataset's copy alone, under its own lease, even
+        // while another dataset on its consumer keeps the consumer declined.
+        let alone = domain.write_alone().await?;
         let table_ids: Vec<String> = domain
             .tables()
             .await
             .into_iter()
             .map(|(id, _, _)| id)
             .collect();
-        let dropped = domain.drop_table(name).await?;
+        let dropped = domain.drop_table(name).await;
+        if alone {
+            // Followed as a replica before the lease is handed back, so a log
+            // the registry still names after a failed commit below is
+            // written by no instance that holds no lease.
+            domain.end_alone().await;
+        }
+        let dropped = dropped?;
         if own.is_some_and(|own| Arc::ptr_eq(&own, &domain)) {
             // Written before the registry forgets the name, so a log no name
             // refers to either has this marker or was never named.
@@ -743,6 +777,21 @@ impl ObjectNativeCatalog {
     /// Returns an error when the catalog must be reopened.
     pub async fn sidecar_value(&self, key: &str) -> CatalogResult<Option<Vec<u8>>> {
         self.for_key(key).sidecar_value(key).await
+    }
+
+    /// The bookkeeping value under `key`, recording `make()` first when there
+    /// is none and this instance writes the log that holds it, so concurrent
+    /// callers all get the one value recorded first. `None` on a replica while
+    /// the writer has recorded none.
+    /// # Errors
+    /// Returns an error when the catalog must be reopened, or the commit is
+    /// not accepted.
+    pub async fn sidecar_value_or_record(
+        &self,
+        key: &str,
+        make: impl FnOnce() -> Vec<u8>,
+    ) -> CatalogResult<Option<Vec<u8>>> {
+        self.for_key(key).sidecar_value_or_record(key, make).await
     }
 
     /// The counters kept under `key` by [`Self::advance_sidecar_counters`], by name.
@@ -852,7 +901,9 @@ impl ObjectNativeCatalog {
         prefix: Path,
         config: NativeCatalogConfig,
         anchor: Option<Arc<str>>,
+        groups: super::WriteUnits,
     ) -> CatalogResult<Self> {
+        let units = units_for(&store, &prefix, config, groups, anchor.as_ref());
         let registry = Domain::create_with_config(
             Arc::clone(&store),
             prefix.clone(),
@@ -860,9 +911,10 @@ impl ObjectNativeCatalog {
             true,
             anchor.clone(),
             "",
+            units.as_ref(),
         )
         .await?;
-        Self::assemble(store, prefix, config, registry, anchor).await
+        Self::assemble(store, prefix, config, registry, anchor, units).await
     }
     /// [`Self::open_or_create_at`] with explicit head-log tuning.
     /// # Errors
@@ -873,14 +925,34 @@ impl ObjectNativeCatalog {
         location: &str,
         config: NativeCatalogConfig,
     ) -> CatalogResult<Self> {
+        Self::open_or_create_at_with_units(
+            store,
+            prefix,
+            location,
+            config,
+            super::WriteUnits::default(),
+        )
+        .await
+    }
+    /// [`Self::open_or_create_at_with_config`], with the datasets that share a
+    /// change source's consumer, so one writer lease holds each group.
+    /// # Errors
+    /// Returns an error when the store cannot be used or the history is invalid.
+    pub async fn open_or_create_at_with_units(
+        store: Arc<dyn ObjectStore>,
+        prefix: Path,
+        location: &str,
+        config: NativeCatalogConfig,
+        groups: super::WriteUnits,
+    ) -> CatalogResult<Self> {
         let anchor = location_anchor(location, &prefix);
         let (mut catalog, verb) = match store.head(&prefix.clone().join("head")).await {
             Ok(_) => (
-                Self::open_at(store, prefix, config, anchor).await?,
+                Self::open_at(store, prefix, config, anchor, groups).await?,
                 "Opened",
             ),
             Err(object_store::Error::NotFound { .. }) => (
-                Self::create_at(store, prefix, config, anchor).await?,
+                Self::create_at(store, prefix, config, anchor, groups).await?,
                 "Created",
             ),
             Err(error) => return Err(invalid(error)),
@@ -903,7 +975,9 @@ impl ObjectNativeCatalog {
         prefix: Path,
         config: NativeCatalogConfig,
         anchor: Option<Arc<str>>,
+        groups: super::WriteUnits,
     ) -> CatalogResult<Self> {
+        let units = units_for(&store, &prefix, config, groups, anchor.as_ref());
         let registry = Domain::open_with_config(
             Arc::clone(&store),
             prefix.clone(),
@@ -911,9 +985,10 @@ impl ObjectNativeCatalog {
             true,
             anchor.clone(),
             "",
+            units.as_ref(),
         )
         .await?;
-        Self::assemble(store, prefix, config, registry, anchor).await
+        Self::assemble(store, prefix, config, registry, anchor, units).await
     }
     /// The store the catalog's logs are in.
     #[must_use]
@@ -956,11 +1031,12 @@ impl ObjectNativeCatalog {
                 self.config.commit_each_change,
                 self.anchor.clone(),
                 &name,
+                self.units.as_ref(),
             )
             .await?;
             domain.folder = folder;
             let domain = Arc::new(domain);
-            keep_lease_while_open(&domain);
+            domain.join_unit().await;
             let tables = domain.tables().await;
             let mut routes = self.routes.write();
             routes.refresh(&domain, tables);
@@ -986,7 +1062,7 @@ impl ObjectNativeCatalog {
             if self.registry.data_writes.allows() {
                 return Ok(());
             }
-            self.registry.follow_commits("").await?;
+            self.registry.follow_commits("", 0).await?;
             self.open_new_dataset_logs().await?;
             if self.routes.read().by_name.contains_key(name) {
                 return Ok(());
@@ -1045,6 +1121,34 @@ impl ObjectNativeCatalog {
             .datasets
             .get(name)
             .map(|domain| domain.data_writes.watch())
+    }
+
+    /// Hand back every writer lease this instance holds, at a commit boundary,
+    /// so other instances take its datasets over at once; nothing is acquired
+    /// or renewed afterwards. For a graceful shutdown, before anything else
+    /// stops.
+    pub async fn release_writer_leases(&self) {
+        if let Some(units) = &self.units {
+            units.release_all().await;
+        }
+    }
+
+    /// Follow which instance writes dataset `name`, by the identity its write
+    /// unit's lease names: this instance's own while it writes the dataset.
+    /// `None` for a dataset that is not open, or whose log has no writer
+    /// lease; the value is `None` until the lease has been read, while it
+    /// names no holder, and once this instance stops writing a dataset whose
+    /// unit it declined.
+    #[must_use]
+    pub fn writer_identity(
+        &self,
+        name: &str,
+    ) -> Option<tokio::sync::watch::Receiver<Option<Arc<str>>>> {
+        self.routes
+            .read()
+            .datasets
+            .get(name)
+            .and_then(|domain| domain.writer_identity())
     }
     /// The prefix of the dataset folders (`…/cayenne/v1/datasets`) in [`Self::store`].
     #[must_use]

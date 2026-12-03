@@ -302,6 +302,14 @@ pub(crate) async fn handle(
     // checked against the shape that will actually be written. See [`MapEntriesGuard`].
     let guard = MapEntriesGuard::for_declared(&schema);
 
+    // A `sink` dataset has no table until its first write registers one with that write's
+    // schema. Register it before the lookup below, and after the refusals above, so a node
+    // that refuses the write (such as a scheduler) registers nothing.
+    datafusion
+        .ensure_sink_dataset(path.clone(), Arc::clone(guard.write_schema()))
+        .await
+        .map_err(|e| Status::internal(format!("Failed to register sink dataset `{path}`: {e}")))?;
+
     let target_schema = datafusion
         .get_arrow_schema(path.clone())
         .await

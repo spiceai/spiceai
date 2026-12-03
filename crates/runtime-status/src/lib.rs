@@ -108,6 +108,10 @@ pub struct RuntimeStatus {
     dataset_freshness: Arc<RwLock<HashMap<String, DatasetFreshness>>>,
     /// The parent refresher that schedules each synchronized dataset.
     dataset_refresh_sources: Arc<RwLock<HashMap<TableReference, TableReference>>>,
+    /// For each dataset whose acceleration is built, whether it is shared with
+    /// other instances through one location and, if so, the instance that
+    /// writes it, by instance ID. A dataset with no entry is not known yet.
+    dataset_writers: Arc<RwLock<HashMap<TableReference, WriterEntry>>>,
     /// Tracks if the runtime is in the process of shutting down.
     is_shutdown: Arc<AtomicBool>,
     /// Controls how runtime readiness is computed.
@@ -130,6 +134,30 @@ pub struct RuntimeStatus {
     changes_decode_degraded: Arc<RwLock<HashSet<String>>>,
 }
 
+/// Which instance writes a shared acceleration, by instance ID; `None` while
+/// it is not known.
+pub type DatasetWriter = tokio::sync::watch::Receiver<Option<Arc<str>>>;
+
+/// What [`RuntimeStatus::dataset_writer`] knows about a dataset's writer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WriterKnown {
+    /// The acceleration is shared through a location; the writer's instance
+    /// ID when it is known.
+    Shared(Option<String>),
+    /// This instance alone writes the dataset.
+    NotShared,
+    /// The dataset's acceleration is not built yet, so whether it is shared,
+    /// and with which writer, is not known.
+    Unknown,
+}
+
+/// What [`RuntimeStatus`] records for a dataset whose acceleration is built.
+#[derive(Clone, Debug)]
+enum WriterEntry {
+    Shared(DatasetWriter),
+    NotShared,
+}
+
 /// Status of the outbound Spice Cloud management connection.
 ///
 /// Recorded for diagnostics and tests. Not part of [`RuntimeStatus::is_ready`]:
@@ -148,6 +176,7 @@ impl Default for RuntimeStatus {
             failed_before_first_ready: Arc::new(RwLock::new(HashSet::new())),
             dataset_freshness: Arc::new(RwLock::new(HashMap::new())),
             dataset_refresh_sources: Arc::new(RwLock::new(HashMap::new())),
+            dataset_writers: Arc::new(RwLock::new(HashMap::new())),
             is_shutdown: Arc::new(AtomicBool::new(false)),
             ready_state: Arc::new(RwLock::new(RuntimeReadyState::default())),
             shutdown_token: CancellationToken::new(),
@@ -322,9 +351,53 @@ impl RuntimeStatus {
         None
     }
 
+    /// Follow which instance writes `dataset`'s acceleration, shared with other
+    /// instances through one location: `writer` holds its instance ID, `None`
+    /// while it is not known.
+    pub fn set_dataset_writer(&self, dataset: &TableReference, writer: DatasetWriter) {
+        self.dataset_writers
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(dataset.clone(), WriterEntry::Shared(writer));
+    }
+
+    /// Note that `dataset`'s acceleration is not shared with other instances,
+    /// so this instance alone writes it.
+    pub fn set_dataset_not_shared(&self, dataset: &TableReference) {
+        self.dataset_writers
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(dataset.clone(), WriterEntry::NotShared);
+    }
+
+    /// Which instance writes `dataset`'s acceleration: [`WriterKnown::Shared`]
+    /// for one shared through a location, with the writer when it is known;
+    /// [`WriterKnown::NotShared`] for one this instance alone writes; and
+    /// [`WriterKnown::Unknown`] before its acceleration is built, when whether
+    /// it is shared is not known yet.
+    #[must_use]
+    pub fn dataset_writer(&self, dataset: &TableReference) -> WriterKnown {
+        match self
+            .dataset_writers
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(dataset)
+        {
+            Some(WriterEntry::Shared(writer)) => {
+                WriterKnown::Shared(writer.borrow().as_deref().map(str::to_string))
+            }
+            Some(WriterEntry::NotShared) => WriterKnown::NotShared,
+            None => WriterKnown::Unknown,
+        }
+    }
+
     /// Forgets `dataset`'s refresh times, when it is unloaded, so a dataset later
     /// registered under the same name starts from its own.
     pub fn remove_dataset_freshness(&self, dataset: &TableReference) {
+        self.dataset_writers
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(dataset);
         self.dataset_refresh_sources
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -2086,5 +2159,32 @@ mod tests {
             error.is_error(),
             "a held Ready applied on release must not hide a sticky decode error"
         );
+    }
+
+    /// A dataset's writer is unknown until its acceleration is built: only then
+    /// is it recorded as shared (with the location's writer) or not shared, so a
+    /// shared dataset still loading never reports this instance as its writer.
+    #[test]
+    fn dataset_writer_is_unknown_until_the_acceleration_is_built() {
+        let status = RuntimeStatus::new();
+        let shared = TableReference::bare("shared");
+        let alone = TableReference::bare("alone");
+        assert_eq!(status.dataset_writer(&shared), WriterKnown::Unknown);
+        assert_eq!(status.dataset_writer(&alone), WriterKnown::Unknown);
+
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        status.set_dataset_writer(&shared, rx);
+        status.set_dataset_not_shared(&alone);
+        assert_eq!(status.dataset_writer(&shared), WriterKnown::Shared(None));
+        assert_eq!(status.dataset_writer(&alone), WriterKnown::NotShared);
+
+        tx.send_replace(Some(Arc::from("writer-a")));
+        assert_eq!(
+            status.dataset_writer(&shared),
+            WriterKnown::Shared(Some("writer-a".to_string()))
+        );
+
+        status.remove_dataset_freshness(&shared);
+        assert_eq!(status.dataset_writer(&shared), WriterKnown::Unknown);
     }
 }
