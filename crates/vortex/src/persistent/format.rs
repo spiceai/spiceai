@@ -1173,6 +1173,35 @@ pub fn bounds_account_for_nan(stats: &StatsSet, dtype: &DType) -> bool {
             == Some(0)
 }
 
+/// A copy of `file` whose `Inexact` min/max are marked `Exact`, for building a
+/// `FilePruner` only.
+///
+/// Vortex footer statistics are the only min/max a Vortex file carries, and Vortex
+/// defines an `Inexact` min as at most the true min and an `Inexact` max as at
+/// least the true max (a truncated string max is rounded up). Footer bounds of
+/// string and binary columns are always `Inexact`. `FilePruner` reads only `Exact`
+/// bounds, because `DataFusion` treats `Inexact` as an estimate, so it would never
+/// prune on those columns. A bound wider than the data only keeps more files.
+///
+/// Never give the result to the planner: it would answer `MIN`/`MAX` from a
+/// truncated bound.
+#[must_use]
+pub fn file_with_footer_bounds_for_pruning(file: &PartitionedFile) -> PartitionedFile {
+    let mut file = file.clone();
+    if let Some(statistics) = file.statistics.as_mut() {
+        let mut exact = (**statistics).clone();
+        for column in &mut exact.column_statistics {
+            for bound in [&mut column.min_value, &mut column.max_value] {
+                if let Precision::Inexact(value) = &*bound {
+                    *bound = Precision::Exact(value.clone());
+                }
+            }
+        }
+        *statistics = Arc::new(exact);
+    }
+    file
+}
+
 /// A `Min` or `Max` bound, tagged as the column's own Arrow type.
 ///
 /// Bounds are compared against literals of the column's type. `FilterExec` builds
@@ -1488,6 +1517,48 @@ mod tests {
     use crate::convert::FromDataFusion;
     use datafusion_common::arrow::datatypes::i256;
     use datafusion_physical_plan::{StatisticsArgs, StatisticsContext};
+
+    /// Pruning reads `Inexact` footer min/max as bounds; nothing else changes, and
+    /// the file the planner keeps is left as it was.
+    #[test]
+    fn footer_bounds_for_pruning_mark_only_min_max_exact() {
+        let string = |v: &str| ScalarValue::Utf8(Some(v.to_string()));
+        let column = ColumnStatistics {
+            null_count: Precision::Inexact(3),
+            min_value: Precision::Inexact(string("apple")),
+            max_value: Precision::Inexact(string("bb")),
+            sum_value: Precision::Absent,
+            distinct_count: Precision::Inexact(2),
+            byte_size: Precision::Absent,
+        };
+        let file = PartitionedFile::new("f.vortex", 100).with_statistics(Arc::new(Statistics {
+            num_rows: Precision::Inexact(10),
+            total_byte_size: Precision::Absent,
+            column_statistics: vec![column.clone()],
+        }));
+
+        let pruning = file_with_footer_bounds_for_pruning(&file);
+        let pruned_column = &pruning
+            .statistics
+            .as_ref()
+            .expect("statistics")
+            .column_statistics[0];
+        assert_eq!(pruned_column.min_value, Precision::Exact(string("apple")));
+        assert_eq!(pruned_column.max_value, Precision::Exact(string("bb")));
+        assert_eq!(pruned_column.null_count, Precision::Inexact(3));
+        assert_eq!(pruned_column.distinct_count, Precision::Inexact(2));
+        assert_eq!(
+            pruning.statistics.as_ref().expect("statistics").num_rows,
+            Precision::Inexact(10)
+        );
+        assert_eq!(
+            file.statistics
+                .as_ref()
+                .expect("statistics")
+                .column_statistics[0],
+            column
+        );
+    }
 
     /// Equal exact bounds and no null are one distinct value; anything less certain is not.
     #[test]

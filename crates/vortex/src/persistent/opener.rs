@@ -79,6 +79,7 @@ use crate::persistent::cache::CachedVortexMetadata;
 use crate::persistent::cache::cache_footer;
 use crate::persistent::cache::can_cache_footer_after_open;
 use crate::persistent::deferred_projection::DeferredProjectionReader;
+use crate::persistent::format::file_with_footer_bounds_for_pruning;
 use crate::persistent::key_blocks;
 use crate::persistent::reader::VortexReaderFactory;
 use crate::persistent::segment_cache::SharedSegmentCache;
@@ -268,7 +269,7 @@ impl FileOpener for VortexOpener {
                     FilePruner::try_new(
                         Arc::clone(&predicate),
                         &unified_file_schema,
-                        &file,
+                        &file_with_footer_bounds_for_pruning(&file),
                         Count::default(),
                     )
                 });
