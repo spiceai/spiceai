@@ -87,7 +87,9 @@ use arrow::array::{Array, BooleanArray, RecordBatch};
 use arrow_schema::{FieldRef, Schema};
 use async_trait::async_trait;
 use datafusion::logical_expr::{Expr, Operator, Volatility};
-use datafusion::physical_expr_adapter::{DefaultPhysicalExprAdapterFactory, PhysicalExprAdapterFactory};
+use datafusion::physical_expr_adapter::{
+    DefaultPhysicalExprAdapterFactory, PhysicalExprAdapterFactory,
+};
 use datafusion::scalar::ScalarValue;
 use datafusion_datasource::PartitionedFile;
 use datafusion_physical_expr::expressions::{

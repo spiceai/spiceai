@@ -420,7 +420,10 @@ async fn new_and_compacted_files_are_filled_as_written_and_retired_files_dropped
         fixture.check(NOT_LIKE).await?;
     }
     let admitted = fixture.counters();
-    assert_eq!(admitted.fills, 4, "precondition: the admitting scans filled both files");
+    assert_eq!(
+        admitted.fills, 4,
+        "precondition: the admitting scans filled both files"
+    );
 
     fixture.insert(rows(4_000..6_000)?).await?;
     let written = fixture.counters();
@@ -432,8 +435,15 @@ async fn new_and_compacted_files_are_filled_as_written_and_retired_files_dropped
     fixture.check(LIKE).await?;
     fixture.check(NOT_LIKE).await?;
     let grown = fixture.counters();
-    assert_eq!(grown.fills, admitted.fills, "no file is evaluated by the scan");
-    assert_eq!(grown.hits, admitted.hits + 6, "all three files are answered, twice");
+    assert_eq!(
+        grown.fills, admitted.fills,
+        "no file is evaluated by the scan"
+    );
+    assert_eq!(
+        grown.hits,
+        admitted.hits + 6,
+        "all three files are answered, twice"
+    );
 
     assert!(
         fixture.table.force_full_compaction().await?,
@@ -447,7 +457,10 @@ async fn new_and_compacted_files_are_filled_as_written_and_retired_files_dropped
     fixture.check(LIKE).await?;
     fixture.check(NOT_LIKE).await?;
     let compacted = fixture.counters();
-    assert_eq!(compacted.fills, grown.fills, "no file is evaluated by the scan");
+    assert_eq!(
+        compacted.fills, grown.fills,
+        "no file is evaluated by the scan"
+    );
     assert_eq!(compacted.hits, grown.hits + compacted_writes);
 
     fixture.table.reclaim_retired_snapshots_now().await;
@@ -487,7 +500,11 @@ async fn write_filled_positions_equal_scan_filled_positions() -> TestResult {
         "precondition: two writes, two admitted conjuncts each"
     );
     let by_write = fixture.table.predicate_cache_entries();
-    assert_eq!(by_write.len(), 6, "precondition: three files, two conjuncts each");
+    assert_eq!(
+        by_write.len(),
+        6,
+        "precondition: three files, two conjuncts each"
+    );
 
     fixture.table.drop_predicate_cache_entries();
     fixture.check(LIKE).await?;
@@ -499,9 +516,14 @@ async fn write_filled_positions_equal_scan_filled_positions() -> TestResult {
         "every entry is filled again by a scan"
     );
     let by_scan = fixture.table.predicate_cache_entries();
-    assert_eq!(by_write, by_scan, "write-filled and scan-filled positions differ");
+    assert_eq!(
+        by_write, by_scan,
+        "write-filled and scan-filled positions differ"
+    );
     assert!(
-        by_scan.iter().all(|(_, _, _, positions)| !positions.is_empty()),
+        by_scan
+            .iter()
+            .all(|(_, _, _, positions)| !positions.is_empty()),
         "every file holds rows of both answers"
     );
     Ok(())
