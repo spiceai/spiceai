@@ -1,5 +1,6 @@
 name: dynamodb-upgrade
-duration: 34s
+duration: 43s
+tags: [long]
 description: >
   DynamoDB Streams change capture resumes across an upgrade in place from each
   of the last two releases: a `refresh_mode: changes` acceleration applies

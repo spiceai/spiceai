@@ -1,0 +1,135 @@
+name: object-native-cdc-churn
+duration: 293s
+tags: [long]
+description: >
+  A PostgreSQL CDC dataset whose data is in an S3 state location (#16131) keeps
+  its objects in the location bounded under 180 s of updates and deletes at a
+  fixed rate (#16133): sampled every 10 s they stay under a bound, the data
+  files and deletion vectors stay within their bounds afterwards, the table
+  still matches the source, and Cayenne never falls back to rewriting the whole
+  snapshot. The dataset first goes through the changes, restart and kill of
+  postgres-cdc-parity.yaml, so the churn starts from the files those leave.
+
+sources:
+  src: { kind: postgres }
+  # The state location.
+  lake: { kind: rustfs }
+
+variants:
+  object-native-s3: object-native-s3
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: object-native-cdc-churn
+  datasets:
+    - from: postgres:public.orders
+      name: orders
+      params: ${sources.src.params}
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: changes
+        primary_key: o_id
+        on_conflict: { o_id: upsert }
+
+defaults:
+  expect: { oracle: src }
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE orders (
+          o_id       bigint PRIMARY KEY,
+          o_custkey  integer,
+          o_status   char(1),
+          o_total    numeric(15, 2),
+          o_qty      smallint,
+          o_weight   double precision,
+          o_ratio    real,
+          o_note     text,
+          o_placed   timestamp,
+          o_updated  timestamptz,
+          o_payload  bytea
+        );
+        INSERT INTO orders
+          SELECT i, 1 + i % 500, (ARRAY['O', 'F', 'P'])[1 + i % 3], (i * 7919 % 1000000) / 100.0,
+                 (i % 50)::smallint, i * 0.125, (i % 97) / 7.0, CASE WHEN i % 10 = 0 THEN NULL ELSE 'note ' || i END,
+                 TIMESTAMP '2024-01-01 00:00:00' + i * INTERVAL '37 minutes',
+                 TIMESTAMPTZ '2024-01-01 00:00:00+00' + i * INTERVAL '41 seconds',
+                 decode(lpad(to_hex(i), 8, '0'), 'hex')
+          FROM generate_series(1, 20000) AS i;
+
+  - start: {}
+  - query: SELECT * FROM orders
+    eventually: 90s
+
+  # The history postgres-cdc-parity.yaml gives orders before its churn:
+  # single-row changes, a key change, a delete and re-insert in one
+  # transaction, one large transaction, 90 s of one commit a second, changes
+  # while stopped, and changes in flight at a kill.
+  - source-exec:
+      src:
+        - UPDATE orders SET o_note = NULL, o_total = o_total + 0.01 WHERE o_id % 101 = 0
+        - DELETE FROM orders WHERE o_id % 97 = 0
+        - UPDATE orders SET o_id = o_id + 1000000 WHERE o_id BETWEEN 100 AND 120
+        - |
+          BEGIN;
+          DELETE FROM orders WHERE o_id BETWEEN 200 AND 260;
+          INSERT INTO orders (o_id, o_custkey, o_status, o_note) SELECT i, 1, 'X', 'reinserted' FROM generate_series(200, 260) AS i;
+          COMMIT;
+        - UPDATE orders SET o_qty = (o_qty + 1) % 50, o_updated = o_updated + INTERVAL '1 day' WHERE o_id % 3 = 0
+  - query: SELECT * FROM orders
+    eventually: 90s
+  - source-exec:
+      src: |
+        DO $$
+        BEGIN
+          FOR i IN 1..90 LOOP
+            UPDATE orders SET o_qty = (o_qty + 1) % 50 WHERE o_id % 90 = i % 90;
+            COMMIT;
+            PERFORM pg_sleep(1);
+          END LOOP;
+        END $$;
+  - query: SELECT * FROM orders
+    eventually: 90s
+  - stop: {}
+  - source-exec:
+      src:
+        - INSERT INTO orders (o_id, o_custkey, o_status) SELECT i, 7, 'N' FROM generate_series(2000000, 2000500) AS i
+        - UPDATE orders SET o_status = 'S' WHERE o_custkey = 7
+  - start: {}
+  - query: SELECT * FROM orders
+    eventually: 90s
+  - source-exec:
+      src: UPDATE orders SET o_weight = o_weight * 2 WHERE o_id % 5 = 0
+  - kill-spiced: {}
+  - source-exec:
+      src: DELETE FROM orders WHERE o_id % 11 = 0
+  - start: {}
+  - query: SELECT * FROM orders
+    eventually: 90s
+
+  # The churn. The samples also trend upward, which the ledger records: a
+  # retired file is deleted only after the one-hour data file retention, so
+  # every file the churn retires is still stored when the samples are taken.
+  - background:
+      id: churn
+      source-exec: { src: "UPDATE orders SET o_qty = (o_qty + 1) % 50 WHERE o_id % 97 = ${round} % 97; DELETE FROM orders WHERE o_id % 991 = ${round} % 991" }
+      every: 1s
+  - sample-objects:
+      source: lake
+      prefix: state/cayenne/v1/datasets/orders-
+      contains: /data/
+      every: 10s
+      for: 180s
+      max-objects: 600
+  - stop-background: { id: churn }
+  - query: SELECT * FROM orders
+    eventually: 90s
+  # After 20 s with no further change.
+  - sleep: 20s
+  - assert-objects: { source: lake, prefix: state/cayenne/v1/datasets/orders-, contains: .vortex, max: 400 }
+  - assert-objects: { source: lake, prefix: state/cayenne/v1/datasets/orders-, contains: .arrow, max: 200 }
+  - assert-log: { lacks: ['falling back to full snapshot rewrite'] }
