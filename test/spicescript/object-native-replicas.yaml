@@ -294,7 +294,9 @@ steps:
     only: b
   - stop-background: { id: churn }
     only: a
-  # A reclaimed files while B's scan was held.
+  # A reclaimed files while B's scan was held. Expected to fail until #17095:
+  # with file CDC durability, the only mode in the state location, A reclaims
+  # none within the minute.
   - wait-metric: { name: cayenne_maintenance_reclaimed_files_total, labels: { table: orders, op: retired_dir_sweep }, above: 0, timeout: 60s }
     only: a
   - query: SELECT o_status, count(*) AS n, sum(o_total) AS total FROM orders GROUP BY o_status ORDER BY o_status
@@ -428,6 +430,9 @@ steps:
   # a lost location, and never cost a dataset a rebuild from its source (the
   # slot is never acknowledged past what a writer recorded) or a member stall
   # (a dataset that stops consuming its slot on purpose leaves it cleanly).
+  # Expected to fail until #17086 on whichever of B and C took over (may-pass
+  # for each): it finds the slot acknowledged past the recorded position and
+  # rebuilds, which also reads the source (the next check).
   - assert-log:
       lacks:
         - "will have its acceleration rebuilt from the source"
