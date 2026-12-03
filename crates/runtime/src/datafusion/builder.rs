@@ -2002,6 +2002,53 @@ fn decide_spark_collision(
     *keep
 }
 
+#[derive(Debug)]
+struct MissingEngineDdlHandler;
+
+impl datafusion_ddl::CatalogDdlHandler for MissingEngineDdlHandler {
+    fn name(&self) -> &'static str {
+        "cayenne"
+    }
+    fn is_target_catalog(
+        &self,
+        catalog_name: &str,
+        catalog_list: &Arc<dyn datafusion::catalog::CatalogProviderList>,
+    ) -> bool {
+        catalog_list
+            .catalog(catalog_name)
+            .is_some_and(|catalog| super::cayenne_ddl::is_cayenne_catalog(catalog.as_ref()))
+    }
+    fn create_table_exec(
+        &self,
+        _: datafusion_ddl::CreateTableParams,
+        _: Arc<dyn datafusion::catalog::CatalogProviderList>,
+        _: &datafusion::execution::SessionState,
+    ) -> datafusion::error::Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
+        Err(data_accelerator_api::planning::engine_unavailable(
+            "create a table in a Cayenne catalog",
+        ))
+    }
+    fn drop_table_exec(
+        &self,
+        _: datafusion_ddl::DropTableParams,
+        _: Arc<dyn datafusion::catalog::CatalogProviderList>,
+    ) -> datafusion::error::Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
+        Err(data_accelerator_api::planning::engine_unavailable(
+            "drop a table from a Cayenne catalog",
+        ))
+    }
+    fn create_schema_exec(
+        &self,
+        _: datafusion_ddl::CreateSchemaParams,
+        _: Arc<dyn datafusion::catalog::CatalogProviderList>,
+        _: &datafusion::execution::SessionState,
+    ) -> datafusion::error::Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
+        Err(data_accelerator_api::planning::engine_unavailable(
+            "create a schema in a Cayenne catalog",
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     fn cayenne_datafusion_builder(
@@ -5155,46 +5202,5 @@ mod tests {
             }
         });
         found
-    }
-}
-
-#[derive(Debug)]
-struct MissingEngineDdlHandler;
-
-impl datafusion_ddl::CatalogDdlHandler for MissingEngineDdlHandler {
-    fn name(&self) -> &'static str {
-        "cayenne"
-    }
-    fn is_target_catalog(
-        &self,
-        catalog_name: &str,
-        catalog_list: &Arc<dyn datafusion::catalog::CatalogProviderList>,
-    ) -> bool {
-        catalog_list
-            .catalog(catalog_name)
-            .is_some_and(|catalog| super::cayenne_ddl::is_cayenne_catalog(catalog.as_ref()))
-    }
-    fn create_table_exec(
-        &self,
-        _: datafusion_ddl::CreateTableParams,
-        _: Arc<dyn datafusion::catalog::CatalogProviderList>,
-        _: &datafusion::execution::SessionState,
-    ) -> datafusion::error::Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
-        Err(data_accelerator_api::planning::engine_unavailable())
-    }
-    fn drop_table_exec(
-        &self,
-        _: datafusion_ddl::DropTableParams,
-        _: Arc<dyn datafusion::catalog::CatalogProviderList>,
-    ) -> datafusion::error::Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
-        Err(data_accelerator_api::planning::engine_unavailable())
-    }
-    fn create_schema_exec(
-        &self,
-        _: datafusion_ddl::CreateSchemaParams,
-        _: Arc<dyn datafusion::catalog::CatalogProviderList>,
-        _: &datafusion::execution::SessionState,
-    ) -> datafusion::error::Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
-        Err(data_accelerator_api::planning::engine_unavailable())
     }
 }

@@ -283,6 +283,15 @@ pub trait EnginePhysicalCodec: Send + Sync {
 
 /// Structured planning error for operations that require the engine.
 #[must_use]
-pub fn engine_unavailable() -> datafusion::error::DataFusionError {
-    datafusion::error::DataFusionError::Configuration("Cayenne engine is unavailable. Build spiced with accelerator-cayenne to use Cayenne DDL, DML, and MERGE.".to_string())
+pub fn engine_unavailable(action: &str) -> datafusion::error::DataFusionError {
+    datafusion::error::DataFusionError::Configuration(engine_unavailable_message(action))
+}
+
+/// The message for an operation that needs the Cayenne engine in a build that
+/// does not include it.
+#[must_use]
+pub fn engine_unavailable_message(action: &str) -> String {
+    format!(
+        "Failed to {action}: this Spice build does not include the Cayenne accelerator. Use a Spice build that includes it. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+    )
 }

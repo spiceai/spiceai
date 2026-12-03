@@ -194,8 +194,13 @@ impl data_accelerator_api::EnginePhysicalCodec for CayennePhysicalCodec {
         &self,
         inputs: &[Arc<dyn datafusion::physical_plan::ExecutionPlan>],
     ) -> datafusion::error::Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
+        let input = inputs.first().ok_or_else(|| {
+            datafusion::error::DataFusionError::Internal(
+                "a Cayenne acceleration scan in a distributed plan has no input".to_string(),
+            )
+        })?;
         Ok(Arc::new(cayenne::provider::CayenneAccelerationExec::new(
-            Arc::clone(&inputs[0]),
+            Arc::clone(input),
         )))
     }
 }

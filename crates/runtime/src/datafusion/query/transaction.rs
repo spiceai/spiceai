@@ -381,7 +381,7 @@ async fn prepare_transaction(
 
     let Some(engine) = df.accelerator_engine.as_ref() else {
         return Err(TransactionError::Rejected(
-            data_accelerator_api::planning::engine_unavailable().to_string(),
+            data_accelerator_api::planning::engine_unavailable("run the transaction").to_string(),
         ));
     };
     let txn = engine.begin_transaction();
@@ -398,7 +398,10 @@ async fn prepare_transaction(
                 "transaction target '{table_name}' must be a non-partitioned Cayenne dataset with 'acceleration.write_mode: acceleration', or 'write_mode: write_back' with 'refresh_mode: changes'; other modes route writes to the federated source"
             )));
         };
-        let table_id = txn.register(provider).await;
+        let table_id = txn
+            .register(provider)
+            .await
+            .map_err(TransactionError::Plan)?;
         written.push((table_id, table_ref.clone()));
     }
 
@@ -408,7 +411,9 @@ async fn prepare_transaction(
     // marks the transaction for a fail-closed abort.
     for table_ref in &read_refs {
         if let Some(provider) = resolve_cayenne_staged(df, table_ref.table()).await {
-            txn.register_read(provider).await;
+            txn.register_read(provider)
+                .await
+                .map_err(TransactionError::Plan)?;
         }
     }
 

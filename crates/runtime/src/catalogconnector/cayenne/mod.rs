@@ -167,7 +167,9 @@ impl CatalogConnector for CayenneCatalogConnector {
             return Err(super::Error::UnableToGetCatalogProvider {
                 connector: PREFIX.to_string(),
                 connector_component: ConnectorComponent::from(catalog),
-                source: Box::new(data_accelerator_api::planning::engine_unavailable()),
+                source: Box::new(data_accelerator_api::planning::engine_unavailable(
+                    "open the Cayenne catalog",
+                )),
             });
         };
         let params = engine_params(&self.params);

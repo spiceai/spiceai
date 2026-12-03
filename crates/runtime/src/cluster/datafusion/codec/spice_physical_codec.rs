@@ -138,7 +138,11 @@ impl PhysicalExtensionCodec for SpicePhysicalCodec {
             Some(spice_physical_plan_node::Node::CayenneAcceleration(_)) => self
                 .engine_codec
                 .as_ref()
-                .ok_or_else(data_accelerator_api::planning::engine_unavailable)?
+                .ok_or_else(|| {
+                    data_accelerator_api::planning::engine_unavailable(
+                        "decode a Cayenne scan in a distributed plan",
+                    )
+                })?
                 .decode(inputs),
             Some(spice_physical_plan_node::Node::Udtf(node)) => {
                 // Decode the UdtfExec by re-invoking the UDTF

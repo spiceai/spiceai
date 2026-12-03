@@ -174,29 +174,39 @@ fn into_provider(store: Arc<dyn AcceleratedStore>) -> Option<CayenneTableProvide
     Some(Arc::try_unwrap(provider).unwrap_or_else(|shared| shared.clone_for_write_operations()))
 }
 
+fn not_a_cayenne_table() -> DataFusionError {
+    DataFusionError::Internal(
+        "a transaction participant is not a Cayenne table, so the transaction cannot cover it"
+            .to_string(),
+    )
+}
+
 pub struct CayenneEngineTransaction(pub CayenneTransaction);
 
 #[async_trait]
 impl EngineTransaction for CayenneEngineTransaction {
-    async fn register(&self, store: Arc<dyn AcceleratedStore>) -> String {
-        let Some(provider) = into_provider(store) else {
-            return String::new();
-        };
+    async fn register(
+        &self,
+        store: Arc<dyn AcceleratedStore>,
+    ) -> datafusion::error::Result<String> {
+        let provider = into_provider(store).ok_or_else(not_a_cayenne_table)?;
         let token = provider.transaction_write_token().await;
         let table_id = provider.table_id().to_string();
         self.0.register(table_id.clone(), token, provider);
-        table_id
+        Ok(table_id)
     }
 
-    async fn register_read(&self, store: Arc<dyn AcceleratedStore>) {
-        let Some(provider) = into_provider(store) else {
-            return;
-        };
+    async fn register_read(
+        &self,
+        store: Arc<dyn AcceleratedStore>,
+    ) -> datafusion::error::Result<()> {
+        let provider = into_provider(store).ok_or_else(not_a_cayenne_table)?;
         let table_id = provider.table_id().to_string();
         if !self.0.is_participant(&table_id) {
             let token = provider.transaction_write_token().await;
             self.0.register(table_id, token, provider);
         }
+        Ok(())
     }
 
     fn install(&self, request_context: &runtime_request_context::RequestContext) {

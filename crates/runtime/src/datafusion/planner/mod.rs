@@ -114,9 +114,9 @@ pub struct PlannerContext {
 
 impl PlannerContext {
     fn cayenne_dml_handler(&self) -> DFResult<Arc<dyn CatalogDmlHandler>> {
-        self.accelerator_engine
-            .as_ref()
-            .ok_or_else(data_accelerator_api::planning::engine_unavailable)?;
+        self.accelerator_engine.as_ref().ok_or_else(|| {
+            data_accelerator_api::planning::engine_unavailable("plan a write to a Cayenne table")
+        })?;
         match self.cluster_role {
             Some(ClusterRole::Scheduler) => {
                 let Some(executor_registry) = &self.executor_registry else {
@@ -126,10 +126,11 @@ impl PlannerContext {
                     ));
                 };
 
-                let engine = self
-                    .accelerator_engine
-                    .as_ref()
-                    .ok_or_else(data_accelerator_api::planning::engine_unavailable)?;
+                let engine = self.accelerator_engine.as_ref().ok_or_else(|| {
+                    data_accelerator_api::planning::engine_unavailable(
+                        "plan a write to a Cayenne table",
+                    )
+                })?;
                 Ok(engine.distributed_dml_handler(
                     Arc::clone(executor_registry),
                     Some(self.io_runtime.clone()),
@@ -141,7 +142,11 @@ impl PlannerContext {
             _ => Ok(self
                 .accelerator_engine
                 .as_ref()
-                .ok_or_else(data_accelerator_api::planning::engine_unavailable)?
+                .ok_or_else(|| {
+                    data_accelerator_api::planning::engine_unavailable(
+                        "plan a write to a Cayenne table",
+                    )
+                })?
                 .dml_handler(SPICE_DEFAULT_CATALOG, SPICE_DEFAULT_SCHEMA)),
         }
     }
@@ -354,7 +359,9 @@ async fn plan_distributed_dml(
         && let LogicalPlan::Dml(dml) = &df_plan
         && is_cayenne_table(session, &dml.table_name)
     {
-        return Err(data_accelerator_api::planning::engine_unavailable());
+        return Err(data_accelerator_api::planning::engine_unavailable(
+            "plan a write to a Cayenne table",
+        ));
     }
     if !matches!(ctx.cluster_role, Some(ClusterRole::Scheduler)) {
         return Ok(df_plan);

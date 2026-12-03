@@ -1576,9 +1576,7 @@ pub(crate) async fn discover_cayenne_tables(datafusion: &DataFusion) -> Vec<Tabl
             };
 
             // Prefer metadata-catalog discovery to avoid relying on in-memory schema cache.
-            if let Some(cayenne_schema) =
-                data_accelerator_api::engine_metadata_schema(Arc::clone(&schema))
-            {
+            if let Some(cayenne_schema) = data_accelerator_api::engine_metadata_schema(&schema) {
                 match cayenne_schema.selected_table_names().await {
                     Ok(short_names) => {
                         for short_name in short_names {

@@ -134,10 +134,21 @@ pub enum TransactionCommitError {
 pub trait EngineTransaction: Send + Sync {
     /// Takes `store`'s begin token and registers it as a participant, returning
     /// its table id.
-    async fn register(&self, store: Arc<dyn AcceleratedStore>) -> String;
+    ///
+    /// # Errors
+    /// Returns an error when `store` is not one of this engine's tables, so the
+    /// transaction cannot cover it.
+    async fn register(&self, store: Arc<dyn AcceleratedStore>)
+    -> datafusion::error::Result<String>;
 
     /// Registers `store` as a read participant unless it already is one.
-    async fn register_read(&self, store: Arc<dyn AcceleratedStore>);
+    ///
+    /// # Errors
+    /// Returns an error when `store` is not one of this engine's tables.
+    async fn register_read(
+        &self,
+        store: Arc<dyn AcceleratedStore>,
+    ) -> datafusion::error::Result<()>;
 
     /// Makes this transaction the current request's, so the engine's write path
     /// stages against it.

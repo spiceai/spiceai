@@ -63,15 +63,11 @@ pub struct EngineHooks {
 #[distributed_slice]
 pub static ENGINE_HOOKS: [EngineHooks] = [..];
 
-/// The linked engine's hooks, or `None` in a build that links no engine.
-#[must_use]
-pub fn engine_hooks() -> Option<&'static EngineHooks> {
-    ENGINE_HOOKS.first()
-}
-
 #[must_use]
 pub fn engine_store(provider: &dyn TableProvider) -> Option<Arc<dyn AcceleratedStore>> {
-    engine_hooks().and_then(|hooks| (hooks.store)(provider))
+    ENGINE_HOOKS
+        .iter()
+        .find_map(|hooks| (hooks.store)(provider))
 }
 
 #[must_use]
@@ -79,35 +75,49 @@ pub fn find_engine_store(
     provider: &dyn TableProvider,
     walk: LayerWalk,
 ) -> Option<Arc<dyn AcceleratedStore>> {
-    engine_hooks().and_then(|hooks| (hooks.find_store)(provider, walk))
+    ENGINE_HOOKS
+        .iter()
+        .find_map(|hooks| (hooks.find_store)(provider, walk))
 }
 
 #[must_use]
 pub fn is_engine_table(provider: &dyn TableProvider) -> bool {
-    engine_hooks().is_some_and(|hooks| (hooks.is_engine_table)(provider))
+    ENGINE_HOOKS
+        .iter()
+        .any(|hooks| (hooks.is_engine_table)(provider))
 }
 
 #[must_use]
 pub fn is_engine_partition_creator(creator: &dyn Any) -> bool {
-    engine_hooks().is_some_and(|hooks| (hooks.is_engine_partition_creator)(creator))
+    ENGINE_HOOKS
+        .iter()
+        .any(|hooks| (hooks.is_engine_partition_creator)(creator))
 }
 
 #[must_use]
 pub fn engine_table_statistics(provider: &dyn TableProvider) -> Option<Statistics> {
-    engine_hooks().and_then(|hooks| (hooks.optimizer_table_statistics)(provider))
+    ENGINE_HOOKS
+        .iter()
+        .find_map(|hooks| (hooks.optimizer_table_statistics)(provider))
 }
 
 #[must_use]
 pub fn is_engine_catalog(catalog: &dyn CatalogProvider) -> bool {
-    engine_hooks().is_some_and(|hooks| (hooks.is_engine_catalog)(catalog))
+    ENGINE_HOOKS
+        .iter()
+        .any(|hooks| (hooks.is_engine_catalog)(catalog))
 }
 
 #[must_use]
-pub fn engine_metadata_schema(schema: Arc<dyn SchemaProvider>) -> Option<Arc<dyn MetadataSchema>> {
-    engine_hooks().and_then(|hooks| (hooks.metadata_schema)(schema))
+pub fn engine_metadata_schema(schema: &Arc<dyn SchemaProvider>) -> Option<Arc<dyn MetadataSchema>> {
+    ENGINE_HOOKS
+        .iter()
+        .find_map(|hooks| (hooks.metadata_schema)(Arc::clone(schema)))
 }
 
 #[must_use]
 pub fn has_engine_transaction(request_context: &RequestContext) -> bool {
-    engine_hooks().is_some_and(|hooks| (hooks.has_active_transaction)(request_context))
+    ENGINE_HOOKS
+        .iter()
+        .any(|hooks| (hooks.has_active_transaction)(request_context))
 }

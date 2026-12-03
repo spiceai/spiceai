@@ -62,10 +62,9 @@ pub(super) async fn plan_distributed_merge(
     ctx: &PlannerContext,
     original_sql: &str,
 ) -> DFResult<LogicalPlan> {
-    let engine = ctx
-        .accelerator_engine
-        .as_ref()
-        .ok_or_else(data_accelerator_api::planning::engine_unavailable)?;
+    let engine = ctx.accelerator_engine.as_ref().ok_or_else(|| {
+        data_accelerator_api::planning::engine_unavailable("plan MERGE on a Cayenne table")
+    })?;
     let Statement::Statement(sql_stmt) = statement else {
         return Err(DataFusionError::Internal(
             "Expected Statement::Statement for MERGE".to_string(),
@@ -225,8 +224,7 @@ async fn validate_target_metadata(
 
     // The engine's metastore view of the schema covers every Cayenne table
     // shape (plain and partitioned).
-    let Some(cayenne_schema) = data_accelerator_api::engine_metadata_schema(Arc::clone(&schema))
-    else {
+    let Some(cayenne_schema) = data_accelerator_api::engine_metadata_schema(&schema) else {
         // Not a Cayenne schema — skip validation (caller already verified
         // this is a Cayenne catalog table via `is_cayenne_table`).
         return Ok(());

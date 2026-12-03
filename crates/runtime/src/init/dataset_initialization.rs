@@ -996,7 +996,9 @@ mod tests {
             _on_keys: &[(String, String)],
             _assignment_sql: &[(String, String)],
         ) -> datafusion::error::Result<data_accelerator_api::LocalMergePlanInput> {
-            Err(data_accelerator_api::planning::engine_unavailable())
+            Err(data_accelerator_api::planning::engine_unavailable(
+                "open a catalog",
+            ))
         }
         fn install_logical_rules(
             &self,
