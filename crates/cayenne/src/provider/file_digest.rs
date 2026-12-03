@@ -186,7 +186,9 @@ mod tests {
     #[test]
     fn streamed_digest_equals_one_shot_digest() {
         // Larger than the streaming chunk, so the hash spans several reads.
-        let bytes: Vec<u8> = (0..(3 << 20) + 17).map(|i| (i % 251) as u8).collect();
+        let bytes: Vec<u8> = (0_usize..(3 << 20) + 17)
+            .map(|i| u8::try_from(i % 251).expect("below 256"))
+            .collect();
         assert_eq!(
             compute_reader(bytes.as_slice()).expect("in-memory read"),
             compute(&bytes)
@@ -198,7 +200,9 @@ mod tests {
     fn check_file_detects_a_same_size_flip() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("part.vortex");
-        let mut bytes: Vec<u8> = (0..(2 << 20)).map(|i| (i % 253) as u8).collect();
+        let mut bytes: Vec<u8> = (0_usize..(2 << 20))
+            .map(|i| u8::try_from(i % 253).expect("below 256"))
+            .collect();
         std::fs::write(&path, &bytes).expect("write");
         let digest = compute(&bytes);
         assert_eq!(
