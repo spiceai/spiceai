@@ -281,6 +281,8 @@ steps:
     only: object-native-s3
   - assert-objects: { source: lake, prefix: state/cayenne/v1/datasets/orders-, contains: .vortex, max: 400 }
     only: object-native-s3
+  # Each CDC commit writes its deletion vectors as their own objects, so the
+  # churn leaves more than this bound; the ledger expects that until #17073.
   - assert-objects: { source: lake, prefix: state/cayenne/v1/datasets/orders-, contains: .arrow, max: 200 }
     only: object-native-s3
   - assert-log: { lacks: ['falling back to full snapshot rewrite'] }
