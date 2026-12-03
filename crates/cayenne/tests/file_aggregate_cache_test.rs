@@ -391,10 +391,6 @@ impl Fixture {
         let mut fifteen = Phase::default();
         for (name, statement) in STATEMENTS {
             let sql = statement.replace("{now}", now);
-            if *name == "paths" {
-                let plan = rendered(&self.ctx, &format!("EXPLAIN VERBOSE {sql}")).await?;
-                eprintln!("DEBUG {label} {name} PLAN {plan:?}");
-            }
             let before = self.table.file_aggregate_cache_counters();
             let actual = rendered(&self.ctx, &sql).await?;
             let after = self.table.file_aggregate_cache_counters();

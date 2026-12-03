@@ -69,6 +69,7 @@ use datafusion_datasource::file_groups::FileGroup;
 use datafusion_datasource::file_scan_config::FileScanConfig;
 use datafusion_datasource::source::DataSourceExec;
 use datafusion_physical_expr::expressions::BinaryExpr;
+use datafusion_physical_expr::projection::{ProjectionExpr, ProjectionExprs};
 use datafusion_physical_expr::utils::split_conjunction;
 use datafusion_physical_expr::{PhysicalExpr, PhysicalExprRef};
 use futures::future::BoxFuture;
@@ -431,20 +432,31 @@ struct Matched {
 /// The parts of `plan` a cached run rebuilds, when `plan` is a partial
 /// aggregate over a Cayenne file scan whose shape the cache can key: through
 /// projections, filters, casts, byte counting, round-robin repartitioning and
-/// unions whose other inputs hold only in-memory rows. `None` for any other node, nested Cayenne scan,
-/// expression that is not deterministic, or scan with a limit or partition
-/// columns.
+/// unions whose other inputs hold only in-memory rows. `None` for any other
+/// node, nested Cayenne scan, expression that is not deterministic, or scan
+/// with a limit or partition columns.
+///
+/// The shape does not depend on where the optimizer placed a projection: the
+/// projections between the scan and the aggregate are composed with the scan's
+/// own into one projection over the table's file columns, and each filter is
+/// rewritten over those columns. Nodes that change neither rows nor columns
+/// (byte counting, cooperative yielding, round-robin repartitioning, unions with
+/// in-memory rows) are not part of it, since whether they are there depends on
+/// the file count or on whether in-memory rows exist at the time.
 fn match_plan(plan: &Arc<dyn ExecutionPlan>) -> Option<Matched> {
     let aggregate = plan.downcast_ref::<AggregateExec>()?;
     let mut parts = Vec::new();
     aggregate_parts(aggregate, &mut parts)?;
     let mut cache: Option<Arc<FileAggregateCache>> = None;
     let mut memory = Vec::new();
+    // The projections, filters and casts from the aggregate down, outermost
+    // first.
+    let mut shaping: Vec<&Arc<dyn ExecutionPlan>> = Vec::new();
     let mut node = aggregate.input();
     loop {
         if let Some((config, source)) = vortex_scan(node) {
             let cache = cache?;
-            scan_parts(node, config, source, &mut parts)?;
+            scan_parts(config, source, &shaping, &mut parts)?;
             return Some(Matched {
                 cache,
                 scan: Arc::clone(node),
@@ -455,68 +467,42 @@ fn match_plan(plan: &Arc<dyn ExecutionPlan>) -> Option<Matched> {
             });
         }
         if let Some(projection) = node.downcast_ref::<ProjectionExec>() {
-            parts.push(Part::Tag("projection"));
-            parts.push(Part::Number(projection.expr().len() as u64));
-            for expr in projection.expr() {
-                if !is_deterministic(&expr.expr) {
-                    return None;
-                }
-                parts.push(Part::Expr(Arc::clone(&expr.expr)));
-                parts.push(Part::Text(Arc::from(expr.alias.as_str())));
-            }
+            shaping.push(node);
             node = projection.input();
         } else if let Some(filter) = node.downcast_ref::<FilterExec>() {
             if filter.fetch().is_some() || !is_deterministic(filter.predicate()) {
                 return None;
             }
-            parts.push(Part::Tag("filter"));
-            parts.push(Part::Expr(Arc::clone(filter.predicate())));
-            match filter.projection() {
-                Some(projection) => {
-                    parts.push(Part::Number(projection.len() as u64));
-                    parts.extend(projection.iter().map(|&index| Part::Number(index as u64)));
-                }
-                None => parts.push(Part::Tag("all_columns")),
-            }
+            shaping.push(node);
             node = filter.input();
         } else if node.is::<SchemaCastScanExec>() {
-            parts.push(Part::Tag("schema_cast"));
-            parts.push(Part::Schema(node.schema()));
+            shaping.push(node);
             node = single_child(node)?;
         } else if let Some(cayenne) = node.downcast_ref::<CayenneAccelerationExec>() {
             if cache.is_some() {
                 return None;
             }
             cache = Some(Arc::clone(cayenne.file_aggregate_cache()?));
-            parts.push(Part::Tag("cayenne"));
             node = single_child(node)?;
-        } else if node.is::<BytesProcessedExec>() {
-            parts.push(Part::Tag("bytes_processed"));
-            node = single_child(node)?;
-        } else if node.is::<CooperativeExec>() {
-            parts.push(Part::Tag("cooperative"));
+        } else if node.is::<BytesProcessedExec>()
+            || node.is::<CooperativeExec>()
+            // Narrows the files only by a completed dynamic filter, which a
+            // cached run refuses (see `classify_files`).
+            || node.is::<RuntimeRestrictedScanExec>()
+        {
             node = single_child(node)?;
         } else if let Some(repartition) = node.downcast_ref::<RepartitionExec>() {
             // Spreads the scan's batches over more partitions when it has few
-            // files; it changes no row, and whether it is there depends on the
-            // file count, so it is not part of the shape. A file's own plan
-            // leaves it out (see `file_plan`).
+            // files. A file's own plan leaves it out (see `file_plan`).
             if !matches!(repartition.partitioning(), Partitioning::RoundRobinBatch(_))
                 || repartition.preserve_order()
             {
                 return None;
             }
             node = repartition.input();
-        } else if node.is::<RuntimeRestrictedScanExec>() {
-            // Narrows the files only by a completed dynamic filter, which a
-            // cached run refuses (see `plan_cached_run`).
-            parts.push(Part::Tag("runtime_restricted"));
-            node = single_child(node)?;
         } else if let Some(union) = node.downcast_ref::<UnionExec>() {
-            // The union of the table's file scan and its in-memory rows, beneath
-            // the Cayenne scan. Whether in-memory rows are there changes from
-            // run to run and changes no file's state, so the union is not part
-            // of the shape.
+            // The union of the table's file scan and its in-memory rows,
+            // beneath the Cayenne scan.
             cache.as_ref()?;
             let mut files = None;
             for input in union.inputs() {
@@ -612,38 +598,74 @@ fn aggregate_parts(aggregate: &AggregateExec, parts: &mut Vec<Part>) -> Option<(
     Some(())
 }
 
-/// The canonical form of the file scan, without its filter (keyed per file as
-/// the conjuncts the file does not prove) and its files.
+/// The canonical form of the file scan and the projections, filters and casts
+/// above it (`shaping`, outermost first), without the scan's filter (keyed per
+/// file as the conjuncts the file does not prove) and its files.
 fn scan_parts(
-    scan: &Arc<dyn ExecutionPlan>,
     config: &FileScanConfig,
     source: &VortexSource,
+    shaping: &[&Arc<dyn ExecutionPlan>],
     parts: &mut Vec<Part>,
 ) -> Option<()> {
     if config.limit.is_some() || !config.table_partition_cols().is_empty() {
         return None;
     }
+    let file_schema = config.file_schema();
     parts.push(Part::Tag("vortex_scan"));
-    parts.push(Part::Schema(Arc::clone(config.file_schema())));
-    parts.push(Part::Schema(scan.schema()));
-    match FileSource::projection(source) {
-        Some(projection) => {
-            parts.push(Part::Number(projection.iter().count() as u64));
-            for expr in projection.iter() {
-                if !is_deterministic(&expr.expr) {
-                    return None;
-                }
-                parts.push(Part::Expr(Arc::clone(&expr.expr)));
-                parts.push(Part::Text(Arc::from(expr.alias.as_str())));
-            }
-        }
-        None => parts.push(Part::Tag("all_columns")),
-    }
+    parts.push(Part::Schema(Arc::clone(file_schema)));
     parts.push(Part::Tag(if config.expr_adapter_factory.is_some() {
         "adapted"
     } else {
         "unadapted"
     }));
+    // The columns above, each as an expression over the file columns.
+    let mut columns = match FileSource::projection(source) {
+        Some(projection) => projection.clone(),
+        None => {
+            let all: Vec<usize> = (0..file_schema.fields().len()).collect();
+            ProjectionExprs::from_indices(&all, file_schema)
+        }
+    };
+    for node in shaping.iter().rev() {
+        if let Some(projection) = node.downcast_ref::<ProjectionExec>() {
+            columns = columns.try_merge(projection.projection_expr()).ok()?;
+        } else if let Some(filter) = node.downcast_ref::<FilterExec>() {
+            parts.push(Part::Tag("filter"));
+            let predicate = columns.unproject_expr(filter.predicate()).ok()?;
+            if !is_deterministic(&predicate) {
+                return None;
+            }
+            parts.push(Part::Expr(predicate));
+            if let Some(kept) = filter.projection() {
+                let exprs: Vec<ProjectionExpr> = kept
+                    .iter()
+                    .map(|&index| columns.as_ref().get(index).cloned())
+                    .collect::<Option<_>>()?;
+                columns = ProjectionExprs::new(exprs);
+            }
+        } else {
+            // A schema cast: its input columns, then the types it casts to.
+            projection_parts(&columns, parts)?;
+            let schema = node.schema();
+            parts.push(Part::Tag("schema_cast"));
+            parts.push(Part::Schema(Arc::clone(&schema)));
+            let all: Vec<usize> = (0..schema.fields().len()).collect();
+            columns = ProjectionExprs::from_indices(&all, &schema);
+        }
+    }
+    projection_parts(&columns, parts)
+}
+
+fn projection_parts(columns: &ProjectionExprs, parts: &mut Vec<Part>) -> Option<()> {
+    parts.push(Part::Tag("columns"));
+    parts.push(Part::Number(columns.as_ref().len() as u64));
+    for column in columns.iter() {
+        if !is_deterministic(&column.expr) {
+            return None;
+        }
+        parts.push(Part::Expr(Arc::clone(&column.expr)));
+        parts.push(Part::Text(Arc::from(column.alias.as_str())));
+    }
     Some(())
 }
 
