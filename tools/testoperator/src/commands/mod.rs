@@ -446,6 +446,46 @@ pub(crate) async fn load_app(args: &CommonArgs) -> anyhow::Result<App> {
     Ok(app_builder.build())
 }
 
+/// `text` with each `${ env:NAME }` replaced by `lookup(NAME)`. `spiced` reads
+/// `runtime.state.location` as written, so testoperator resolves these there: a
+/// CI spicepod scopes its state to the run with `${ env:GITHUB_RUN_ID }`. Any
+/// other reference, or an unset or empty variable, is an error, never left in place.
+fn resolve_env_references(
+    text: &str,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> anyhow::Result<String> {
+    let mut resolved = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find("${") {
+        resolved.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        let end = after
+            .find('}')
+            .ok_or_else(|| anyhow::anyhow!("unclosed `${{` in '{text}'"))?;
+        let reference = after[..end].trim();
+        let name = reference
+            .strip_prefix("env:")
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "only `${{ env:NAME }}` references are resolved here, not `${{{reference}}}`"
+                )
+            })?;
+        let value = lookup(name)
+            .ok_or_else(|| anyhow::anyhow!("environment variable `{name}` is not set"))?;
+        // An empty value would collapse the run's own prefix into one every run shares.
+        anyhow::ensure!(
+            !value.is_empty(),
+            "environment variable `{name}` is set but empty"
+        );
+        resolved.push_str(&value);
+        rest = &after[end + 1..];
+    }
+    resolved.push_str(rest);
+    Ok(resolved)
+}
+
 pub(crate) async fn get_app_and_start_request(
     args: &CommonArgs,
 ) -> anyhow::Result<(App, StartRequest)> {
@@ -524,7 +564,17 @@ async fn start_request_from_app(args: &CommonArgs, app: App) -> anyhow::Result<S
     spicepod.version = Spicepod::load_exact(args.spicepod_path.clone())
         .await?
         .version;
-    let mut start_request = StartRequest::new(args.spiced_path_buf(), spicepod)?;
+    if let Some(state) = spicepod.runtime.state.as_mut() {
+        state.location = resolve_env_references(&state.location, |name| std::env::var(name).ok())
+            .map_err(|e| {
+            anyhow::anyhow!(
+                "Failed to resolve `runtime.state.location` of '{}': {e}",
+                spicepod.name
+            )
+        })?;
+    }
+    let mut start_request =
+        StartRequest::new(args.spiced_path_buf(), spicepod)?.with_ports(args.spiced_ports());
 
     if let Some(ref data_dir) = args.data_dir {
         start_request = start_request.with_data_dir(data_dir.clone());
@@ -797,6 +847,55 @@ mod tests {
 
     use super::*;
     use crate::args::dispatch::DispatchTestFile;
+
+    #[test]
+    fn resolves_env_references_and_refuses_anything_else() {
+        let lookup = |name: &str| match name {
+            "RUN" => Some("42".to_string()),
+            "ATTEMPT" => Some("1".to_string()),
+            "EMPTY" => Some(String::new()),
+            _ => None,
+        };
+        assert_eq!(
+            resolve_env_references("s3://b/state/${env:RUN}-${env:ATTEMPT}/", lookup)
+                .expect("resolves"),
+            "s3://b/state/42-1/"
+        );
+        assert_eq!(
+            resolve_env_references("s3://b/state/${env:RUN}/", lookup).expect("resolves"),
+            "s3://b/state/42/"
+        );
+        assert_eq!(
+            resolve_env_references("s3://b/${ env:RUN }/${env: RUN}", lookup).expect("resolves"),
+            "s3://b/42/42"
+        );
+        assert_eq!(
+            resolve_env_references("file:///tmp/state", lookup).expect("no references"),
+            "file:///tmp/state"
+        );
+        for (text, error) in [
+            (
+                "s3://b/${env:MISSING}/",
+                "environment variable `MISSING` is not set",
+            ),
+            (
+                "s3://b/${env:EMPTY}/",
+                "environment variable `EMPTY` is set but empty",
+            ),
+            (
+                "s3://b/${secrets:RUN}/",
+                "only `${ env:NAME }` references are resolved here, not `${secrets:RUN}`",
+            ),
+            (
+                "s3://b/${env:}/",
+                "only `${ env:NAME }` references are resolved here, not `${env:}`",
+            ),
+            ("s3://b/${env:RUN", "unclosed `${` in 's3://b/${env:RUN'"),
+        ] {
+            let err = resolve_env_references(text, lookup).expect_err(text);
+            assert_eq!(err.to_string(), error, "{text}");
+        }
+    }
 
     fn validation_args(query_set: &str) -> DatasetTestArgs {
         validation_args_at_scale(query_set, "100")

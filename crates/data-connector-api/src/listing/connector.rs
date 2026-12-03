@@ -70,7 +70,10 @@ use {
 use crate::accelerated::RegisteredAcceleratedTable;
 use crate::{
     ConnectorComponent, DataConnector, DataConnectorError, DataConnectorResult,
-    listing::infer::{infer_partitions_with_types_from_files, infer_partitions_with_types_prefix},
+    listing::infer::{
+        infer_partitions_with_types_from_files, infer_partitions_with_types_from_hive_file,
+        infer_partitions_with_types_prefix,
+    },
 };
 use app::App;
 use data_components::object::{
@@ -92,6 +95,9 @@ use runtime_object_store::registry::default_runtime_env;
 
 /// Maximum number of files to scan when validating that the schema source path contains objects with the expected extension.
 const SCHEMA_SOURCE_PATH_FILE_SCAN_LIMIT: usize = 10_000;
+
+/// Maximum data files whose directories are compared when inferring hive partition columns.
+const PARTITION_INFER_FILE_LIMIT: usize = 10;
 
 /// Maximum matching `ORC` objects whose footers are merged when inferring a
 /// collection schema. The default listing path otherwise passes only the
@@ -1771,7 +1777,7 @@ pub trait ListingTableConnector: DataConnector {
         crate::DataConnectorError::UnableToConnectInternal {
             dataconnector: format!("{self}"),
             connector_component: ConnectorComponent::from(dataset),
-            source: error.into(),
+            source: self.get_params().redact_error_source(error.into()),
         }
     }
 
@@ -2071,31 +2077,44 @@ pub trait ListingTableConnector: DataConnector {
 
         // If we should infer partitions and the path is a folder, infer the partitions from the folder structure.
         if dataset.get_param("hive_partitioning_enabled", false) && table_path.is_collection() {
-            let inferred_partitions = match schema_infer_meta {
-                Some(meta) => infer_partitions_with_types_from_files(&table_path, &[meta]),
-                None if format_selected_data_suffix(extension).is_some() => {
-                    match list_matching_listing_files(
-                        &ctx.state(),
-                        &table_path,
-                        object_store.as_ref(),
-                        extension,
-                        10,
-                    )
-                    .await
-                    {
-                        Ok(files) => infer_partitions_with_types_from_files(&table_path, &files),
-                        Err(e) => {
-                            tracing::debug!(
-                                "Failed to list files for partition inference for {}: {e}",
-                                sensitive_table_path.sanitized_url()
-                            );
-                            Ok(Vec::new())
+            let schema_source_partitions = schema_infer_meta
+                .as_ref()
+                .and_then(|meta| infer_partitions_with_types_from_hive_file(&table_path, meta));
+            let inferred_partitions = if let Some(partitions) = schema_source_partitions {
+                // The `schema_source_path` file sits in the partition layout under
+                // `table_path`, so its directories name the partitions without a listing.
+                Ok(partitions)
+            } else if schema_infer_meta.is_some()
+                || format_selected_data_suffix(extension).is_some()
+            {
+                // Infer from the data files under `table_path`. `schema_source_path` replaces
+                // only the file schema, so its file is skipped if it is under `table_path`.
+                match list_matching_listing_files(
+                    &ctx.state(),
+                    &table_path,
+                    object_store.as_ref(),
+                    extension,
+                    PARTITION_INFER_FILE_LIMIT + 1,
+                )
+                .await
+                {
+                    Ok(mut files) => {
+                        if let Some(schema_file) = &schema_infer_meta {
+                            files.retain(|file| file.location != schema_file.location);
                         }
+                        files.truncate(PARTITION_INFER_FILE_LIMIT);
+                        infer_partitions_with_types_from_files(&table_path, &files)
+                    }
+                    Err(e) => {
+                        tracing::debug!(
+                            "Failed to list files for partition inference for {}: {e}",
+                            sensitive_table_path.sanitized_url()
+                        );
+                        Ok(Vec::new())
                     }
                 }
-                None => {
-                    infer_partitions_with_types_prefix(&ctx.state(), &table_path, extension).await
-                }
+            } else {
+                infer_partitions_with_types_prefix(&ctx.state(), &table_path, extension).await
             };
             match inferred_partitions {
                 Ok(partitions) => {
@@ -2260,6 +2279,18 @@ impl<T: ListingTableConnector + Display> DataConnector for T {
                     .await
             }
         }
+    }
+
+    async fn object_store_scope(
+        &self,
+        dataset: &DatasetSpec,
+    ) -> DataConnectorResult<Option<crate::ObjectStoreScope>> {
+        let store_url = self.get_object_store_url(dataset, None)?;
+        let (_, listing_suffix) = self.get_file_format_and_extension(dataset).await?;
+        Ok(Some(crate::ObjectStoreScope {
+            store_url,
+            listing_suffix: listing_suffix.as_str().to_string(),
+        }))
     }
 
     async fn register_object_stores(
@@ -3481,6 +3512,11 @@ mod tests {
 
     const TEST_PARAMETERS: &[ParameterSpec] = LISTING_TABLE_PARAMETERS;
 
+    const HTTP_SECRET_PARAMETERS: &[ParameterSpec] = &[
+        ParameterSpec::component("password").secret(),
+        ParameterSpec::component("token").secret(),
+    ];
+
     fn setup_connector(
         path: String,
         params: HashMap<String, String>,
@@ -3498,6 +3534,56 @@ mod tests {
             connector,
             DatasetSpec::new(path, TableReference::bare("test")),
         )
+    }
+
+    #[tokio::test]
+    async fn handle_object_store_error_redacts_http_401_secret() {
+        const TOKEN: &str = "tok-secret-1-CANARY";
+        const PASSWORD: &str = "hunter2-CANARY-PW";
+        let connector = TestConnector {
+            params: Parameters::new(
+                vec![
+                    ("password".to_string(), PASSWORD.to_string().into()),
+                    ("token".to_string(), TOKEN.to_string().into()),
+                ],
+                "http",
+                HTTP_SECRET_PARAMETERS,
+            )
+            .with_secret_sources(HashMap::from([
+                (
+                    "password".to_string(),
+                    "${secrets:HTTP_PASSWORD}".to_string(),
+                ),
+                ("token".to_string(), "${secrets:HTTP_TOKEN}".to_string()),
+            ])),
+        };
+        let dataset = DatasetSpec::new(
+            "https://httpbin.org/status/401",
+            TableReference::bare("http401"),
+        );
+        let body = format!(
+            "Server returned non-2xx status code: 401 Unauthorized: \
+             invalid token {TOKEN} for user (password={PASSWORD})"
+        );
+        let error = object_store::Error::Generic {
+            store: "HTTP",
+            source: body.into(),
+        };
+        let message = connector
+            .handle_object_store_error(&dataset, error)
+            .to_string();
+        assert!(
+            !message.contains(TOKEN),
+            "resolved HTTP token leaked in dataset error: {message}"
+        );
+        assert!(
+            !message.contains(PASSWORD),
+            "resolved HTTP password leaked in dataset error: {message}"
+        );
+        assert!(
+            message.contains("401") || message.contains("Unauthorized"),
+            "redacted error should still name the HTTP failure: {message}"
+        );
     }
 
     #[tokio::test]
@@ -4843,6 +4929,83 @@ mod tests {
         assert!(message.contains("Dataset 'test'"), "{message}");
     }
 
+    async fn gzip(plain: &[u8]) -> Vec<u8> {
+        let owned = bytes::Bytes::copy_from_slice(plain);
+        let stream = futures::stream::once(async move { Ok(owned) }).boxed();
+        let mut encoded = FileCompressionType::GZIP
+            .convert_to_compress_stream(stream)
+            .expect("gzip encoder");
+        let mut acc = Vec::new();
+        while let Some(chunk) = encoded.next().await {
+            acc.extend_from_slice(&chunk.expect("compress"));
+        }
+        acc
+    }
+
+    #[tokio::test]
+    async fn create_listing_table_refuses_a_csv_gz_header_longer_than_the_limit() {
+        // The header record and its `\n` must fit in 1 MiB of decoded bytes.
+        const HEADER_LIMIT: usize = 1024 * 1024;
+        let registered = ",event_id,user_id,region,amount_cents,ts";
+        let rows = "\nx,1,10,us,100,t0\nx,2,20,eu,200,t1\n";
+        let mut long = "n".repeat(HEADER_LIMIT - registered.len());
+        long.push_str(registered);
+        long.push_str(rows);
+        let short = format!("n{registered}{rows}");
+
+        let mut params = HashMap::new();
+        params.insert("file_format".to_string(), "csv".to_string());
+        let (connector, _) = setup_connector(String::new(), params);
+        let pool: Arc<dyn MemoryPool> =
+            Arc::new(datafusion::execution::memory_pool::UnboundedMemoryPool::default());
+        let mut dirs = Vec::new();
+        let mut results = Vec::new();
+        for (name, csv) in [("long_header", long), ("short_header", short)] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("events.csv.gz");
+            std::fs::write(&path, gzip(csv.as_bytes()).await).expect("write csv.gz");
+            let table_url = format!("file://{}", path.display());
+            let dataset = DatasetSpec::new(table_url.clone(), TableReference::bare(name));
+            let url = Url::parse(&table_url).expect("url");
+            let (Some(file_format), extension) = connector
+                .get_file_format_and_extension(&dataset)
+                .await
+                .expect("csv format")
+            else {
+                panic!("expected a CSV file format");
+            };
+            assert_eq!(extension, ".csv.gz");
+            results.push(
+                connector
+                    .create_listing_table(&dataset, &url, &extension, file_format, &pool)
+                    .await,
+            );
+            dirs.push(dir);
+        }
+        let mut results = results.into_iter();
+
+        let message = results
+            .next()
+            .expect("long_header result")
+            .expect_err("a header longer than the limit must not load")
+            .to_string();
+        assert!(
+            message.contains(
+                "events.csv.gz': the header record does not end within the first 1048576 decoded bytes"
+            ),
+            "{message}"
+        );
+
+        let provider = results
+            .next()
+            .expect("short_header result")
+            .expect("the other dataset still loads");
+        assert_eq!(
+            csv_listing_sums(provider, false).await,
+            (Some(300), Some(30))
+        );
+    }
+
     fn write_events_ndjson(path: &std::path::Path, lines: &[&str]) {
         let mut text = String::new();
         for line in lines {
@@ -5801,6 +5964,138 @@ mod tests {
             .schema()
             .field_with_name("extra")
             .expect("scan-path merge must keep extra from table/data/id_extra.orc");
+    }
+
+    /// `schema_source_path` replaces only the file schema. The hive partition
+    /// columns still come from the data files under `from`, wherever the schema
+    /// file is.
+    #[tokio::test]
+    async fn create_listing_table_infers_hive_partitions_with_schema_source_path() {
+        use datafusion::parquet::arrow::ArrowWriter;
+
+        fn write_parquet(path: &std::path::Path, batch: &RecordBatch) {
+            std::fs::create_dir_all(path.parent().expect("parent directory"))
+                .expect("create directory");
+            let mut writer = ArrowWriter::try_new(
+                std::fs::File::create(path).expect("create parquet"),
+                batch.schema(),
+                None,
+            )
+            .expect("parquet writer");
+            writer.write(batch).expect("write parquet");
+            writer.close().expect("close parquet");
+        }
+
+        let data_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("value", DataType::Float64, false),
+        ]));
+        let schema_with_year = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("value", DataType::Float64, false),
+            Field::new("year", DataType::Utf8, true),
+        ]));
+
+        // (schema file path relative to the temp dir, schema of that file)
+        let cases = [
+            ("_schema/events.parquet", &data_schema),
+            ("_schema/events.parquet", &schema_with_year),
+            ("events/_schema/events.parquet", &data_schema),
+            ("events/year=2024/month=01/schema.parquet", &data_schema),
+        ];
+
+        for (schema_file, schema_file_schema) in cases {
+            let dir = tempfile::tempdir().expect("tempdir");
+            for partition in ["year=2024/month=01", "year=2025/month=02"] {
+                let batch = RecordBatch::try_new(
+                    Arc::clone(&data_schema),
+                    vec![
+                        Arc::new(arrow::array::Int64Array::from(vec![1, 2])),
+                        Arc::new(arrow::array::Float64Array::from(vec![1.5, 2.5])),
+                    ],
+                )
+                .expect("data batch");
+                write_parquet(
+                    &dir.path().join(format!("events/{partition}/part.parquet")),
+                    &batch,
+                );
+            }
+            write_parquet(
+                &dir.path().join(schema_file),
+                &RecordBatch::new_empty(Arc::clone(schema_file_schema)),
+            );
+
+            let table_url = format!("file://{}/events/", dir.path().display());
+            let mut params = HashMap::new();
+            params.insert("file_format".to_string(), "parquet".to_string());
+            let (connector, mut dataset) = setup_connector(table_url.clone(), params);
+            dataset
+                .params
+                .insert("hive_partitioning_enabled".to_string(), "true".to_string());
+            dataset.params.insert(
+                "schema_source_path".to_string(),
+                format!("file://{}/{schema_file}", dir.path().display()),
+            );
+
+            let url = Url::parse(&table_url).expect("table url");
+            let (Some(file_format), extension) = connector
+                .get_file_format_and_extension(&dataset)
+                .await
+                .expect("parquet listing format")
+            else {
+                panic!("expected a parquet file format");
+            };
+            let provider = connector
+                .create_listing_table(
+                    &dataset,
+                    &url,
+                    &extension,
+                    file_format,
+                    &(Arc::new(datafusion::execution::memory_pool::UnboundedMemoryPool::default())
+                        as Arc<dyn MemoryPool>),
+                )
+                .await
+                .expect("create_listing_table production path");
+
+            let schema = provider.schema();
+            for column in ["year", "month"] {
+                assert_eq!(
+                    schema
+                        .fields()
+                        .iter()
+                        .filter(|field| field.name() == column)
+                        .count(),
+                    1,
+                    "schema file {schema_file} must give exactly one {column} column: {schema:?}"
+                );
+            }
+
+            let ctx = SessionContext::new();
+            ctx.register_table("events", provider)
+                .expect("register listing table");
+            let batches = ctx
+                .sql("SELECT year, count(*) AS n FROM events GROUP BY year ORDER BY year")
+                .await
+                .expect("plan group by partition column")
+                .collect()
+                .await
+                .expect("run group by partition column");
+            let mut rows = Vec::new();
+            for batch in &batches {
+                for row in 0..batch.num_rows() {
+                    let year = arrow::util::display::array_value_to_string(batch.column(0), row)
+                        .expect("year renders");
+                    let n = arrow::util::display::array_value_to_string(batch.column(1), row)
+                        .expect("count renders");
+                    rows.push(format!("{year}:{n}"));
+                }
+            }
+            assert_eq!(
+                rows,
+                ["2024:2", "2025:2"],
+                "schema file {schema_file} must not change the partition values"
+            );
+        }
     }
 
     #[test]
@@ -9301,6 +9596,113 @@ mod tests {
         assert!(
             error.to_string().contains("exceeds the maximum allowed"),
             "the scan failed, but not on the page-size bound: {error}"
+        );
+    }
+
+    /// A Parquet dictionary page whose header declares more values than its body can
+    /// hold is a scan error, raised before the reader sizes the dictionary to that
+    /// count, and an honest dictionary page still reads.
+    ///
+    /// A Spice patch to `decode_page` in the `spiceai/arrow-rs` fork bounds a
+    /// dictionary page's declared value count by what its PLAIN-encoded body can
+    /// hold. Without it, the reader allocates the declared count before decoding a
+    /// value, so a small file whose dictionary pages declare far more values than
+    /// they carry makes every scan of it allocate that much. Driven through a
+    /// `DataFusion` Parquet scan, the reader path a file or object-store dataset takes.
+    #[tokio::test]
+    async fn a_dictionary_page_declaring_more_values_than_its_body_holds_is_an_error() {
+        use datafusion::execution::context::SessionContext;
+        use datafusion::parquet::arrow::ArrowWriter;
+        use datafusion::parquet::basic::Compression;
+        use datafusion::parquet::file::properties::WriterProperties;
+        use datafusion::parquet::file::reader::{FileReader, SerializedFileReader};
+        use datafusion::prelude::ParquetReadOptions;
+
+        const VALUES: [i64; 5] = [10, 20, 10, 30, 20];
+
+        async fn scan(path: &std::path::Path) -> datafusion::error::Result<Vec<RecordBatch>> {
+            SessionContext::new()
+                .read_parquet(
+                    path.to_str().expect("a UTF-8 path"),
+                    ParquetReadOptions::default(),
+                )
+                .await?
+                .collect()
+                .await
+        }
+
+        let schema = Arc::new(arrow::datatypes::Schema::new(vec![
+            arrow::datatypes::Field::new("id", arrow::datatypes::DataType::Int64, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(arrow::array::Int64Array::from(VALUES.to_vec()))],
+        )
+        .expect("builds a batch");
+        let properties = WriterProperties::builder()
+            .set_compression(Compression::UNCOMPRESSED)
+            .set_dictionary_enabled(true)
+            .build();
+        let mut file = Vec::new();
+        let mut writer = ArrowWriter::try_new(&mut file, Arc::clone(&schema), Some(properties))
+            .expect("parquet writer");
+        writer.write(&batch).expect("writes the batch");
+        writer.close().expect("closes the file");
+
+        // The dictionary holds the three distinct values: 24 bytes, room for exactly 3.
+        let reader =
+            SerializedFileReader::new(bytes::Bytes::from(file.clone())).expect("reads the footer");
+        let dictionary_offset = reader
+            .metadata()
+            .row_group(0)
+            .column(0)
+            .dictionary_page_offset()
+            .expect("the column is dictionary-encoded");
+        let dictionary_offset = usize::try_from(dictionary_offset).expect("a file offset");
+
+        // In the compact Thrift page header, the `dictionary_page_header` struct field
+        // opens with `num_values` (field 1, an i32: 0x15) and its zigzag varint, which
+        // is 0x06 for 3. 0x08 declares 4.
+        let num_values_at = file[dictionary_offset..]
+            .windows(3)
+            .position(|bytes| bytes[0] & 0x0F == 0x0C && bytes[1..] == [0x15, 0x06])
+            .map(|at| dictionary_offset + at + 2)
+            .expect("the dictionary page header declares 3 values");
+        let mut over_capacity = file.clone();
+        over_capacity[num_values_at] = 0x08;
+
+        let dir = tempfile::tempdir().expect("creates a temporary directory");
+        let honest_path = dir.path().join("honest.parquet");
+        let over_capacity_path = dir.path().join("over_capacity.parquet");
+        std::fs::write(&honest_path, &file).expect("writes the honest file");
+        std::fs::write(&over_capacity_path, &over_capacity).expect("writes the patched file");
+
+        let batches = scan(&honest_path).await.expect("scans the honest file");
+        let read: Vec<i64> = batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<arrow::array::Int64Array>()
+                    .expect("an Int64 column")
+                    .values()
+                    .to_vec()
+            })
+            .collect();
+        assert_eq!(
+            read, VALUES,
+            "the honest dictionary page has to read back unchanged"
+        );
+
+        let Err(error) = scan(&over_capacity_path).await else {
+            panic!("a dictionary page declaring 4 values in 24 bytes was decoded");
+        };
+        assert!(
+            error.to_string().contains(
+                "Dictionary page declares 4 values but its 24 bytes can hold at most 3 INT64 values"
+            ),
+            "the scan failed, but not on the dictionary bound: {error}"
         );
     }
 

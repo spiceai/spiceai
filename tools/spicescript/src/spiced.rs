@@ -77,6 +77,9 @@ pub struct Spiced {
     container: Option<ContainerRun>,
     /// The `binary` last copied into `dir` for a container to run.
     staged_from: Option<PathBuf>,
+    /// Where the latest start's output begins in `spiced.log`, which keeps the
+    /// output of every start.
+    log_start: u64,
 }
 
 /// A container `spiced` runs in: on the host's network, so it serves on the
@@ -204,6 +207,7 @@ impl Spiced {
             sessions: std::collections::HashMap::new(),
             container: None,
             staged_from: None,
+            log_start: 0,
         })
     }
 
@@ -358,6 +362,7 @@ impl Spiced {
             .create(true)
             .append(true)
             .open(self.log_path())?;
+        self.log_start = log.metadata()?.len();
         let mut command = match self.container.clone() {
             None => {
                 let mut command = Command::new(&self.binary);
@@ -562,9 +567,7 @@ impl Spiced {
                     self.log_path().display()
                 );
             }
-            if let Ok(r) = self.http_client.get(&url).send().await
-                && r.status().is_success()
-            {
+            if probe_succeeds(&self.http_client, &url, deadline).await {
                 self.wait_loaded_after_ready().await;
                 return self.wait_flight(deadline, timeout).await;
             }
@@ -657,9 +660,7 @@ impl Spiced {
             if !self.is_running() {
                 bail!("spiced exited; see {}", self.log_path().display());
             }
-            if let Ok(r) = self.http_client.get(&url).send().await
-                && r.status().is_success()
-            {
+            if probe_succeeds(&self.http_client, &url, deadline).await {
                 return Ok(());
             }
             if tokio::time::Instant::now() > deadline {
@@ -667,6 +668,60 @@ impl Spiced {
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
+    }
+
+    /// Waits for `spiced` to exit on its own with a failure whose log matches
+    /// `pattern`, for a configuration it must refuse to start with. Fails if
+    /// it answers `/health` instead, exits successfully, or is still running
+    /// after `timeout` (it is then killed).
+    pub async fn wait_exit(&mut self, timeout: Duration, pattern: &regex::Regex) -> Result<()> {
+        let url = format!("{}://127.0.0.1:{}/health", self.scheme(), self.http);
+        let deadline = tokio::time::Instant::now() + timeout;
+        let status = loop {
+            let Some(child) = self.child.as_mut() else {
+                bail!("spiced is not running");
+            };
+            if let Some(status) = child.try_wait()? {
+                break status;
+            }
+            if probe_succeeds(&self.bare_client, &url, deadline).await {
+                bail!(
+                    "spiced started and answered /health, but it was expected to exit with an error matching `{pattern}`; see {}",
+                    self.log_path().display()
+                );
+            }
+            if tokio::time::Instant::now() > deadline {
+                self.kill(false).await?;
+                bail!(
+                    "spiced was still running {timeout:?} after it started, but it was expected to exit with an error matching `{pattern}`; see {}",
+                    self.log_path().display()
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        if let Some(pid) = self.child.as_ref().and_then(Child::id) {
+            crate::cleanup::untrack_process(pid);
+        }
+        self.child = None;
+        self.flight_client = None;
+        ensure!(
+            !status.success(),
+            "spiced exited successfully, but it was expected to exit with an error matching `{pattern}`; see {}",
+            self.log_path().display()
+        );
+        // Only this start's output: `spiced.log` also holds every earlier start's.
+        let log = std::fs::read(self.log_path())
+            .with_context(|| format!("Failed to read {}", self.log_path().display()))?;
+        let start = usize::try_from(self.log_start)
+            .unwrap_or(usize::MAX)
+            .min(log.len());
+        let output = String::from_utf8_lossy(&log[start..]);
+        ensure!(
+            pattern.is_match(&output),
+            "spiced exited with {status}, but the output of this start has no line matching `{pattern}`; see {} from byte {start}",
+            self.log_path().display()
+        );
+        Ok(())
     }
 
     /// Whether `/v1/ready` answers ready.
@@ -850,11 +905,13 @@ impl Spiced {
 
     /// Runs a query presenting `key` on a connection of its own.
     /// Writes `rows` (values as text, `null` for NULL) to `dataset` with a
-    /// Flight `DoPut`, each column cast to the dataset's type.
+    /// Flight `DoPut`, each column cast to its type in `columns`, or in the dataset's
+    /// schema when `columns` is `None`.
     pub async fn flight_put(
         &self,
         dataset: &str,
         rows: &[Vec<serde_json::Value>],
+        columns: Option<arrow::datatypes::SchemaRef>,
         key: &Key,
     ) -> Result<()> {
         use arrow::array::{ArrayRef, StringArray};
@@ -864,10 +921,15 @@ impl Spiced {
             Key::Given(k) => Some(k.clone()),
         };
         let mut client = self.connect_flight(key.as_deref()).await?;
-        let schema = client
-            .get_schema(vec![dataset.to_string()])
-            .await
-            .with_context(|| format!("Failed to read the schema of '{dataset}'"))?;
+        let schema = match columns {
+            Some(columns) => columns,
+            None => Arc::new(
+                client
+                    .get_schema(vec![dataset.to_string()])
+                    .await
+                    .with_context(|| format!("Failed to read the schema of '{dataset}'"))?,
+            ),
+        };
         let mut columns: Vec<ArrayRef> = Vec::new();
         for (i, field) in schema.fields().iter().enumerate() {
             let texts: Vec<Option<String>> = rows
@@ -889,7 +951,7 @@ impl Spiced {
                 })?,
             );
         }
-        let batch = RecordBatch::try_new(Arc::new(schema), columns)?;
+        let batch = RecordBatch::try_new(schema, columns)?;
         client.publish(dataset, vec![batch]).await?;
         Ok(())
     }
@@ -897,6 +959,16 @@ impl Spiced {
     /// Runs a statement over Flight SQL `ExecuteUpdate`, returning the count
     /// of rows it reports affected.
     pub async fn flight_update(&self, sql: &str, key: &Key) -> Result<i64> {
+        let mut client = self.flight_sql_client(key).await?;
+        Ok(client.execute_update(sql.to_string(), None).await?)
+    }
+
+    /// A Flight SQL client, connected and (with a key) authenticated, for
+    /// several statements on one connection.
+    pub async fn flight_sql_client(
+        &self,
+        key: &Key,
+    ) -> Result<arrow_flight::sql::client::FlightSqlServiceClient<tonic::transport::Channel>> {
         use arrow_flight::sql::client::FlightSqlServiceClient;
         let channel =
             tonic::transport::Endpoint::from_shared(format!("http://127.0.0.1:{}", self.flight))?
@@ -912,7 +984,7 @@ impl Spiced {
         if let Some(key) = key {
             client.handshake("spicescript", &key).await?;
         }
-        Ok(client.execute_update(sql.to_string(), None).await?)
+        Ok(client)
     }
 
     /// Runs `sql` as a Flight SQL prepared statement with `parameters` bound,
@@ -968,6 +1040,7 @@ impl Spiced {
                     serde_json::Value::Number(n) if n.is_i64() => arrow::datatypes::DataType::Int64,
                     serde_json::Value::Number(_) => arrow::datatypes::DataType::Float64,
                     serde_json::Value::Bool(_) => arrow::datatypes::DataType::Boolean,
+                    serde_json::Value::Object(_) => arrow::datatypes::DataType::Binary,
                     serde_json::Value::Null => arrow::datatypes::DataType::Null,
                     _ => arrow::datatypes::DataType::Utf8,
                 };
@@ -975,7 +1048,30 @@ impl Spiced {
                     Some(arrow::datatypes::DataType::Null) | None => from_value,
                     Some(declared) => declared,
                 };
-                let column: ArrayRef = if text.is_none() {
+                let column: ArrayRef = if let Some(binary) = value.as_object() {
+                    ensure!(
+                        binary.len() == 1,
+                        "a binary parameter has only a `binary` key"
+                    );
+                    let hex = binary
+                        .get("binary")
+                        .and_then(serde_json::Value::as_str)
+                        .context("a binary parameter is {binary: <hex string>}")?;
+                    let bytes = hex::decode(hex).context("invalid hexadecimal binary parameter")?;
+                    let raw: ArrayRef =
+                        Arc::new(arrow::array::BinaryArray::from(vec![bytes.as_slice()]));
+                    ensure!(
+                        matches!(
+                            target,
+                            arrow::datatypes::DataType::Binary
+                                | arrow::datatypes::DataType::LargeBinary
+                                | arrow::datatypes::DataType::BinaryView
+                        ),
+                        "binary parameter {} has incompatible declared type {target}",
+                        i + 1
+                    );
+                    arrow::compute::cast(&raw, &target)?
+                } else if text.is_none() {
                     arrow::array::new_null_array(&target, 1)
                 } else {
                     let raw: ArrayRef = Arc::new(StringArray::from(vec![text]));
@@ -1333,5 +1429,145 @@ mod bridge_tests {
             None
         );
         assert_eq!(node_bind_port(&args(&["--node-bind-address"])), None);
+    }
+}
+
+/// How long one readiness or health probe may wait for an answer. A listener that accepts the
+/// connection and then stalls would otherwise hold a wait for the client's whole request timeout.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Whether `url` answers with a success status, waiting no later than `deadline` and no longer
+/// than [`PROBE_TIMEOUT`].
+async fn probe_succeeds(
+    client: &reqwest::Client,
+    url: &str,
+    deadline: tokio::time::Instant,
+) -> bool {
+    let until = deadline.min(tokio::time::Instant::now() + PROBE_TIMEOUT);
+    matches!(
+        tokio::time::timeout_at(until, client.get(url).send()).await,
+        Ok(Ok(response)) if response.status().is_success()
+    )
+}
+
+#[cfg(test)]
+mod wait_exit_tests {
+    use super::Spiced;
+    use std::{collections::BTreeMap, os::unix::fs::PermissionsExt, time::Duration};
+
+    /// A stand-in for `spiced` that refuses to start: the first run fails with
+    /// `first refusal`, every later run with `second refusal`.
+    fn refusing_binary(dir: &std::path::Path) -> std::path::PathBuf {
+        let path = dir.join("refusing-spiced");
+        std::fs::write(
+            &path,
+            "#!/bin/sh\nif [ -f started-once ]; then echo 'ERROR spiced: second refusal'; else touch started-once; echo 'ERROR spiced: first refusal'; fi\nexit 1\n",
+        )
+        .expect("write the stand-in binary");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+            .expect("make the stand-in binary executable");
+        path
+    }
+
+    /// Regression test: `exits:` must match the output of the start it checks,
+    /// not an earlier start's, although `spiced.log` keeps every start's.
+    #[tokio::test]
+    async fn exits_matches_only_the_output_of_its_own_start() {
+        let dir = std::env::temp_dir().join(format!(
+            "spicescript-wait-exit-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.as_nanos())
+        ));
+        std::fs::create_dir_all(&dir).expect("create the instance directory");
+        let binary = refusing_binary(&dir);
+        let mut spiced =
+            Spiced::new(binary, dir.clone(), BTreeMap::new()).expect("create the instance");
+        let first = regex::Regex::new("first refusal").expect("valid pattern");
+        let timeout = Duration::from_secs(30);
+
+        spiced.start("version: v1\n").expect("start once");
+        spiced
+            .wait_exit(timeout, &first)
+            .await
+            .expect("the first start refuses with the first pattern");
+
+        spiced.start("version: v1\n").expect("start again");
+        let err = spiced
+            .wait_exit(timeout, &first)
+            .await
+            .expect_err("the second start refused for another reason");
+        assert!(
+            err.to_string()
+                .starts_with("spiced exited with exit status: 1, but the output of this start has no line matching `first refusal`"),
+            "{err:#}"
+        );
+        let log = std::fs::read_to_string(spiced.log_path()).expect("read spiced.log");
+        assert!(
+            log.contains("first refusal") && log.contains("second refusal"),
+            "spiced.log keeps the output of every start: {log}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A stand-in for `spiced` that runs until it is killed. `exec` makes the
+    /// sleeper the process `start` spawned, so killing the instance kills it
+    /// rather than leaving it orphaned.
+    fn sleeping_binary(dir: &std::path::Path) -> std::path::PathBuf {
+        let path = dir.join("sleeping-spiced");
+        std::fs::write(&path, "#!/bin/sh\nexec sleep 60\n").expect("write the stand-in binary");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+            .expect("make the stand-in binary executable");
+        path
+    }
+
+    /// Regression test: a `/health` that accepts the connection and never answers must not
+    /// hold `exits:` past its timeout; the instance is killed when the timeout ends.
+    #[tokio::test]
+    async fn exits_ends_at_its_timeout_when_health_never_answers() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind a listener");
+        let port = listener.local_addr().expect("listener address").port();
+        let holder = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                held.push(stream);
+            }
+        });
+        let dir = std::env::temp_dir().join(format!(
+            "spicescript-wait-exit-stall-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.as_nanos())
+        ));
+        std::fs::create_dir_all(&dir).expect("create the instance directory");
+        let binary = sleeping_binary(&dir);
+        let mut spiced =
+            Spiced::new(binary, dir.clone(), BTreeMap::new()).expect("create the instance");
+        spiced.http = port;
+        spiced.start("version: v1\n").expect("start the stand-in");
+        let pattern = regex::Regex::new("never logged").expect("valid pattern");
+
+        let started = tokio::time::Instant::now();
+        let error = spiced
+            .wait_exit(Duration::from_millis(500), &pattern)
+            .await
+            .expect_err("a stand-in that never exits must fail `exits:`");
+        let waited = started.elapsed();
+
+        holder.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            error.to_string().contains("was still running"),
+            "unexpected error: {error}"
+        );
+        assert!(
+            waited < Duration::from_secs(5),
+            "`exits:` with a 500ms timeout waited {waited:?}"
+        );
     }
 }

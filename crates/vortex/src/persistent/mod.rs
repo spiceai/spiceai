@@ -18,6 +18,7 @@ mod segment_cache;
 mod sink;
 mod source;
 mod stream;
+mod upload;
 
 pub use access_plan::{
     VortexAccessPlan, VortexAccessPlanProvider, VortexRuntimeAccessPlanProvider, exclude_by_index,
@@ -31,12 +32,14 @@ pub use format::VortexTableOptions;
 pub use format::WriteShardConfig;
 pub use format::bounds_account_for_nan;
 pub use format::column_stats;
+pub use format::footer_statistics;
 pub use format::singleton_distinct_count;
 pub use segment_cache::{
     install_process_segment_cache, process_segment_cache_capacity_bytes,
     register_segment_cache_metrics,
 };
 pub use source::VortexSource;
+pub use upload::FileUpload;
 pub use write_observer::VortexWriteObserver;
 
 #[cfg(test)]

@@ -28,7 +28,10 @@ enum SecretReplacementToken {
     #[token("${")]
     Start,
 
-    #[regex(r"[a-zA-Z][a-zA-Z0-9_-]*", |lex| lex.slice().to_owned())]
+    /// A store name or key. A key can hold `.` (Kubernetes data keys such as
+    /// `tls.crt`) and start with `_` (environment variables such as
+    /// `_PG_PASS`); a store name cannot (see [`is_store_name`]).
+    #[regex(r"[a-zA-Z_][a-zA-Z0-9_.-]*", |lex| lex.slice().to_owned())]
     Identifier(String),
 
     #[token(":")]
@@ -93,6 +96,9 @@ fn parse_reference(
     let Some(Ok(SecretReplacementToken::Identifier(store_name))) = lexer.next() else {
         return None;
     };
+    if !is_store_name(&store_name) {
+        return None;
+    }
     let Some(Ok(SecretReplacementToken::Colon)) = lexer.next() else {
         return None;
     };
@@ -105,6 +111,12 @@ fn parse_reference(
     Some((store_name, key))
 }
 
+/// A store name starts with a letter and holds letters, digits, `_` and `-`,
+/// so text such as `${db.host:localhost}` is not a reference.
+fn is_store_name(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_ascii_alphabetic()) && !name.contains('.')
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -113,7 +125,7 @@ mod tests {
     fn a_reference_that_does_not_parse_leaves_later_references_found() {
         for (input, reference) in [
             (
-                "postgres://${ secrets:pg.user }:${ secrets:PG_PASS }@db/app",
+                "postgres://${ secrets:pg@user }:${ secrets:PG_PASS }@db/app",
                 "${ secrets:PG_PASS }",
             ),
             (
@@ -178,6 +190,33 @@ mod tests {
         assert_eq!(matches[1].store_name, "secret");
         assert_eq!(matches[1].key, "my_secret2");
         assert_eq!(matches[1].span, 36..58);
+    }
+
+    #[test]
+    fn keys_with_a_dot_or_a_leading_underscore_parse() {
+        for (input, key) in [
+            ("${ k8s:db.password }", "db.password"),
+            ("${ k8s:tls.crt }", "tls.crt"),
+            ("${ env:_PG_PASS }", "_PG_PASS"),
+        ] {
+            let matches: Vec<ReplacementMatch> = SecretReplacementMatcher::new(input).collect();
+            assert_eq!(matches.len(), 1, "{input}");
+            assert_eq!(matches[0].key, key, "{input}");
+            assert_eq!(matches[0].span, 0..input.len(), "{input}");
+        }
+    }
+
+    #[test]
+    fn text_that_is_not_a_reference_does_not_parse() {
+        for input in [
+            "${db.host:localhost}",
+            "${127.0.0.1:8080}",
+            "${VAR:0}",
+            "${_store:key}",
+            "${ aws:prod/db/password }",
+        ] {
+            assert_eq!(SecretReplacementMatcher::new(input).count(), 0, "{input}");
+        }
     }
 
     #[test]

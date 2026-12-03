@@ -73,7 +73,10 @@ jobs:
         id: paths
         if: github.event_name == 'merge_group'
         with:
-          base: ${{ github.event.merge_group.base_sha }}
+          # The target branch, not `base_sha` (the previous queue entry's commit): the
+          # diff must cover every change the merge would land, since the queue merges
+          # the entries below one that passes. See .github/actions/check-code-changes.
+          base: ${{ github.event.merge_group.base_ref }}
           filters: |
             model:
               - 'crates/cayenne-metastore-model/**'
@@ -187,6 +190,9 @@ jobs:
       # The dev runner image has no C toolchain, and rustc links through cc.
       - uses: $/.github/actions/setup-cc
       - uses: $/.github/actions/install-protoc
+      # liteparse-pdfium-sys's build script downloads PDFium from a GitHub release without
+      # a retry; this puts the pinned archive where it looks first.
+      - uses: $/.github/actions/setup-pdfium
       - uses: $/.github/actions/setup-nextest
 
       - name: Start RustFS

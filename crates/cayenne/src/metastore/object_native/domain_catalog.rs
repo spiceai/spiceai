@@ -18,13 +18,16 @@ limitations under the License.
 
 use super::{
     super::actions,
-    Domain, invalid,
+    Domain,
+    domain::{Blobs, table_stats_action},
+    invalid,
     publish::{rewrite_inline, snapshot_manifest_action},
     validate_uuid,
 };
 use crate::{
     catalog::{
-        CatalogError, CatalogResult, MemTierDurableCommit, MetadataCatalog, SnapshotSequenceCommit,
+        CatalogError, CatalogResult, ColdTombstoneKeep, MemTierDurableCommit, MetadataCatalog,
+        SnapshotSequenceCommit,
     },
     metadata::{
         ColdTierFile, CreateTableOptions, DeleteFile, IndexRunRecord, InlinedData,
@@ -106,23 +109,22 @@ impl MetadataCatalog for Domain {
     fn data_write_gate(&self, _table_id: &str) -> crate::catalog::DataWriteGate {
         self.data_writes.clone()
     }
-    async fn follow_commits(&self, _table_id: &str) -> CatalogResult<u64> {
+    async fn follow_commits(
+        &self,
+        _table_id: &str,
+        served_revision: u64,
+    ) -> CatalogResult<crate::catalog::FollowedCommits> {
         // Only a table that may not write asks: a replica's, or one opened
         // before this instance last became the writer.
-        self.inner.take().await.follow().await
+        self.inner.take().await.follow(served_revision).await
     }
     async fn init(&self) -> CatalogResult<()> {
         self.read().await?;
         Ok(())
     }
     async fn shutdown(&self) -> CatalogResult<()> {
-        {
-            let mut inner = self.inner.take().await;
-            inner.flush().await?;
-        }
-        // Hand the writer lease back, so another instance takes over at once.
-        self.release_lease().await;
-        Ok(())
+        let mut inner = self.inner.take().await;
+        inner.flush().await
     }
     async fn list_table_names(&self) -> CatalogResult<Vec<String>> {
         Ok(self.read().await?.list_table_names())
@@ -639,12 +641,24 @@ impl MetadataCatalog for Domain {
         inlined: Option<&InlinedData>,
         delete_files: &[crate::metadata::DeleteFile],
         files: Option<&[SnapshotFile]>,
+        table_statistics: Option<&TableStatistics>,
     ) -> CatalogResult<()> {
         validate_uuid("table_id", table_id)?;
         validate_uuid("new_snapshot_id", new_snapshot_id)?;
+        if table_statistics.is_some_and(|stats| stats.table_id != table_id) {
+            return Err(invalid(format!(
+                "Overwrite statistics must belong to table '{table_id}'"
+            )));
+        }
         let manifest = files
             .map(|files| snapshot_manifest_action(table_id, new_snapshot_id, files, false))
             .transpose()?;
+        // Stored before taking the log's state, so the commit does not wait
+        // for the uploads.
+        let statistics = match table_statistics {
+            Some(stats) => Some(self.store_table_stats_blobs(stats).await?),
+            None => None,
+        };
         let mut inner = self.inner.take().await;
         let mut batch = actions::overwrite_clear(table_id, new_snapshot_id);
         // After the flip, so the record checks the new snapshot's files against
@@ -659,6 +673,8 @@ impl MetadataCatalog for Domain {
             ));
         }
         batch.push(actions::add_delete_files(table_id, delete_files));
+        // After the clear, which removes the replaced rows' record.
+        batch.extend(statistics);
         inner.commit(batch).await
     }
     async fn add_partition(&self, partition: PartitionMetadata) -> CatalogResult<String> {
@@ -699,9 +715,8 @@ impl MetadataCatalog for Domain {
         Ok(id)
     }
     async fn upsert_table_statistics(&self, stats: &TableStatistics) -> CatalogResult<()> {
-        let mut inner = self.inner.take().await;
-        let action = inner.table_stats_action(stats).await?;
-        inner.commit(vec![action]).await
+        let action = self.store_table_stats_blobs(stats).await?;
+        self.inner.take().await.commit(vec![action]).await
     }
     async fn clear_table_statistics(&self, table_id: &str) -> CatalogResult<()> {
         self.inner
@@ -714,10 +729,11 @@ impl MetadataCatalog for Domain {
         &self,
         stats: &SnapshotFileStatistics,
     ) -> CatalogResult<()> {
-        let mut inner = self.inner.take().await;
-        inner.blob(&stats.statistics_blob).await?;
-        inner
-            .commit(vec![actions::set_file_stats(ObjRef::of, stats)])
+        let blob = self.blobs().await?.put(&stats.statistics_blob).await?;
+        self.inner
+            .take()
+            .await
+            .commit(vec![actions::set_file_stats(|_| blob.clone(), stats)])
             .await
     }
     async fn clear_snapshot_file_statistics_except(
@@ -874,7 +890,7 @@ impl MetadataCatalog for Domain {
         table_id: &str,
         new_snapshot_id: &str,
         cold_files: &[ColdTierFile],
-        retain_tombstones_above: Option<i64>,
+        keep: ColdTombstoneKeep<'_>,
     ) -> CatalogResult<()> {
         validate_uuid("table_id", table_id)?;
         validate_uuid("new_snapshot_id", new_snapshot_id)?;
@@ -885,14 +901,14 @@ impl MetadataCatalog for Domain {
                 inner.blob(bloom).await?;
             }
         }
-        let mut batch = match retain_tombstones_above {
-            None => actions::overwrite_clear(table_id, new_snapshot_id),
+        // The vectors are listed from the state this writer holds, which the
+        // commit is conditioned on, so none committed since can be missed.
+        let mut batch = match keep {
+            ColdTombstoneKeep::Nothing => actions::overwrite_clear(table_id, new_snapshot_id),
             // Keep the key-based deletion vectors above the cutoff, which may still
             // hide superseded rows of the carried-forward datalake files; every
-            // position-based one names a warm file this clear retires. The vectors
-            // are listed from the state this writer holds, which the commit is
-            // conditioned on, so none committed since can be missed.
-            Some(cutoff) => {
+            // position-based one names a warm file this clear retires.
+            ColdTombstoneKeep::Above(cutoff) => {
                 let removed: Vec<String> = inner
                     .table(table_id)?
                     .delete_files
@@ -901,6 +917,34 @@ impl MetadataCatalog for Domain {
                     .map(|dv| dv.id.clone())
                     .collect();
                 actions::overwrite_clear_retaining(table_id, new_snapshot_id, &removed, cutoff)
+            }
+            // The kept tombstones arrive rewritten in `delete_files`, so every
+            // existing vector goes and the rewritten ones are registered after it.
+            ColdTombstoneKeep::Rewritten {
+                delete_files,
+                insert_records_above,
+            } => {
+                if let Some(file) = delete_files.iter().find(|file| file.table_id != table_id) {
+                    return Err(invalid(format!(
+                        "Delete-file table_id '{}' does not match datalake promotion table_id '{table_id}'",
+                        file.table_id
+                    )));
+                }
+                let removed: Vec<String> = inner
+                    .table(table_id)?
+                    .delete_files
+                    .keys()
+                    .cloned()
+                    .collect();
+                let mut batch = actions::overwrite_clear_retaining(
+                    table_id,
+                    new_snapshot_id,
+                    &removed,
+                    insert_records_above,
+                );
+                let (_, added) = inner.delete_batch_after_removal(delete_files, &removed)?;
+                batch.extend(added);
+                batch
             }
         };
         batch.push(actions::add_cold(ObjRef::of, table_id, cold_files));
@@ -1461,5 +1505,195 @@ impl MetadataCatalog for Domain {
                     .collect(),
             )
             .await
+    }
+}
+
+impl Domain {
+    /// The names of the data files `table` names, live or retired or in any
+    /// snapshot's manifest (a compaction records its new snapshot's manifest,
+    /// and stops holding its files, before the snapshot goes live), and of the
+    /// files this process's writes hold in flight (`in_flight`, read before
+    /// the state, since a write records its files in the state before it
+    /// stops holding them): the files a scan can read, or may once their
+    /// snapshot goes live. A file not among them is gone (deleted, or never to be
+    /// committed: another instance's writes are fenced), and no run over it
+    /// is built again. Borrowed from `table` and `in_flight`, so building it
+    /// allocates no name.
+    fn readable_file_names<'a>(
+        table: &'a cayenne_metastore_actions::TableState,
+        in_flight: &'a std::collections::HashSet<String>,
+    ) -> std::collections::HashSet<&'a str> {
+        fn name(key: &str) -> &str {
+            key.rsplit('/').next().unwrap_or(key)
+        }
+        // Every snapshot's manifest rows (the live snapshots' among them) and
+        // every deletion vector: the live keys, and the manifested.
+        table
+            .files
+            .keys()
+            .map(|(_, path)| name(path))
+            .chain(table.delete_files.values().map(|dv| name(&dv.path)))
+            .chain(table.retired.iter().map(|key| name(key)))
+            .chain(in_flight.iter().map(String::as_str))
+            .collect()
+    }
+
+    /// Register lookup-index run `run`, which covers the data files `files`,
+    /// unless one of them is gone or its file is retired: such a run's name is
+    /// one whose file may be deleted, so registering it could name a file a
+    /// delete in flight removes. Returns whether it registered the run.
+    pub(super) async fn register_index_run_covering(
+        &self,
+        run: &crate::metadata::IndexRunRecord,
+        files: &[String],
+        run_key: &str,
+        in_flight: &std::collections::HashSet<String>,
+    ) -> CatalogResult<bool> {
+        let mut inner = self.inner.take().await;
+        let table = inner.table(&run.table_id)?;
+        let readable = Self::readable_file_names(table, in_flight);
+        if table.retired.contains(run_key)
+            || !files.iter().all(|file| readable.contains(file.as_str()))
+        {
+            return Ok(false);
+        }
+        drop(readable);
+        inner
+            .commit(vec![Action::new(Kind::AddIndexRun(proto::IndexRun {
+                table_id: run.table_id.clone(),
+                index_key: run.index_key.clone(),
+                run_name: run.run_name.clone(),
+                rows: run.row_count,
+                size: run.size_bytes,
+            }))])
+            .await?;
+        Ok(true)
+    }
+
+    /// Retire the lookup-index run files `runs` whose rule allows it, in one
+    /// commit: each is retired, and its run unregistered, once one of the data
+    /// files it covers is gone. No run over those files can be built again, so
+    /// its name is never registered again and deleting its file cannot remove a
+    /// file a later registration names. Returns, per run, whether its file is
+    /// retired; all `false`, committing nothing, while the log is stopped or a
+    /// transaction reserves the table. One judgment of which files are gone
+    /// serves every run.
+    pub(super) async fn retire_index_runs(
+        &self,
+        table_id: &str,
+        runs: &[super::IndexRunFile<'_>],
+        in_flight: &std::collections::HashSet<String>,
+    ) -> CatalogResult<Vec<bool>> {
+        let mut inner = self.inner.take().await;
+        if inner.stop.is_some() || inner.reserved(table_id) {
+            return Ok(vec![false; runs.len()]);
+        }
+        let table = inner.table(table_id)?;
+        let readable = Self::readable_file_names(table, in_flight);
+        let mut unregistered = std::collections::BTreeSet::new();
+        let mut keys = std::collections::BTreeSet::new();
+        let retired: Vec<bool> = runs
+            .iter()
+            .map(|run| {
+                if run
+                    .files
+                    .iter()
+                    .all(|file| readable.contains(file.as_str()))
+                {
+                    return false;
+                }
+                let id = (run.index_key.to_string(), run.run_name.to_string());
+                if table.index_runs.contains_key(&id) {
+                    unregistered.insert(id);
+                }
+                if !table.retired.contains(run.run_key) {
+                    keys.insert(run.run_key.to_string());
+                }
+                true
+            })
+            .collect();
+        drop(readable);
+        let mut actions: Vec<Action> = unregistered
+            .into_iter()
+            .map(|(index_key, run_name)| {
+                Action::new(Kind::RemoveIndexRun(proto::IndexRun {
+                    table_id: table_id.to_string(),
+                    index_key,
+                    run_name,
+                    rows: 0,
+                    size: 0,
+                }))
+            })
+            .collect();
+        if !keys.is_empty() {
+            let keys: Vec<String> = keys.into_iter().collect();
+            actions.push(actions::retire_files(table_id, &keys));
+        }
+        if !actions.is_empty() {
+            inner.commit(actions).await?;
+        }
+        Ok(retired)
+    }
+
+    /// Retire `keys` of `table_id` in one commit: objects the orphan sweep
+    /// found that no committed state names. Returns the keys it retired,
+    /// leaving out any that are live or retired already, or `None`, committing
+    /// nothing, while the log is stopped or a transaction reserves the table.
+    ///
+    /// The record goes through this log's fenced publication, so an instance
+    /// another has taken writing over from is refused, retires nothing, and
+    /// the retirement sweep never deletes on its behalf: an object judged
+    /// unnamed from a view that predates the takeover is never deleted on
+    /// that judgment alone.
+    pub(super) async fn retire_orphans(
+        &self,
+        table_id: &str,
+        keys: &[String],
+    ) -> CatalogResult<Option<Vec<String>>> {
+        let mut inner = self.inner.take().await;
+        if inner.stop.is_some() || inner.reserved(table_id) {
+            return Ok(None);
+        }
+        let table = inner.table(table_id)?;
+        // A key a change since the sweep's read makes live is kept: the
+        // `RetireFiles` guard would refuse it, and a refused record stops the log.
+        let live = table.live_keys();
+        let mut keys: Vec<String> = keys
+            .iter()
+            .filter(|key| !live.contains(*key) && !table.retired.contains(*key))
+            .cloned()
+            .collect();
+        keys.sort();
+        keys.dedup();
+        if keys.is_empty() {
+            return Ok(Some(keys));
+        }
+        inner
+            .commit(vec![actions::retire_files(table_id, &keys)])
+            .await?;
+        Ok(Some(keys))
+    }
+
+    /// The log's blob store, for uploads made before taking its state so a
+    /// commit on the log never waits for them. Refused while the log accepts
+    /// no change, so a replica uploads nothing; the commit checks again, since
+    /// the log may stop accepting changes in between.
+    async fn blobs(&self) -> CatalogResult<Blobs> {
+        let inner = self.inner.take().await;
+        inner.ensure_accepting()?;
+        Ok(inner.blobs())
+    }
+
+    /// The action that sets `stats`, with its blobs stored before the log's
+    /// state is taken.
+    async fn store_table_stats_blobs(&self, stats: &TableStatistics) -> CatalogResult<Action> {
+        let blobs = self.blobs().await?;
+        let (blob, ndv) = futures::try_join!(blobs.put(&stats.statistics_blob), async {
+            match &stats.ndv_sketches {
+                Some(bytes) => blobs.put(bytes).await.map(Some),
+                None => Ok(None),
+            }
+        })?;
+        Ok(table_stats_action(stats, blob, ndv))
     }
 }

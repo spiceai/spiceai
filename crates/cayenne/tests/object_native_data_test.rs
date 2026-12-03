@@ -34,6 +34,7 @@ use cayenne::metadata::{
 use cayenne::metastore::object_native::{ObjectNativeCatalog, new_dataset_folder};
 use cayenne::{CayenneTableProvider, CayenneTableProviderBuilder, MetadataCatalog};
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
+use datafusion::common::stats::Precision;
 use datafusion::datasource::TableProvider;
 use datafusion::prelude::{SessionContext, col, lit};
 use datafusion_table_providers::util::{
@@ -262,13 +263,15 @@ fn vortex_config() -> VortexConfig {
 }
 
 async fn open_catalog(store: &Arc<dyn ObjectStore>) -> ObjectNativeCatalog {
-    let catalog = ObjectNativeCatalog::open_or_create_at(
-        Arc::clone(store),
-        Path::from(CATALOG),
-        "s3://bucket/state/cayenne/v1",
-    )
-    .await
-    .expect("open the object-native catalog");
+    open_catalog_at(store, "s3://bucket/state/cayenne/v1").await
+}
+
+/// [`open_catalog`] at `location`, the state location's URL.
+async fn open_catalog_at(store: &Arc<dyn ObjectStore>, location: &str) -> ObjectNativeCatalog {
+    let catalog =
+        ObjectNativeCatalog::open_or_create_at(Arc::clone(store), Path::from(CATALOG), location)
+            .await
+            .expect("open the object-native catalog");
     catalog.init().await.expect("init");
     catalog
 }
@@ -325,19 +328,36 @@ async fn create_keyed_with_config(
     Arc<CayenneTableProvider>,
     SessionContext,
 ) {
+    create_in(name, primary_key, on_conflict, vortex_config, "s3://bucket").await
+}
+
+/// [`create_keyed_with_config`] in the state location under `root`
+/// (`s3://bucket`, or `file://` for a local directory).
+async fn create_in(
+    name: &str,
+    primary_key: &[&str],
+    on_conflict: Option<OnConflict>,
+    vortex_config: VortexConfig,
+    root: &str,
+) -> (
+    Setup,
+    Arc<dyn MetadataCatalog>,
+    Arc<CayenneTableProvider>,
+    SessionContext,
+) {
     let counting = Arc::new(CountingStore::new());
     let faults = Arc::new(FaultStore::new(
         Arc::clone(&counting) as Arc<dyn ObjectStore>
     ));
     let store: Arc<dyn ObjectStore> = Arc::clone(&faults) as Arc<dyn ObjectStore>;
-    let catalog = open_catalog(&store).await;
+    let catalog = open_catalog_at(&store, &format!("{root}/state/cayenne/v1")).await;
     let folder = new_dataset_folder(name);
     let data_prefix = format!("{}/{folder}/data", catalog.datasets_prefix());
     let setup = Setup {
         counting,
         store,
         faults,
-        data_url: format!("s3://bucket/{data_prefix}"),
+        data_url: format!("{root}/{data_prefix}"),
         data_prefix,
     };
     let catalog: Arc<dyn MetadataCatalog> = Arc::new(catalog);
@@ -1181,6 +1201,16 @@ async fn a_failed_upload_is_invisible_and_resolves_all_or_nothing() {
         failed.is_err(),
         "the write whose upload failed reports an error"
     );
+    let refused: Vec<String> = setup
+        .faults
+        .blocked()
+        .into_iter()
+        .map(|(path, _, _)| path.to_string())
+        .collect();
+    assert!(
+        refused.iter().any(|path| path.ends_with(".vortex")),
+        "the refused request is a data file's single PUT: {refused:?}"
+    );
     assert_eq!(
         count_and_sum(&ctx, "ledger").await,
         (1000, expected_sum(1, 1000)),
@@ -1204,6 +1234,112 @@ async fn a_failed_upload_is_invisible_and_resolves_all_or_nothing() {
         "after a reopen the failed write is all there or not at all: {after:?}"
     );
     eprintln!("a_failed_upload: after reopen {after:?}");
+}
+
+/// A small write to a remote store sends each data file as one PUT and no
+/// multipart request, and every data file stored is one of those PUTs.
+#[tokio::test]
+async fn a_small_write_uploads_each_data_file_in_one_put() {
+    let (setup, _catalog, _table, ctx) = create("puts").await;
+    let before = setup.faults.log().len();
+    run(
+        &ctx,
+        "INSERT INTO puts SELECT value AS id, value * 10 AS v FROM generate_series(1, 1000)",
+    )
+    .await;
+    assert_eq!(
+        count_and_sum(&ctx, "puts").await,
+        (1000, expected_sum(1, 1000))
+    );
+
+    // Listed before the log is read, so every stored file's upload is in the log.
+    let stored = objects_under(&setup, &setup.data_prefix, ".vortex").await;
+    assert_ne!(stored, Vec::<String>::new(), "the write stored data files");
+    let log = setup.faults.log();
+    let data_writes: Vec<(Op, String)> = log[before..]
+        .iter()
+        .filter(|request| {
+            request.path.as_ref().starts_with(&setup.data_prefix)
+                && request.path.as_ref().ends_with(".vortex")
+                && matches!(
+                    request.op,
+                    Op::Put
+                        | Op::Create
+                        | Op::Cas
+                        | Op::MultipartBegin
+                        | Op::MultipartPart
+                        | Op::MultipartComplete
+                )
+        })
+        .map(|request| (request.op, request.path.to_string()))
+        .collect();
+    assert_ne!(data_writes, Vec::new(), "the write uploaded data files");
+    assert!(
+        data_writes.iter().all(|(op, _)| *op == Op::Put),
+        "each data file is one PUT: {data_writes:?}"
+    );
+    let mut put_paths: Vec<&String> = data_writes.iter().map(|(_, path)| path).collect();
+    put_paths.sort();
+    let unique = put_paths.len();
+    put_paths.dedup();
+    assert_eq!(
+        unique,
+        put_paths.len(),
+        "no data file is PUT twice: {put_paths:?}"
+    );
+    let not_put: Vec<&String> = stored
+        .iter()
+        .filter(|path| !put_paths.contains(path))
+        .collect();
+    assert_eq!(
+        not_put,
+        Vec::<&String>::new(),
+        "every stored data file is one of the PUTs: {put_paths:?}"
+    );
+}
+
+/// A dataset in a local (`file://`) state location keeps multipart uploads:
+/// the single PUT saves a network round trip, which a local directory doesn't pay.
+#[tokio::test]
+async fn a_small_write_in_a_local_location_uploads_data_files_in_multipart() {
+    let (setup, _catalog, _table, ctx) =
+        create_in("local_puts", &[], None, vortex_config(), "file://").await;
+    let before = setup.faults.log().len();
+    run(
+        &ctx,
+        "INSERT INTO local_puts SELECT value AS id, value * 10 AS v FROM generate_series(1, 1000)",
+    )
+    .await;
+    assert_eq!(
+        count_and_sum(&ctx, "local_puts").await,
+        (1000, expected_sum(1, 1000))
+    );
+
+    let stored = objects_under(&setup, &setup.data_prefix, ".vortex").await;
+    assert_ne!(stored, Vec::<String>::new(), "the write stored data files");
+    let log = setup.faults.log();
+    let mut completed: Vec<String> = Vec::new();
+    for request in &log[before..] {
+        let path = request.path.as_ref();
+        if !(path.starts_with(&setup.data_prefix) && path.ends_with(".vortex")) {
+            continue;
+        }
+        assert_ne!(
+            request.op,
+            Op::Put,
+            "a local data file is not one PUT: {path}"
+        );
+        if request.op == Op::MultipartComplete {
+            completed.push(path.to_string());
+        }
+    }
+    completed.sort();
+    let mut stored = stored;
+    stored.sort();
+    assert_eq!(
+        completed, stored,
+        "every stored data file completed a multipart upload"
+    );
 }
 
 /// Whether `key` is a deletion vector (`….arrow`).
@@ -2780,29 +2916,33 @@ fn append_sql(name: &str, ids: &Range<i64>) -> String {
     )
 }
 
-/// A reopened table's scan takes its files' statistics from their persisted
-/// rows without waiting for the table's statistics lock. After an append
-/// returns, its maintenance writes the table's statistics under that lock, and
-/// while that write's head write is held, a cold scan still plans from the
-/// persisted rows and answers every acknowledged row.
+/// A reopened table's scan takes its files' statistics from the ones their
+/// writers recorded without waiting for the table's statistics lock. After an
+/// append returns, its maintenance writes the table's statistics under that
+/// lock, and while that write's head write is held, a cold scan still plans
+/// from the recorded statistics and answers every acknowledged row.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn scans_read_persisted_statistics_while_a_statistics_write_is_held() {
     let name = "held_statistics";
     let (faults, fixture) = fault_fixture().await;
     create_append_table(&fixture, name, &[1..101, 101..201]).await;
 
-    // A cold provider reads each file's footer and persists its row.
+    // A cold provider serves each file from the statistics its writer recorded.
     let files = {
         let (table, ctx) = open_cold(&fixture, name).await;
         assert_eq!(sorted_rows(&ctx, name).await, prefix_rows(200));
         table.wait_for_scan_file_statistics_persistence().await;
         let counters = table.scan_file_statistics_counters();
         assert_eq!(
-            (counters.footer_reads, counters.persisted_upserts),
-            (2, 2),
-            "each file is read from its footer and persisted: {counters:?}"
+            (
+                counters.footer_reads,
+                counters.persisted_hits,
+                counters.persisted_upserts
+            ),
+            (0, 2, 0),
+            "each file is served from its recorded statistics: {counters:?}"
         );
-        counters.footer_reads
+        counters.persisted_hits
     };
 
     // Every head write of the append goes through; the first one after the
@@ -2847,8 +2987,9 @@ async fn scans_read_persisted_statistics_while_a_statistics_write_is_held() {
     );
     let counters = table.scan_file_statistics_counters();
     assert_eq!(
-        counters.persisted_hits, files,
-        "every file written before the reopen is served from its persisted row: {counters:?}"
+        counters.persisted_hits,
+        files + 1,
+        "every file, the append's too, is served from its recorded statistics: {counters:?}"
     );
 
     faults.clear_rules();
@@ -2864,9 +3005,9 @@ async fn scans_read_persisted_statistics_while_a_statistics_write_is_held() {
     assert_eq!(sorted_rows(&ctx, name).await, prefix_rows(250));
 }
 
-/// A persisted statistics row whose read spans a schema widening is not used:
-/// with the read of the row's blob held, the table widens, and the scan takes
-/// the file's statistics from its footer instead.
+/// Statistics recorded under one schema are not used by a scan of another: a
+/// cold scan serves the file from the statistics its writer recorded and adds
+/// no blob, and after the table widens the scan reads the file's footer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_statistics_row_read_across_a_schema_widening_is_not_used() {
     const ROWS: i64 = 200;
@@ -2874,8 +3015,8 @@ async fn a_statistics_row_read_across_a_schema_widening_is_not_used() {
     let (faults, fixture) = fault_fixture().await;
     create_append_table(&fixture, name, std::slice::from_ref(&(1..ROWS + 1))).await;
 
-    // A cold scan persists the file's row; its blob is the one object it adds
-    // under the dataset's blobs. A shared bucket holds other tests' datasets, and
+    // A cold scan would add a persisted row's blob under the dataset's blobs.
+    // A shared bucket holds other tests' datasets, and
     // a local location's store is keyed by absolute paths, so the listing stays
     // under the catalog's dataset folders.
     let datasets = Path::from(
@@ -2909,27 +3050,19 @@ async fn a_statistics_row_read_across_a_schema_widening_is_not_used() {
         table.wait_for_scan_file_statistics_persistence().await;
         let counters = table.scan_file_statistics_counters();
         assert_eq!(
-            (counters.footer_reads, counters.persisted_upserts),
-            (1, 1),
-            "one file, read from its footer and persisted: {counters:?}"
+            (
+                counters.footer_reads,
+                counters.persisted_hits,
+                counters.persisted_upserts
+            ),
+            (0, 1, 0),
+            "one file, served from its recorded statistics: {counters:?}"
         );
     }
     let added: Vec<Path> = blobs().await.difference(&before).cloned().collect();
-    let [row_blob] = added.as_slice() else {
-        panic!("persisting one file's row adds one blob, not {added:?}");
-    };
+    assert!(added.is_empty(), "a scan adds no blob: {added:?}");
 
     let (table, ctx) = open_cold(&fixture, name).await;
-    let gated = row_blob.clone();
-    faults.gate_reads(move |path| *path == gated);
-    let scan = tokio::spawn({
-        let ctx = ctx.clone();
-        async move { sorted_rows(&ctx, name).await }
-    });
-    tokio::time::timeout(Duration::from_secs(30), faults.wait_gated(1))
-        .await
-        .expect("the scan reads the file's persisted row");
-
     let widened = Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int64, false),
         Field::new("v", DataType::Int64, false),
@@ -2945,22 +3078,16 @@ async fn a_statistics_row_read_across_a_schema_widening_is_not_used() {
         arrow_tools::schema_evolution::SchemaEvolution::Widening(plan) => plan,
         other => panic!("expected a widening, got {other:?}"),
     };
-    tokio::time::timeout(Duration::from_secs(30), table.evolve_schema_live(&plan))
+    table
+        .evolve_schema_live(&plan)
         .await
-        .expect("the widening does not wait for the scan")
         .expect("widen the schema");
-    faults.open_reads();
-
-    let rows = tokio::time::timeout(Duration::from_secs(30), scan)
-        .await
-        .expect("the scan finishes")
-        .expect("the scan task");
-    assert_eq!(rows, prefix_rows(ROWS));
+    assert_eq!(sorted_rows(&ctx, name).await, prefix_rows(ROWS));
     let counters = table.scan_file_statistics_counters();
     assert_eq!(
         (counters.persisted_hits, counters.footer_reads),
         (0, 1),
-        "the row read across the widening is not used; the footer is: {counters:?}"
+        "the statistics recorded before the widening are not used; the footer is: {counters:?}"
     );
 }
 
@@ -4930,5 +5057,318 @@ async fn a_failed_request_of_a_placed_write_deletes_only_its_own_uploads() {
         (runs > 20, deletes > 0, violations),
         (true, true, Vec::<String>::new()),
         "{runs} failed runs: a LIST of the data path, or a delete of a key the run did not upload and the state did not retire"
+    );
+}
+
+/// Rows `SELECT count(*)` answers, and rows a full scan of `id` returns, which
+/// no statistics can answer.
+async fn count_star_and_scanned(ctx: &SessionContext, name: &str) -> (i64, usize) {
+    let batches = ctx
+        .sql(&format!("SELECT count(*) FROM {name}"))
+        .await
+        .expect("plan count")
+        .collect()
+        .await
+        .expect("execute count");
+    let count = batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .expect("count")
+        .value(0);
+    let scanned: usize = ctx
+        .sql(&format!("SELECT id FROM {name}"))
+        .await
+        .expect("plan scan")
+        .collect()
+        .await
+        .expect("execute scan")
+        .iter()
+        .map(datafusion::arrow::array::RecordBatch::num_rows)
+        .sum();
+    (count, scanned)
+}
+
+/// A statistics update for rows an overwrite replaces races the overwrite's
+/// commit, and the process stops right after the second of the two commits
+/// lands. After a restart the statistics record describes the overwrite's rows
+/// (or none), and `COUNT(*)` matches a scan.
+///
+/// `update_first`: the update's blob upload is held before the overwrite
+/// starts, so the update is persisting when the overwrite reaches its commit.
+/// Otherwise the update starts while the overwrite's commit is in flight.
+async fn statistics_after_overwrite_race_then_restart(update_first: bool, overwrite_rows: i64) {
+    const WAIT: Duration = Duration::from_secs(10);
+    // How long a commit that the race may or may not produce is waited for.
+    const MAYBE: Duration = Duration::from_secs(2);
+    let (setup, catalog, table, ctx) = create("orders").await;
+    let log = setup
+        .data_prefix
+        .strip_suffix("/data")
+        .expect("data prefix")
+        .to_string();
+    let head = format!("{log}/head");
+    let blobs = format!("{log}/objects/blobs/");
+    let hold_next_commit = || {
+        let head = head.clone();
+        setup
+            .faults
+            .arm(Op::Cas, move |path| path.as_ref() == head, Fault::Hold);
+    };
+
+    run(
+        &ctx,
+        "INSERT INTO orders SELECT value AS id, value * 10 AS v FROM generate_series(1, 1000)",
+    )
+    .await;
+    table.flush_pending_maintenance().await.expect("flush");
+    let table_id = catalog.get_table("orders").await.expect("table").table_id;
+    let recorded = catalog
+        .get_table_statistics(&table_id)
+        .await
+        .expect("read statistics")
+        .expect("first insert's statistics");
+    assert_eq!((recorded.num_rows, recorded.num_rows_exact), (1000, true));
+
+    // The second insert's statistics stay queued until released.
+    let hold = table
+        .hold_post_write_maintenance()
+        .expect("no maintenance pass is running");
+    run(
+        &ctx,
+        "INSERT INTO orders SELECT value AS id, value * 10 AS v FROM generate_series(1001, 1500)",
+    )
+    .await;
+
+    let overwrite_sql = format!(
+        "INSERT OVERWRITE orders SELECT value AS id, value * 10 AS v FROM generate_series(1, {overwrite_rows})"
+    );
+    let start_overwrite = |ctx: SessionContext, sql: String| {
+        tokio::spawn(async move {
+            ctx.sql(&sql)
+                .await
+                .expect("plan overwrite")
+                .collect()
+                .await
+                .map(|_| ())
+        })
+    };
+    let start_update = |table: Arc<CayenneTableProvider>| {
+        tokio::spawn(async move { table.flush_pending_maintenance().await })
+    };
+
+    // The first of the race's two commits lands and answers; the commit after
+    // it lands, but its response never returns, so nothing after it runs.
+    let (overwrite, update, first) = if update_first {
+        let prefix = blobs.clone();
+        setup.faults.arm(
+            Op::Put,
+            move |path| path.as_ref().starts_with(prefix.as_str()),
+            Fault::Hold,
+        );
+        drop(hold);
+        let update = start_update(Arc::clone(&table));
+        let blob = tokio::time::timeout(WAIT, setup.faults.wait_held(None))
+            .await
+            .expect("the statistics update starts its blob upload");
+        hold_next_commit();
+        let overwrite = start_overwrite(ctx.clone(), overwrite_sql);
+        // The overwrite may commit while the update's upload is held, or wait
+        // for the update to commit first.
+        let early = tokio::time::timeout(MAYBE, setup.faults.wait_held(Some(blob)))
+            .await
+            .ok();
+        setup.faults.deliver(blob).await.expect("the blob lands");
+        setup.faults.respond(blob).expect("release its response");
+        let first = match early {
+            Some(id) => id,
+            None => tokio::time::timeout(WAIT, setup.faults.wait_held(Some(blob)))
+                .await
+                .expect("the statistics update commits"),
+        };
+        (overwrite, update, first)
+    } else {
+        hold_next_commit();
+        let overwrite = start_overwrite(ctx.clone(), overwrite_sql);
+        let commit = tokio::time::timeout(WAIT, setup.faults.wait_held(None))
+            .await
+            .expect("the overwrite reaches its commit");
+        drop(hold);
+        let update = start_update(Arc::clone(&table));
+        // The update has taken the queued statistics to persist: on this
+        // single-threaded runtime it has run to the point where it waits for
+        // the overwrite's commit.
+        tokio::time::timeout(WAIT, async {
+            while table.statistics_queued() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the statistics update takes its queued statistics");
+        (overwrite, update, commit)
+    };
+    hold_next_commit();
+    setup
+        .faults
+        .deliver(first)
+        .await
+        .expect("the first commit lands");
+    setup.faults.respond(first).expect("release its response");
+    // With the overwrite's commit first, a commit after it is optional: the
+    // update may have nothing left to record.
+    let second = tokio::time::timeout(
+        if update_first { WAIT } else { MAYBE },
+        setup.faults.wait_held(Some(first)),
+    )
+    .await
+    .ok();
+    assert!(
+        second.is_some() || !update_first,
+        "the overwrite commits after the statistics update"
+    );
+    if let Some(second) = second {
+        setup
+            .faults
+            .deliver(second)
+            .await
+            .expect("the second commit lands");
+    }
+    // A hold no commit consumed would catch the restart's.
+    setup.faults.clear_rules();
+
+    // Restart: a new catalog and table over the same objects.
+    let (reopened_catalog, reopened, reopened_ctx) =
+        reopen_in(&setup.store, &setup.data_url, "orders").await;
+    let stored = reopened_catalog
+        .get_table_statistics(&table_id)
+        .await
+        .expect("read statistics")
+        .map(|s| (s.num_rows, s.num_rows_exact));
+    assert!(
+        stored.is_none_or(|(rows, exact)| rows == overwrite_rows || !exact),
+        "after the restart the statistics record describes the overwrite's {overwrite_rows} rows or claims no exact count: {stored:?}"
+    );
+    let optimizer_rows = reopened.optimizer_table_statistics().map(|s| s.num_rows);
+    let expected_rows = usize::try_from(overwrite_rows).expect("rows");
+    assert!(
+        !matches!(optimizer_rows, Some(Precision::Exact(rows)) if rows != expected_rows),
+        "after the restart the optimizer is given no stale exact row count: {optimizer_rows:?}"
+    );
+    let (count, scanned) = count_star_and_scanned(&reopened_ctx, "orders").await;
+    assert_eq!(
+        (count, scanned),
+        (overwrite_rows, expected_rows),
+        "COUNT(*) after the restart must match the overwrite's rows"
+    );
+    // A later append builds on the persisted record.
+    run(
+        &reopened_ctx,
+        "INSERT INTO orders SELECT value AS id, value * 10 AS v FROM generate_series(5001, 5005)",
+    )
+    .await;
+    reopened.flush_pending_maintenance().await.expect("flush");
+    let stored = reopened_catalog
+        .get_table_statistics(&table_id)
+        .await
+        .expect("read statistics")
+        .map(|s| (s.num_rows, s.num_rows_exact));
+    assert!(
+        stored.is_none_or(|(rows, exact)| rows == overwrite_rows + 5 || !exact),
+        "after a later append the statistics record counts its rows or claims no exact count: {stored:?}"
+    );
+    let (count, scanned) = count_star_and_scanned(&reopened_ctx, "orders").await;
+    assert_eq!(
+        (count, scanned),
+        (overwrite_rows + 5, expected_rows + 5),
+        "COUNT(*) after a later append must match a scan"
+    );
+    drop((overwrite, update, catalog, table, ctx));
+}
+
+/// Regression test for #17022.
+#[tokio::test]
+async fn overwrite_after_a_persisting_statistics_update_keeps_its_count_across_a_restart() {
+    statistics_after_overwrite_race_then_restart(true, 10).await;
+}
+
+/// Regression test for #17022.
+#[tokio::test]
+async fn empty_overwrite_after_a_persisting_statistics_update_keeps_no_count_across_a_restart() {
+    statistics_after_overwrite_race_then_restart(true, 0).await;
+}
+
+/// Regression test for #17022.
+#[tokio::test]
+async fn statistics_update_during_an_overwrite_commit_keeps_the_overwrite_count_across_a_restart() {
+    statistics_after_overwrite_race_then_restart(false, 10).await;
+}
+
+/// Regression test for #17022.
+#[tokio::test]
+async fn statistics_update_during_an_empty_overwrite_commit_keeps_no_count_across_a_restart() {
+    statistics_after_overwrite_race_then_restart(false, 0).await;
+}
+
+/// An overwrite records its statistics in its own commit: the refresh makes
+/// one log head commit, and stores the statistics blobs before it.
+#[tokio::test]
+async fn an_overwrite_records_its_statistics_in_its_own_commit() {
+    let (setup, catalog, table, ctx) = create("refreshed").await;
+    let log = setup
+        .data_prefix
+        .strip_suffix("/data")
+        .expect("data prefix")
+        .to_string();
+    let head = format!("{log}/head");
+    let blobs = format!("{log}/objects/blobs/");
+    run(
+        &ctx,
+        "INSERT INTO refreshed SELECT value AS id, value * 10 AS v FROM generate_series(1, 1000)",
+    )
+    .await;
+    table.flush_pending_maintenance().await.expect("flush");
+
+    let before = setup.faults.log().len();
+    run(
+        &ctx,
+        "INSERT OVERWRITE refreshed SELECT value AS id, value * 10 AS v FROM generate_series(1, 10)",
+    )
+    .await;
+    let requests = setup.faults.log()[before..].to_vec();
+    let commits: Vec<usize> = requests
+        .iter()
+        .enumerate()
+        .filter(|(_, request)| request.op == Op::Cas && request.path.as_ref() == head)
+        .map(|(position, _)| position)
+        .collect();
+    let blob_puts: Vec<usize> = requests
+        .iter()
+        .enumerate()
+        .filter(|(_, request)| request.op == Op::Put && request.path.as_ref().starts_with(&blobs))
+        .map(|(position, _)| position)
+        .collect();
+    assert_eq!(
+        commits.len(),
+        1,
+        "the overwrite makes one log head commit; requests at {commits:?}"
+    );
+    assert!(
+        !blob_puts.is_empty() && blob_puts.iter().all(|put| *put < commits[0]),
+        "the statistics blobs are stored before the commit: blob PUTs at {blob_puts:?}, commit at {commits:?}"
+    );
+    let table_id = catalog
+        .get_table("refreshed")
+        .await
+        .expect("table")
+        .table_id;
+    let stored = catalog
+        .get_table_statistics(&table_id)
+        .await
+        .expect("read statistics")
+        .map(|s| (s.num_rows, s.num_rows_exact));
+    assert_eq!(stored, Some((10, true)), "the overwrite's statistics");
+    assert_eq!(
+        count_and_sum(&ctx, "refreshed").await,
+        (10, expected_sum(1, 10))
     );
 }

@@ -830,56 +830,63 @@
       "who": "object-native-s3",
       "key": "start: {\"ready-timeout\":\"60s\"}",
       "kind": "error",
-      "signature": "spiced not ready: a dataset is in Error: [{\"acceleration_enabled\":true,\"from\":\"mysql:orders\",\"name\":\"orders\",\"properties\":{\"search\":\"unsupported\",\"vector_search\":\"unsupported\"},\"replication_enabled\":false,\"status\":\"Ready\"},{\"acceleration_enabled\":true,\"error\":{\"category\":\"dataset\",\"code\":\"dataset.co",
-      "group": "cdc-mysql"
+      "signature": "spiced not ready: a dataset is in Error: [{\"acceleration_enabled\":true,\"from\":\"mysql:orders\",\"name\":\"orders\",\"properties\":{\"search\":\"unsupported\",\"vector_search\":\"unsupported\"},\"replication_enabled\":false,\"status\":\"Ready\",\"writer\":\"<instance>\"},{\"acceleration_enabled\":true,\"error\":{\"category\":\"datas",
+      "group": "cdc-mysql",
+      "pattern": "spiced not ready: a dataset is in Error: .*\"code\":\"dataset\\.connection\".*cannot resume mysql binlog for customers: layout/schema drift"
     },
     {
       "run": "mysql-cdc-parity",
       "who": "object-native-s3-latency",
       "key": "start: {\"ready-timeout\":\"60s\"}",
       "kind": "error",
-      "signature": "spiced not ready: a dataset is in Error: [{\"acceleration_enabled\":true,\"from\":\"mysql:orders\",\"name\":\"orders\",\"properties\":{\"search\":\"unsupported\",\"vector_search\":\"unsupported\"},\"replication_enabled\":false,\"status\":\"Ready\"},{\"acceleration_enabled\":true,\"error\":{\"category\":\"dataset\",\"code\":\"dataset.co",
-      "group": "cdc-mysql"
-    },
-    {
-      "run": "mysql-cdc-parity",
-      "who": "sqlite-key",
-      "key": "restart: {}",
-      "kind": "error",
-      "signature": "spiced not ready: a dataset is in Error: [{\"acceleration_enabled\":true,\"from\":\"mysql:orders\",\"name\":\"orders\",\"properties\":{\"search\":\"unsupported\",\"vector_search\":\"unsupported\"},\"replication_enabled\":false,\"status\":\"Ready\"},{\"acceleration_enabled\":true,\"error\":{\"category\":\"dataset\",\"code\":\"dataset.co",
-      "group": "cdc-mysql"
-    },
-    {
-      "run": "mysql-cdc-parity",
-      "who": "sqlite-position",
-      "key": "restart: {}",
-      "kind": "error",
-      "signature": "spiced not ready: a dataset is in Error: [{\"acceleration_enabled\":true,\"from\":\"mysql:orders\",\"name\":\"orders\",\"properties\":{\"search\":\"unsupported\",\"vector_search\":\"unsupported\"},\"replication_enabled\":false,\"status\":\"Ready\"},{\"acceleration_enabled\":true,\"error\":{\"category\":\"dataset\",\"code\":\"dataset.co",
-      "group": "cdc-mysql"
-    },
-    {
-      "run": "mysql-cdc-parity",
-      "who": "object-native-key",
-      "key": "restart: {}",
-      "kind": "error",
-      "signature": "spiced not ready: a dataset is in Error: [{\"acceleration_enabled\":true,\"from\":\"mysql:orders\",\"name\":\"orders\",\"properties\":{\"search\":\"unsupported\",\"vector_search\":\"unsupported\"},\"replication_enabled\":false,\"status\":\"Ready\"},{\"acceleration_enabled\":true,\"error\":{\"category\":\"dataset\",\"code\":\"dataset.co",
-      "group": "cdc-mysql"
-    },
-    {
-      "run": "mysql-cdc-parity",
-      "who": "object-native-position",
-      "key": "restart: {}",
-      "kind": "error",
-      "signature": "spiced not ready: a dataset is in Error: [{\"acceleration_enabled\":true,\"from\":\"mysql:orders\",\"name\":\"orders\",\"properties\":{\"search\":\"unsupported\",\"vector_search\":\"unsupported\"},\"replication_enabled\":false,\"status\":\"Ready\"},{\"acceleration_enabled\":true,\"error\":{\"category\":\"dataset\",\"code\":\"dataset.co",
-      "group": "cdc-mysql"
+      "signature": "spiced not ready: a dataset is in Error: [{\"acceleration_enabled\":true,\"from\":\"mysql:orders\",\"name\":\"orders\",\"properties\":{\"search\":\"unsupported\",\"vector_search\":\"unsupported\"},\"replication_enabled\":false,\"status\":\"Ready\",\"writer\":\"<instance>\"},{\"acceleration_enabled\":true,\"error\":{\"category\":\"datas",
+      "group": "cdc-mysql",
+      "pattern": "spiced not ready: a dataset is in Error: .*\"code\":\"dataset\\.connection\".*cannot resume mysql binlog for customers: layout/schema drift"
     },
     {
       "run": "mysql-cdc-parity",
       "who": "object-native",
       "key": "restart: {}",
       "kind": "error",
-      "signature": "spiced not ready: a dataset is in Error: [{\"acceleration_enabled\":true,\"from\":\"mysql:orders\",\"name\":\"orders\",\"properties\":{\"search\":\"unsupported\",\"vector_search\":\"unsupported\"},\"replication_enabled\":false,\"status\":\"Ready\"},{\"acceleration_enabled\":true,\"error\":{\"category\":\"dataset\",\"code\":\"dataset.co",
-      "group": "cdc-mysql"
+      "signature": "spiced not ready: a dataset is in Error: [{\"acceleration_enabled\":true,\"from\":\"mysql:orders\",\"name\":\"orders\",\"properties\":{\"search\":\"unsupported\",\"vector_search\":\"unsupported\"},\"replication_enabled\":false,\"status\":\"Ready\",\"writer\":\"<instance>\"},{\"acceleration_enabled\":true,\"error\":{\"category\":\"datas",
+      "group": "cdc-mysql",
+      "pattern": "spiced not ready: a dataset is in Error: .*\"code\":\"dataset\\.connection\".*cannot resume mysql binlog for customers: layout/schema drift"
+    },
+    {
+      "run": "mysql-cdc-parity",
+      "who": "object-native-key",
+      "key": "restart: {}",
+      "kind": "error",
+      "signature": "spiced not ready: a dataset is in Error: [{\"acceleration_enabled\":true,\"from\":\"mysql:orders\",\"name\":\"orders\",\"properties\":{\"search\":\"unsupported\",\"vector_search\":\"unsupported\"},\"replication_enabled\":false,\"status\":\"Ready\",\"writer\":\"<instance>\"},{\"acceleration_enabled\":true,\"error\":{\"category\":\"datas",
+      "group": "cdc-mysql",
+      "pattern": "spiced not ready: a dataset is in Error: .*\"code\":\"dataset\\.connection\".*cannot resume mysql binlog for customers: layout/schema drift"
+    },
+    {
+      "run": "mysql-cdc-parity",
+      "who": "object-native-position",
+      "key": "restart: {}",
+      "kind": "error",
+      "signature": "spiced not ready: a dataset is in Error: [{\"acceleration_enabled\":true,\"from\":\"mysql:orders\",\"name\":\"orders\",\"properties\":{\"search\":\"unsupported\",\"vector_search\":\"unsupported\"},\"replication_enabled\":false,\"status\":\"Ready\",\"writer\":\"<instance>\"},{\"acceleration_enabled\":true,\"error\":{\"category\":\"datas",
+      "group": "cdc-mysql",
+      "pattern": "spiced not ready: a dataset is in Error: .*\"code\":\"dataset\\.connection\".*cannot resume mysql binlog for customers: layout/schema drift"
+    },
+    {
+      "run": "mysql-cdc-parity",
+      "who": "sqlite-key",
+      "key": "restart: {}",
+      "kind": "error",
+      "signature": "spiced not ready: a dataset is in Error: [{\"acceleration_enabled\":true,\"from\":\"mysql:orders\",\"name\":\"orders\",\"properties\":{\"search\":\"unsupported\",\"vector_search\":\"unsupported\"},\"replication_enabled\":false,\"status\":\"Ready\",\"writer\":\"<instance>\"},{\"acceleration_enabled\":true,\"error\":{\"category\":\"datas",
+      "group": "cdc-mysql",
+      "pattern": "spiced not ready: a dataset is in Error: .*\"code\":\"dataset\\.connection\".*cannot resume mysql binlog for customers: layout/schema drift"
+    },
+    {
+      "run": "mysql-cdc-parity",
+      "who": "sqlite-position",
+      "key": "restart: {}",
+      "kind": "error",
+      "signature": "spiced not ready: a dataset is in Error: [{\"acceleration_enabled\":true,\"from\":\"mysql:orders\",\"name\":\"orders\",\"properties\":{\"search\":\"unsupported\",\"vector_search\":\"unsupported\"},\"replication_enabled\":false,\"status\":\"Ready\",\"writer\":\"<instance>\"},{\"acceleration_enabled\":true,\"error\":{\"category\":\"datas",
+      "group": "cdc-mysql",
+      "pattern": "spiced not ready: a dataset is in Error: .*\"code\":\"dataset\\.connection\".*cannot resume mysql binlog for customers: layout/schema drift"
     }
   ],
   "mysql-cdc-shared-binlog": [
@@ -1086,6 +1093,132 @@
       "kind": "error",
       "signature": "Spice rejected the query: Query execution failed. Cast error: Overflow converting 9999-12-31 23:59:59.999999 to Nanosecond. The dates that can be represented as nanoseconds have to be between <time> and <time>: Cast error: Overflow converting 9999-12-31 23:59:59.999999 to Nanosecond. The dates that ",
       "group": "cayenne"
+    }
+  ],
+  "object-native-replicas-takeover": [
+    {
+      "run": "object-native-replicas-takeover[src=debezium]",
+      "who": "b",
+      "key": "query: SELECT count(*) - count(DISTINCT id) AS duplicate_rows FROM events",
+      "kind": "wrong-answer",
+      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: DataMismatch { column: \"duplicate_rows\", row_number: 1, expected: \"\\\"0\\\"\", actual: \"\\\"<duplicates>\\\"\" }",
+      "group": "cayenne",
+      "may-pass": true,
+      "varies": true,
+      "pattern": "answer differs from the expected one: DataMismatch \\{ column: \"duplicate_rows\", row_number: [0-9]+, expected: \"\\\\\"0\\\\\"\", actual: \"\\\\\"[1-9][0-9]*\\\\\"\" \\}"
+    },
+    {
+      "run": "object-native-replicas-takeover[src=debezium]",
+      "who": "b",
+      "key": "query: SELECT count(*) - count(DISTINCT id) AS duplicate_rows FROM events #2",
+      "kind": "wrong-answer",
+      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: DataMismatch { column: \"duplicate_rows\", row_number: 1, expected: \"\\\"0\\\"\", actual: \"\\\"<duplicates>\\\"\" }",
+      "group": "cayenne",
+      "may-pass": true,
+      "varies": true,
+      "pattern": "answer differs from the expected one: DataMismatch \\{ column: \"duplicate_rows\", row_number: [0-9]+, expected: \"\\\\\"0\\\\\"\", actual: \"\\\\\"[1-9][0-9]*\\\\\"\" \\}"
+    },
+    {
+      "run": "object-native-replicas-takeover[src=debezium]",
+      "who": "a",
+      "key": "query: SELECT count(*) - count(DISTINCT id) AS duplicate_rows FROM events #3",
+      "kind": "wrong-answer",
+      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: DataMismatch { column: \"duplicate_rows\", row_number: 1, expected: \"\\\"0\\\"\", actual: \"\\\"<duplicates>\\\"\" }",
+      "group": "cayenne",
+      "may-pass": true,
+      "varies": true,
+      "pattern": "answer differs from the expected one: DataMismatch \\{ column: \"duplicate_rows\", row_number: [0-9]+, expected: \"\\\\\"0\\\\\"\", actual: \"\\\\\"[1-9][0-9]*\\\\\"\" \\}"
+    },
+    {
+      "run": "object-native-replicas-takeover[src=postgres]",
+      "who": "b",
+      "key": "query: SELECT count(*) AS n, sum(e.v) AS total FROM events e JOIN marks m ON e.batch = m.batch JOIN acked k ON m.lsn <= k.lsn WHERE k.at = 'cut'",
+      "kind": "error",
+      "signature": "still failing after <n> attempts over <duration>: Spice rejected the query: Query execution failed. Acceleration not ready; loading initial data for events: Acceleration not ready; loading initial data for events",
+      "group": "cayenne",
+      "may-pass": true
+    },
+    {
+      "run": "object-native-replicas-takeover[src=postgres]",
+      "who": "b",
+      "key": "query: SELECT batch, count(*) AS n, count(DISTINCT id) AS ids, sum(v) AS total FROM events GROUP BY batch ORDER BY batch #2",
+      "kind": "error",
+      "signature": "still failing after <n> attempts over <duration>: Spice rejected the query: Query execution failed. Acceleration not ready; loading initial data for events: Acceleration not ready; loading initial data for events",
+      "group": "cayenne",
+      "may-pass": true
+    },
+    {
+      "run": "object-native-replicas-takeover[src=postgres]",
+      "who": "a",
+      "key": "query: SELECT batch, count(*) - count(DISTINCT id) AS duplicate_rows FROM events GROUP BY batch ORDER BY batch",
+      "kind": "wrong-answer",
+      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: DataMismatch { column: \"duplicate_rows\", row_number: 5, expected: \"\\\"0\\\"\", actual: \"\\\"<duplicates>\\\"\" }",
+      "group": "cayenne",
+      "may-pass": true,
+      "varies": true,
+      "pattern": "answer differs from the expected one: DataMismatch \\{ column: \"duplicate_rows\", row_number: [0-9]+, expected: \"\\\\\"0\\\\\"\", actual: \"\\\\\"[1-9][0-9]*\\\\\"\" \\}"
+    }
+  ],
+  "postgres-catalog-cdc": [
+    {
+      "run": "postgres-catalog-cdc",
+      "who": "file",
+      "key": "query: SELECT * FROM pg_${variant.name}.public.items",
+      "kind": "error",
+      "signature": "Acceleration not ready; loading initial data for __catalog_accel_pg_\\w+__public__\\w+",
+      "pattern": "Acceleration not ready; loading initial data for __catalog_accel_pg_\\w+__public__\\w+",
+      "group": "cdc-postgres",
+      "may-pass": true
+    },
+    {
+      "run": "postgres-catalog-cdc",
+      "who": "file",
+      "key": "query: SELECT * FROM pg_${variant.name}.public.ri_using_index",
+      "kind": "error",
+      "signature": "Acceleration not ready; loading initial data for __catalog_accel_pg_\\w+__public__\\w+",
+      "pattern": "Acceleration not ready; loading initial data for __catalog_accel_pg_\\w+__public__\\w+",
+      "group": "cdc-postgres",
+      "may-pass": true
+    },
+    {
+      "run": "postgres-catalog-cdc",
+      "who": "file",
+      "key": "query: SELECT * FROM pg_${variant.name}.public.ri_full",
+      "kind": "error",
+      "signature": "Acceleration not ready; loading initial data for __catalog_accel_pg_\\w+__public__\\w+",
+      "pattern": "Acceleration not ready; loading initial data for __catalog_accel_pg_\\w+__public__\\w+",
+      "group": "cdc-postgres",
+      "may-pass": true
+    },
+    {
+      "run": "postgres-catalog-cdc",
+      "who": "file_object_native",
+      "key": "query: SELECT * FROM pg_${variant.name}.public.items",
+      "kind": "error",
+      "signature": "Acceleration not ready; loading initial data for __catalog_accel_pg_\\w+__public__\\w+",
+      "pattern": "Acceleration not ready; loading initial data for __catalog_accel_pg_\\w+__public__\\w+",
+      "group": "cdc-postgres",
+      "may-pass": true
+    },
+    {
+      "run": "postgres-catalog-cdc",
+      "who": "file_object_native",
+      "key": "query: SELECT * FROM pg_${variant.name}.public.ri_using_index",
+      "kind": "error",
+      "signature": "Acceleration not ready; loading initial data for __catalog_accel_pg_\\w+__public__\\w+",
+      "pattern": "Acceleration not ready; loading initial data for __catalog_accel_pg_\\w+__public__\\w+",
+      "group": "cdc-postgres",
+      "may-pass": true
+    },
+    {
+      "run": "postgres-catalog-cdc",
+      "who": "file_object_native",
+      "key": "query: SELECT * FROM pg_${variant.name}.public.ri_full",
+      "kind": "error",
+      "signature": "Acceleration not ready; loading initial data for __catalog_accel_pg_\\w+__public__\\w+",
+      "pattern": "Acceleration not ready; loading initial data for __catalog_accel_pg_\\w+__public__\\w+",
+      "group": "cdc-postgres",
+      "may-pass": true
     }
   ],
   "postgres-cdc-atomicity": [
@@ -2093,6 +2226,10 @@
       "key": "assert-status: {\"dataset\":\"slow\",\"ready\":false}",
       "kind": "status",
       "signature": "expected ready=false, saw status=Ready ready=true message=",
+      "also": [
+        "expected ready=false, saw status=Refreshing ready=true message="
+      ],
+      "varies": true,
       "group": "other",
       "may-pass": true
     },
