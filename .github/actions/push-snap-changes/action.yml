@@ -127,7 +127,7 @@ runs:
         gh pr list --state open --base "${BASE_BRANCH}" --limit 100 --json number,title,headRefName,isCrossRepository,author,body,url > "${EXISTING_PR_JSON}"
         jq -r --arg title "${PR_TITLE}" --arg url "${PR_URL}" --arg prefix "${BRANCH_PREFIX}" '
           [.[]
-            | select(.isCrossRepository | not)
+            | select(.isCrossRepository == false)
             | select(.title == $title)
             | select(.url != $url)
             # Run IDs are all digits, so job "test" does not claim "test-models" branches.

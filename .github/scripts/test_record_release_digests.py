@@ -208,7 +208,7 @@ class RecordDigestsJobTest(unittest.TestCase):
 
     def test_an_open_recording_pull_request_is_left_as_it_is(self):
         proc = self.open_pr(self.checkout("attempt"),
-                            FAKE_PR_LIST_JSON='[{"url": "https://github.com/spiceai/spiceai/pull/7"}]')
+                            FAKE_PR_LIST_JSON='[{"url": "https://github.com/spiceai/spiceai/pull/7", "isCrossRepository": false}]')
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertIn("https://github.com/spiceai/spiceai/pull/7", proc.stdout)
         self.assertEqual(self.remote_branch(), "", "nothing is pushed")

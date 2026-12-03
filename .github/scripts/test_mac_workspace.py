@@ -262,15 +262,18 @@ class PushSnapChangesConfigTest(unittest.TestCase):
 
     def test_only_this_repositorys_superseded_pull_requests_are_closed(self):
         server = self.server / "owner" / "repo.git"
-        for branch in ("snapshot-update/job-5", "snapshot-update/job-6"):
+        for branch in ("snapshot-update/job-4", "snapshot-update/job-5", "snapshot-update/job-6"):
             git(server, "branch", branch, self.base)
         marker = "Automated snapshot update from workflow run [#1](x).\n\n<!-- spice-snapshot-update -->"
-        # An earlier run's pull request, and a fork's with a branch of the same name as one of ours.
+        # An earlier run's pull request, a fork's with a branch of the same name as one of ours, and
+        # one whose origin gh did not say, which is not taken as ours.
         (self.tmp / "prs.json").write_text(json.dumps([
             {"number": 5, "title": "x", "headRefName": "snapshot-update/job-5", "isCrossRepository": False,
              "author": {"login": "github-actions[bot]"}, "body": marker, "url": "https://example.invalid/pull/5"},
             {"number": 6, "title": "x", "headRefName": "snapshot-update/job-6", "isCrossRepository": True,
              "author": {"login": "someone"}, "body": marker, "url": "https://example.invalid/pull/6"},
+            {"number": 4, "title": "x", "headRefName": "snapshot-update/job-4",
+             "author": {"login": "github-actions[bot]"}, "body": marker, "url": "https://example.invalid/pull/4"},
         ]))
         (self.repo / "a.snap").write_text("updated\n")
         proc = self.run_step()
@@ -278,8 +281,9 @@ class PushSnapChangesConfigTest(unittest.TestCase):
         calls = self.calls.read_text()
         self.assertIn("gh pr close 5 ", calls)
         self.assertNotIn("gh pr close 6 ", calls)
-        self.assertEqual(self.pushed(), ["refs/heads/snapshot-update/job-6", "refs/heads/snapshot-update/job-7",
-                                         "refs/heads/trunk"])
+        self.assertNotIn("gh pr close 4 ", calls)
+        self.assertEqual(self.pushed(), ["refs/heads/snapshot-update/job-4", "refs/heads/snapshot-update/job-6",
+                                         "refs/heads/snapshot-update/job-7", "refs/heads/trunk"])
 
     def test_an_evidence_section_that_fails_pushes_nothing_and_opens_no_pull_request(self):
         (self.action_scripts / "bot_pr_evidence.sh").write_text("echo partial; exit 3\n")

@@ -379,6 +379,16 @@ class CheckCiCachePinsTest(unittest.TestCase):
         self.assertIn("hf_cache_differential.yml does not install .github/requirements/hf_cli.txt", result.stdout)
         self.assertIn("without --require-hashes", result.stdout)
 
+    def test_an_unhashed_install_by_a_quoted_pip_path_fails(self):
+        path = self.tmp / ".github/actions/setup-sqlite-adbc/action.yml"
+        text = path.read_text()
+        hashed = '"$RUNNER_TEMP/spicescript-sqlite/bin/python" -m pip install --require-hashes'
+        self.assertIn(hashed, text)
+        path.write_text(text.replace(hashed, '"$RUNNER_TEMP/spicescript-sqlite/bin/pip" install requests\n        ' + hashed))
+        result = self.run_check()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn('runs `"$RUNNER_TEMP/spicescript-sqlite/bin/pip" install requests` without --require-hashes', result.stdout)
+
     def test_the_ducklake_bootstrap_pins_the_newest_listed_duckdb(self):
         path = self.tmp / "test/duckdb_versions.json"
         versions = json.loads(path.read_text())
