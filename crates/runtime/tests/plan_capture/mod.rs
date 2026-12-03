@@ -36,8 +36,8 @@ use spicepod::param::Params;
 use crate::{
     configure_test_datafusion,
     utils::{
-        init_tracing_with_task_history_plan_capture, register_test_connectors, runtime_ready_check,
-        test_request_context,
+        flush_task_history, init_tracing_with_task_history_plan_capture, register_test_connectors,
+        runtime_ready_check, test_request_context,
     },
 };
 
@@ -143,7 +143,7 @@ async fn plan_capture_explain_analyze_from_executed_plan() -> Result<(), anyhow:
             let plan_input = format!("EXPLAIN ANALYZE {sql}");
             let plan_input_sql = sql_escape(&plan_input);
             let _ = run_sql(&rt, sql).await?;
-            let _ = provider.force_flush();
+            flush_task_history(&provider).await;
 
             wait_for_count(
                 &rt,
@@ -279,7 +279,7 @@ async fn plan_capture_skips_cache_hits() -> Result<(), anyhow::Error> {
             let plan_input_sql = sql_escape(&plan_input);
             let _ = run_sql(&rt, sql).await?;
             let _ = run_sql(&rt, sql).await?;
-            let _ = provider.force_flush();
+            flush_task_history(&provider).await;
 
             wait_for_count(
                 &rt,
@@ -294,7 +294,7 @@ async fn plan_capture_skips_cache_hits() -> Result<(), anyhow::Error> {
 
             // Give the second (cache-hit) query time to flush if it wrongly emitted a plan.
             tokio::time::sleep(Duration::from_millis(500)).await;
-            let _ = provider.force_flush();
+            flush_task_history(&provider).await;
 
             let plan_count = wait_for_count(
                 &rt,
@@ -356,7 +356,7 @@ async fn plan_capture_explain_mode_still_replans() -> Result<(), anyhow::Error> 
             let _ = run_sql(&rt, sql).await?;
             // Flush writes the sql_query and spawns the Explain re-plan, which
             // writes the plan row via TaskSpan::write on the exporter worker.
-            let _ = provider.force_flush();
+            flush_task_history(&provider).await;
 
             wait_for_count(
                 &rt,
