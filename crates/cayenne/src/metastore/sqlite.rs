@@ -1450,6 +1450,7 @@ impl SqliteMetastore {
             file_size_bytes BIGINT NOT NULL,
             num_rows BIGINT NOT NULL DEFAULT 0,
             statistics_blob BLOB NOT NULL,
+            dictionary_columns TEXT,
             FOREIGN KEY (table_id) REFERENCES cayenne_table(table_id) ON DELETE CASCADE,
             PRIMARY KEY (table_id, snapshot_id, file_path)
         )
@@ -1811,6 +1812,16 @@ impl MetastoreBackend for SqliteMetastore {
                 // last to match CREATE TABLE and EXPECTED_TABLES column order.
                 let _ = conn.execute(
                     "ALTER TABLE cayenne_cold_tier_file ADD COLUMN pk_bloom_blob BLOB",
+                    [],
+                );
+
+                // The columns each data file stores as dictionaries, as a JSON
+                // array. NULL (legacy rows) reads as not recorded, which the scan
+                // treats as a stale row: it reads the file's footer and rewrites
+                // the row, so the column is forward-upgrade safe. Appended last to
+                // match CREATE TABLE and EXPECTED_TABLES column order.
+                let _ = conn.execute(
+                    "ALTER TABLE cayenne_snapshot_file_statistics ADD COLUMN dictionary_columns TEXT",
                     [],
                 );
 

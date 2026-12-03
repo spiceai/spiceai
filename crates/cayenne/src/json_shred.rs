@@ -83,7 +83,7 @@ use datafusion::physical_plan::{ExecutionPlan, PhysicalExpr};
 use jiter::{Jiter, Peek};
 
 pub(crate) use adapter::{JsonKeyExprAdapterFactory, StoredReads};
-pub(crate) use dictionary::stores_dictionary;
+pub(crate) use dictionary::{dictionary_columns, returned_as_dictionary, stores_dictionary};
 pub use rewrite::{CayenneJsonKeyRewrite, JsonKeyScanResolver, JsonKeyScanTable};
 #[doc(hidden)]
 pub use stored::StoredJsonKeys;

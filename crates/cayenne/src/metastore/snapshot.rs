@@ -395,6 +395,18 @@ async fn lookup_table_id(
     Ok(rows.into_iter().next())
 }
 
+/// Columns appended to a metastore table after slices of it were first written,
+/// which a slice exported by an earlier build lacks. Each is nullable and reads
+/// `NULL` as not recorded, so an import stores `NULL` for it.
+const COLUMNS_OLDER_SLICES_MAY_LACK: &[(&str, &str)] =
+    &[("cayenne_snapshot_file_statistics", "dictionary_columns")];
+
+/// Whether a slice row of `table` may end before `column`
+/// ([`COLUMNS_OLDER_SLICES_MAY_LACK`]).
+fn older_slices_may_lack(table: &str, column: &str) -> bool {
+    COLUMNS_OLDER_SLICES_MAY_LACK.contains(&(table, column))
+}
+
 /// Column indices into a slice row, following [`EXPECTED_TABLES`]' column
 /// order. `column_indices_match_the_expected_schema` pins each against that
 /// list, so a column inserted ahead of one of these fails a test rather than
@@ -1031,7 +1043,14 @@ pub async fn import_dataset(
         );
 
         for row in rows {
-            if row.len() != expected.columns.len() {
+            let missing = expected.columns.len().saturating_sub(row.len());
+            let lacks_only_newer_columns =
+                expected.columns.get(row.len()..).is_some_and(|lacked| {
+                    lacked
+                        .iter()
+                        .all(|column| older_slices_may_lack(expected.name, column))
+                });
+            if !lacks_only_newer_columns {
                 return Err(CatalogError::Database {
                     message: format!(
                         "metastore slice row for table {} has {} columns, expected {}",
@@ -1042,9 +1061,12 @@ pub async fn import_dataset(
                 });
             }
 
-            // Convert SliceValue -> MetastoreValue, applying path rewriting.
-            let mut params: Vec<MetastoreValue> = Vec::with_capacity(row.len());
-            for (i, v) in row.iter().cloned().enumerate() {
+            // Convert SliceValue -> MetastoreValue, applying path rewriting. A
+            // column an older slice lacks is stored as `NULL`, which it reads as
+            // not recorded.
+            let mut params: Vec<MetastoreValue> = Vec::with_capacity(expected.columns.len());
+            let padding = std::iter::repeat_n(SliceValue::Null, missing);
+            for (i, v) in row.iter().cloned().chain(padding).enumerate() {
                 let mut mv = if expected.name == "cayenne_delete_file"
                     && i == CAYENNE_DELETE_SOURCE_INDEX
                     && !matches!(v, SliceValue::Null)
@@ -1706,6 +1728,121 @@ mod tests {
             .await
             .expect("q riders");
         assert_eq!(riders, vec!["r1".to_string()]);
+    }
+
+    /// The `(file_path, dictionary_columns)` of every `cayenne_snapshot_file_statistics`
+    /// row of `table_id`, by path.
+    async fn file_statistics_dictionary_columns(
+        ms: &SqliteMetastore,
+        table_id: &str,
+    ) -> Vec<(String, Option<String>)> {
+        ms.query(
+            QueryParams {
+                sql: "SELECT file_path, dictionary_columns FROM cayenne_snapshot_file_statistics \
+                      WHERE table_id = ? ORDER BY file_path",
+                params: vec![MetastoreValue::Text(table_id.to_string())],
+            },
+            |row| Ok((row.get_string(0)?, row.get_optional_string(1)?)),
+        )
+        .await
+        .expect("read file statistics rows")
+    }
+
+    /// A file-statistics row's recorded dictionary columns, and their absence,
+    /// survive an export and import. A slice exported before the column existed
+    /// carries rows without it; they import as not recorded, so its files'
+    /// dictionary columns are read again from their footers rather than the
+    /// restore failing. A row missing any other column is still refused.
+    #[tokio::test]
+    async fn file_statistics_dictionary_columns_survive_a_slice_and_an_older_slice_imports() {
+        let (ms_a, tmp_a) = fresh_metastore().await;
+        insert_dataset(&ms_a, "trips", tmp_a.path(), &[]).await;
+        let recorded = r#"[{"name":"service","max_values":8}]"#;
+        for (path, dictionary_columns) in [
+            ("a.vortex", MetastoreValue::Text(recorded.to_string())),
+            ("b.vortex", MetastoreValue::Text("[]".to_string())),
+            ("c.vortex", MetastoreValue::Null),
+        ] {
+            ms_a.execute(ExecuteParams {
+                sql: "INSERT INTO cayenne_snapshot_file_statistics (table_id, snapshot_id, \
+                      file_path, file_size_bytes, num_rows, statistics_blob, dictionary_columns) \
+                      VALUES ('tid-trips', 's1', ?, 100, 10, x'0102', ?)",
+                params: vec![MetastoreValue::Text(path.to_string()), dictionary_columns],
+            })
+            .await
+            .expect("insert file statistics");
+        }
+        let expected = vec![
+            ("a.vortex".to_string(), Some(recorded.to_string())),
+            ("b.vortex".to_string(), Some("[]".to_string())),
+            ("c.vortex".to_string(), None),
+        ];
+        assert_eq!(
+            file_statistics_dictionary_columns(&ms_a, "tid-trips").await,
+            expected
+        );
+
+        let slice = export_dataset(ms_a.as_ref(), "trips", tmp_a.path())
+            .await
+            .expect("export");
+        let (ms_b, tmp_b) = fresh_metastore().await;
+        import_dataset(ms_b.as_ref(), &slice, tmp_b.path())
+            .await
+            .expect("import");
+        assert_eq!(
+            file_statistics_dictionary_columns(&ms_b, "tid-trips").await,
+            expected
+        );
+
+        // The slice an earlier build exported: its rows end before the column.
+        let columns = EXPECTED_TABLES
+            .iter()
+            .find(|table| table.name == "cayenne_snapshot_file_statistics")
+            .expect("the file statistics table")
+            .columns;
+        assert_eq!(columns.last(), Some(&"dictionary_columns"));
+        let mut older = slice.clone();
+        for row in older
+            .tables
+            .get_mut("cayenne_snapshot_file_statistics")
+            .expect("the slice carries file statistics")
+        {
+            row.truncate(columns.len() - 1);
+        }
+        let (ms_c, tmp_c) = fresh_metastore().await;
+        import_dataset(ms_c.as_ref(), &older, tmp_c.path())
+            .await
+            .expect("an older slice imports");
+        assert_eq!(
+            file_statistics_dictionary_columns(&ms_c, "tid-trips").await,
+            vec![
+                ("a.vortex".to_string(), None),
+                ("b.vortex".to_string(), None),
+                ("c.vortex".to_string(), None),
+            ]
+        );
+
+        // A row that lacks a column every slice carries is refused.
+        let mut short = older;
+        for row in short
+            .tables
+            .get_mut("cayenne_snapshot_file_statistics")
+            .expect("the slice carries file statistics")
+        {
+            row.truncate(columns.len() - 2);
+        }
+        let (ms_d, tmp_d) = fresh_metastore().await;
+        let error = import_dataset(ms_d.as_ref(), &short, tmp_d.path())
+            .await
+            .expect_err("a row missing its statistics blob is refused");
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "Database error: metastore slice row for table cayenne_snapshot_file_statistics has {} columns, expected {}",
+                columns.len() - 2,
+                columns.len()
+            )
+        );
     }
 
     /// A `cayenne_insert_record` row (BLOB `table_id`) survives an

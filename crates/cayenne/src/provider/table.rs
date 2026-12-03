@@ -73,7 +73,8 @@ use super::pk_index::{
 use super::pk_validation::null_primary_key_message;
 use super::protected_merge_claims::{ProtectedMergeClaimGuard, ProtectedMergeClaims};
 use super::scan_file_statistics::{
-    ScanFileStatisticsCounters, ScanFileStatisticsFlights, ScanFileStatisticsKey,
+    FileDictionaryColumns, ScanFileStatisticsCounters, ScanFileStatisticsFlights,
+    ScanFileStatisticsKey,
 };
 use super::streaming::StreamingExec;
 use crate::bounded_fifo::BoundedFifoSet;
@@ -83,8 +84,8 @@ use crate::catalog::{
 use crate::json_shred::{self, JsonKeyColumn, JsonKeyColumnScan};
 use crate::maintained_aggregate::{MaintainedAggregateRegistry, MaintainedAggregateSpec};
 use crate::metadata::{
-    CreateTableOptions, InlinedData, InlinedDataStats, InlinedDelete, PkConflictDetection,
-    SnapshotFile, SnapshotFileStatistics, TableMetadata, TableStatistics,
+    CreateTableOptions, DictionaryColumn, InlinedData, InlinedDataStats, InlinedDelete,
+    PkConflictDetection, SnapshotFile, SnapshotFileStatistics, TableMetadata, TableStatistics,
 };
 use crate::provider::scan::{
     CayenneAccelerationExec, SnapshotScanRef, round_robin_repartition_if_needed,
@@ -2778,9 +2779,14 @@ pub struct CayenneTableProvider {
     json_key_stored_reads: Arc<json_shred::StoredReads>,
     /// Which columns (stored JSON answer columns, and the table's own string
     /// columns) every file of the latest scan view stores as a dictionary, as far
-    /// as their cached footers have told
+    /// as their recorded dictionary columns and cached footers have told
     /// ([`Self::files_store_dictionary`]). Shared by `clone_for_write` copies.
     stored_dictionaries: Arc<ParkingMutex<StoredDictionaries>>,
+    /// The columns each data file stores as dictionaries, recorded wherever its
+    /// scan statistics are collected, so [`Self::files_store_dictionary`]
+    /// answers without the file's footer cached. Shared by `clone_for_write`
+    /// copies.
+    file_dictionary_columns: Arc<FileDictionaryColumns>,
     /// Unpruned snapshot directory listing (paths + footer stats) for the
     /// current file set. Keyed by snapshot id, [`Self::current_dir_generation`],
     /// and [`Self::listing_cache_epoch`] so a publish that adds files cannot
@@ -9866,13 +9872,15 @@ impl CayenneTableProvider {
     }
 
     /// Releases everything the Vortex caches still hold for files this table has
-    /// retired: their decoded segments and their footers.
+    /// retired — their decoded segments and their footers — and the dictionary
+    /// columns recorded for them.
     ///
     /// Callers pass paths whose objects are confirmed absent. The footer cache
     /// tracks the live file set only because retirement tells it to — nothing
     /// else does, so a path that skips this call keeps its footer resident for
     /// the life of the process.
     pub(crate) async fn invalidate_retired_paths(&self, paths: HashSet<ObjectStorePath>) {
+        self.file_dictionary_columns.forget(&paths);
         self.context
             .file_format()
             .invalidate_cached_paths(
@@ -12522,6 +12530,7 @@ impl CayenneTableProvider {
             scan_file_statistics_flights: Arc::default(),
             json_key_stored_reads: Arc::default(),
             stored_dictionaries: Arc::default(),
+            file_dictionary_columns: Arc::default(),
             cached_snapshot_listing: Arc::new(ArcSwapOption::empty()),
             listing_cache_epoch: Arc::new(AtomicU64::new(0)),
             table_statistics: Arc::new(RwLock::new(CachedTableStatistics {
@@ -15032,6 +15041,7 @@ impl CayenneTableProvider {
             scan_file_statistics_flights: Arc::clone(&self.scan_file_statistics_flights),
             json_key_stored_reads: Arc::clone(&self.json_key_stored_reads),
             stored_dictionaries: Arc::clone(&self.stored_dictionaries),
+            file_dictionary_columns: Arc::clone(&self.file_dictionary_columns),
             cached_snapshot_listing: Arc::clone(&self.cached_snapshot_listing),
             listing_cache_epoch: Arc::clone(&self.listing_cache_epoch),
             table_statistics: Arc::clone(&self.table_statistics),
@@ -46659,6 +46669,10 @@ impl CayenneTableProvider {
         };
         if let Some(persisted) = persisted
             && persisted.file_size_bytes == file_size_bytes
+            // A row that does not record which columns the file stores as
+            // dictionaries is stale too: the planner needs them without the
+            // footer, so they are read from it below and the row is rewritten.
+            && let Some(dictionary_columns) = persisted.dictionary_columns.as_deref()
             && let Some(restored) = crate::stats::restore_persisted_statistics(
                 &persisted.statistics_blob,
                 table_schema,
@@ -46677,6 +46691,7 @@ impl CayenneTableProvider {
             && crate::stats::blob_carries_per_column_byte_sizes(&restored.statistics)
         {
             self.scan_file_statistics_flights.record_persisted_hit();
+            self.record_file_dictionary_columns(part_file, dictionary_columns);
             let statistics = restored.statistics;
             self.publish_scan_file_statistics(request, &statistics);
             return Ok(statistics);
@@ -46694,6 +46709,10 @@ impl CayenneTableProvider {
                 )
                 .await?,
         );
+        let dictionary_columns = self.footer_dictionary_columns(request).await;
+        if let Some(dictionary_columns) = &dictionary_columns {
+            self.record_file_dictionary_columns(part_file, dictionary_columns);
+        }
 
         if let Some(blob) =
             crate::stats::statistics_to_persisted_blob(statistics.as_ref(), table_schema)
@@ -46719,6 +46738,7 @@ impl CayenneTableProvider {
                     file_size_bytes,
                     num_rows,
                     statistics_blob: blob,
+                    dictionary_columns,
                 },
                 request.generation,
                 Arc::clone(table_schema),
@@ -46727,6 +46747,48 @@ impl CayenneTableProvider {
 
         self.publish_scan_file_statistics(request, &statistics);
         Ok(statistics)
+    }
+
+    /// The columns the file whose statistics `request` collects stores as
+    /// dictionaries, read from its footer: the one the runtime's footer cache
+    /// holds, where reading the file's statistics put it, else read from the
+    /// file. `None` when the footer cannot be read, which leaves them unrecorded
+    /// and the persisted row stale, so a later collection reads them again.
+    async fn footer_dictionary_columns(
+        &self,
+        request: &ScanFileStatisticsRequest<'_>,
+    ) -> Option<Vec<DictionaryColumn>> {
+        let object = &request.part_file.object_meta;
+        match self
+            .context
+            .file_format()
+            .file_footer(request.state.runtime_env(), request.store, object)
+            .await
+        {
+            Ok(footer) => Some(json_shred::dictionary_columns(&footer)),
+            Err(error) => {
+                tracing::debug!(
+                    "Failed to read which columns data file '{}' of table '{}' stores as dictionaries, so a GROUP BY over it may group on its expanded strings until a later scan reads them. Cause: {error}",
+                    object.location,
+                    self.table_metadata.table_name,
+                );
+                None
+            }
+        }
+    }
+
+    /// Record which columns `part_file` stores as dictionaries, for
+    /// [`Self::files_store_dictionary`].
+    fn record_file_dictionary_columns(
+        &self,
+        part_file: &PartitionedFile,
+        columns: &[DictionaryColumn],
+    ) {
+        self.file_dictionary_columns.record(
+            &part_file.object_meta.location,
+            part_file.object_meta.size,
+            columns,
+        );
     }
 
     /// Persists one file's scan statistics for the processes that open this table
@@ -48986,10 +49048,12 @@ impl CayenneTableProvider {
 impl CayenneTableProvider {
     /// Whether every data file the latest scan view reads — its current snapshot's,
     /// its protected snapshots' and its cold-tier files — stores `column` as a
-    /// dictionary ([`json_shred::stores_dictionary`]), read from their cached Vortex
-    /// footers. `false` without a view, when the view has no data file, and when
-    /// any file's footer is not cached: such an unknown is not remembered, so a
-    /// later call answers once the footers are cached.
+    /// dictionary ([`json_shred::stores_dictionary`]), read from the dictionary
+    /// columns recorded with each file's scan statistics
+    /// ([`Self::file_dictionary_columns`]), else from its cached Vortex footer.
+    /// `false` without a view, when the view has no data file, and when some
+    /// file has neither: such an unknown is not remembered, so a later call
+    /// answers once a scan has recorded the file's columns or cached its footer.
     ///
     /// The logical optimizer asks this while it plans, before the scan captures its
     /// own view, so it may describe an older file set than the scan reads. That
@@ -49014,6 +49078,12 @@ impl CayenneTableProvider {
             .cache_manager
             .get_file_metadata_cache();
         let stores_dictionary = |meta: &ObjectMeta| -> Option<bool> {
+            if let Some(stores) =
+                self.file_dictionary_columns
+                    .stores_dictionary(&meta.location, meta.size, column)
+            {
+                return Some(stores);
+            }
             let entry = cache.get(&meta.location)?;
             if !entry.is_valid_for(meta) {
                 return None;
@@ -53390,6 +53460,7 @@ mod tests {
                 file_size_bytes: i64::try_from(files[0].1).unwrap_or(i64::MAX),
                 num_rows: 50,
                 statistics_blob: Vec::new(),
+                dictionary_columns: None,
             })
             .await
             .expect("seed source stats-cache row");

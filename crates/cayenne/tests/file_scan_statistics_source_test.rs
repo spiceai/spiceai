@@ -33,7 +33,9 @@ use std::sync::Arc;
 use arrow::array::{Int64Array, StringArray};
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
-use cayenne::metadata::{CreateTableOptions, SnapshotFileStatistics, VortexConfig};
+use cayenne::metadata::{
+    CreateTableOptions, DictionaryColumn, SnapshotFileStatistics, VortexConfig,
+};
 use cayenne::{CayenneTableProvider, CayenneTableProviderBuilder, MetadataCatalog};
 use datafusion::datasource::TableProvider;
 use datafusion::prelude::*;
@@ -326,6 +328,8 @@ async fn a_blob_without_byte_sizes_is_re_inferred_from_its_footer(
                 file_size_bytes: file.file_size_bytes,
                 num_rows: file.row_count,
                 statistics_blob: legacy_blob(file.row_count),
+                // Recorded, so only the missing byte sizes make the row stale.
+                dictionary_columns: Some(Vec::new()),
             })
             .await?;
     }
@@ -506,6 +510,7 @@ async fn a_widened_table_still_serves_its_files_from_the_persisted_blob(
                 file_size_bytes: row.file_size_bytes,
                 num_rows: row.num_rows,
                 statistics_blob: blob,
+                dictionary_columns: row.dictionary_columns,
             })
             .await?;
         poisoned += 1;
@@ -989,5 +994,351 @@ async fn scan_file_statistics_counters_match_the_store_and_the_metastore(
         "no footer is read when every row is persisted: {:?}",
         store.reads()
     );
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// The columns each file stores as dictionaries
+// ---------------------------------------------------------------------------
+//
+// A planner asks whether every file of a table stores a string column as
+// dictionaries before it plans a `GROUP BY` on that column. The per-file row
+// records the answer, so a process that takes a file's statistics from its row
+// rather than its footer can still give it.
+
+const DICTIONARY_TABLE: &str = "file_stats_dictionary_columns";
+const SERVICES: [&str; 8] = [
+    "checkout", "cart", "payments", "catalog", "search", "auth", "shipping", "email",
+];
+
+fn services_schema() -> Arc<Schema> {
+    Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("service", DataType::Utf8, true),
+    ]))
+}
+
+/// One statistics row of `table_id` per way it can record a file's dictionary
+/// columns: some columns, none (a file that stores no column as dictionaries),
+/// and not recorded at all.
+fn rows_recording_dictionary_columns(table_id: &str) -> Vec<SnapshotFileStatistics> {
+    let row = |path: &str, dictionary_columns| SnapshotFileStatistics {
+        table_id: table_id.to_string(),
+        snapshot_id: "01900000-0000-7000-8000-000000000001".to_string(),
+        file_path: path.to_string(),
+        file_size_bytes: 4096,
+        num_rows: 3,
+        statistics_blob: vec![1, 2, 3],
+        dictionary_columns,
+    };
+    vec![
+        row(
+            "recorded.vortex",
+            Some(vec![
+                DictionaryColumn {
+                    name: "service".to_string(),
+                    max_values: 8,
+                },
+                DictionaryColumn {
+                    name: "url.path".to_string(),
+                    max_values: u64::MAX,
+                },
+            ]),
+        ),
+        row("none.vortex", Some(Vec::new())),
+        row("not_recorded.vortex", None),
+    ]
+}
+
+/// Requires `catalog` to hold exactly `rows`.
+async fn assert_file_statistics_rows(
+    catalog: &dyn MetadataCatalog,
+    rows: &[SnapshotFileStatistics],
+    backend: &str,
+) -> TestResult<()> {
+    for row in rows {
+        let stored = catalog
+            .get_snapshot_file_statistics(&row.table_id, &row.snapshot_id, &row.file_path)
+            .await?;
+        assert_eq!(stored.as_ref(), Some(row), "{backend}: {}", row.file_path);
+    }
+    Ok(())
+}
+
+fn dictionary_table_options(base_path: String) -> CreateTableOptions {
+    CreateTableOptions {
+        table_name: DICTIONARY_TABLE.to_string(),
+        schema: services_schema(),
+        primary_key: vec![],
+        on_conflict: None,
+        base_path,
+        partition_column: None,
+        vortex_config: VortexConfig::default(),
+    }
+}
+
+/// A row's dictionary columns read back as they were written on both metastores,
+/// and again from a catalog reopened from storage: recorded columns, a recorded
+/// empty list, and none recorded, which must not read back as an empty list.
+#[tokio::test]
+async fn file_statistics_rows_round_trip_their_dictionary_columns() -> TestResult<()> {
+    // SQLite, reopened from its file.
+    let tmp = tempfile::TempDir::new()?;
+    let url = format!("sqlite://{}", tmp.path().join("catalog.db").display());
+    let catalog = cayenne::CayenneCatalog::new(url.clone())?;
+    catalog.init().await?;
+    let table_id = catalog
+        .create_table(dictionary_table_options(
+            tmp.path().join("data").to_string_lossy().into_owned(),
+        ))
+        .await?;
+    let rows = rows_recording_dictionary_columns(&table_id);
+    for row in &rows {
+        catalog.upsert_snapshot_file_statistics(row).await?;
+    }
+    assert_file_statistics_rows(&catalog, &rows, "SQLite").await?;
+    drop(catalog);
+    let reopened = cayenne::CayenneCatalog::new(url)?;
+    reopened.init().await?;
+    assert_file_statistics_rows(&reopened, &rows, "SQLite, reopened").await?;
+
+    // Object-native, reopened from its log; small batches make the reopen read a
+    // checkpoint as well as records.
+    let store: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let prefix = object_store::path::Path::from(common::LOCATION_CATALOG);
+    let config = || cayenne::metastore::object_native::NativeCatalogConfig {
+        log: object_store_occ::headlog::HeadLogConfig {
+            batch_max_records: 2,
+            ..object_store_occ::headlog::HeadLogConfig::default()
+        },
+        checkpoint_after_batches: 1,
+        ..cayenne::metastore::object_native::NativeCatalogConfig::default()
+    };
+    let catalog = cayenne::metastore::object_native::ObjectNativeCatalog::create_with_config(
+        Arc::clone(&store),
+        prefix.clone(),
+        config(),
+    )
+    .await?;
+    let table_id = catalog
+        .create_table(dictionary_table_options(common::location_data_url(
+            &catalog,
+            DICTIONARY_TABLE,
+        )))
+        .await?;
+    let rows = rows_recording_dictionary_columns(&table_id);
+    for row in &rows {
+        catalog.upsert_snapshot_file_statistics(row).await?;
+    }
+    assert_file_statistics_rows(&catalog, &rows, "object-native").await?;
+    drop(catalog);
+    let reopened = cayenne::metastore::object_native::ObjectNativeCatalog::open_with_config(
+        store,
+        prefix,
+        config(),
+    )
+    .await?;
+    assert_file_statistics_rows(&reopened, &rows, "object-native, reopened").await?;
+    Ok(())
+}
+
+/// A `SQLite` metastore whose per-file statistics table predates the dictionary
+/// columns opens: the column is added, its rows read back with none recorded,
+/// and a row written afterwards records them.
+#[tokio::test]
+async fn a_sqlite_metastore_without_the_dictionary_columns_column_opens() -> TestResult<()> {
+    let tmp = tempfile::TempDir::new()?;
+    let url = format!("sqlite://{}", tmp.path().join("catalog.db").display());
+    let catalog = cayenne::CayenneCatalog::new(url.clone())?;
+    catalog.init().await?;
+    let table_id = catalog
+        .create_table(dictionary_table_options(
+            tmp.path().join("data").to_string_lossy().into_owned(),
+        ))
+        .await?;
+    let tx = catalog.begin_transaction().await?;
+    for sql in [
+        "DROP TABLE cayenne_snapshot_file_statistics",
+        "CREATE TABLE cayenne_snapshot_file_statistics (
+            table_id TEXT NOT NULL,
+            snapshot_id TEXT NOT NULL,
+            file_path TEXT NOT NULL,
+            file_size_bytes BIGINT NOT NULL,
+            num_rows BIGINT NOT NULL DEFAULT 0,
+            statistics_blob BLOB NOT NULL,
+            FOREIGN KEY (table_id) REFERENCES cayenne_table(table_id) ON DELETE CASCADE,
+            PRIMARY KEY (table_id, snapshot_id, file_path)
+        )",
+    ] {
+        tx.execute(cayenne::metastore::ExecuteParams {
+            sql,
+            params: vec![],
+        })
+        .await?;
+    }
+    tx.execute(cayenne::metastore::ExecuteParams {
+        sql: "INSERT INTO cayenne_snapshot_file_statistics \
+              (table_id, snapshot_id, file_path, file_size_bytes, num_rows, statistics_blob) \
+              VALUES (?1, 's1', 'legacy.vortex', 100, 10, x'0102')",
+        params: vec![cayenne::metastore::MetastoreValue::Text(table_id.clone())],
+    })
+    .await?;
+    tx.commit().await?;
+    drop(catalog);
+
+    let reopened = cayenne::CayenneCatalog::new(url)?;
+    reopened.init().await?;
+    let legacy = SnapshotFileStatistics {
+        table_id: table_id.clone(),
+        snapshot_id: "s1".to_string(),
+        file_path: "legacy.vortex".to_string(),
+        file_size_bytes: 100,
+        num_rows: 10,
+        statistics_blob: vec![1, 2],
+        dictionary_columns: None,
+    };
+    assert_file_statistics_rows(&reopened, std::slice::from_ref(&legacy), "upgraded").await?;
+    let recorded = SnapshotFileStatistics {
+        dictionary_columns: Some(vec![DictionaryColumn {
+            name: "service".to_string(),
+            max_values: 8,
+        }]),
+        ..legacy
+    };
+    reopened.upsert_snapshot_file_statistics(&recorded).await?;
+    assert_file_statistics_rows(&reopened, &[recorded], "upgraded, rewritten").await?;
+    Ok(())
+}
+
+test_with_backends!(a_row_without_dictionary_columns_is_re_inferred_from_its_footer);
+
+/// The migration path: a row written before the columns its file stores as
+/// dictionaries were recorded carries none, so a planner without the file's
+/// footer could never learn them from it. Such a row is read again from the
+/// footer and rewritten exactly as a footer read first wrote it, and the next
+/// process serves it without reading the footer.
+async fn a_row_without_dictionary_columns_is_re_inferred_from_its_footer(
+    fixture: common::TestFixture,
+) -> TestResult<()> {
+    let ctx = SessionContext::new();
+    let table = Arc::new(
+        CayenneTableProvider::create_table(
+            Arc::clone(&fixture.catalog) as Arc<dyn MetadataCatalog>,
+            CreateTableOptions {
+                vortex_config: VortexConfig {
+                    inline_max_rows: 0,
+                    ..VortexConfig::default()
+                },
+                ..dictionary_table_options(fixture.data_path.to_string_lossy().to_string())
+            },
+            ctx.runtime_env(),
+        )
+        .await?,
+    );
+    let ids: Vec<i64> = (0..3000).collect();
+    // Services picked at random (a fixed seed), NULL in about one row in sixteen.
+    let mut state: u64 = 0x5eed;
+    let services: StringArray = ids
+        .iter()
+        .map(|_| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            let pick = usize::try_from(state >> 33).unwrap_or(0);
+            (pick % 16 != 0).then(|| SERVICES[(pick / 16) % SERVICES.len()])
+        })
+        .collect();
+    common::insert_batch(
+        &table,
+        RecordBatch::try_new(
+            services_schema(),
+            vec![Arc::new(Int64Array::from(ids)), Arc::new(services)],
+        )?,
+    )
+    .await?;
+    table.drain_in_flight_maintenance().await?;
+    assert_eq!(table.checkpoint_inlined_data().await?, 0);
+    assert_eq!(table.checkpoint_mem_tier().await?, 0);
+    table.drain_in_flight_maintenance().await?;
+
+    // The first scan reads the footer and persists the row.
+    scan_statistics(&table, &ctx).await?;
+    table.wait_for_scan_file_statistics_persistence().await;
+    let table_id = table.table_id().to_string();
+    let files = await_manifest_rows(&fixture, &table_id).await?;
+    assert_eq!(files.len(), 1, "one insert writes one file: {files:?}");
+    let key = common::statistics_row_key(&fixture.data_path, &table_id, &files[0]);
+    let written = fixture
+        .catalog
+        .get_snapshot_file_statistics(&table_id, &files[0].snapshot_id, &key)
+        .await?
+        .expect("the footer scan persisted the file's row");
+    // One dictionary of the 8 services and the NULL its NULL rows' codes point
+    // at; the distinct ids are stored without one.
+    assert_eq!(
+        written.dictionary_columns,
+        Some(vec![DictionaryColumn {
+            name: "service".to_string(),
+            max_values: 9,
+        }]),
+        "the file must store its services as one dictionary, and its ids as none: {written:?}"
+    );
+
+    // The row an earlier build wrote.
+    fixture
+        .catalog
+        .upsert_snapshot_file_statistics(&SnapshotFileStatistics {
+            dictionary_columns: None,
+            ..written.clone()
+        })
+        .await?;
+
+    let reopen = || async {
+        let catalog = common::fixture_catalog(fixture.connection_string()).await?;
+        catalog.init().await?;
+        let ctx = SessionContext::new();
+        let reopened = Arc::new(
+            CayenneTableProviderBuilder::new(
+                Arc::clone(&catalog) as Arc<dyn MetadataCatalog>,
+                ctx.runtime_env(),
+            )
+            .open(DICTIONARY_TABLE)
+            .await?,
+        );
+        scan_statistics(&reopened, &ctx).await?;
+        reopened.wait_for_scan_file_statistics_persistence().await;
+        let counters = reopened.scan_file_statistics_counters();
+        let row = catalog
+            .get_snapshot_file_statistics(&table_id, &files[0].snapshot_id, &key)
+            .await?;
+        TestResult::Ok((counters, row))
+    };
+    let (counters, rewritten) = reopen().await?;
+    assert_eq!(
+        (
+            counters.footer_reads,
+            counters.persisted_hits,
+            counters.persisted_upserts
+        ),
+        (1, 0, 1),
+        "a row recording no dictionary columns must be re-inferred and rewritten: {counters:?}"
+    );
+    assert_eq!(
+        rewritten.as_ref(),
+        Some(&written),
+        "the rewritten row must be the one a footer read writes"
+    );
+
+    let (counters, served) = reopen().await?;
+    assert_eq!(
+        (
+            counters.footer_reads,
+            counters.persisted_hits,
+            counters.persisted_upserts
+        ),
+        (0, 1, 0),
+        "the next process must serve the rewritten row without reading the footer: {counters:?}"
+    );
+    assert_eq!(served.as_ref(), Some(&written));
     Ok(())
 }

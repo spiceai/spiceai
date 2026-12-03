@@ -63,6 +63,7 @@ use vortex::error::VortexResult;
 use vortex::expr::stats;
 use vortex::expr::stats::Stat;
 use vortex::file::EOF_SIZE;
+use vortex::file::Footer;
 use vortex::file::MAX_POSTSCRIPT_SIZE;
 use vortex::file::OpenOptionsSessionExt;
 use vortex::file::VORTEX_FILE_EXTENSION;
@@ -521,6 +522,54 @@ impl VortexFormat {
     #[must_use]
     pub fn options(&self) -> &VortexTableOptions {
         &self.opts
+    }
+
+    /// The footer of the Vortex file `object`: the one `DataFusion`'s file
+    /// metadata cache in `runtime_env` holds for it when that entry is valid for
+    /// `object`, else read from the file in `store`. A footer read here is not
+    /// put in the cache: the caller reads a fact from it, and whether a scan
+    /// keeps a footer is the scan's own decision.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the file cannot be opened.
+    pub async fn file_footer(
+        &self,
+        runtime_env: &RuntimeEnv,
+        store: &Arc<dyn ObjectStore>,
+        object: &ObjectMeta,
+    ) -> DFResult<Footer> {
+        if let Some(entry) = runtime_env
+            .cache_manager
+            .get_file_metadata_cache()
+            .get(&object.location)
+            && entry.is_valid_for(object)
+            && let Some(cached) = entry
+                .file_metadata
+                .as_any()
+                .downcast_ref::<CachedVortexMetadata>()
+        {
+            return Ok(cached.footer().clone());
+        }
+        let reader = Arc::new(ObjectStoreReadAt::new(
+            Arc::clone(store),
+            object.location.clone(),
+            self.session.handle(),
+        ));
+        let file = self
+            .session
+            .open_options()
+            .with_initial_read_size(self.opts.footer_initial_read_size_bytes)
+            .with_file_size(object.size)
+            .open_read(reader)
+            .await
+            .map_err(|e| {
+                DataFusionError::Execution(format!(
+                    "Failed to open Vortex file {}: {e}",
+                    object.location
+                ))
+            })?;
+        Ok(file.footer().clone())
     }
 
     /// Invalidates every cached artifact Vortex holds for the exact object-store

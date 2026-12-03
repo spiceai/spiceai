@@ -116,6 +116,28 @@ pub struct FileStat {
     pub rows: i64,
     #[prost(message, optional, tag = "5")]
     pub blob: Option<ObjRef>,
+    /// The columns the file stores as dictionaries in every chunk. Absent when
+    /// the statistics did not record them, which a reader of an older record
+    /// gets too; present and empty when the file stores none.
+    #[prost(message, optional, tag = "6")]
+    pub dictionary_columns: Option<DictionaryColumns>,
+}
+
+/// The top-level columns a data file stores as dictionaries in every chunk.
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct DictionaryColumns {
+    #[prost(message, repeated, tag = "1")]
+    pub columns: Vec<DictionaryColumn>,
+}
+
+/// A column a data file stores as dictionaries in every chunk, and the most
+/// values any one of those dictionaries holds.
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct DictionaryColumn {
+    #[prost(string, tag = "1")]
+    pub name: String,
+    #[prost(uint64, tag = "2")]
+    pub max_values: u64,
 }
 
 /// A primary key and a sequence number.
@@ -753,5 +775,81 @@ impl Action {
                 Kind::ForgetRetired(_) => "ForgetRetired",
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use prost::Message;
+
+    use super::{DictionaryColumn, DictionaryColumns, FileStat, ObjRef};
+
+    /// [`FileStat`] as a build that predates its dictionary columns reads it.
+    #[derive(Clone, PartialEq, Eq, prost::Message)]
+    struct FileStatWithoutDictionaryColumns {
+        #[prost(string, tag = "1")]
+        snapshot_id: String,
+        #[prost(string, tag = "2")]
+        path: String,
+        #[prost(int64, tag = "3")]
+        size: i64,
+        #[prost(int64, tag = "4")]
+        rows: i64,
+        #[prost(message, optional, tag = "5")]
+        blob: Option<ObjRef>,
+    }
+
+    /// A file's dictionary columns survive encoding, and a recorded empty list
+    /// stays apart from none recorded. A build that predates the field reads a
+    /// record carrying it, and a record without it reads as none recorded.
+    #[test]
+    fn file_stat_dictionary_columns_survive_the_wire() {
+        let stat = |dictionary_columns| FileStat {
+            snapshot_id: "snapshot".into(),
+            path: "file".into(),
+            size: 10,
+            rows: 2,
+            blob: Some(ObjRef::of(b"stats")),
+            dictionary_columns,
+        };
+        let older = FileStatWithoutDictionaryColumns {
+            snapshot_id: "snapshot".into(),
+            path: "file".into(),
+            size: 10,
+            rows: 2,
+            blob: Some(ObjRef::of(b"stats")),
+        };
+        for dictionary_columns in [
+            None,
+            Some(DictionaryColumns::default()),
+            Some(DictionaryColumns {
+                columns: vec![
+                    DictionaryColumn {
+                        name: "service".into(),
+                        max_values: 8,
+                    },
+                    DictionaryColumn {
+                        name: "url.path".into(),
+                        max_values: u64::MAX,
+                    },
+                ],
+            }),
+        ] {
+            let written = stat(dictionary_columns);
+            let bytes = written.encode_to_vec();
+            assert_eq!(
+                FileStat::decode(bytes.as_slice()).expect("the record decodes"),
+                written
+            );
+            assert_eq!(
+                FileStatWithoutDictionaryColumns::decode(bytes.as_slice())
+                    .expect("an older build decodes the record"),
+                older
+            );
+        }
+        assert_eq!(
+            FileStat::decode(older.encode_to_vec().as_slice()).expect("an older record decodes"),
+            stat(None)
+        );
     }
 }

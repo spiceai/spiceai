@@ -219,6 +219,9 @@ pub const EXPECTED_TABLES: &[ExpectedTable] = &[
             "file_size_bytes",
             "num_rows",
             "statistics_blob",
+            // The columns the file stores as dictionaries (JSON; NULL = not
+            // recorded). Added last, matching the DDL and the ALTER backfill.
+            "dictionary_columns",
         ],
     },
     ExpectedTable {

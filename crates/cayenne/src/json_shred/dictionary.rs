@@ -37,6 +37,8 @@ limitations under the License.
 use vortex::file::Footer;
 use vortex::layout::{LayoutChildType, LayoutRef};
 
+use crate::metadata::DictionaryColumn;
+
 const DICTIONARY_LAYOUT: &str = "vortex.dict";
 /// The most values a dictionary layout may hold for a scan to return it as a
 /// dictionary: a quarter of the 8,192-row block a scan reads at a time.
@@ -52,22 +54,51 @@ pub(crate) fn stores_dictionary(footer: &Footer, column: &str) -> bool {
     let root = footer.layout();
     (0..root.nslots()).any(|slot| {
         matches!(root.slot_type(slot), Some(LayoutChildType::Field(name)) if name.as_ref() == column)
-            && matches!(root.slot(slot), Ok(Some(layout)) if is_dictionary(&layout))
+            && matches!(
+                root.slot(slot),
+                Ok(Some(layout)) if dictionary_values(&layout).is_some_and(returned_as_dictionary)
+            )
     })
 }
 
-/// Whether every row of `layout` is read from a dictionary layout of at most
-/// [`MAX_DICTIONARY_VALUES`] values: a dictionary layout itself, zone maps over
-/// one, or chunks that each are one.
-fn is_dictionary(layout: &LayoutRef) -> bool {
+/// The top-level columns of the file whose footer is `footer` that it stores as
+/// dictionaries in every chunk, in the file's column order, each with the most
+/// values any one of its dictionaries holds, however many that is.
+pub(crate) fn dictionary_columns(footer: &Footer) -> Vec<DictionaryColumn> {
+    let root = footer.layout();
+    (0..root.nslots())
+        .filter_map(|slot| {
+            let Some(LayoutChildType::Field(name)) = root.slot_type(slot) else {
+                return None;
+            };
+            let layout = root.slot(slot).ok().flatten()?;
+            Some(DictionaryColumn {
+                name: name.as_ref().to_string(),
+                max_values: dictionary_values(&layout)?,
+            })
+        })
+        .collect()
+}
+
+/// Whether a scan returns a column whose dictionaries hold at most `max_values`
+/// values as a dictionary: whether they hold at most [`MAX_DICTIONARY_VALUES`].
+pub(crate) fn returned_as_dictionary(max_values: u64) -> bool {
+    max_values <= MAX_DICTIONARY_VALUES
+}
+
+/// The most values any one dictionary layout of `layout` holds, when every row of
+/// `layout` is read from one: a dictionary layout itself, zone maps over one, or
+/// chunks that each are one. `None` when some row is not, or a child cannot be
+/// read.
+fn dictionary_values(layout: &LayoutRef) -> Option<u64> {
     let id = layout.encoding_id();
     let id = id.as_str();
     if id == DICTIONARY_LAYOUT {
         // The values are the layout's first child.
-        return matches!(
-            layout.slot(0),
-            Ok(Some(values)) if values.row_count() <= MAX_DICTIONARY_VALUES
-        );
+        return match layout.slot(0) {
+            Ok(Some(values)) => Some(values.row_count()),
+            _ => None,
+        };
     }
     let data_child = |slot: usize| match layout.slot_type(slot) {
         Some(LayoutChildType::Transparent(_)) => true,
@@ -75,19 +106,17 @@ fn is_dictionary(layout: &LayoutRef) -> bool {
         _ => false,
     };
     if !ZONED_LAYOUTS.contains(&id) && id != CHUNKED_LAYOUT {
-        return false;
+        return None;
     }
-    let mut data = 0usize;
+    let mut most: Option<u64> = None;
     for slot in 0..layout.nslots() {
         if !data_child(slot) {
             continue;
         }
-        match layout.slot(slot) {
-            Ok(Some(child)) if is_dictionary(&child) => data += 1,
-            _ => return false,
-        }
+        let values = dictionary_values(&layout.slot(slot).ok().flatten()?)?;
+        most = Some(most.map_or(values, |most| most.max(values)));
     }
-    data > 0
+    most
 }
 
 #[cfg(test)]
@@ -102,7 +131,8 @@ mod tests {
     use vortex::buffer::ByteBufferMut;
     use vortex::file::{OpenOptionsSessionExt, WriteOptionsSessionExt};
 
-    use super::stores_dictionary;
+    use super::{dictionary_columns, returned_as_dictionary, stores_dictionary};
+    use crate::metadata::DictionaryColumn;
     use vortex::layout::LayoutChildType;
 
     /// The footer of a file holding `batch`, written by the default strategy,
@@ -129,11 +159,9 @@ mod tests {
             .clone()
     }
 
-    /// A column of few repeated values is a dictionary; one whose values are all
-    /// distinct, one whose dictionary holds more values than a scan hands over as
-    /// one, and a column the file does not have are not.
-    #[tokio::test]
-    async fn a_footer_tells_a_dictionary_column_from_others() {
+    /// The footer of a file of three columns: one of 7 values repeated, one whose
+    /// values are all distinct, and one stored as a dictionary of 4,096 values.
+    async fn three_columns_footer() -> vortex::file::Footer {
         let rows: usize = 40_000;
         let many = usize::try_from(super::MAX_DICTIONARY_VALUES).expect("fits") * 2;
         let repeated: StringArray = (0..rows)
@@ -160,7 +188,15 @@ mod tests {
             vec![Arc::new(repeated), Arc::new(distinct), Arc::new(large)],
         )
         .expect("batch");
-        let footer = footer_of(batch).await;
+        footer_of(batch).await
+    }
+
+    /// A column of few repeated values is a dictionary; one whose values are all
+    /// distinct, one whose dictionary holds more values than a scan hands over as
+    /// one, and a column the file does not have are not.
+    #[tokio::test]
+    async fn a_footer_tells_a_dictionary_column_from_others() {
+        let footer = three_columns_footer().await;
         assert!(stores_dictionary(&footer, "repeated"));
         assert!(!stores_dictionary(&footer, "distinct"));
         assert!(!stores_dictionary(&footer, "large"));
@@ -182,5 +218,39 @@ mod tests {
             "precondition: the writer stores the large column as a dictionary layout: {}",
             large.display_tree()
         );
+    }
+
+    /// A footer lists the columns it stores as dictionaries in every chunk, in the
+    /// file's order, each with the values its dictionary holds: the 7 distinct
+    /// values of the repeated column, and the 4,096 of the large one, which a scan
+    /// does not return as a dictionary but which are listed all the same. The
+    /// listing answers as [`stores_dictionary`] does for every column.
+    #[tokio::test]
+    async fn a_footer_lists_its_dictionary_columns_with_their_sizes() {
+        let footer = three_columns_footer().await;
+        let listed = dictionary_columns(&footer);
+        let many = super::MAX_DICTIONARY_VALUES * 2;
+        assert_eq!(
+            listed,
+            vec![
+                DictionaryColumn {
+                    name: "repeated".to_string(),
+                    max_values: 7,
+                },
+                DictionaryColumn {
+                    name: "large".to_string(),
+                    max_values: many,
+                },
+            ]
+        );
+        for column in ["repeated", "distinct", "large", "absent", ""] {
+            assert_eq!(
+                listed.iter().any(
+                    |listed| listed.name == column && returned_as_dictionary(listed.max_values)
+                ),
+                stores_dictionary(&footer, column),
+                "the listing and the footer disagree on column '{column}'"
+            );
+        }
     }
 }

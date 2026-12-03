@@ -21,9 +21,9 @@ use super::catalog::{
 };
 use super::metadata::{
     ColdTierFile, CompressionStrategy, CreateTableOptions, DeleteFile, DeletionType,
-    IndexRunRecord, InlinedData, InlinedDataStats, InlinedDelete, PartitionMetadata,
-    PkConflictDetection, SettingsChangeAction, SnapshotFile, SnapshotFileStatistics, TableMetadata,
-    TableStatistics, TableStorageStats, VortexConfig,
+    DictionaryColumn, IndexRunRecord, InlinedData, InlinedDataStats, InlinedDelete,
+    PartitionMetadata, PkConflictDetection, SettingsChangeAction, SnapshotFile,
+    SnapshotFileStatistics, TableMetadata, TableStatistics, TableStorageStats, VortexConfig,
 };
 use super::metastore::sqlite::{SqliteMetastore, is_memory_db_path};
 use super::metastore::{
@@ -4487,6 +4487,7 @@ impl MetadataCatalog for CayenneCatalog {
                     MetastoreValue::Integer(stats.file_size_bytes),
                     MetastoreValue::Integer(stats.num_rows),
                     MetastoreValue::Blob(stats.statistics_blob.clone()),
+                    dictionary_columns_value(stats.dictionary_columns.as_deref())?,
                 ],
             })
             .await
@@ -4503,7 +4504,8 @@ impl MetadataCatalog for CayenneCatalog {
             .query_helper(
                 QueryParams {
                     sql: r"
-                    SELECT table_id, snapshot_id, file_path, file_size_bytes, num_rows, statistics_blob
+                    SELECT table_id, snapshot_id, file_path, file_size_bytes, num_rows, statistics_blob,
+                        dictionary_columns
                     FROM cayenne_snapshot_file_statistics
                     WHERE table_id = ?1 AND snapshot_id = ?2 AND file_path = ?3
                     ",
@@ -4521,6 +4523,11 @@ impl MetadataCatalog for CayenneCatalog {
                         file_size_bytes: row.get_i64(3)?,
                         num_rows: row.get_i64(4)?,
                         statistics_blob: row.get_blob(5)?,
+                        dictionary_columns: row
+                            .get_optional_string(6)?
+                            .as_deref()
+                            .map(parse_dictionary_columns)
+                            .transpose()?,
                     })
                 },
             )
@@ -6470,11 +6477,31 @@ const TABLE_STATISTICS_UPSERT_SQL: &str = "INSERT INTO cayenne_table_statistics 
 
 /// Upsert of one file's `cayenne_snapshot_file_statistics` row.
 const SNAPSHOT_FILE_STATISTICS_UPSERT_SQL: &str = "INSERT INTO cayenne_snapshot_file_statistics \
-     (table_id, snapshot_id, file_path, file_size_bytes, num_rows, statistics_blob) \
-     VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+     (table_id, snapshot_id, file_path, file_size_bytes, num_rows, statistics_blob, dictionary_columns) \
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
      ON CONFLICT(table_id, snapshot_id, file_path) DO UPDATE SET \
      file_size_bytes = excluded.file_size_bytes, num_rows = excluded.num_rows, \
-     statistics_blob = excluded.statistics_blob";
+     statistics_blob = excluded.statistics_blob, dictionary_columns = excluded.dictionary_columns";
+
+/// A file's dictionary columns as `cayenne_snapshot_file_statistics` stores them:
+/// a JSON array, or `NULL` when they were not recorded.
+fn dictionary_columns_value(columns: Option<&[DictionaryColumn]>) -> CatalogResult<MetastoreValue> {
+    let Some(columns) = columns else {
+        return Ok(MetastoreValue::Null);
+    };
+    serde_json::to_string(columns)
+        .map(MetastoreValue::Text)
+        .map_err(|e| CatalogError::Database {
+            message: format!("Failed to serialize a data file's dictionary columns: {e}"),
+        })
+}
+
+/// The dictionary columns a `cayenne_snapshot_file_statistics` row stores as JSON.
+fn parse_dictionary_columns(json: &str) -> CatalogResult<Vec<DictionaryColumn>> {
+    serde_json::from_str(json).map_err(|e| CatalogError::Database {
+        message: format!("Failed to deserialize a data file's dictionary columns: {e}"),
+    })
+}
 
 /// Upsert form of [`SNAPSHOT_FILE_INSERT_SQL`], bound by [`snapshot_file_params`].
 const SNAPSHOT_FILE_UPSERT_SQL: &str = "INSERT INTO cayenne_snapshot_file \
@@ -7470,20 +7497,26 @@ mod tests {
             vec![manifest_row(&second)]
         );
 
-        let stats = |file_size_bytes, num_rows, blob: &[u8]| SnapshotFileStatistics {
-            table_id: table_id.clone(),
-            snapshot_id: snapshot_id.clone(),
-            file_path: "a.vortex".to_string(),
-            file_size_bytes,
-            num_rows,
-            statistics_blob: blob.to_vec(),
-        };
+        let stats =
+            |file_size_bytes, num_rows, blob: &[u8], dictionary_columns| SnapshotFileStatistics {
+                table_id: table_id.clone(),
+                snapshot_id: snapshot_id.clone(),
+                file_path: "a.vortex".to_string(),
+                file_size_bytes,
+                num_rows,
+                statistics_blob: blob.to_vec(),
+                dictionary_columns,
+            };
+        let service = vec![DictionaryColumn {
+            name: "service".to_string(),
+            max_values: 8,
+        }];
         catalog
-            .upsert_snapshot_file_statistics(&stats(1, 2, &[1, 2, 3]))
+            .upsert_snapshot_file_statistics(&stats(1, 2, &[1, 2, 3], Some(service)))
             .await
             .expect("first file stats upsert");
         catalog
-            .upsert_snapshot_file_statistics(&stats(10, 20, &[9]))
+            .upsert_snapshot_file_statistics(&stats(10, 20, &[9], None))
             .await
             .expect("second file stats upsert");
         let stored = catalog
@@ -7495,9 +7528,10 @@ mod tests {
             (
                 stored.file_size_bytes,
                 stored.num_rows,
-                stored.statistics_blob
+                stored.statistics_blob,
+                stored.dictionary_columns
             ),
-            (10, 20, vec![9])
+            (10, 20, vec![9], None)
         );
 
         catalog
@@ -8004,6 +8038,7 @@ mod tests {
                 file_size_bytes: 100,
                 num_rows: 10,
                 statistics_blob: vec![4, 5, 6],
+                dictionary_columns: None,
             })
             .await
             .expect("seed snapshot file stats");
@@ -11061,6 +11096,7 @@ mod tests {
             file_size_bytes: 100,
             num_rows: 10,
             statistics_blob: vec![1, 2, 3],
+            dictionary_columns: None,
         };
 
         for (snapshot_id, path, seq) in [
@@ -11242,6 +11278,7 @@ mod tests {
             file_size_bytes: 100,
             num_rows: 10,
             statistics_blob: vec![],
+            dictionary_columns: None,
         };
 
         for (snapshot_id, path, seq) in [
@@ -11366,6 +11403,7 @@ mod tests {
             file_size_bytes: 100,
             num_rows: 10,
             statistics_blob: vec![1, 2, 3],
+            dictionary_columns: None,
         };
 
         catalog

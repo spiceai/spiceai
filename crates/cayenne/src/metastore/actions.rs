@@ -89,6 +89,17 @@ pub(crate) fn set_file_stats(
             size: stats.file_size_bytes,
             rows: stats.num_rows,
             blob: Some(blob(&stats.statistics_blob)),
+            dictionary_columns: stats.dictionary_columns.as_deref().map(|columns| {
+                proto::DictionaryColumns {
+                    columns: columns
+                        .iter()
+                        .map(|column| proto::DictionaryColumn {
+                            name: column.name.clone(),
+                            max_values: column.max_values,
+                        })
+                        .collect(),
+                }
+            }),
         }),
     }))
 }

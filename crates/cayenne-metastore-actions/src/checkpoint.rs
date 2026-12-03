@@ -204,6 +204,17 @@ mod tests {
                     snapshot_id: snapshot.into(),
                     path: "file".into(),
                     blob: Some(ObjRef::of(b"stats")),
+                    // Recorded columns on one snapshot's file, a recorded empty
+                    // list on the other's.
+                    dictionary_columns: Some(p::DictionaryColumns {
+                        columns: (snapshot == "live")
+                            .then(|| p::DictionaryColumn {
+                                name: "service".into(),
+                                max_values: 8,
+                            })
+                            .into_iter()
+                            .collect(),
+                    }),
                     ..Default::default()
                 },
             );
@@ -214,6 +225,16 @@ mod tests {
             p::FileEntry {
                 path: "second".into(),
                 rows: 0,
+                ..Default::default()
+            },
+        );
+        // Statistics that record no dictionary columns.
+        s.file_stats.insert(
+            ("live".into(), "second".into()),
+            p::FileStat {
+                snapshot_id: "live".into(),
+                path: "second".into(),
+                blob: Some(ObjRef::of(b"stats")),
                 ..Default::default()
             },
         );
