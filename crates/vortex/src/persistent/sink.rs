@@ -437,14 +437,16 @@ struct StagedFile {
     write: StagedObjectWrite,
 }
 
-/// Abort every staged upload so a failed write publishes nothing.
+/// Abort every staged upload so a failed write publishes nothing, at most
+/// [`PUBLISH_CONCURRENCY`] at once.
 async fn abort_staged_files(files: Vec<StagedFile>) {
-    let aborts = files.into_iter().map(|file| async move {
-        if let Err(e) = file.write.abort().await {
-            tracing::warn!(path = %file.path, error = %e, "Failed to abort a staged Vortex sink upload");
-        }
-    });
-    futures::future::join_all(aborts).await;
+    futures::stream::iter(files)
+        .for_each_concurrent(PUBLISH_CONCURRENCY, |file| async move {
+            if let Err(e) = file.write.abort().await {
+                tracing::warn!(path = %file.path, error = %e, "Failed to abort a staged Vortex sink upload");
+            }
+        })
+        .await;
 }
 
 /// Uploads published at once when a write commits.
@@ -469,7 +471,7 @@ async fn publish_staged_files(
     let (last, files): (Vec<StagedFile>, Vec<StagedFile>) = files
         .into_iter()
         .partition(|file| destination.is_some_and(|destination| &file.path == destination));
-    let mut published = match publish_concurrently(object_store, files).await {
+    let mut published = match publish_concurrently(object_store, files, true).await {
         Ok(published) => published,
         Err(err) => {
             abort_staged_files(last).await;
@@ -479,7 +481,7 @@ async fn publish_staged_files(
     if last.is_empty() {
         return Ok(published);
     }
-    match publish_concurrently(object_store, last).await {
+    match publish_concurrently(object_store, last, false).await {
         Ok(destination) => {
             published.extend(destination);
             Ok(published)
@@ -508,9 +510,16 @@ async fn delete_published(
 
 /// Publish `files` concurrently; if any fails, delete the ones that were
 /// published and return the first error.
+///
+/// A `complete` or PUT can make its object visible and still return an error,
+/// so with `clean_failed` the paths whose publish failed are deleted too. That
+/// is right only for paths unique to this write: the exact destination of a
+/// single-file write is published with `clean_failed` false, because deleting
+/// it could remove the object a failed overwrite left in place.
 async fn publish_concurrently(
     object_store: &Arc<dyn ObjectStore>,
     files: Vec<StagedFile>,
+    clean_failed: bool,
 ) -> DFResult<Vec<(Path, WriteSummary)>> {
     let results: Vec<(Path, WriteSummary, std::io::Result<()>)> =
         futures::stream::iter(files.into_iter().map(|file| async move {
@@ -527,6 +536,7 @@ async fn publish_concurrently(
         .await;
 
     let mut published = Vec::with_capacity(results.len());
+    let mut failed = Vec::new();
     let mut first_err = None;
     for (path, summary, result) in results {
         match result {
@@ -537,11 +547,15 @@ async fn publish_concurrently(
                         "Failed to publish Vortex file '{path}': {e}"
                     ));
                 }
+                if clean_failed {
+                    failed.push((path, summary));
+                }
             }
         }
     }
 
     if let Some(err) = first_err {
+        published.extend(failed);
         delete_published(object_store, published).await;
         return Err(err);
     }

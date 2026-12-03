@@ -293,15 +293,16 @@ impl PartUploads {
     }
 
     /// Stops the parts still uploading and aborts the upload. The handle is
-    /// kept until the abort returns, so a cancelled abort is retried by [`Drop`].
+    /// kept until the abort succeeds, so a cancelled or failed abort is
+    /// retried by [`Drop`].
     async fn abort_upload(&mut self) -> io::Result<()> {
         self.in_flight.shutdown().await;
         let Some(upload) = self.upload.as_mut() else {
             return Ok(());
         };
-        let result = upload.abort().await;
+        upload.abort().await?;
         self.upload = None;
-        Ok(result?)
+        Ok(())
     }
 }
 
