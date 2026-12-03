@@ -429,7 +429,7 @@ mod tests {
         }
     }
 
-    async fn async_actions_service(
+    fn async_actions_service(
         job_executor: Option<JobExecutorHandle>,
     ) -> (
         RequestContextMiddleware<CallAsyncActions>,
@@ -488,7 +488,7 @@ mod tests {
     #[tokio::test]
     async fn flight_async_actions_see_job_executor_installed_after_server_start() {
         let slot: JobExecutorHandle = Arc::new(RwLock::new(None));
-        let (mut service, codes) = async_actions_service(Some(Arc::clone(&slot))).await;
+        let (mut service, codes) = async_actions_service(Some(Arc::clone(&slot)));
 
         // Before the scheduler finishes starting: no executor yet.
         call_async_actions(&mut service).await;
@@ -514,7 +514,7 @@ mod tests {
     /// every async action still reports that async queries are unavailable.
     #[tokio::test]
     async fn flight_async_actions_are_unavailable_without_a_job_executor() {
-        let (mut service, codes) = async_actions_service(None).await;
+        let (mut service, codes) = async_actions_service(None);
 
         call_async_actions(&mut service).await;
         call_async_actions(&mut service).await;
