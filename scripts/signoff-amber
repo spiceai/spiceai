@@ -37,7 +37,7 @@
 #   SIGNOFF_AMBER_BOX       One box to use for every run. Default: a pool of boxes
 #                           labeled role=spiceai-signoff (see SIGNOFF_AMBER_BOXES)
 #   SIGNOFF_AMBER_BOXES     How many boxes the pool may grow to. Default: auto,
-#                           the pool's boxes plus the account's spare ones
+#                           two, or fewer when the account has fewer to spare
 #   SIGNOFF_AMBER_TEMPLATE  Template for a new box (default: the service's
 #                           claude-code-build-* template with the largest size)
 #   SIGNOFF_AMBER_TIMEOUT_MINUTES
@@ -53,6 +53,9 @@ set -euo pipefail
 
 readonly BOX_LABEL="role=spiceai-signoff"
 readonly BOX_NAME="spiceai-signoff"
+# The pool's default size: two runs at once, without taking every box the
+# account allows (each is a 126 GiB box, and its first run builds from cold).
+readonly DEFAULT_POOL_BOXES=2
 readonly TIMEOUT_MINUTES="${SIGNOFF_AMBER_TIMEOUT_MINUTES:-600}"
 readonly REMOTE="${SIGNOFF_REMOTE:-origin}"
 readonly STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/spiceai-signoff-amber"
@@ -146,10 +149,11 @@ box_lease() {
 }
 
 # How many boxes the pool may have: SIGNOFF_AMBER_BOXES, or by default (auto)
-# the pool's own boxes plus the account's spare ones (its limit less every box
-# it has), so the pool never takes a box used for something else.
+# DEFAULT_POOL_BOXES, within the boxes the pool can reach: its own plus the
+# account's spare ones (its limit less every box it has), so the pool never
+# takes a box used for something else. A pool already larger keeps its boxes.
 pool_limit() {
-  local pool_size="$1" want="${SIGNOFF_AMBER_BOXES:-auto}" answer limit count
+  local pool_size="$1" want="${SIGNOFF_AMBER_BOXES:-auto}" answer limit count reach
   if [[ "$want" != auto ]]; then
     [[ "$want" =~ ^[1-9][0-9]*$ ]] || fail "SIGNOFF_AMBER_BOXES must be a positive number or auto, not '${want}'"
     echo "$want"
@@ -159,10 +163,12 @@ pool_limit() {
   limit=$(jq -r '.data.boxes.limit // empty' <<<"$answer" 2>/dev/null)
   count=$(jq -r '.data.boxes.count // empty' <<<"$answer" 2>/dev/null)
   if [[ "$limit" =~ ^[0-9]+$ && "$count" =~ ^[0-9]+$ ]] && (( limit > count )); then
-    echo $(( pool_size + limit - count ))
+    reach=$(( pool_size + limit - count ))
   else
-    echo $(( pool_size > 0 ? pool_size : 1 ))
+    reach=$(( pool_size > 0 ? pool_size : 1 ))
   fi
+  (( reach < DEFAULT_POOL_BOXES )) || reach=$DEFAULT_POOL_BOXES
+  echo $(( pool_size > reach ? pool_size : reach ))
 }
 
 # Create the pool's box number ORDINAL and print its id. The idempotency key

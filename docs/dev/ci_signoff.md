@@ -566,8 +566,10 @@ How it works:
      waits for the branch's first box. A new box's first run builds from cold,
      about 1¾ hours on 4 vCPU against about 15 minutes warm.
    - **How large it may grow.** By default (`SIGNOFF_AMBER_BOXES=auto`) the pool
-     may grow by the account's spare boxes: the account's box limit less every
-     box it has. So it never takes a box you use for something else.
+     grows to two boxes, so two sign-offs run at once without taking every box
+     the account allows. It grows only into the account's spare boxes (its box
+     limit less every box it has), so it never takes a box you use for
+     something else.
      `SIGNOFF_AMBER_BOXES=N` caps it at N boxes. `SIGNOFF_AMBER_BOX=<id>` runs
      everything in one box you already have.
 2. **The full gate only, by default.** As on the Remote Sign-off workflow, the

@@ -503,20 +503,16 @@ print("\n".join(sorted(sys.argv[2:], key=lambda x: hashlib.sha256(f"{b}\n{x}".en
 
   reset_logs
   hold box_a; hold box_b; hold box_c
-  got=$(STUB_BOX_LIMIT=6 launch p4)
-  check "with every box busy and room on the account, a box is added" \
+  got=$(STUB_BOX_LIMIT=6 SIGNOFF_AMBER_BOXES=4 launch p4)
+  check "with every box busy and room under the cap, a box is added" \
     "$(holds [ "$got" = box_4 ])" "got $got; $(tail -3 "$W/launch.out")"
   check "…under a key for that box, so racing launches add one box" "$(holds grep -q -- '-4 box_4$' "$W/keys")" "$(cat "$W/keys")"
 
   hold box_4
   want=$(rank p5 box_a box_b box_c box_4 | head -1)
-  got=$(STUB_BOX_LIMIT=4 launch p5)
+  got=$(STUB_BOX_LIMIT=4 SIGNOFF_AMBER_BOXES=6 launch p5)
   if [ "$got" = "$want" ] && grep -q "queueing on $want" "$W/launch.out" && [ "$(grep -c . "$W/boxes.list")" -eq 4 ]; then ok=0; else ok=1; fi
   check "at the account's limit, a run queues on its first choice instead" "$ok" "want $want, got $got; $(tail -2 "$W/launch.out")"
-
-  got=$(STUB_BOX_LIMIT=6 STUB_OTHER_BOXES=2 launch p6)
-  if [ "$(grep -c . "$W/boxes.list")" -eq 4 ] && grep -q "queueing" "$W/launch.out"; then ok=0; else ok=1; fi
-  check "boxes the account uses for other things are not taken" "$ok" "$(cat "$W/boxes.list" | tr '\n' ' '); $(tail -1 "$W/launch.out")"
 
   got=$(STUB_BOX_LIMIT=6 SIGNOFF_AMBER_BOXES=4 launch p7)
   if [ "$(grep -c . "$W/boxes.list")" -eq 4 ] && grep -q "queueing" "$W/launch.out"; then ok=0; else ok=1; fi
@@ -530,6 +526,21 @@ print("\n".join(sorted(sys.argv[2:], key=lambda x: hashlib.sha256(f"{b}\n{x}".en
   (cd "$W/repo" && bash "$subject" status) >"$W/out" 2>&1
   if grep -q "Boxes: 4 (up to " "$W/out" && grep -q "box_b: .*lease: run held-by-test: box_b" "$W/out" && grep -q "box_a: .*lease: free" "$W/out"; then ok=0; else ok=1; fi
   check "status lists every box with its lease" "$ok" "$(cat "$W/out")"
+  release
+
+  # The default size: two boxes, within the account's spare ones.
+  pool_setup box_a; hold box_a
+  got=$(STUB_BOX_LIMIT=6 launch d1)
+  check "by default, with its one box busy, the pool adds a second" "$(holds [ "$got" = box_2 ])" "got $got; $(tail -2 "$W/launch.out")"
+  hold box_2
+  got=$(STUB_BOX_LIMIT=6 launch d2)
+  if [ "$(grep -c . "$W/boxes.list")" -eq 2 ] && grep -q "queueing" "$W/launch.out"; then ok=0; else ok=1; fi
+  check "…but no third by default, though the account has room" "$ok" "$(tr '\n' ' ' <"$W/boxes.list"); $(tail -1 "$W/launch.out")"
+  release
+  pool_setup box_a; hold box_a
+  got=$(STUB_BOX_LIMIT=2 STUB_OTHER_BOXES=1 launch d3)
+  if [ "$(grep -c . "$W/boxes.list")" -eq 1 ] && grep -q "queueing on box_a" "$W/launch.out"; then ok=0; else ok=1; fi
+  check "boxes the account uses for other things are not taken" "$ok" "$(tr '\n' ' ' <"$W/boxes.list"); $(tail -1 "$W/launch.out")"
   release
 fi
 
