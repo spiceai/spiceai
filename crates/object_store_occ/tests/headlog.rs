@@ -1456,7 +1456,16 @@ async fn headlog_checkpoint_retried_after_a_lost_response_succeeds() {
 #[tokio::test]
 async fn headlog_checkpoint_staged_beside_commits_publishes_once_recorded() {
     for backend in backends() {
-        let mut writer = writer(&backend).await;
+        // The upload reads the sealed batches; holding those reads keeps it in
+        // flight while the next commits run.
+        let gated = Arc::new(GatedStore::new(Arc::clone(&backend.store)));
+        let store: Arc<dyn ObjectStore> = Arc::clone(&gated) as Arc<dyn ObjectStore>;
+        HeadLog::create(Arc::clone(&store), backend.prefix.clone(), config())
+            .await
+            .expect("create");
+        let mut writer = Writer::take_over(Arc::clone(&store), backend.prefix.clone(), config(), 1)
+            .await
+            .expect("take over");
         let mut payloads = vec![];
         let mut receipts = vec![];
         for commit in 1..=8_u8 {
@@ -1467,16 +1476,24 @@ async fn headlog_checkpoint_staged_beside_commits_publishes_once_recorded() {
         writer.wait_for_sealing().await;
         let at = writer.state().head.batches[0];
         assert_eq!(at, 4, "batches of four end at 4 and 8");
-        let upload = writer
-            .stage_checkpoint(at, Bytes::from_static(b"root at the first batch"))
-            .expect("stage");
-        // Commits continue while the upload runs, sealing another batch.
+        let wal = backend.prefix.clone().join("wal");
+        gated.gate_reads(move |path| path.prefix_matches(&wal));
+        let upload = tokio::spawn(
+            writer
+                .stage_checkpoint(at, Bytes::from_static(b"root at the first batch"))
+                .expect("stage"),
+        );
+        gated.wait_gated(1).await;
+        // Commits continue while the upload is held mid-flight, sealing another
+        // batch.
         for commit in 9..=12_u8 {
             let payload = Bytes::from(vec![commit; 10]);
             receipts.push(append(&mut writer, payload.clone()).await);
             payloads.push(payload);
         }
-        upload.await.expect("upload");
+        assert!(!upload.is_finished(), "the upload is still held");
+        gated.open_reads();
+        upload.await.expect("upload task").expect("upload");
         writer.wait_for_sealing().await;
         // Another batch sealed above the staged checkpoint (a batch is cut once
         // the window holds more than four records).
