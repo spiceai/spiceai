@@ -321,7 +321,15 @@ file_format: parquet }`.
 [sidecar](#sidecars) to read from), `${instance.host_from_container}` (the
 host such a container reaches `spiced` at: `host.docker.internal`, or this machine's routable address
 when a rootless Docker daemon runs a `host-network` source, since its containers cannot reach this
-machine's loopback; `spiced` then serves HTTP on every interface), `${script.dir}`, `${pki.dir}` (this run's node mTLS CA and certificates: `ca.crt`, `scheduler.crt`/`.key`, `executor.crt`/`.key`, generated when the run starts).
+machine's loopback; `spiced` then serves HTTP on every interface. When the script has a
+`host-network` source and this is `host.docker.internal`, which `spiced` refuses as a `Host` unless
+it is in its host list or `spiced` requires authentication, `spiced` is given a spicepod that lets it
+in on `${instance.http_port}`: `host.docker.internal:<port>` joins `runtime.allowed_hosts` (or the
+deprecated `runtime.mcp.allowed_hosts`, when only that is set), or starts it. A spicepod that already
+lets it in, or whose `Host` policy a `--set-runtime` override decides, is given as written, and so
+is every `spiced` whose `--version` is before 2.5, which has no such policy and refuses
+`runtime.allowed_hosts`, whether it is a `--spiced` target or the release `from:` or `--from` names),
+`${script.dir}`, `${pki.dir}` (this run's node mTLS CA and certificates: `ca.crt`, `scheduler.crt`/`.key`, `executor.crt`/`.key`, generated when the run starts).
 Spice's own `${secrets:…}` and `${env:…}` pass through to `spiced`.
 
 ### Steps
