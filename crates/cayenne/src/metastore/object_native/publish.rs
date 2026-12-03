@@ -123,6 +123,10 @@ impl Inner {
     /// table owns: a position whose key names no table cannot wait for an
     /// acknowledgement point of its own.
     pub(super) async fn flush_table(&mut self, table_id: &str) -> CatalogResult<()> {
+        // Refused before the buffers are taken out: they are applied to the
+        // state already, and must stay buffered until they commit, or the
+        // state would hold changes no later commit carries.
+        self.ensure_accepting()?;
         let (due, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending)
             .into_iter()
             .partition(|buffer| buffer.tables.contains(table_id) || buffer.tables.contains(""));

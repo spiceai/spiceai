@@ -260,6 +260,14 @@ impl Writer {
         &self.state
     }
 
+    /// The generation this writer took the head over at. Unlike the lease in
+    /// [`Self::state`], which records the last head read and may be a later
+    /// writer's, it never changes.
+    #[must_use]
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
     /// Read the shared head again: `None` while it is still the head this
     /// writer last published or read, otherwise the head there now, as after a
     /// takeover. One conditional GET, which transfers no head while it is

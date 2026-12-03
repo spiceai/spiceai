@@ -419,20 +419,7 @@ impl Domain {
             let serving = self.inner.serving.notified();
             tokio::pin!(serving);
             serving.as_mut().enable();
-            // A log reading its state back may have lent its state to the
-            // recovery, which holds it across storage requests that can hang:
-            // the wait for the state is bounded too, and past it the read fails
-            // as the stopped log does.
-            let reading_back = self.inner.reading_back.lock().clone();
-            let inner = match reading_back {
-                None => self.inner.take().await,
-                Some((message, wait)) => {
-                    match tokio::time::timeout_at(started + wait, self.inner.take()).await {
-                        Ok(inner) => inner,
-                        Err(_) => return Err(CatalogError::InvalidOperationNoSource { message }),
-                    }
-                }
-            };
+            let inner = self.take_bounded_by_read_back(started).await?;
             match inner.stop {
                 None | Some(Stop::Replica) => return Ok(inner),
                 Some(Stop::Unresolved | Stop::Fenced)
@@ -444,6 +431,42 @@ impl Domain {
                     let _past_deadline = tokio::time::timeout_at(deadline, serving).await;
                 }
                 Some(stop) => return Err(inner.stopped(stop)),
+            }
+        }
+    }
+
+    /// The state, for a read that started at `started`. A log reading its
+    /// state back may have lent its state to the recovery, which holds it
+    /// across storage requests that can hang: the wait for the state is
+    /// bounded too, and past it the read fails as the stopped log does. The log
+    /// can start reading its state back while the read waits, behind another
+    /// lease or a transaction's reservation, so each returned lease, which
+    /// publishes whether it does, checks the bound again.
+    async fn take_bounded_by_read_back(
+        &self,
+        started: tokio::time::Instant,
+    ) -> CatalogResult<StateLease<'_>> {
+        loop {
+            // Registered before `reading_back` is read: a lease returned after
+            // that publishes first, then notifies.
+            let returned = self.inner.available.notified();
+            tokio::pin!(returned);
+            returned.as_mut().enable();
+            let reading_back = self.inner.reading_back.lock().clone();
+            let deadline = reading_back.as_ref().map(|(_, wait)| started + *wait);
+            tokio::select! {
+                biased;
+                inner = self.inner.take() => return Ok(inner),
+                () = returned => {}
+                () = async {
+                    match deadline {
+                        Some(deadline) => tokio::time::sleep_until(deadline).await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    let message = reading_back.map(|(message, _)| message).unwrap_or_default();
+                    return Err(CatalogError::InvalidOperationNoSource { message });
+                }
             }
         }
     }
@@ -1347,11 +1370,12 @@ impl Inner {
                 Ok(())
             }
             Some(Stop::Unresolved) => {
-                // The generation this writer held, read before the head is:
-                // reading it records the head's state, which may be another
-                // writer's, and the reopen must not take that generation as
-                // its own.
-                let held = self.writer()?.state().head.lease;
+                // The generation this writer took the log over at, not the
+                // lease in the state it last read: reading the head records its
+                // state, which may be another writer's, here or in an earlier
+                // attempt at this recovery, and the reopen must not take that
+                // generation as its own.
+                let held = self.writer()?.generation();
                 if self.resolve_unresolved_attempt(held).await? {
                     tracing::info!(
                         "{} read its state back after an unconfirmed change and accepts changes again.",
@@ -1377,7 +1401,19 @@ impl Inner {
                         // Changes buffered but never committed were never
                         // acknowledged; the reopened state is what committed.
                         *self = reopened;
-                        self.resolve_decided_transactions().await?;
+                        // A prepared transaction whose decision cannot be read
+                        // yet keeps the log stopped, so the next retry reopens
+                        // and resolves it again; no other path resolves a
+                        // transaction its coordinator left to this log. A
+                        // failed `Resolve` commit has stopped the log already
+                        // (unresolved, or fenced and now a replica), and that
+                        // stop stands.
+                        if let Err(error) = self.resolve_decided_transactions().await {
+                            if self.stop.is_none() {
+                                self.stop = Some(Stop::Unresolved);
+                            }
+                            return Err(error);
+                        }
                         tracing::info!(
                             "{} read its state back after an unconfirmed change and accepts changes again.",
                             subject(&self.dataset)
@@ -1424,6 +1460,13 @@ impl Inner {
                 // the reopen reads them, and finds this writer fenced.
                 let current = &self.writer()?.state().head;
                 if current.commit != commit || current.lease != held {
+                    return Ok(false);
+                }
+                // A prepared transaction may have been decided while this log
+                // could not answer: a coordinator that could not learn this
+                // log's vote aborts and leaves it to this log. Only the reopen
+                // resolves prepared transactions from their decisions.
+                if !self.reader.state.prepared.is_empty() {
                     return Ok(false);
                 }
                 self.accepted(commit, unresolved.record).await;
@@ -2003,5 +2046,64 @@ mod tests {
             value(&replica.read().await.expect("read published writer state")),
             Some(LATEST_VALUE.to_vec())
         );
+    }
+
+    /// A read waiting for the state behind a transaction's reservation, when
+    /// the reservation holder's commit leaves the log reading its state back:
+    /// the read answers within the read-back wait, with the stopped log's
+    /// error, rather than wait for the reservation to be released.
+    #[tokio::test]
+    async fn a_read_behind_a_reservation_is_bounded_once_the_log_reads_its_state_back() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let domain = Arc::new(
+            Domain::create_with_config(
+                store,
+                Path::from("catalog"),
+                NativeCatalogConfig {
+                    read_back_wait: std::time::Duration::from_millis(300),
+                    ..NativeCatalogConfig::default()
+                },
+                true,
+                None,
+                "orders",
+                None,
+            )
+            .await
+            .expect("create the log"),
+        );
+        domain
+            .set_sidecar_value(KEY, Some(LATEST_VALUE.to_vec()))
+            .await
+            .expect("commit");
+        let reservation = domain.inner.reserve().await;
+        let mut read = Box::pin(async { domain.read().await.map(|_| ()) });
+        // Polled once: the read has found the log serving and waits for the
+        // state behind the reservation.
+        assert!(
+            futures::poll!(read.as_mut()).is_pending(),
+            "the read waits behind the reservation"
+        );
+        {
+            // The holder's commit leaves the log reading its state back; the
+            // recovery is kept from running, as one waiting on storage would be.
+            let mut lease = domain.inner.take_reserved().await;
+            lease.stop = Some(super::super::Stop::Unresolved);
+            lease.recovering = true;
+        }
+        let started = std::time::Instant::now();
+        let read = tokio::time::timeout(std::time::Duration::from_secs(5), read)
+            .await
+            .expect("the read answers within the read-back wait, not when the reservation ends");
+        let error = read.expect_err("the log is reading its state back");
+        assert!(
+            error.to_string().contains("is reading its state back"),
+            "the stopped log's error: {error}"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "answered after {:?}",
+            started.elapsed()
+        );
+        drop(reservation);
     }
 }

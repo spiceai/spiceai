@@ -110,3 +110,31 @@ async fn an_unknown_outcome_asks_for_the_dataset_to_be_reopened_once() {
     );
     provider.quiesce().await;
 }
+
+/// An unknown outcome recorded on a thread outside the runtime, as a write
+/// dropped there would record it, refuses work without panicking for want of a
+/// runtime, and the next refused call, which runs in one, asks for the reopen.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unknown_outcome_recorded_outside_the_runtime_asks_for_the_reopen_when_refused() {
+    let (catalog, provider) = placed("orders").await;
+    let mut reopens = catalog
+        .reopen_watch("orders")
+        .expect("the dataset's log follows reopen requests");
+    let marker = provider.clone_for_write();
+    std::thread::spawn(move || marker.mark_publication_outcome_unknown())
+        .join()
+        .expect("recording the outcome outside the runtime does not panic");
+    let error = provider
+        .ensure_publication_outcome_known()
+        .expect_err("the table refuses work after an unknown outcome");
+    assert!(
+        error.to_string().contains("writes and queries are refused"),
+        "{error}"
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(10), reopens.changed())
+        .await
+        .expect("the refused call asks for a reopen")
+        .expect("the log is open");
+    assert_eq!(*reopens.borrow_and_update(), 1, "one request");
+    provider.quiesce().await;
+}

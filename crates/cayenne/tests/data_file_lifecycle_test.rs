@@ -909,34 +909,14 @@ impl Process {
             .collect()
     }
 
-    /// [`Self::rows`] once the dataset has read its state back after a commit
-    /// whose outcome is unknown. The read-back runs in the background, retries
-    /// with a growing wait while the store refuses it, and the dataset's reads
-    /// fail with this error until it finishes; any other error fails the test.
+    /// [`Self::rows`] after a commit whose outcome is unknown. The dataset
+    /// reads its state back in the background, and a scan that needs its
+    /// catalog state meanwhile waits for that, rather than fail: one scan,
+    /// bounded by 30 s, so a scan refused at once fails the test.
     async fn rows_after_read_back(&self, name: &str) -> Vec<(i64, i64)> {
-        const READING_BACK: &str =
-            "is reading its state back after a change whose outcome is unknown";
-        let deadline = Instant::now() + Duration::from_secs(30);
-        loop {
-            let scanned = self
-                .ctx
-                .sql(&format!("SELECT id, v FROM {name} ORDER BY id"))
-                .await
-                .expect("plan")
-                .collect()
-                .await;
-            match scanned {
-                Ok(batches) => return collect_rows(batches),
-                Err(error) if error.to_string().contains(READING_BACK) => {
-                    assert!(
-                        Instant::now() < deadline,
-                        "the dataset did not read its state back within 30s: {error}"
-                    );
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                }
-                Err(error) => panic!("scan: {error}"),
-            }
-        }
+        tokio::time::timeout(Duration::from_secs(30), self.rows(name))
+            .await
+            .expect("the scan answers once the dataset reads its state back, within 30 s")
     }
 
     async fn rows(&self, name: &str) -> Vec<(i64, i64)> {
@@ -1801,8 +1781,11 @@ async fn a_reopen_restarts_the_retention() {
     let retired_files = location.files_of(&table_id, &retired).await;
     assert!(retired_files.len() >= 2, "{retired_files:?}");
     first.table.sweep_retired_files_now().await;
-    first.table.elapse_data_file_retention();
+    // The process dies with the retention elapsed in its memory. It dies
+    // first: ending the retention wakes its sweep, which would delete the
+    // files before a later death.
     first.instance.kill().await;
+    first.table.elapse_data_file_retention();
     drop(first);
 
     let second = location

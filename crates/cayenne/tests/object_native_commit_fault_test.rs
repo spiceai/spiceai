@@ -332,6 +332,63 @@ async fn a_landed_unconfirmed_commit_recovers_the_commits_of_a_writer_that_took_
         .expect("the successor still writes the log");
 }
 
+/// As above, with the first reopen after the recovery found its commit
+/// landed failing on a storage error: the retry must still take the log over
+/// only at a generation this instance held, never the successor's it read.
+#[tokio::test]
+async fn a_landed_unconfirmed_commit_whose_reopen_fails_once_leaves_the_successor_writing() {
+    let (faults, inner, catalog) = landed_unconfirmed().await;
+    let successor = ObjectNativeCatalog::open(
+        Arc::clone(&inner) as Arc<dyn ObjectStore>,
+        Path::from("catalog"),
+    )
+    .await
+    .expect("another instance takes the log over");
+    successor
+        .set_sidecar_value("other", Some(b"successor".to_vec()))
+        .await
+        .expect("the successor commits");
+
+    faults.clear_rules();
+    // The recovery's head read answers, and finds the successor's head; the
+    // reopen's read of the head fails once.
+    let failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let failed_flag = Arc::clone(&failed);
+    let head_reads = std::sync::atomic::AtomicUsize::new(0);
+    faults.arm(
+        Op::Get,
+        move |path: &Path| {
+            let hit =
+                is_head(path) && head_reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1;
+            if hit {
+                failed_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            hit
+        },
+        Fault::Fail,
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    loop {
+        let read = catalog.sidecar_value("other").await;
+        if matches!(&read, Ok(Some(value)) if value == b"successor") {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the recovered catalog does not read the successor's commit: {read:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(
+        failed.load(std::sync::atomic::Ordering::SeqCst),
+        "the reopen's read failed once"
+    );
+    successor
+        .set_sidecar_value("after", Some(b"successor".to_vec()))
+        .await
+        .expect("the successor still writes the log");
+}
+
 /// A read of a log whose recovery holds its state while a storage request
 /// hangs answers within the read-back wait, with the stopped log's error,
 /// rather than wait for the request; once the request returns, reads answer.
@@ -1884,6 +1941,103 @@ mod data_path {
         .await;
         assert_eq!(count(&accounts.ctx, "accounts").await.expect("count"), 151);
         assert_eq!(count(&ledger.ctx, "ledger").await.expect("count"), 150);
+    }
+
+    /// A transaction across datasets whose `Prepare` on one dataset lands with
+    /// its response lost: the coordinator cannot learn the vote and aborts.
+    /// The dataset's log finds its `Prepare` landed when it reads its state
+    /// back, and must still resolve the transaction from its decision, or its
+    /// reservation refuses every later write.
+    #[tokio::test]
+    async fn a_prepare_that_landed_unconfirmed_is_resolved_from_the_decision() {
+        prepare_landed_unconfirmed_is_resolved(false).await;
+    }
+
+    /// As above, with the recovery's first read of the decision failing: the
+    /// recovery retries until it resolves the transaction.
+    #[tokio::test]
+    async fn a_prepare_that_landed_unconfirmed_is_resolved_after_a_failed_decision_read() {
+        prepare_landed_unconfirmed_is_resolved(true).await;
+    }
+
+    async fn prepare_landed_unconfirmed_is_resolved(fail_one_decision_read: bool) {
+        let faults = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
+        let store: Arc<dyn ObjectStore> = Arc::clone(&faults) as Arc<dyn ObjectStore>;
+        let (catalog, accounts, ledger) = two_datasets(&store).await;
+        let native = catalog
+            .as_any()
+            .downcast_ref::<ObjectNativeCatalog>()
+            .expect("an object-native catalog");
+        let accounts_head = dataset_head(native, "accounts");
+        let fired = lose_the_nth_commit(&faults, &accounts_head, 1, true);
+        let tables = [Arc::clone(&accounts.table), Arc::clone(&ledger.table)];
+        let outcome = commit_across(&tables, 101, 150).await;
+        assert!(
+            fired.load(std::sync::atomic::Ordering::SeqCst),
+            "the `Prepare` on accounts landed unconfirmed"
+        );
+        assert!(
+            outcome.is_err(),
+            "a transaction whose vote is unknown is not reported committed"
+        );
+        faults.clear_rules();
+        let failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        if fail_one_decision_read {
+            let failed_flag = Arc::clone(&failed);
+            faults.arm(
+                Op::Get,
+                move |path: &Path| {
+                    let hit = is_decision(path);
+                    if hit {
+                        failed_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    hit
+                },
+                Fault::Fail,
+            );
+        }
+        eventually("accounts reads its state back", || async {
+            !reading_back(native, "accounts")
+        })
+        .await;
+        // Both tables asked to be reopened, as the runtime does once the log
+        // serves reads: a new provider over the same catalog.
+        let reopened = place_with_key(
+            &store,
+            &catalog,
+            "accounts",
+            false,
+            Some(accounts.data_url.clone()),
+            true,
+        )
+        .await;
+        let ledger = place_with_key(
+            &store,
+            &catalog,
+            "ledger",
+            false,
+            Some(ledger.data_url.clone()),
+            true,
+        )
+        .await;
+        eventually("accounts accepts upserts again", || async {
+            upsert(&reopened.ctx, "accounts", 1000, 1000, 0)
+                .await
+                .is_ok()
+        })
+        .await;
+        assert_eq!(count(&reopened.ctx, "accounts").await.expect("count"), 101);
+        assert_eq!(count(&ledger.ctx, "ledger").await.expect("count"), 100);
+        assert_eq!(
+            counts_after_restart(&store, &reopened, &ledger).await,
+            (101, 100),
+            "a restart serves what the running instance does"
+        );
+        assert_eq!(
+            failed.load(std::sync::atomic::Ordering::SeqCst),
+            fail_one_decision_read,
+            "a decision read failed exactly when the test asked"
+        );
     }
     /// An append whose commit lands with its response lost reads its outcome
     /// back once the log has read its state back, and publishes its rows: the

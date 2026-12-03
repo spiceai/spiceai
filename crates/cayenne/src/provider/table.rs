@@ -3905,6 +3905,9 @@ pub struct CayenneTableProvider {
     /// committed. Its files are kept, and every later write fails until the
     /// table is reopened from the catalog.
     publication_outcome_unknown: Arc<AtomicBool>,
+    /// For a table in the object-native location whose outcome is unknown:
+    /// it has asked for its dataset to be reopened. Shared by every clone.
+    reopen_requested: Arc<AtomicBool>,
     /// For a table in the object-native location: the files its writers have put
     /// in snapshot directories and no commit names yet (see
     /// [`super::uncommitted_files`]). Shared by every clone.
@@ -7957,16 +7960,29 @@ impl CayenneTableProvider {
     /// ([`crate::metastore::object_native::ObjectNativeCatalog::reopen_table_once_readable`]);
     /// one elsewhere waits for a restart.
     pub(crate) fn mark_publication_outcome_unknown(&self) {
-        if self
-            .publication_outcome_unknown
-            .swap(true, Ordering::AcqRel)
-            || !self.data_in_object_native_location()
-        {
+        self.publication_outcome_unknown
+            .store(true, Ordering::Release);
+        self.request_reopen();
+    }
+
+    /// Ask once for this table's dataset to be reopened, for a table in the
+    /// object-native location whose outcome is unknown. Recorded outside a
+    /// Tokio runtime, as a write dropped there records it, the request waits
+    /// for the next call refused ([`Self::ensure_publication_outcome_known`]),
+    /// which runs in one.
+    fn request_reopen(&self) {
+        if !self.data_in_object_native_location() {
+            return;
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        if self.reopen_requested.swap(true, Ordering::AcqRel) {
             return;
         }
         let catalog = Arc::clone(&self.catalog);
         let table = self.clone_for_write();
-        tokio::spawn(async move {
+        runtime.spawn(async move {
             let table_id = table.table_metadata.table_id.clone();
             let table_name = table.table_metadata.table_name.clone();
             // Until the request is made or this table is replaced, which ends
@@ -8001,11 +8017,15 @@ impl CayenneTableProvider {
     ///
     /// Returns [`Error::IncompleteWrite`] after such a write.
     pub(crate) fn ensure_publication_outcome_known(&self) -> Result<()> {
-        ensure_outcome_known(
+        let known = ensure_outcome_known(
             &self.publication_outcome_unknown,
             self.table_name(),
             self.data_in_object_native_location(),
-        )
+        );
+        if known.is_err() {
+            self.request_reopen();
+        }
+        known
     }
 
     #[must_use]
@@ -13315,6 +13335,7 @@ impl CayenneTableProvider {
             staging_wal_present: Arc::new(AtomicBool::new(force_staging_probe_on_startup)),
             staging_may_have_files: Arc::new(AtomicBool::new(force_staging_probe_on_startup)),
             publication_outcome_unknown: Arc::new(AtomicBool::new(false)),
+            reopen_requested: Arc::new(AtomicBool::new(false)),
             uncommitted_files,
             orphan_age_floor_ms: Arc::new(AtomicU64::new(
                 u64::try_from(super::orphan_sweep::ORPHAN_AGE_FLOOR.as_millis())
@@ -15894,6 +15915,7 @@ impl CayenneTableProvider {
             staging_wal_present: Arc::clone(&self.staging_wal_present),
             staging_may_have_files: Arc::clone(&self.staging_may_have_files),
             publication_outcome_unknown: Arc::clone(&self.publication_outcome_unknown),
+            reopen_requested: Arc::clone(&self.reopen_requested),
             uncommitted_files: Arc::clone(&self.uncommitted_files),
             orphan_age_floor_ms: Arc::clone(&self.orphan_age_floor_ms),
             last_orphan_sweep: Arc::clone(&self.last_orphan_sweep),
