@@ -4219,6 +4219,11 @@ impl MetadataCatalog for CayenneCatalog {
         // a conflicted attempt rolled back, so the next one re-runs the same
         // clear-then-insert against the unchanged pre-state and cannot duplicate
         // the row (`inlined_id` is fixed by the caller, not minted per attempt).
+        if table_statistics.is_some_and(|stats| stats.table_id != table_id) {
+            return Err(CatalogError::InvalidOperationNoSource {
+                message: format!("Overwrite statistics must belong to table '{table_id}'"),
+            });
+        }
         let max_attempts = DEFAULT_CONCURRENT_WRITE_MAX_ATTEMPTS;
         if max_attempts == 0 {
             return Err(CatalogError::InvalidOperationNoSource {
