@@ -1120,7 +1120,12 @@
       "kind": "other",
       "signature": "1 log problem in <path>",
       "group": "cayenne",
-      "may-pass": true
+      "may-pass": true,
+      "with": {
+        "key": "assert-log: {\"lacks\":\"will have its acceleration rebuilt from the source\"}",
+        "capture": "for dataset (\\S+) in",
+        "cause-capture": "Dataset '([^']+)' will have its acceleration rebuilt"
+      }
     },
     {
       "run": "object-native-replicas",
@@ -1138,7 +1143,12 @@
       "kind": "other",
       "signature": "1 log problem in <path>",
       "group": "cayenne",
-      "may-pass": true
+      "may-pass": true,
+      "with": {
+        "key": "assert-log: {\"lacks\":\"will have its acceleration rebuilt from the source\"}",
+        "capture": "for dataset (\\S+) in",
+        "cause-capture": "Dataset '([^']+)' will have its acceleration rebuilt"
+      }
     }
   ],
   "object-native-replicas-takeover": [

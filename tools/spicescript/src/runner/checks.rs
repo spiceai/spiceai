@@ -18,6 +18,7 @@ limitations under the License.
 //! and its metrics.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
@@ -152,6 +153,29 @@ pub(super) async fn assert_log(instance: &Instance, step: &LogStep) -> Result<St
     }
 }
 
+/// The most matched lines a failed log check lists.
+const LISTED_LINES: usize = 20;
+
+/// One log problem followed by the lines it matched, indented, so a ledger
+/// entry's `with` can read which datasets or keys they name. Still one problem.
+fn with_listed(problem: String, matched: &[&str]) -> String {
+    let mut text = problem;
+    // Whole lines: a value a ledger entry's `with` reads may lie anywhere in one.
+    for line in matched.iter().take(LISTED_LINES) {
+        text.push_str("\n  ");
+        text.push_str(&one_line(line, usize::MAX));
+    }
+    if matched.len() > LISTED_LINES {
+        let _ = write!(
+            text,
+            "\n  … and {} {}",
+            matched.len() - LISTED_LINES,
+            crate::ledger::UNLISTED_LINES
+        );
+    }
+    text
+}
+
 pub(super) fn check_log(path: &std::path::Path, step: &LogStep) -> Result<String> {
     let raw = std::fs::read_to_string(path)
         .with_context(|| format!("Failed to read {}", path.display()))?;
@@ -173,15 +197,31 @@ pub(super) fn check_log(path: &std::path::Path, step: &LogStep) -> Result<String
         }
     }
     for pattern in &step.lacks {
-        if let Some(l) = lines.iter().find(|l| pattern.is_match(l)) {
-            problems.push(format!("/{pattern}/ matched: {}", one_line(l, 300)));
+        let matched: Vec<&str> = lines
+            .iter()
+            .copied()
+            .filter(|l| pattern.is_match(l))
+            .collect();
+        if let Some((first, rest)) = matched.split_first() {
+            problems.push(with_listed(
+                format!("/{pattern}/ matched: {}", one_line(first, 300)),
+                rest,
+            ));
         }
     }
     for (pattern, count) in &step.count {
-        let seen = lines.iter().filter(|l| pattern.is_match(l)).count();
-        if !count.holds(seen) {
-            problems.push(format!(
-                "/{pattern}/ matched {seen} lines, expected {count}"
+        let matched: Vec<&str> = lines
+            .iter()
+            .copied()
+            .filter(|l| pattern.is_match(l))
+            .collect();
+        if !count.holds(matched.len()) {
+            problems.push(with_listed(
+                format!(
+                    "/{pattern}/ matched {} lines, expected {count}",
+                    matched.len()
+                ),
+                &matched,
             ));
         }
     }
@@ -438,7 +478,74 @@ pub(super) async fn assert_status(instance: &mut Instance, step: &StatusStep) ->
 mod tests {
     use std::collections::BTreeMap;
 
-    use super::metric_value;
+    use super::{check_log, metric_value};
+    use crate::script::{LineCount, LogStep, Timing};
+
+    /// A failed log check is still one problem per pattern, so its first line
+    /// (a ledger signature) does not change, and it lists the lines each
+    /// pattern matched, which a ledger entry's `with` reads. The lines are a
+    /// rebuild and its reloads, copied from a `spiced.log`.
+    #[test]
+    fn a_failed_log_check_lists_what_it_matched_under_one_problem_each() {
+        let log = concat!(
+            "2026-12-03T13:24:24.724892Z  WARN data_components::postgres_replication::shared: Dataset 'orders' will have its acceleration rebuilt from the source before changes are applied, which re-reads the whole table\n",
+            "2026-12-03T13:24:24.769135Z  WARN data_components::postgres_replication::shared: Dataset 's2' will have its acceleration rebuilt from the source before changes are applied, which re-reads the whole table\n",
+            "2026-12-03T13:24:24.798504Z  INFO runtime_table::accelerated::refresh_task: Loaded 200 rows (3.12 kiB) for dataset s2 in 29ms.\n",
+            "2026-12-03T13:24:24.810674Z  WARN data_components::postgres_replication::shared: Dataset 's1' will have its acceleration rebuilt from the source before changes are applied, which re-reads the whole table\n",
+            "2026-12-03T13:24:24.836792Z  INFO runtime_table::accelerated::refresh_task: Loaded 200 rows (3.12 kiB) for dataset s1 in 26ms.\n",
+        );
+        let path = std::env::temp_dir().join(format!(
+            "spicescript-check-log-{}-{}.log",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::write(&path, log).expect("write the log");
+        let regex = |p: &str| regex::Regex::new(p).expect("regex");
+        let step = |lacks: Vec<regex::Regex>, count: Vec<(regex::Regex, LineCount)>| LogStep {
+            clean: false,
+            allow: Vec::new(),
+            contains: Vec::new(),
+            lacks,
+            count,
+            timing: Timing::Once,
+        };
+        let rebuild = check_log(
+            &path,
+            &step(
+                vec![regex("will have its acceleration rebuilt from the source")],
+                Vec::new(),
+            ),
+        )
+        .expect_err("the rebuild lines fail `lacks`")
+        .to_string();
+        let reload = check_log(
+            &path,
+            &step(
+                Vec::new(),
+                vec![(regex("Loaded [0-9]+ rows"), LineCount::Exactly(0))],
+            ),
+        )
+        .expect_err("the reload lines fail `count`")
+        .to_string();
+        std::fs::remove_file(&path).expect("remove the log");
+        assert!(rebuild.starts_with("1 log problem in "), "{rebuild}");
+        assert!(reload.starts_with("1 log problem in "), "{reload}");
+        for dataset in ["'orders'", "'s2'", "'s1'"] {
+            assert!(
+                rebuild.contains(&format!("Dataset {dataset} will have")),
+                "{rebuild}"
+            );
+        }
+        assert!(reload.contains("matched 2 lines, expected 0"), "{reload}");
+        for dataset in ["s2", "s1"] {
+            assert!(
+                reload.contains(&format!("for dataset {dataset} in")),
+                "{reload}"
+            );
+        }
+    }
 
     #[test]
     fn metric_labels_are_read_as_quoted_escaped_values() {
