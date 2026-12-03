@@ -109,6 +109,10 @@ REQUIREMENT = re.compile(
     r"([A-Za-z0-9][A-Za-z0-9._-]*)==([A-Za-z0-9][A-Za-z0-9._+!-]*)\s*(?:;(?:(?!--hash=).)*)?((?:\s*--hash=sha256:[0-9a-f]{64})+)\s*"
 )
 SHELL_VARIABLE = re.compile(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?")
+SETUP_PDFIUM = ROOT / ".github" / "actions" / "setup-pdfium" / "action.yml"
+# The arms of setup-pdfium's `case "$(uname -s)-$(uname -m)"`, such as
+# `Linux-x86_64) asset=pdfium-linux-x64 ;;`: the archives it can ask pins.json for.
+ACTION_ASSET = re.compile(r"^\s*[A-Za-z]+-[A-Za-z0-9_]+\)\s*asset=([A-Za-z0-9_.-]+)\s*;;", re.M)
 
 
 def main() -> int:
@@ -180,6 +184,30 @@ def main() -> int:
     errors.extend(tpc_bench_duckdb_errors())
     errors.extend(requirements_errors())
 
+    pdfium = pins["pdfium"]
+    if not re.fullmatch(r"\d+\.\d+\.\d+", pdfium["crate_version"]):
+        errors.append(f"pdfium.crate_version '{pdfium['crate_version']}' is not a release version.")
+    if not pdfium["tag"]:
+        errors.append("pdfium.tag must name the pdfium-binaries release the crate's build script downloads.")
+    if "{tag}" not in pdfium["url"] or "{asset}" not in pdfium["url"]:
+        errors.append("pdfium.url must contain {tag} and {asset}.")
+    for asset, sha256 in pdfium["sha256"].items():
+        if not SHA256.fullmatch(sha256):
+            errors.append(f"pdfium.sha256.{asset} is not a lowercase hex SHA-256.")
+    action_assets = ACTION_ASSET.findall(SETUP_PDFIUM.read_text())
+    if not action_assets:
+        errors.append(
+            f"Found no `<os>-<arch>) asset=<asset> ;;` arm in {SETUP_PDFIUM.relative_to(ROOT)}, "
+            "so the PDFium archives to require cannot be read; update this check with the action."
+        )
+    for asset in action_assets:
+        if asset not in pdfium["sha256"]:
+            errors.append(
+                f"pdfium.sha256 has no pin for {asset}, which {SETUP_PDFIUM.relative_to(ROOT)} fetches on "
+                f"that platform. Add the SHA-256 of {asset}.tgz from the pdfium-binaries release "
+                f"{pdfium['tag']} (the asset's digest on the release page)."
+            )
+
     for error in errors:
         print(f"::error file={PINS_PATH.relative_to(ROOT)}::{error}")
     if not errors:
@@ -187,6 +215,7 @@ def main() -> int:
             f"OK: {PINS_PATH.relative_to(ROOT)} pins Rust {', '.join(rust['toolchains'])}, "
             f"cargo-deny {deny['version']}, cargo-nextest {nextest['version']} and rustup-init {rustup['version']}."
         )
+        print(f"OK: PDFium {pdfium['tag']} pinned for every archive setup-pdfium fetches.")
         fetched = [f"{name} {pins[name]['version']}" if "version" in pins[name] else name for name in FETCHED_PINS]
         print(f"OK: fetched through fetch_pinned.sh, and pinned for every target asked for: {', '.join(fetched)}.")
         print(f"OK: checked inline against pins.json: {', '.join(INLINE_PINS)}.")

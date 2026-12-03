@@ -23,6 +23,7 @@ FILES = [
     ".github/actions/setup-rust/action.yml",
     ".github/actions/setup-nextest/action.yml",
     "Dockerfile-cuda",
+    ".github/actions/setup-pdfium/action.yml",
     "rust-toolchain.toml",
     "test/tpc-bench/Makefile",
 ]
@@ -76,6 +77,24 @@ class CheckCiCachePinsTest(unittest.TestCase):
         result = self.run_check()
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("Found no `<os>-<arch>) target=<target> ;;` arm", result.stdout)
+
+    def test_every_pdfium_archive_the_action_fetches_must_be_pinned(self):
+        self.edit_pins(lambda pins: pins["pdfium"]["sha256"].pop("pdfium-linux-arm64"))
+        result = self.run_check()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("pdfium.sha256 has no pin for pdfium-linux-arm64", result.stdout)
+
+    def test_a_pdfium_url_without_its_placeholders_fails(self):
+        self.edit_pins(lambda pins: pins["pdfium"].update(url="https://example.invalid/pdfium.tgz"))
+        result = self.run_check()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("pdfium.url must contain {tag} and {asset}.", result.stdout)
+
+    def test_a_malformed_sccache_pin_fails(self):
+        self.edit_pins(lambda pins: pins["sccache"]["sha256"].update({"x86_64-unknown-linux-musl.tar.gz": "abc"}))
+        result = self.run_check()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("sccache.sha256.x86_64-unknown-linux-musl.tar.gz is not a lowercase hex SHA-256.", result.stdout)
 
     def test_an_unpinned_toolchain_fails(self):
         (self.tmp / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "1.0.0"\n')

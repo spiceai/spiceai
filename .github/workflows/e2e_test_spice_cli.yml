@@ -144,7 +144,7 @@ jobs:
 
       - name: Build spice
         if: github.event.inputs.build_cli == 'true'
-        run: cargo build --release -p spice
+        run: cargo build --locked --release -p spice
 
       - name: Make spice executable & Move spice (Unix)
         if: matrix.target.target_os != 'windows' && github.event.inputs.build_cli == 'true'

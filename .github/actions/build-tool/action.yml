@@ -86,7 +86,7 @@ runs:
         INPUT_PROFILE: ${{ inputs.profile }}
       run: |
         features="${INPUT_FEATURES}"
-        cargo build -p "${INPUT_PACKAGE}" --profile "${INPUT_PROFILE}" ${features:+--features "$features"}
+        cargo build --locked -p "${INPUT_PACKAGE}" --profile "${INPUT_PROFILE}" ${features:+--features "$features"}
 
     - name: Upload to MinIO
       if: steps.download.outputs.found != 'true' && env.CI_STORE_READ_ONLY != 'true'

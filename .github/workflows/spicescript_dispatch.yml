@@ -220,6 +220,9 @@ jobs:
           rm -f "$dir/duckdb.zip"
           echo "$dir/bin" >> "$GITHUB_PATH"
 
+      - name: Install SQLite CLI and ADBC driver
+        uses: $/.github/actions/setup-sqlite-adbc
+
       - name: Authenticate the Hugging Face cache
         uses: $/.github/actions/hf-cache-auth
         with:

@@ -1744,8 +1744,9 @@ impl Query {
                 // Acquired AFTER the results-cache check above (a cache hit
                 // returned early is never gated) and held — via the cancellation
                 // guard attached to the result stream below — until the stream is
-                // fully drained, so the permit spans the real execution lifetime
-                // (the lazy Flight drain and the managed-runtime driver included).
+                // fully drained or the query is cancelled, so the permit spans the
+                // real execution lifetime (the lazy Flight drain and the
+                // managed-runtime driver included).
                 // No-op when `query_admission_semaphore` is unset (unbounded).
                 //
                 // Only plans that actually EXECUTE a (potentially heavy) query are
@@ -2056,7 +2057,8 @@ impl Query {
                     // lifetime, not merely until `run` returns (Flight drains
                     // the stream lazily; the managed runtime drives it on a
                     // separate task), and the timeout timer is disarmed at the
-                    // same moment.
+                    // same moment. A cancelled query releases them at once, also
+                    // while nothing polls its stream.
                     (active_query_guard, admission_permit, timeout_timer_guard),
                 );
 
@@ -2190,7 +2192,14 @@ impl Query {
                 let cached_plan_key = Self::shared_plans_cache_key(&self.df, sql, &request_context);
                 let cached_plan = match cached_plan_key.as_ref() {
                     Some(key) => match self.df.plans_cache_provider() {
-                        Some(plans) => plans.get_raw_key(&key.as_u64()).await,
+                        Some(plans) => {
+                            plans
+                                .get_raw_key_validated(
+                                    &key.as_u64(),
+                                    &crate::datafusion::plan_matches_scanned_tables,
+                                )
+                                .await
+                        }
                         None => None,
                     },
                     None => None,
@@ -2804,64 +2813,119 @@ where
     I: Send + 'static,
     G: Send + 'static,
 {
-    struct State<S, G> {
-        stream: Option<S>,
+    /// The query's stream and guard. The stream is polled in place, and a
+    /// watcher task empties the slot as soon as the query is cancelled (it waits
+    /// for a poll in progress without holding a thread), so a
+    /// cancelled query stops and releases its plan, the memory the plan holds,
+    /// its admission permit and its registry entry also while nothing polls this
+    /// stream: a consumer that stops reading, such as a client that keeps its
+    /// connection open or a driver task blocked on a full channel, does not keep
+    /// them. Output this stream already returned stays with the consumer until
+    /// it is read or dropped.
+    type Slot<S, G> = Arc<tokio::sync::Mutex<Option<(S, G)>>>;
+
+    struct Cancellable<S, G> {
+        slot: Slot<S, G>,
         token: tokio_util::sync::CancellationToken,
+        /// Wakes a consumer that waits on the stream when the query is cancelled.
+        on_cancel: Pin<Box<tokio_util::sync::WaitForCancellationFutureOwned>>,
         query_id: Arc<str>,
         timeout: QueryTimeoutState,
-        guard: Option<G>,
-        emitted_cancel: bool,
+        ended: bool,
+        /// Dropped when the stream ends, which ends the watcher.
+        watching: Option<tokio::sync::oneshot::Sender<()>>,
     }
 
-    impl<S, G> State<S, G> {
-        /// Ends the stream with its cancellation error, releasing the query's
-        /// resources first.
-        fn cancelled<I>(mut self) -> (Result<I, DataFusionError>, Self) {
-            self.emitted_cancel = true;
-            self.stream.take();
-            self.guard.take();
-            let error = DataFusionError::External(Box::new(
+    impl<S, G> Cancellable<S, G> {
+        /// Ends the stream and releases the query's resources. A locked slot
+        /// means the watcher is releasing them.
+        fn end(&mut self) {
+            self.ended = true;
+            self.watching = None;
+            let query = self.slot.try_lock().ok().and_then(|mut slot| slot.take());
+            drop(query);
+        }
+
+        /// Ends the stream with its cancellation error.
+        fn cancelled<I>(&mut self) -> Poll<Option<Result<I, DataFusionError>>> {
+            self.end();
+            Poll::Ready(Some(Err(DataFusionError::External(Box::new(
                 self.timeout.cancellation_error(&self.query_id),
-            ));
-            (Err(error), self)
+            )))))
         }
     }
 
-    let state = State {
-        stream: Some(stream),
-        token: cancellation_token,
-        query_id,
-        timeout: timeout_state,
-        guard: Some(guard),
-        emitted_cancel: false,
-    };
+    impl<S, I, G> Stream for Cancellable<S, G>
+    where
+        S: Stream<Item = Result<I, DataFusionError>> + Unpin,
+    {
+        type Item = Result<I, DataFusionError>;
 
-    let wrapped = futures::stream::unfold(state, |mut state| async move {
-        if state.emitted_cancel {
-            return None;
-        }
-        state.timeout.cancel_if_expired(&state.token);
-        if state.token.is_cancelled() {
-            return Some(state.cancelled());
-        }
-        let token = state.token.clone();
-        let mut stream = state.stream.take()?;
-        tokio::select! {
-            biased;
-            () = token.cancelled() => Some(state.cancelled()),
-            next = stream.next() => {
-                state.stream = Some(stream);
-                state.timeout.cancel_if_expired(&state.token);
-                if state.token.is_cancelled() {
-                    Some(state.cancelled())
-                } else {
-                    next.map(|item| (item, state))
+        fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            let this = self.get_mut();
+            if this.ended {
+                return Poll::Ready(None);
+            }
+            this.timeout.cancel_if_expired(&this.token);
+            if this.token.is_cancelled() {
+                return this.cancelled();
+            }
+            // Only the watcher locks the slot from outside, after the query is
+            // cancelled: a locked slot means it is releasing the query, an empty
+            // slot that it has released it.
+            let next = this.slot.try_lock().ok().and_then(|mut slot| {
+                slot.as_mut()
+                    .map(|(stream, _guard)| stream.poll_next_unpin(cx))
+            });
+            let Some(next) = next else {
+                return this.cancelled();
+            };
+            match next {
+                Poll::Pending => {
+                    if this.on_cancel.as_mut().poll(cx).is_ready() {
+                        return this.cancelled();
+                    }
+                    Poll::Pending
+                }
+                Poll::Ready(item) => {
+                    this.timeout.cancel_if_expired(&this.token);
+                    if this.token.is_cancelled() {
+                        return this.cancelled();
+                    }
+                    if item.is_none() {
+                        this.end();
+                    }
+                    Poll::Ready(item)
                 }
             }
         }
+    }
+
+    let slot: Slot<S, G> = Arc::new(tokio::sync::Mutex::new(Some((stream, guard))));
+    let (watching, unwatched) = tokio::sync::oneshot::channel::<()>();
+    let watched = Arc::downgrade(&slot);
+    let watch_token = cancellation_token.clone();
+    tokio::spawn(async move {
+        tokio::select! {
+            () = watch_token.cancelled() => {
+                if let Some(slot) = watched.upgrade() {
+                    let query = slot.lock().await.take();
+                    drop(query);
+                }
+            }
+            _ = unwatched => {}
+        }
     });
 
-    Box::pin(wrapped)
+    Box::pin(Cancellable {
+        slot,
+        on_cancel: Box::pin(cancellation_token.clone().cancelled_owned()),
+        token: cancellation_token,
+        query_id,
+        timeout: timeout_state,
+        ended: false,
+        watching: Some(watching),
+    })
 }
 
 fn attach_query_tracker_to_cached_raw(
@@ -4946,6 +5010,186 @@ mod tests {
         }
     }
 
+    /// [query admission] A query whose result stream nobody reads (a client that
+    /// stopped reading but keeps its connection open) is released when its
+    /// `runtime.query.timeout` fires: it leaves the active-query registry and
+    /// gives its admission permit back, so the next query is admitted although
+    /// the timed-out stream is never polled or dropped.
+    #[tokio::test(start_paused = true)]
+    async fn an_unread_query_is_released_when_it_times_out() {
+        use ::cache::result::query::QueryResultSource;
+        use std::time::Duration;
+        let df = Arc::new(
+            DataFusionBuilder::new(
+                RuntimeStatus::new(),
+                Arc::new(AcceleratorEngineRegistry::new()),
+                Handle::current(),
+            )
+            .max_concurrent_queries(Some(1))
+            .build(),
+        );
+
+        // A takes the only permit; its result stream is held and never polled.
+        let query_a_id = uuid::Uuid::new_v4();
+        let df_a = Arc::clone(&df);
+        let query_a = Arc::new(
+            RequestContext::builder(Protocol::Http)
+                .with_query_timeout(Some(Duration::from_millis(500)))
+                .build(),
+        )
+        .scope(async move {
+            QueryBuilder::new("SELECT 42 AS value", df_a)
+                .query_id(query_a_id)
+                .build()
+                .run()
+                .await
+        })
+        .await
+        .expect("query A should run");
+
+        let df_b = Arc::clone(&df);
+        tokio::time::timeout(Duration::from_secs(10), async move {
+            QueryBuilder::new("SELECT 43 AS value", df_b)
+                .build()
+                .run()
+                .await
+                .map(|_query| ())
+        })
+        .await
+        .expect("query B must be admitted once A times out, although A's stream is never read")
+        .expect("query B should run");
+        assert!(
+            df.query_cancel_registry()
+                .list_all()
+                .iter()
+                .all(|info| info.query_id != query_a_id),
+            "the timed-out query A must leave the active-query registry"
+        );
+
+        // Read later, A's stream reports its timeout, then ends.
+        let QueryResultSource::Stream {
+            data: mut a_data, ..
+        } = query_a.into_source()
+        else {
+            panic!("query A must not be a results-cache hit");
+        };
+        let error = a_data
+            .next()
+            .await
+            .expect("the timed-out stream must report its timeout")
+            .expect_err("the timed-out stream must not return rows");
+        assert!(
+            error
+                .to_string()
+                .contains("exceeded the configured timeout"),
+            "expected the timeout error, got {error}"
+        );
+        assert!(a_data.next().await.is_none());
+    }
+
+    /// Registers `waiting`, a table whose scan returns at once but whose rows
+    /// never arrive, like a source that stops answering after a query starts
+    /// reading it.
+    fn register_waiting_table(df: &crate::datafusion::DataFusion) {
+        #[derive(Debug)]
+        struct NoRows(arrow::datatypes::SchemaRef);
+
+        impl datafusion::physical_plan::streaming::PartitionStream for NoRows {
+            fn schema(&self) -> &arrow::datatypes::SchemaRef {
+                &self.0
+            }
+
+            fn execute(
+                &self,
+                _ctx: Arc<datafusion::execution::TaskContext>,
+            ) -> datafusion::execution::SendableRecordBatchStream {
+                Box::pin(
+                    datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(
+                        Arc::clone(&self.0),
+                        futures::stream::pending(),
+                    ),
+                )
+            }
+        }
+
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let table = datafusion::catalog::streaming::StreamingTable::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(NoRows(schema))],
+        )
+        .expect("build the table");
+        df.ctx
+            .register_table("waiting", Arc::new(table))
+            .expect("register the table");
+    }
+
+    /// [query admission] A query whose last read found no row yet (its source
+    /// has not answered) and that is then no longer read is released when its
+    /// `runtime.query.timeout` fires, so the next query is admitted.
+    #[tokio::test(start_paused = true)]
+    async fn a_query_left_waiting_on_its_source_is_released_when_it_times_out() {
+        use ::cache::result::query::QueryResultSource;
+        use futures::FutureExt as _;
+        use std::time::Duration;
+        let df = Arc::new(
+            DataFusionBuilder::new(
+                RuntimeStatus::new(),
+                Arc::new(AcceleratorEngineRegistry::new()),
+                Handle::current(),
+            )
+            .max_concurrent_queries(Some(1))
+            .build(),
+        );
+        register_waiting_table(&df);
+
+        let query_a_id = uuid::Uuid::new_v4();
+        let df_a = Arc::clone(&df);
+        let query_a = Arc::new(
+            RequestContext::builder(Protocol::Http)
+                .with_query_timeout(Some(Duration::from_millis(500)))
+                .build(),
+        )
+        .scope(async move {
+            QueryBuilder::new("SELECT id FROM waiting", df_a)
+                .query_id(query_a_id)
+                .build()
+                .run()
+                .await
+        })
+        .await
+        .expect("query A should run");
+        let QueryResultSource::Stream {
+            data: mut a_data, ..
+        } = query_a.into_source()
+        else {
+            panic!("query A must not be a results-cache hit");
+        };
+        // One read finds no row yet; after it, nothing reads A again.
+        assert!(
+            a_data.next().now_or_never().is_none(),
+            "query A's source has no rows to return"
+        );
+
+        let df_b = Arc::clone(&df);
+        tokio::time::timeout(Duration::from_secs(10), async move {
+            QueryBuilder::new("SELECT 43 AS value", df_b)
+                .build()
+                .run()
+                .await
+                .map(|_query| ())
+        })
+        .await
+        .expect("query B must be admitted once A times out, although A is no longer read")
+        .expect("query B should run");
+        assert!(
+            df.query_cancel_registry()
+                .list_all()
+                .iter()
+                .all(|info| info.query_id != query_a_id),
+            "the timed-out query A must leave the active-query registry"
+        );
+    }
+
     /// A table whose `scan` never returns, like a source that stops answering
     /// while the query is planned.
     #[derive(Debug)]
@@ -5898,6 +6142,68 @@ mod tests {
         );
         assert!(guard_dropped.load(Ordering::SeqCst));
         assert!(stream.next().await.is_none());
+    }
+
+    /// A read that waits on a stream that never wakes its reader ends with the
+    /// cancellation error when the query is cancelled.
+    #[tokio::test(start_paused = true)]
+    async fn a_read_waiting_on_a_silent_stream_ends_when_the_query_is_cancelled() {
+        let cancel_token = CancellationToken::new();
+        let guard_dropped = Arc::new(AtomicBool::new(false));
+        let query_id = Arc::<str>::from(uuid::Uuid::new_v4().to_string());
+        let mut stream = attach_cancellation_to_item_stream(
+            futures::stream::pending::<Result<RecordBatch, DataFusionError>>(),
+            cancel_token.clone(),
+            Arc::clone(&query_id),
+            QueryTimeoutState::default(),
+            DropFlag::new(Arc::clone(&guard_dropped)),
+        );
+        let read = tokio::spawn(async move { stream.next().await });
+        // The read polls the stream and waits.
+        tokio::task::yield_now().await;
+        assert!(!read.is_finished());
+
+        cancel_token.cancel();
+        let item = tokio::time::timeout(std::time::Duration::from_secs(10), read)
+            .await
+            .expect("the waiting read must end when the query is cancelled")
+            .expect("the read task should not panic")
+            .expect("the read should return the cancellation error");
+        assert_query_cancelled(
+            item.expect_err("the read should return the cancellation error"),
+            &query_id,
+        );
+        assert!(guard_dropped.load(Ordering::SeqCst));
+    }
+
+    /// A stream read to its end releases the query at once, also while the
+    /// consumer still holds the stream (a cached raw result is served through
+    /// the item wrapper with no adapter that drops it at its end).
+    #[tokio::test]
+    async fn a_stream_read_to_its_end_releases_the_query_while_it_is_held() {
+        let guard_dropped = Arc::new(AtomicBool::new(false));
+        let mut stream = attach_cancellation_to_item_stream(
+            futures::stream::iter([Ok::<_, DataFusionError>(42)]),
+            CancellationToken::new(),
+            Arc::from(uuid::Uuid::new_v4().to_string()),
+            QueryTimeoutState::default(),
+            DropFlag::new(Arc::clone(&guard_dropped)),
+        );
+        assert_eq!(
+            stream
+                .next()
+                .await
+                .expect("the stream should return its item")
+                .expect("the item should succeed"),
+            42
+        );
+        assert!(!guard_dropped.load(Ordering::SeqCst));
+        assert!(stream.next().await.is_none());
+        assert!(
+            guard_dropped.load(Ordering::SeqCst),
+            "the query must be released when its stream ends"
+        );
+        drop(stream);
     }
 
     #[tokio::test]

@@ -12,8 +12,9 @@
 #      retry), and a 404 is a miss, not retried.
 #   3. The source URLs, tried in order. CI_SOURCE_ATTEMPTS tries (default 4, three
 #      retries), retrying only the URLs that failed with an error of the network or the
-#      server (408, 429, 5xx): any other error, such as a 404, cannot succeed on a retry,
-#      so that URL is not asked again.
+#      server (408, 429, 5xx, or a status above 599, which no standard defines and so
+#      says nothing about the request): any other error, such as a 404, cannot succeed
+#      on a retry, so that URL is not asked again.
 #
 # Every copy is checked against the pinned SHA-256 before it is used. A cached copy that
 # does not match is a miss, so a wrong or tampered entry costs a download from the source
@@ -150,12 +151,13 @@ fi
 # curl exits that mean the network or the server failed rather than the request: could
 # not resolve or connect, partial body, timeout, TLS connect error, empty reply, send or
 # receive failure, HTTP/2 stream error. With --fail every HTTP error is exit 22, and the
-# status code decides.
+# status code decides. GitHub's release downloads have answered 618 for a few minutes and
+# then served the same URL, so a status above 599 is retried like a server error.
 transient() {
   local status="$1" code="$2"
   case "$status" in
     6 | 7 | 18 | 28 | 35 | 52 | 55 | 56 | 92) return 0 ;;
-    22) [[ "$code" =~ ^(408|429|5[0-9][0-9])$ ]] ;;
+    22) [[ "$code" =~ ^(408|429|5[0-9][0-9]|[6-9][0-9][0-9])$ ]] ;;
     *) return 1 ;;
   esac
 }

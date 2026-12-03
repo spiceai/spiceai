@@ -41,6 +41,7 @@ pub mod mysql;
 pub mod object_store;
 mod partition_proxy;
 pub mod postgres;
+pub mod sqlite;
 pub mod write;
 
 #[derive(Clone, Debug)]
@@ -177,7 +178,7 @@ pub trait Source: Send + Sync {
 /// (see [`crate::keyquota`]). Kept beside `start` so the two change together.
 pub fn containers(kind: &str) -> u64 {
     match kind {
-        "files" | "mock-http" | "duckdb" => 0,
+        "files" | "mock-http" | "duckdb" | "sqlite" => 0,
         "iceberg" => 2,
         // `ducklake` runs a PostgreSQL catalog; the rest run one container each,
         // and an unknown kind fails in `start` before it starts any.
@@ -219,9 +220,10 @@ pub async fn start(
         "clickhouse" => Box::new(clickhouse::ClickHouse::start(name, run_id, version).await?),
         "mock-http" => Box::new(mock_http::MockHttp::start().await?),
         "duckdb" => Box::new(duckdb::DuckDb::start(version, dir).await?),
+        "sqlite" => Box::new(sqlite::Sqlite::start(dir).await?),
         "ducklake" => Box::new(ducklake::DuckLake::start(name, run_id, version, dir).await?),
         other => anyhow::bail!(
-            "unknown source kind '{other}'; expected kafka, mongodb, dynamodb, postgres, mysql, clickhouse, files, rustfs, iceberg, duckdb, ducklake, mock-http or docker"
+            "unknown source kind '{other}'; expected kafka, mongodb, dynamodb, postgres, mysql, clickhouse, files, rustfs, iceberg, duckdb, ducklake, sqlite, mock-http or docker"
         ),
     };
     Ok(source)

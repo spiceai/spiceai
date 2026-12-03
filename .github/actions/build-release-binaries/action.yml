@@ -1,0 +1,397 @@
+# Copyright 2026 The Spice.ai OSS Authors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+name: Build the release binaries
+description: >-
+  Builds and packages one build_release.yml target, after the job has checked out the repository
+  and set REL_VERSION: spiced for each of its build tags (default, odbc, metal) and the spice CLI,
+  each kept as a workflow artifact. A Linux x86_64 target with use_minio also uploads them to the
+  CI object store. build_release.yml's matrix legs and its build-ci-store job both run it, so every
+  target builds with the same steps. The calling job sets RUST_PROFILE, SPICED_FEATURES and the
+  cargo settings in its env. With record_digests, it also outputs the SHA-256 of each Linux x86_64
+  spiced archive it uploaded, which build-ci-store hands to attest-ci-store.
+
+inputs:
+  target_os:
+    description: The target's operating system, `linux`, `darwin` or `windows`.
+    required: true
+  target_arch:
+    description: The target's architecture, `x86_64` or `aarch64`.
+    required: true
+  tags:
+    description: The target's build tags, as a JSON array, e.g. `["default","odbc"]`.
+    required: true
+  use_minio:
+    description: '`true` to upload a Linux x86_64 target''s binaries to the CI object store.'
+    required: false
+    default: 'false'
+  minio_endpoint:
+    description: The CI object store's endpoint (`vars.TEST_MINIO_ENDPOINT`), used with `use_minio`.
+    required: false
+    default: ''
+  record_digests:
+    description: '`true` to output the SHA-256 of each Linux x86_64 spiced archive uploaded to the CI object store.'
+    required: false
+    default: 'false'
+
+outputs:
+  spiced-sha256:
+    description: The SHA-256 of the uploaded spiced_linux_x86_64.tar.gz, with `record_digests`; empty otherwise.
+    value: ${{ steps.spiced-digest.outputs.sha256 }}
+  spiced-odbc-sha256:
+    description: The SHA-256 of the uploaded spiced_odbc_linux_x86_64.tar.gz, with `record_digests`; empty otherwise.
+    value: ${{ steps.spiced-odbc-digest.outputs.sha256 }}
+
+runs:
+  using: composite
+  steps:
+    - name: Install Visual Studio Build Tools
+      if: inputs.target_os == 'windows'
+      uses: $/.github/actions/install-vs-buildtools
+
+    - name: Set up Rust
+      uses: $/.github/actions/setup-rust
+
+    - name: Set up make
+      if: inputs.target_os == 'linux'
+      uses: $/.github/actions/setup-make
+
+    - name: Set up cc
+      if: inputs.target_os == 'linux'
+      uses: $/.github/actions/setup-cc
+
+    # The aarch64 runner does not have any tools pre-installed
+    - name: Install missing tools (Linux aarch64)
+      if: inputs.target_os == 'linux' && inputs.target_arch == 'aarch64'
+      shell: bash -e {0}
+      run: |
+        sudo apt-get update
+        sudo apt-get install build-essential libssl-dev pkg-config cmake unixodbc unixodbc-dev unzip -y
+
+    # The x86_64 runner does not unixodbc pre-installed
+    - name: Install missing tools (Linux x86_64)
+      if: inputs.target_os == 'linux' && inputs.target_arch == 'x86_64'
+      shell: bash -e {0}
+      run: |
+        sudo apt-get install unixodbc unixodbc-dev -y
+
+    - name: Install missing tools (Mac)
+      if: inputs.target_os == 'darwin'
+      # `missing=()` is bash-specific; the default shell is a runner-image property.
+      shell: bash
+      run: |
+        # Probe before reaching for brew. On the self-hosted pool the formulas are
+        # already there, so every `brew` call is a no-op that still has to reach brew
+        # first — and any brew-level breakage (an unreadable global lock, a half-written
+        # `brew`) then fails the build over a toolchain it already had (#13463).
+        # `setup-cc` probes the same way for every other macOS job; this step and its
+        # twin in build_nightly.yml are the two that still call brew directly.
+        brew_bin="$(command -v brew || true)"
+        if [ -z "$brew_bin" ]; then
+          echo "::error::'brew' is not on PATH, so cmake and unixodbc cannot be installed or verified on this runner."
+          exit 1
+        fi
+        # The spiceai-macos flock wrapper is `/opt/spice/bin/brew`, so
+        # dirname/dirname of `command -v brew` is `/opt/spice` and every
+        # keg looks missing. Prefer the well-known prefixes; do not invoke
+        # brew (that takes the lock this probe exists to avoid).
+        if [ -x /opt/homebrew/bin/brew ]; then
+          brew_prefix=/opt/homebrew
+        elif [ -x /usr/local/bin/brew ]; then
+          brew_prefix=/usr/local
+        else
+          brew_prefix="$(dirname "$(dirname "$brew_bin")")"
+        fi
+        missing=()
+        # cmake is invoked by bare name from build scripts, so being in the Cellar is
+        # not enough — the name has to resolve to *this* Homebrew. Matching the prefix
+        # rather than a fixed path stays correct on an Intel runner, and catches an
+        # unlinked keg or a foreign copy earlier on PATH; both route into `brew link`.
+        case "$(command -v cmake 2>/dev/null || true)" in
+          "$brew_prefix"/*) ;;
+          *) missing+=("cmake") ;;
+        esac
+        # unixodbc is consumed through the library search path, never by name, so the
+        # keg being present is the whole requirement.
+        [ -d "$brew_prefix/opt/unixodbc" ] || missing+=("unixodbc")
+        if [ ${#missing[@]} -ne 0 ]; then
+          echo "Toolchain incomplete on this runner (${missing[*]}); installing."
+          brew update
+          brew install cmake unixodbc
+          # `brew install` only warns — and still exits 0 — on a formula that is in the
+          # Cellar but unlinked, so its binaries never reach PATH.
+          brew link --overwrite cmake || true
+        else
+          echo "cmake and unixodbc already present under $brew_prefix; skipping brew."
+        fi
+        # Assert unconditionally, so a runner whose install was skipped still fails here
+        # with a named cause rather than deep inside a build script. Only that the name
+        # resolves — deliberately not that it resolves under $brew_prefix — so a runner
+        # building today against a cmake from elsewhere on PATH keeps working.
+        if ! command -v cmake >/dev/null 2>&1; then
+          echo "::error::'cmake' is not on PATH after setup. Run 'brew link --overwrite cmake' on this runner."
+          exit 1
+        fi
+        # Prefix resolved from the located brew rather than hardcoded, so an Intel runner
+        # gets its own; unchanged on Apple Silicon. A derived value carries an injection
+        # surface a literal does not — a two-line `$GITHUB_ENV` entry appends a second
+        # variable to every later step — so refuse one, as `setup-cc` does for its own.
+        #
+        # Only the unixodbc keg, never `$brew_prefix/lib`. A RUSTFLAGS `-L` is searched
+        # before a build script's own `rustc-link-search`, so whatever static library
+        # Homebrew has linked into `$brew_prefix/lib` under the same name replaces the
+        # vendored one when rustc bundles it. With a foreign `libcrypto.a` there,
+        # openssl-sys bundles that instead of the vendored OpenSSL that librdkafka was
+        # compiled against, and the link fails on undefined `_ENGINE_*` symbols. The keg
+        # holds only the libodbc* families, which is all the odbc build needs.
+        rustflags="-L $brew_prefix/opt/unixodbc/lib"
+        if [ "$(printf '%s' "$rustflags" | wc -l | tr -d ' ')" != "0" ]; then
+          echo "::error::Refusing to export a multi-line RUSTFLAGS built from '$brew_prefix'."
+          exit 1
+        fi
+        echo "RUSTFLAGS=$rustflags" >> "$GITHUB_ENV"
+        # The probe above accepts an unlinked unixodbc keg — `$brew_prefix/opt/unixodbc`
+        # exists for a formula that was never linked — and in that state nothing under
+        # `$brew_prefix/lib` holds `libodbc.dylib`, so a link that searched only there
+        # would die as "ld: library 'odbc' not found" (#13475). The keg's own lib
+        # directory covers it, for rustc above and for the C toolchain here, as `setup-cc`
+        # does for every other macOS job. clang expands LIBRARY_PATH into -L entries
+        # after those already on the command line, so this restores the search path without
+        # displacing anything a build script emitted, and it is not a cargo fingerprint
+        # input, so it costs no rebuild.
+        library_path="${LIBRARY_PATH:+$LIBRARY_PATH:}$brew_prefix/opt/unixodbc/lib"
+        if [ "$(printf '%s' "$library_path" | wc -l | tr -d ' ')" != "0" ]; then
+          echo "::error::Refusing to export a multi-line LIBRARY_PATH built from '$brew_prefix'."
+          exit 1
+        fi
+        echo "LIBRARY_PATH=$library_path" >> "$GITHUB_ENV"
+
+    - name: Install protoc
+      uses: $/.github/actions/install-protoc
+
+    # Default flavor - build both spiced and spice CLI together (runtime not built on Windows - use WSL)
+    - name: Build spiced and spice CLI
+      if: contains(fromJSON(inputs.tags), 'default') && inputs.target_os != 'windows'
+      working-directory: bin/spiced
+      shell: bash -e {0}
+      run: cargo build --locked --profile "${RUST_PROFILE}" --features "$SPICED_FEATURES" -p spiced -p spice --target-dir ../../target
+
+    - name: tar binary
+      if: inputs.target_os != 'windows' && contains(fromJSON(inputs.tags), 'default')
+      shell: bash -e {0}
+      env:
+        TARGET_OS: ${{ inputs.target_os }}
+        TARGET_ARCH: ${{ inputs.target_arch }}
+      run: |
+        mv target/release/spiced spiced
+        chmod +x spiced
+        tar czf "spiced_${TARGET_OS}_${TARGET_ARCH}.tar.gz" spiced
+
+    - name: Print version
+      if: inputs.target_os != 'windows' && contains(fromJSON(inputs.tags), 'default')
+      shell: bash -e {0}
+      run: ./spiced --version
+
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      if: inputs.target_os != 'windows' && contains(fromJSON(inputs.tags), 'default')
+      with:
+        name: spiced_${{ inputs.target_os }}_${{ inputs.target_arch }}
+        path: spiced_${{ inputs.target_os }}_${{ inputs.target_arch }}.tar.gz
+
+    - name: Get RustFS credentials
+      id: rustfs
+      if: inputs.use_minio == 'true' && inputs.target_os == 'linux' && inputs.target_arch == 'x86_64'
+      uses: $/.github/actions/rustfs-credentials
+      with:
+        endpoint: ${{ inputs.minio_endpoint }}
+        duration-seconds: '21600'
+        export-env: 'false'
+
+    # Off trunk, the store keeps this run's uploads under `artifacts/untrusted/<repository id>/<ref>/`.
+    - name: Choose the CI store prefix
+      if: inputs.use_minio == 'true' && inputs.target_os == 'linux' && inputs.target_arch == 'x86_64'
+      uses: $/.github/actions/ci-store-prefix
+
+    - name: Upload spiced to Minio
+      if: inputs.use_minio == 'true' && inputs.target_os == 'linux' && inputs.target_arch == 'x86_64' && contains(fromJSON(inputs.tags), 'default')
+      uses: $/.github/actions/upload-to-minio
+      with:
+        minio_endpoint: ${{ inputs.minio_endpoint }}
+        minio_access_key: ${{ steps.rustfs.outputs.access-key-id }}
+        minio_secret_key: ${{ steps.rustfs.outputs.secret-access-key }}
+        minio_session_token: ${{ steps.rustfs.outputs.session-token }}
+        source_path: spiced_linux_x86_64.tar.gz
+        destination_path: spice-minio/artifacts/${{ env.CI_STORE_PREFIX }}spiced/linux-x86_64/${{ github.sha }}/
+
+    # Recorded after the upload step, so a build that fails before it records no digest. The upload
+    # only warns when `mc cp` fails, so the store may lack an attested digest, which is harmless.
+    - name: Record spiced's digest for attest-ci-store
+      id: spiced-digest
+      if: inputs.use_minio == 'true' && inputs.target_os == 'linux' && inputs.target_arch == 'x86_64' && contains(fromJSON(inputs.tags), 'default') && inputs.record_digests == 'true'
+      shell: bash -e {0}
+      run: |
+        set -euo pipefail
+        sha256="$(sha256sum spiced_linux_x86_64.tar.gz | cut -d ' ' -f 1)"
+        echo "sha256=$sha256" >> "$GITHUB_OUTPUT"
+        echo "spiced_linux_x86_64.tar.gz: sha256:$sha256"
+
+    ## ODBC variant - for internal testing
+    # Keep the CLI selected so shared dependency features match the default build.
+    - name: Build spiced (odbc)
+      if: inputs.target_os != 'windows' && contains(fromJSON(inputs.tags), 'odbc')
+      working-directory: bin/spiced
+      shell: bash -e {0}
+      run: cargo build --locked --release --features "$SPICED_FEATURES,odbc" -p spiced -p spice --target-dir ../../target
+
+    - name: tar binary (odbc)
+      if: inputs.target_os != 'windows' && contains(fromJSON(inputs.tags), 'odbc')
+      shell: bash -e {0}
+      env:
+        TARGET_OS: ${{ inputs.target_os }}
+        TARGET_ARCH: ${{ inputs.target_arch }}
+      run: |
+        mv target/release/spiced spiced
+        chmod +x spiced
+        tar czf "spiced_odbc_${TARGET_OS}_${TARGET_ARCH}.tar.gz" spiced
+
+    - name: Print version (odbc)
+      if: inputs.target_os != 'windows' && contains(fromJSON(inputs.tags), 'odbc')
+      shell: bash -e {0}
+      run: ./spiced --version
+
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      if: inputs.target_os != 'windows' && contains(fromJSON(inputs.tags), 'odbc')
+      with:
+        name: spiced_odbc_${{ inputs.target_os }}_${{ inputs.target_arch }}
+        path: spiced_odbc_${{ inputs.target_os }}_${{ inputs.target_arch }}.tar.gz
+
+    - name: Upload spiced_odbc to Minio
+      if: inputs.use_minio == 'true' && inputs.target_os == 'linux' && inputs.target_arch == 'x86_64' && contains(fromJSON(inputs.tags), 'odbc')
+      uses: $/.github/actions/upload-to-minio
+      with:
+        minio_endpoint: ${{ inputs.minio_endpoint }}
+        minio_access_key: ${{ steps.rustfs.outputs.access-key-id }}
+        minio_secret_key: ${{ steps.rustfs.outputs.secret-access-key }}
+        minio_session_token: ${{ steps.rustfs.outputs.session-token }}
+        source_path: spiced_odbc_linux_x86_64.tar.gz
+        destination_path: spice-minio/artifacts/${{ env.CI_STORE_PREFIX }}spiced/linux-x86_64/${{ github.sha }}/
+
+    - name: Record spiced_odbc's digest for attest-ci-store
+      id: spiced-odbc-digest
+      if: inputs.use_minio == 'true' && inputs.target_os == 'linux' && inputs.target_arch == 'x86_64' && contains(fromJSON(inputs.tags), 'odbc') && inputs.record_digests == 'true'
+      shell: bash -e {0}
+      run: |
+        set -euo pipefail
+        sha256="$(sha256sum spiced_odbc_linux_x86_64.tar.gz | cut -d ' ' -f 1)"
+        echo "sha256=$sha256" >> "$GITHUB_OUTPUT"
+        echo "spiced_odbc_linux_x86_64.tar.gz: sha256:$sha256"
+
+    ## Metal variant (macOS with Metal GPU acceleration, models included by default)
+    - name: Build spiced (metal)
+      if: inputs.target_os == 'darwin'
+      working-directory: bin/spiced
+      env:
+        # Ahead-of-time Metal kernel compilation needs the Xcode Metal Toolchain, which
+        # is a separately downloaded component the macOS runners do not carry; without
+        # it mistralrs-metal-compile dies with "cannot execute tool 'metal'". Skipping
+        # the precompile makes the kernels build at runtime instead. This is the repo's
+        # default everywhere else — bin/spiced/Makefile sets it for any `metal` build,
+        # and .github/actions/build-spiced sets it on both of its build steps — and this
+        # step is the only `metal` build that bypasses both by calling cargo directly.
+        MISTRALRS_METAL_PRECOMPILE: 0
+      shell: bash -e {0}
+      run: cargo build --locked --release --features release,models,metal --target-dir ../../target
+
+    - name: tar binary (metal)
+      if: inputs.target_os == 'darwin'
+      shell: bash -e {0}
+      env:
+        TARGET_OS: ${{ inputs.target_os }}
+        TARGET_ARCH: ${{ inputs.target_arch }}
+      run: |
+        mv target/release/spiced spiced
+        chmod +x spiced
+        tar czf "spiced_metal_${TARGET_OS}_${TARGET_ARCH}.tar.gz" spiced
+
+    - name: Print version (metal)
+      if: inputs.target_os == 'darwin'
+      shell: bash -e {0}
+      run: ./spiced --version
+
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      if: inputs.target_os == 'darwin'
+      with:
+        name: spiced_metal_${{ inputs.target_os }}_${{ inputs.target_arch }}
+        path: spiced_metal_${{ inputs.target_os }}_${{ inputs.target_arch }}.tar.gz
+
+    ## CLI - package the CLI binary that was built above
+    - name: tar CLI binary
+      if: inputs.target_os != 'windows' && contains(fromJSON(inputs.tags), 'default')
+      shell: bash -e {0}
+      env:
+        TARGET_OS: ${{ inputs.target_os }}
+        TARGET_ARCH: ${{ inputs.target_arch }}
+      run: |
+        mv target/release/spice spice
+        chmod +x spice
+        tar czf "spice_${TARGET_OS}_${TARGET_ARCH}.tar.gz" spice
+
+    ## Windows CLI - build and package (runtime not supported on Windows, CLI only)
+    - name: Build spice CLI (Windows)
+      if: inputs.target_os == 'windows' && contains(fromJSON(inputs.tags), 'default')
+      shell: pwsh
+      run: cargo build --locked --profile $env:RUST_PROFILE -p spice --target-dir target
+
+    - name: tar CLI binary (Windows)
+      if: inputs.target_os == 'windows' && contains(fromJSON(inputs.tags), 'default')
+      shell: pwsh
+      env:
+        TARGET_OS: ${{ inputs.target_os }}
+        TARGET_ARCH: ${{ inputs.target_arch }}
+      run: |
+        mv target/release/spice.exe spice.exe
+        tar czf "spice.exe_$($env:TARGET_OS)_$($env:TARGET_ARCH).tar.gz" spice.exe
+
+    - name: Print CLI version
+      if: inputs.target_os != 'windows' && contains(fromJSON(inputs.tags), 'default')
+      shell: bash -e {0}
+      run: ./spice version
+
+    - name: Print CLI version (Windows)
+      if: inputs.target_os == 'windows' && contains(fromJSON(inputs.tags), 'default')
+      shell: pwsh
+      run: ./spice.exe version
+
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      if: inputs.target_os != 'windows' && contains(fromJSON(inputs.tags), 'default')
+      with:
+        name: spice_${{ inputs.target_os }}_${{ inputs.target_arch }}
+        path: spice_${{ inputs.target_os }}_${{ inputs.target_arch }}.tar.gz
+
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      if: inputs.target_os == 'windows' && contains(fromJSON(inputs.tags), 'default')
+      with:
+        name: spice.exe_${{ inputs.target_os }}_${{ inputs.target_arch }}
+        path: spice.exe_${{ inputs.target_os }}_${{ inputs.target_arch }}.tar.gz
+
+    - name: Upload spice CLI to Minio
+      if: inputs.use_minio == 'true' && inputs.target_os == 'linux' && inputs.target_arch == 'x86_64' && contains(fromJSON(inputs.tags), 'default')
+      uses: $/.github/actions/upload-to-minio
+      with:
+        minio_endpoint: ${{ inputs.minio_endpoint }}
+        minio_access_key: ${{ steps.rustfs.outputs.access-key-id }}
+        minio_secret_key: ${{ steps.rustfs.outputs.secret-access-key }}
+        minio_session_token: ${{ steps.rustfs.outputs.session-token }}
+        source_path: spice_linux_x86_64.tar.gz
+        destination_path: spice-minio/artifacts/${{ env.CI_STORE_PREFIX }}spice/linux-x86_64/${{ github.sha }}/

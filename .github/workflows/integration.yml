@@ -225,6 +225,12 @@ jobs:
         if: needs.check_changes.outputs.relevant_changes == 'true'
         uses: $/.github/actions/install-protoc
 
+      # liteparse-pdfium-sys's build script downloads PDFium from a GitHub release without
+      # a retry; this puts the pinned archive where it looks first.
+      - name: Set up PDFium
+        if: needs.check_changes.outputs.relevant_changes == 'true'
+        uses: $/.github/actions/setup-pdfium
+
       - name: Get RustFS credentials
         id: rustfs
         if: needs.check_changes.outputs.relevant_changes == 'true' && env.HAS_RUSTFS_ACCESS == 'true'
@@ -317,14 +323,14 @@ jobs:
           # cannot reuse what the previous one built. Seven invocations paid that seven times.
           #
           # `--features` must name its owning package once more than one package is selected.
-          PKGS="-p runtime -p aws-sdk-credential-bridge -p runtime-table-partition -p data_components"
+          PKGS=(-p runtime -p aws-sdk-credential-bridge -p runtime-table-partition -p data_components)
           FEAT="$(echo "${FEATURES}" | tr ',' '\n' | sed 's|^|runtime/|' | paste -sd, -)"
 
-          archive all_targets cargo nextest archive ${PKGS} \
+          archive all_targets cargo nextest archive --locked "${PKGS[@]}" \
             --test integration --test retention_oom --test integration_aws_sdk \
             --test integration_snapshot_refresh --test credential_provider \
             --test partition_table_provider \
-            --features ${FEAT} --archive-file integration_tests.tar.zst
+            --features "${FEAT}" --archive-file integration_tests.tar.zst
 
           echo "--- archive size ---"
           ls -l integration_tests.tar.zst

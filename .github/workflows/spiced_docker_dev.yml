@@ -235,6 +235,17 @@ jobs:
           ref: ${{ needs.setup.outputs.revision }}
           persist-credentials: false
 
+      # `inputs.ref` can predate the version helper, so take it from the
+      # commit this workflow runs from.
+      - name: Check out workspace version helper
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: .workflow-helpers
+          sparse-checkout: .github/scripts/set_workspace_version.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
       - name: Add dev postfix to version in Cargo.toml
         env:
           DEV_LABEL: ${{ needs.setup.outputs.dev_label }}
@@ -245,7 +256,9 @@ jobs:
           else
             new_version="${current_version}-$DEV_LABEL"
           fi
-          sed -i "s/^version = \".*\"/version = \"${new_version}\"/" Cargo.toml
+          python3 .workflow-helpers/.github/scripts/set_workspace_version.py "${new_version}"
+          # Keep the helper checkout out of the Docker build context.
+          rm -rf .workflow-helpers
           grep '^version =' Cargo.toml
 
       - name: Install docker
@@ -338,6 +351,17 @@ jobs:
           ref: ${{ needs.setup.outputs.revision }}
           persist-credentials: false
 
+      # `inputs.ref` can predate the version helper, so take it from the
+      # commit this workflow runs from.
+      - name: Check out workspace version helper
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: .workflow-helpers
+          sparse-checkout: .github/scripts/set_workspace_version.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
       - name: Add dev postfix to version in Cargo.toml
         env:
           DEV_LABEL: ${{ needs.setup.outputs.dev_label }}
@@ -348,7 +372,9 @@ jobs:
           else
             new_version="${current_version}-$DEV_LABEL"
           fi
-          sed -i "s/^version = \".*\"/version = \"${new_version}\"/" Cargo.toml
+          python3 .workflow-helpers/.github/scripts/set_workspace_version.py "${new_version}"
+          # Keep the helper checkout out of the Docker build context.
+          rm -rf .workflow-helpers
           grep '^version =' Cargo.toml
 
       - name: Set up Docker Buildx

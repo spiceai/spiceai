@@ -344,7 +344,7 @@ When upgrading, ensure all these tests pass. If adding a new patch to a fork, ad
 | -------------------- | -------------------------------- | ------------------------------- |
 | PostgreSQL connector | `crates/runtime/tests/postgres/` | PostgreSQL table provider works |
 | MySQL connector      | `crates/runtime/tests/mysql/`    | MySQL table provider works      |
-| DuckDB connector     | `crates/runtime/tests/duckdb/`   | DuckDB table provider works     |
+| DuckDB connector     | `test/spicescript/duckdb-connector.yaml` | DuckDB table provider works     |
 
 ### Vortex (`spiceai/vortex`)
 
@@ -368,14 +368,6 @@ When upgrading, ensure all these tests pass. If adding a new patch to a fork, ad
 | Arrow IPC / Flight    | `crates/runtime/tests/flight/` | Arrow Flight protocol       |
 | Parquet read/write    | All accelerator tests          | Parquet file operations     |
 | Core array operations | All tests                      | Fundamental data operations |
-
-### DuckDB-RS (`spiceai/duckdb-rs`)
-
-| Patch/Feature       | Test Location                       | What It Verifies              |
-| ------------------- | ----------------------------------- | ----------------------------- |
-| DuckDB accelerator  | `crates/runtime/tests/duckdb/`      | DuckDB as acceleration engine |
-| Arrow compatibility | `crates/runtime/tests/rehydration/` | Arrow<->DuckDB data transfer  |
-| Connection pooling  | DuckDB accelerator tests            | Concurrent DuckDB access      |
 
 ### Delta Kernel (`spiceai/delta-kernel-rs`)
 

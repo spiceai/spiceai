@@ -135,7 +135,7 @@ class ColdFixtureReadersTest(unittest.TestCase):
         import yaml
 
         steps = yaml.safe_load((WORKFLOWS / "testoperator_run_htap.yml").read_text())["jobs"]["run-htap"]["steps"]
-        script = next(s for s in steps if s.get("name") == "Clean up Cayenne datalake-tier S3 objects")["run"]
+        script = next(s for s in steps if s.get("name") == "Clean up Cayenne datalake-tier and state S3 objects")["run"]
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
             (work / "bin").mkdir()
@@ -146,7 +146,7 @@ class ColdFixtureReadersTest(unittest.TestCase):
             log = work / "log"
             log.write_text("")
             env = {"PATH": f"{work / 'bin'}{os.pathsep}{os.environ['PATH']}", "SPICEPOD": str(work / "spicepod-cold.yaml"),
-                   "GITHUB_RUN_ID": "42", "MC_LOG": str(log), "MC_CHILDREN": str(work / "children"),
+                   "GITHUB_RUN_ID": "42", "GITHUB_RUN_ATTEMPT": "1", "MC_LOG": str(log), "MC_CHILDREN": str(work / "children"),
                    "CI_STORE_PREFIX": store_prefix}
             proc = subprocess.run(["bash", "-e", "-c", script], env=env, capture_output=True, text=True, timeout=30)
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)

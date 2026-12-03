@@ -470,7 +470,7 @@ jobs:
           CARGO_INCREMENTAL: 0
           CARGO_NET_GIT_FETCH_WITH_CLI: true
         run: |
-          cargo build --release -p testoperator
+          cargo build --locked --release -p testoperator
           mkdir -p "$RUNNER_TEMP/spicescript-bin"
           cp "$CARGO_TARGET_DIR/release/testoperator" "$RUNNER_TEMP/spicescript-bin/testoperator"
 
@@ -1783,3 +1783,78 @@ jobs:
           fi
 
           echo "All E2E Test CI jobs succeeded"
+
+  # Preserve the ruleset's required context while the connector cases run in
+  # the shared scenario shards. No separate Rust archive or driver setup job.
+  embedded-connector-gate:
+    environment: secret-free
+    name: ADBC Integration Tests
+    runs-on: spiceai-dev-runners
+    permissions: {}
+    if: ${{ always() && github.event_name != 'pull_request' }}
+    timeout-minutes: 5
+    needs: [e2e-gate, check_changes, test_spicescript]
+    steps:
+      - name: Require the embedded connector scenarios
+        shell: bash
+        env:
+          E2E: ${{ needs.e2e-gate.result }}
+          CHANGES_JOB: ${{ needs.check_changes.result }}
+          RELEVANT: ${{ needs.check_changes.outputs.relevant_changes }}
+          QUEUE_PASSED: ${{ needs.check_changes.outputs.merge_queue_passed }}
+          SHARDS: ${{ needs.test_spicescript.result }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          set -eu
+          gate() {
+            local e2e="$1" changes="$2" relevant="$3" queued="$4" shards="$5" event="$6"
+            [[ "$e2e" == success && "$changes" == success ]] || return 1
+            case "$relevant:$queued:$shards:$event" in
+              true:false:success:merge_group|true:false:success:push|true:false:success:workflow_dispatch|true:true:success:push) return 0 ;;
+              false:false:skipped:merge_group|false:false:skipped:push|false:true:skipped:push) return 0 ;;
+              true:true:skipped:push) return 0 ;;
+              *) return 1 ;;
+            esac
+          }
+
+          # Exercise the actual gate before trusting it. Relevant merge groups
+          # require executed shards; only the existing docs-only and already
+          # tested push exemptions admit skipped shards. Unknown/missing states fail.
+          while IFS='|' read -r expected e2e changes relevant queued shards event; do
+            if gate "$e2e" "$changes" "$relevant" "$queued" "$shards" "$event"; then actual=0; else actual=1; fi
+            if [[ "$actual" != "$expected" ]]; then
+              echo "::error::Connector gate self-test failed for $e2e:$changes:$relevant:$queued:$shards:$event"
+              exit 1
+            fi
+          done <<'CASES'
+          0|success|success|true|false|success|merge_group
+          0|success|success|true|false|success|workflow_dispatch
+          0|success|success|true|false|success|push
+          0|success|success|false|false|skipped|merge_group
+          0|success|success|false|false|skipped|push
+          0|success|success|false|true|skipped|push
+          0|success|success|true|true|skipped|push
+          0|success|success|true|true|success|push
+          1|success|success|true|false|skipped|merge_group
+          1|success|success|true|false|failure|merge_group
+          1|success|success|true|false|cancelled|merge_group
+          1|success|success|true|true|skipped|merge_group
+          1|failure|success|true|false|success|merge_group
+          1|skipped|success|true|false|success|merge_group
+          1|success|failure|true|false|success|merge_group
+          1|success|skipped|true|false|success|merge_group
+          1|success|success||false|success|merge_group
+          1|success|success|true||skipped|merge_group
+          1|success|success|true|false||merge_group
+          1|success|success|true|false|unknown|merge_group
+          1|success|success|false|false|skipped|workflow_dispatch
+          1|success|success|true|false|success|
+          1|success|success|true|false|success|unknown
+          1|success|success|false|false|skipped|unknown
+          CASES
+
+          if ! gate "$E2E" "$CHANGES_JOB" "$RELEVANT" "$QUEUE_PASSED" "$SHARDS" "$EVENT"; then
+            echo "::error::Embedded connector coverage did not run successfully: E2E=$E2E changes=$CHANGES_JOB relevant=$RELEVANT queue_passed=$QUEUE_PASSED shards=$SHARDS event=$EVENT"
+            exit 1
+          fi
+          echo "Embedded connector coverage satisfied the required check"

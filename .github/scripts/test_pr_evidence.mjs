@@ -671,7 +671,9 @@ test('snapshot workflows key each branch, and its evidence, on one workload', ()
   assert.match(cluster, /WORKLOAD="\$\{WORKLOAD\} queries=\$\{CB_SCENARIO_QUERY_FILE\}"/, 'scenario queries are part of the workload');
   assert.equal((cluster.match(/bot_pr_evidence\.sh (?:update "\$\{PR_URL\}"|section) "testoperator cluster bench \$\{WORKLOAD\}"/g) ?? []).length, 2);
   // Runs that share a branch run one at a time, keyed on the same inputs as the branch.
-  assert.match(bench, /^ {4}concurrency:\n {6}group: testoperator-bench-\$\{\{ inputs\.spiced_commit \|\| github\.run_id \}\}-\$\{\{ inputs\.query_set \}\}-sf\$\{\{ inputs\.scale_factor \}\}-\$\{\{ inputs\.spicepod_path \}\}-\$\{\{ inputs\.layout \}\}-\$\{\{ inputs\.scenario_query_file \}\}-\$\{\{ inputs\.query_overrides \}\}\n {6}cancel-in-progress: false$/m);
+  assert.match(bench, /^ {4}concurrency:\n {6}group: testoperator-bench-\$\{\{ inputs\.spiced_commit \|\| github\.run_id \}\}-\$\{\{ inputs\.query_set \}\}-sf\$\{\{ inputs\.scale_factor \}\}-\$\{\{ inputs\.spicepod_path \}\}-\$\{\{ inputs\.layout \}\}-\$\{\{ inputs\.scenario_query_file \}\}-\$\{\{ inputs\.query_overrides \}\}-\$\{\{ contains\(inputs\.spicepod_path, 'postgres'\) && \(inputs\.postgres_version \|\| '16'\) \|\| '' \}\}\n {6}cancel-in-progress: false$/m);
+  assert.match(bench, /^ {10}WL_POSTGRES_VERSION: \$\{\{ contains\(inputs\.spicepod_path, 'postgres'\) && \(inputs\.postgres_version \|\| '16'\) \|\| '' \}\}$/m, 'the PostgreSQL source version is part of the workload');
+  assert.match(bench, /WORKLOAD="\$\{WORKLOAD\} postgres=\$\{WL_POSTGRES_VERSION\}"/);
   assert.match(cluster, /^ {4}concurrency:\n {6}group: testoperator-cluster-bench-\$\{\{ inputs\.custom_image_tag \|\| github\.run_id \}\}-.*scenario_query_file \}\}\n {6}cancel-in-progress: false$/m);
   const schema = read('testoperator_run_schema_aws.yml');
   assert.match(schema, /^\s*BRANCH_NAME="testoperator-snapshot-update\/\$\{SLUG\}-\$\{SNAPSHOT_KEY\}"$/m);
