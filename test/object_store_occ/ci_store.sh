@@ -155,13 +155,13 @@ start_in_container() {
     # that cannot create /data.
     minio)
       image=cgr.dev/chainguard/minio@sha256:7df55d002b698e4494a131b848dd553361bbe58b7e19f62d9623c29af1ba9ccf
-      docker run -d --name "$container" --user 0:0 --publish 127.0.0.1::9000 \
+      interruptible docker run -d --name "$container" --user 0:0 --publish 127.0.0.1::9000 \
         -e MINIO_ROOT_USER="$AWS_ACCESS_KEY_ID" -e MINIO_ROOT_PASSWORD="$AWS_SECRET_ACCESS_KEY" \
         -e MINIO_BROWSER=off "$image" server /data
       ;;
     rustfs)
       image=rustfs/rustfs:1.0.1@sha256:1803faef57627e2d9c2e7d89d655d712ddded5389040054987163043fecb6a3c
-      docker run -d --name "$container" --publish 127.0.0.1::9000 \
+      interruptible docker run -d --name "$container" --publish 127.0.0.1::9000 \
         -e RUSTFS_ACCESS_KEY="$AWS_ACCESS_KEY_ID" -e RUSTFS_SECRET_KEY="$AWS_SECRET_ACCESS_KEY" \
         "$image" /data
       ;;
@@ -216,7 +216,7 @@ install_on_host() {
         echo "Using the MinIO build cached at $built."
       else
         # The toolchain MinIO's go.mod names for that release.
-        bash .github/scripts/cached_fetch.sh "$sha256" "$dir/go.tar.gz" "$url"
+        interruptible bash .github/scripts/cached_fetch.sh "$sha256" "$dir/go.tar.gz" "$url"
         tar -xzf "$dir/go.tar.gz" -C "$dir"
         # The build downloads about 250 modules from proxy.golang.org, and a reset
         # connection fails it. Modules that arrived stay in GOMODCACHE, so a retry
@@ -250,7 +250,7 @@ install_on_host() {
     rustfs)
       read -r version sha256 url < <(pin rustfs)
       : "${sha256:?.github/ci-cache/pins.json pins no rustfs download}"
-      bash .github/scripts/cached_fetch.sh "$sha256" "$dir/rustfs.zip" "$url"
+      interruptible bash .github/scripts/cached_fetch.sh "$sha256" "$dir/rustfs.zip" "$url"
       unzip -q -o "$dir/rustfs.zip" rustfs -d "$dir"
       ;;
   esac
@@ -290,13 +290,16 @@ start_on_host() {
 
 create_bucket() {
   # The server accepts connections before its S3 API answers, so the first
-  # signed request that succeeds is also the readiness check.
+  # signed request that succeeds is also the readiness check. Each request is
+  # bounded and interruptible, and writes its status to a file, so a signal
+  # never waits on a stalled request.
   local code=000
   for _ in $(seq 1 60); do
-    code=$(curl -sS -o "$dir/create-bucket.xml" -w '%{http_code}' -X PUT \
+    interruptible curl -sS --max-time 10 -o "$dir/create-bucket.xml" -w '%{http_code}' -X PUT \
       --aws-sigv4 "aws:amz:$AWS_REGION:s3" --user "$AWS_ACCESS_KEY_ID:$AWS_SECRET_ACCESS_KEY" \
       -H 'x-amz-content-sha256: e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855' \
-      "$endpoint/$WAL_BUCKET") || true
+      "$endpoint/$WAL_BUCKET" > "$dir/create-bucket.code" || true
+    code=$(cat "$dir/create-bucket.code" 2> /dev/null) || code=000
     if [ "$code" = 200 ]; then
       return 0
     fi
