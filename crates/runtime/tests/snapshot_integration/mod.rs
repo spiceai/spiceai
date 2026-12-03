@@ -935,7 +935,7 @@ async fn snapshot_int_test6_concurrent_snapshot_writes_retry() -> Result<()> {
                     let mutex = Arc::new(Mutex::new(()));
                     let lock_guard = mutex.lock_owned().await;
                     manager
-                        .create_snapshot(&schema, lock_guard, None, None, ForceCreate(false))
+                        .create_snapshot(&schema, lock_guard, runtime_acceleration::snapshot::LocalData::synced(None), None, ForceCreate(false))
                         .await
                 }
             }))
@@ -1010,7 +1010,7 @@ async fn snapshot_int_test7_respects_current_snapshot_metadata_selection() -> Re
             let lock_guard = mutex.lock_owned().await;
 
             manager
-                .create_snapshot(&schema, lock_guard, None, None, ForceCreate(false))
+                .create_snapshot(&schema, lock_guard, runtime_acceleration::snapshot::LocalData::synced(None), None, ForceCreate(false))
                 .await
                 .context("Creating modified snapshot after deleting data")?
                 .context("Snapshot should be created")?;
@@ -1122,12 +1122,15 @@ async fn snapshot_int_test9_onchange_policy_skips_when_no_changes() -> Result<()
                 )
             };
             let initial = published().await?;
+            // Newer than every fixture snapshot, so publishing never rolls the dataset back.
+            let first_updated_at = initial.iter().flatten().max().copied().unwrap_or(0) + 1;
+            let changed_updated_at = first_updated_at + 1;
 
             let first = manager
                 .create_snapshot(
                     &schema,
                     Arc::clone(&mutex).lock_owned().await,
-                    Some(12345),
+                    runtime_acceleration::snapshot::LocalData::synced(Some(first_updated_at)),
                     None,
                     ForceCreate(false),
                 )
@@ -1140,7 +1143,7 @@ async fn snapshot_int_test9_onchange_policy_skips_when_no_changes() -> Result<()
             let after_first = published().await?;
             assert_eq!(
                 after_first,
-                [initial.as_slice(), &[Some(12345)]].concat(),
+                [initial.as_slice(), &[Some(first_updated_at)]].concat(),
                 "The first snapshot should be published with its last_updated_at"
             );
 
@@ -1148,7 +1151,7 @@ async fn snapshot_int_test9_onchange_policy_skips_when_no_changes() -> Result<()
                 .create_snapshot(
                     &schema,
                     Arc::clone(&mutex).lock_owned().await,
-                    Some(12345),
+                    runtime_acceleration::snapshot::LocalData::synced(Some(first_updated_at)),
                     None,
                     ForceCreate(false),
                 )
@@ -1168,7 +1171,7 @@ async fn snapshot_int_test9_onchange_policy_skips_when_no_changes() -> Result<()
                 .create_snapshot(
                     &schema,
                     Arc::clone(&mutex).lock_owned().await,
-                    Some(99999),
+                    runtime_acceleration::snapshot::LocalData::synced(Some(changed_updated_at)),
                     None,
                     ForceCreate(false),
                 )
@@ -1180,7 +1183,7 @@ async fn snapshot_int_test9_onchange_policy_skips_when_no_changes() -> Result<()
             );
             assert_eq!(
                 published().await?,
-                [after_first.as_slice(), &[Some(99999)]].concat(),
+                [after_first.as_slice(), &[Some(changed_updated_at)]].concat(),
                 "A snapshot should be published when last_updated_at changes"
             );
 

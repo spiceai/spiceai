@@ -62,6 +62,21 @@ pub trait SnapshotEngine: Send + Sync {
         dataset_name: &str,
     ) -> Result<(), SnapshotEngineError>;
 
+    /// Checks that a downloaded single-file snapshot opens as this engine's database,
+    /// before it replaces the accelerator's file. A file can match its recorded checksum
+    /// and still be one the engine cannot open, for example a file written by an
+    /// incompatible engine version. Once it replaces the accelerator's file, the dataset
+    /// cannot load again after a restart.
+    ///
+    /// **Deliberately has no default**, for the reason given on [`Self::checkpoint_live`].
+    /// The check must not change `downloaded` or create files beside it. Only the
+    /// file-layout restore invokes it.
+    async fn verify_downloaded_file(
+        &self,
+        downloaded: &Path,
+        dataset_name: &str,
+    ) -> Result<(), SnapshotEngineError>;
+
     /// Prepares a snapshot file for upload.
     /// For engines that support compaction (e.g., `DuckDB`), this may compact the file.
     /// For other engines, this returns the source path unchanged.
@@ -251,6 +266,15 @@ impl SnapshotEngine for DefaultSnapshotEngine {
     async fn checkpoint_live(
         &self,
         _live_path: &Path,
+        _dataset_name: &str,
+    ) -> Result<(), SnapshotEngineError> {
+        Ok(())
+    }
+
+    /// Nothing to check: this engine does not know the file's format.
+    async fn verify_downloaded_file(
+        &self,
+        _downloaded: &Path,
         _dataset_name: &str,
     ) -> Result<(), SnapshotEngineError> {
         Ok(())
