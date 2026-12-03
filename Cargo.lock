@@ -11869,8 +11869,8 @@ dependencies = [
 
 [[package]]
 name = "llama-cpp-src"
-version = "1.0.12600"
-source = "git+https://github.com/spiceai/llama.cpp?rev=726960fcf6f690d1379e089534a65dfe4c82087c#726960fcf6f690d1379e089534a65dfe4c82087c"
+version = "1.1.0"
+source = "git+https://github.com/spiceai/llama.cpp?rev=75f065a6a4942bef1b1bf5bdef459102c98204e1#75f065a6a4942bef1b1bf5bdef459102c98204e1"
 
 [[package]]
 name = "llguidance"

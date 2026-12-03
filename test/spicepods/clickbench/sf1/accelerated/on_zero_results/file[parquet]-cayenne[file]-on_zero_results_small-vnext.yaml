@@ -1,0 +1,20 @@
+version: v1
+kind: Spicepod
+name: file[parquet]-cayenne[file]-on_zero_results_small-vnext
+
+# file[parquet]-cayenne[file]-on_zero_results_small.yaml with `runtime.params.cayenne_vnext: enabled`: every
+# Cayenne dataset uses the object-native metastore, with its state and data files
+# under the default `.spice/data`.
+runtime:
+  params:
+    cayenne_vnext: enabled
+
+datasets:
+  - from: file:data/hits_0.parquet
+    name: hits
+    acceleration:
+      enabled: true
+      engine: cayenne
+      mode: file
+      refresh_sql: "SELECT * FROM hits LIMIT 0"
+      on_zero_results: use_source

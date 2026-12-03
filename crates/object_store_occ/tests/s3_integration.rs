@@ -33,6 +33,7 @@ limitations under the License.
 #![allow(clippy::expect_used)]
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use object_store::ObjectStore;
 use object_store::ObjectStoreExt;
@@ -737,56 +738,136 @@ async fn test_conditional_put_conflicts_on_the_wire() {
     assert_eq!(&body[..], b"v2", "the losing writes must not have landed");
 }
 
-/// Concurrent writers incrementing one counter through `retry_on_conflict` lose no increment.
+/// The counter [`concurrent_increments`] writes.
+/// `applied[w]` counts writer `w`'s increments that have landed, so a writer
+/// whose response was lost can tell from its next read whether its write applied.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct Counter {
+    value: u64,
+    applied: Vec<u64>,
+}
+
+/// Concurrent writers incrementing one counter through `retry_on_conflict` lose
+/// no increment and apply none twice against a real S3-compatible store.
+/// `fault::concurrent_increments_resolve_lost_and_retried_writes` drives the same
+/// writers through injected lost responses and retried conflicts.
 #[tokio::test]
 async fn test_retry_on_conflict_loses_no_concurrent_increment() {
     let Some(store) = create_store() else {
         return;
     };
     let path = object_store::path::Path::from(format!("{}counter/doc.json", get_test_prefix()));
-    let writers = 8;
-    let increments_per_writer = 5;
+    let outcomes = concurrent_increments(store, &path, INCREMENT_WRITERS).await;
+    eprintln!("{outcomes:?}");
+}
+
+/// Concurrent writers the real-store test runs.
+pub(crate) const INCREMENT_WRITERS: usize = 8;
+/// Increments each writer makes.
+pub(crate) const INCREMENTS_PER_WRITER: u64 = 5;
+/// Writes per increment whose outcome may be unknown before an increment gives
+/// up and reports the store's error.
+pub(crate) const UNCERTAIN_BUDGET: usize = 3;
+
+/// What [`concurrent_increments`] saw on its way to the exact counter.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct IncrementOutcomes {
+    /// Writes that failed with an unknown outcome ([`ConditionalWriteError::Store`]).
+    pub(crate) uncertain: usize,
+    /// Increments found already applied after their write had an unknown outcome.
+    pub(crate) own_after_unknown: usize,
+    /// Increments found already applied after their write was reported as a conflict.
+    pub(crate) own_after_conflict: usize,
+}
+
+/// Runs `writers` concurrent writers, each making [`INCREMENTS_PER_WRITER`]
+/// increments of the counter at `path` through `retry_on_conflict`, then
+/// asserts that every increment landed exactly once.
+///
+/// A conditional write whose connection drops after the request went out may or
+/// may not have landed, and the object store client does not retry it. One the
+/// store applied but answered with a 5xx is retried, and the retry reports a
+/// conflict. Re-reading the object resolves either only because the counter
+/// records each writer's applied increments: each attempt reads it first and
+/// stops when its own increment is already there, the way a `CommitReceipt`
+/// resolves an uncertain WAL commit. Only then does it write again.
+pub(crate) async fn concurrent_increments(
+    store: Arc<dyn ObjectStore>,
+    path: &object_store::path::Path,
+    writers: usize,
+) -> IncrementOutcomes {
+    let increments_per_writer = INCREMENTS_PER_WRITER;
+    let uncertain_budget = UNCERTAIN_BUDGET;
     let policy = ConflictRetry {
         max_attempts: 64,
         ..ConflictRetry::default()
     };
+    let uncertain_total = Arc::new(AtomicUsize::new(0));
+    let own_after_unknown = Arc::new(AtomicUsize::new(0));
+    let own_after_conflict = Arc::new(AtomicUsize::new(0));
 
     let mut tasks = Vec::new();
-    for _ in 0..writers {
+    for writer in 0..writers {
         let store = Arc::clone(&store);
         let path = path.clone();
         let policy = policy.clone();
+        let uncertain_total = Arc::clone(&uncertain_total);
+        let own_after_unknown = Arc::clone(&own_after_unknown);
+        let own_after_conflict = Arc::clone(&own_after_conflict);
         tasks.push(tokio::spawn(async move {
-            for _ in 0..increments_per_writer {
+            for increment in 1..=increments_per_writer {
+                let uncertain = AtomicUsize::new(0);
+                // How this increment's previous write ended: 0 none, 1 conflict,
+                // 2 unknown outcome.
+                let previous = AtomicUsize::new(0);
                 retry_on_conflict(&policy, || async {
-                    let (value, expected) = match store.get(&path).await {
+                    let (mut counter, expected) = match store.get(&path).await {
                         Ok(result) => {
                             let version = UpdateVersion {
                                 e_tag: result.meta.e_tag.clone(),
                                 version: result.meta.version.clone(),
                             };
                             let bytes = result.bytes().await.map_err(|e| e.to_string())?;
-                            let value: u64 = std::str::from_utf8(&bytes)
-                                .map_err(|e| e.to_string())?
-                                .parse()
-                                .map_err(|e: std::num::ParseIntError| e.to_string())?;
+                            let counter: Counter =
+                                serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
                             let expected = Expected::at_version(version)
                                 .ok_or_else(|| "no ETag".to_string())?;
-                            (value, expected)
+                            (counter, expected)
                         }
-                        Err(object_store::Error::NotFound { .. }) => (0, Expected::Absent),
+                        Err(object_store::Error::NotFound { .. }) => {
+                            (Counter::default(), Expected::Absent)
+                        }
                         Err(e) => return Err(e.to_string()),
                     };
-                    match conditional_put(
-                        store.as_ref(),
-                        &path,
-                        (value + 1).to_string().into(),
-                        &expected,
-                    )
-                    .await
+                    counter.applied.resize(writers, 0);
+                    if counter.applied[writer] >= increment {
+                        // An earlier attempt landed although it looked lost.
+                        match previous.load(Ordering::Relaxed) {
+                            1 => own_after_conflict.fetch_add(1, Ordering::Relaxed),
+                            _ => own_after_unknown.fetch_add(1, Ordering::Relaxed),
+                        };
+                        return Ok(Attempt::Done(()));
+                    }
+                    counter.value += 1;
+                    counter.applied[writer] = increment;
+                    let payload = serde_json::to_vec(&counter).map_err(|e| e.to_string())?;
+                    match conditional_put(store.as_ref(), &path, payload.into(), &expected).await
                     {
                         Ok(_) => Ok(Attempt::Done(())),
-                        Err(err) if err.is_conflict() => Ok(Attempt::Conflict),
+                        Err(err) if err.is_conflict() => {
+                            previous.store(1, Ordering::Relaxed);
+                            Ok(Attempt::Conflict)
+                        }
+                        // Whether a write that failed this way landed is unknown;
+                        // the next attempt's read settles it.
+                        Err(err @ ConditionalWriteError::Store { .. })
+                            if uncertain.fetch_add(1, Ordering::Relaxed) < uncertain_budget =>
+                        {
+                            uncertain_total.fetch_add(1, Ordering::Relaxed);
+                            previous.store(2, Ordering::Relaxed);
+                            eprintln!("writer {writer} increment {increment}: outcome unknown, re-reading: {err}");
+                            Ok(Attempt::Conflict)
+                        }
                         Err(err) => Err(err.to_string()),
                     }
                 })
@@ -800,19 +881,26 @@ async fn test_retry_on_conflict_loses_no_concurrent_increment() {
     }
 
     let body = store
-        .get(&path)
+        .get(path)
         .await
         .expect("get")
         .bytes()
         .await
         .expect("body");
-    let total: u64 = std::str::from_utf8(&body)
-        .expect("utf8")
-        .parse()
-        .expect("number");
+    let counter: Counter = serde_json::from_slice(&body).expect("counter");
     assert_eq!(
-        total,
-        u64::try_from(writers * increments_per_writer).expect("fits"),
-        "every increment must survive concurrent writers"
+        counter.applied,
+        vec![increments_per_writer; writers],
+        "every writer's increments must all land"
     );
+    assert_eq!(
+        counter.value,
+        increments_per_writer * u64::try_from(writers).expect("fits"),
+        "every increment must survive concurrent writers, and none may apply twice"
+    );
+    IncrementOutcomes {
+        uncertain: uncertain_total.load(Ordering::Relaxed),
+        own_after_unknown: own_after_unknown.load(Ordering::Relaxed),
+        own_after_conflict: own_after_conflict.load(Ordering::Relaxed),
+    }
 }
