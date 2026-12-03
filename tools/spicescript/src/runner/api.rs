@@ -304,47 +304,40 @@ fn adopt_spicepod(
 ) -> Result<()> {
     let on_disk = std::fs::read_to_string(path)?;
     let unchanged = on_disk == before;
-    // A command that assigned a host list the file already held (such as the
-    // entry `start` injected) leaves the bytes as they were, but the list is
-    // the command's now and no longer the runner's to drop.
-    if unchanged && !assigned.any() {
-        return Ok(());
-    }
     // A cluster's executors were started from the spicepod as it was, in
     // directories of their own: they would get the edit without the files it
     // references (`datasets/<name>/dataset.yaml`) and without the cluster's
     // partitioning of new accelerations.
     ensure!(
         unchanged || tier == Tier::Sidecar || instance.executors.is_empty(),
-        "`spice` changed the spicepod of a cluster instance, which its executors cannot \
-         follow; set `defaults.single-node` with the reason so --cluster skips the script"
+        "`spice` changed the spicepod of a cluster instance, which its executors cannot          follow; set `defaults.single-node` with the reason so --cluster skips the script"
     );
     match tier {
         Tier::Upstream => {
-            let mut spicepod: Value = yaml::from_str(&on_disk)
-                .with_context(|| format!("the spicepod `spice` wrote is not YAML: {on_disk}"))?;
             // `spice` rewrote the spicepod `spiced` was served, which may let in
             // the host-network containers' name; the instance's own does not,
             // so that a later patch can serve it without that name again. Only
             // an entry the file really carries is forgotten: a list the script
             // or the command set itself (`--set`, `--file`, or `--stdin`) stays
-            // as written, and is no longer tracked as injected.
-            let forgot = container_host::forget_written(
+            // as written, and is no longer tracked as injected. An unchanged
+            // file with no assignment is left as it was, including a command
+            // that assigned a list the file already held (such as the entry
+            // `start` injected): the list is the command's now and no longer
+            // the runner's to drop.
+            let Some(adopted) = container_host::adopt_rewrite(
                 instance.served_container_host(),
                 instance.served_entry,
-                &mut spicepod,
+                &on_disk,
+                before,
                 assigned,
-            );
-            // The file keeps the entry the command left in it until the next
-            // served write, so a later rewrite forgets it again.
-            instance.served_entry = instance.served_entry.filter(|_| forgot);
-            instance.spicepod_yaml = if forgot {
-                yaml::to_string(&spicepod)?
-            } else {
-                on_disk
+            )?
+            else {
+                return Ok(());
             };
-            instance.spicepod = spicepod;
-            if forgot && assigned.any() {
+            instance.served_entry = adopted.served_entry;
+            instance.spicepod_yaml = adopted.spicepod_yaml;
+            instance.spicepod = adopted.spicepod;
+            if adopted.forgot && assigned.any() {
                 // The command assigned the other host list, so the file holds
                 // both, which `spiced` refuses: serve it again with the entry
                 // in the list the command left.
@@ -353,6 +346,9 @@ fn adopt_spicepod(
             }
         }
         Tier::Sidecar => {
+            if unchanged && !assigned.any() {
+                return Ok(());
+            }
             instance
                 .sidecar
                 .as_mut()

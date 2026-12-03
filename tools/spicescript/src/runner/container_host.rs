@@ -38,7 +38,7 @@ limitations under the License.
 
 use std::{borrow::Cow, path::Path};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde_json::{Map, Value, json};
 
 use super::arg_value;
@@ -273,18 +273,93 @@ pub(super) fn forget_written(
     }
 }
 
+/// The instance spicepod and served-entry tracking after a `spice` command may
+/// have rewritten the served file. `None` when the file is unchanged and the
+/// command assigned no host list, so the caller leaves the instance as it was.
+pub(super) struct Adopted {
+    pub forgot: bool,
+    pub served_entry: Option<Joined>,
+    pub spicepod_yaml: String,
+    pub spicepod: Value,
+}
+
+/// Adopts a `spice` rewrite of the served spicepod as the instance's own:
+/// drops an injected entry the command did not assign, and forgets the
+/// tracking when the command assigned that list (including when the file
+/// bytes did not change).
+pub(super) fn adopt_rewrite(
+    host: Option<&ContainerHost>,
+    served_entry: Option<Joined>,
+    on_disk: &str,
+    before: &str,
+    assigned: Assigned,
+) -> Result<Option<Adopted>> {
+    if on_disk == before && !assigned.any() {
+        return Ok(None);
+    }
+    let mut spicepod: Value = yaml::from_str(on_disk)
+        .with_context(|| format!("the spicepod `spice` wrote is not YAML: {on_disk}"))?;
+    let forgot = forget_written(host, served_entry, &mut spicepod, assigned);
+    let spicepod_yaml = if forgot {
+        yaml::to_string(&spicepod)?
+    } else {
+        on_disk.to_string()
+    };
+    Ok(Some(Adopted {
+        forgot,
+        served_entry: served_entry.filter(|_| forgot),
+        spicepod_yaml,
+        spicepod,
+    }))
+}
+
 /// The host lists a `spice runtime configure` command assigned itself in the
 /// instance's `spicepod.yaml` in `cwd`, through `--set`, `--file`, or
 /// `--stdin`, rather than leaving an injected entry it inherited from the
 /// served file. Paths are relative to the `runtime` section. Any other
 /// command, or one whose `--manifest` names another file, assigns nothing
 /// here. A flag without a value is skipped, for the CLI to reject.
+/// Global `spice` options that take a value. Their values are not subcommand
+/// words, so `runtime configure` after `--tls-root-certificate-file ca.pem`
+/// is still recognized.
+const GLOBAL_VALUE_OPTIONS: &[&str] = &[
+    "--api-key",
+    "--cloud-region",
+    "--http-endpoint",
+    "--tls-root-certificate-file",
+];
+
+/// Whether `args` is a `spice runtime configure` command, after skipping flags
+/// and the values of global options that take one.
+fn is_runtime_configure(args: &[String]) -> bool {
+    let mut words = Vec::new();
+    let mut args = args.iter().map(String::as_str);
+    while let Some(arg) = args.next() {
+        if GLOBAL_VALUE_OPTIONS.iter().copied().any(|name| {
+            arg == name
+                || arg
+                    .strip_prefix(name)
+                    .is_some_and(|rest| rest.starts_with('='))
+        }) {
+            if !arg.contains('=') {
+                args.next();
+            }
+            continue;
+        }
+        if arg.starts_with('-') {
+            continue;
+        }
+        words.push(arg);
+        if words.len() == 2 {
+            break;
+        }
+    }
+    words == ["runtime", "configure"]
+}
+
 pub(super) fn assigned_host_list(args: &[String], stdin: Option<&str>, cwd: &Path) -> Assigned {
     let mut assigned = Assigned::default();
-    let mut command = args.iter().filter(|arg| !arg.starts_with('-'));
-    if command.next().map(String::as_str) != Some("runtime")
-        || command.next().map(String::as_str) != Some("configure")
-    {
+    if !is_runtime_configure(args) {
         return assigned;
     }
     if !edits_instance_manifest(args, cwd) {
@@ -679,22 +754,35 @@ mod tests {
             &mut on_disk,
             &json!({ "runtime": { "auth": { "api-key": { "keys": ["k"] } } } }),
         );
-        let mut adopted = on_disk.clone();
-        let still = forget_written(Some(&host()), joined, &mut adopted, Assigned::default());
-        assert!(still);
-        assert_eq!(adopted["runtime"].get("allowed_hosts"), None);
-        let tracked = joined.filter(|_| still);
+        let first_yaml = yaml::to_string(&on_disk).expect("YAML");
+        let first = adopt_rewrite(
+            Some(&host()),
+            joined,
+            &first_yaml,
+            &served_yaml,
+            Assigned::default(),
+        )
+        .expect("YAML")
+        .expect("adopted");
+        assert!(first.forgot);
+        assert_eq!(first.served_entry, joined);
+        assert_eq!(first.spicepod["runtime"].get("allowed_hosts"), None);
 
         // An unrelated edit rewrites the file, which still holds the entry.
         crate::template::merge_patch(&mut on_disk, &json!({ "runtime": { "results_cache": {} } }));
-        let mut adopted = on_disk.clone();
-        assert!(forget_written(
+        let second_yaml = yaml::to_string(&on_disk).expect("YAML");
+        let second = adopt_rewrite(
             Some(&host()),
-            tracked,
-            &mut adopted,
-            Assigned::default()
-        ));
-        assert_eq!(adopted["runtime"].get("allowed_hosts"), None);
+            first.served_entry,
+            &second_yaml,
+            &first_yaml,
+            Assigned::default(),
+        )
+        .expect("YAML")
+        .expect("adopted");
+        assert!(second.forgot);
+        assert_eq!(second.served_entry, joined);
+        assert_eq!(second.spicepod["runtime"].get("allowed_hosts"), None);
     }
 
     /// Served with a started list, then `spice runtime configure` sets the
@@ -713,31 +801,38 @@ mod tests {
             &mut on_disk,
             &json!({ "runtime": { "auth": { "api-key": { "keys": ["k"] } } } }),
         );
-        let mut adopted = on_disk.clone();
-        assert!(!forget_written(
+        let first_yaml = yaml::to_string(&on_disk).expect("YAML");
+        let first = adopt_rewrite(
             Some(&host()),
             joined,
-            &mut adopted,
+            &first_yaml,
+            &served_yaml,
             Assigned {
                 root: true,
-                mcp: false
-            }
-        ));
-        assert_eq!(adopted["runtime"]["allowed_hosts"], json!([ENTRY]));
-        // The command assigned the list, so it is no longer tracked as injected.
-        let tracked = joined.filter(|_| false);
-        assert_eq!(tracked, None);
+                mcp: false,
+            },
+        )
+        .expect("YAML")
+        .expect("adopted");
+        assert!(!first.forgot);
+        assert_eq!(first.served_entry, None);
+        assert_eq!(first.spicepod["runtime"]["allowed_hosts"], json!([ENTRY]));
 
         // An unrelated edit must not drop the explicit list.
         crate::template::merge_patch(&mut on_disk, &json!({ "runtime": { "results_cache": {} } }));
-        let mut adopted = on_disk.clone();
-        assert!(!forget_written(
+        let second_yaml = yaml::to_string(&on_disk).expect("YAML");
+        let second = adopt_rewrite(
             Some(&host()),
-            tracked,
-            &mut adopted,
-            Assigned::default()
-        ));
-        assert_eq!(adopted["runtime"]["allowed_hosts"], json!([ENTRY]));
+            first.served_entry,
+            &second_yaml,
+            &first_yaml,
+            Assigned::default(),
+        )
+        .expect("YAML")
+        .expect("adopted");
+        assert!(!second.forgot);
+        assert_eq!(second.served_entry, None);
+        assert_eq!(second.spicepod["runtime"]["allowed_hosts"], json!([ENTRY]));
     }
 
     const ROOT: Assigned = Assigned {
@@ -846,26 +941,48 @@ mod tests {
             None,
             &std::env::temp_dir(),
         );
-        // `adopt_spicepod` adopts an unchanged file when a list was assigned.
+        // `adopt_rewrite` adopts an unchanged file when a list was assigned.
         assert!(assigned.any());
-        let mut adopted: Value = yaml::from_str(&served_yaml).expect("YAML");
-        let forgot = forget_written(Some(&host()), joined, &mut adopted, assigned);
-        assert!(!forgot);
-        let tracked = joined.filter(|_| forgot);
-        assert_eq!(tracked, None);
-        assert_eq!(adopted["runtime"]["allowed_hosts"], json!([ENTRY]));
+        let adopted = adopt_rewrite(Some(&host()), joined, &served_yaml, &served_yaml, assigned)
+            .expect("YAML")
+            .expect("adopted");
+        assert!(!adopted.forgot);
+        assert_eq!(adopted.served_entry, None);
+        assert_eq!(adopted.spicepod["runtime"]["allowed_hosts"], json!([ENTRY]));
 
         // A later patch enables API keys; the explicit list is still served.
+        let mut spicepod = adopted.spicepod;
         crate::template::merge_patch(
-            &mut adopted,
+            &mut spicepod,
             &json!({ "runtime": { "auth": { "api-key": { "keys": ["k"] } } } }),
         );
-        let adopted_yaml = yaml::to_string(&adopted).expect("YAML");
+        let adopted_yaml = yaml::to_string(&spicepod).expect("YAML");
         let (served, joined) =
-            served_with_entry(&adopted, &adopted_yaml, Some(&host()), &[]).expect("served");
+            served_with_entry(&spicepod, &adopted_yaml, Some(&host()), &[]).expect("served");
         assert_eq!(joined, None);
         let served: Value = yaml::from_str(&served).expect("YAML");
         assert_eq!(served["runtime"]["allowed_hosts"], json!([ENTRY]));
+    }
+
+    /// An unchanged file with no host-list assignment is left as it was:
+    /// tracking is not cleared, and an injected entry is not dropped.
+    #[test]
+    fn an_unchanged_file_with_no_assignment_is_left_as_it_was() {
+        let spicepod = json!({ "version": "v1" });
+        let (served_yaml, joined) =
+            served_with_entry(&spicepod, "as written", Some(&host()), &[]).expect("served");
+        assert_eq!(joined, Some(Joined::Started));
+        assert!(
+            adopt_rewrite(
+                Some(&host()),
+                joined,
+                &served_yaml,
+                &served_yaml,
+                Assigned::default(),
+            )
+            .expect("YAML")
+            .is_none()
+        );
     }
 
     /// Only `allowed_hosts` and `mcp.allowed_hosts` of the instance's own
@@ -949,6 +1066,51 @@ mod tests {
             ),
             (
                 vec!["-v", "runtime", "configure", "--set", "allowed_hosts=[x]"],
+                ROOT,
+            ),
+            (
+                vec![
+                    "--tls-root-certificate-file",
+                    "ca.pem",
+                    "runtime",
+                    "configure",
+                    "--set",
+                    "allowed_hosts=[x]",
+                ],
+                ROOT,
+            ),
+            (
+                vec![
+                    "runtime",
+                    "--tls-root-certificate-file",
+                    "ca.pem",
+                    "configure",
+                    "--set",
+                    "allowed_hosts=[x]",
+                ],
+                ROOT,
+            ),
+            (
+                vec![
+                    "--tls-root-certificate-file=ca.pem",
+                    "runtime",
+                    "configure",
+                    "--set",
+                    "allowed_hosts=[x]",
+                ],
+                ROOT,
+            ),
+            (
+                vec![
+                    "--http-endpoint",
+                    "http://127.0.0.1:8090",
+                    "--api-key",
+                    "k",
+                    "runtime",
+                    "configure",
+                    "--set",
+                    "allowed_hosts=[x]",
+                ],
                 ROOT,
             ),
         ] {
