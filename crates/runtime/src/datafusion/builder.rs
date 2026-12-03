@@ -34,8 +34,9 @@ use crate::{
 use crate::{dataaccelerator::AcceleratorEngineRegistry, datafusion::SPICE_SCP_SCHEMA};
 use cache::Caching;
 use cayenne::optimizer_rules::{
-    CayenneAntiJoinSortMergeRewriter, CayenneDynamicFilterSharing, CayenneJoinRewriter,
-    CayenneMaintainedAggregateRewriter, CayenneOptimizerConfig, CayenneStatsAggregateRewriter,
+    CayenneAntiJoinSortMergeRewriter, CayenneDynamicFilterSharing,
+    CayenneFileAggregateCacheRewriter, CayenneJoinRewriter, CayenneMaintainedAggregateRewriter,
+    CayenneOptimizerConfig, CayenneStatsAggregateRewriter,
 };
 use cayenne::{
     CayenneCteMaterialization, CayenneCteMaterializationPlanner, CayenneTableProvider,
@@ -1096,6 +1097,10 @@ impl DataFusionBuilder {
         if self.cayenne_optimizer_rules.stats_aggregate() {
             state =
                 state.with_physical_optimizer_rule(Arc::new(CayenneStatsAggregateRewriter::new()));
+            // A partial aggregate the statistics could not answer may still take
+            // the states of files it aggregated before from the per-file cache.
+            state = state
+                .with_physical_optimizer_rule(Arc::new(CayenneFileAggregateCacheRewriter::new()));
         }
         if self.cayenne_optimizer_rules.anti_join_sort_merge() {
             state = state
@@ -4467,6 +4472,7 @@ mod tests {
                 "CayenneDynamicFilterSharing",
                 "CayenneMaintainedAggregateRewriter",
                 "CayenneStatsAggregateRewriter",
+                "CayenneFileAggregateCacheRewriter",
                 "CayenneAntiJoinSortMergeRewriter",
             ],
             "Default Cayenne physical optimizer selection should preserve prior safe defaults (now including the metadata-only stats aggregate fold) without re-enabling the exact join filter"
@@ -4690,7 +4696,10 @@ mod tests {
             (
                 stats_aggregate,
                 vec![],
-                vec!["CayenneStatsAggregateRewriter"],
+                vec![
+                    "CayenneStatsAggregateRewriter",
+                    "CayenneFileAggregateCacheRewriter",
+                ],
             ),
             (
                 anti_join_sort_merge,

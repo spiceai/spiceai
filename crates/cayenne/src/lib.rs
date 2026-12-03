@@ -129,6 +129,13 @@ pub mod predicate_cache {
     pub use crate::provider::predicate_cache::PredicateCacheCounters;
 }
 
+/// Per-file aggregate cache accounting, so a check can prove a query answered
+/// data files from the cache. Not a stable API.
+#[doc(hidden)]
+pub mod file_aggregate_cache {
+    pub use crate::provider::file_aggregate_cache::FileAggregateCacheCounters;
+}
+
 /// Per-file scan statistics accounting, so a check can prove concurrent cold
 /// scans shared their footer reads and metastore writes. Not a stable API.
 #[doc(hidden)]

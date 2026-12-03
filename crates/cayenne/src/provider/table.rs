@@ -8578,6 +8578,7 @@ impl CayenneTableProvider {
         // no valid scan can insert another segment after this exact-key sweep.
         let paths = std::mem::take(&mut *retired_cache_paths.lock());
         context.predicate_cache().retire(&paths);
+        context.file_aggregate_cache().retire(&paths);
         context
             .file_format()
             .invalidate_cached_paths(context.runtime_env(), &task_table, paths)
@@ -9402,6 +9403,7 @@ impl CayenneTableProvider {
         let runtime_env = Arc::clone(self.context.runtime_env());
         let file_format = Arc::clone(self.context.file_format());
         let predicate_cache = Arc::clone(self.context.predicate_cache());
+        let file_aggregate_cache = Arc::clone(self.context.file_aggregate_cache());
         let ledger = Arc::clone(&self.retired_snapshot_dirs);
         let last_listed = Arc::clone(&self.snapshot_last_listed);
         let catalog = Arc::clone(&self.catalog);
@@ -9471,6 +9473,7 @@ impl CayenneTableProvider {
                 // the same scan-ref gate above excludes a later cache reinsert.
                 let paths = std::mem::take(&mut *retired_cache_paths.lock());
                 predicate_cache.retire(&paths);
+                file_aggregate_cache.retire(&paths);
                 file_format
                     .invalidate_cached_paths(&runtime_env, &table_id, paths)
                     .await;
@@ -9885,6 +9888,7 @@ impl CayenneTableProvider {
     pub(crate) async fn invalidate_retired_paths(&self, paths: HashSet<ObjectStorePath>) {
         self.file_dictionary_columns.forget(&paths);
         self.context.predicate_cache().retire(&paths);
+        self.context.file_aggregate_cache().retire(&paths);
         self.context
             .file_format()
             .invalidate_cached_paths(
@@ -33857,6 +33861,7 @@ impl CayenneTableProvider {
         scan_guard: Arc<SnapshotScanRef>,
         maintained_aggregate_epoch: Option<u64>,
         lookup_index: Option<super::lookup_index::LookupIndexExplain>,
+        file_aggregate_cache: Option<Arc<super::file_aggregate_cache::FileAggregateCache>>,
     ) -> Arc<dyn ExecutionPlan> {
         let overlay = self.optimizer_stats_overlay_for_schema(&plan.schema());
         let table_name = self.table_metadata.table_name.as_str();
@@ -33870,14 +33875,16 @@ impl CayenneTableProvider {
                 )
                 .with_optimizer_column_overlay(overlay)
                 .with_table_name(table_name)
-                .with_lookup_index(lookup_index),
+                .with_lookup_index(lookup_index)
+                .with_file_aggregate_cache(file_aggregate_cache),
             )
         } else {
             Arc::new(
                 CayenneAccelerationExec::with_guard(plan, scan_guard)
                     .with_optimizer_column_overlay(overlay)
                     .with_table_name(table_name)
-                    .with_lookup_index(lookup_index),
+                    .with_lookup_index(lookup_index)
+                    .with_file_aggregate_cache(file_aggregate_cache),
             )
         }
     }
@@ -46924,6 +46931,33 @@ impl CayenneTableProvider {
         self.context.predicate_cache().drop_entries();
     }
 
+    /// Per-file aggregate cache accounting for this table: aggregate runs that
+    /// used the cache, files answered from it, files computed to fill it, and
+    /// entries resident. Exposed so tests can require that a query answered
+    /// files from the cache rather than reading them.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn file_aggregate_cache_counters(
+        &self,
+    ) -> crate::file_aggregate_cache::FileAggregateCacheCounters {
+        self.context.file_aggregate_cache().counters()
+    }
+
+    /// This table's per-file aggregate cache entries as `(file name, file
+    /// size)`, sorted. For tests.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn file_aggregate_cache_entries(&self) -> Vec<(String, u64)> {
+        self.context.file_aggregate_cache().entries()
+    }
+
+    /// Drops this table's per-file aggregate cache entries, keeping what it
+    /// has admitted, so the next run fills them again. For tests.
+    #[doc(hidden)]
+    pub fn drop_file_aggregate_cache_entries(&self) {
+        self.context.file_aggregate_cache().drop_entries();
+    }
+
     /// How many JSON key column reads this table's file scans have answered from
     /// the values a data file stores, rather than by computing them from the
     /// file's JSON column. Exposed so tests can require that a scan read the
@@ -48833,6 +48867,18 @@ impl CayenneTableProvider {
             })
             .transpose()?;
 
+        // A partial aggregate may answer this scan's files from the per-file
+        // aggregate cache only when the rows the main file branch reads are
+        // exactly what each file and its position deletes (its access plan,
+        // part of the cache key) hold: no key deletion filters or rewrites them,
+        // no protected snapshot or cold file sits beside them, and no limit cuts
+        // the read short.
+        let file_aggregate_cache = (!need_pk_deletion
+            && protected_snapshot_plans.is_empty()
+            && cold_plan.is_none()
+            && limit.is_none())
+        .then(|| Arc::clone(self.context.file_aggregate_cache()));
+
         // Build a MemoryExec plan for the inlined data captured under the
         // read guard above (consistent with the deletion view used for the
         // file-backed deletion filter).
@@ -49041,6 +49087,7 @@ impl CayenneTableProvider {
                 scan_guard,
                 maintained_aggregate_epoch,
                 lookup_index_explain,
+                file_aggregate_cache,
             ));
         }
 
@@ -49049,6 +49096,7 @@ impl CayenneTableProvider {
             scan_guard,
             maintained_aggregate_epoch,
             lookup_index_explain,
+            file_aggregate_cache,
         ))
     }
 }

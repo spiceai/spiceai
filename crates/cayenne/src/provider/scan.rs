@@ -148,6 +148,11 @@ pub struct CayenneAccelerationExec {
     /// The point-lookup index decision made while planning this scan. This is
     /// stable plan metadata for `EXPLAIN`; execution does not consult it.
     lookup_index: Option<LookupIndexExplain>,
+    /// The table's per-file aggregate cache, set only on a scan whose file rows
+    /// no key deletion, protected snapshot or cold tier can change, so a partial
+    /// aggregate above it may answer whole files from the cache (see
+    /// [`super::file_aggregate_cache`]). `None` everywhere else.
+    file_aggregate_cache: Option<Arc<super::file_aggregate_cache::FileAggregateCache>>,
 }
 
 impl CayenneAccelerationExec {
@@ -164,6 +169,7 @@ impl CayenneAccelerationExec {
             optimizer_column_overlay: None,
             table_name: None,
             lookup_index: None,
+            file_aggregate_cache: None,
         }
     }
 
@@ -181,6 +187,7 @@ impl CayenneAccelerationExec {
             optimizer_column_overlay: None,
             table_name: None,
             lookup_index: None,
+            file_aggregate_cache: None,
         }
     }
 
@@ -202,6 +209,7 @@ impl CayenneAccelerationExec {
             optimizer_column_overlay: None,
             table_name: None,
             lookup_index: None,
+            file_aggregate_cache: None,
         }
     }
 
@@ -226,6 +234,7 @@ impl CayenneAccelerationExec {
             optimizer_column_overlay: None,
             table_name: None,
             lookup_index: None,
+            file_aggregate_cache: None,
         }
     }
 
@@ -258,6 +267,25 @@ impl CayenneAccelerationExec {
     pub(crate) fn with_lookup_index(mut self, lookup_index: Option<LookupIndexExplain>) -> Self {
         self.lookup_index = lookup_index;
         self
+    }
+
+    /// Lets a partial aggregate above this scan answer whole files from
+    /// `cache`. Only for a scan whose file rows are exactly what its files and
+    /// their position deletes hold.
+    #[must_use]
+    pub(crate) fn with_file_aggregate_cache(
+        mut self,
+        cache: Option<Arc<super::file_aggregate_cache::FileAggregateCache>>,
+    ) -> Self {
+        self.file_aggregate_cache = cache;
+        self
+    }
+
+    /// The per-file aggregate cache a partial aggregate above this scan may use.
+    pub(crate) fn file_aggregate_cache(
+        &self,
+    ) -> Option<&Arc<super::file_aggregate_cache::FileAggregateCache>> {
+        self.file_aggregate_cache.as_ref()
     }
 
     /// Returns the maintained aggregate registry and scan epoch captured for
@@ -331,6 +359,7 @@ impl CayenneAccelerationExec {
             optimizer_column_overlay: self.optimizer_column_overlay.clone(),
             table_name: self.table_name.clone(),
             lookup_index: self.lookup_index.clone(),
+            file_aggregate_cache: self.file_aggregate_cache.clone(),
         }
     }
 

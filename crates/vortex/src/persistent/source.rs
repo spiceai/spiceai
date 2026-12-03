@@ -10,6 +10,7 @@ use datafusion_common::Result as DFResult;
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::exec_datafusion_err;
 use datafusion_common::tree_node::TreeNodeRecursion;
+use datafusion_datasource::PartitionedFile;
 use datafusion_datasource::TableSchema;
 use datafusion_datasource::file::FileSource;
 use datafusion_datasource::file_groups::FileGroup;
@@ -21,7 +22,9 @@ use datafusion_physical_expr::LexOrdering;
 use datafusion_physical_expr::PhysicalExprRef;
 use datafusion_physical_expr::conjunction;
 use datafusion_physical_expr::projection::ProjectionExprs;
+use datafusion_physical_expr::simplifier::PhysicalExprSimplifier;
 use datafusion_physical_expr_adapter::DefaultPhysicalExprAdapterFactory;
+use datafusion_physical_expr_adapter::PhysicalExprAdapterFactory;
 use datafusion_physical_expr_common::physical_expr::fmt_sql;
 use datafusion_physical_plan::DisplayFormatType;
 use datafusion_physical_plan::PhysicalExpr;
@@ -31,23 +34,32 @@ use datafusion_physical_plan::filter_pushdown::PushedDown;
 use datafusion_physical_plan::metrics::ExecutionPlanMetricsSet;
 use object_store::ObjectStore;
 use object_store::path::Path;
+use vortex::arrow::ArrowSessionExt;
 use vortex::file::VORTEX_FILE_EXTENSION;
+use vortex::io::InstrumentedReadAt;
 use vortex::layout::LayoutReader;
 use vortex::metrics::DefaultMetricsRegistry;
+use vortex::metrics::Label;
 use vortex::metrics::MetricsRegistry;
 use vortex::session::VortexSession;
 use vortex_utils::aliases::dash_map::DashMap;
 
 use super::VortexRuntimeAccessPlanProvider;
 use super::opener::VortexOpener;
+use super::opener::contains_dynamic_filter;
+use super::opener::open_vortex_file;
+use super::proven_true::FileFacts;
 use super::proven_true::ProvenByFile;
 use super::proven_true::ProvenTrue;
+use super::proven_true::proven_true;
 use super::segment_cache::SharedSegmentCache;
 use crate::ProjectionPushdown;
 use crate::ScanConcurrency;
 use crate::VortexTableOptions;
 use crate::convert::exprs::DefaultExpressionConvertor;
 use crate::convert::exprs::ExpressionConvertor;
+use crate::convert::schema::calculate_physical_schema;
+use crate::metrics::PATH_LABEL;
 use crate::persistent::reader::DefaultVortexReaderFactory;
 use crate::persistent::reader::VortexReaderFactory;
 
@@ -259,6 +271,98 @@ impl VortexSource {
             base_config.limit.is_some() && self.vortex_predicate.is_none(),
             cpu_budget::cpu_budget().scan_split_concurrency(),
         )
+    }
+
+    /// For each of `conjuncts`, whether `file`'s own footer statistics prove it
+    /// TRUE for every row of the file: the proof a scan of the file applies to
+    /// leave a conjunct out of its filter (see `proven_true`).
+    ///
+    /// `conjuncts` are written against the table's file schema, as this source's
+    /// predicate is. Each is rewritten to the file's schema by `base_config`'s
+    /// expression adapter and simplified, as the scan rewrites its filter, and
+    /// then proved on its own. The footer is read through this source's metadata
+    /// and segment caches, so a file the scan opens anyway is not read twice. A
+    /// conjunct that holds a dynamic filter, every conjunct of a scan with
+    /// partition columns, and every conjunct of a file whose footer records no
+    /// statistics are never proven.
+    ///
+    /// # Errors
+    ///
+    /// When the file cannot be opened, or a conjunct cannot be rewritten to the
+    /// file's schema.
+    pub async fn conjuncts_proven_true(
+        &self,
+        object_store: Arc<dyn ObjectStore>,
+        base_config: &FileScanConfig,
+        file: &PartitionedFile,
+        conjuncts: &[PhysicalExprRef],
+    ) -> DFResult<Vec<bool>> {
+        let mut proven = vec![false; conjuncts.len()];
+        if conjuncts.is_empty() || !self.table_schema.table_partition_cols().is_empty() {
+            return Ok(proven);
+        }
+        let reader_factory: Arc<dyn VortexReaderFactory> =
+            self.vortex_reader_factory.as_ref().map_or_else(
+                || Arc::new(DefaultVortexReaderFactory::new(object_store)) as _,
+                Arc::clone,
+            );
+        let labels = vec![Label::new(PATH_LABEL, file.path().to_string())];
+        let reader = InstrumentedReadAt::new_with_labels(
+            reader_factory.create_reader(file.path().as_ref(), &self.session)?,
+            self.vx_metrics_registry.as_ref(),
+            labels.clone(),
+        );
+        let object_store_url: Arc<str> = Arc::from(base_config.object_store_url.as_str());
+        let vxf = open_vortex_file(
+            &self.session,
+            reader,
+            file,
+            &self.vx_metrics_registry,
+            labels,
+            self.segment_cache.as_ref(),
+            &object_store_url,
+            self.file_metadata_cache.as_ref(),
+        )
+        .await?;
+        let Some(stats) = vxf.file_stats() else {
+            return Ok(proven);
+        };
+
+        let file_schema = Arc::clone(self.table_schema.file_schema());
+        let this_file_schema = Arc::new(calculate_physical_schema(
+            vxf.dtype(),
+            &file_schema,
+            &self.session.arrow(),
+        )?);
+        let adapter_factory: Arc<dyn PhysicalExprAdapterFactory> = base_config
+            .expr_adapter_factory
+            .as_ref()
+            .map_or_else(|| Arc::new(DefaultPhysicalExprAdapterFactory) as _, Arc::clone);
+        let adapter = adapter_factory.create(file_schema, Arc::clone(&this_file_schema))?;
+        let simplifier = PhysicalExprSimplifier::new(&this_file_schema);
+
+        let mut rewritten = Vec::with_capacity(conjuncts.len());
+        let mut indices = Vec::with_capacity(conjuncts.len());
+        for (index, conjunct) in conjuncts.iter().enumerate() {
+            if contains_dynamic_filter(conjunct) {
+                continue;
+            }
+            rewritten.push(simplifier.simplify(adapter.rewrite(Arc::clone(conjunct))?)?);
+            indices.push(index);
+        }
+        let candidates: Vec<&PhysicalExprRef> = rewritten.iter().collect();
+        let facts = FileFacts {
+            schema: &this_file_schema,
+            stats,
+            row_count: vxf.row_count(),
+            session: &self.session,
+        };
+        for (index, holds) in indices.into_iter().zip(proven_true(&candidates, &facts)) {
+            if let Some(slot) = proven.get_mut(index) {
+                *slot = holds;
+            }
+        }
+        Ok(proven)
     }
 
     /// Partition count the concurrency derivation divides across the planned files:
