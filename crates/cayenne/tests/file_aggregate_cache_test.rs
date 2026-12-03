@@ -362,6 +362,27 @@ impl Fixture {
         Ok(ctx)
     }
 
+    /// Requires every statement's plan to wrap its partial aggregate in the
+    /// node that serves it from the cache.
+    async fn assert_wrapped(&self, now: &str) -> TestResult {
+        for (name, statement) in STATEMENTS {
+            let sql = statement.replace("{now}", now);
+            let plan = rendered(&self.ctx, &format!("EXPLAIN {sql}"))
+                .await?
+                .into_iter()
+                .map(|row| row.join(" | "))
+                .collect::<Vec<_>>()
+                .join("\n");
+            if !plan.contains("CayenneFileAggregateExec") {
+                return Err(format!(
+                    "{name}: the partial aggregate is not served by the per-file aggregate cache:\n{plan}"
+                )
+                .into());
+            }
+        }
+        Ok(())
+    }
+
     /// Runs every statement over the window ending at `now` and compares each
     /// answer with the oracle's. Returns the cache counters' change over the
     /// fifteen-minute statements, the ones with whole files in their window.
@@ -453,11 +474,12 @@ async fn sliding_window_aggregates_match_the_oracle(fixture: TestFixture) -> Tes
 
     // Window (10:00, 25:00]: files 2 and 3 lie inside, 0 and 1 outside.
     let window_a = at(25, 0);
+    table.assert_wrapped(&window_a).await?;
     let first = table.run(&window_a, "first run").await?;
     assert_eq!(
-        (first.hits, first.fills),
-        (0, 0),
-        "a shape's first run caches nothing: {first:?}"
+        (first.runs, first.hits, first.fills),
+        (FIFTEEN_MINUTE_STATEMENTS, 0, 0),
+        "every 15-minute statement consults the cache, and a shape's first run caches nothing: {first:?}"
     );
     let second = table.run(&window_a, "second run").await?;
     assert_eq!(second.hits, 0, "nothing was cached before: {second:?}");
