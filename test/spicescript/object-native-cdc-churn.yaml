@@ -201,6 +201,6 @@ steps:
     eventually: 90s
   # After 20 s with no further change.
   - sleep: 20s
-  - assert-objects: { source: lake, prefix: state/cayenne/v1/datasets/orders-, contains: .vortex, max: 400 }
+  - assert-objects: { source: lake, prefix: state/cayenne/v1/datasets/orders-, contains: .vortex, min: 1, max: 400 }
   - assert-objects: { source: lake, prefix: state/cayenne/v1/datasets/orders-, contains: .arrow, max: 200 }
   - assert-log: { lacks: ['falling back to full snapshot rewrite'] }
