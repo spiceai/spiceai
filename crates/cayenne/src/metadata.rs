@@ -806,6 +806,35 @@ pub fn same_partition_expression(left: &str, right: &str) -> bool {
     }
 }
 
+/// A `partition_by` entry as a dataset writes it: `{name: expression}`, or the
+/// expression alone when `name` is the one the entry has without one (`expr{index}`
+/// for an expression, the column's own name for a column).
+#[must_use]
+pub fn partition_by_entry(index: usize, name: &str, expression: &str) -> String {
+    if name == format!("expr{index}") || name == expression.trim_matches('"') {
+        expression.to_string()
+    } else {
+        format!("{{{name}: {expression}}}")
+    }
+}
+
+/// The `partition_by` entries a table's partitions were written with: each recorded
+/// expression with the label its partitions record for it, in order
+/// ([`partition_by_entry`]). The expressions alone when `labels` do not pair with them
+/// one to one (unknown, as for a table with no partitions yet).
+#[must_use]
+pub fn stored_partition_by_entries(expressions: &[String], labels: &[String]) -> Vec<String> {
+    if labels.len() != expressions.len() {
+        return expressions.to_vec();
+    }
+    expressions
+        .iter()
+        .zip(labels)
+        .enumerate()
+        .map(|(index, (expression, label))| partition_by_entry(index, label, expression))
+        .collect()
+}
+
 /// The SQL tokens of `expression` without whitespace and comments, or `None` when it
 /// does not tokenize.
 fn sql_tokens(expression: &str) -> Option<Vec<datafusion::sql::sqlparser::tokenizer::Token>> {
@@ -1704,7 +1733,8 @@ impl Default for VortexConfig {
 )]
 mod tests {
     use super::{
-        DeletionMode, PkConflictDetection, ScanConcurrency, VortexConfig, same_partition_expression,
+        DeletionMode, PkConflictDetection, ScanConcurrency, VortexConfig,
+        same_partition_expression, stored_partition_by_entries,
     };
 
     #[test]
@@ -1737,6 +1767,36 @@ mod tests {
     /// whitespace and comments between tokens are cosmetic, and nothing inside a
     /// token is. PostgreSQL block comments nest, as the parser reads them, so
     /// `/* outer /* inner */ +1 -- */` is one comment.
+    /// A refusal names a `partition_by` entry as a Spicepod writes it: by its name only
+    /// where the Spicepod gave one, so an unnamed entry is not shown under its default
+    /// label, and pairs labels with expressions only one to one.
+    #[test]
+    fn stored_partition_by_entries_name_only_written_names() {
+        let strings = |values: &[&str]| values.iter().map(ToString::to_string).collect::<Vec<_>>();
+        assert_eq!(
+            stored_partition_by_entries(
+                &strings(&["id % 2", "region", "\"Region\"", "bucket(8, id)", "id % 3"]),
+                &strings(&["old_key", "region", "Region", "expr3", "expr0"]),
+            ),
+            [
+                "{old_key: id % 2}",
+                "region",
+                "\"Region\"",
+                "bucket(8, id)",
+                "{expr0: id % 3}",
+            ]
+        );
+        assert_eq!(
+            stored_partition_by_entries(&strings(&["id % 2", "w"]), &strings(&["old_key"])),
+            ["id % 2", "w"],
+            "labels that do not pair one to one are not guessed"
+        );
+        assert_eq!(
+            stored_partition_by_entries(&strings(&["id % 2"]), &[]),
+            ["id % 2"]
+        );
+    }
+
     #[test]
     fn same_partition_expression_compares_sql_tokens() {
         let mut wrong = Vec::new();

@@ -304,13 +304,16 @@ pub enum CatalogError {
     /// its own partitioning error, which names the data directories to rebuild from.
     #[snafu(display(
         "Failed to load table '{table_name}': its acceleration data was written partitioned by [{}], but `partition_by` is now [{}], and Cayenne does not re-partition existing acceleration data. Restore the `partition_by` it was written with, or rebuild the acceleration from its source. See: https://spiceai.org/docs/features/data-acceleration/partitioning",
-        stored.join(", "),
+        crate::metadata::stored_partition_by_entries(stored, stored_labels).join(", "),
         requested.join(", ")
     ))]
     PartitionExpressionsChanged {
         table_name: String,
         /// The expressions the stored partitions were written with.
         stored: Vec<String>,
+        /// The labels the stored partitions record, one per expression in `stored`;
+        /// empty when they are not known one to one (the table has no partitions).
+        stored_labels: Vec<String>,
         /// The requested `partition_by` expressions.
         requested: Vec<String>,
     },

@@ -128,17 +128,30 @@ async fn table_configured(
             datafusion_table_providers::util::column_reference::ColumnReference::try_from(key)
                 .expect("valid column reference")
         }),
-        // Named as a Spicepod names them: a column by itself, an expression `expr{i}`.
+        // Named as a Spicepod names them: `{name: expression}` by its name, a column by
+        // itself, any other expression `expr{i}`.
         partition_by: partition_by
             .iter()
             .enumerate()
-            .map(|(i, expression)| spicepod::partitioning::PartitionedBy {
-                name: if expression.chars().all(|c| c.is_alphanumeric() || c == '_') {
-                    (*expression).to_string()
-                } else {
-                    format!("expr{i}")
-                },
-                expression: (*expression).to_string(),
+            .map(|(i, entry)| {
+                if let Some((name, expression)) = entry
+                    .strip_prefix('{')
+                    .and_then(|entry| entry.strip_suffix('}'))
+                    .and_then(|entry| entry.split_once(": "))
+                {
+                    return spicepod::partitioning::PartitionedBy {
+                        name: name.to_string(),
+                        expression: expression.to_string(),
+                    };
+                }
+                spicepod::partitioning::PartitionedBy {
+                    name: if entry.chars().all(|c| c.is_alphanumeric() || c == '_') {
+                        (*entry).to_string()
+                    } else {
+                        format!("expr{i}")
+                    },
+                    expression: (*entry).to_string(),
+                }
             })
             .collect(),
         params: [
@@ -610,12 +623,12 @@ async fn unpartitioning_partitioned_data_is_refused() {
         .expect_err("partitioned data must not open as an unpartitioned table");
     assert!(
         error.contains(
-            "dataset t (cayenne): its acceleration data was written partitioned by [w], but the dataset now sets no 'partition_by'"
+            "dataset t (cayenne): its acceleration data was written with 'partition_by: [w]', but the dataset now sets no 'partition_by'"
         ),
         "{error}"
     );
     assert!(
-        error.contains("restore the 'partition_by' it was written with"),
+        error.contains("To keep using the existing data, set 'partition_by: [w]'"),
         "{error}"
     );
 }
@@ -635,7 +648,7 @@ async fn repartitioning_partitioned_data_is_refused() {
     .expect_err("data partitioned by w must not open partitioned by v");
     assert!(
         error.contains(
-            "dataset t (cayenne): its acceleration data was written partitioned by [w], but the dataset now sets 'partition_by: [v]'"
+            "dataset t (cayenne): its acceleration data was written with 'partition_by: [w]', but the dataset now sets 'partition_by: [v]'"
         ),
         "{error}"
     );
@@ -786,7 +799,7 @@ async fn a_table_without_recorded_expressions_records_them_on_open() {
     .expect_err("a changed expression under the same label must not open");
     assert!(
         error.contains(
-            "dataset t (cayenne): its acceleration data was written partitioned by [id % 2], but the dataset now sets 'partition_by: [id % 3]'"
+            "dataset t (cayenne): its acceleration data was written with 'partition_by: [id % 2]', but the dataset now sets 'partition_by: [id % 3]'"
         ),
         "{error}"
     );
@@ -965,4 +978,62 @@ async fn readding_partition_by_over_unpartitioned_rows_is_refused_as_unpartition
             "{error}"
         );
     }
+}
+
+/// A refusal names each stored `partition_by` entry with its name and expression, as
+/// the dataset writes them, whether the expression, the name or both changed: setting
+/// that `partition_by` is the one step that reopens the stored data.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refusal_names_the_stored_partition_by_entries() {
+    let dir = tempfile::tempdir().expect("dir");
+    store(dir.path(), &["{old_key: id % 2}"]).await;
+    let data_dir = format!("{}/data/t/", dir.path().display());
+    let metadata_dir = dir.path().join("metadata");
+
+    for configured in ["{new_key: id % 3}", "{new_key: id % 2}", "id % 2"] {
+        let error = table(
+            &SessionContext::new(),
+            dir.path(),
+            &[configured],
+            RefreshMode::Append,
+        )
+        .await
+        .expect_err("a changed partition_by entry must not open the stored data");
+        assert_eq!(
+            error,
+            format!(
+                "Acceleration creation failed: Failed to load dataset t (cayenne): its acceleration data was written with 'partition_by: [{{old_key: id % 2}}]', but the dataset now sets 'partition_by: [{configured}]'. Cayenne does not re-partition existing acceleration data. To keep using the existing data, set 'partition_by: [{{old_key: id % 2}}]'. To apply the new 'partition_by' instead, stop Spice, delete the acceleration data directory '{}' and the Cayenne metastore directory '{}', then start Spice to reload the dataset from the source. Other Cayenne datasets that use this metastore also reload from their sources. See: https://spiceai.org/docs/features/data-acceleration/partitioning",
+                data_dir,
+                metadata_dir.display()
+            )
+        );
+
+        let error = table_with(
+            &SessionContext::new(),
+            dir.path(),
+            &[configured],
+            RefreshMode::Full,
+            SettingsRebuild::HeldUntilSourceReadable,
+        )
+        .await
+        .expect_err("a held change must not open the stored data");
+        assert_eq!(
+            error,
+            format!(
+                "Acceleration creation failed: Failed to load dataset t (cayenne): its acceleration data was written with 'partition_by: [{{old_key: id % 2}}]', but the dataset now sets 'partition_by: [{configured}]'. Applying it rebuilds the acceleration from the source, which cannot be read on the acceleration's schema yet. To keep using the existing data, set 'partition_by: [{{old_key: id % 2}}]'. To apply the new 'partition_by', restart once the source is reachable and any change to its schema is resolved (revert it, or set 'on_schema_change' to adopt it). See: https://spiceai.org/docs/features/data-acceleration/partitioning"
+            )
+        );
+    }
+
+    let ctx = SessionContext::new();
+    let restored = table(
+        &ctx,
+        dir.path(),
+        &["{old_key: id % 2}"],
+        RefreshMode::Append,
+    )
+    .await
+    .expect("setting the partition_by the refusal names reopens the stored data");
+    ctx.register_table("t", restored).expect("register");
+    assert_eq!(ids(&ctx).await, [1, 2]);
 }

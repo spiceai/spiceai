@@ -137,9 +137,8 @@ pub enum Error {
     ))]
     PartitionByChanged {
         dataset: Arc<str>,
-        /// The partition columns, or recorded expressions, the stored data was written with; empty when it is unpartitioned.
-        stored: Vec<String>,
-        /// The dataset's `partition_by` expressions.
+        stored: StoredPartitioning,
+        /// The dataset's `partition_by` entries, as it writes them.
         configured: Vec<String>,
         data_dir: String,
         metadata_dir: String,
@@ -160,9 +159,8 @@ pub enum Error {
     ))]
     PartitionByChangeHeld {
         dataset: Arc<str>,
-        /// The partition columns, or recorded expressions, the stored data was written with; empty when it is unpartitioned.
-        stored: Vec<String>,
-        /// The dataset's `partition_by` expressions.
+        stored: StoredPartitioning,
+        /// The dataset's `partition_by` entries, as it writes them.
         configured: Vec<String>,
     },
 
@@ -180,12 +178,12 @@ pub enum Error {
     /// `SettingsChangeRequiresRebuild`.
     #[snafu(display(
         "the existing acceleration of dataset '{dataset}' was built with settings it cannot adopt in place (`partition_by`: {} -> {})",
-        partitioning_setting_value(stored),
+        partitioning_setting_value(stored.entries()),
         partitioning_setting_value(configured)
     ))]
     PartitionByChangeRequiresRebuild {
         dataset: Arc<str>,
-        stored: Vec<String>,
+        stored: StoredPartitioning,
         configured: Vec<String>,
     },
 
@@ -3589,9 +3587,16 @@ impl CayenneAccelerator {
             }
             // Named as `ensure_stored_partitioning_matches` names them: the dataset's
             // `partition_by` as written, its configured data directory and metastore.
-            Err(cayenne::CatalogError::PartitionExpressionsChanged { stored, .. }) => {
+            Err(cayenne::CatalogError::PartitionExpressionsChanged {
+                stored,
+                stored_labels,
+                ..
+            }) => {
                 let dataset = Arc::from(source.name().to_string());
-                let configured = partition_expressions(acceleration);
+                let stored = StoredPartitioning::PartitionBy(
+                    cayenne::metadata::stored_partition_by_entries(&stored, &stored_labels),
+                );
+                let configured = configured_partition_by_entries(acceleration);
                 if rebuild_held(acceleration) {
                     return Err(Error::PartitionByChangeHeld {
                         dataset,
@@ -5433,11 +5438,37 @@ fn requests_schema_evolution(source: &dyn AccelerationSource) -> bool {
     })
 }
 
-fn stored_partitioning(stored: &[String]) -> String {
-    if stored.is_empty() {
-        "without 'partition_by'".to_string()
-    } else {
-        format!("partitioned by [{}]", stored.join(", "))
+/// The partitioning a dataset's stored acceleration data was written with, as a
+/// partitioning refusal names it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StoredPartitioning {
+    /// Written without `partition_by`.
+    Unpartitioned,
+    /// Written with these `partition_by` entries, as a dataset writes them.
+    PartitionBy(Vec<String>),
+    /// Written to partitions with these labels, under expressions the table did not
+    /// record (it was written before they were, or last opened without them).
+    Labels(Vec<String>),
+}
+
+impl StoredPartitioning {
+    /// The `partition_by` entries, or the labels when only those are known; empty
+    /// when unpartitioned.
+    fn entries(&self) -> &[String] {
+        match self {
+            Self::Unpartitioned => &[],
+            Self::PartitionBy(entries) | Self::Labels(entries) => entries,
+        }
+    }
+}
+
+fn stored_partitioning(stored: &StoredPartitioning) -> String {
+    match stored {
+        StoredPartitioning::Unpartitioned => "without 'partition_by'".to_string(),
+        StoredPartitioning::PartitionBy(entries) => {
+            format!("with 'partition_by: [{}]'", entries.join(", "))
+        }
+        StoredPartitioning::Labels(labels) => format!("partitioned by [{}]", labels.join(", ")),
     }
 }
 
@@ -5479,12 +5510,37 @@ fn partition_expressions(acceleration: Option<&Acceleration>) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn restore_partition_by(stored: &[String]) -> &'static str {
-    if stored.is_empty() {
-        "remove 'partition_by'"
-    } else {
-        "restore the 'partition_by' it was written with"
+fn restore_partition_by(stored: &StoredPartitioning) -> String {
+    match stored {
+        StoredPartitioning::Unpartitioned => "remove 'partition_by'".to_string(),
+        StoredPartitioning::PartitionBy(entries) => {
+            format!("set 'partition_by: [{}]'", entries.join(", "))
+        }
+        StoredPartitioning::Labels(_) => {
+            "restore the 'partition_by' it was written with".to_string()
+        }
     }
+}
+
+/// The dataset's `partition_by` entries, in order, as it writes them
+/// ([`cayenne::metadata::partition_by_entry`]).
+fn configured_partition_by_entries(acceleration: Option<&Acceleration>) -> Vec<String> {
+    acceleration
+        .map(|acceleration| {
+            acceleration
+                .partition_by
+                .iter()
+                .enumerate()
+                .map(|(index, partition)| {
+                    cayenne::metadata::partition_by_entry(
+                        index,
+                        &partition.name,
+                        &partition.expression,
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Refuses acceleration data stored under a different partitioning than the
@@ -5520,17 +5576,27 @@ async fn ensure_stored_partitioning_matches(
         {
             return Ok(());
         }
-        Vec::new()
+        StoredPartitioning::Unpartitioned
     } else {
         match partitions
             .into_iter()
             .find(|partition| partition.partition_columns != configured)
         {
-            Some(partition) => partition.partition_columns,
+            // The recorded expressions are the stored table's, in the order of its
+            // partitions' labels.
+            Some(partition) => match table.metadata().vortex_config.partition_by.as_deref() {
+                Some(expressions) if expressions.len() == partition.partition_columns.len() => {
+                    StoredPartitioning::PartitionBy(cayenne::metadata::stored_partition_by_entries(
+                        expressions,
+                        &partition.partition_columns,
+                    ))
+                }
+                _ => StoredPartitioning::Labels(partition.partition_columns),
+            },
             None => return Ok(()),
         }
     };
-    let configured = partition_expressions(source.acceleration());
+    let configured = configured_partition_by_entries(source.acceleration());
     if rebuilds_on_settings_change(source) {
         table.quiesce().await;
         return Err(Error::PartitionByChangeRequiresRebuild {
@@ -5972,6 +6038,46 @@ mod tests {
     /// A settings change the stored table cannot adopt reaches the runtime as a rebuild,
     /// however it is wrapped, and reads as the cause clause the runtime's rebuild message
     /// embeds — not as a failed table creation.
+    /// A partitioning refusal names the stored partitioning so that setting it reopens
+    /// the stored data: its `partition_by` entries where their expressions are recorded,
+    /// otherwise its partitions' labels with no `partition_by` to set.
+    #[test]
+    fn a_partitioning_refusal_names_how_to_keep_the_stored_data() {
+        let held = |stored| {
+            Error::PartitionByChangeHeld {
+                dataset: Arc::from("t"),
+                stored,
+                configured: vec!["{new_key: id % 3}".to_string()],
+            }
+            .to_string()
+        };
+        let tail = "Applying it rebuilds the acceleration from the source, which cannot be read on the acceleration's schema yet.";
+        assert_eq!(
+            held(StoredPartitioning::PartitionBy(vec![
+                "{old_key: id % 2}".to_string(),
+                "w".to_string()
+            ])),
+            format!(
+                "Failed to load dataset t (cayenne): its acceleration data was written with 'partition_by: [{{old_key: id % 2}}, w]', but the dataset now sets 'partition_by: [{{new_key: id % 3}}]'. {tail} To keep using the existing data, set 'partition_by: [{{old_key: id % 2}}, w]'. To apply the new 'partition_by', restart once the source is reachable and any change to its schema is resolved (revert it, or set 'on_schema_change' to adopt it). See: https://spiceai.org/docs/features/data-acceleration/partitioning"
+            )
+        );
+        assert_eq!(
+            held(StoredPartitioning::Labels(vec!["old_key".to_string()])),
+            format!(
+                "Failed to load dataset t (cayenne): its acceleration data was written partitioned by [old_key], but the dataset now sets 'partition_by: [{{new_key: id % 3}}]'. {tail} To keep using the existing data, restore the 'partition_by' it was written with. To apply the new 'partition_by', restart once the source is reachable and any change to its schema is resolved (revert it, or set 'on_schema_change' to adopt it). See: https://spiceai.org/docs/features/data-acceleration/partitioning"
+            )
+        );
+        assert_eq!(
+            Error::PartitionByChangeRequiresRebuild {
+                dataset: Arc::from("t"),
+                stored: StoredPartitioning::PartitionBy(vec!["{old_key: id % 2}".to_string()]),
+                configured: Vec::new(),
+            }
+            .to_string(),
+            "the existing acceleration of dataset 't' was built with settings it cannot adopt in place (`partition_by`: ['{old_key: id % 2}'] -> none)"
+        );
+    }
+
     #[test]
     fn a_settings_change_to_rebuild_reads_as_its_cause() {
         let catalog = Error::SettingsChangeRequiresRebuild {
@@ -5988,7 +6094,7 @@ mod tests {
 
         let partitioning = Error::PartitionByChangeRequiresRebuild {
             dataset: Arc::from("trips"),
-            stored: Vec::new(),
+            stored: StoredPartitioning::Unpartitioned,
             configured: vec!["bucket(2, id)".to_string()],
         };
         assert_eq!(

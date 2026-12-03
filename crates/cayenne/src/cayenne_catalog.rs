@@ -1731,6 +1731,31 @@ impl CayenneCatalog {
         .await
     }
 
+    /// The labels every partition of table `table_id` records, for a refusal to name
+    /// with the recorded expressions. Empty when it has no partitions, they disagree,
+    /// or they cannot be read: the refusal then names the expressions alone.
+    async fn stored_partition_labels(&self, table_id: &str) -> Vec<String> {
+        match self.get_partitions(table_id).await {
+            Ok(partitions) => {
+                let mut labels = partitions
+                    .into_iter()
+                    .map(|partition| partition.partition_columns);
+                let first = labels.next().unwrap_or_default();
+                if labels.all(|labels| labels == first) {
+                    first
+                } else {
+                    Vec::new()
+                }
+            }
+            Err(error) => {
+                tracing::debug!(
+                    "Could not read the partitions of table {table_id} to name their labels: {error}"
+                );
+                Vec::new()
+            }
+        }
+    }
+
     async fn validate_existing_table_configuration(
         &self,
         table_name: &str,
@@ -1761,6 +1786,9 @@ impl CayenneCatalog {
                         return Err(CatalogError::PartitionExpressionsChanged {
                             table_name: table_name.to_string(),
                             stored: stored.to_vec(),
+                            stored_labels: self
+                                .stored_partition_labels(&stored_metadata.table_id)
+                                .await,
                             requested: requested.to_vec(),
                         });
                     }
