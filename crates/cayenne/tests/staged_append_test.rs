@@ -1249,6 +1249,151 @@ async fn test_corrupt_data_file_detected_on_read_impl(
 }
 
 // ============================================================================
+// Same-size damage to a local data file, with no integrity opt-in: the digest
+// is recorded by default for a local table, and reopening the table compares
+// each file's bytes to it, so damaged bytes are a detected fault (a rebuild
+// from the source, or a refusal), never silently wrong aggregates.
+// ============================================================================
+
+#[test]
+fn test_same_size_damage_detected_on_reopen_by_default() -> Result<(), String> {
+    common::run_with_backend_blocking(
+        common::BackendType::Sqlite,
+        test_same_size_damage_detected_on_reopen_by_default_impl,
+    )
+}
+
+async fn test_same_size_damage_detected_on_reopen_by_default_impl(
+    fixture: common::TestFixture,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let table_name = "same_size_damage";
+    // No `integrity_checksums`: the default a spicepod without
+    // `cayenne_integrity_checksums` gets.
+    let vortex_config = cayenne::metadata::VortexConfig {
+        inline_max_rows: 0,
+        compaction_background_interval_ms: 0,
+        ..Default::default()
+    };
+    assert!(!vortex_config.integrity_checksums);
+    let (table, ctx) = setup_table_with_context(&fixture, table_name, vortex_config.clone()).await;
+
+    overwrite_batch(&table, large_batch(0, 50_000)).await?;
+    let sum_ids = |ctx: SessionContext| async move {
+        let batches = ctx
+            .sql(&format!("SELECT SUM(id) FROM {table_name}"))
+            .await?
+            .collect()
+            .await?;
+        let sum = batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("SUM(id) is Int64")
+            .value(0);
+        Ok::<i64, DataFusionError>(sum)
+    };
+    let truth: i64 = (0..50_000).sum();
+    assert_eq!(sum_ids(ctx.clone()).await?, truth);
+
+    // Every data file the write recorded has a digest.
+    let meta = table.metadata();
+    let current_snapshot = fixture
+        .catalog
+        .get_table(table_name)
+        .await?
+        .current_snapshot_id;
+    let files = fixture
+        .catalog
+        .get_snapshot_files(&meta.table_id, &current_snapshot)
+        .await?;
+    assert!(!files.is_empty(), "the overwrite records its data files");
+    for file in &files {
+        let digest = file.digest.as_deref().unwrap_or_else(|| {
+            panic!("data file {} was recorded without a digest", file.file_path)
+        });
+        assert!(digest.starts_with("xxh3-128:"), "{digest}");
+    }
+
+    // Damage the first data file as the field repro does: XOR 4 KiB a third of
+    // the way in, keeping the size.
+    let current = &files[0];
+    let stored = fixture
+        .data_store
+        .snapshot_data_files(
+            fixture.catalog.as_ref(),
+            &meta.table_id,
+            &meta.path,
+            std::slice::from_ref(&current.snapshot_id),
+        )
+        .await?;
+    let vortex_file = stored
+        .iter()
+        .find(|file| file.name() == current.file_path)
+        .expect("the recorded data file is stored");
+    let mut bytes = fixture.data_store.read(&vortex_file.path).await?.to_vec();
+    let size = bytes.len();
+    let start = size / 3;
+    let end = (start + 4096).min(size);
+    for byte in &mut bytes[start..end] {
+        *byte ^= 0xFF;
+    }
+    fixture
+        .data_store
+        .write(&vortex_file.path, bytes.into())
+        .await?;
+    assert_eq!(
+        fixture.data_store.read(&vortex_file.path).await?.len(),
+        size,
+        "the damage keeps the file's size"
+    );
+    drop(ctx);
+    drop(table);
+
+    // Reopening, as a restart does, detects it for every settings-change rule.
+    let reopen = |settings_change| CreateTableOptions {
+        table_name: table_name.to_string(),
+        schema: test_schema(),
+        primary_key: vec![],
+        on_conflict: None,
+        base_path: fixture.data_store.base_path(table_name),
+        partition_column: None,
+        vortex_config: cayenne::metadata::VortexConfig {
+            settings_change,
+            ..vortex_config.clone()
+        },
+    };
+    let error = fixture
+        .catalog
+        .create_table(reopen(cayenne::metadata::SettingsChangeAction::Rebuild))
+        .await
+        .expect_err("a reloadable table with a damaged data file is rebuilt, not served");
+    let cayenne::CatalogError::StoredDataFilesRequireRebuild { damage, .. } = &error else {
+        panic!("expected StoredDataFilesRequireRebuild, got {error:?}");
+    };
+    assert!(
+        damage.contains("do not match the content digest recorded when they were written")
+            && damage.ends_with(current.file_path.as_str()),
+        "{damage}"
+    );
+    for settings_change in [
+        cayenne::metadata::SettingsChangeAction::HoldUntilSourceReadable,
+        cayenne::metadata::SettingsChangeAction::KeepStored,
+    ] {
+        let error = fixture
+            .catalog
+            .create_table(reopen(settings_change))
+            .await
+            .expect_err("a table with a damaged data file is not served");
+        assert!(
+            matches!(error, cayenne::CatalogError::StoredDataFilesDamaged { .. }),
+            "{settings_change:?}: {error:?}"
+        );
+    }
+
+    Ok(())
+}
+
+// ============================================================================
 // Test 18: Writer with pending staging WAL while inline compaction runs.
 // This exercises the mutation writer + compaction interaction under the
 // new pre-recovery audit. A writer that has written its WAL but not yet

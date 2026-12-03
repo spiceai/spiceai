@@ -733,6 +733,14 @@ impl CayenneContext {
         self.config.integrity_checksums
     }
 
+    /// Whether local Vortex data files get content digests, verified when the
+    /// table is opened. See
+    /// [`crate::metadata::VortexConfig::data_file_digests`].
+    #[must_use]
+    pub(crate) fn data_file_digests(&self) -> bool {
+        self.config.data_file_digests
+    }
+
     /// Whether the data file keyed by `"<snapshot_id>/<file_path>"` has already
     /// had its integrity digest verified in this process.
     #[must_use]

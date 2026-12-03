@@ -1209,6 +1209,22 @@ pub struct VortexConfig {
     #[serde(skip)]
     pub integrity_checksums: bool,
 
+    /// Content digests for Vortex data files in a local data directory, on by
+    /// default. Each file a local table publishes gets an `xxh3-128` digest in
+    /// the manifest (`cayenne_snapshot_file.digest`), and opening the table
+    /// checks every recorded file's bytes against it, alongside the existing
+    /// missing-file and size checks. A file whose bytes no longer match is
+    /// damaged storage: the table is rebuilt from the source, held, or refused
+    /// by [`Self::settings_change`], the same as a truncated file, instead of
+    /// serving silently wrong rows. Queries never re-hash files in this mode.
+    ///
+    /// `cayenne_integrity_checksums: false` turns it off; tables whose data is
+    /// in object storage compute digests only with
+    /// [`Self::integrity_checksums`] on, since computing one reads the file
+    /// back from the store.
+    #[serde(skip)]
+    pub data_file_digests: bool,
+
     // ---- Cold object-store tier (storage-cascade bottom tier; cascade model) ----
     /// Absolute object-store URL prefix for the cold tier (e.g.
     /// `s3://bucket/prefix`). `None`/empty (the default) disables the cold tier.
@@ -1561,6 +1577,16 @@ impl VortexConfig {
     }
 }
 
+impl VortexConfig {
+    /// Whether opening a table checks its local data files' bytes against the
+    /// content digests the manifest records: on unless both
+    /// [`Self::data_file_digests`] and [`Self::integrity_checksums`] are off.
+    #[must_use]
+    pub fn verifies_data_file_digests(&self) -> bool {
+        self.data_file_digests || self.integrity_checksums
+    }
+}
+
 impl Default for VortexConfig {
     fn default() -> Self {
         Self {
@@ -1629,6 +1655,7 @@ impl Default for VortexConfig {
             metastore_storage_write_mbps: None,
             force_view_read_schema: false,
             integrity_checksums: false,
+            data_file_digests: true,
             cold_tier_location: None,
             cluster_by: Vec::new(),
             cold_target_file_size_mb: 512,

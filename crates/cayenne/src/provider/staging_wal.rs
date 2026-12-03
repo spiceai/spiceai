@@ -742,6 +742,14 @@ impl PreparedStagedAppend {
                 ),
             });
         }
+        if self.table.records_data_file_digests() {
+            for file in manifest.iter_mut().filter(|file| file.digest.is_none()) {
+                file.digest = self
+                    .table
+                    .data_file_digest(&self.target_snapshot_id, &file.file_path)
+                    .await;
+            }
+        }
         self.deferred_manifest = Some(manifest);
         Ok(())
     }

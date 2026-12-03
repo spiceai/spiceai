@@ -23710,6 +23710,57 @@ impl CayenneTableProvider {
         self.context.integrity_checksums()
     }
 
+    /// Whether this table records a content digest for each data file it
+    /// publishes: always with `integrity_checksums` on, and by default for a
+    /// table whose data files sit in a local snapshot directory, where opening
+    /// the table verifies them (see
+    /// [`crate::metadata::VortexConfig::data_file_digests`]). Computing a digest
+    /// reads the file back, so an object-store table does it only on request.
+    pub(crate) fn records_data_file_digests(&self) -> bool {
+        self.context.integrity_checksums()
+            || (self.context.data_file_digests() && !self.table_metadata.path.starts_with("s3://"))
+    }
+
+    /// The content digest of a published data file (see
+    /// [`super::file_digest`]), or `None` when it cannot be read. A local file
+    /// is hashed in chunks rather than read into memory whole.
+    pub(crate) async fn data_file_digest(
+        &self,
+        snapshot_id: &str,
+        file_name: &str,
+    ) -> Option<String> {
+        let digest = if self.table_metadata.path.starts_with("s3://") {
+            self.read_data_file_bytes(snapshot_id, file_name)
+                .await
+                .map(|bytes| super::file_digest::compute(&bytes))
+        } else {
+            let path = self.snapshot_dir_path_for(snapshot_id).join(file_name);
+            tokio::task::spawn_blocking(move || {
+                super::file_digest::compute_reader(std::fs::File::open(path)?)
+            })
+            .await
+            .map_err(std::io::Error::other)
+            .and_then(|digest| digest)
+            .map_err(Error::from)
+        };
+        match digest {
+            Ok(digest) => Some(digest),
+            // A digest is a best-effort integrity aid; a transient read-back
+            // failure must not abort the commit. Leave it unset (the file stays
+            // unverifiable) and surface the miss.
+            Err(error) => {
+                tracing::warn!(
+                    table = self.table_metadata.table_name.as_str(),
+                    snapshot_id,
+                    file = file_name,
+                    %error,
+                    "could not read data file to compute integrity digest; leaving it unset",
+                );
+                None
+            }
+        }
+    }
+
     /// Read the full bytes of a published data file, for integrity-digest
     /// compute (at flush) or verification (before first read). `file_name` is
     /// the snapshot-relative name as returned by
@@ -23912,22 +23963,25 @@ impl CayenneTableProvider {
         // existing ranges could clobber a compaction-authored merged `[min, max]`
         // with the per-file fallback and overstate `min_sequence` (an unsafe
         // reference-in-place input for the seq-prefix bake).
-        let existing: std::collections::HashMap<String, (i64, i64, Option<String>)> = match tag {
-            ManifestSequenceTag::PreserveOrUniform { .. } => self
-                .catalog
-                .get_snapshot_files(&table_id, snapshot_id)
-                .await?
-                .into_iter()
-                .map(|f| (f.file_path, (f.min_sequence, f.max_sequence, f.digest)))
-                .collect(),
-            ManifestSequenceTag::Uniform { .. } => std::collections::HashMap::new(),
-        };
-
-        // Compute a per-file integrity digest only when the feature is enabled.
-        // Vortex data files are immutable once published, so a digest already
-        // recorded for this (snapshot, file) is reused rather than recomputed —
-        // bounding the whole-file read-back to a file's first appearance.
-        let compute_digests = self.context.integrity_checksums();
+        //
+        // A table that records digests reads it for `Uniform` too, so a
+        // re-listed file keeps the digest of its bytes as written: recomputing
+        // one from a file damaged since would record the damage as its true
+        // contents.
+        let compute_digests = self.records_data_file_digests();
+        let read_existing =
+            matches!(tag, ManifestSequenceTag::PreserveOrUniform { .. }) || compute_digests;
+        let existing: std::collections::HashMap<String, (i64, i64, Option<String>)> =
+            if read_existing {
+                self.catalog
+                    .get_snapshot_files(&table_id, snapshot_id)
+                    .await?
+                    .into_iter()
+                    .map(|f| (f.file_path, (f.min_sequence, f.max_sequence, f.digest)))
+                    .collect()
+            } else {
+                std::collections::HashMap::new()
+            };
 
         let mut replacement = Vec::with_capacity(files.len());
         for (file_name, size) in &files {
@@ -23967,22 +24021,7 @@ impl CayenneTableProvider {
             {
                 Some(existing_digest)
             } else if compute_digests {
-                match self.read_data_file_bytes(snapshot_id, file_name).await {
-                    Ok(bytes) => Some(super::file_digest::compute(&bytes)),
-                    // A digest is a best-effort integrity aid; a transient
-                    // read-back failure must not abort the commit. Leave it
-                    // unset (the file stays unverifiable) and surface the miss.
-                    Err(error) => {
-                        tracing::warn!(
-                            table = self.table_metadata.table_name.as_str(),
-                            snapshot_id,
-                            file = file_name.as_str(),
-                            %error,
-                            "could not read data file to compute integrity digest; leaving it unset",
-                        );
-                        None
-                    }
-                }
+                self.data_file_digest(snapshot_id, file_name).await
             } else {
                 None
             };
