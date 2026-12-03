@@ -401,12 +401,17 @@ async fn conjuncts_proven_true_by_file_statistics_keep_answers_exact() {
     // parts of a file in separate splits.
     let (_, _, plan) = run(&byte_splits, &format!("SELECT {COLUMNS} FROM t")).await;
     let rendered_plan = displayable(plan.as_ref()).indent(true).to_string();
+    let ranges: Vec<&str> = rendered_plan
+        .split(|c: char| c == '[' || c == ']' || c == ',' || c.is_whitespace())
+        .filter(|part| part.contains(".vortex"))
+        .collect();
+    let files: HashSet<&str> = ranges
+        .iter()
+        .map(|range| range.split(".vortex").next().unwrap_or(range))
+        .collect();
+    assert_eq!(files.len(), 4, "expected four files:\n{rendered_plan}");
     assert!(
-        rendered_plan.contains("files_scanned=4"),
-        "expected four files:\n{rendered_plan}"
-    );
-    assert!(
-        rendered_plan.contains(".vortex:"),
+        ranges.len() > files.len(),
         "expected byte-range splits of a file:\n{rendered_plan}"
     );
 
