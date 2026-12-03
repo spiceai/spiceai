@@ -1,5 +1,5 @@
 name: snapshots-cdc-changes
-duration: 32s
+duration: 31s
 description: >
   A snapshot of a Cayenne `refresh_mode: changes` dataset holds the changes the
   writer already serves, including those still in the in-memory tier
@@ -72,10 +72,14 @@ steps:
   - query: SELECT id, v FROM t
     eventually: 60s
     id: written
-  # A snapshot written after the change.
+  # A snapshot written after the change. Memory mode can apply a source
+  # transaction in parts, and a snapshot of an early part leaves a newer change
+  # behind, which `on_change` snapshots on a later 2s trigger. Wait past a
+  # trigger (snapshots here take milliseconds), so the newest covers every change.
   - assert-log:
       count: { 'Snapshot created dataset=t\b': '>=2' }
     eventually: 30s
+  - sleep: 5s
 
   # Empty local storage, source down: the reader serves what the writer served.
   - stop: {}
