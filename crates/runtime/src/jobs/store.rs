@@ -1123,8 +1123,8 @@ mod tests {
     }
 
     /// A take-over that lost the race to another scheduler is not claimed, whether its answer
-    /// arrives or is lost: its write reaches storage after the winner's and fails its
-    /// condition, and reading the job back finds the winner.
+    /// arrives as a conflict or is lost: its write reaches storage after the winner's and fails
+    /// its condition, and reading the job back finds the winner.
     #[tokio::test]
     async fn a_take_over_that_lost_the_race_is_not_claimed() {
         use object_store_sim::fault::{Fault, FaultStore};
@@ -1173,16 +1173,28 @@ mod tests {
             if drop_answer {
                 faults.drop_response(held).expect("drop the answer");
             } else {
-                faults.respond(held).expect("release the answer");
+                faults.answer(held).expect("release the conflict");
             }
             let lost = tokio::time::timeout(Duration::from_secs(10), attempt)
                 .await
                 .expect("the loser's take-over returns")
                 .expect("the loser's task");
-            assert!(
-                !matches!(lost, Ok(Some(_))),
-                "drop_answer={drop_answer}: the scheduler that lost the race does not claim the job: {lost:?}"
-            );
+            // An arriving conflict is retried from a fresh read, which finds the winner; a
+            // lost answer is read back, finds the winner, and reports the write's error.
+            if drop_answer {
+                assert!(
+                    matches!(
+                        lost,
+                        Err(super::super::error::Error::ObjectStoreWrite { .. })
+                    ),
+                    "a lost answer leaves the write's error: {lost:?}"
+                );
+            } else {
+                assert!(
+                    matches!(lost, Ok(None)),
+                    "an arriving conflict is a lost race: {lost:?}"
+                );
+            }
             let stored = gone.get_job(&job.job_id).await.expect("to get job");
             assert_eq!(
                 (stored.status, stored.scheduler_node.as_deref()),
