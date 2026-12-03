@@ -113,9 +113,20 @@ pub(super) fn assert_files(
     }
     for (path_pattern, text_pattern) in lacks_content {
         for file in files.iter().filter(|f| path_pattern.is_match(f)) {
-            // A file removed since the listing has nothing to check.
-            let Ok(text) = std::fs::read(dir.join(file)) else {
-                continue;
+            // A file removed since the listing has nothing to check. Any other
+            // read error fails the step, so an unreadable file is never taken
+            // as lacking the content.
+            let text = match std::fs::read(dir.join(file)) {
+                Ok(text) => text,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => {
+                    return Err(error).with_context(|| {
+                        format!(
+                            "Failed to read {} to check its content",
+                            dir.join(file).display()
+                        )
+                    });
+                }
             };
             let text = String::from_utf8_lossy(&text);
             if let Some(line) = text.lines().find(|l| text_pattern.is_match(l)) {
@@ -503,7 +514,52 @@ pub(super) async fn assert_status(instance: &mut Instance, step: &StatusStep) ->
 mod tests {
     use std::collections::BTreeMap;
 
-    use super::metric_value;
+    use super::{assert_files, metric_value};
+
+    /// A `lacks-content` file that exists but can't be read fails the step,
+    /// rather than passing as if it lacked the content.
+    #[cfg(unix)]
+    #[test]
+    fn lacks_content_fails_on_an_unreadable_matching_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "spicescript-lacks-content-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock after epoch")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(dir.join("leases")).expect("create test dir");
+        let lease = dir.join("leases").join("writer.json");
+        std::fs::write(&lease, r#"{"holder":"scheduler"}"#).expect("write lease");
+        let lacks_content = [(
+            regex::Regex::new(r"writer\.json$").expect("path regex"),
+            regex::Regex::new("scheduler").expect("text regex"),
+        )];
+
+        // Readable: the forbidden content is reported.
+        let readable = assert_files(&dir, &[], &[], &[], &lacks_content, None)
+            .expect_err("a readable lease holding the content fails the step");
+        assert!(
+            format!("{readable:#}").contains("leases/writer.json has /scheduler/"),
+            "{readable:#}"
+        );
+
+        // Unreadable: the step still fails, naming the file it couldn't read.
+        std::fs::set_permissions(&lease, std::fs::Permissions::from_mode(0o000))
+            .expect("make the lease unreadable");
+        let unreadable = assert_files(&dir, &[], &[], &[], &lacks_content, None);
+        std::fs::set_permissions(&lease, std::fs::Permissions::from_mode(0o600))
+            .expect("restore permissions");
+        std::fs::remove_dir_all(&dir).expect("remove test dir");
+        let error = unreadable.expect_err("an unreadable matching file fails the step");
+        assert!(
+            format!("{error:#}").contains("writer.json to check its content"),
+            "{error:#}"
+        );
+    }
 
     #[test]
     fn metric_labels_are_read_as_quoted_escaped_values() {
