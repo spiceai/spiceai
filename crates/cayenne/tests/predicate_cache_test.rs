@@ -238,6 +238,7 @@ async fn count_vortex_files(dir: &Path) -> TestResult<usize> {
 }
 
 const LIKE: &str = "SELECT id, body FROM t WHERE body LIKE '%timeout%' ORDER BY id";
+const NOT_LIKE: &str = "SELECT id, body FROM t WHERE body NOT LIKE '%timeout%' ORDER BY id";
 
 /// A cacheable conjunct is evaluated on its first use, admitted and filled on
 /// its second, and answered from the cache from then on; every answer is the
@@ -412,23 +413,27 @@ async fn new_and_compacted_files_are_filled_as_written_and_retired_files_dropped
     let mut fixture = Fixture::new("pc_lifecycle").await?;
     fixture.insert(rows(0..2_000)?).await?;
     fixture.insert(rows(2_000..4_000)?).await?;
+    // `NOT LIKE` over the NULL bodies is NULL, so those rows must stay out of
+    // the positions a write records, as out of those a scan records.
     for _ in 0..2 {
         fixture.check(LIKE).await?;
+        fixture.check(NOT_LIKE).await?;
     }
     let admitted = fixture.counters();
-    assert_eq!(admitted.fills, 2, "precondition: the admitting scan filled both files");
+    assert_eq!(admitted.fills, 4, "precondition: the admitting scans filled both files");
 
     fixture.insert(rows(4_000..6_000)?).await?;
     let written = fixture.counters();
     assert_eq!(
         written.write_fills,
-        admitted.write_fills + 1,
-        "the insert evaluates the admitted conjunct on the rows it writes"
+        admitted.write_fills + 2,
+        "the insert evaluates both admitted conjuncts on the rows it writes"
     );
     fixture.check(LIKE).await?;
+    fixture.check(NOT_LIKE).await?;
     let grown = fixture.counters();
     assert_eq!(grown.fills, admitted.fills, "no file is evaluated by the scan");
-    assert_eq!(grown.hits, admitted.hits + 3, "all three files are answered");
+    assert_eq!(grown.hits, admitted.hits + 6, "all three files are answered, twice");
 
     assert!(
         fixture.table.force_full_compaction().await?,
@@ -436,10 +441,11 @@ async fn new_and_compacted_files_are_filled_as_written_and_retired_files_dropped
     );
     let compacted_writes = fixture.counters().write_fills - grown.write_fills;
     assert!(
-        compacted_writes > 0,
-        "compaction evaluates the conjunct on the files it writes"
+        compacted_writes > 0 && compacted_writes % 2 == 0,
+        "compaction evaluates both conjuncts on every file it writes: {compacted_writes}"
     );
     fixture.check(LIKE).await?;
+    fixture.check(NOT_LIKE).await?;
     let compacted = fixture.counters();
     assert_eq!(compacted.fills, grown.fills, "no file is evaluated by the scan");
     assert_eq!(compacted.hits, grown.hits + compacted_writes);
@@ -447,7 +453,7 @@ async fn new_and_compacted_files_are_filled_as_written_and_retired_files_dropped
     fixture.table.reclaim_retired_snapshots_now().await;
     let live = fixture.vortex_files().await?;
     assert_eq!(
-        u64::try_from(live)?,
+        2 * u64::try_from(live)?,
         compacted_writes,
         "precondition: only compaction's files are left"
     );
