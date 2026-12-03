@@ -551,13 +551,15 @@ impl AcceleratorEngineRegistry {
     }
 }
 
-/// Whether this instance writes an acceleration, and when it must reopen it;
-/// see [`DataAccelerator::writer_role`].
-#[derive(Debug)]
+/// Which instance writes an acceleration shared with other instances, and
+/// when it must be reopened; see [`DataAccelerator::writer_role`].
+#[derive(Clone, Debug)]
 pub struct WriterRole {
-    /// `true` while this instance writes the acceleration, changing when
-    /// another instance takes it over or this one does.
+    /// `true` while this instance writes the acceleration.
     pub writes: tokio::sync::watch::Receiver<bool>,
+    /// The instance that writes it, by its instance ID (`SPICE_INSTANCE_ID`):
+    /// this instance's own while it writes. `None` while it is not known.
+    pub writer: tokio::sync::watch::Receiver<Option<Arc<str>>>,
     /// Rises each time the acceleration must be reopened from what its
     /// location committed while the role stays the same: a write whose outcome
     /// could not be learned may have left the open table's in-memory view
@@ -933,6 +935,14 @@ pub trait DataAccelerator: Send + Sync {
         &self,
         source: &dyn AccelerationSource,
     ) -> Result<Option<String>, Box<dyn std::error::Error + Send + Sync>>;
+
+    /// Hand every acceleration this instance writes for other instances
+    /// sharing its location back to them, each at a commit boundary, so they
+    /// take over at once rather than once a lease lapses; this instance writes
+    /// none of them afterwards. Called first on a graceful shutdown. A no-op
+    /// for an engine whose accelerations no other instance writes. No default,
+    /// so every engine states which it is.
+    async fn release_writer_leases(&self);
 }
 
 /// Factory that re-runs the `create_accelerator_table` registry flow to

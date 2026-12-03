@@ -5308,15 +5308,27 @@ impl DataFusion {
         let replica = writer_role
             .as_ref()
             .is_some_and(|role| !*role.writes.borrow());
-        if writer_role.is_some() {
+        if let Some(role) = &writer_role {
+            self.runtime_status()
+                .set_dataset_writer(&dataset.name, role.writer.clone());
             // The writer records its completed initial load in the location;
             // a replica is ready from then on.
             let initial_load = shared_initial_load_record(dataset).await?;
             accelerated_table_builder.shared(if replica {
                 runtime_table::accelerated::SharedAcceleration::Replica { initial_load }
             } else {
-                runtime_table::accelerated::SharedAcceleration::Writer { initial_load }
+                let reloads = self.writer_role_changes.clone();
+                let name = dataset.name.clone();
+                runtime_table::accelerated::SharedAcceleration::Writer {
+                    initial_load,
+                    writes: role.writes.clone(),
+                    reload: Arc::new(move || {
+                        let _ = reloads.send(name.clone());
+                    }),
+                }
             });
+        } else {
+            accelerated_table_builder.record_not_shared();
         }
         if replica {
             // Never polled: the refresh that would consume it does not start.
@@ -8658,6 +8670,7 @@ mod writer_role_watch_tests {
         let (reopens, reopens_rx) = watch::channel(0_u64);
         let role = data_accelerator_api::WriterRole {
             writes: writes_rx,
+            writer: watch::channel(None).1,
             reopens: reopens_rx,
         };
         before_spawn(&writes, &reopens);

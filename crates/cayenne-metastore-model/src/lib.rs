@@ -31,6 +31,7 @@ mod state_rules;
 mod transactions;
 mod unknown_outcome;
 mod window;
+mod write_units;
 
 /// A finite checker invocation with an explicit expected downstream failure.
 #[derive(Clone, Copy, Debug)]
@@ -105,7 +106,10 @@ const RULE_NOT_REQUIRED: [&str; 14] = [
 ];
 
 /// Runs that check a property stronger than the design guarantees, and fail it.
-const STRONGER_PROPERTIES: [&str; 1] = ["replicas-readers-adoption-all-present"];
+const STRONGER_PROPERTIES: [&str; 2] = [
+    "replicas-readers-adoption-all-present",
+    "retention-deadline-all-present",
+];
 
 /// Runs that model the current code and reproduce a known defect in it.
 const CURRENT_DEFECTS: [&str; 3] = [
@@ -123,7 +127,7 @@ const CURRENT_DEFECTS: [&str; 3] = [
 /// (including the data-file replay),
 /// and the runs `crates/cayenne`'s mem-tier replay names directly. A test keeps
 /// this list equal to the runs those files name.
-const REPLAYED_AGAINST_CODE: [&str; 50] = [
+const REPLAYED_AGAINST_CODE: [&str; 54] = [
     "commits-restart-no-persist-before-send",
     "commits-restart-turnover",
     "data-files",
@@ -160,6 +164,10 @@ const REPLAYED_AGAINST_CODE: [&str; 50] = [
     "source-no-redelivery-skip",
     "source-position-before-data",
     "source-positions",
+    "standby-handoff",
+    "standby-handoff-three",
+    "standby-retake",
+    "standby-retake-split-generations",
     "transactions-txn-1-exhaust",
     "transactions-txn-no-coordinator-wait-0-exhaust",
     "transactions-txn-no-create-once-0-exhaust",
@@ -718,6 +726,142 @@ pub fn runs() -> Vec<Run> {
             failure: "healthy holder keeps its lease",
         },
         Run {
+            name: "standby-handoff",
+            family: "standby",
+            mode: "standby-handoff",
+            bound: 0,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "standby-handoff-three",
+            family: "standby",
+            mode: "standby-handoff-three",
+            bound: 0,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "standby-handoff-release-first",
+            family: "standby",
+            mode: "standby-handoff-release-first",
+            bound: 0,
+            seed: None,
+            failure: "no data write below the head's generation",
+        },
+        Run {
+            name: "standby-handoff-unnamed",
+            family: "standby",
+            mode: "standby-handoff-unnamed",
+            bound: 0,
+            seed: None,
+            failure: "a handed-over lease is taken without a lapse",
+        },
+        Run {
+            name: "standby-retake",
+            family: "standby",
+            mode: "standby-retake",
+            bound: 0,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "standby-retake-split-generations",
+            family: "standby",
+            mode: "standby-retake-split",
+            bound: 0,
+            seed: None,
+            failure: "a head takeover carries its lease's generation",
+        },
+        Run {
+            name: "standby-reads",
+            family: "standby",
+            mode: "standby-reads",
+            bound: 0,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "standby-reads-response-time",
+            family: "standby",
+            mode: "standby-reads-response-time",
+            bound: 0,
+            seed: None,
+            failure: "a query sees every commit acknowledged before it started",
+        },
+        Run {
+            name: "standby-reads-no-gate",
+            family: "standby",
+            mode: "standby-reads-no-gate",
+            bound: 0,
+            seed: None,
+            failure: "a query sees every commit acknowledged before it started",
+        },
+        Run {
+            name: "standby-reads-from-written",
+            family: "standby",
+            mode: "standby-reads-from-written",
+            bound: 0,
+            seed: None,
+            failure: "a query sees every commit acknowledged before it started",
+        },
+        Run {
+            name: "standby-reads-clock-rate",
+            family: "standby",
+            mode: "standby-reads-clock-rate",
+            bound: 0,
+            seed: None,
+            failure: "a query sees every commit acknowledged before it started",
+        },
+        Run {
+            name: "standby-reads-reclaim",
+            family: "standby",
+            mode: "standby-reads-reclaim",
+            bound: 0,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "standby-reads-reclaim-missing-as-empty",
+            family: "standby",
+            mode: "standby-reads-reclaim-missing-as-empty",
+            bound: 0,
+            seed: None,
+            failure: "rows or an error",
+        },
+        Run {
+            name: "standby-reads-boot-clock",
+            family: "standby",
+            mode: "standby-reads-boot-clock",
+            bound: 0,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "standby-reads-boot-clock-suspend-monotonic",
+            family: "standby",
+            mode: "standby-reads-boot-clock-suspend-monotonic",
+            bound: 0,
+            seed: None,
+            failure: "a query sees every commit acknowledged before it started",
+        },
+        Run {
+            name: "standby-reads-boot-clock-no-rate-margin",
+            family: "standby",
+            mode: "standby-reads-boot-clock-no-rate-margin",
+            bound: 0,
+            seed: None,
+            failure: "a query sees every commit acknowledged before it started",
+        },
+        Run {
+            name: "standby-reads-boot-clock-short-rate-margin",
+            family: "standby",
+            mode: "standby-reads-boot-clock-short-rate-margin",
+            bound: 0,
+            seed: None,
+            failure: "a query sees every commit acknowledged before it started",
+        },
+        Run {
             name: "standby-partition",
             family: "standby",
             mode: "standby-partition",
@@ -999,6 +1143,62 @@ pub fn runs() -> Vec<Run> {
             bound: 0,
             seed: None,
             failure: "a query within the retention never fails",
+        },
+        Run {
+            name: "retention-deadline",
+            family: "retention",
+            mode: "retention-deadline",
+            bound: 0,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "retention-deadline-no-margin",
+            family: "retention",
+            mode: "retention-deadline-no-margin",
+            bound: 0,
+            seed: None,
+            failure: "a query fails only past confirm_sent + T, as outlived",
+        },
+        Run {
+            name: "retention-deadline-from-start",
+            family: "retention",
+            mode: "retention-deadline-from-start",
+            bound: 0,
+            seed: None,
+            failure: "a query fails only past confirm_sent + T, as outlived",
+        },
+        Run {
+            name: "retention-deadline-response-time",
+            family: "retention",
+            mode: "retention-deadline-response-time",
+            bound: 0,
+            seed: None,
+            failure: "a query fails only past confirm_sent + T, as outlived",
+        },
+        Run {
+            name: "retention-deadline-ignores-deadline",
+            family: "retention",
+            mode: "retention-deadline-ignores-deadline",
+            bound: 0,
+            seed: None,
+            failure: "a query fails only past confirm_sent + T, as outlived",
+        },
+        Run {
+            name: "retention-deadline-missing-as-empty",
+            family: "retention",
+            mode: "retention-deadline-missing-as-empty",
+            bound: 0,
+            seed: None,
+            failure: "rows or an error",
+        },
+        Run {
+            name: "retention-deadline-all-present",
+            family: "retention",
+            mode: "retention-deadline-all-present",
+            bound: 0,
+            seed: None,
+            failure: "a replica read never finds a deleted object",
         },
         Run {
             name: "naming",
@@ -2979,6 +3179,53 @@ fn additional_runs() -> Vec<Run> {
             failure,
         });
     }
+    // Datasets that share a change source's consumer, leased as one unit.
+    for (name, failure) in [
+        ("write-units", ""),
+        (
+            "write-units-per-dataset",
+            "the slot never stalls on a change its consumer cannot apply",
+        ),
+    ] {
+        runs.push(Run {
+            name,
+            family: "write-units",
+            mode: name,
+            bound: 0,
+            seed: None,
+            failure,
+        });
+    }
+    // Instances that may disagree on a write unit's members.
+    for (name, failure) in [
+        ("write-units-grouping", ""),
+        (
+            "write-units-grouping-groups-unopened",
+            "every dataset that opens is written once the leases settle",
+        ),
+        (
+            "write-units-grouping-no-own-lease",
+            "at most one instance has data writes open on each dataset",
+        ),
+        (
+            "write-units-grouping-partial-own-lease",
+            "every dataset that opens is written once the leases settle",
+        ),
+        ("write-units-grouping-declined", ""),
+        (
+            "write-units-grouping-declined-no-own-lease",
+            "a dataset operated on alone has no data writes open elsewhere",
+        ),
+    ] {
+        runs.push(Run {
+            name,
+            family: "write-units-grouping",
+            mode: name,
+            bound: 0,
+            seed: None,
+            failure,
+        });
+    }
     // Persisted lookup-index runs, named for the data files they cover.
     for (name, failure) in [
         ("index-runs", ""),
@@ -3083,15 +3330,23 @@ where
         let mut actions = Vec::new();
         let mut failed: Vec<&str> = Vec::new();
         for _ in 0..max_steps {
-            let mut enabled = vec![];
-            model.actions(&state, &mut enabled);
+            // A model may list an action its `next_state` then refuses (the
+            // standby model lists every action of every instance), so the walk
+            // picks among the transitions that step, and ends only where none
+            // does, rather than at the first refused pick.
+            let mut listed = vec![];
+            model.actions(&state, &mut listed);
+            let mut enabled: Vec<(M::Action, M::State)> = listed
+                .into_iter()
+                .filter_map(|action| {
+                    let after = model.next_state(&state, action.clone())?;
+                    Some((action, after))
+                })
+                .collect();
             if enabled.is_empty() {
                 break;
             }
-            let action = enabled[next(enabled.len())].clone();
-            let Some(after) = model.next_state(&state, action.clone()) else {
-                break;
-            };
+            let (action, after) = enabled.swap_remove(next(enabled.len()));
             state = after;
             actions.push(action);
             for p in &properties {
@@ -3409,7 +3664,9 @@ fn required_witness(run: &Run, name: &str, expectation: &Expectation) -> bool {
     // including the lost GC commit, the stale delete and the root rebuild.
     let remote_retention_required = run.family == "retention"
         && run.failure.is_empty()
-        && (run.mode.contains("remote-gc") || run.mode.contains("checkpoint"))
+        && (run.mode.contains("remote-gc")
+            || run.mode.contains("checkpoint")
+            || run.mode.contains("deadline"))
         && *expectation == Expectation::Sometimes;
     let standby_required = matches!(
         run.family,
@@ -3776,13 +4033,21 @@ fn dispatch(r: Run, v: &mut impl Visitor) -> Option<bool> {
         "dataset-lifecycle" => v.visit(dataset_lifecycle::Protocol::new(r.mode, r.bound), r, None),
         "source-positions" => v.visit(source_positions::Protocol::new(r.mode, r.bound), r, None),
         "definitions" => v.visit(definitions::Protocol::new(r.mode), r, None),
+        "standby" if r.mode.contains("reads") => {
+            v.visit(standby::reads::Protocol::new(r.mode), r, None)
+        }
         "schema" => v.visit(schema::Protocol::new(r.mode), r, None),
         "standby" => v.visit(standby::Protocol::new(r.mode), r, None),
+        "write-units" => v.visit(write_units::Protocol::new(r.mode), r, None),
+        "write-units-grouping" => v.visit(write_units::grouping::Protocol::new(r.mode), r, None),
         "object-names" => v.visit(object_names::Protocol::new(r.mode, r.bound), r, None),
         "reads" => v.visit(reads::Protocol::new(r.mode, r.bound), r, None),
         "data-files" => v.visit(data_files::Protocol::new(r.mode, r.bound), r, None),
         "index-runs" => v.visit(index_runs::Protocol::new(r.mode), r, None),
         "action-compatibility" => v.visit(action_compatibility::Protocol::new(r.mode), r, None),
+        "retention" if r.mode.contains("deadline") => {
+            v.visit(retention::deadline::Protocol::new(r.mode), r, None)
+        }
         "retention" => v.visit(retention::Protocol::new(r.mode), r, None),
         "replicas" => v.visit(replicas::Protocol::new(r.mode), r, None),
         "commits" => v.visit(commits::Protocol::new(r.mode, r.bound), r, None),
@@ -3961,6 +4226,24 @@ pub fn data_file_steps(run: &str, actions: &[String]) -> Option<Vec<DataFileStep
         .into_iter()
         .find(|r| r.name == run && r.family == "data-files")?;
     data_files::steps(run.mode, run.bound, actions)
+}
+
+pub use standby::{
+    CommitOutcome as StandbyCommitOutcome, Step as StandbyStep, StepKind as StandbyStepKind,
+};
+
+/// The steps of the `standby` run `run` through `actions`, as a trace prints
+/// them: what each action did (a lease acquired or advanced, a head taken over
+/// or refused, a commit accepted, rebased or fenced) and the lease generation,
+/// head generation and committed changes after it, for a replay to compare
+/// with the implementation. `None` for an unknown run or an action that is not
+/// enabled.
+#[must_use]
+pub fn standby_steps(run: &str, actions: &[String]) -> Option<Vec<StandbyStep>> {
+    let run = runs()
+        .into_iter()
+        .find(|r| r.name == run && r.family == "standby")?;
+    standby::steps(run.mode, actions)
 }
 
 /// Problems with the model citations in design documents: a cited run that does
@@ -4226,7 +4509,7 @@ mod explorer_tests {
             .filter(|f| !TEXT_ONLY.contains(f))
             .collect();
         assert_eq!(render.drawn, expected);
-        assert_eq!(render.families.len(), 29, "{:?}", render.families);
+        assert_eq!(render.families.len(), 31, "{:?}", render.families);
         assert!(
             render.steps > 10_000,
             "only {} steps rendered",
