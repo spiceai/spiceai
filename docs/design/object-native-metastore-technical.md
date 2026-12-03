@@ -2183,17 +2183,21 @@ committed file sets, CDC, and the data-file lifecycle.
 - **PostgreSQL consumer identity and rollback:** an object-native dataset's
   generated slot is named for the dataset and the identity recorded in its state
   location. Instances sharing that location share the slot; another location
-  has its own consumer. The SQLite copy retained for rollback keeps its
-  instance-scoped default slot.
-  Acknowledging the object-native copy therefore does not advance the SQLite
-  copy's default slot. An explicitly configured slot keeps its configured name
-  across upgrades: if its acknowledged position exceeds the durable position in
-  the copy being opened, that copy rebuilds from the source before resuming.
-  Separate slots can retain WAL independently while either copy is stopped;
-  the upgrade does not drop the rollback copy's slot.
+  has its own consumer. The SQLite copy retained for rollback used an
+  instance-scoped default slot, which nothing consumes after the upgrade. Once
+  the location-scoped slot is in place, the attaching writer drops that slot if
+  it is inactive, so the source does not retain WAL for it
+  ([#16917](https://github.com/spiceai/spiceai/pull/16917)). A rollback finds
+  the slot missing and rebuilds from the source (`rebuild_cause=retention_lost`).
+  An explicitly configured slot keeps its configured name across upgrades: if
+  its acknowledged position exceeds the durable position in the copy being
+  opened, that copy rebuilds from the source before resuming
+  (`rebuild_cause=acknowledged_past`).
   The engine check is `test/spicescript/cayenne-vnext-rollback.yaml`: both slot
   policies against both release lines, with source row oracles, slot identities
-  and positions, and a rebuild required only for the explicitly shared slot.
+  and positions; a default slot is dropped after the upgrade and a rollback
+  rebuilds with `rebuild_cause=retention_lost`, and a rebuild is also required
+  for the explicitly shared slot after the upgraded copy has acknowledged past it.
 - **Prerequisites:** data placement (step 6). Until then data files are on the
   writer's local disk, so a standby could neither read them nor take over
   (model: `standby-local-files`).
