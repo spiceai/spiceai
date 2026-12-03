@@ -10,6 +10,7 @@ actions/checkout keeps an existing repository's local config and hooks. So:
 Each test runs the action's own `run:` step under bash, in a temporary directory.
 """
 
+import json
 import os
 import shutil
 import subprocess
@@ -181,7 +182,8 @@ class PushSnapChangesConfigTest(unittest.TestCase):
             'case " $* " in *" --repo "*|*" -R "*) exit 0 ;; esac\n'
             'if [ -z "${GH_REPO:-}" ] && [ -z "$(git remote 2>/dev/null)" ]; then\n'
             '  echo "no git remotes found" >&2; exit 1\n'
-            "fi\n")
+            "fi\n"
+            f'if [ "$1 $2" = "pr list" ] && [ -f "{self.tmp / "prs.json"}" ]; then cat "{self.tmp / "prs.json"}"; fi\n')
         (self.bin / "gh").chmod(0o755)
 
     def run_step(self, workspace=None):
@@ -257,6 +259,27 @@ class PushSnapChangesConfigTest(unittest.TestCase):
         self.assertIn(f"Generated at {commit[:12]} by file://{self.server}/owner/repo/actions/runs/7:", create)
         self.assertIn(f"$ flow: job snapshot update\ncommitted {commit[:12]}\n```", create)
         self.assertFalse(self.marker.exists(), "the checkout's copy of a script ran")
+
+    def test_only_this_repositorys_superseded_pull_requests_are_closed(self):
+        server = self.server / "owner" / "repo.git"
+        for branch in ("snapshot-update/job-5", "snapshot-update/job-6"):
+            git(server, "branch", branch, self.base)
+        marker = "Automated snapshot update from workflow run [#1](x).\n\n<!-- spice-snapshot-update -->"
+        # An earlier run's pull request, and a fork's with a branch of the same name as one of ours.
+        (self.tmp / "prs.json").write_text(json.dumps([
+            {"number": 5, "title": "x", "headRefName": "snapshot-update/job-5", "isCrossRepository": False,
+             "author": {"login": "github-actions[bot]"}, "body": marker, "url": "https://example.invalid/pull/5"},
+            {"number": 6, "title": "x", "headRefName": "snapshot-update/job-6", "isCrossRepository": True,
+             "author": {"login": "someone"}, "body": marker, "url": "https://example.invalid/pull/6"},
+        ]))
+        (self.repo / "a.snap").write_text("updated\n")
+        proc = self.run_step()
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        calls = self.calls.read_text()
+        self.assertIn("gh pr close 5 ", calls)
+        self.assertNotIn("gh pr close 6 ", calls)
+        self.assertEqual(self.pushed(), ["refs/heads/snapshot-update/job-6", "refs/heads/snapshot-update/job-7",
+                                         "refs/heads/trunk"])
 
     def test_an_evidence_section_that_fails_pushes_nothing_and_opens_no_pull_request(self):
         (self.action_scripts / "bot_pr_evidence.sh").write_text("echo partial; exit 3\n")

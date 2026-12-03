@@ -121,11 +121,13 @@ runs:
         # base with the same title: the one above supersedes it. Matching the base keeps
         # a manual branch run from closing the scheduled trunk PRs (or vice versa), and
         # matching this job's branches keeps jobs that share the default title
-        # (integration_models.yml) from closing each other's PRs, which hold other files.
+        # (integration_models.yml) from closing each other's PRs, which hold other files. A fork's
+        # pull request is never this job's, even from a branch of the same name as one of its own.
         EXISTING_PR_JSON="$(mktemp "$snap_git/prs.XXXXXX")"
-        gh pr list --state open --base "${BASE_BRANCH}" --limit 100 --json number,title,headRefName,author,body,url > "${EXISTING_PR_JSON}"
+        gh pr list --state open --base "${BASE_BRANCH}" --limit 100 --json number,title,headRefName,isCrossRepository,author,body,url > "${EXISTING_PR_JSON}"
         jq -r --arg title "${PR_TITLE}" --arg url "${PR_URL}" --arg prefix "${BRANCH_PREFIX}" '
           [.[]
+            | select(.isCrossRepository | not)
             | select(.title == $title)
             | select(.url != $url)
             # Run IDs are all digits, so job "test" does not claim "test-models" branches.
