@@ -2092,7 +2092,8 @@ class CheckHashedPythonInstallsTest(unittest.TestCase):
                     "pip3.12 install b", "pip install b  # --require-hashes",
                     "pip install --index-url=https://x/--require-hashes b",
                     "pip --index-url https://pypi.example/simple install b",
-                    '"$RUNNER_TEMP/venv/bin/pip" install b', "'/opt/venv/bin/pip3' -q install b"):
+                    '"$RUNNER_TEMP/venv/bin/pip" install b', "'/opt/venv/bin/pip3' -q install b",
+                    '"$RUNNER_TEMP/venv/bin/pip"\'\' install b'):
             with self.subTest(run=run):
                 self.assertEqual(len(self.problems(run, job)), 1, run)
         self.assertEqual(

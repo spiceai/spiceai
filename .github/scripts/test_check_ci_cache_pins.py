@@ -384,10 +384,13 @@ class CheckCiCachePinsTest(unittest.TestCase):
         text = path.read_text()
         hashed = '"$RUNNER_TEMP/spicescript-sqlite/bin/python" -m pip install --require-hashes'
         self.assertIn(hashed, text)
-        path.write_text(text.replace(hashed, '"$RUNNER_TEMP/spicescript-sqlite/bin/pip" install requests\n        ' + hashed))
-        result = self.run_check()
-        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-        self.assertIn('runs `"$RUNNER_TEMP/spicescript-sqlite/bin/pip" install requests` without --require-hashes', result.stdout)
+        # bash joins an empty quoted string to the word before it, so the second is still `pip install`.
+        for pip in ('"$RUNNER_TEMP/spicescript-sqlite/bin/pip"', '"$RUNNER_TEMP/spicescript-sqlite/bin/pip"\'\''):
+            with self.subTest(pip=pip):
+                path.write_text(text.replace(hashed, f"{pip} install requests\n        {hashed}"))
+                result = self.run_check()
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn(f"runs `{pip} install requests` without --require-hashes", result.stdout)
 
     def test_the_ducklake_bootstrap_pins_the_newest_listed_duckdb(self):
         path = self.tmp / "test/duckdb_versions.json"
