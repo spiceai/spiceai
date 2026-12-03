@@ -1,0 +1,18 @@
+# file[parquet]-cayenne[file]-layouts.yaml on `cayenne_vnext` (bench only).
+# Layouts with `partition` are left out: `cayenne_vnext` refuses `partition_by`.
+tests:
+  bench:
+    spicepod_path: accelerated/file[parquet]-cayenne[file]-vnext.yaml
+    ready_wait: 300
+    query_set: tpch
+    runner_type: spiceai-dev-runners
+    validate_results: true
+    layouts:
+      - primary_key
+      - indexes
+      - sort
+      - cluster
+      - time_column
+      - primary_key,indexes
+      - primary_key,sort,time_column
+      - primary_key,indexes,sort,time_column
