@@ -2224,3 +2224,428 @@ async fn a_partition_writer_that_finds_a_takeover_mid_scan_shows_a_write_across_
         a.requests.clear_rules();
     }
 }
+
+#[cfg(feature = "partition-table-provider")]
+mod parent {
+    //! Queries of the partitioned table itself on a taken-over partition's
+    //! former writer, as the accelerator serves it: the union of its
+    //! partitions' tables, planned at one snapshot of the dataset. A query
+    //! plans one partition, then its read of the other partition's head is held
+    //! at the instance's store while another instance takes the first over and
+    //! writes across both.
+
+    use super::*;
+    use arrow::array::StringArray;
+    use arrow::datatypes::SchemaRef;
+    use cayenne::CayennePartitionCreator;
+    use datafusion::prelude::{SessionContext, col};
+    use datafusion_table_providers::UnsupportedTypeAction;
+    use runtime_table_partition::expression::PartitionedBy;
+    use runtime_table_partition::provider::PartitionTableProvider;
+
+    /// The partition column is stored in each row, as the accelerator writes it.
+    fn schema() -> SchemaRef {
+        Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("region", DataType::Utf8, false),
+        ]))
+    }
+
+    fn rows(table: &str, region: &str, ids: &[i64], sequence: i64) -> InlinedData {
+        let batch = RecordBatch::try_new(
+            schema(),
+            vec![
+                Arc::new(Int64Array::from(ids.to_vec())),
+                Arc::new(StringArray::from(vec![region; ids.len()])),
+            ],
+        )
+        .expect("batch");
+        let mut ipc = Vec::new();
+        {
+            let mut writer =
+                arrow::ipc::writer::StreamWriter::try_new(&mut ipc, &schema()).expect("writer");
+            writer.write(&batch).expect("write IPC");
+            writer.finish().expect("finish IPC");
+        }
+        InlinedData {
+            inlined_id: uuid::Uuid::now_v7().to_string(),
+            table_id: table.into(),
+            partition_key: None,
+            data_ipc: ipc,
+            record_count: i64::try_from(ids.len()).expect("row count"),
+            sequence_number: sequence,
+            created_at: String::new(),
+        }
+    }
+
+    async fn commit(instance: &Instance, value: &str, ids: &[i64]) -> cayenne::CatalogResult<()> {
+        let child = instance.child(value).await;
+        cayenne::catalog::with_deferred_commits(async {
+            let sequence = instance.catalog.reserve_sequence_numbers(&child, 1).await?;
+            instance
+                .catalog
+                .add_inlined_data(rows(&child, value, ids, sequence))
+                .await?;
+            instance.catalog.commit_pending_for(&child).await
+        })
+        .await
+    }
+
+    /// Replace both partitions' rows in one write across their logs.
+    async fn overwrite(
+        instance: &Instance,
+        east: &[i64],
+        west: &[i64],
+    ) -> cayenne::CatalogResult<()> {
+        let (east_id, west_id) = (instance.child(EAST).await, instance.child(WEST).await);
+        let east_seq = instance
+            .catalog
+            .reserve_sequence_numbers(&east_id, 1)
+            .await?;
+        let west_seq = instance
+            .catalog
+            .reserve_sequence_numbers(&west_id, 1)
+            .await?;
+        let east_rows = rows(&east_id, EAST, east, east_seq);
+        let west_rows = rows(&west_id, WEST, west, west_seq);
+        let east_snapshot = uuid::Uuid::now_v7().to_string();
+        let west_snapshot = uuid::Uuid::now_v7().to_string();
+        instance
+            .catalog
+            .commit_overwrites(&[
+                OverwriteCommit {
+                    table_id: &east_id,
+                    new_snapshot_id: &east_snapshot,
+                    inlined: Some(&east_rows),
+                    delete_files: &[],
+                    files: None,
+                },
+                OverwriteCommit {
+                    table_id: &west_id,
+                    new_snapshot_id: &west_snapshot,
+                    inlined: Some(&west_rows),
+                    delete_files: &[],
+                    files: None,
+                },
+            ])
+            .await
+    }
+
+    /// A writes `east` (row 1) and `west` (row 2), then is assigned `east`
+    /// alone and hands `west` back; C is assigned `west` and takes it. Both
+    /// leases are long, so neither lapses within a test.
+    async fn a_writes_east_and_c_west(location: &Location) -> (Instance, Arc<Instance>) {
+        let a = Instance::start(location, "a", LONG_LEASE).await;
+        let parent = a
+            .catalog
+            .create_table_with_log_shape(
+                CreateTableOptions {
+                    schema: schema(),
+                    ..options(DATASET, true)
+                },
+                LogShape::Partition,
+            )
+            .await
+            .expect("create the dataset");
+        a.hold(&[EAST, WEST])
+            .await
+            .expect("hold before registration");
+        for value in [EAST, WEST] {
+            a.catalog
+                .add_partition(PartitionMetadata::new_composite(
+                    parent.clone(),
+                    vec!["region".into()],
+                    values(value),
+                    DATA.into(),
+                    false,
+                ))
+                .await
+                .expect("register the partition");
+        }
+        commit(&a, EAST, &[1]).await.expect("A writes east");
+        commit(&a, WEST, &[2]).await.expect("A writes west");
+        a.hold(&[EAST]).await.expect("A hands west back");
+        let c = Arc::new(Instance::start(location, "c", LONG_LEASE).await);
+        c.hold(&[WEST]).await.expect("C takes west");
+        wait_for(WAIT, "A writes east only", || {
+            a.writes(EAST) && !a.writes(WEST)
+        })
+        .await;
+        wait_for(WAIT, "C writes west only", || {
+            c.writes(WEST) && !c.writes(EAST)
+        })
+        .await;
+        (a, c)
+    }
+
+    /// The partitioned table `orders` on `a`'s catalog, for `ctx`.
+    async fn partitioned_table(a: &Instance, ctx: &SessionContext) -> PartitionTableProvider {
+        let parent = a
+            .catalog
+            .get_table(DATASET)
+            .await
+            .expect("the dataset")
+            .table_id;
+        let partition_by = vec![PartitionedBy {
+            name: "region".into(),
+            expression: col("region"),
+        }];
+        let creator = CayennePartitionCreator::new(
+            DATASET.into(),
+            std::path::PathBuf::from(DATA),
+            partition_by.clone(),
+            schema(),
+            Arc::clone(&a.catalog) as Arc<dyn MetadataCatalog>,
+            parent,
+            UnsupportedTypeAction::Error,
+            Vec::new(),
+            None,
+            VortexConfig::default(),
+            Some(cayenne::metadata::ObjectStoreConfig {
+                url: url::Url::parse(DATA).expect("data url"),
+                store: Arc::clone(&a.requests) as Arc<dyn ObjectStore>,
+            }),
+            Vec::new(),
+            None,
+            ctx.runtime_env(),
+        );
+        PartitionTableProvider::new(Arc::new(creator), partition_by, schema())
+            .await
+            .expect("the partitioned table")
+    }
+
+    /// The ids a query of the partitioned table returns, sorted.
+    async fn dataset_ids(ctx: &SessionContext) -> Vec<i64> {
+        let mut ids: Vec<i64> = ctx
+            .sql(&format!("SELECT id FROM {DATASET}"))
+            .await
+            .expect("plan")
+            .collect()
+            .await
+            .expect("execute")
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .expect("id")
+                    .values()
+                    .to_vec()
+            })
+            .collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    /// The reads of `heads` that `instance` sent from its `since`th request on.
+    fn head_reads_since(instance: &Instance, since: usize, heads: &[Path; 2]) -> Vec<Path> {
+        instance.requests.log()[since..]
+            .iter()
+            .filter(|request| {
+                matches!(request.op, Op::Get | Op::GetConditional) && heads.contains(&request.path)
+            })
+            .map(|request| request.path.clone())
+            .collect()
+    }
+
+    /// The partitioned table on A, registered in a session whose queries plan
+    /// partition `first` before the other, and the two partitions' heads in
+    /// that order. A query plans its partitions in the order of its table's
+    /// map of them, which [`PartitionTableProvider::partition_table_providers`]
+    /// lists, so the table is registered again until that order starts with
+    /// `first`. A query of it returns rows 1 and 2.
+    async fn parent_planning_first(
+        a: &Instance,
+        location: &Location,
+        first: &str,
+    ) -> (SessionContext, [Path; 2]) {
+        let second = if first == EAST { WEST } else { EAST };
+        let heads = [
+            location.partition_log(first).await.join("head"),
+            location.partition_log(second).await.join("head"),
+        ];
+        for _ in 0..64 {
+            let ctx = SessionContext::new();
+            let provider = Arc::new(partitioned_table(a, &ctx).await);
+            let order: Vec<String> = provider
+                .partition_table_providers()
+                .await
+                .iter()
+                .map(|child| {
+                    child
+                        .downcast_ref::<cayenne::CayenneTableProvider>()
+                        .expect("a partition's Cayenne table")
+                        .table_name()
+                        .to_string()
+                })
+                .collect();
+            assert_eq!(order.len(), 2, "both partitions: {order:?}");
+            if order[0] == child_name(first) {
+                ctx.register_table(DATASET, provider)
+                    .expect("register the partitioned table");
+                assert_eq!(dataset_ids(&ctx).await, [1, 2], "before");
+                return (ctx, heads);
+            }
+        }
+        panic!("no registration planned {first} first");
+    }
+
+    /// Run a query of the partitioned table on A with its read of the second
+    /// partition's head held at A's store, so after it planned the first,
+    /// until `step` finishes; the query's ids and `step`'s output.
+    async fn query_around<T>(
+        a: &Instance,
+        ctx: &SessionContext,
+        heads: &[Path; 2],
+        step: impl std::future::Future<Output = T>,
+    ) -> (Vec<i64>, T) {
+        let since = a.requests.log().len();
+        let second = heads[1].clone();
+        a.requests.gate_polls(move |path: &Path| path == &second);
+        let mut query = tokio::spawn({
+            let ctx = ctx.clone();
+            async move { dataset_ids(&ctx).await }
+        });
+        tokio::select! {
+            () = a.requests.wait_gated(1) => {}
+            finished = &mut query => panic!(
+                "the query planned its second partition without reading its head: {finished:?}"
+            ),
+            () = tokio::time::sleep(WAIT) => panic!(
+                "the query reads its second partition's head within {WAIT:?}"
+            ),
+        }
+        let reads = head_reads_since(a, since, heads);
+        assert!(
+            reads.iter().all(|head| head == &heads[0]),
+            "the query read no other head before its second partition's: {reads:?}"
+        );
+        assert!(
+            !query.is_finished(),
+            "the query waits at its second partition"
+        );
+        let stepped = step.await;
+        a.requests.open_reads();
+        let ids = tokio::time::timeout(WAIT, query)
+            .await
+            .expect("the query finishes")
+            .expect("the query's task");
+        (ids, stepped)
+    }
+
+    /// regression test: A writes `east` and serves `west`, which C writes. A
+    /// query of the partitioned table on A plans one partition; then C, while
+    /// A's lease on `east` is live and its data-write gate open, takes `east`
+    /// over and commits a write replacing both partitions' rows; then the
+    /// query plans the other partition. It returns the write in both
+    /// partitions, exactly, never one partition from before it and the other
+    /// from after; in each plan order.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_query_of_the_partitioned_table_spanning_a_takeover_and_write_shows_the_write_whole()
+    {
+        for local in [false, true] {
+            for first in [EAST, WEST] {
+                let step = format!("local={local}, {first} planned first");
+                let location = Location::new(local);
+                let (a, c) = a_writes_east_and_c_west(&location).await;
+                let (ctx, heads) = parent_planning_first(&a, &location, first).await;
+                let (ids, ()) = query_around(&a, &ctx, &heads, async {
+                    c.hold(&[EAST, WEST]).await.expect("C takes east over");
+                    overwrite(&c, &[10, 11], &[20])
+                        .await
+                        .expect("C replaces both partitions' rows");
+                    assert!(
+                        a.writes(EAST),
+                        "{step}: A has not renewed since, so its gate is open"
+                    );
+                })
+                .await;
+                assert_eq!(ids, [10, 11, 20], "{step}: the query");
+                assert!(!a.writes(EAST), "{step}: A stopped writing east");
+                assert_eq!(
+                    dataset_ids(&ctx).await,
+                    [10, 11, 20],
+                    "{step}: the next query"
+                );
+            }
+        }
+    }
+
+    /// A writes `east` and serves `west`, which C writes. A query of the
+    /// partitioned table on A plans one partition; then C takes `east` over
+    /// and commits a write replacing both partitions' rows through a
+    /// transaction whose decision lands while its `Resolve` in `east`'s log is
+    /// held in flight; then the query plans the other partition. A, its gate on
+    /// `east` still open, finds C's head there, so it stops writing `east` and
+    /// reads it as a replica, with the write prepared and unresolved: the
+    /// query returns the write in both partitions, exactly, while `east`'s
+    /// `Resolve` is still held; in each plan order.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_query_that_turns_a_writer_into_a_replica_shows_a_decided_write_whose_resolve_is_held()
+     {
+        for local in [false, true] {
+            for first in [EAST, WEST] {
+                let step = format!("local={local}, {first} planned first");
+                let location = Location::new(local);
+                let (a, c) = a_writes_east_and_c_west(&location).await;
+                let (ctx, heads) = parent_planning_first(&a, &location, first).await;
+                let east_head = location.partition_log(EAST).await.join("head");
+                let (ids, (write, resolve)) = query_around(&a, &ctx, &heads, async {
+                    c.hold(&[EAST, WEST]).await.expect("C takes east over");
+                    c.requests.arm(Op::Create, is_decision, Fault::Hold);
+                    let write = tokio::spawn({
+                        let c = Arc::clone(&c);
+                        async move { overwrite(&c, &[10, 11], &[20]).await }
+                    });
+                    let decision = tokio::time::timeout(WAIT, c.requests.wait_held(None))
+                        .await
+                        .expect("C sends the decision");
+                    assert_eq!(prepared(&location, EAST).await, 1, "{step}: east prepared");
+                    assert_eq!(prepared(&location, WEST).await, 1, "{step}: west prepared");
+                    let held = east_head.clone();
+                    c.requests
+                        .arm(Op::Cas, move |path: &Path| path == &held, Fault::Hold);
+                    c.requests
+                        .deliver(decision)
+                        .await
+                        .expect("the decision lands");
+                    c.requests.respond(decision).expect("answer the decision");
+                    let resolve = tokio::time::timeout(WAIT, c.requests.wait_held(Some(decision)))
+                        .await
+                        .expect("C sends east's Resolve");
+                    assert!(
+                        a.writes(EAST),
+                        "{step}: A has not renewed since, so its gate is open"
+                    );
+                    (write, resolve)
+                })
+                .await;
+                assert_eq!(
+                    prepared(&location, EAST).await,
+                    1,
+                    "{step}: east's Resolve is still held"
+                );
+                assert_eq!(ids, [10, 11, 20], "{step}: the query");
+                assert!(!a.writes(EAST), "{step}: A stopped writing east");
+                assert_eq!(
+                    dataset_ids(&ctx).await,
+                    [10, 11, 20],
+                    "{step}: the next query, east's Resolve still held"
+                );
+                c.release(resolve).await;
+                tokio::time::timeout(WAIT, write)
+                    .await
+                    .expect("the write finishes")
+                    .expect("the write's task")
+                    .expect("the write commits");
+                assert_eq!(prepared(&location, EAST).await, 0, "{step}: east resolved");
+                assert_eq!(
+                    dataset_ids(&ctx).await,
+                    [10, 11, 20],
+                    "{step}: once resolved"
+                );
+            }
+        }
+    }
+}
