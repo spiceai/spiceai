@@ -24,9 +24,11 @@ limitations under the License.
 //! `time_column > now() - retention_period OR time_column IS NULL`, whatever the engine
 //! mode, refresh mode, and `retention_check_enabled` setting.
 //!
-//! One row expires shortly after the load. With `retention_check_enabled`, the test waits
-//! (bounded) until a retention pass has deleted it, so the NULL-row check after it runs
-//! against a retention task that demonstrably executed a delete.
+//! One row expires shortly after the load. Cayenne hides expired rows at scan time, so a
+//! row vanishing from queries proves nothing about deletion; the test instead waits
+//! (bounded) for the retention worker's own `[retention] Evicted N records for <dataset>`
+//! line with N >= 1, so the NULL-row check after it runs against a retention task that
+//! demonstrably deleted a row. Datasets without a retention check must log no such line.
 
 #![cfg(not(windows))]
 #![recursion_limit = "256"]
@@ -40,7 +42,7 @@ use std::{
     collections::HashMap,
     fmt::Write as _,
     path::Path,
-    sync::Arc,
+    sync::{Arc, LazyLock, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -54,6 +56,7 @@ use spicepod::{
     component::dataset::Dataset,
     param::Params,
 };
+use tracing_subscriber::fmt::MakeWriter;
 
 /// Rows whose `ts` is inside the 10 minute retention window.
 const LIVE_ROWS: usize = 6;
@@ -74,6 +77,58 @@ fn format_ts(epoch_seconds: u64) -> String {
         .expect("valid timestamp")
         .format("%Y-%m-%dT%H:%M:%S")
         .to_string()
+}
+
+/// Everything logged by any thread of this test binary; retention runs on worker threads,
+/// so a thread-local subscriber would miss its lines.
+static LOGS: LazyLock<Arc<Mutex<Vec<u8>>>> = LazyLock::new(|| {
+    let logs = Arc::new(Mutex::new(Vec::new()));
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(CapturedLogs(Arc::clone(&logs)))
+        .finish();
+    tracing::subscriber::set_global_default(subscriber)
+        .expect("the log capture must be the only global subscriber");
+    logs
+});
+
+#[derive(Clone)]
+struct CapturedLogs(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for CapturedLogs {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0
+            .lock()
+            .expect("log buffer lock")
+            .extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> MakeWriter<'a> for CapturedLogs {
+    type Writer = Self;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+/// Rows the retention worker reported deleting from `dataset`, summed over its
+/// `[retention] Evicted N records for <dataset>` lines.
+fn evicted(dataset: &str) -> u64 {
+    let logs = String::from_utf8_lossy(&LOGS.lock().expect("log buffer lock")).into_owned();
+    let suffix = format!(" records for {dataset}");
+    logs.lines()
+        .filter_map(|line| {
+            let (_, rest) = line.split_once("[retention] Evicted ")?;
+            let count = rest.strip_suffix(&suffix)?;
+            count.parse::<u64>().ok()
+        })
+        .sum()
 }
 
 /// A CSV with [`LIVE_ROWS`] live rows, [`EXPIRED_ROWS`] expired rows, [`NULL_ROWS`]
@@ -222,6 +277,7 @@ async fn observe(rt: &Arc<Runtime>, table: &str) -> (i64, i64, i64) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn retention_period_keeps_null_time_rows_at_load_and_after_retention_runs() {
+    LazyLock::force(&LOGS);
     let dir = tempfile::tempdir().expect("temp dir");
     let source = dir.path().join("source.csv");
     write_source(&source);
@@ -270,35 +326,45 @@ async fn retention_period_keeps_null_time_rows_at_load_and_after_retention_runs(
         }
     }
 
-    // Wait until the expiring row has left the window, then (bounded) until every case
-    // with a retention check has deleted it: a retention pass demonstrably ran a delete.
+    // Wait until the expiring row has left the window, then (bounded) until the retention
+    // worker of every case with a retention check reports deleting it. Scans already hide
+    // the expired row, so only the worker's own report is evidence of a delete.
     tokio::time::sleep(EXPIRES_AFTER.saturating_sub(written.elapsed())).await;
     let deadline = std::time::Instant::now() + RETENTION_DEADLINE;
     for case in CASES.iter().filter(|case| case.retention_check_enabled) {
-        let expiring = format!(
-            "SELECT COUNT(*) FROM {} WHERE id = {EXPIRING_ID}",
-            case.name
-        );
-        while scalar(&rt, &expiring).await != 0 && std::time::Instant::now() < deadline {
+        while evicted(case.name) == 0 && std::time::Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
+        let deleted = evicted(case.name);
         let observed = observe(&rt, case.name).await;
-        eprintln!("after a retention delete: {}: {observed:?}", case.name);
+        eprintln!(
+            "after a retention delete: {}: evicted={deleted} {observed:?}",
+            case.name
+        );
+        if deleted == 0 {
+            failures.push(format!(
+                "{}: the retention worker reported no deleted row within {RETENTION_DEADLINE:?}",
+                case.name
+            ));
+        }
         if observed != (live + nulls, nulls, 0) {
             failures.push(format!(
                 "after a retention delete: {}: (count, nulls, expired_visible) = {observed:?}, \
-                 expected ({}, {nulls}, 0) within {RETENTION_DEADLINE:?}",
+                 expected ({}, {nulls}, 0)",
                 case.name,
                 live + nulls
             ));
         }
     }
-    // Without a retention check nothing deletes rows, and the NULL rows stay.
+    // Without a retention check no worker deletes rows: no eviction is reported, and the
+    // NULL rows stay.
     for case in CASES.iter().filter(|case| !case.retention_check_enabled) {
+        let deleted = evicted(case.name);
         let (_, null_rows, _) = observe(&rt, case.name).await;
-        if null_rows != nulls {
+        if deleted != 0 || null_rows != nulls {
             failures.push(format!(
-                "without a retention check: {}: nulls = {null_rows}, expected {nulls}",
+                "without a retention check: {}: evicted = {deleted}, nulls = {null_rows}, \
+                 expected 0 and {nulls}",
                 case.name
             ));
         }
