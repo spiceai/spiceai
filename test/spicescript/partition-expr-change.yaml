@@ -1,0 +1,75 @@
+name: partition-expr-change
+description: >
+  Changing a `partition_by` expression that keeps its partition label
+  (bucket(8, id) -> bucket(3, id)) never serves wrong rows after a restart.
+  Under full refresh the acceleration is rebuilt from the source and a filter
+  on the partition expression returns every matching row. Under change capture
+  a rebuild would lose changes, so the dataset is refused with a message naming
+  both expressions, and restoring the original expression serves the stored
+  rows again.
+
+sources:
+  src: { kind: postgres }
+
+matrix:
+  refresh_mode: [full, changes]
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: partition-expr-change
+  datasets:
+    - from: postgres:public.t
+      name: t
+      params: ${sources.src.params}
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: '${matrix.refresh_mode}'
+        refresh_check_interval: 1h
+        primary_key: id
+        partition_by: ['bucket(8, id)']
+
+defaults:
+  expect: { oracle: src }
+
+steps:
+  - source-exec:
+      src: CREATE TABLE t (id bigint PRIMARY KEY, v int NOT NULL); INSERT INTO t SELECT i, i FROM generate_series(1, 200) i;
+  - start: {}
+  - query: SELECT count(*) AS n FROM t WHERE id IN (5, 17, 42, 77, 123, 199)
+    expect: { rows: [['6']] }
+    eventually: 60s
+
+  # Same label (`expr0`), different expression: the stored partitions were
+  # bucketed by the old one, so pruning them by the new one would skip rows.
+  - restart:
+      ready: false
+      patch: { datasets: { t: { acceleration: { partition_by: ['bucket(3, id)'] } } } }
+
+  # Full refresh: rebuilt from the source under the new expression.
+  - query: SELECT count(*) AS n FROM t WHERE id IN (5, 17, 42, 77, 123, 199)
+    expect: { rows: [['6']] }
+    eventually: 60s
+    when: { refresh_mode: full }
+  - query: SELECT * FROM t
+    eventually: 60s
+    when: { refresh_mode: full }
+
+  # Change capture: refused, naming the stored and the new expression.
+  - assert-status: { dataset: t, status: Error, message-contains: 'bucket(8, id)' }
+    eventually: 60s
+    when: { refresh_mode: changes }
+  - assert-status: { dataset: t, status: Error, message-contains: 'bucket(3, id)' }
+    when: { refresh_mode: changes }
+  - restart:
+      patch: { datasets: { t: { acceleration: { partition_by: ['bucket(8, id)'] } } } }
+    when: { refresh_mode: changes }
+  - query: SELECT count(*) AS n FROM t WHERE id IN (5, 17, 42, 77, 123, 199)
+    expect: { rows: [['6']] }
+    eventually: 60s
+    when: { refresh_mode: changes }
+  - query: SELECT * FROM t
+    eventually: 60s
+    when: { refresh_mode: changes }
