@@ -1242,7 +1242,10 @@ pub(crate) mod tests {
                 assert!(store.insert(entry(cache.id, name, &conjunct), positions(0..4)));
             }
             // Another table's file of the same name is not this table's to drop.
-            assert!(store.insert(entry(cache.id + 1_000_000, "a.vortex", &conjunct), positions(0..4)));
+            assert!(store.insert(
+                entry(cache.id + 1_000_000, "a.vortex", &conjunct),
+                positions(0..4)
+            ));
         }
         // A write staged the file; the snapshot directory holds it under the same name.
         cache.retire([&Path::from("table/snapshot/a.vortex")]);

@@ -408,7 +408,7 @@ async fn rows_deleted_after_the_positions_were_cached_stay_excluded() -> TestRes
 /// are evaluated as they are written, so their first scan already finds them
 /// answered.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn new_and_compacted_files_are_filled_as_written_and_retired_files_dropped() -> TestResult {
+async fn new_and_compacted_files_are_filled_as_written() -> TestResult {
     let mut fixture = Fixture::new("pc_lifecycle").await?;
     fixture.insert(rows(0..2_000)?).await?;
     fixture.insert(rows(2_000..4_000)?).await?;
