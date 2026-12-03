@@ -82,6 +82,7 @@ fn main() -> Result<(), String> {
                 "commits-storage-2-exhaust",
                 "window-storage-7-exhaust",
                 "concurrent-floor-aligned-6-exhaust",
+                "unknown-outcome-wait-2-exhaust",
                 "retention",
                 "window-txn-0-exhaust",
                 "concurrent-txn-overlap-0-exhaust",

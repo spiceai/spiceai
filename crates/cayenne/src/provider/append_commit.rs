@@ -17,7 +17,6 @@ limitations under the License.
 //! Atomic publication of a fully validated append snapshot.
 
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use tokio::sync::OwnedMutexGuard;
@@ -275,10 +274,7 @@ pub(super) async fn resolve_failed_commit(
         Ok(_) => Err(Failure::discard(error)),
         Err(read_error) => {
             prepared.retain_files_for_wal_recovery();
-            prepared
-                .table
-                .publication_outcome_unknown()
-                .store(true, Ordering::Release);
+            prepared.table.mark_publication_outcome_unknown();
             Err(Failure {
                 error: super::table::unresolved_commit_error(
                     table,

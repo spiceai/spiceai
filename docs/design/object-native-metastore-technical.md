@@ -314,8 +314,11 @@ attempt, while a **new attempt** has a fresh id and may carry re-planned bytes.
   attempt the head shows accepted resumes the log with nothing replayed; any
   other finding, the head still at version V included, reopens the log, taking
   it over at a new generation so that a copy of the attempt still in flight
-  fails its condition, and replays what committed. Queries on that node wait
-  for the resolution meanwhile (see *Consistency* in the overview). An attempt still unresolved past the evidence horizon is *final
+  fails its condition, and replays what committed. Catalog reads on that node
+  wait for the resolution meanwhile, and the write learns its outcome from it
+  (see *Consistency* in the overview). Model:
+  `unknown-outcome-wait-2-exhaust`; resuming without moving the head lets a
+  copy still in flight land afterwards: `unknown-outcome-no-fence-2-exhaust`. An attempt still unresolved past the evidence horizon is *final
   unresolved*: it is never retried, as a database reports a connection dropped
   during `COMMIT`. Nothing is lost: it was never acknowledged, and a CDC position
   commits with its data, so a new owner resumes from the head and the source

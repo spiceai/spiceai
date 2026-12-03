@@ -858,31 +858,52 @@ mod data_path {
         );
         let get_head = head.clone();
         faults.fail_while(Op::Get, move |path: &Path| path == &get_head);
-        let failed = insert(&placed.ctx, "orders", 1001, 3000)
-            .await
-            .expect_err("a write whose commit outcome is unknown is not acknowledged");
-        // The commit that lost its outcome, or a later step of the same write
-        // that found the dataset reading its state back, reports the failure.
-        let failed = failed.to_string();
+        // The write waits to learn its outcome until the dataset has read its
+        // state back; the dataset accepts no change meanwhile.
+        let mut write = Box::pin(insert(&placed.ctx, "orders", 1001, 3000));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while !catalog_handle.is_reading_back("orders") {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the dataset reads its state back within 15 s"
+            );
+            tokio::select! {
+                outcome = &mut write => panic!("the write returned before its outcome was known: {outcome:?}"),
+                () = tokio::time::sleep(std::time::Duration::from_millis(10)) => {}
+            }
+        }
+        // A table that asks to be reopened meanwhile is not, until the log
+        // has read its state back: the reopened table must see the outcome.
+        let table_id = placed.table.table_id().to_string();
+        let reopens = catalog_handle
+            .reopen_watch("orders")
+            .expect("the dataset's log follows reopen requests");
         assert!(
-            failed.contains(
-                "The outcome of this change to dataset 'orders' (cayenne) is unknown: Spice could not confirm whether it was saved"
-            ) || failed.contains(
-                "Dataset 'orders' (cayenne) is reading its state back after a change whose outcome is unknown, so it accepts no change until that finishes; retry shortly."
-            ),
-            "unexpected error: {failed}"
+            catalog_handle
+                .reopen_table_once_readable(&table_id)
+                .await
+                .is_err(),
+            "no reopen while the log cannot read its state back"
         );
-        let refused = insert(&placed.ctx, "orders", 5001, 5001)
-            .await
-            .expect_err("the dataset accepts no change while its outcome is unknown");
         assert!(
-            refused.to_string().contains(
-                "Dataset 'orders' (cayenne) is reading its state back after a change whose outcome is unknown"
-            ),
-            "unexpected error: {refused}"
+            !reopens.has_changed().expect("the log is open"),
+            "nothing is asked while the log reads its state back"
         );
 
         faults.clear_rules();
+        // Whole or absent, as checked below: the lost response may be any of
+        // the write's commits.
+        let _outcome = tokio::time::timeout(std::time::Duration::from_secs(70), write)
+            .await
+            .expect("the write learns its outcome");
+        catalog_handle
+            .reopen_table_once_readable(&table_id)
+            .await
+            .expect("the reopen is asked for once the log serves reads");
+        assert!(
+            reopens.has_changed().expect("the log is open"),
+            "the reopen is asked for once the log serves reads"
+        );
         eventually("the dataset accepts writes again", || async {
             insert(&placed.ctx, "orders", 3001, 3100).await.is_ok()
         })
@@ -1011,7 +1032,7 @@ mod data_path {
     /// Whether the dataset `name` is reading its state back after a commit whose
     /// outcome is unknown, during which its reads wait. Asked of the catalog,
     /// not through the table, whose write in flight holds its scans.
-    async fn reading_back(catalog: &dyn MetadataCatalog, name: &str) -> bool {
+    fn reading_back(catalog: &dyn MetadataCatalog, name: &str) -> bool {
         catalog
             .as_any()
             .downcast_ref::<ObjectNativeCatalog>()
@@ -1110,10 +1131,24 @@ mod data_path {
             .await
             .expect("first refresh");
         lose_the_next_commit_response(&faults, &dataset_head(&native, "events"));
-        insert(&placed.ctx, "events", 1001, 2000)
-            .await
-            .expect_err("the second refresh is not acknowledged");
+        // The second refresh waits to learn its outcome until the dataset has
+        // read its state back.
+        let mut write = Box::pin(insert(&placed.ctx, "events", 1001, 2000));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while !native.is_reading_back("events") {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the dataset reads its state back within 15 s"
+            );
+            tokio::select! {
+                outcome = &mut write => panic!("the write returned before its outcome was known: {outcome:?}"),
+                () = tokio::time::sleep(std::time::Duration::from_millis(10)) => {}
+            }
+        }
         faults.clear_rules();
+        let _outcome = tokio::time::timeout(std::time::Duration::from_secs(70), write)
+            .await
+            .expect("the second refresh learns its outcome");
         // The next refresh: its cursor is the committed state's largest id.
         let cursor = keyed_totals_max(&placed.ctx, "events").await;
         assert_eq!(cursor, 2000, "the append whose response was lost committed");
@@ -1158,7 +1193,7 @@ mod data_path {
         .await;
         if fired.load(std::sync::atomic::Ordering::SeqCst) {
             eventually("the dataset reads its state back", || async {
-                reading_back(native.as_ref(), "events").await || writer.is_finished()
+                reading_back(native.as_ref(), "events") || writer.is_finished()
             })
             .await;
         }
@@ -1397,7 +1432,7 @@ mod data_path {
         // and reads its state back in the background.
         if fired.load(std::sync::atomic::Ordering::SeqCst) {
             eventually("the dataset reads its state back", || async {
-                reading_back(native.as_ref(), "accounts").await || writer.is_finished()
+                reading_back(native.as_ref(), "accounts") || writer.is_finished()
             })
             .await;
         }
@@ -1535,7 +1570,7 @@ mod data_path {
         // can do once the store answers again.
         if armed.load(std::sync::atomic::Ordering::SeqCst) {
             eventually("the dataset reads its state back", || async {
-                reading_back(native.as_ref(), "facts").await || rewrite.is_finished()
+                reading_back(native.as_ref(), "facts") || rewrite.is_finished()
             })
             .await;
         }
@@ -1711,7 +1746,7 @@ mod data_path {
         })
         .await;
         eventually("accounts reads its state back", || async {
-            reading_back(native, "accounts").await
+            reading_back(native, "accounts")
         })
         .await;
         faults.clear_rules();
@@ -1724,6 +1759,507 @@ mod data_path {
         .await;
         assert_eq!(count(&accounts.ctx, "accounts").await.expect("count"), 151);
         assert_eq!(count(&ledger.ctx, "ledger").await.expect("count"), 150);
+    }
+    /// An append whose commit lands with its response lost reads its outcome
+    /// back once the log has read its state back, and publishes its rows: the
+    /// write succeeds and the table serves them. A refresh that reads its
+    /// cursor from the table then appends the next batch, not that one again,
+    /// and a restart reads every id once. The refresh's cursor query before
+    /// the write leaves the table a cached view of its rows, which is what the
+    /// write must bring up to date.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_append_whose_commit_landed_unconfirmed_is_published_and_not_appended_again() {
+        let faults = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
+        let store: Arc<dyn ObjectStore> = Arc::clone(&faults) as Arc<dyn ObjectStore>;
+        let native = Arc::new(catalog(&store).await);
+        let shared: Arc<dyn MetadataCatalog> = Arc::clone(&native) as Arc<dyn MetadataCatalog>;
+        let placed = place(&store, &shared, "orders", true, None).await;
+        let head = dataset_head(&native, "orders");
+        insert(&placed.ctx, "orders", 1, 10).await.expect("batch 0");
+        // A refresh reads its cursor before each write.
+        assert_eq!(count(&placed.ctx, "orders").await.expect("cursor"), 10);
+
+        let data_head = head.clone();
+        faults.arm_put(
+            Op::Cas,
+            move |path: &Path, payload: &object_store::PutPayload| {
+                path == &data_head
+                    && payload
+                        .iter()
+                        .flat_map(|bytes| bytes.windows(b".vortex".len()))
+                        .any(|window| window == b".vortex")
+            },
+            Fault::Hold,
+        );
+        let ctx = placed.ctx.clone();
+        let write = tokio::spawn(async move { insert(&ctx, "orders", 11, 20).await });
+        let request = faults.wait_held(None).await;
+        let get_head = head.clone();
+        faults.fail_while(Op::Get, move |path: &Path| path == &get_head);
+        faults.deliver(request).await.expect("the commit lands");
+        faults.drop_response(request).expect("its response is lost");
+        eventually("the log reads its state back", || async {
+            native.is_reading_back("orders")
+        })
+        .await;
+
+        faults.clear_rules();
+        tokio::time::timeout(std::time::Duration::from_secs(70), write)
+            .await
+            .expect("the write learns its outcome")
+            .expect("the write task")
+            .expect("a write whose commit landed succeeds once its outcome is read back");
+        assert_eq!(
+            count(&placed.ctx, "orders").await.expect("count"),
+            20,
+            "the table serves the rows whose commit landed"
+        );
+        // The refresh resumes from the rows it reads.
+        let cursor = count(&placed.ctx, "orders").await.expect("cursor") / 10;
+        assert_eq!(cursor, 2, "the refresh plans the next batch");
+        insert(&placed.ctx, "orders", cursor * 10 + 1, cursor * 10 + 10)
+            .await
+            .expect("the next batch");
+
+        let reopened: Arc<dyn MetadataCatalog> = Arc::new(catalog(&store).await);
+        let restarted = place(
+            &store,
+            &reopened,
+            "orders",
+            false,
+            Some(placed.data_url.clone()),
+        )
+        .await;
+        let batches = restarted
+            .ctx
+            .sql("SELECT count(*) AS n, count(DISTINCT id) AS d FROM orders")
+            .await
+            .expect("plan")
+            .collect()
+            .await
+            .expect("scan");
+        let value = |column: usize| {
+            batches[0]
+                .column(column)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("a count")
+                .value(0)
+        };
+        assert_eq!(
+            (value(0), value(1)),
+            (30, 30),
+            "a restart reads every id once"
+        );
+    }
+
+    /// The `unknown-outcome` model family's traces (`cayenne-metastore-model`,
+    /// `unknown_outcome.rs`) replayed through a real table on an object-native
+    /// location. A refresh plans each batch from a query of the table and
+    /// appends it; a commit's response is lost after it landed, or before, with
+    /// the request held to land later or never; the log recovers once the head
+    /// is readable again.
+    ///
+    /// The driver steps the design (`wait` mode) beside the real calls and
+    /// checks after every action: while the model reads its state back, a
+    /// query of the table waits rather than answer; otherwise the table holds
+    /// exactly the model's committed batches, each as often as the model
+    /// committed it. A control's FAIL witness is stepped through the control
+    /// too, which must break its property, while the real table, which is the
+    /// design, keeps every guarantee: where the control takes a step the design
+    /// does not allow (a query answering during the read-back), the real query
+    /// must wait, and the replay ends there.
+    mod unknown_outcome_replay {
+        use super::*;
+        use cayenne_metastore_model::{
+            UnknownOutcomeAction as Action, UnknownOutcomeProtocol as Protocol,
+            UnknownOutcomeState as State,
+        };
+
+        const ROWS_PER_BATCH: i64 = 10;
+        const BATCHES: usize = 2;
+
+        #[derive(serde::Deserialize)]
+        struct Trace {
+            kind: String,
+            run: String,
+            actions: Vec<String>,
+            #[serde(default)]
+            status: String,
+            #[serde(default)]
+            property: String,
+        }
+
+        fn traces(text: &str) -> Vec<Trace> {
+            text.lines()
+                .filter(|line| !line.trim().is_empty())
+                .map(|line| serde_json::from_str(line).expect("driver JSON"))
+                .collect()
+        }
+
+        fn action(name: &str) -> Action {
+            match name {
+                "Plan" => Action::Plan,
+                "Commit" => Action::Commit,
+                "CommitLostLanded" => Action::CommitLostLanded,
+                "CommitLostInFlight" => Action::CommitLostInFlight,
+                "Deliver" => Action::Deliver,
+                "Drop" => Action::Drop,
+                "Recover" => Action::Recover,
+                "Learn" => Action::Learn,
+                other => panic!("an action the replay does not map: {other}"),
+            }
+        }
+
+        fn step(model: &Protocol, state: &State, action: &Action) -> Option<State> {
+            model.step(state, action)
+        }
+
+        /// The ids the table holds after `batches`.
+        fn expected_ids(batches: &[u8]) -> Vec<i64> {
+            let mut ids: Vec<i64> = batches
+                .iter()
+                .flat_map(|batch| {
+                    let first = i64::from(*batch) * ROWS_PER_BATCH + 1;
+                    first..first + ROWS_PER_BATCH
+                })
+                .collect();
+            ids.sort_unstable();
+            ids
+        }
+
+        async fn ids(ctx: &SessionContext) -> datafusion::error::Result<Vec<i64>> {
+            let batches = ctx
+                .sql("SELECT id FROM orders ORDER BY id")
+                .await?
+                .collect()
+                .await?;
+            Ok(batches
+                .iter()
+                .flat_map(|batch| {
+                    let column = batch
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<Int64Array>()
+                        .expect("id is Int64");
+                    (0..batch.num_rows())
+                        .map(|i| column.value(i))
+                        .collect::<Vec<_>>()
+                })
+                .collect())
+        }
+
+        /// The head write that carries a data commit: its record names the new
+        /// data files.
+        fn carries_data(
+            head: &Path,
+        ) -> impl Fn(&Path, &object_store::PutPayload) -> bool + Send + Sync + 'static {
+            let head = head.clone();
+            move |path, payload| {
+                path == &head
+                    && payload
+                        .iter()
+                        .flat_map(|bytes| bytes.windows(b".vortex".len()))
+                        .any(|window| window == b".vortex")
+            }
+        }
+
+        struct Real {
+            faults: Arc<FaultStore>,
+            native: Arc<ObjectNativeCatalog>,
+            placed: Placed,
+            head: Path,
+            held: Option<u64>,
+            /// The last request held, so the next hold waits for a newer one.
+            last_held: Option<u64>,
+            /// The write whose commit's outcome is unknown: it waits to learn
+            /// it, and returns once the log has read its state back.
+            pending: Option<tokio::task::JoinHandle<datafusion::error::Result<()>>>,
+        }
+
+        impl Real {
+            async fn new() -> Self {
+                let faults = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
+                let store: Arc<dyn ObjectStore> = Arc::clone(&faults) as Arc<dyn ObjectStore>;
+                let native = Arc::new(catalog(&store).await);
+                let shared: Arc<dyn MetadataCatalog> =
+                    Arc::clone(&native) as Arc<dyn MetadataCatalog>;
+                let placed = place(&store, &shared, "orders", true, None).await;
+                let head = dataset_head(&native, "orders");
+                Self {
+                    faults,
+                    native,
+                    placed,
+                    head,
+                    held: None,
+                    last_held: None,
+                    pending: None,
+                }
+            }
+
+            async fn insert_batch(&self, batch: u8) -> datafusion::error::Result<()> {
+                let first = i64::from(batch) * ROWS_PER_BATCH + 1;
+                insert(
+                    &self.placed.ctx,
+                    "orders",
+                    first,
+                    first + ROWS_PER_BATCH - 1,
+                )
+                .await
+            }
+
+            /// Start writing `batch` and hold its data commit's head write,
+            /// then fail every read of the head, so the commit's outcome cannot
+            /// be learned. Returns the held request.
+            async fn hold_commit(&mut self, batch: u8) -> u64 {
+                self.faults
+                    .arm_put(Op::Cas, carries_data(&self.head), Fault::Hold);
+                let ctx = self.placed.ctx.clone();
+                let first = i64::from(batch) * ROWS_PER_BATCH + 1;
+                self.pending = Some(tokio::spawn(async move {
+                    insert(&ctx, "orders", first, first + ROWS_PER_BATCH - 1).await
+                }));
+                let held = self.faults.wait_held(self.last_held).await;
+                self.last_held = Some(held);
+                self.fail_head_reads();
+                held
+            }
+
+            /// Wait until the log is reading its state back.
+            async fn until_reading_back(&self) -> Result<(), String> {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+                while !self.native.is_reading_back("orders") {
+                    if self
+                        .pending
+                        .as_ref()
+                        .is_some_and(tokio::task::JoinHandle::is_finished)
+                    {
+                        return Err("the write returned before its outcome was known".into());
+                    }
+                    if std::time::Instant::now() > deadline {
+                        return Err("the log did not stop within 15 s".into());
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                Ok(())
+            }
+
+            fn fail_head_reads(&self) {
+                let head = self.head.clone();
+                self.faults
+                    .fail_while(Op::Get, move |path: &Path| path == &head);
+            }
+
+            /// Drive `action`, with `planned` the batch the model planned.
+            async fn drive(&mut self, action: &Action, planned: Option<u8>) -> Result<(), String> {
+                match action {
+                    Action::Plan => {
+                        let ids = ids(&self.placed.ctx)
+                            .await
+                            .map_err(|error| format!("the cursor query failed: {error}"))?;
+                        let cursor = u8::try_from(
+                            ids.len() / usize::try_from(ROWS_PER_BATCH).expect("a small batch"),
+                        )
+                        .expect("a small cursor");
+                        if Some(cursor) != planned {
+                            return Err(format!(
+                                "the refresh would plan batch {cursor}, the model {planned:?}"
+                            ));
+                        }
+                    }
+                    Action::Commit => {
+                        let batch = planned.expect("a planned batch");
+                        self.insert_batch(batch)
+                            .await
+                            .map_err(|error| format!("the commit failed: {error}"))?;
+                    }
+                    Action::CommitLostLanded => {
+                        let held = self.hold_commit(planned.expect("a planned batch")).await;
+                        self.faults
+                            .deliver(held)
+                            .await
+                            .map_err(|error| format!("land the commit: {error}"))?;
+                        self.faults
+                            .drop_response(held)
+                            .map_err(|error| format!("drop the response: {error}"))?;
+                        self.until_reading_back().await?;
+                    }
+                    Action::CommitLostInFlight => {
+                        let held = self.hold_commit(planned.expect("a planned batch")).await;
+                        self.faults
+                            .drop_response(held)
+                            .map_err(|error| format!("drop the response: {error}"))?;
+                        self.until_reading_back().await?;
+                        self.held = Some(held);
+                    }
+                    Action::Deliver => {
+                        let held = self.held.take().expect("a held request");
+                        // It lands, or fails its condition; the model says which.
+                        let _outcome = self.faults.deliver(held).await;
+                    }
+                    Action::Drop => {
+                        self.held = None;
+                    }
+                    Action::Recover => {
+                        self.faults.clear_rules();
+                        let deadline =
+                            std::time::Instant::now() + std::time::Duration::from_secs(15);
+                        while self.native.is_reading_back("orders") {
+                            if std::time::Instant::now() > deadline {
+                                return Err(
+                                    "the log did not read its state back within 15 s".into()
+                                );
+                            }
+                            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                        }
+                    }
+                    Action::Learn => {
+                        // The write learns its outcome once the log has read its
+                        // state back: it publishes a commit that landed and
+                        // discards one that did not. The rows checked next say
+                        // which it took.
+                        let pending = self.pending.take().expect("a pending write");
+                        let _outcome =
+                            tokio::time::timeout(std::time::Duration::from_secs(30), pending)
+                                .await
+                                .map_err(|_| "the write did not learn its outcome within 30 s")?
+                                .expect("the write task");
+                    }
+                }
+                Ok(())
+            }
+
+            /// The real table against the design's `state`: a query answers
+            /// exactly what the model's table published, and never the rows of
+            /// a commit whose outcome is unknown. A write that is waiting to
+            /// learn its outcome may learn it, and publish, as soon as the log
+            /// has read its state back, so then the table may also hold what
+            /// the design publishes once it learns. During the read-back a
+            /// query may also wait, for what it reads from the catalog.
+            async fn check(&self, design: &Protocol, state: &State) -> Result<(), String> {
+                let mut allowed = vec![expected_ids(state.published())];
+                if let Some(learned) = design.step(state, &Action::Learn) {
+                    allowed.push(expected_ids(learned.published()));
+                }
+                let answer =
+                    tokio::time::timeout(std::time::Duration::from_secs(2), ids(&self.placed.ctx))
+                        .await;
+                match answer {
+                    Err(_) if state.reading_back() => Ok(()),
+                    Err(_) => Err("a query waited with no read-back in progress".into()),
+                    Ok(Err(error)) => Err(format!("the query failed: {error}")),
+                    Ok(Ok(ids)) if allowed.contains(&ids) => Ok(()),
+                    Ok(Ok(ids)) => Err(format!(
+                        "the table holds {} rows ({:?}), the model published batches {:?}",
+                        ids.len(),
+                        ids.chunks(usize::try_from(ROWS_PER_BATCH).expect("a small batch"))
+                            .map(|chunk| chunk[0] / ROWS_PER_BATCH)
+                            .collect::<Vec<_>>(),
+                        state.published()
+                    )),
+                }
+            }
+        }
+
+        /// Replay `trace` through a real table and the design, and through
+        /// `control` when it is a control's witness.
+        async fn replay(trace: &Trace, control: Option<&Protocol>) -> Result<(), String> {
+            let design = Protocol::new("wait", BATCHES);
+            let mut state = design.init();
+            let mut controlled = control.map(Protocol::init);
+            let mut real = Real::new().await;
+            for (i, name) in trace.actions.iter().enumerate() {
+                let action = action(name);
+                if let (Some(model), Some(at)) = (control, controlled.as_ref()) {
+                    controlled = Some(step(model, at, &action).ok_or_else(|| {
+                        format!("step {i} {name}: the control does not enable it")
+                    })?);
+                }
+                let Some(next) = step(&design, &state, &action) else {
+                    // A step only the control takes: the write learning its
+                    // outcome from the catalog during the read-back. The real
+                    // write is still waiting, which is the guarantee the
+                    // control drops.
+                    if control.is_none() {
+                        return Err(format!("step {i} {name}: the design does not enable it"));
+                    }
+                    if !(matches!(action, Action::Learn) && state.reading_back()) {
+                        return Err(format!(
+                            "step {i} {name}: a control step the replay cannot drive"
+                        ));
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                    if real
+                        .pending
+                        .as_ref()
+                        .is_none_or(tokio::task::JoinHandle::is_finished)
+                    {
+                        return Err(format!(
+                            "step {i}: the write returned while the log read its state back"
+                        ));
+                    }
+                    return Ok(());
+                };
+                real.drive(&action, next.planned().or(state.planned()))
+                    .await
+                    .map_err(|error| format!("step {i} {name}: {error}"))?;
+                state = next;
+                real.check(&design, &state)
+                    .await
+                    .map_err(|error| format!("step {i} {name}: {error}"))?;
+            }
+            Ok(())
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn the_design_traces_replay_through_a_real_table() {
+            let traces = traces(include_str!("traces/unknown-outcome.jsonl"));
+            assert!(!traces.is_empty(), "the trace file holds traces");
+            for trace in &traces {
+                assert_eq!(trace.run, "unknown-outcome-wait-2-exhaust");
+                if let Err(error) = replay(trace, None).await {
+                    panic!("{} {:?}: {error}", trace.kind, trace.actions);
+                }
+            }
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn each_control_breaks_its_property_and_the_real_table_does_not() {
+            for (mode, text) in [
+                (
+                    "stale-read",
+                    include_str!("traces/unknown-outcome-stale-read.jsonl"),
+                ),
+                (
+                    "no-fence",
+                    include_str!("traces/unknown-outcome-no-fence.jsonl"),
+                ),
+            ] {
+                let control = Protocol::new(mode, BATCHES);
+                let witnesses: Vec<Trace> = traces(text)
+                    .into_iter()
+                    .filter(|trace| trace.status == "FAIL")
+                    .collect();
+                assert!(!witnesses.is_empty(), "{mode}: a FAIL witness");
+                for trace in &witnesses {
+                    // The control breaks the property at the witness's end.
+                    let mut state = control.init();
+                    for name in &trace.actions {
+                        state = step(&control, &state, &action(name))
+                            .unwrap_or_else(|| panic!("{mode}: {name} is not enabled"));
+                    }
+                    assert_eq!(
+                        control.keeps(&state, &trace.property),
+                        Some(false),
+                        "{mode}: the witness breaks '{}'",
+                        trace.property
+                    );
+                    if let Err(error) = replay(trace, Some(&control)).await {
+                        panic!("{mode} {:?}: {error}", trace.actions);
+                    }
+                }
+            }
+        }
     }
 }
 

@@ -446,9 +446,10 @@ impl Domain {
     /// The state, once the log serves reads. A log stopped by a commit whose
     /// outcome is unknown, or by another instance's takeover, serves none while
     /// its background recovery reads its state back: the state from before the
-    /// stop may lack a commit that landed, and a write planned from it, such as
-    /// a refresh resuming from the rows it reads, would apply that commit's
-    /// changes twice. The read waits for the recovery instead, for up to
+    /// stop may lack a commit that landed, and a write that reads it back to
+    /// learn whether its own commit landed would read that it did not and be
+    /// retried, applying the commit twice. The read waits for the recovery
+    /// instead, for up to
     /// [`super::NativeCatalogConfig::read_back_wait`], and then fails as the
     /// stopped log does. The wait sends nothing to the store; only the recovery
     /// does.
@@ -567,6 +568,7 @@ impl Domain {
             folder: String::new(),
             data_writes,
             lease,
+            reopens: tokio::sync::watch::Sender::new(0),
             inner: Arc::new(StateSlot {
                 available: Notify::new(),
                 reserved: std::sync::atomic::AtomicBool::new(false),

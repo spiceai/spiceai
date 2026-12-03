@@ -1,0 +1,112 @@
+/*
+Copyright 2024-2026 The Spice.ai OSS Authors
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+     https://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+//! A table in the object-native location whose write could not learn whether
+//! it committed refuses writes and queries, and asks for its dataset to be
+//! reopened from what committed, which the runtime does: no restart.
+
+use super::*;
+use crate::metadata::{CdcDurability, DeletionMode, ObjectStoreConfig};
+use crate::metastore::object_native::{ObjectNativeCatalog, new_dataset_folder};
+use object_store::memory::InMemory;
+
+const CATALOG_PREFIX: &str = "state/cayenne/v1/catalog";
+const LOCATION: &str = "s3://bucket/state/cayenne/v1";
+
+async fn placed(name: &str) -> (Arc<ObjectNativeCatalog>, CayenneTableProvider) {
+    let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let catalog = Arc::new(
+        ObjectNativeCatalog::open_or_create_at(
+            Arc::clone(&bucket),
+            ObjectStorePath::from(CATALOG_PREFIX),
+            LOCATION,
+        )
+        .await
+        .expect("open the object-native catalog"),
+    );
+    catalog.init().await.expect("init the catalog");
+    let data_url = format!(
+        "s3://bucket/{}/{}/data",
+        catalog.datasets_prefix(),
+        new_dataset_folder(name)
+    );
+    let ctx = SessionContext::new();
+    let provider = CayenneTableProviderBuilder::new(
+        Arc::clone(&catalog) as Arc<dyn MetadataCatalog>,
+        ctx.runtime_env(),
+    )
+    .with_object_store(ObjectStoreConfig {
+        url: url::Url::parse(&data_url).expect("data url"),
+        store: bucket,
+    })
+    .create(CreateTableOptions {
+        table_name: name.to_string(),
+        schema: Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)])),
+        primary_key: vec![],
+        on_conflict: None,
+        base_path: data_url,
+        partition_column: None,
+        vortex_config: VortexConfig {
+            cdc_durability: CdcDurability::File,
+            deletion_mode: DeletionMode::Key,
+            compaction_background_interval_ms: 0,
+            ..VortexConfig::default()
+        },
+    })
+    .await
+    .expect("create the placed table");
+    assert!(
+        provider.data_in_object_native_location(),
+        "precondition: the table's data is in the object-native location"
+    );
+    (catalog, provider)
+}
+
+/// Once a write could not learn whether it committed, the table refuses work
+/// with an error that says it reloads on its own, and asks once for its dataset
+/// to be reopened however often the refusal is recorded.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unknown_outcome_asks_for_the_dataset_to_be_reopened_once() {
+    let (catalog, provider) = placed("orders").await;
+    let mut reopens = catalog
+        .reopen_watch("orders")
+        .expect("the dataset's log follows reopen requests");
+
+    provider.mark_publication_outcome_unknown();
+    provider.mark_publication_outcome_unknown();
+    tokio::time::timeout(std::time::Duration::from_secs(10), reopens.changed())
+        .await
+        .expect("the table asks for a reopen once its log serves reads")
+        .expect("the log is open");
+    assert_eq!(*reopens.borrow_and_update(), 1, "one request");
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(300), reopens.changed())
+            .await
+            .is_err(),
+        "a second refusal asks for nothing more"
+    );
+
+    let error = provider
+        .ensure_publication_outcome_known()
+        .expect_err("the table refuses work after an unknown outcome");
+    assert!(
+        error.to_string().contains(
+            "writes and queries are refused until the dataset reloads from its state location, which Spice does on its own once the location answers"
+        ),
+        "{error}"
+    );
+    provider.quiesce().await;
+}

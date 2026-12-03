@@ -4052,9 +4052,12 @@ impl DataAccelerator for CayenneAccelerator {
     ) -> Option<data_accelerator_api::WriterRole> {
         // Only an acceleration in the object-native location is shared with
         // other instances; any other is written by this instance alone.
-        self.native_catalog
-            .get()
-            .and_then(|catalog| catalog.writer_watch(&source.name().to_string()))
+        let catalog = self.native_catalog.get()?;
+        let name = source.name().to_string();
+        Some(data_accelerator_api::WriterRole {
+            writes: catalog.writer_watch(&name)?,
+            reopens: catalog.reopen_watch(&name)?,
+        })
     }
 
     async fn shared_location_id(

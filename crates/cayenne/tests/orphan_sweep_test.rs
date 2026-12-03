@@ -539,8 +539,8 @@ async fn an_orphan_of_a_fenced_writer_is_reclaimed_after_the_floor_and_never_ado
 }
 
 /// While a commit's outcome is unknown the dataset's state cannot be read, so
-/// the sweep deletes nothing; once it reads its state back, the files of the
-/// commit that landed are named and kept.
+/// the sweep deletes nothing; once it reads its state back, the write learns
+/// that its commit landed, and the commit's files are named and kept.
 #[tokio::test]
 async fn an_upload_whose_commit_outcome_is_unknown_is_not_reclaimed() {
     let rig = Rig::new();
@@ -557,10 +557,20 @@ async fn an_upload_whose_commit_outcome_is_unknown_is_not_reclaimed() {
     let get_head = head.clone();
     rig.faults
         .fail_while(Op::Get, move |path: &Path| path == &get_head);
-    placed
-        .insert(1001, 2000)
-        .await
-        .expect_err("the write is not acknowledged");
+    // The write waits to learn its outcome until the dataset has read its
+    // state back.
+    let mut write = Box::pin(placed.insert(1001, 2000));
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while !placed.native.is_reading_back("orders") {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the dataset reads its state back within 15 s"
+        );
+        tokio::select! {
+            outcome = &mut write => panic!("the write returned before its outcome was known: {outcome:?}"),
+            () = tokio::time::sleep(Duration::from_millis(10)) => {}
+        }
+    }
     let before = rig
         .data_files(&placed.data_prefix, |key| key.ends_with(".vortex"))
         .await;
@@ -579,6 +589,10 @@ async fn an_upload_whose_commit_outcome_is_unknown_is_not_reclaimed() {
     );
 
     rig.faults.clear_rules();
+    tokio::time::timeout(Duration::from_secs(70), write)
+        .await
+        .expect("the write learns its outcome")
+        .expect("a write whose commit landed succeeds once it reads that back");
     eventually("the dataset accepts writes again", || async {
         placed.insert(2001, 2100).await.is_ok()
     })

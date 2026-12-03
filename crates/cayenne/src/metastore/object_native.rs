@@ -60,6 +60,11 @@ struct Domain {
     /// The writer lease that decides whether this instance writes the log,
     /// under [`Access::Leased`].
     lease: Option<WriterLease>,
+    /// Rises each time a table of this log asks to be reopened from what
+    /// committed with its writer unchanged, after a write whose outcome it
+    /// could not learn left its in-memory view possibly different from its
+    /// state ([`ObjectNativeCatalog::reopen_watch`]).
+    reopens: tokio::sync::watch::Sender<u64>,
 }
 
 /// A log's writer lease, as this instance holds or watches it.
