@@ -176,8 +176,9 @@ struct Inner {
     /// The commit of the last checkpoint staged; its floor publishes with the next commit.
     staged_checkpoint: u64,
     /// The checkpoint uploading beside the commits, and its commit. Its floor
-    /// is recorded at the first commit after the upload finishes, so no commit
-    /// waits for the upload.
+    /// is recorded at the first commit after the upload finishes. A commit
+    /// waits for the upload only once the head lists as many batches above its
+    /// floor as `upload_backlog_bound` allows, which may be right after staging.
     checkpoint_upload: Option<(
         u64,
         tokio::task::JoinHandle<object_store_occ::headlog::Result<()>>,

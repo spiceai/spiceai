@@ -1,20 +1,23 @@
 name: cdc-commit-time-visibility
-duration: 38s
+duration: 51s
 description: >
   A CDC row is visible only once it is committed to the state location, on the
   writer as on a replica. Two instances run the same Spicepod against one state
   location and one Postgres source, with Cayenne's default settings. Once the
   writer answers with a change, the replica answers with it too on its next
   query, and still does right after the writer is killed, before it takes the
-  dataset over; after the takeover it serves every row once. A dataset that
+  dataset over; after the takeover it serves every row once, including a
+  stream of small transactions that share commits, across a restart. A dataset that
   sets `cayenne_cdc_durability` loads with a warning that the parameter no
   longer applies. Every answer is checked against the source.
 
 sources:
   # One database for both instances: they share its replication slot.
   src: { kind: postgres, shared: true }
-  # Its shared bucket holds the state location both instances use.
-  lake: { kind: rustfs }
+  # Its shared bucket holds the state location both instances use, behind S3
+  # Standard's request latency, so a commit outlasts the gap between two small
+  # source transactions.
+  lake: { kind: rustfs, latency: s3-standard }
 
 variants:
   a: {}
@@ -130,5 +133,34 @@ steps:
         DELETE FROM orders WHERE o_id % 11 = 0;
     only: b
   - query: SELECT o_status, count(*) AS n, sum(o_v) AS s FROM orders GROUP BY o_status ORDER BY o_status
+    eventually: 60s
+    only: b
+
+  # A stream of small source transactions, one row each, arrives while B's
+  # commits are in flight, so they queue behind them and share commits. Every
+  # row is served once, and still is after B restarts and resumes its source
+  # from the positions those commits recorded.
+  - background:
+      id: stream
+      every: 20ms
+      source-exec:
+        src: "INSERT INTO orders VALUES (20000 + ${round}, 'Q', ${round})"
+    only: b
+  - sleep: 5s
+  - stop-background: stream
+    only: b
+  # They shared commits: some burst applied more than one source transaction.
+  - wait-metric:
+      name: dataset_acceleration_cdc_apply_burst_envelopes_summary
+      labels: { dataset: orders, quantile: '0.99' }
+      above: 1
+      timeout: 30s
+    only: b
+  - query: SELECT o_status, count(*) AS n, sum(o_v) AS s FROM orders GROUP BY o_status ORDER BY o_status
+    eventually: 60s
+    only: b
+  - restart: {}
+    only: b
+  - query: SELECT count(*) AS n, count(DISTINCT o_id) AS ids, sum(o_v) AS s FROM orders
     eventually: 60s
     only: b
