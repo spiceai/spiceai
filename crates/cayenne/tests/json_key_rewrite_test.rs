@@ -107,6 +107,7 @@ test_with_backends!(json_keys_stored_in_cold_tier_files);
 test_with_backends!(json_key_answers_stored_in_some_files_and_not_others);
 test_with_backends!(json_key_group_by_reads_stored_dictionaries);
 test_with_backends!(plain_group_by_reads_stored_dictionaries);
+test_with_backends!(plain_group_by_reads_stored_dictionaries_without_cached_footers);
 test_with_backends!(plain_group_by_keeps_its_column_statistics);
 test_with_backends!(plain_group_by_keeps_a_maintained_aggregate);
 
@@ -572,6 +573,141 @@ async fn plain_group_by_reads_stored_dictionaries(fixture: TestFixture) -> TestR
                 "{rewrite:?}: {sql}"
             );
         }
+    }
+    Ok(())
+}
+
+/// A process that opens a table whose files' statistics another process
+/// persisted takes them from the metastore without reading any footer, and the
+/// runtime need not hold a footer a scan read: a scan keeps none for a small
+/// file or one whose last bytes hold row data, reads none for a file it prunes,
+/// and the cache may evict one. A `GROUP BY` of a string column every file
+/// stores as a dictionary still groups on the dictionaries there, once a scan
+/// has taken the files' statistics, and answers as the oracle does.
+async fn plain_group_by_reads_stored_dictionaries_without_cached_footers(
+    fixture: TestFixture,
+) -> TestResult {
+    let name = "dictionaries_without_footers";
+    let schema = plain_schema();
+    let writer_env = Arc::new(RuntimeEnv::default());
+    let table = Arc::new(
+        CayenneTableProvider::create_table(
+            Arc::clone(&fixture.catalog) as Arc<dyn MetadataCatalog>,
+            CreateTableOptions {
+                table_name: name.to_string(),
+                schema: Arc::clone(&schema),
+                primary_key: vec![],
+                on_conflict: None,
+                base_path: fixture.data_path.join(name).to_string_lossy().to_string(),
+                partition_column: None,
+                vortex_config: VortexConfig {
+                    compaction_background_interval_ms: 3_600_000,
+                    ..VortexConfig::default()
+                },
+            },
+            Arc::clone(&writer_env),
+        )
+        .await?,
+    );
+    let owned = |services: &[&str]| services.iter().map(ToString::to_string).collect::<Vec<_>>();
+    let first = plain_rows(0..3000, 61, &owned(&SERVICES_FIRST))?;
+    let second = plain_rows(3000..6000, 62, &owned(&SERVICES_SECOND))?;
+    common::insert_batch(&table, first.clone()).await?;
+    common::insert_batch(&table, second.clone()).await?;
+    let files = vortex_files(&fixture.data_path.join(name)).await?;
+    assert_eq!(
+        files.len(),
+        2,
+        "precondition: each append writes one file: {files:?}"
+    );
+    for file in &files {
+        for column in ["service", "level"] {
+            let encodings: BTreeSet<String> = column_chunks(file)
+                .await?
+                .get(column)
+                .into_iter()
+                .flatten()
+                .map(|chunk| chunk.encoding_id().to_string())
+                .collect();
+            assert!(
+                !encodings.is_empty() && encodings.iter().all(|encoding| encoding == "vortex.dict"),
+                "precondition: {} stores the {column} column as dictionaries: {encodings:?}",
+                file.display()
+            );
+        }
+    }
+
+    let per_service = "SELECT service, count(*) AS c FROM t GROUP BY 1";
+    let per_level = "SELECT level, count(*) AS c FROM t GROUP BY 1";
+    let both = "SELECT service, level, count(*) AS c FROM t GROUP BY 1, 2";
+    let expected = SessionContext::new();
+    expected.register_table("t", Arc::new(oracle(&schema, vec![first, second])?))?;
+
+    // The writer's first scan reads both files' footers and persists their
+    // statistics.
+    let writer = served_session_on(Arc::clone(&writer_env))?;
+    writer.register_table("t", Arc::clone(&table) as Arc<dyn TableProvider>)?;
+    writer.sql(per_service).await?.collect().await?;
+    table.wait_for_scan_file_statistics_persistence().await;
+    assert_eq!(
+        table.scan_file_statistics_counters().footer_reads,
+        2,
+        "precondition: the writer's scan reads both files' footers"
+    );
+
+    // Another process: a catalog connection and a runtime of its own.
+    let catalog = common::fixture_catalog(fixture.connection_string()).await?;
+    catalog.init().await?;
+    let reader_env = Arc::new(RuntimeEnv::default());
+    let reopened = Arc::new(
+        CayenneTableProviderBuilder::new(
+            Arc::clone(&catalog) as Arc<dyn MetadataCatalog>,
+            Arc::clone(&reader_env),
+        )
+        .open(name)
+        .await?,
+    );
+    let reader = served_session_on(Arc::clone(&reader_env))?;
+    reader.register_table("t", Arc::clone(&reopened) as Arc<dyn TableProvider>)?;
+    assert_eq!(
+        sorted_rows(&reader, per_service).await?,
+        sorted_rows(&expected, per_service).await?,
+        "{per_service}"
+    );
+    let counters = reopened.scan_file_statistics_counters();
+    assert_eq!(
+        (counters.persisted_hits, counters.footer_reads),
+        (2, 0),
+        "the reader's first scan must take both files' statistics from the metastore: {counters:?}"
+    );
+    // Whatever footers that scan kept, the runtime holds none now.
+    let footers = reader_env.cache_manager.get_file_metadata_cache();
+    footers.clear();
+    assert_eq!(footers.len(), 0, "precondition: no footer is cached");
+
+    let dictionary = stored_dictionary_type(
+        reopened
+            .schema()
+            .field_with_name("service")?
+            .data_type()
+            .clone(),
+    );
+    for sql in [per_service, per_level, both] {
+        let plan = reader.sql(sql).await?.create_physical_plan().await?;
+        let groups = aggregate_group_types(&plan)?;
+        assert!(
+            !groups.is_empty()
+                && groups
+                    .iter()
+                    .all(|types| types.iter().all(|data_type| *data_type == dictionary)),
+            "{sql}: with no footer cached, every aggregate must still group on the columns' dictionaries: {groups:?}\n{}",
+            displayable(plan.as_ref()).indent(true)
+        );
+        assert_eq!(
+            sorted_rows(&reader, sql).await?,
+            sorted_rows(&expected, sql).await?,
+            "{sql}"
+        );
     }
     Ok(())
 }
@@ -1510,6 +1646,20 @@ fn session_with_config(rewrite: Rewrite, config: SessionConfig) -> TestResult<Se
         }
     }
     let mut state = builder.build();
+    datafusion_functions_json::register_all(&mut state)?;
+    Ok(SessionContext::new_with_state(state))
+}
+
+/// A [`Rewrite::Served`] session over `runtime_env` rather than the runtime the
+/// other tests here share: the runtime of another process, whose footer cache
+/// holds only what its own scans put there.
+fn served_session_on(runtime_env: Arc<RuntimeEnv>) -> TestResult<SessionContext> {
+    let mut state = SessionStateBuilder::new()
+        .with_config(SessionConfig::new())
+        .with_runtime_env(runtime_env)
+        .with_default_features()
+        .with_optimizer_rule(Arc::new(CayenneJsonKeyRewrite::new()))
+        .build();
     datafusion_functions_json::register_all(&mut state)?;
     Ok(SessionContext::new_with_state(state))
 }
