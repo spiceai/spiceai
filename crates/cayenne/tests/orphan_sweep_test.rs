@@ -825,10 +825,13 @@ async fn plant_orphans(rig: &Rig, placed: &Placed, sizes: &[usize]) -> (String, 
             )
             .await
             .expect("plant an orphan");
+        // Dated before the head's last write, which the drain before this can
+        // place up to the table's maintenance debounce (1 s in the state
+        // location) ago: an object stamped after the head is young.
         rig.tracking
             .aged
             .lock()
-            .insert(key.clone(), Duration::from_secs(1));
+            .insert(key.clone(), Duration::from_secs(60));
         keys.push(key);
     }
     (dir, keys)
