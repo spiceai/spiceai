@@ -120,7 +120,10 @@ fn file_batch(k: i64) -> RecordBatch {
         Arc::new(StringViewArray::from(text)),
         Arc::new(
             rows.clone()
-                .map(|row| Some(format!("{letter}{:02}", row % 50)))
+                .map(|row| format!("{letter}{:02}", row % 50))
+                .collect::<Vec<_>>()
+                .iter()
+                .map(String::as_str)
                 .collect::<DictionaryArray<Int32Type>>(),
         ),
         Arc::new(StringArray::from_iter_values(

@@ -16,7 +16,7 @@
 //! 1. `C` is built only from forms that are never NULL and never fail when the
 //!    columns they read are not NULL (see [`never_null_over_non_null_columns`]):
 //!    columns, non-NULL literals, comparisons, `AND`/`OR`/`NOT`, `IN` over non-NULL
-//!    literals, `LIKE`, `IS [NOT] NULL`, and casts that cannot fail and keep order.
+//!    literals, `IS [NOT] NULL`, and casts that cannot fail and keep order.
 //!    No function call is accepted, so `C` is deterministic, and no dynamic filter.
 //! 2. Every column `C` references has an exact null count of 0 in the file's
 //!    footer, so `C` is TRUE or FALSE on every row of the file, never NULL.
@@ -178,6 +178,12 @@ impl ProvenTrue {
         };
         let proven = proven_true(conjuncts, file);
         self.count(&proven);
+        tracing::debug!(
+            file = %path,
+            proven = count_true(&proven),
+            conjuncts = conjuncts.len(),
+            "Filter conjuncts the file's statistics prove true for every row are left out of its scan"
+        );
         let record: Arc<[(PhysicalExprRef, bool)]> = conjuncts
             .iter()
             .zip(&proven)
@@ -375,10 +381,6 @@ pub(crate) fn never_null_over_non_null_columns(expr: &PhysicalExprRef, schema: &
                 item.downcast_ref::<df_expr::Literal>()
                     .is_some_and(|literal| !literal.value().is_null())
             });
-    }
-    if let Some(like) = expr.downcast_ref::<df_expr::LikeExpr>() {
-        return never_null_over_non_null_columns(like.expr(), schema)
-            && never_null_over_non_null_columns(like.pattern(), schema);
     }
     if let Some(cast) = expr.downcast_ref::<df_expr::CastExpr>() {
         let Ok(from) = cast.expr().data_type(schema) else {
