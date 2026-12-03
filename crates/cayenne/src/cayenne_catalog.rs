@@ -1613,9 +1613,9 @@ impl CayenneCatalog {
         Ok(applied)
     }
 
-    /// Record `expressions` as the `partition_by` expressions `table_name` is written
-    /// with, normalized ([`crate::metadata::normalize_partition_expression`]), when it has none
-    /// recorded yet (a table written before they were). Recorded
+    /// Record `expressions`, as the dataset writes them, as the `partition_by`
+    /// expressions `table_name` is written with, when it has none recorded yet (a table
+    /// written before they were). Recorded
     /// ones are never replaced here: a different expression is a change the next open
     /// compares ([`identity_setting_changes`]).
     ///
@@ -1638,12 +1638,7 @@ impl CayenneCatalog {
         if stored.vortex_config.partition_by.is_some() {
             return Ok(());
         }
-        stored.vortex_config.partition_by = Some(
-            expressions
-                .iter()
-                .map(|expression| crate::metadata::normalize_partition_expression(expression))
-                .collect(),
-        );
+        stored.vortex_config.partition_by = Some(expressions.to_vec());
         let vortex_config_json = serde_json::to_string(&stored.vortex_config).map_err(|e| {
             CatalogError::InvalidOperation {
                 message: format!(
@@ -13535,7 +13530,7 @@ mod tests {
         );
         assert_eq!(recorded(&catalog).await, None);
 
-        // Recorded once, normalized; a later record keeps the first.
+        // Recorded once, as written; a later record keeps the first.
         for expression in ["bucket(8, id)", "bucket(3, id)"] {
             catalog
                 .record_partition_expressions("partitioned", &[expression.to_string()])
@@ -13543,7 +13538,7 @@ mod tests {
                 .expect("record the expressions");
             assert_eq!(
                 recorded(&catalog).await,
-                Some(partitioned_by(&["bucket(8,id)"]))
+                Some(partitioned_by(&["bucket(8, id)"]))
             );
         }
         // The recorded expressions open, as written or respaced.
@@ -13577,7 +13572,7 @@ mod tests {
                 matches!(
                     &error,
                     CatalogError::PartitionExpressionsChanged { stored, requested, .. }
-                        if stored == &["bucket(8,id)"] && requested == &["bucket(3, id)"]
+                        if stored == &["bucket(8, id)"] && requested == &["bucket(3, id)"]
                 ),
                 "{settings_change:?}: {error:?}"
             );
@@ -13593,7 +13588,7 @@ mod tests {
             .expect_err("a changed expression requires a rebuild");
         assert_eq!(
             error.to_string(),
-            "the existing acceleration of dataset 'partitioned' was built with settings it cannot adopt in place (`partition_by`: ['bucket(8,id)'] -> ['bucket(3, id)'])"
+            "the existing acceleration of dataset 'partitioned' was built with settings it cannot adopt in place (`partition_by`: ['bucket(8, id)'] -> ['bucket(3, id)'])"
         );
 
         // An open without expressions keeps the recorded ones.
@@ -13606,7 +13601,7 @@ mod tests {
         );
         assert_eq!(
             recorded(&catalog).await,
-            Some(partitioned_by(&["bucket(8,id)"]))
+            Some(partitioned_by(&["bucket(8, id)"]))
         );
 
         let db_path = test_db.strip_prefix("sqlite://").unwrap_or(&test_db);

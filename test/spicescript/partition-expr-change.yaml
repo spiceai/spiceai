@@ -67,9 +67,8 @@ steps:
     eventually: 60s
     when: { refresh_mode: full }
 
-  # Change capture: refused, naming the stored expression (recorded without
-  # whitespace outside quotes) and the new one as written.
-  - assert-status: { dataset: t, status: Error, message-contains: 'bucket(8,id)' }
+  # Change capture: refused, naming the stored and the new expression as written.
+  - assert-status: { dataset: t, status: Error, message-contains: 'bucket(8, id)' }
     eventually: 60s
     when: { refresh_mode: changes }
   - assert-status: { dataset: t, status: Error, message-contains: 'bucket(3, id)' }

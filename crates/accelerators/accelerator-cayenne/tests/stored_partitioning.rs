@@ -772,7 +772,7 @@ async fn a_table_without_recorded_expressions_records_them_on_open() {
     assert_eq!(ids(&ctx).await, [1, 2]);
     assert_eq!(
         recorded_partition_by(dir.path()).await,
-        Some(vec!["id%2".to_string()]),
+        Some(vec!["id % 2".to_string()]),
         "the open records the dataset's expressions"
     );
 
@@ -786,7 +786,7 @@ async fn a_table_without_recorded_expressions_records_them_on_open() {
     .expect_err("a changed expression under the same label must not open");
     assert!(
         error.contains(
-            "dataset t (cayenne): its acceleration data was written partitioned by [id%2], but the dataset now sets 'partition_by: [id % 3]'"
+            "dataset t (cayenne): its acceleration data was written partitioned by [id % 2], but the dataset now sets 'partition_by: [id % 3]'"
         ),
         "{error}"
     );
@@ -801,7 +801,7 @@ async fn a_table_without_recorded_expressions_records_them_on_open() {
     .expect_err("a changed expression under the same label must not open");
     assert_eq!(
         error,
-        "the existing acceleration of dataset 't' was built with settings it cannot adopt in place (`partition_by`: ['id%2'] -> ['id%3'])"
+        "the existing acceleration of dataset 't' was built with settings it cannot adopt in place (`partition_by`: ['id % 2'] -> ['id % 3'])"
     );
 }
 

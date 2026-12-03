@@ -786,18 +786,22 @@ mod scan_concurrency_serde {
     }
 }
 
-/// A `partition_by` expression as a table records and compares it: the configured
-/// text without comments (`--` to the end of the line, `/* ... */`) or ASCII
-/// whitespace outside single-quoted string literals and double-quoted identifiers, so
-/// `bucket(8, id)` and `bucket(8,id) -- eight` are the same expression. Literals and
-/// quoted identifiers are kept byte for byte, and nothing is case-folded, since their
-/// case matters. The text is normalized rather than parsed: a parsed expression's
-/// display can change between `DataFusion` releases, which would read every recorded
-/// expression as changed.
+/// A `partition_by` expression in the form two expressions are compared in: the
+/// configured text with each run of comments (`--` to the end of the line,
+/// `/* ... */`) and ASCII whitespace outside single-quoted string literals and
+/// double-quoted identifiers treated as one separator, which is dropped unless it
+/// keeps two tokens apart. So `bucket(8, id)`, `bucket( 8 ,id )` and
+/// `bucket(8,id) -- eight` are the same expression, while `id is null` keeps its spaces.
+/// Literals and quoted identifiers are kept byte for byte, and nothing is case-folded,
+/// since their case matters. The text is normalized rather than parsed: a parsed
+/// expression's display can change between `DataFusion` releases, which would read
+/// every recorded expression as changed.
 ///
-/// Normalizing is idempotent, since a normalized expression is normalized again when
-/// compared: where a dropped separator stood between two tokens that would otherwise
-/// read as a comment opener (`- -1`, `/ *`), one space is kept.
+/// A separator is kept as one space between two word characters (letters, digits,
+/// `_`, `$`, any non-ASCII character) or quotes, which it keeps from joining into one
+/// token (`1 e5`, `x 'ab'`, `'a' 'b'`), and where dropping it would open a comment
+/// (`- -1`, `/ *`). That also makes normalizing idempotent, since a normalized
+/// expression is normalized again when compared.
 #[must_use]
 pub fn normalize_partition_expression(expression: &str) -> String {
     let mut normalized = String::with_capacity(expression.len());
@@ -843,10 +847,10 @@ pub fn normalize_partition_expression(expression: &str) -> String {
             _ => {}
         }
         if separated
-            && matches!(
-                (normalized.chars().last(), c),
-                (Some('-'), '-') | (Some('/'), '*')
-            )
+            && normalized
+                .chars()
+                .last()
+                .is_some_and(|previous| separator_keeps_apart(previous, c))
         {
             normalized.push(' ');
         }
@@ -857,6 +861,15 @@ pub fn normalize_partition_expression(expression: &str) -> String {
         normalized.push(c);
     }
     normalized
+}
+
+/// Whether a separator between `previous` and `next` keeps two tokens apart, so
+/// [`normalize_partition_expression`] keeps it as one space.
+fn separator_keeps_apart(previous: char, next: char) -> bool {
+    let joins = |c: char| {
+        c.is_alphanumeric() || c == '_' || c == '$' || c == '\'' || c == '"' || !c.is_ascii()
+    };
+    (joins(previous) && joins(next)) || matches!((previous, next), ('-', '-') | ('/', '*'))
 }
 
 /// Configuration for Vortex encodings to optimize compression and performance.
@@ -1804,6 +1817,46 @@ mod tests {
             normalize_partition_expression("bucket(4, \"My Col\")"),
             normalize_partition_expression("bucket(4, \"MyCol\")")
         );
+    }
+
+    /// Whitespace that separates two words is part of the expression: dropping it
+    /// would join them into one (`id is null` into `idisnull`, `1 e5` into the number
+    /// `1e5`, `x 'ab'` into the hex literal `x'ab'`). Only whitespace beside
+    /// punctuation is cosmetic.
+    #[test]
+    fn normalize_partition_expression_keeps_token_boundaries() {
+        for (left, right) in [
+            ("cast(id is null as int)", "cast(idisnull as int)"),
+            ("a or b", "aor b"),
+            ("1 e5", "1e5"),
+            ("x 'ab'", "x'ab'"),
+            ("concat('a' 'b')", "concat('a''b')"),
+            ("\"a\" \"b\"", "\"a\"\"b\""),
+            ("é é", "éé"),
+        ] {
+            assert_ne!(
+                normalize_partition_expression(left),
+                normalize_partition_expression(right),
+                "{left:?} and {right:?}"
+            );
+        }
+        for (expression, expected) in [
+            ("bucket(8, id)", "bucket(8,id)"),
+            ("bucket( 8 ,id )", "bucket(8,id)"),
+            ("bucket(8,id)", "bucket(8,id)"),
+            (" cast( id  is \n null as int ) ", "cast(id is null as int)"),
+            ("a or/* c */b", "a or b"),
+            ("a or-- c\nb", "a or b"),
+            ("a + b", "a+b"),
+        ] {
+            let normalized = normalize_partition_expression(expression);
+            assert_eq!(normalized, expected, "{expression:?}");
+            assert_eq!(
+                normalize_partition_expression(&normalized),
+                normalized,
+                "normalizing {expression:?} twice"
+            );
+        }
     }
 
     /// A comment ends at its line or its `*/`, so removing the whitespace around it

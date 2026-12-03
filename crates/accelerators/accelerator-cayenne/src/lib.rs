@@ -3345,14 +3345,11 @@ impl CayenneAccelerator {
         // only under the same ones: partitions record only their labels, so a changed
         // expression under the same label would otherwise be pruned by an expression
         // its rows were not written with. Set on this table only, as above.
-        // Recorded normalized, so an edit to whitespace outside quotes is no change.
+        // Recorded as written, so a refusal names them as the dataset wrote them; the
+        // comparison normalizes both sides (`cayenne::metadata::normalize_partition_expression`).
         let configured_expressions = partition_expressions(acceleration);
-        vortex_config.partition_by = (!configured_expressions.is_empty()).then(|| {
-            configured_expressions
-                .iter()
-                .map(|expression| cayenne::metadata::normalize_partition_expression(expression))
-                .collect()
-        });
+        vortex_config.partition_by =
+            (!configured_expressions.is_empty()).then_some(configured_expressions);
 
         // A copy in the state location records the definition it was built from,
         // and opens only for the same one (see `cayenne::DatasetDefinition`).
