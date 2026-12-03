@@ -7416,6 +7416,13 @@
                 "type": "null"
               }
             ]
+          },
+          "writer": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The instance that writes the dataset's acceleration, by its instance ID\n(`SPICE_INSTANCE_ID`, which defaults to the host name). With several\ninstances on one state location this is the one instance writing the\ndataset; otherwise it is this instance. Only included when\n`status=true`, for an accelerated dataset whose writer is known."
           }
         }
       },
