@@ -74,6 +74,10 @@ use crate::metrics::PARTITION_LABEL;
 /// to users; tests read it through `VortexMetricsFinder`.
 pub const CONJUNCTS_PROVEN_TRUE_METRIC: &str = "vortex.scan.filter.conjuncts_proven_true";
 
+/// For each file a scan opened: its static conjuncts, in order, each with
+/// whether the file proved it TRUE for every row.
+pub(crate) type ProvenByFile = Arc<DashMap<Path, Arc<[(PhysicalExprRef, bool)]>>>;
+
 /// The conjuncts each file of one scan proved TRUE, shared by every split of the
 /// scan, and the count of them.
 #[derive(Clone)]
@@ -82,7 +86,7 @@ pub(crate) struct ProvenTrue {
     /// order, each with whether the file proved it. Every split of a file
     /// computes the same list, so the first to open the file proves it and the
     /// rest reuse the answer.
-    by_file: Arc<DashMap<Path, Arc<[(PhysicalExprRef, bool)]>>>,
+    by_file: ProvenByFile,
     conjuncts_proven_true: Counter,
 }
 
@@ -100,7 +104,7 @@ impl ProvenTrue {
     /// Shares `by_file` with every other opener of the same scan, and counts the
     /// conjuncts this opener proves in `registry`.
     pub(crate) fn new(
-        by_file: Arc<DashMap<Path, Arc<[(PhysicalExprRef, bool)]>>>,
+        by_file: ProvenByFile,
         registry: &dyn MetricsRegistry,
         partition: usize,
     ) -> Self {
@@ -400,38 +404,39 @@ pub(crate) fn never_null_over_non_null_columns(expr: &PhysicalExprRef, schema: &
 /// and one that reorders values would let bounds on the column say nothing
 /// about bounds on the cast.
 fn cast_is_total_and_monotonic(from: &DataType, to: &DataType) -> bool {
-    use DataType::{
-        Date32, Date64, Float32, Float64, Int8, Int16, Int32, Int64, Timestamp, UInt8, UInt16,
-        UInt32, UInt64,
-    };
-
     let from = dictionary_value_type(from);
     let to = dictionary_value_type(to);
     if from == to || (is_string(from) && is_string(to)) {
         return true;
     }
     match (from, to) {
-        // Widening integer casts are exact.
-        (Int8, Int16 | Int32 | Int64)
-        | (Int16, Int32 | Int64)
-        | (Int32, Int64)
-        | (UInt8, UInt16 | UInt32 | UInt64 | Int16 | Int32 | Int64)
-        | (UInt16, UInt32 | UInt64 | Int32 | Int64)
-        | (UInt32, UInt64 | Int64)
-        // Integer to float rounds to the nearest float, which keeps order.
-        | (Int8 | Int16 | Int32 | Int64 | UInt8 | UInt16 | UInt32 | UInt64, Float64)
-        | (Int8 | Int16 | UInt8 | UInt16, Float32)
-        | (Float32, Float64)
-        | (Date32, Date64) => true,
         // A coarser or equal unit divides, which keeps order and cannot
         // overflow. Between two time zones the stored instant is unchanged;
         // to or from no time zone the wall-clock value moves with the zone's
         // offset, so those are not accepted.
-        (Timestamp(from_unit, from_tz), Timestamp(to_unit, to_tz)) => {
-            unit_rank(to_unit) <= unit_rank(from_unit) && from_tz.is_some() == to_tz.is_some()
+        (DataType::Timestamp(from_unit, from_tz), DataType::Timestamp(to_unit, to_tz)) => {
+            unit_rank(*to_unit) <= unit_rank(*from_unit) && from_tz.is_some() == to_tz.is_some()
         }
-        _ => false,
+        (DataType::Float32, DataType::Float64) | (DataType::Date32, DataType::Date64) => true,
+        // Integer to float rounds to the nearest float, which keeps order;
+        // `Float32` holds every 16-bit integer exactly.
+        (_, DataType::Float64) => from.is_integer(),
+        (_, DataType::Float32) => from.is_integer() && from.primitive_width() <= Some(2),
+        _ => is_integer_widening(from, to),
     }
+}
+
+/// Whether `from` to `to` is an integer cast to a wider type that holds every
+/// value of `from`: signed to signed or unsigned to unsigned of more bits, or
+/// unsigned to signed of more bits.
+fn is_integer_widening(from: &DataType, to: &DataType) -> bool {
+    let (Some(from_width), Some(to_width)) = (from.primitive_width(), to.primitive_width()) else {
+        return false;
+    };
+    let same_sign = (from.is_signed_integer() && to.is_signed_integer())
+        || (from.is_unsigned_integer() && to.is_unsigned_integer());
+    let unsigned_to_signed = from.is_unsigned_integer() && to.is_signed_integer();
+    (same_sign || unsigned_to_signed) && to_width > from_width
 }
 
 fn dictionary_value_type(data_type: &DataType) -> &DataType {
@@ -449,7 +454,7 @@ fn is_string(data_type: &DataType) -> bool {
 }
 
 /// Finer units rank higher.
-fn unit_rank(unit: &TimeUnit) -> u8 {
+fn unit_rank(unit: TimeUnit) -> u8 {
     match unit {
         TimeUnit::Second => 0,
         TimeUnit::Millisecond => 1,

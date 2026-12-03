@@ -40,6 +40,7 @@ use vortex_utils::aliases::dash_map::DashMap;
 
 use super::VortexRuntimeAccessPlanProvider;
 use super::opener::VortexOpener;
+use super::proven_true::ProvenByFile;
 use super::proven_true::ProvenTrue;
 use super::segment_cache::SharedSegmentCache;
 use crate::ProjectionPushdown;
@@ -74,7 +75,7 @@ pub struct VortexSource {
     natural_split_ranges: Arc<DashMap<Path, Arc<[Range<u64>]>>>,
     /// Per file, the static filter conjuncts its footer statistics prove TRUE for
     /// every row, shared by every split of the scan (see `proven_true`).
-    proven_true_by_file: Arc<DashMap<Path, Arc<[(PhysicalExprRef, bool)]>>>,
+    proven_true_by_file: ProvenByFile,
     expression_convertor: Arc<dyn ExpressionConvertor>,
     pub(crate) vortex_reader_factory: Option<Arc<dyn VortexReaderFactory>>,
     vx_metrics_registry: Arc<dyn MetricsRegistry>,
