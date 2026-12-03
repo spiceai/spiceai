@@ -30,7 +30,7 @@ FILES = [
 sys.path.insert(0, str(ROOT / ".github" / "scripts"))
 from check_ci_cache_pins import FETCHED_PINS  # noqa: E402
 
-from check_ci_cache_pins import INLINE_PINS, REQUIREMENTS  # noqa: E402
+from check_ci_cache_pins import EMPTY_QUOTES, INLINE_PINS, PIP_INSTALL, REQUIRE_HASHES, REQUIREMENTS  # noqa: E402
 
 FILES += ["test/duckdb_versions.json", *REQUIREMENTS]
 FILES += sorted(
@@ -413,13 +413,12 @@ class CheckCiCachePinsTest(unittest.TestCase):
                       result.stdout)
 
     def test_both_checks_read_a_pip_install_the_same_way(self):
-        sys.path.insert(0, str(ROOT / ".github" / "scripts"))
-        import check_ci_cache_pins
         import check_workflow_yaml
 
-        for name in ("PIP_INSTALL", "REQUIRE_HASHES", "EMPTY_QUOTES"):
+        for name, ours in (("PIP_INSTALL", PIP_INSTALL), ("REQUIRE_HASHES", REQUIRE_HASHES),
+                           ("EMPTY_QUOTES", EMPTY_QUOTES)):
             with self.subTest(name=name):
-                self.assertEqual(getattr(check_ci_cache_pins, name).pattern, getattr(check_workflow_yaml, name).pattern)
+                self.assertEqual(ours.pattern, getattr(check_workflow_yaml, name).pattern)
 
     def test_the_ducklake_bootstrap_pins_the_newest_listed_duckdb(self):
         path = self.tmp / "test/duckdb_versions.json"
