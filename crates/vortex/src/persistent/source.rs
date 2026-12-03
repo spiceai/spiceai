@@ -40,6 +40,7 @@ use vortex_utils::aliases::dash_map::DashMap;
 
 use super::VortexRuntimeAccessPlanProvider;
 use super::opener::VortexOpener;
+use super::proven_true::ProvenTrue;
 use super::segment_cache::SharedSegmentCache;
 use crate::ProjectionPushdown;
 use crate::ScanConcurrency;
@@ -71,6 +72,9 @@ pub struct VortexSource {
     layout_readers: Arc<DashMap<Path, Weak<dyn LayoutReader>>>,
     /// Shared full-file natural split ranges keyed by path.
     natural_split_ranges: Arc<DashMap<Path, Arc<[Range<u64>]>>>,
+    /// Per file, the static filter conjuncts its footer statistics prove TRUE for
+    /// every row, shared by every split of the scan (see `proven_true`).
+    proven_true_by_file: Arc<DashMap<Path, Arc<[(PhysicalExprRef, bool)]>>>,
     expression_convertor: Arc<dyn ExpressionConvertor>,
     pub(crate) vortex_reader_factory: Option<Arc<dyn VortexReaderFactory>>,
     vx_metrics_registry: Arc<dyn MetricsRegistry>,
@@ -113,6 +117,7 @@ impl VortexSource {
             df_metrics: ExecutionPlanMetricsSet::default(),
             layout_readers: Arc::new(DashMap::default()),
             natural_split_ranges: Arc::new(DashMap::default()),
+            proven_true_by_file: Arc::new(DashMap::default()),
             expression_convertor: Arc::new(DefaultExpressionConvertor::default()),
             vortex_reader_factory: None,
             vx_metrics_registry: Arc::new(DefaultMetricsRegistry::default()),
@@ -326,6 +331,11 @@ impl FileSource for VortexSource {
                 .as_ref()
                 .map(Arc::clone),
             key_column: self.key_column.as_ref().map(Arc::clone),
+            proven_true: ProvenTrue::new(
+                Arc::clone(&self.proven_true_by_file),
+                self.vx_metrics_registry.as_ref(),
+                partition,
+            ),
         };
 
         Ok(Arc::new(opener))

@@ -77,6 +77,8 @@ use crate::persistent::cache::cache_footer;
 use crate::persistent::cache::can_cache_footer_after_open;
 use crate::persistent::deferred_projection::DeferredProjectionReader;
 use crate::persistent::key_blocks;
+use crate::persistent::proven_true::FileFacts;
+use crate::persistent::proven_true::ProvenTrue;
 use crate::persistent::reader::VortexReaderFactory;
 use crate::persistent::segment_cache::SharedSegmentCache;
 use crate::persistent::stream::PrunableStream;
@@ -132,6 +134,9 @@ pub(crate) struct VortexOpener {
     /// Column whose equality predicates a whole-file scan answers from the file's
     /// key blocks (see [`key_blocks`]).
     pub key_column: Option<Arc<str>>,
+    /// The filter conjuncts each file's footer statistics prove TRUE for every
+    /// row of the file, which that file's scan leaves out.
+    pub proven_true: ProvenTrue,
 }
 
 /// Most candidate ranges a point read serves; more fall back to a scan.
@@ -180,6 +185,7 @@ impl FileOpener for VortexOpener {
             self.runtime_access_plan_provider.as_ref().map(Arc::clone);
         let runtime_predicate = self.filter.as_ref().map(Arc::clone);
         let key_column = self.key_column.as_ref().map(Arc::clone);
+        let proven_true = self.proven_true.clone();
 
         // Replace column access for partition columns with literals
         let literal_value_cols: std::collections::HashMap<String, ScalarValue> = self
@@ -514,6 +520,7 @@ impl FileOpener for VortexOpener {
 
                     let PushdownConjuncts {
                         pushed,
+                        pushed_from_dynamic,
                         unpushed,
                         skipped_dynamic,
                     } = match split_vortex_pushdown_conjuncts(
@@ -533,6 +540,25 @@ impl FileOpener for VortexOpener {
                     if !skipped_dynamic.is_empty() {
                         tracing::debug!(filters = ?skipped_dynamic, "Skipping dynamic filter fragments that Vortex can't push down");
                     }
+
+                    // A conjunct the file's own statistics prove TRUE for every row
+                    // removes nothing from this file, so its scan leaves it out and
+                    // reads none of the columns only it references. When every
+                    // conjunct is left out, the file is read unfiltered.
+                    let pushed = match vxf.file_stats() {
+                        Some(stats) => proven_true.retain_unproven(
+                            &file.object_meta.location,
+                            pushed,
+                            &pushed_from_dynamic,
+                            &FileFacts {
+                                schema: &this_file_schema,
+                                stats,
+                                row_count: vxf.row_count(),
+                                session: &session,
+                            },
+                        ),
+                        None => pushed,
+                    };
 
                     match make_vortex_predicate(expr_convertor.as_ref(), &pushed) {
                         Ok(predicate) => predicate.map(Ok),
@@ -856,6 +882,8 @@ async fn read_range(
 
 struct PushdownConjuncts {
     pushed: Vec<PhysicalExprRef>,
+    /// Whether each entry of `pushed` came from a dynamic filter.
+    pushed_from_dynamic: Vec<bool>,
     unpushed: Vec<PhysicalExprRef>,
     skipped_dynamic: Vec<PhysicalExprRef>,
 }
@@ -867,6 +895,7 @@ fn split_vortex_pushdown_conjuncts(
 ) -> DFResult<PushdownConjuncts> {
     let mut conjuncts = PushdownConjuncts {
         pushed: Vec::new(),
+        pushed_from_dynamic: Vec::new(),
         unpushed: Vec::new(),
         skipped_dynamic: Vec::new(),
     };
@@ -909,6 +938,9 @@ fn collect_vortex_pushdown_conjunct(
     }
 
     if expr_convertor.can_be_pushed_down(&expr, schema) {
+        conjuncts
+            .pushed_from_dynamic
+            .push(from_dynamic_filter || contains_dynamic_filter(&expr));
         conjuncts.pushed.push(expr);
     } else if from_dynamic_filter || contains_dynamic_filter(&expr) {
         conjuncts.skipped_dynamic.push(expr);
@@ -1238,6 +1270,11 @@ mod tests {
             scan_concurrency: None,
             runtime_access_plan_provider: None,
             key_column: None,
+            proven_true: ProvenTrue::new(
+                Default::default(),
+                &DefaultMetricsRegistry::default(),
+                0,
+            ),
         }
     }
 
@@ -1803,6 +1840,11 @@ mod tests {
             scan_concurrency: None,
             runtime_access_plan_provider: None,
             key_column: None,
+            proven_true: ProvenTrue::new(
+                Default::default(),
+                &DefaultMetricsRegistry::default(),
+                0,
+            ),
         };
 
         let filter = col("a").lt(lit(100_i32));
@@ -1882,6 +1924,11 @@ mod tests {
             scan_concurrency: None,
             runtime_access_plan_provider: None,
             key_column: None,
+            proven_true: ProvenTrue::new(
+                Default::default(),
+                &DefaultMetricsRegistry::default(),
+                0,
+            ),
         };
 
         let stream = opener.open(file)?.await?;
@@ -2032,6 +2079,11 @@ mod tests {
             scan_concurrency: None,
             runtime_access_plan_provider: None,
             key_column: None,
+            proven_true: ProvenTrue::new(
+                Default::default(),
+                &DefaultMetricsRegistry::default(),
+                0,
+            ),
         };
 
         // This should succeed and return the correctly projected and cast data
@@ -2092,6 +2144,11 @@ mod tests {
             scan_concurrency: None,
             runtime_access_plan_provider: None,
             key_column: None,
+            proven_true: ProvenTrue::new(
+                Default::default(),
+                &DefaultMetricsRegistry::default(),
+                0,
+            ),
         }
     }
 
@@ -2322,6 +2379,11 @@ mod tests {
             scan_concurrency: None,
             runtime_access_plan_provider: None,
             key_column: None,
+            proven_true: ProvenTrue::new(
+                Default::default(),
+                &DefaultMetricsRegistry::default(),
+                0,
+            ),
         };
 
         let file = PartitionedFile::new(file_path.to_string(), data_size);

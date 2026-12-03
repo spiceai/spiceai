@@ -1,0 +1,656 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright 2024-2026 The Spice.ai OSS Authors
+
+//! Filter conjuncts a file's own statistics prove TRUE for every row of the file.
+//!
+//! A conjunct that holds for every row of a file removes nothing from it, so the
+//! scan of that file leaves it out: Vortex then neither reads the columns only
+//! that conjunct references nor evaluates it row by row. A time-window filter
+//! (`timestamp > now() - INTERVAL '1 day'`) over files that lie wholly inside the
+//! window is the common case. Zone pruning cannot help there: it proves zones
+//! FALSE, never TRUE, so without this every row in the window is decoded and
+//! compared.
+//!
+//! A conjunct `C` is left out of a file's scan only when all of these hold:
+//!
+//! 1. `C` is built only from forms that are never NULL and never fail when the
+//!    columns they read are not NULL (see [`never_null_over_non_null_columns`]):
+//!    columns, non-NULL literals, comparisons, `AND`/`OR`/`NOT`, `IN` over non-NULL
+//!    literals, `LIKE`, `IS [NOT] NULL`, and casts that cannot fail and keep order.
+//!    No function call is accepted, so `C` is deterministic, and no dynamic filter.
+//! 2. Every column `C` references has an exact null count of 0 in the file's
+//!    footer, so `C` is TRUE or FALSE on every row of the file, never NULL.
+//! 3. `DataFusion`'s [`PruningPredicate`] for `NOT C`, given only the footer's
+//!    *exact* minimum, maximum, null count and row count, proves that no row of
+//!    the file can make `NOT C` TRUE.
+//!
+//! By 2, no row makes `C` NULL, and by 3, no row makes it FALSE, so `C` is TRUE
+//! for every row of the file, and so for every subset of its rows a split, a row
+//! selection or a deletion vector reads.
+//!
+//! The footer statistics are the ones the Vortex writer computed from every row
+//! of the file. Statistics a table provider supplies through
+//! `PartitionedFile::statistics` are not used: they may have been restored from
+//! elsewhere or downgraded to estimates.
+
+use std::sync::Arc;
+
+use arrow_schema::DataType;
+use arrow_schema::Field;
+use arrow_schema::SchemaRef;
+use arrow_schema::TimeUnit;
+use datafusion_common::ColumnStatistics;
+use datafusion_common::Statistics;
+use datafusion_common::pruning::PrunableStatistics;
+use datafusion_common::stats::Precision;
+use datafusion_expr::Operator;
+use datafusion_physical_expr::PhysicalExprRef;
+use datafusion_physical_expr::simplifier::PhysicalExprSimplifier;
+use datafusion_physical_expr::utils::collect_columns;
+use datafusion_physical_plan::expressions as df_expr;
+use datafusion_pruning::PruningPredicate;
+use datafusion_pruning::PruningPredicateBuilder;
+use object_store::path::Path;
+use vortex::arrow::ArrowSessionExt;
+use vortex::dtype::PType;
+use vortex::expr::stats::Stat;
+use vortex::file::FileStatistics;
+use vortex::metrics::Counter;
+use vortex::metrics::Label;
+use vortex::metrics::MetricBuilder;
+use vortex::metrics::MetricsRegistry;
+use vortex::session::VortexSession;
+use vortex_utils::aliases::dash_map::DashMap;
+use vortex_utils::aliases::dash_map::Entry;
+
+use crate::PrecisionExt as _;
+use crate::metrics::PARTITION_LABEL;
+use super::format::bounds_account_for_nan;
+use super::format::stat_bound_to_df;
+
+/// Name of the internal counter of conjuncts left out of a file's scan.
+///
+/// It counts each conjunct once per file and scan, however many splits read the
+/// file. It lives in the source's Vortex metrics registry, which is not exported
+/// to users; tests read it through `VortexMetricsFinder`.
+pub const CONJUNCTS_PROVEN_TRUE_METRIC: &str = "vortex.scan.filter.conjuncts_proven_true";
+
+/// The conjuncts each file of one scan proved TRUE, shared by every split of the
+/// scan, and the count of them.
+#[derive(Clone)]
+pub(crate) struct ProvenTrue {
+    /// For each file a split of this scan opened: its static conjuncts, in
+    /// order, each with whether the file proved it. Every split of a file
+    /// computes the same list, so the first to open the file proves it and the
+    /// rest reuse the answer.
+    by_file: Arc<DashMap<Path, Arc<[(PhysicalExprRef, bool)]>>>,
+    conjuncts_proven_true: Counter,
+}
+
+/// What a file's footer says about its rows, as the proof reads it.
+pub(crate) struct FileFacts<'a> {
+    /// The file's columns, as the filter refers to them.
+    pub schema: &'a SchemaRef,
+    /// The footer statistics, one entry per column of `schema`.
+    pub stats: &'a FileStatistics,
+    pub row_count: u64,
+    pub session: &'a VortexSession,
+}
+
+impl ProvenTrue {
+    /// Shares `by_file` with every other opener of the same scan, and counts the
+    /// conjuncts this opener proves in `registry`.
+    pub(crate) fn new(
+        by_file: Arc<DashMap<Path, Arc<[(PhysicalExprRef, bool)]>>>,
+        registry: &dyn MetricsRegistry,
+        partition: usize,
+    ) -> Self {
+        let conjuncts_proven_true = MetricBuilder::new(registry)
+            .add_label(PARTITION_LABEL, partition.to_string())
+            .counter(CONJUNCTS_PROVEN_TRUE_METRIC);
+        Self {
+            by_file,
+            conjuncts_proven_true,
+        }
+    }
+
+    /// `conjuncts` without the ones `file`'s statistics prove TRUE for every row.
+    ///
+    /// `from_dynamic[i]` says whether `conjuncts[i]` came from a dynamic filter,
+    /// whose value can change while the file is read; those are always kept.
+    pub(crate) fn retain_unproven(
+        &self,
+        path: &Path,
+        conjuncts: Vec<PhysicalExprRef>,
+        from_dynamic: &[bool],
+        file: &FileFacts<'_>,
+    ) -> Vec<PhysicalExprRef> {
+        if from_dynamic.len() != conjuncts.len() {
+            return conjuncts;
+        }
+        let static_conjuncts: Vec<&PhysicalExprRef> = conjuncts
+            .iter()
+            .zip(from_dynamic)
+            .filter(|&(_, &dynamic)| !dynamic)
+            .map(|(conjunct, _)| conjunct)
+            .collect();
+        if static_conjuncts.is_empty() {
+            return conjuncts;
+        }
+
+        let proven = self.proven_for_file(path, &static_conjuncts, file);
+        if !proven.iter().any(|&proven| proven) {
+            return conjuncts;
+        }
+
+        let mut proven = proven.into_iter();
+        conjuncts
+            .into_iter()
+            .zip(from_dynamic)
+            .filter(|&(_, &dynamic)| dynamic || !proven.next().unwrap_or(false))
+            .map(|(conjunct, _)| conjunct)
+            .collect()
+    }
+
+    /// Whether each of `conjuncts` is proven TRUE for every row of the file.
+    fn proven_for_file(
+        &self,
+        path: &Path,
+        conjuncts: &[&PhysicalExprRef],
+        file: &FileFacts<'_>,
+    ) -> Vec<bool> {
+        let entry = match self.by_file.entry(path.clone()) {
+            Entry::Occupied(entry) => {
+                let cached = entry.get();
+                let same_conjuncts = cached.len() == conjuncts.len()
+                    && cached
+                        .iter()
+                        .zip(conjuncts)
+                        .all(|((cached, _), conjunct)| cached == *conjunct);
+                if same_conjuncts {
+                    return cached.iter().map(|&(_, proven)| proven).collect();
+                }
+                // Every split of a file in one scan computes the same static
+                // conjuncts, so this is a source reused with another filter:
+                // its answer replaces the old one.
+                Entry::Occupied(entry)
+            }
+            vacant @ Entry::Vacant(_) => vacant,
+        };
+        let proven = proven_true(conjuncts, file);
+        self.count(&proven);
+        let record: Arc<[(PhysicalExprRef, bool)]> = conjuncts
+            .iter()
+            .zip(&proven)
+            .map(|(&conjunct, &proven)| (Arc::clone(conjunct), proven))
+            .collect();
+        entry.insert(record);
+        proven
+    }
+
+    fn count(&self, proven: &[bool]) {
+        self.conjuncts_proven_true
+            .add(u64::try_from(count_true(proven)).unwrap_or(u64::MAX));
+    }
+}
+
+fn count_true(flags: &[bool]) -> usize {
+    flags.iter().filter(|&&flag| flag).count()
+}
+
+/// Whether each of `conjuncts` is TRUE for every row of `file` (see the module
+/// documentation for the rule).
+pub(crate) fn proven_true(conjuncts: &[&PhysicalExprRef], file: &FileFacts<'_>) -> Vec<bool> {
+    let mut statistics: Option<Arc<Statistics>> = None;
+    conjuncts
+        .iter()
+        .map(|conjunct| {
+            if !never_null_over_non_null_columns(conjunct, file.schema) {
+                return false;
+            }
+            let columns = collect_columns(conjunct);
+            if columns.is_empty()
+                || !columns
+                    .iter()
+                    .all(|column| has_no_nulls(file, column.name()))
+            {
+                return false;
+            }
+            let statistics = statistics.get_or_insert_with(|| Arc::new(exact_statistics(file)));
+            negation_cannot_hold(conjunct, file.schema, statistics)
+        })
+        .collect()
+}
+
+/// Whether the footer records an exact null count of 0 for the column `name`.
+fn has_no_nulls(file: &FileFacts<'_>, name: &str) -> bool {
+    let Ok(index) = file.schema.index_of(name) else {
+        return false;
+    };
+    let Some(stats) = file.stats.stats_sets().get(index) else {
+        return false;
+    };
+    stats
+        .get_as::<u64>(Stat::NullCount, &PType::U64.into())
+        .as_exact()
+        == Some(0)
+}
+
+/// Whether `DataFusion`'s pruning proves that `NOT conjunct` holds for no row
+/// that `statistics` describe.
+fn negation_cannot_hold(
+    conjunct: &PhysicalExprRef,
+    schema: &SchemaRef,
+    statistics: &Arc<Statistics>,
+) -> bool {
+    // `PruningPredicate` reads a `NOT` only over a bare column, so the negation
+    // is pushed through comparisons, `IN` lists and `AND`/`OR` first.
+    let negation: PhysicalExprRef = Arc::new(df_expr::NotExpr::new(Arc::clone(conjunct)));
+    let Ok(negation) = PhysicalExprSimplifier::new(schema).simplify(negation) else {
+        return false;
+    };
+    let pruning: PruningPredicate = match PruningPredicateBuilder::new()
+        .with_file_schema(Arc::clone(schema))
+        .try_build(negation)
+    {
+        Ok(pruning) if !pruning.always_true() => pruning,
+        _ => return false,
+    };
+    let statistics = PrunableStatistics::new(vec![Arc::clone(statistics)], Arc::clone(schema));
+    matches!(pruning.prune(&statistics).as_deref(), Ok([false]))
+}
+
+/// The file's footer statistics as `DataFusion` statistics, with the minimum and
+/// maximum of each column marked exact only where the footer records them as
+/// exact. `PrunableStatistics` reads only exact values.
+fn exact_statistics(file: &FileFacts<'_>) -> Statistics {
+    let column_statistics = file
+        .schema
+        .fields()
+        .iter()
+        .enumerate()
+        .map(|(index, field)| column_statistics(file, index, field))
+        .collect();
+    Statistics {
+        num_rows: usize::try_from(file.row_count).map_or(Precision::Absent, Precision::Exact),
+        total_byte_size: Precision::Absent,
+        column_statistics,
+    }
+}
+
+fn column_statistics(file: &FileFacts<'_>, index: usize, field: &Field) -> ColumnStatistics {
+    let unknown = ColumnStatistics::new_unknown();
+    let (Some(stats_set), Some(stats_dtype)) = (
+        file.stats.stats_sets().get(index),
+        file.stats.dtypes().get(index),
+    ) else {
+        return unknown;
+    };
+    let null_count = stats_set
+        .get_as::<u64>(Stat::NullCount, &PType::U64.into())
+        .map(|count| usize::try_from(count).unwrap_or(usize::MAX))
+        .to_df();
+    if !bounds_account_for_nan(stats_set, stats_dtype) {
+        return ColumnStatistics {
+            null_count,
+            ..unknown
+        };
+    }
+    // A dictionary column's bounds are values of its value type; the pruning
+    // casts them to the dictionary type it compares in.
+    let value_type = match field.data_type() {
+        DataType::Dictionary(_, value_type) => value_type.as_ref(),
+        data_type => data_type,
+    };
+    let Ok(target_dtype) = file
+        .session
+        .arrow()
+        .from_arrow_field(&field.clone().with_data_type(value_type.clone()))
+    else {
+        return ColumnStatistics {
+            null_count,
+            ..unknown
+        };
+    };
+    let bound = |stat: Stat| {
+        stat_bound_to_df(
+            stat,
+            stats_set.get(stat),
+            stats_dtype,
+            &target_dtype,
+            value_type,
+        )
+        .to_df()
+    };
+    ColumnStatistics {
+        null_count,
+        min_value: bound(Stat::Min),
+        max_value: bound(Stat::Max),
+        ..unknown
+    }
+}
+
+/// Whether `expr` can be neither NULL nor an error on a row whose referenced
+/// columns are all non-NULL.
+///
+/// Only the forms listed here are accepted; anything else — a function call, a
+/// `CASE`, arithmetic, a `TRY_CAST`, a dynamic filter, a NULL literal — is not.
+/// A function call can be volatile or produce NULL from non-NULL input, and
+/// arithmetic or a narrowing cast can fail on a row, so leaving such a conjunct
+/// out could turn a NULL into a match or an error into an answer.
+pub(crate) fn never_null_over_non_null_columns(
+    expr: &PhysicalExprRef,
+    schema: &SchemaRef,
+) -> bool {
+    if expr.downcast_ref::<df_expr::Column>().is_some() {
+        return true;
+    }
+    if let Some(literal) = expr.downcast_ref::<df_expr::Literal>() {
+        return !literal.value().is_null();
+    }
+    if let Some(binary) = expr.downcast_ref::<df_expr::BinaryExpr>() {
+        return matches!(
+            binary.op(),
+            Operator::Eq
+                | Operator::NotEq
+                | Operator::Lt
+                | Operator::LtEq
+                | Operator::Gt
+                | Operator::GtEq
+                | Operator::IsDistinctFrom
+                | Operator::IsNotDistinctFrom
+                | Operator::And
+                | Operator::Or
+        ) && never_null_over_non_null_columns(binary.left(), schema)
+            && never_null_over_non_null_columns(binary.right(), schema);
+    }
+    if let Some(not) = expr.downcast_ref::<df_expr::NotExpr>() {
+        return never_null_over_non_null_columns(not.arg(), schema);
+    }
+    if let Some(is_null) = expr.downcast_ref::<df_expr::IsNullExpr>() {
+        return never_null_over_non_null_columns(is_null.arg(), schema);
+    }
+    if let Some(is_not_null) = expr.downcast_ref::<df_expr::IsNotNullExpr>() {
+        return never_null_over_non_null_columns(is_not_null.arg(), schema);
+    }
+    if let Some(in_list) = expr.downcast_ref::<df_expr::InListExpr>() {
+        return never_null_over_non_null_columns(in_list.expr(), schema)
+            && in_list.list().iter().all(|item| {
+                item.downcast_ref::<df_expr::Literal>()
+                    .is_some_and(|literal| !literal.value().is_null())
+            });
+    }
+    if let Some(like) = expr.downcast_ref::<df_expr::LikeExpr>() {
+        return never_null_over_non_null_columns(like.expr(), schema)
+            && never_null_over_non_null_columns(like.pattern(), schema);
+    }
+    if let Some(cast) = expr.downcast_ref::<df_expr::CastExpr>() {
+        let Ok(from) = cast.expr().data_type(schema) else {
+            return false;
+        };
+        return cast_is_total_and_monotonic(&from, cast.cast_type())
+            && never_null_over_non_null_columns(cast.expr(), schema);
+    }
+    false
+}
+
+/// Whether casting `from` to `to` succeeds for every value and never reverses
+/// the order of two values (`a <= b` implies `cast(a) <= cast(b)`).
+///
+/// A cast the pruning proof passes through must be both: one that can fail
+/// would turn the query's error into an answer once the conjunct is left out,
+/// and one that reorders values would let bounds on the column say nothing
+/// about bounds on the cast.
+fn cast_is_total_and_monotonic(from: &DataType, to: &DataType) -> bool {
+    use DataType::{
+        Date32, Date64, Float32, Float64, Int8, Int16, Int32, Int64, Timestamp, UInt8, UInt16,
+        UInt32, UInt64,
+    };
+
+    let from = dictionary_value_type(from);
+    let to = dictionary_value_type(to);
+    if from == to || (is_string(from) && is_string(to)) {
+        return true;
+    }
+    match (from, to) {
+        // Widening integer casts are exact.
+        (Int8, Int16 | Int32 | Int64)
+        | (Int16, Int32 | Int64)
+        | (Int32, Int64)
+        | (UInt8, UInt16 | UInt32 | UInt64 | Int16 | Int32 | Int64)
+        | (UInt16, UInt32 | UInt64 | Int32 | Int64)
+        | (UInt32, UInt64 | Int64)
+        // Integer to float rounds to the nearest float, which keeps order.
+        | (Int8 | Int16 | Int32 | Int64 | UInt8 | UInt16 | UInt32 | UInt64, Float64)
+        | (Int8 | Int16 | UInt8 | UInt16, Float32)
+        | (Float32, Float64)
+        | (Date32, Date64) => true,
+        // A coarser or equal unit divides, which keeps order and cannot
+        // overflow. Between two time zones the stored instant is unchanged;
+        // to or from no time zone the wall-clock value moves with the zone's
+        // offset, so those are not accepted.
+        (Timestamp(from_unit, from_tz), Timestamp(to_unit, to_tz)) => {
+            unit_rank(to_unit) <= unit_rank(from_unit) && from_tz.is_some() == to_tz.is_some()
+        }
+        _ => false,
+    }
+}
+
+fn dictionary_value_type(data_type: &DataType) -> &DataType {
+    match data_type {
+        DataType::Dictionary(_, value_type) => value_type.as_ref(),
+        data_type => data_type,
+    }
+}
+
+fn is_string(data_type: &DataType) -> bool {
+    matches!(
+        data_type,
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+    )
+}
+
+/// Finer units rank higher.
+fn unit_rank(unit: &TimeUnit) -> u8 {
+    match unit {
+        TimeUnit::Second => 0,
+        TimeUnit::Millisecond => 1,
+        TimeUnit::Microsecond => 2,
+        TimeUnit::Nanosecond => 3,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use arrow_schema::DataType;
+    use arrow_schema::Field;
+    use arrow_schema::Schema;
+    use arrow_schema::SchemaRef;
+    use arrow_schema::TimeUnit;
+    use datafusion::logical_expr::Expr;
+    use datafusion::logical_expr::cast;
+    use datafusion::logical_expr::col;
+    use datafusion::logical_expr::lit;
+    use datafusion::physical_expr::planner::logical2physical;
+    use datafusion::scalar::ScalarValue;
+    use datafusion_physical_expr::PhysicalExprRef;
+    use vortex::VortexSessionDefault;
+    use vortex::array::stats::StatsSet;
+    use vortex::dtype::DType;
+    use vortex::dtype::Nullability;
+    use vortex::dtype::PType;
+    use vortex::expr::stats::Precision as VxPrecision;
+    use vortex::expr::stats::Stat;
+    use vortex::file::FileStatistics;
+    use vortex::scalar::ScalarValue as VxScalarValue;
+    use vortex::session::VortexSession;
+
+    use super::FileFacts;
+    use super::cast_is_total_and_monotonic;
+    use super::never_null_over_non_null_columns;
+    use super::proven_true;
+
+    fn schema() -> SchemaRef {
+        Arc::new(Schema::new(vec![
+            Field::new("v", DataType::Int64, true),
+            Field::new("w", DataType::Int64, true),
+        ]))
+    }
+
+    /// Footer statistics for two `Int64` columns: each `(min, max, nulls)`,
+    /// with the bounds marked exact or not.
+    fn stats(columns: [(i64, i64, u64, bool); 2]) -> FileStatistics {
+        let dtype = DType::Primitive(PType::I64, Nullability::Nullable);
+        let sets: Vec<StatsSet> = columns
+            .iter()
+            .map(|&(min, max, nulls, exact)| {
+                let mut set = StatsSet::default();
+                let bound = |value: i64| {
+                    if exact {
+                        VxPrecision::Exact(VxScalarValue::from(value))
+                    } else {
+                        VxPrecision::Inexact(VxScalarValue::from(value))
+                    }
+                };
+                set.set(Stat::Min, bound(min));
+                set.set(Stat::Max, bound(max));
+                set.set(Stat::NullCount, VxPrecision::Exact(VxScalarValue::from(nulls)));
+                set
+            })
+            .collect();
+        FileStatistics::new(sets.into(), vec![dtype.clone(), dtype].into())
+    }
+
+    fn proven(expr: &Expr, file_stats: &FileStatistics) -> bool {
+        let schema = schema();
+        let session = VortexSession::default();
+        let conjunct: PhysicalExprRef = logical2physical(expr, &schema);
+        let facts = FileFacts {
+            schema: &schema,
+            stats: file_stats,
+            row_count: 1_000,
+            session: &session,
+        };
+        proven_true(&[&conjunct], &facts) == vec![true]
+    }
+
+    /// `v` in `[10, 20]` and `w` in `[-5, 5]`, no NULLs, exact bounds.
+    fn inside() -> FileStatistics {
+        stats([(10, 20, 0, true), (-5, 5, 0, true)])
+    }
+
+    #[test]
+    fn comparisons_the_bounds_decide_are_proven() {
+        let file = inside();
+        for (expr, expected) in [
+            (col("v").gt(lit(9_i64)), true),
+            (col("v").gt(lit(10_i64)), false),
+            (col("v").gt_eq(lit(10_i64)), true),
+            (col("v").gt_eq(lit(11_i64)), false),
+            (col("v").lt(lit(21_i64)), true),
+            (col("v").lt(lit(20_i64)), false),
+            (col("v").lt_eq(lit(20_i64)), true),
+            (col("v").lt_eq(lit(19_i64)), false),
+            (col("v").not_eq(lit(9_i64)), true),
+            (col("v").not_eq(lit(15_i64)), false),
+            (col("v").eq(lit(15_i64)), false),
+            (col("v").between(lit(10_i64), lit(20_i64)), true),
+            (col("v").between(lit(11_i64), lit(20_i64)), false),
+            (col("v").in_list(vec![lit(1_i64), lit(2_i64)], true), true),
+            (col("v").in_list(vec![lit(1_i64), lit(12_i64)], true), false),
+            (lit(9_i64).lt(col("v")), true),
+            // Either side of an OR proves it; an AND needs both.
+            (col("v").gt(lit(100_i64)).or(col("w").lt(lit(6_i64))), true),
+            (col("v").gt(lit(100_i64)).or(col("w").lt(lit(5_i64))), false),
+            (col("v").gt(lit(9_i64)).and(col("w").gt(lit(-6_i64))), true),
+            (col("v").gt(lit(9_i64)).and(col("w").gt(lit(-5_i64))), false),
+            (cast(col("v"), DataType::Float64).gt(lit(9.5_f64)), true),
+            (cast(col("v"), DataType::Float64).gt(lit(10.5_f64)), false),
+        ] {
+            assert_eq!(proven(&expr, &file), expected, "{expr}");
+        }
+    }
+
+    #[test]
+    fn a_column_with_a_null_proves_nothing() {
+        // `v > 9` holds for every non-NULL `v`, but is NULL on the NULL row.
+        let file = stats([(10, 20, 1, true), (-5, 5, 0, true)]);
+        assert!(!proven(&col("v").gt(lit(9_i64)), &file));
+        // NULLs in a column the conjunct does not read do not matter.
+        assert!(proven(&col("w").lt(lit(6_i64)), &file));
+        // An OR is NULL when one side is NULL and the other FALSE.
+        assert!(!proven(&col("w").lt(lit(6_i64)).or(col("v").gt(lit(9_i64))), &file));
+    }
+
+    #[test]
+    fn inexact_bounds_prove_nothing() {
+        let file = stats([(10, 20, 0, false), (-5, 5, 0, true)]);
+        assert!(!proven(&col("v").gt(lit(9_i64)), &file));
+        assert!(!proven(&col("v").lt(lit(21_i64)), &file));
+    }
+
+    #[test]
+    fn forms_that_can_be_null_or_fail_are_not_proven() {
+        let file = inside();
+        for expr in [
+            // NULL in the list makes `v NOT IN (...)` NULL for any `v` not in it.
+            col("v").in_list(vec![lit(1_i64), lit(ScalarValue::Int64(None))], true),
+            // Arithmetic can overflow.
+            (col("v") + lit(1_i64)).gt(lit(10_i64)),
+            // A narrowing cast can fail.
+            cast(col("v"), DataType::Int8).gt(lit(9_i8)),
+            // `abs` is a function call.
+            datafusion::functions::math::expr_fn::abs(col("v")).gt(lit(9_i64)),
+        ] {
+            assert!(!proven(&expr, &file), "{expr}");
+        }
+    }
+
+    #[test]
+    fn accepted_casts_are_total_and_keep_order() {
+        let ns_utc = DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into()));
+        let us_utc = DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()));
+        let ns_ny = DataType::Timestamp(TimeUnit::Nanosecond, Some("America/New_York".into()));
+        let ns = DataType::Timestamp(TimeUnit::Nanosecond, None);
+        let s = DataType::Timestamp(TimeUnit::Second, None);
+        let dict = DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8));
+        for (from, to, expected) in [
+            (&ns_utc, &us_utc, true),
+            (&us_utc, &ns_utc, false),
+            (&ns_utc, &ns_ny, true),
+            (&ns, &ns_utc, false),
+            (&ns_utc, &ns, false),
+            (&ns, &s, true),
+            (&dict, &DataType::Utf8, true),
+            (&DataType::Utf8, &DataType::Utf8View, true),
+            (&DataType::Int32, &DataType::Int64, true),
+            (&DataType::Int64, &DataType::Int32, false),
+            (&DataType::Int64, &DataType::UInt64, false),
+            (&DataType::Int64, &DataType::Boolean, false),
+            (&DataType::Utf8, &DataType::Int64, false),
+            (&DataType::Float64, &DataType::Int64, false),
+            (&DataType::Date32, &DataType::Date64, true),
+            (&DataType::Date32, &ns, false),
+        ] {
+            assert_eq!(
+                cast_is_total_and_monotonic(from, to),
+                expected,
+                "{from} -> {to}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_null_free_forms_are_the_listed_ones() {
+        let schema = schema();
+        let accepted = |expr: &Expr| {
+            never_null_over_non_null_columns(&logical2physical(expr, &schema), &schema)
+        };
+        assert!(accepted(&col("v").gt(lit(1_i64)).and(col("w").is_not_null())));
+        assert!(accepted(&col("v").in_list(vec![lit(1_i64)], false)));
+        assert!(!accepted(&col("v").gt(lit(ScalarValue::Int64(None)))));
+        assert!(!accepted(&datafusion::logical_expr::try_cast(col("v"), DataType::Int64).gt(lit(1_i64))));
+    }
+}

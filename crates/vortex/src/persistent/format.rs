@@ -1262,7 +1262,7 @@ pub fn bounds_account_for_nan(stats: &StatsSet, dtype: &DType) -> bool {
 /// payload. Decimal bounds also use the column's Arrow storage width: Vortex
 /// chooses their width from precision, independently of the Arrow field's width.
 /// A value that cannot carry the column's type is reported as no bound.
-fn stat_bound_to_df(
+pub(crate) fn stat_bound_to_df(
     stat: Stat,
     value: stats::Precision<VortexScalarValue>,
     stats_dtype: &DType,

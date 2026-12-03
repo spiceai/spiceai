@@ -12,6 +12,7 @@ mod format;
 mod key_blocks;
 pub mod metrics;
 mod opener;
+mod proven_true;
 mod reader;
 mod segment_cache;
 mod sink;
@@ -29,6 +30,7 @@ pub use format::VortexFormatFactory;
 pub use format::VortexTableOptions;
 pub use format::WriteShardConfig;
 pub use format::bounds_account_for_nan;
+pub use proven_true::CONJUNCTS_PROVEN_TRUE_METRIC;
 pub use segment_cache::{
     install_process_segment_cache, process_segment_cache_capacity_bytes,
     register_segment_cache_metrics,
