@@ -49,7 +49,7 @@ tracked separately (a working plan, not part of these rules).
 | Tier | Purpose | May depend on |
 |------|---------|---------------|
 | **foundation** | Leaf utilities, wire formats, config parsing, primitives. Ideally reusable outside Spice. Little or no internal dependency. | foundation |
-| **shared-utility** | The **always-shipped** shared libraries the runtime is built on — the Cayenne storage engine (`cayenne`, the library the accelerator of that name is built on), inference (`llms`), search, the `runtime-*` support crates. Sits *below* `runtime`, so `runtime` may build on it. *Optional* / connector-specific building blocks do **not** belong here (see [Shared building blocks vs. extension-only code](#shared-building-blocks-vs-extension-only-code)); `data_components` sits here today only because it is still an undivided monolith. | foundation, shared-utility |
+| **shared-utility** | The **always-shipped** shared libraries the runtime is built on — the Cayenne storage engine (`cayenne`, the library `accelerator-cayenne` is built on — `runtime` reaches it only through the `data-accelerator-api` contract, see [Restricted dependencies](#restricted-dependencies-restricted_deps)), inference (`llms`), search, the `runtime-*` support crates. Sits *below* `runtime`, so `runtime` may build on it. *Optional* / connector-specific building blocks do **not** belong here (see [Shared building blocks vs. extension-only code](#shared-building-blocks-vs-extension-only-code)); `data_components` sits here today only because it is still an undivided monolith. | foundation, shared-utility |
 | **connector** | The `connector-*` data-source crates. They implement the `DataConnector` contract, which lives in `data-connector-api` *below* `runtime`, so a connector names the contract and never the orchestrator. Being below `runtime` is what lets all 30 compile **in parallel with** it rather than behind it. `runtime` may **not** depend on one — see the `forbid` rule below. | foundation, shared-utility, connector |
 | **accelerator** | The `accelerator-*` acceleration engines. They implement the `DataAccelerator` contract, which lives in `data-accelerator-api` *below* `runtime`, and self-register through a `linkme` slice, so an engine names the contract and never the orchestrator. A **sibling** of `connector`, not a layer under it: the two sets are independent, and the linear order lists `accelerator` first only because the list must be linear. `runtime` may **not** depend on one, and neither may a connector — see the `forbid` rules below. | foundation, shared-utility, accelerator |
 | **runtime** | The `runtime` crate and `runtime-table`: orchestration, component lifecycle, HTTP/Flight servers, and the catalog trait definitions + registries. May **not** depend on `extension-utility`, `connector`, or `accelerator`. | foundation, shared-utility |
@@ -119,9 +119,10 @@ this?"** — not "is it a library?". Two kinds of building block look similar bu
 belong in different tiers:
 
 - **`shared-utility`** — used by `runtime` itself and/or many crates: `util`,
-  `arrow_tools`, `db_connection_pool`, `spicepod`, the `datafusion-*` extensions,
-  `cayenne`. These are pieces we *always* ship; they sit below `runtime` so it can
-  build on them. (`foundation` is the same idea, one level lower: near-leaf.)
+  `arrow_tools`, `db_connection_pool`, `spicepod`, the `datafusion-*` extensions.
+  These are pieces we *always* ship; they sit below `runtime` so it can
+  build on them. `cayenne` sits here too, but only its accelerator may depend on
+  it (see `restricted_deps` below). (`foundation` is the same idea, one level lower: near-leaf.)
 - **`extension-utility`** — a building block a few *extensions* share but
   `runtime` itself never uses (a single-connector building block should instead
   live *inside* that connector — see the preference order below). Candidates:
@@ -320,6 +321,14 @@ extraction a **ratchet** — add one entry per source once its driver is fully e
 into the corresponding connector (adding an entry before the evacuation is complete
 fails, which is the point). The entry count tracks migration progress alongside the
 shrinking `runtime`/`data_components` feature counts.
+
+The same rule keeps a workspace crate off `runtime`'s build path. `cayenne` is
+restricted to `accelerator-cayenne` and `cayenne-flightsql`: `runtime` and
+`runtime-table` reach the engine only through the `data-accelerator-api` contract —
+`DataAccelerator` methods for anything that needs the engine's configuration, and the
+link-time `EngineHooks` for stateless questions about its tables, catalogs and
+transactions — so editing `cayenne` recompiles the accelerator and the binaries but not
+`runtime`. Both keep `cayenne` as a dev-dependency for their tests.
 
 ### New-crate checklist
 
