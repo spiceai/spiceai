@@ -1614,15 +1614,17 @@ impl CayenneCatalog {
     }
 
     /// Record `expressions`, as the dataset writes them, as the `partition_by`
-    /// expressions `table_name` is written with, when it has none recorded yet (a table
-    /// written before they were). Recorded
-    /// ones are never replaced here: a different expression is a change the next open
-    /// compares ([`identity_setting_changes`]).
+    /// expressions `table_name` is written with (`None` for an unpartitioned table), when
+    /// they differ from the recorded ones other than as
+    /// [`crate::metadata::same_partition_expression`] allows. The next open compares
+    /// against them ([`identity_setting_changes`]).
     ///
-    /// The caller records them only once the table has opened under them, its stored
-    /// partitions included: a table whose open failed under different expressions
-    /// must not record them, or restoring the ones it was written with would then be
-    /// refused too.
+    /// The caller records the expressions a table has just opened under, its stored
+    /// partitions included, and only once the open has succeeded: a table whose open
+    /// failed under different expressions must not record them, or restoring the ones
+    /// it was written with would then be refused too. An unpartitioned open records
+    /// `None`, so expressions removed from a table with no partitions do not refuse
+    /// different ones added later.
     ///
     /// # Errors
     ///
@@ -1631,13 +1633,23 @@ impl CayenneCatalog {
     pub async fn record_partition_expressions(
         &self,
         table_name: &str,
-        expressions: &[String],
+        expressions: Option<&[String]>,
     ) -> CatalogResult<()> {
         let mut stored = self.get_table(table_name).await?;
-        if stored.vortex_config.partition_by.is_some() {
+        let unchanged = match (stored.vortex_config.partition_by.as_deref(), expressions) {
+            (None, None) => true,
+            (Some(stored), Some(requested)) => {
+                stored.len() == requested.len()
+                    && stored.iter().zip(requested).all(|(stored, requested)| {
+                        crate::metadata::same_partition_expression(stored, requested)
+                    })
+            }
+            _ => false,
+        };
+        if unchanged {
             return Ok(());
         }
-        stored.vortex_config.partition_by = Some(expressions.to_vec());
+        stored.vortex_config.partition_by = expressions.map(<[String]>::to_vec);
         let vortex_config_json = serde_json::to_string(&stored.vortex_config).map_err(|e| {
             CatalogError::InvalidOperation {
                 message: format!(
@@ -7244,8 +7256,8 @@ pub(crate) fn identity_setting_changes(
 /// The stored and requested `partition_by` expressions, when both are recorded and
 /// differ other than in whitespace or comments between SQL tokens
 /// ([`crate::metadata::same_partition_expression`]). A table with nothing recorded
-/// (written before the expressions were, or opened without them) is not a change: there
-/// is nothing to compare against.
+/// (written before the expressions were, or last opened without them) is not a change:
+/// there is nothing to compare against.
 fn changed_partition_expressions<'a>(
     stored: &'a TableMetadata,
     options: &'a CreateTableOptions,
@@ -13528,10 +13540,10 @@ mod tests {
         );
         assert_eq!(recorded(&catalog).await, None);
 
-        // Recorded once, as written; a later record keeps the first.
-        for expression in ["bucket(8, id)", "bucket(3, id)"] {
+        // Recorded as written; recording the same expression respaced keeps the text.
+        for expression in ["bucket(8, id)", "bucket( 8 ,id )"] {
             catalog
-                .record_partition_expressions("partitioned", &[expression.to_string()])
+                .record_partition_expressions("partitioned", Some(&[expression.to_string()]))
                 .await
                 .expect("record the expressions");
             assert_eq!(
@@ -13600,6 +13612,24 @@ mod tests {
         assert_eq!(
             recorded(&catalog).await,
             Some(partitioned_by(&["bucket(8, id)"]))
+        );
+
+        // Recording none, as an unpartitioned open does, clears them, and a different
+        // expression then opens.
+        catalog
+            .record_partition_expressions("partitioned", None)
+            .await
+            .expect("clear the expressions");
+        assert_eq!(recorded(&catalog).await, None);
+        assert_eq!(
+            catalog
+                .create_table(options(
+                    Some(partitioned_by(&["bucket(3, id)"])),
+                    SettingsChangeAction::KeepStored
+                ))
+                .await
+                .expect("an open with expressions and none recorded is no change"),
+            table_id
         );
 
         let db_path = test_db.strip_prefix("sqlite://").unwrap_or(&test_db);

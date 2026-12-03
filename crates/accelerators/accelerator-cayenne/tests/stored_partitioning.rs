@@ -879,3 +879,90 @@ async fn an_open_that_fails_after_the_label_check_records_nothing() {
         Some(vec!["concat('x', cast(id as varchar))".to_string()])
     );
 }
+
+/// Opening a table without `partition_by` clears the expressions it recorded, so the
+/// record names the expressions the table last opened under. Here `t` is created
+/// partitioned by `id % 2` but never written, then opened unpartitioned: adding a
+/// different expression under the same label afterwards must open, as no row was
+/// written under `id % 2`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn removing_and_readding_partition_by_on_an_empty_table_opens() {
+    let dir = tempfile::tempdir().expect("dir");
+    table(
+        &SessionContext::new(),
+        dir.path(),
+        &["id % 2"],
+        RefreshMode::Append,
+    )
+    .await
+    .expect("an empty partitioned table opens");
+    assert_eq!(
+        recorded_partition_by(dir.path()).await,
+        Some(vec!["id % 2".to_string()])
+    );
+
+    table(&SessionContext::new(), dir.path(), &[], RefreshMode::Append)
+        .await
+        .expect("an empty table opens without partition_by");
+    assert_eq!(
+        recorded_partition_by(dir.path()).await,
+        None,
+        "an unpartitioned open clears the recorded expressions"
+    );
+
+    let ctx = SessionContext::new();
+    let readded = table(&ctx, dir.path(), &["id % 3"], RefreshMode::Append)
+        .await
+        .expect("a table with no rows written under `id % 2` opens under `id % 3`");
+    ctx.register_table("t", readded).expect("register");
+    ctx.sql("INSERT INTO t VALUES (1, 0, 0), (2, 1, 0)")
+        .await
+        .expect("plan")
+        .collect()
+        .await
+        .expect("insert");
+    assert_eq!(ids(&ctx).await, [1, 2]);
+    assert_eq!(
+        recorded_partition_by(dir.path()).await,
+        Some(vec!["id % 3".to_string()])
+    );
+}
+
+/// As above, but rows are written while `t` is unpartitioned. Adding `partition_by`
+/// then is refused for the unpartitioned rows, with advice to remove it, never with
+/// advice to restore the expression `t` was created with, which would be refused too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn readding_partition_by_over_unpartitioned_rows_is_refused_as_unpartitioned() {
+    let dir = tempfile::tempdir().expect("dir");
+    table(
+        &SessionContext::new(),
+        dir.path(),
+        &["id % 2"],
+        RefreshMode::Append,
+    )
+    .await
+    .expect("an empty partitioned table opens");
+    store(dir.path(), &[]).await;
+    assert_eq!(recorded_partition_by(dir.path()).await, None);
+
+    for configured in ["id % 3", "id % 2"] {
+        let error = table(
+            &SessionContext::new(),
+            dir.path(),
+            &[configured],
+            RefreshMode::Append,
+        )
+        .await
+        .expect_err("unpartitioned rows must not open as a partitioned table");
+        assert!(
+            error.contains(&format!(
+                "dataset t (cayenne): its acceleration data was written without 'partition_by', but the dataset now sets 'partition_by: [{configured}]'"
+            )),
+            "{error}"
+        );
+        assert!(
+            error.contains("To keep using the existing data, remove 'partition_by'"),
+            "{error}"
+        );
+    }
+}

@@ -4795,6 +4795,24 @@ impl DataAccelerator for CayenneAccelerator {
 
         // If partitioning is requested, wrap with PartitionTableProvider
         if partition_by.is_empty() {
+            // The table opened with no partitions (`ensure_stored_partitioning_matches`), so
+            // expressions it recorded describe none of its rows: clear them.
+            if cayenne_table
+                .metadata()
+                .vortex_config
+                .partition_by
+                .is_some()
+                && let Some(catalog) = cayenne_table
+                    .catalog()
+                    .as_any()
+                    .downcast_ref::<cayenne::CayenneCatalog>()
+            {
+                catalog
+                    .record_partition_expressions(&table_name, None)
+                    .await
+                    .boxed()
+                    .context(AccelerationCreationFailedSnafu)?;
+            }
             // Non-partitioned table - wrap in PolyTableProvider for proper deletion/retention support.
             // Cayenne resolves the keys every write repeats per `on_conflict` itself.
             let write_provider: Arc<dyn TableProvider> = cayenne_table;
@@ -4971,17 +4989,17 @@ impl DataAccelerator for CayenneAccelerator {
                     partition.catch_up_lookup_index().await;
                 }
             }
-            // A table written before its `partition_by` expressions were recorded
-            // records them now, once its partitions have opened under them and their
-            // write-ahead logs have been recovered: a later change to an expression that
-            // keeps its label is then caught at open. Recording them before an open that
+            // A table written before its `partition_by` expressions were recorded, or
+            // last opened without them, records them now, once its partitions have opened
+            // under them and their write-ahead logs have been recovered: a later change to
+            // an expression that keeps its label is then caught at open. Recording them before an open that
             // then fails would refuse the expressions the data was written with when
             // they are restored. A change made before this cannot be detected.
             if records_partition_by {
                 catalog_concrete
                     .record_partition_expressions(
                         &table_name,
-                        &partition_expressions(source.acceleration()),
+                        Some(&partition_expressions(source.acceleration())),
                     )
                     .await
                     .boxed()
