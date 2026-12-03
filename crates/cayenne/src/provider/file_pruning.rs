@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-//! Listing-time and in-memory segment pruning via `DataFusion`'s pruning predicates.
+//! Listing-time and in-memory segment pruning via `DataFusion`'s `FilePruner`.
 //!
 //! Uses footer- or batch-derived min/max statistics to drop whole Vortex files
 //! (before `DataSourceExec` planning) and whole inline / RAM-tier segments
@@ -39,7 +39,7 @@ use super::deletion_index::DeletionIndex;
 use datafusion_physical_expr::execution_props::ExecutionProps;
 use datafusion_physical_expr::{PhysicalExpr, create_physical_expr};
 use datafusion_physical_plan::metrics::Count;
-use datafusion_pruning::build_pruning_predicate;
+use datafusion_pruning::{FilePruner, build_pruning_predicate};
 
 use super::column_stats::ColumnStatsAccumulator;
 
@@ -79,35 +79,27 @@ pub fn build_listing_pruning_predicate(
 
 /// Returns `true` when the file's statistics prove the predicate cannot match any row.
 ///
-/// The statistics come from the file's Vortex footer, so an `Inexact` min/max is
-/// a bound and prunes (see [`Bounds::VortexFooter`]). `DataFusion`'s
-/// `FilePruner` reads only `Exact` bounds, and Vortex reports every string
-/// min/max as `Inexact`, so it would never prune on a string column.
+/// The statistics are the file's Vortex footer bounds, so an `Inexact` min/max
+/// prunes too (see [`vortex_datafusion::file_with_footer_bounds_for_pruning`]).
 pub(crate) fn should_prune_partitioned_file(
     file: &PartitionedFile,
     schema: &SchemaRef,
     predicate: &Arc<dyn PhysicalExpr>,
 ) -> Result<bool> {
-    let Some(stats) = file.statistics.as_ref().filter(|_| file.has_statistics()) else {
+    if !file.has_statistics() {
         return Ok(false);
-    };
-    let Some(pruning_predicate) =
-        build_pruning_predicate(Arc::clone(predicate), schema, &Count::default())
-    else {
-        return Ok(false);
-    };
-    let prunable =
-        TypedPrunableStatistics::new(vec![Arc::clone(stats)], schema, Bounds::VortexFooter);
-    match pruning_predicate.prune(&prunable) {
-        Ok(values) => Ok(values.into_iter().all(|matched| !matched)),
-        Err(error) => {
-            tracing::debug!(
-                error = %error,
-                "Ignoring error building pruning predicate for file"
-            );
-            Ok(false)
-        }
     }
+
+    let Some(mut pruner) = FilePruner::try_new(
+        Arc::clone(predicate),
+        schema,
+        &vortex_datafusion::file_with_footer_bounds_for_pruning(file),
+        Count::default(),
+    ) else {
+        return Ok(false);
+    };
+
+    pruner.should_prune()
 }
 
 /// Fast path for `col = i64` listing prune: compare against Exact/Inexact
@@ -221,7 +213,6 @@ pub fn statistics_may_match(
     let prunable = TypedPrunableStatistics::new(
         known.iter().map(|&i| Arc::clone(stats[i])).collect(),
         schema,
-        Bounds::Exact,
     );
     match pruning_predicate.prune(&prunable) {
         Ok(values) => {
@@ -239,42 +230,27 @@ pub fn statistics_may_match(
     may_match
 }
 
-/// Which min/max precisions a pruning statistic may read as bounds.
-#[derive(Clone, Copy, Debug)]
-enum Bounds {
-    /// `Exact` only: `DataFusion`'s contract, where `Inexact` is an estimate
-    /// that can be narrower than the data.
-    Exact,
-    /// `Exact` and `Inexact`: Vortex's contract, where an `Inexact` min is at
-    /// most the true min and an `Inexact` max is at least the true max (a
-    /// truncated string max is rounded up). A looser bound prunes fewer
-    /// containers, never a matching one.
-    VortexFooter,
-}
-
 /// [`PrunableStatistics`] with each min/max array built at the schema's column
 /// type. `PrunableStatistics` infers the array type from the first container's
-/// value, so a first container without a usable bound makes the array fail to
+/// value, so a first container without an exact bound makes the array fail to
 /// build and no container is pruned by that column; a typed null keeps the others
 /// prunable.
 struct TypedPrunableStatistics {
     inner: PrunableStatistics,
     statistics: Vec<Arc<Statistics>>,
     schema: SchemaRef,
-    accepted: Bounds,
 }
 
 impl TypedPrunableStatistics {
-    fn new(statistics: Vec<Arc<Statistics>>, schema: &SchemaRef, accepted: Bounds) -> Self {
+    fn new(statistics: Vec<Arc<Statistics>>, schema: &SchemaRef) -> Self {
         Self {
             inner: PrunableStatistics::new(statistics.clone(), Arc::clone(schema)),
             statistics,
             schema: Arc::clone(schema),
-            accepted,
         }
     }
 
-    fn bounds(
+    fn exact_bounds(
         &self,
         column: &datafusion_common::Column,
         bound: impl Fn(
@@ -286,15 +262,8 @@ impl TypedPrunableStatistics {
         let null = ScalarValue::try_from(schema.field(index).data_type()).ok()?;
         let mut has_value = false;
         let values = statistics.iter().map(|container| {
-            match (
-                container.column_statistics.get(index).map(&bound),
-                self.accepted,
-            ) {
-                (Some(datafusion_common::stats::Precision::Exact(value)), _)
-                | (
-                    Some(datafusion_common::stats::Precision::Inexact(value)),
-                    Bounds::VortexFooter,
-                ) => {
+            match container.column_statistics.get(index).map(&bound) {
+                Some(datafusion_common::stats::Precision::Exact(value)) => {
                     has_value = true;
                     value.clone()
                 }
@@ -308,11 +277,11 @@ impl TypedPrunableStatistics {
 
 impl datafusion_common::pruning::PruningStatistics for TypedPrunableStatistics {
     fn min_values(&self, column: &datafusion_common::Column) -> Option<arrow::array::ArrayRef> {
-        self.bounds(column, |stat| &stat.min_value)
+        self.exact_bounds(column, |stat| &stat.min_value)
     }
 
     fn max_values(&self, column: &datafusion_common::Column) -> Option<arrow::array::ArrayRef> {
-        self.bounds(column, |stat| &stat.max_value)
+        self.exact_bounds(column, |stat| &stat.max_value)
     }
 
     fn num_containers(&self) -> usize {
@@ -655,8 +624,8 @@ mod tests {
         }
     }
 
-    /// In-memory segment statistics are always exact, so segments keep
-    /// `DataFusion`'s contract and do not read `Inexact` bounds.
+    /// In-memory segment statistics come from record batches, not Vortex footers,
+    /// so segments keep `DataFusion`'s contract and do not read `Inexact` bounds.
     #[test]
     fn segments_do_not_prune_on_inexact_bounds() {
         let schema = string_schema();
