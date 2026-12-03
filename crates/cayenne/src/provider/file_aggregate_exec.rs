@@ -46,7 +46,7 @@ use std::task::{Context, Poll};
 use arrow::array::RecordBatch;
 use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::execution::TaskContext;
-use datafusion::logical_expr::Operator;
+use datafusion::logical_expr::{Operator, Volatility};
 use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode};
 use datafusion::physical_plan::coop::CooperativeExec;
 use datafusion::physical_plan::empty::EmptyExec;
@@ -88,7 +88,14 @@ use super::runtime_restricted_scan::RuntimeRestrictedScanExec;
 use super::scan::CayenneAccelerationExec;
 
 /// Aggregate functions whose partial states the final aggregate merges the
-/// same way however the input rows were split, by name.
+/// same way however the input rows were split, by name. Only an immutable
+/// implementation is accepted under these names (see [`aggregate_parts`]'s check
+/// of the function's volatility), so a user-defined aggregate registered under
+/// one of them is not cached unless it declares itself immutable. Floating-point
+/// sums (`sum`, `avg`, `stddev`, `var` over floats) round differently with the
+/// order their states are merged in; that order already varies with how the
+/// scan is partitioned and which partition finishes first, and the cache's
+/// order is one more such order, so it adds no new class of difference.
 const MERGEABLE_AGGREGATES: &[&str] = &[
     "count",
     "sum",
@@ -570,6 +577,7 @@ fn aggregate_parts(aggregate: &AggregateExec, parts: &mut Vec<Part>) -> Option<(
     for function in aggregate.aggr_expr() {
         let name = function.fun().name();
         if !MERGEABLE_AGGREGATES.contains(&name)
+            || function.fun().signature().volatility != Volatility::Immutable
             || function.is_distinct()
             || (!function.order_bys().is_empty() && !WITHIN_GROUP_AGGREGATES.contains(&name))
         {
