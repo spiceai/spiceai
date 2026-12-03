@@ -223,7 +223,8 @@ those persistent runners before review; the merge queue runs them. Each OS runs
 as one job on one runner, so a run waits for two runners rather than one per
 store. The job builds once, runs the in-process suites, then runs
 `test/object_store_occ/ci_store.sh` for each store in turn, each with the
-mandatory SlateDB oracle. A store that fails does not stop the stores after it:
+mandatory SlateDB oracle. A store that fails does not stop the stores after it,
+though the job's 90-minute limit does:
 
 | Store | Linux | macOS |
 | --- | --- | --- |

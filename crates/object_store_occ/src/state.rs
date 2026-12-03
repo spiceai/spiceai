@@ -202,6 +202,13 @@ where
     /// `change` runs once per attempt and must compute its result from the value
     /// it is given. `policy` bounds the attempts and the waits between them.
     ///
+    /// An attempt that looks lost may have landed: a write the store applied
+    /// but answered with 408, 429 or 5xx is retried by the object store client,
+    /// and the retry fails its condition (see
+    /// [`ConditionalWriteError::Conflict`]). The next attempt then gives `change`
+    /// the value its own earlier result produced, so `change` must recognize that
+    /// result, or the change applies twice.
+    ///
     /// # Errors
     ///
     /// Returns [`ModifyError::Rejected`] with the error `change` returned,

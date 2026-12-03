@@ -751,10 +751,11 @@ struct Counter {
 /// no increment and apply none twice, even when a write's response is lost.
 ///
 /// A conditional write whose connection drops after the request went out may or
-/// may not have landed, and the object store does not retry it. So each attempt
-/// reads the counter first and stops when its own increment is already there,
-/// the way a `CommitReceipt` resolves an uncertain WAL commit; only then does it
-/// write again.
+/// may not have landed, and the object store client does not retry it. One the
+/// store applied but answered with a 5xx is retried, and the retry reports a
+/// conflict. So each attempt reads the counter first and stops when its own
+/// increment is already there, the way a `CommitReceipt` resolves an uncertain
+/// WAL commit; only then does it write again.
 #[tokio::test]
 async fn test_retry_on_conflict_loses_no_concurrent_increment() {
     let Some(store) = create_store() else {

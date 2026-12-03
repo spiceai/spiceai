@@ -56,11 +56,18 @@ impl Expected {
     }
 }
 
-/// Why a conditional write did not land.
+/// Why a conditional write did not land, or may not have.
 #[derive(Debug, Snafu)]
 pub enum ConditionalWriteError {
-    /// Another writer created or changed the object first. Re-read it and
-    /// retry the change against what is there now.
+    /// The store refused the write because the object is no longer in the
+    /// expected state. Re-read it and retry the change against what is there
+    /// now.
+    ///
+    /// Usually another writer created or changed the object first, but it can
+    /// be this write itself: the object store client retries a request the
+    /// store answered with 408, 429 or 5xx, and when the first try landed the
+    /// retry fails its condition. Re-reading shows which; a change that cannot
+    /// recognize its own earlier result in what it reads can apply twice.
     #[snafu(display("Another writer changed '{path}' first"))]
     Conflict { path: String },
 
@@ -77,10 +84,10 @@ pub enum ConditionalWriteError {
 
     /// The write failed for another reason: network, permissions, and so on.
     ///
-    /// The write may still have landed: when the connection drops after the
-    /// request went out, the store may have applied it, and the object store
-    /// client does not retry a conditional write. Re-read the object to learn
-    /// the outcome before writing again.
+    /// The write may still have landed: when the connection drops or times out
+    /// after the request went out, the store may have applied it, and the
+    /// object store client does not retry a conditional write then. Re-read the
+    /// object to learn the outcome before writing again.
     #[snafu(display("Failed to write '{path}': {source}"))]
     Store {
         path: String,
@@ -105,8 +112,9 @@ impl ConditionalWriteError {
 ///
 /// # Errors
 ///
-/// Returns [`ConditionalWriteError`] when the write did not land, or when its
-/// outcome is unknown ([`ConditionalWriteError::Store`]).
+/// Returns [`ConditionalWriteError`] when the write did not land or may not
+/// have. Neither [`ConditionalWriteError::Conflict`] nor
+/// [`ConditionalWriteError::Store`] proves the write did not land; see each.
 pub async fn conditional_put(
     store: &dyn ObjectStore,
     path: &Path,

@@ -7,6 +7,9 @@ on:
       # headlog_replay links the model crate.
       - 'crates/cayenne-metastore-model/**'
       - 'test/object_store_occ/**'
+      # ci_store.sh downloads the store servers through these.
+      - '.github/ci-cache/pins.json'
+      - '.github/scripts/cached_fetch.sh'
       - '.github/workflows/object_store_wal.yml'
       - 'Cargo.toml'
       - 'Cargo.lock'
@@ -64,6 +67,8 @@ jobs:
               - 'crates/object_store_occ/**'
               - 'crates/cayenne-metastore-model/**'
               - 'test/object_store_occ/**'
+              - '.github/ci-cache/pins.json'
+              - '.github/scripts/cached_fetch.sh'
               - '.github/workflows/object_store_wal.yml'
               - 'Cargo.toml'
               - 'Cargo.lock'
@@ -231,12 +236,18 @@ jobs:
         timeout-minutes: 30
         env:
           REDIS_PORT: ${{ job.services.redis.ports['6379'] }}
+          # On a self-hosted Mac, ci_store.sh keeps downloads and the MinIO build
+          # on the host for the next job.
+          RUNNER_ENV: ${{ runner.environment }}
         run: bash test/object_store_occ/ci_store.sh minio
       - name: Run the WAL suite against rustfs
         if: ${{ !cancelled() && steps.oracles.outcome == 'success' && steps.driver.outcome == 'success' && contains(matrix.stores, 'rustfs') }}
         timeout-minutes: 30
         env:
           REDIS_PORT: ${{ job.services.redis.ports['6379'] }}
+          # On a self-hosted Mac, ci_store.sh keeps downloads and the MinIO build
+          # on the host for the next job.
+          RUNNER_ENV: ${{ runner.environment }}
         run: bash test/object_store_occ/ci_store.sh rustfs
       - name: Run the WAL suite against spiceio
         if: ${{ !cancelled() && steps.oracles.outcome == 'success' && steps.driver.outcome == 'success' && contains(matrix.stores, 'spiceio') }}
