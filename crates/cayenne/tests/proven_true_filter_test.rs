@@ -291,6 +291,19 @@ async fn count_where<T: TableProvider + 'static>(table: &Arc<T>, predicate: &str
 }
 
 impl Oracle {
+    /// The table with every row written, for a table with no deletes.
+    fn new_without_deletes() -> Self {
+        let written: Vec<RecordBatch> = (0..FILES).map(file_batch).collect();
+        Self {
+            table: mem(written.clone()),
+            files: written
+                .iter()
+                .map(|batch| mem(vec![batch.clone()]))
+                .collect(),
+            live_files: written.into_iter().map(|batch| mem(vec![batch])).collect(),
+        }
+    }
+
     fn new() -> Self {
         let written: Vec<RecordBatch> = (0..FILES).map(file_batch).collect();
         let live: Vec<RecordBatch> = written.iter().map(without_deleted).collect();
@@ -553,6 +566,73 @@ async fn limit_over_a_file_read_unfiltered_keeps_deletes() {
             assert_eq!(left_out, proven, "{sql}: conjuncts left out");
         } else {
             assert!(left_out > 0, "{sql}: no conjunct left out");
+        }
+    }
+}
+
+/// A key lookup on a table with a primary key: the scan answers `id = K` from
+/// the file's key blocks and reads only their rows (a point read), while the
+/// time window beside it is proven for every row of the file and left out.
+/// The remaining filter, `id = K` alone, must still select exactly the key's
+/// row, on the first scan and on a later one that finds the key blocks cached.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn key_lookup_beside_a_proven_window_returns_the_key_row() {
+    let fixture = common::TestFixture::new(common::BackendType::Sqlite)
+        .await
+        .expect("fixture");
+    let config = VortexConfig {
+        write_concurrency: Some(1),
+        compaction_background_interval_ms: 0,
+        ..VortexConfig::default()
+    };
+    let table = open_table(
+        &fixture,
+        Arc::new(RuntimeEnv::default()),
+        TableSpec::new("t", schema(), &[])
+            .config(config)
+            .upsert_key("id"),
+    )
+    .await;
+    for k in 0..FILES {
+        common::insert_batch(table.as_ref(), file_batch(k))
+            .await
+            .expect("append file");
+    }
+    let oracle = Oracle::new_without_deletes();
+    let ctx = session(1);
+    ctx.register_table("t", Arc::clone(&table) as Arc<dyn TableProvider>)
+        .expect("register");
+
+    // A key in each file, and in the NULL-timestamp file one whose `ts` is
+    // NULL (no row) and one whose `ts` is set.
+    let keys = [
+        5,
+        ROWS + 11,
+        2 * ROWS + 12_345,
+        NULL_FILE * ROWS + 7,
+        NULL_FILE * ROWS + 8,
+    ];
+    for key in keys {
+        let sql = format!(
+            "SELECT {COLUMNS} FROM t WHERE id = {key} AND ts >= {}",
+            ts_lit(0)
+        );
+        let wanted = rendered(&query(&oracle.table, "t", &sql).await);
+        assert_eq!(
+            wanted.len(),
+            usize::from(key != NULL_FILE * ROWS + 7),
+            "oracle rows for {sql}"
+        );
+        // The window is proven for the key's file unless it holds NULL
+        // timestamps; `id = K` never is, as no file holds one key alone.
+        let proven = usize::from(key / ROWS != NULL_FILE);
+        for scan in ["first", "repeat"] {
+            let (batches, left_out, _) = run(&ctx, &sql).await;
+            assert_eq!(rendered(&batches), wanted, "{scan} scan: {sql}");
+            assert_eq!(
+                left_out, proven,
+                "{scan} scan: conjuncts left out for {sql}"
+            );
         }
     }
 }
