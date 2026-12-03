@@ -187,6 +187,7 @@ pub(crate) mod sql_validator;
 pub mod tool_udf;
 pub mod udf;
 pub mod udtf;
+pub(crate) mod url_table_datasets;
 
 pub(crate) use runtime_datafusion::resolve_table_reference;
 pub use runtime_datafusion::{
@@ -429,6 +430,23 @@ pub enum Error {
         change: String,
     },
 
+    #[snafu(display(
+        "{}",
+        shared_schema_recreate_message(dataset_name, reason, *policy, *evolving_policy)
+    ))]
+    SharedSchemaRecreate {
+        dataset_name: String,
+        reason: String,
+        policy: OnSchemaChange,
+        evolving_policy: Option<OnSchemaChange>,
+    },
+
+    #[snafu(display("{}", shared_settings_recreate_message(dataset_name, reason)))]
+    SharedSettingsRecreate {
+        dataset_name: String,
+        reason: String,
+    },
+
     #[snafu(display("The catalog {catalog} is not registered."))]
     CatalogMissing { catalog: String },
 
@@ -582,9 +600,6 @@ pub enum Error {
     #[snafu(display("Caching refresh mode only supports 'time_interval' for snapshots_trigger"))]
     UnsupportedSnapshotTriggerForCaching,
 
-    #[snafu(display("Invalid snapshot configuration: Only DuckDB and SQlite support snapshots"))]
-    UnsupportedAccelerationEngineForSnapshots,
-
     #[snafu(display(
         "refresh_mode: snapshot requires snapshot bootstrap to be enabled \
          (set `acceleration.snapshots: enabled` or `bootstrap_only`); \
@@ -662,7 +677,6 @@ impl Error {
                 | Self::UnsupportedStreamBatchesForBatchRefresh
                 | Self::UnsupportedRefreshCompleteForStream
                 | Self::UnsupportedSnapshotTriggerForCaching
-                | Self::UnsupportedAccelerationEngineForSnapshots
                 | Self::SnapshotRefreshModeRequiresSnapshots
                 | Self::SnapshotRefreshModeUnsupportedEngine { .. }
                 | Self::SnapshotRefreshModeReloadUnsupported { .. }
@@ -825,6 +839,109 @@ async fn read_one_row(
     Ok(())
 }
 
+/// Whether every table `plan` scans still has the columns the plan was built
+/// against: the same names, types and nullability, in the same positions. A
+/// table's schema can change after a plan of it is cached, without the table
+/// being registered again: a live schema evolution from a change stream, or a
+/// replica taking up the schema its writer committed. A cached plan from before
+/// would expand `SELECT *` to the old columns, read a widened column at its old
+/// type, or let the optimizer fold `IS NULL` on a column that became nullable
+/// to `false`. Every lookup in the plans cache checks a hit with this.
+pub(crate) fn plan_matches_scanned_tables(plan: &LogicalPlan) -> bool {
+    use datafusion::common::tree_node::TreeNodeRecursion;
+    let mut matches = true;
+    let _ = plan.apply_with_subqueries(|node| {
+        if let LogicalPlan::TableScan(scan) = node {
+            let current = scan.source.schema();
+            let planned = scan.projected_schema.fields();
+            let same =
+                match &scan.projection {
+                    Some(indices) => {
+                        indices.len() == planned.len()
+                            && indices.iter().zip(planned.iter()).all(|(&index, planned)| {
+                                current.fields().get(index).is_some_and(|field| {
+                                    field.name() == planned.name()
+                                        && field.data_type() == planned.data_type()
+                                        && field.is_nullable() == planned.is_nullable()
+                                })
+                            })
+                    }
+                    None => {
+                        current.fields().len() == planned.len()
+                            && current.fields().iter().zip(planned.iter()).all(
+                                |(field, planned)| {
+                                    field.name() == planned.name()
+                                        && field.data_type() == planned.data_type()
+                                        && field.is_nullable() == planned.is_nullable()
+                                },
+                            )
+                    }
+                };
+            if !same {
+                matches = false;
+                return Ok(TreeNodeRecursion::Stop);
+            }
+        }
+        Ok(TreeNodeRecursion::Continue)
+    });
+    matches
+}
+
+fn shared_settings_recreate_message(dataset: &str, reason: &str) -> String {
+    let reason = util::single_line(reason);
+    format!(
+        "Failed to load dataset '{dataset}' (cayenne): rebuilding the acceleration ({reason}) would drop its copy in the state location, which other Spice instances may be serving. This instance does not load the dataset; the other instances keep serving its existing rows. Revert the settings change to load it again. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+    )
+}
+
+/// The least `on_schema_change` policy that would apply the change from `current` to
+/// `incoming` in place where `policy` does not, so the refusal to rebuild a shared copy can
+/// name a recovery that keeps the copy. `None` when no policy evolves the change in place
+/// (`in_place_supported` is false for an engine or refresh mode without in-place
+/// evolution), or when `policy` already does.
+fn policy_that_evolves_in_place(
+    current: &Schema,
+    incoming: &Schema,
+    ctx: &EvolutionContext<'_>,
+    policy: OnSchemaChange,
+    in_place_supported: bool,
+) -> Option<OnSchemaChange> {
+    if !in_place_supported {
+        return None;
+    }
+    let SchemaEvolution::Widening(plan) =
+        arrow_tools::schema_evolution::classify(current, incoming, ctx)
+    else {
+        return None;
+    };
+    if evolution_allowed(policy, &plan) {
+        return None;
+    }
+    [
+        OnSchemaChange::AppendNewColumns,
+        OnSchemaChange::SyncAllColumns,
+    ]
+    .into_iter()
+    .find(|candidate| evolution_allowed(*candidate, &plan))
+}
+
+fn shared_schema_recreate_message(
+    dataset: &str,
+    reason: &str,
+    policy: OnSchemaChange,
+    evolving_policy: Option<OnSchemaChange>,
+) -> String {
+    let reason = util::single_line(reason);
+    match evolving_policy {
+        Some(evolving_policy) => format!(
+            "Failed to load dataset '{dataset}' (cayenne): the source schema changed in a way `on_schema_change: {policy}` does not apply in place ({reason}), and rebuilding the acceleration would drop its copy in the state location, which other Spice instances may be serving. This instance does not load the dataset; the other instances keep serving its existing rows. Set `on_schema_change: {evolving_policy}` to apply the change in place, or revert the source schema change, to load it again. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+        ),
+        None => format!(
+            "Failed to load dataset '{dataset}' (cayenne): the source schema changed in a way the acceleration cannot apply in place ({reason}), and rebuilding it would drop its copy in the state location, which other Spice instances may be serving. This instance does not load the dataset; the other instances keep serving its existing rows. Revert the source schema change to load it again. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+        ),
+    }
+}
+
 /// The line an operator reads when an acceleration is rebuilt: for changed settings its
 /// stored table cannot adopt, or for stored data that no longer matches the engine's
 /// metadata. `cause` is the engine's account of why, worded as a clause.
@@ -838,12 +955,9 @@ fn acceleration_rebuilt_message(cause: &str) -> String {
 }
 
 /// Converts a runtime `Engine` to a snapshot `AccelerationEngine`.
-///
-/// Returns `None` for engines that don't support file-based snapshots (e.g. Arrow).
-pub(crate) fn engine_to_acceleration_engine(engine: Engine) -> Option<AccelerationEngine> {
+pub(crate) fn engine_to_acceleration_engine(engine: Engine) -> AccelerationEngine {
     match engine {
-        Engine::Cayenne => Some(AccelerationEngine::Cayenne),
-        _ => None,
+        Engine::Cayenne => AccelerationEngine::Cayenne,
     }
 }
 
@@ -1451,6 +1565,9 @@ struct PlansGeneration(u64);
 
 pub struct DataFusion {
     pub ctx: Arc<SessionContext>,
+    /// Resolves `SELECT … FROM 's3://…'` and the other URL tables, when
+    /// `runtime.params.url_tables` enables them.
+    url_table_factory: Option<Arc<runtime_datafusion::url_table::SpiceUrlTableFactory>>,
     pub(crate) runtime_status: Arc<status::RuntimeStatus>,
     data_writers: RwLock<HashSet<TableReference>>,
     data_update_broadcaster: DataUpdateBroadcaster,
@@ -1546,6 +1663,11 @@ pub struct DataFusion {
     write_stats_notify: tokio::sync::Notify,
 
     pub(crate) accelerator_engine_registry: Arc<AcceleratorEngineRegistry>,
+    /// Names of datasets whose writer changed (`DataAccelerator::writer_role`),
+    /// for the runtime to reload; see [`Self::take_writer_role_changes`].
+    writer_role_changes: tokio::sync::mpsc::UnboundedSender<TableReference>,
+    writer_role_changes_rx:
+        parking_lot::Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<TableReference>>>,
     // Controls the parallelism of accelerated table refreshes
     acceleration_refresh_semaphore: Option<Arc<Semaphore>>,
     // Bounds concurrently-executing query plans — ordinary queries + DDL/DML +
@@ -1644,6 +1766,16 @@ impl std::fmt::Debug for DataFusion {
 }
 
 impl DataFusion {
+    /// Lets object-store URL tables borrow credentials from the datasets `datasets` lists.
+    pub(crate) fn set_url_table_datasets(
+        &self,
+        datasets: Arc<dyn runtime_datafusion::url_table::UrlTableDatasets>,
+    ) {
+        if let Some(factory) = &self.url_table_factory {
+            factory.with_datasets(datasets);
+        }
+    }
+
     #[must_use]
     pub fn builder(
         status: Arc<status::RuntimeStatus>,
@@ -1760,6 +1892,14 @@ impl DataFusion {
         }
 
         None
+    }
+
+    /// The names of datasets whose writer changed, to reload: taken once, by
+    /// the runtime.
+    pub fn take_writer_role_changes(
+        &self,
+    ) -> Option<tokio::sync::mpsc::UnboundedReceiver<TableReference>> {
+        self.writer_role_changes_rx.lock().take()
     }
 
     pub fn accelerator_engine_registry(&self) -> Arc<AcceleratorEngineRegistry> {
@@ -2098,7 +2238,8 @@ impl DataFusion {
             } => {
                 if let Some(accelerated_table) = accelerated_table {
                     tracing::debug!(
-                        "Registering dataset {dataset:?} with preloaded accelerated table"
+                        "Registering dataset {} with preloaded accelerated table",
+                        dataset.name
                     );
                     let (notifier, _permit) = self
                         .install_prepared_acceleration(&dataset, source, *accelerated_table, false)
@@ -3281,7 +3422,9 @@ impl DataFusion {
         self.deferred_catalogs.read().await.contains_key(name)
     }
 
-    async fn ensure_sink_dataset(
+    /// Registers a parked `sink` dataset with `schema`, the schema of its first write. Does
+    /// nothing for any other dataset, or for a sink that is already registered.
+    pub(crate) async fn ensure_sink_dataset(
         &self,
         table_reference: TableReference,
         schema: SchemaRef,
@@ -4082,10 +4225,10 @@ impl DataFusion {
                     DataFusionError::External(Box::new(EngineInitialization { source }))
                 })?;
                 // `file_create` recreated the acceleration empty during init. The dataset
-                // checkpoint and append cursor describe the table it replaced: left in
-                // place, a full refresh finds the checkpoint and skips the initial load,
-                // and the dataset serves no rows. A snapshot it bootstrapped from carries
-                // its own state, so that is kept.
+                // checkpoint, append cursor and source positions describe the table it
+                // replaced: left in place, a full refresh finds the checkpoint and skips the
+                // initial load, and a CDC source resumes past every row the table lost. A
+                // snapshot it bootstrapped from carries its own state, so that is kept.
                 if dataset.acceleration.as_ref().is_some_and(|acceleration| {
                     acceleration.mode == crate::component::dataset::acceleration::Mode::FileCreate
                 }) && matches!(status, BootstrapStatus::None)
@@ -4330,7 +4473,7 @@ impl DataFusion {
         source: &Arc<dyn DataConnector>,
         federated_read_table: FederatedTable,
     ) -> Result<AccelerationSetup> {
-        tracing::trace!("Creating accelerated table {dataset:?}");
+        tracing::trace!("Creating accelerated table {}", dataset.name);
 
         // A writable dataset writes through its source (or, for write-back, back to
         // it), so the source must accept writes, unless its writes stay in the
@@ -4817,17 +4960,6 @@ impl DataFusion {
             None => None,
         };
 
-        // Arrow accelerators do not have engine-level write completion retention hooks,
-        // so apply retention_sql from the refresh write path.
-        if let Some(retention_delete_expr) = retention_delete_expr.clone()
-            && matches!(
-                acceleration_settings.engine,
-                Engine::Arrow | Engine::PartitionedArrow
-            )
-        {
-            refresh.write_retention_sql_delete_expr = Some(retention_delete_expr);
-        }
-
         // Create the accelerator write mutex early so it can be shared between the DataConnector, Refresher and the AcceleratedTable.
         let accelerator_write_mutex: Arc<Mutex<()>> = Arc::new(Mutex::new(()));
 
@@ -5161,7 +5293,57 @@ impl DataFusion {
             accelerated_table_builder.metrics(metrics.clone());
         }
 
-        if refresh_mode == RefreshMode::Changes {
+        // With accelerations shared through one location, another instance may
+        // write this one: then this instance serves its queries, runs no refresh
+        // and consumes no change stream, and the dataset reloads when that
+        // changes (see `watch_writer_role`).
+        let writer_role = match self
+            .accelerator_engine_registry
+            .get_accelerator_engine(acceleration_settings.engine)
+            .await
+        {
+            Some(engine) => engine.writer_role(dataset).await,
+            None => None,
+        };
+        let replica = writer_role
+            .as_ref()
+            .is_some_and(|role| !*role.writes.borrow());
+        if let Some(role) = &writer_role {
+            self.runtime_status()
+                .set_dataset_writer(&dataset.name, role.writer.clone());
+            // The writer records its completed initial load in the location;
+            // a replica is ready from then on.
+            let initial_load = shared_initial_load_record(dataset).await?;
+            accelerated_table_builder.shared(if replica {
+                runtime_table::accelerated::SharedAcceleration::Replica { initial_load }
+            } else {
+                let reloads = self.writer_role_changes.clone();
+                let name = dataset.name.clone();
+                runtime_table::accelerated::SharedAcceleration::Writer {
+                    initial_load,
+                    writes: role.writes.clone(),
+                    reload: Arc::new(move || {
+                        let _ = reloads.send(name.clone());
+                    }),
+                }
+            });
+        } else {
+            accelerated_table_builder.record_not_shared();
+        }
+        if replica {
+            // Never polled: the refresh that would consume it does not start.
+            match refresh_mode {
+                RefreshMode::Changes => {
+                    accelerated_table_builder.changes_stream(futures::stream::empty().boxed());
+                }
+                RefreshMode::Append if dataset.time_column.is_none() => {
+                    accelerated_table_builder.append_stream(futures::stream::empty().boxed());
+                }
+                _ => {}
+            }
+        }
+
+        if refresh_mode == RefreshMode::Changes && !replica {
             // Make the dataset's `on_schema_change` policy + constraint columns
             // available to the CDC apply loop before the changes stream starts.
             // Connectors (e.g. Debezium) may have pre-installed a default; this
@@ -5215,7 +5397,7 @@ impl DataFusion {
         // accelerator engine, including Cayenne. When the source does not
         // provide an append_stream, Cayenne falls back to its own validation
         // (supports primary_key); other engines require time_column.
-        if refresh_mode == RefreshMode::Append && dataset.time_column.is_none() {
+        if refresh_mode == RefreshMode::Append && dataset.time_column.is_none() && !replica {
             if let Some(append_stream) = source.append_stream(source_table_provider) {
                 accelerated_table_builder.append_stream(append_stream);
             } else if acceleration_settings.engine != Engine::Cayenne {
@@ -5312,6 +5494,14 @@ impl DataFusion {
                 dataset_name: dataset.name.to_string(),
             },
         )?;
+        if let Some(role) = writer_role {
+            accelerated_table.attach_task(self.io_runtime.spawn(watch_writer_role(
+                role,
+                !replica,
+                dataset.name.clone(),
+                self.writer_role_changes.clone(),
+            )));
+        }
 
         if let Some((subscription, state)) = snapshot_subscription
             && let Some(requester) = accelerated_table.refresh_requester()
@@ -5453,6 +5643,62 @@ impl DataFusion {
             Arc::clone(&existing_schema)
         };
 
+        // Check the stored placement before any recreate warning, snapshot or drop.
+        // The source schema may still be evolved in place without removing the copy.
+        let accelerator = self
+            .accelerator_engine_registry
+            .get_accelerator_engine(acceleration_settings.engine)
+            .await
+            .ok_or_else(|| Error::ExpectedAccelerationSettings {
+                name: dataset.name.to_string(),
+            })?;
+        let shared_copy = accelerator
+            .stored_data_is_shared(dataset)
+            .await
+            .map_err(|source| dataaccelerator::Error::AccelerationCreationFailed { source })
+            .context(UnableToCreateDataAcceleratorSnafu)?;
+
+        // A copy other instances share takes its schema from its writer, under the
+        // writer's `on_schema_change`. An instance that does not write it registers
+        // with the stored schema and evolves, recreates and reports nothing: it
+        // takes up each widening its writer commits as it follows the copy, and
+        // registers again, under its own policy, if it takes the writer lease over.
+        if shared_copy
+            && accelerator
+                .writer_role(dataset)
+                .await
+                .is_some_and(|role| !*role.writes.borrow())
+        {
+            tracing::debug!(
+                dataset = %dataset.name,
+                "Registering with the schema the copy's writer stored; this instance does not write the copy",
+            );
+            return Ok(Some(Arc::clone(&comparison_schema)));
+        }
+        // Refuses only what would drop the copy: a recreate on a shared copy. When
+        // another policy would evolve the change in place, the refusal names it.
+        let in_place_supported = refresh_mode != RefreshMode::Caching
+            && engine_supports_in_place_evolution(acceleration_settings.engine);
+        let refuse_shared_recreate = |reason: &str| -> Result<()> {
+            if allow_recreate && shared_copy {
+                SharedSchemaRecreateSnafu {
+                    dataset_name: dataset.name.to_string(),
+                    reason: reason.to_string(),
+                    policy,
+                    evolving_policy: policy_that_evolves_in_place(
+                        &comparison_schema,
+                        refresh_schema,
+                        &EvolutionContext { constraint_columns },
+                        policy,
+                        in_place_supported,
+                    ),
+                }
+                .fail()
+            } else {
+                Ok(())
+            }
+        };
+
         if policy != OnSchemaChange::Block {
             let dataset_name = dataset.name.to_string();
             let ctx = EvolutionContext { constraint_columns };
@@ -5485,6 +5731,12 @@ impl DataFusion {
                             change,
                         }
                         .fail();
+                    }
+                    if !evolution_allowed(policy, &plan)
+                        || refresh_mode == RefreshMode::Caching
+                        || !engine_supports_in_place_evolution(acceleration_settings.engine)
+                    {
+                        refuse_shared_recreate(&change)?;
                     }
                     if !evolution_allowed(policy, &plan) {
                         SCHEMA_EVOLUTION_FAILED.add(
@@ -5560,6 +5812,9 @@ impl DataFusion {
                                 return Ok(Some(Arc::clone(&plan.evolved_schema)));
                             }
                             Err(e) => {
+                                // On a shared copy a failed evolution keeps the copy
+                                // rather than drop it: the fallback below drops nothing.
+                                let recreates = allow_recreate && !shared_copy;
                                 SCHEMA_EVOLUTION_FAILED.add(
                                     1,
                                     &schema_evolution_labels(&dataset_name, kind, "apply_error"),
@@ -5567,13 +5822,13 @@ impl DataFusion {
                                 tracing::warn!(
                                     dataset = %dataset.name,
                                     "Failed to apply widening schema evolution ({change}): {e}{fallback}",
-                                    fallback = if allow_recreate {
+                                    fallback = if recreates {
                                         ". The acceleration is dropped and recreated with the new schema"
                                     } else {
                                         ". The new schema is not applied; a restart retries the evolution"
                                     },
                                 );
-                                if !allow_recreate {
+                                if !recreates {
                                     // Evolution failed and we will not drop-recreate: pin
                                     // back to the un-evolved engine-table schema so the
                                     // registered provider matches it. Use `comparison_schema`,
@@ -5611,6 +5866,7 @@ impl DataFusion {
                         .fail();
                     }
                     if allow_recreate {
+                        refuse_shared_recreate(&reason)?;
                         // `drop_and_recreate` (full mode) or `file_update`: the change
                         // cannot be applied in place, so fall through to the snapshot +
                         // drop + recreate path below, which logs and emits the APPLIED
@@ -5650,6 +5906,7 @@ impl DataFusion {
             && let Some(diff) =
                 arrow_tools::schema::schema_difference(&comparison_schema, refresh_schema)
         {
+            refuse_shared_recreate(&diff)?;
             let dataset_name = dataset.name.to_string();
             let trigger = if is_file_update {
                 "file_update mode"
@@ -5663,9 +5920,8 @@ impl DataFusion {
             // Snapshot before recreating (best-effort)
             if let Ok(layout) =
                 get_acceleration_layout(dataset, &self.accelerator_engine_registry).await
-                && let Some(accel_engine) =
-                    engine_to_acceleration_engine(acceleration_settings.engine)
             {
+                let accel_engine = engine_to_acceleration_engine(acceleration_settings.engine);
                 // The same engine-specific override the normal creation path resolves,
                 // so the archive is in the format that engine's bootstrap consumes —
                 // a Cayenne snapshot without its per-dataset metastore slice becomes
@@ -5872,6 +6128,25 @@ impl DataFusion {
         cause: &str,
     ) -> Result<()> {
         let dataset_name = source.name().to_string();
+        let accelerator = self
+            .accelerator_engine_registry
+            .get_accelerator_engine(acceleration_settings.engine)
+            .await
+            .ok_or_else(|| Error::ExpectedAccelerationSettings {
+                name: dataset_name.clone(),
+            })?;
+        if accelerator
+            .stored_data_is_shared(source)
+            .await
+            .map_err(|source| dataaccelerator::Error::AccelerationCreationFailed { source })
+            .context(UnableToCreateDataAcceleratorSnafu)?
+        {
+            return SharedSettingsRecreateSnafu {
+                dataset_name,
+                reason: cause.to_string(),
+            }
+            .fail();
+        }
         let checkpoint = dataset_checkpointer(
             source,
             self.accelerator_engine_registry(),
@@ -6915,7 +7190,7 @@ impl DataFusion {
         source: Arc<dyn DataConnector>,
         federated_read_table: FederatedTable,
     ) -> Result<()> {
-        tracing::debug!("Registering federated table {dataset:?}");
+        tracing::debug!("Registering federated table {}", dataset.name);
         let table_exists = self.ctx.table_exist(dataset.name.clone()).unwrap_or(false);
         if table_exists {
             return TableAlreadyExistsSnafu.fail();
@@ -7532,7 +7807,9 @@ impl DataFusion {
             let plans_cache = self.plans_cache_provider();
 
             if let Some(cache) = plans_cache.as_ref()
-                && let Some(plan) = cache.get_raw_key(&cache_key.as_u64()).await
+                && let Some(plan) = cache
+                    .get_raw_key_validated(&cache_key.as_u64(), &plan_matches_scanned_tables)
+                    .await
             {
                 tracing::trace!("using cached plan for {sql}");
                 return Ok(std::sync::Arc::unwrap_or_clone(plan));
@@ -8288,6 +8565,65 @@ pub fn is_schema_mismatch(error: &runtime_query_engine::query_engine::Error) -> 
         .is_some_and(|e| matches!(e, Error::SchemaMismatch { .. }))
 }
 
+/// Where the instance writing `dataset`'s shared acceleration records its
+/// completed initial load, and the other instances read it.
+async fn shared_initial_load_record(
+    dataset: &Dataset,
+) -> Result<Arc<dyn runtime_checkpoint_api::BlobCheckpointStore>> {
+    crate::dataaccelerator::spice_sys::checkpoint_store(
+        dataset,
+        runtime_checkpoint_api::INITIAL_LOAD_TABLE,
+    )
+    .await
+    .ok_or_else(|| Error::AccelerationRegistration {
+        source: format!(
+            "Dataset '{}' could not open the record of its initial load in the shared state location",
+            dataset.name
+        )
+        .into(),
+    })
+}
+
+/// How often a table that serves the wrong writer role asks again for its
+/// dataset to be reloaded, after a reload that did not replace it.
+const WRITER_ROLE_RELOAD_RETRY: Duration = Duration::from_secs(15);
+
+/// Ask for `dataset` to be reloaded once this instance starts or stops
+/// writing its acceleration: a takeover reopens it from the committed state
+/// and starts its refresh, a handover stops it. `built_as_writer` is the role
+/// the table was built for, so a change between reading the role and starting
+/// this watch reloads it too. The task belongs to the table: while the table
+/// still serves the wrong role, because a reload failed (its source could not
+/// be reached, say), it asks again, and a reload that replaces the table ends
+/// it.
+async fn watch_writer_role(
+    role: data_accelerator_api::WriterRole,
+    built_as_writer: bool,
+    dataset: TableReference,
+    reloads: tokio::sync::mpsc::UnboundedSender<TableReference>,
+) {
+    let mut role = role.writes;
+    loop {
+        if *role.borrow_and_update() == built_as_writer {
+            if role.changed().await.is_err() {
+                return;
+            }
+            continue;
+        }
+        if reloads.send(dataset.clone()).is_err() {
+            return;
+        }
+        tokio::select! {
+            changed = role.changed() => {
+                if changed.is_err() {
+                    tokio::time::sleep(WRITER_ROLE_RELOAD_RETRY).await;
+                }
+            }
+            () = tokio::time::sleep(WRITER_ROLE_RELOAD_RETRY) => {}
+        }
+    }
+}
+
 impl Drop for DataFusion {
     fn drop(&mut self) {
         tracing::debug!("DataFusion resources cleanup");
@@ -8366,12 +8702,10 @@ async fn build_snapshot_creation_config(
     // that states it — rationale on `archive_would_be_unrestorable`. A copy per
     // publish path is how the periodic path came to publish an archive the
     // pre-recreation path already refused.
-    if engine_to_acceleration_engine(acceleration_settings.engine).is_some_and(|engine| {
-        data_accelerator_api::snapshots::archive_would_be_unrestorable(
-            &engine,
-            snapshot_engine_override.as_ref(),
-        )
-    }) {
+    if data_accelerator_api::snapshots::archive_would_be_unrestorable(
+        &engine_to_acceleration_engine(acceleration_settings.engine),
+        snapshot_engine_override.as_ref(),
+    ) {
         tracing::warn!(
             dataset = %dataset.name,
             "Dataset '{}' will not publish snapshots: its Cayenne metastore catalog is unavailable, so an archive of it would carry no metastore slice and could not be restored. Check that this dataset's `cayenne_metadata_dir` and data directory are readable.",
@@ -8474,11 +8808,6 @@ async fn build_snapshot_creation_config(
 
     let acceleration_engine = match acceleration_settings.engine {
         Engine::Cayenne => AccelerationEngine::Cayenne,
-        _ => {
-            // This code is unreachable since build_snapshot_creation_config is
-            // only called iff acceleration_file_path returned Some(<file_path>)
-            return Err(Error::UnsupportedAccelerationEngineForSnapshots);
-        }
     };
 
     Ok(SnapshotManager::try_new(
@@ -8534,10 +8863,7 @@ async fn build_snapshot_refresh_state(
     }
 
     // 2. engine must be snapshot-capable (file-based with a known layout).
-    let acceleration_engine = engine_to_acceleration_engine(acceleration_settings.engine)
-        .ok_or_else(|| Error::SnapshotRefreshModeUnsupportedEngine {
-            engine: acceleration_settings.engine.to_string(),
-        })?;
+    let acceleration_engine = engine_to_acceleration_engine(acceleration_settings.engine);
 
     // 3. accelerator must support reload_from_snapshot.
     let accelerator = df
@@ -8666,9 +8992,11 @@ mod installation_tests;
 #[cfg(test)]
 mod integer_overflow;
 
-/// Clears `source`'s dataset checkpoint and append cursor after its acceleration was
-/// recreated empty, as [`DataFusion::rebuild_acceleration`] does for a settings
-/// rebuild, so the refresh loads it as on a first start.
+/// Clears `source`'s dataset checkpoint, append cursor and source positions after
+/// its acceleration was recreated empty, so the refresh loads it as on a first start.
+///
+/// It must run before the data connector is built: a connector can read its positions
+/// when it is built, and one built earlier would keep using the positions this removes.
 async fn clear_recreated_acceleration_state(
     source: &dyn AccelerationSource,
     registry: Arc<AcceleratorEngineRegistry>,
@@ -8686,11 +9014,17 @@ async fn clear_recreated_acceleration_state(
     }
     crate::dataaccelerator::spice_sys::append_cursor_store_for(
         source,
-        registry,
+        Arc::clone(&registry),
         OpenOption::OpenExisting,
     )
     .await
     .clear()
+    .await?;
+    crate::dataaccelerator::spice_sys::clear_source_positions(
+        source,
+        registry,
+        OpenOption::OpenExisting,
+    )
     .await?;
     Ok(())
 }
@@ -8719,6 +9053,165 @@ mod tests {
         );
     }
 
+    /// `mode: file_create` recreates the table empty, so the positions its connector
+    /// resumed from are gone before the connector is built.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_recreated_acceleration_keeps_no_source_positions() {
+        use runtime_acceleration::{
+            Engine,
+            acceleration::{Acceleration, Mode},
+            sidecar::OpenOption,
+            testing::TestAccelerationSource,
+        };
+        use runtime_checkpoint_api::kafka::{KafkaCheckpoint, KafkaOffset};
+
+        let root = tempfile::tempdir().expect("tempdir");
+        let source = TestAccelerationSource::new("events").with_acceleration(Acceleration {
+            enabled: true,
+            engine: Engine::Cayenne,
+            mode: Mode::FileCreate,
+            params: [
+                (
+                    "cayenne_file_path".to_string(),
+                    root.path().join("data").to_string_lossy().into_owned(),
+                ),
+                (
+                    "cayenne_metadata_dir".to_string(),
+                    root.path().join("metadata").to_string_lossy().into_owned(),
+                ),
+            ]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        });
+        let runtime = RuntimeBuilder::new().build().await;
+        let registry = runtime.accelerator_engine_registry();
+        let accelerator = registry
+            .get_accelerator_engine(Engine::Cayenne)
+            .await
+            .expect("this build links the Cayenne engine");
+        accelerator.init(&source).await.expect("init");
+        // The offsets the connector of the dropped table recorded.
+        let kafka = accelerator
+            .sidecar(&source, OpenOption::CreateIfNotExists)
+            .await
+            .expect("sidecar")
+            .kafka_checkpoint_store()
+            .expect("kafka store");
+        kafka
+            .upsert(&KafkaCheckpoint {
+                consumer_group_id: "group-1".to_string(),
+                topic: "events".to_string(),
+                schema_json: "{}".to_string(),
+                offsets: vec![KafkaOffset {
+                    topic: "events".to_string(),
+                    partition: 0,
+                    offset: 999,
+                }],
+            })
+            .await
+            .expect("kafka checkpoint");
+
+        clear_recreated_acceleration_state(&source, registry)
+            .await
+            .expect("clear");
+
+        assert!(
+            kafka.get().await.expect("kafka get").is_none(),
+            "the Kafka offsets of the dropped table must not reach the new connector"
+        );
+    }
+
+    /// The Cayenne source of the recreate tests, with its data and metastore under `root`.
+    fn file_create_source(
+        root: &std::path::Path,
+    ) -> runtime_acceleration::testing::TestAccelerationSource {
+        use runtime_acceleration::{
+            Engine,
+            acceleration::{Acceleration, Mode},
+            testing::TestAccelerationSource,
+        };
+        TestAccelerationSource::new("events").with_acceleration(Acceleration {
+            enabled: true,
+            engine: Engine::Cayenne,
+            mode: Mode::FileCreate,
+            params: [
+                (
+                    "cayenne_file_path".to_string(),
+                    root.join("data").to_string_lossy().into_owned(),
+                ),
+                (
+                    "cayenne_metadata_dir".to_string(),
+                    root.join("metadata").to_string_lossy().into_owned(),
+                ),
+            ]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        })
+    }
+
+    /// A first start has no metastore, so no positions to clear.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_recreate_without_a_metastore_has_no_source_positions_to_clear() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let source = file_create_source(root.path());
+        let runtime = RuntimeBuilder::new().build().await;
+
+        clear_recreated_acceleration_state(&source, runtime.accelerator_engine_registry())
+            .await
+            .expect("a missing metastore holds no positions");
+    }
+
+    /// A metastore that exists but does not open fails the recreate: the connector would
+    /// otherwise resume from the positions of the table it dropped.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_recreate_fails_when_the_metastore_does_not_open() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let source = file_create_source(root.path());
+        std::fs::create_dir_all(root.path().join("metadata")).expect("metadata dir");
+        std::fs::write(
+            root.path().join("metadata").join("cayenne.db"),
+            b"not a SQLite database",
+        )
+        .expect("an unreadable metastore");
+        let runtime = RuntimeBuilder::new().build().await;
+
+        clear_recreated_acceleration_state(&source, runtime.accelerator_engine_registry())
+            .await
+            .expect_err("positions that cannot be cleared must not reach the new connector");
+    }
+
+    /// A metastore whose existence cannot be checked fails the recreate: it may hold the
+    /// positions of the table that was dropped.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_recreate_fails_when_the_metastore_cannot_be_checked() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().expect("tempdir");
+        let source = file_create_source(root.path());
+        let metadata = root.path().join("metadata");
+        std::fs::create_dir_all(&metadata).expect("metadata dir");
+        std::fs::set_permissions(&metadata, std::fs::Permissions::from_mode(0o000))
+            .expect("make the metadata dir unsearchable");
+        if std::fs::read_dir(&metadata).is_ok() {
+            // Running as root: permissions do not stop the check.
+            std::fs::set_permissions(&metadata, std::fs::Permissions::from_mode(0o755))
+                .expect("restore the metadata dir");
+            return;
+        }
+        let runtime = RuntimeBuilder::new().build().await;
+
+        let result =
+            clear_recreated_acceleration_state(&source, runtime.accelerator_engine_registry())
+                .await;
+        std::fs::set_permissions(&metadata, std::fs::Permissions::from_mode(0o755))
+            .expect("restore the metadata dir");
+
+        result.expect_err("a metastore that cannot be checked is not a missing one");
+    }
+
     #[test]
     fn settings_rebuild_messages_name_the_dataset_the_change_and_the_outcome() {
         let cause = "the existing acceleration of dataset 'trips' was built with settings it cannot adopt in place (`primary_key`: none -> ['id'])";
@@ -8735,6 +9228,255 @@ mod tests {
             "Failed to rebuild the acceleration of dataset 'trips' for its changed settings, so the dataset does not load until a retry succeeds: its load checkpoint could not be cleared. Cause: database is locked"
         );
         assert!(checkpoint.is_retriable());
+    }
+
+    /// A table source whose schema a test changes after a plan of it is built.
+    #[derive(Debug)]
+    struct ChangingSource(parking_lot::Mutex<SchemaRef>);
+
+    impl datafusion::logical_expr::TableSource for ChangingSource {
+        fn schema(&self) -> SchemaRef {
+            Arc::clone(&self.0.lock())
+        }
+    }
+
+    #[test]
+    fn a_cached_plan_is_replanned_once_a_table_it_scans_changes_schema() {
+        use arrow::datatypes::{DataType, Field};
+        use datafusion::logical_expr::LogicalPlanBuilder;
+
+        let narrow = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("v", DataType::Int32, true),
+        ]));
+        let added = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("v", DataType::Int32, true),
+            Field::new("extra", DataType::Utf8, true),
+        ]));
+        let widened = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("v", DataType::Int64, true),
+        ]));
+        let relaxed = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, true),
+            Field::new("v", DataType::Int32, true),
+        ]));
+        for projection in [None, Some(vec![0, 1])] {
+            let source = Arc::new(ChangingSource(parking_lot::Mutex::new(Arc::clone(&narrow))));
+            let plan = LogicalPlanBuilder::scan(
+                "t",
+                Arc::clone(&source) as Arc<dyn datafusion::logical_expr::TableSource>,
+                projection.clone(),
+            )
+            .expect("scan")
+            .build()
+            .expect("plan");
+            assert!(
+                plan_matches_scanned_tables(&plan),
+                "{projection:?}: unchanged"
+            );
+
+            *source.0.lock() = Arc::clone(&widened);
+            assert!(
+                !plan_matches_scanned_tables(&plan),
+                "{projection:?}: widened"
+            );
+
+            // A column that became nullable: a cached `IS NULL` on it would be
+            // optimized against the old schema and folded to `false`.
+            *source.0.lock() = Arc::clone(&relaxed);
+            assert!(
+                !plan_matches_scanned_tables(&plan),
+                "{projection:?}: relaxed nullability"
+            );
+
+            *source.0.lock() = Arc::clone(&added);
+            // `SELECT *` expanded to the old columns must be replanned; a
+            // projection of the columns that kept their positions still holds.
+            assert_eq!(
+                plan_matches_scanned_tables(&plan),
+                projection.is_some(),
+                "{projection:?}: added"
+            );
+        }
+    }
+
+    #[test]
+    fn shared_settings_recreate_message_names_the_copy_and_recovery() {
+        let expected = "Failed to load dataset 'orders' (cayenne): rebuilding the acceleration (on_conflict changed) would drop its copy in the state location, which other Spice instances may be serving. This instance does not load the dataset; the other instances keep serving its existing rows. Revert the settings change to load it again. See: https://spiceai.org/docs/components/data-accelerators/cayenne";
+        assert_eq!(
+            shared_settings_recreate_message("orders", "on_conflict changed"),
+            expected
+        );
+        assert_eq!(
+            Error::SharedSettingsRecreate {
+                dataset_name: "orders".to_string(),
+                reason: "on_conflict changed".to_string()
+            }
+            .to_string(),
+            expected
+        );
+    }
+
+    #[test]
+    fn shared_schema_recreate_message_names_the_copy_and_recovery() {
+        let expected = "Failed to load dataset 'orders' (cayenne): the source schema changed in a way the acceleration cannot apply in place (v changed from Int32 to Utf8), and rebuilding it would drop its copy in the state location, which other Spice instances may be serving. This instance does not load the dataset; the other instances keep serving its existing rows. Revert the source schema change to load it again. See: https://spiceai.org/docs/components/data-accelerators/cayenne";
+        assert_eq!(
+            shared_schema_recreate_message(
+                "orders",
+                "v changed from Int32 to Utf8",
+                OnSchemaChange::Block,
+                None
+            ),
+            expected
+        );
+        assert_eq!(
+            Error::SharedSchemaRecreate {
+                dataset_name: "orders".to_string(),
+                reason: "v changed from Int32 to Utf8".to_string(),
+                policy: OnSchemaChange::Block,
+                evolving_policy: None,
+            }
+            .to_string(),
+            expected
+        );
+    }
+
+    #[test]
+    fn shared_schema_recreate_message_names_the_policy_that_evolves_in_place() {
+        let expected = "Failed to load dataset 'orders' (cayenne): the source schema changed in a way `on_schema_change: block` does not apply in place (1 added column (note)), and rebuilding the acceleration would drop its copy in the state location, which other Spice instances may be serving. This instance does not load the dataset; the other instances keep serving its existing rows. Set `on_schema_change: append_new_columns` to apply the change in place, or revert the source schema change, to load it again. See: https://spiceai.org/docs/components/data-accelerators/cayenne";
+        assert_eq!(
+            shared_schema_recreate_message(
+                "orders",
+                "1 added column (note)",
+                OnSchemaChange::Block,
+                Some(OnSchemaChange::AppendNewColumns)
+            ),
+            expected
+        );
+        assert_eq!(
+            Error::SharedSchemaRecreate {
+                dataset_name: "orders".to_string(),
+                reason: "1 added column (note)".to_string(),
+                policy: OnSchemaChange::Block,
+                evolving_policy: Some(OnSchemaChange::AppendNewColumns),
+            }
+            .to_string(),
+            expected
+        );
+    }
+
+    fn decide_shared_recreate_recovery(
+        current: Vec<(&str, DataType)>,
+        incoming: Vec<(&str, DataType)>,
+        policy: OnSchemaChange,
+        in_place_supported: bool,
+    ) -> Option<OnSchemaChange> {
+        let schema = |fields: Vec<(&str, DataType)>| {
+            Schema::new(
+                fields
+                    .into_iter()
+                    .map(|(name, data_type)| Field::new(name, data_type, true))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        policy_that_evolves_in_place(
+            &schema(current),
+            &schema(incoming),
+            &EvolutionContext {
+                constraint_columns: &[],
+            },
+            policy,
+            in_place_supported,
+        )
+    }
+
+    #[test]
+    fn shared_schema_recreate_added_column_under_block_names_append_new_columns() {
+        // The `file_update` fallback under the default `block` policy.
+        assert_eq!(
+            decide_shared_recreate_recovery(
+                vec![("v", DataType::Int32)],
+                vec![("v", DataType::Int32), ("note", DataType::Utf8)],
+                OnSchemaChange::Block,
+                true,
+            ),
+            Some(OnSchemaChange::AppendNewColumns)
+        );
+    }
+
+    #[test]
+    fn shared_schema_recreate_widening_under_append_new_columns_names_sync_all_columns() {
+        assert_eq!(
+            decide_shared_recreate_recovery(
+                vec![("v", DataType::Int32)],
+                vec![("v", DataType::Int64)],
+                OnSchemaChange::AppendNewColumns,
+                true,
+            ),
+            Some(OnSchemaChange::SyncAllColumns)
+        );
+    }
+
+    #[test]
+    fn shared_schema_recreate_widening_and_added_column_under_block_names_sync_all_columns() {
+        // The least policy that covers the whole change.
+        assert_eq!(
+            decide_shared_recreate_recovery(
+                vec![("v", DataType::Int32)],
+                vec![("v", DataType::Int64), ("note", DataType::Utf8)],
+                OnSchemaChange::Block,
+                true,
+            ),
+            Some(OnSchemaChange::SyncAllColumns)
+        );
+    }
+
+    #[test]
+    fn shared_schema_recreate_change_no_policy_evolves_names_no_policy() {
+        // A narrowing.
+        for policy in [OnSchemaChange::Block, OnSchemaChange::AppendNewColumns] {
+            assert_eq!(
+                decide_shared_recreate_recovery(
+                    vec![("v", DataType::Int64)],
+                    vec![("v", DataType::Int32)],
+                    policy,
+                    true,
+                ),
+                None
+            );
+        }
+        // A dropped column.
+        assert_eq!(
+            decide_shared_recreate_recovery(
+                vec![("v", DataType::Int32), ("note", DataType::Utf8)],
+                vec![("v", DataType::Int32)],
+                OnSchemaChange::Block,
+                true,
+            ),
+            None
+        );
+        // An engine or refresh mode without in-place evolution: no policy helps.
+        assert_eq!(
+            decide_shared_recreate_recovery(
+                vec![("v", DataType::Int32)],
+                vec![("v", DataType::Int32), ("note", DataType::Utf8)],
+                OnSchemaChange::Block,
+                false,
+            ),
+            None
+        );
+        // The policy already evolves the change, so naming one would not help.
+        assert_eq!(
+            decide_shared_recreate_recovery(
+                vec![("v", DataType::Int32)],
+                vec![("v", DataType::Int32), ("note", DataType::Utf8)],
+                OnSchemaChange::AppendNewColumns,
+                true,
+            ),
+            None
+        );
     }
 
     #[test]

@@ -13,12 +13,18 @@
 //! | `Create`/`Cas`/`Put` | error, not applied | applied, error | captured until `deliver`/`respond` |
 //! | `MultipartComplete` | error, object absent, upload still open | applied (object present), error | captured until `deliver`/`respond` |
 //! | `MultipartBegin`/`Part`/`Abort` | error, not applied | applied, error | as `Fail` |
-//! | `Delete` (per path) | error for that path, object kept | deleted, error for that path | as `Fail` |
+//! | `Delete` (per path) | error for that path, object kept | deleted, error for that path | captured until `deliver`/`respond`; later paths of the stream wait behind it |
 //! | `Copy`/`Rename` | error, not applied | applied, error | as `Fail` |
 //! | `Get`/`GetConditional`/`Head`/`List` | error, not sent | as `Fail` | as `Fail` |
 //!
 //! A read has no side effect, so a lost response is indistinguishable from a
 //! failed request; listings report the error as their first item.
+//!
+//! `RetriedConflict` models a client that retried a write the store applied
+//! but answered with a 5xx: the retry fails its condition. A `Create` or `Cas`
+//! is applied and then answered as already existing or as a failed
+//! precondition; a put the store refused keeps its own answer. Every other
+//! operation treats it as `DropResponse`.
 //!
 //! Two more controls serve protocol replays: a read gate that holds plain GETs
 //! of chosen paths, so a reader can read a head and fetch what it lists later,
@@ -55,6 +61,8 @@ pub enum Fault {
     Hold,
     DropResponse,
     Fail,
+    /// Applied, then answered as the client's retry of it would be: a conflict.
+    RetriedConflict,
 }
 
 struct Rule {
@@ -72,6 +80,8 @@ enum Request {
         options: PutOptions,
     },
     Complete(SharedUpload),
+    /// One path of a delete stream.
+    Delete,
 }
 
 struct Held {
@@ -230,6 +240,44 @@ fn refused(op: Op) -> object_store::Error {
 
 fn lost() -> object_store::Error {
     injected("response lost after I/O")
+}
+
+/// Whether `fault` applies a request and then loses or replaces its answer.
+fn drops_response(fault: Option<Fault>) -> bool {
+    matches!(fault, Some(Fault::DropResponse | Fault::RetriedConflict))
+}
+
+/// What a client's retry of an applied conditional put `mode` to `path` reports:
+/// its condition no longer holds, because the first try changed the object.
+fn retried_conflict(path: &Path, mode: &PutMode) -> object_store::Error {
+    let source = injected("applied, then the retry of a 5xx answer failed its condition").into();
+    match mode {
+        PutMode::Create => object_store::Error::AlreadyExists {
+            path: path.to_string(),
+            source,
+        },
+        PutMode::Update(_) => object_store::Error::Precondition {
+            path: path.to_string(),
+            source,
+        },
+        PutMode::Overwrite => lost(),
+    }
+}
+
+/// Delete `path` from `inner` and log it.
+async fn delete_one(
+    inner: &Arc<dyn ObjectStore>,
+    shared: &Shared,
+    path: &Path,
+) -> object_store::Result<Path> {
+    let _guard = shared.applied.lock().await;
+    let answer = inner
+        .delete_stream(futures::stream::iter([Ok(path.clone())]).boxed())
+        .next()
+        .await
+        .unwrap_or_else(|| Err(injected("delete returned no result")));
+    shared.record(path, Op::Delete, "delete", None, &answer);
+    answer
 }
 
 /// Whether `fault` stops a request that cannot be held before it reaches storage.
@@ -438,7 +486,8 @@ impl FaultStore {
 
     /// Apply the exact original request, even if already delivered: the same
     /// bytes and condition for a put, another `complete` for a multipart
-    /// completion (the inner store decides what a repeated completion does).
+    /// completion (the inner store decides what a repeated completion does),
+    /// the delete of its path for a delete.
     /// # Errors
     /// Unknown id or underlying storage failure.
     pub async fn deliver(&self, id: u64) -> object_store::Result<PutResult> {
@@ -456,6 +505,14 @@ impl FaultStore {
         let result = match request {
             Request::Put { payload, options } => self.put_inner(&path, payload, options).await,
             Request::Complete(upload) => self.shared.complete(&path, &upload).await,
+            Request::Delete => {
+                delete_one(&self.inner, &self.shared, &path)
+                    .await
+                    .map(|_| PutResult {
+                        e_tag: None,
+                        version: None,
+                    })
+            }
         };
         if let Some(held) = self.shared.state.lock().held.get_mut(&id)
             && held.first.is_none()
@@ -585,11 +642,14 @@ impl ObjectStore for FaultStore {
                     .await
             }
             fault => {
+                let mode = options.mode.clone();
                 let result = self.put_inner(path, payload, options).await;
-                if fault == Some(Fault::DropResponse) {
-                    Err(lost())
-                } else {
-                    result
+                match fault {
+                    Some(Fault::DropResponse) => Err(lost()),
+                    Some(Fault::RetriedConflict) if result.is_ok() => {
+                        Err(retried_conflict(path, &mode))
+                    }
+                    _ => result,
                 }
             }
         }
@@ -636,7 +696,7 @@ impl ObjectStore for FaultStore {
             answer
         };
         let upload = answer?;
-        if fault == Some(Fault::DropResponse) {
+        if drops_response(fault) {
             // The caller never learns of the upload, so it is left open, as an
             // orphaned upload is on a real store.
             return Err(lost());
@@ -660,17 +720,16 @@ impl ObjectStore for FaultStore {
                 async move {
                     let path = path?;
                     let fault = shared.fault(Op::Delete, &path);
+                    if fault == Some(Fault::Hold) {
+                        // In flight until delivered, and answered only when
+                        // its response is released.
+                        return shared.hold(&path, Request::Delete).await.map(|_| path);
+                    }
                     if stops(fault) {
                         return Err(refused(Op::Delete));
                     }
-                    let _guard = shared.applied.lock().await;
-                    let answer = inner
-                        .delete_stream(futures::stream::iter([Ok(path.clone())]).boxed())
-                        .next()
-                        .await
-                        .unwrap_or_else(|| Err(injected("delete returned no result")));
-                    shared.record(&path, Op::Delete, "delete", None, &answer);
-                    if answer.is_ok() && fault == Some(Fault::DropResponse) {
+                    let answer = delete_one(&inner, &shared, &path).await;
+                    if answer.is_ok() && drops_response(fault) {
                         return Err(lost());
                     }
                     answer
@@ -726,7 +785,7 @@ impl ObjectStore for FaultStore {
         let mode = format!("copy from {from}: {options:?}");
         let answer = self.inner.copy_opts(from, to, options).await;
         self.shared.record(to, Op::Copy, &mode, None, &answer);
-        if answer.is_ok() && fault == Some(Fault::DropResponse) {
+        if answer.is_ok() && drops_response(fault) {
             return Err(lost());
         }
         answer
@@ -745,7 +804,7 @@ impl ObjectStore for FaultStore {
         let mode = format!("rename from {from}: {options:?}");
         let answer = self.inner.rename_opts(from, to, options).await;
         self.shared.record(to, Op::Rename, &mode, None, &answer);
-        if answer.is_ok() && fault == Some(Fault::DropResponse) {
+        if answer.is_ok() && drops_response(fault) {
             return Err(lost());
         }
         answer
@@ -793,7 +852,7 @@ impl MultipartUpload for FaultUpload {
                 Some(data),
                 &answer,
             );
-            if answer.is_ok() && fault == Some(Fault::DropResponse) {
+            if answer.is_ok() && drops_response(fault) {
                 return Err(lost());
             }
             answer
@@ -809,7 +868,7 @@ impl MultipartUpload for FaultUpload {
             }
             fault => {
                 let answer = self.shared.complete(&self.path, &self.inner).await;
-                if answer.is_ok() && fault == Some(Fault::DropResponse) {
+                if answer.is_ok() && drops_response(fault) {
                     return Err(lost());
                 }
                 answer
@@ -830,7 +889,7 @@ impl MultipartUpload for FaultUpload {
             None,
             &answer,
         );
-        if answer.is_ok() && fault == Some(Fault::DropResponse) {
+        if answer.is_ok() && drops_response(fault) {
             return Err(lost());
         }
         answer

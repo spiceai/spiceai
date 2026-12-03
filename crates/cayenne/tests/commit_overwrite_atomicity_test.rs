@@ -295,7 +295,7 @@ async fn commit_overwrite_clears_all_per_snapshot_state() {
 
     let new_snapshot = uuid::Uuid::now_v7().to_string();
     catalog
-        .commit_overwrite(&table_id, &new_snapshot, None, &[], None)
+        .commit_overwrite(&table_id, &new_snapshot, None, &[], None, None)
         .await
         .expect("commit_overwrite happy path");
 
@@ -368,7 +368,14 @@ async fn commit_overwrite_replaces_inlined_corpus_atomically() {
 
     let new_snapshot = uuid::Uuid::now_v7().to_string();
     catalog
-        .commit_overwrite(&table_id, &new_snapshot, Some(&replacement), &[], None)
+        .commit_overwrite(
+            &table_id,
+            &new_snapshot,
+            Some(&replacement),
+            &[],
+            None,
+            None,
+        )
         .await
         .expect("commit_overwrite with inline payload");
 
@@ -411,7 +418,7 @@ async fn commit_overwrite_replaces_inlined_corpus_atomically() {
     };
     let third_snapshot = uuid::Uuid::now_v7().to_string();
     catalog
-        .commit_overwrite(&table_id, &third_snapshot, Some(&second), &[], None)
+        .commit_overwrite(&table_id, &third_snapshot, Some(&second), &[], None, None)
         .await
         .expect("second inlined overwrite");
     let rows = catalog
@@ -524,7 +531,7 @@ async fn commit_overwrite_isolated_by_table_id() {
 
     let new_snap_a = uuid::Uuid::now_v7().to_string();
     catalog
-        .commit_overwrite(&table_a, &new_snap_a, None, &[], None)
+        .commit_overwrite(&table_a, &new_snap_a, None, &[], None, None)
         .await
         .expect("commit_overwrite table_a");
 
@@ -559,7 +566,7 @@ async fn commit_overwrite_succeeds_on_empty_pre_state() {
     // No state planted — fresh table.
     let new_snapshot = uuid::Uuid::now_v7().to_string();
     catalog
-        .commit_overwrite(&table_id, &new_snapshot, None, &[], None)
+        .commit_overwrite(&table_id, &new_snapshot, None, &[], None, None)
         .await
         .expect("commit_overwrite on empty pre-state");
 
@@ -614,7 +621,7 @@ async fn commit_overwrite_clears_inlined_state_unlike_commit_compaction() {
         .await
         .expect("commit_compaction");
     catalog
-        .commit_overwrite(&overwrite_id, &new_overwrite_snap, None, &[], None)
+        .commit_overwrite(&overwrite_id, &new_overwrite_snap, None, &[], None, None)
         .await
         .expect("commit_overwrite");
 
@@ -787,6 +794,7 @@ fn manifest_rows(table_id: &str, snapshot_id: &str, files: &[&str]) -> Vec<Snaps
             min_sequence: n,
             max_sequence: n,
             digest: Some(format!("xxh3-128:{n:032x}")),
+            recorded_statistics: None,
         })
         .collect()
 }
@@ -859,7 +867,7 @@ async fn commit_overwrite_with_manifest_records_it_with_the_flip() {
         &["new-a.vortex", "new-b.vortex", "new-c.vortex"],
     );
     catalog
-        .commit_overwrite(&table_id, &new_snapshot, None, &[], Some(&new_rows))
+        .commit_overwrite(&table_id, &new_snapshot, None, &[], Some(&new_rows), None)
         .await
         .expect("commit_overwrite with a manifest");
 
@@ -882,7 +890,7 @@ async fn commit_overwrite_with_manifest_records_it_with_the_flip() {
     // An empty manifest is recorded too: the new snapshot names no file.
     let empty_snapshot = uuid::Uuid::now_v7().to_string();
     catalog
-        .commit_overwrite(&table_id, &empty_snapshot, None, &[], Some(&[]))
+        .commit_overwrite(&table_id, &empty_snapshot, None, &[], Some(&[]), None)
         .await
         .expect("commit_overwrite with an empty manifest");
     let after = probe_state(&catalog, &table_id, "overwrite_manifest").await;
@@ -916,7 +924,7 @@ async fn commit_overwrite_failing_after_its_manifest_leaves_no_rows() {
     let bad_snapshot = "not-a-uuid";
     let new_rows = manifest_rows(&table_id, bad_snapshot, &["new-a.vortex", "new-b.vortex"]);
     let failed = catalog
-        .commit_overwrite(&table_id, bad_snapshot, None, &[], Some(&new_rows))
+        .commit_overwrite(&table_id, bad_snapshot, None, &[], Some(&new_rows), None)
         .await;
     let error = failed.expect_err("the flip rejects a snapshot id that is not a UUID");
     assert!(
@@ -937,4 +945,127 @@ async fn commit_overwrite_failing_after_its_manifest_leaves_no_rows() {
         as_manifest(&old_rows),
         "a failed commit records none of its manifest rows"
     );
+}
+
+/// Statistics for `table_id` with `num_rows` exact rows.
+fn statistics_of(table_id: &str, num_rows: i64) -> TableStatistics {
+    TableStatistics {
+        table_id: table_id.to_string(),
+        statistics_blob: vec![0xDE, 0xAD, 0xBE, 0xEF],
+        num_rows,
+        ndv_sketches: None,
+        num_rows_exact: true,
+    }
+}
+
+/// An overwrite of `table_a` given statistics that name `table_b` is rejected
+/// before it changes anything: `table_a` keeps its snapshot and both tables
+/// keep their statistics.
+async fn overwrite_rejects_statistics_of_another_table(
+    catalog: &dyn MetadataCatalog,
+    (name_a, table_a): (&str, &str),
+    table_b: &str,
+) {
+    catalog
+        .upsert_table_statistics(&statistics_of(table_a, 42))
+        .await
+        .expect("table A statistics");
+    catalog
+        .upsert_table_statistics(&statistics_of(table_b, 1000))
+        .await
+        .expect("table B statistics");
+    let snapshot_before = catalog
+        .get_table(name_a)
+        .await
+        .expect("table A")
+        .current_snapshot_id;
+
+    let new_snapshot = uuid::Uuid::now_v7().to_string();
+    let result = catalog
+        .commit_overwrite(
+            table_a,
+            &new_snapshot,
+            None,
+            &[],
+            None,
+            Some(&statistics_of(table_b, 10)),
+        )
+        .await;
+    assert!(
+        matches!(
+            result,
+            Err(cayenne::catalog::CatalogError::InvalidOperationNoSource { .. })
+        ),
+        "an overwrite of table A with table B's statistics is rejected: {result:?}"
+    );
+
+    assert_eq!(
+        catalog
+            .get_table(name_a)
+            .await
+            .expect("table A")
+            .current_snapshot_id,
+        snapshot_before,
+        "the rejected overwrite leaves table A's snapshot"
+    );
+    for (table_id, rows) in [(table_a, 42), (table_b, 1000)] {
+        let stored = catalog
+            .get_table_statistics(table_id)
+            .await
+            .expect("read statistics")
+            .map(|stats| (stats.num_rows, stats.num_rows_exact));
+        assert_eq!(
+            stored,
+            Some((rows, true)),
+            "the rejected overwrite leaves the statistics of table {table_id}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn commit_overwrite_rejects_statistics_of_another_table() {
+    let (catalog, tmp) = fresh_catalog().await;
+    let (table_a, _) = create_test_table(&catalog, &tmp, "stats_owner_a").await;
+    let (table_b, _) = create_test_table(&catalog, &tmp, "stats_owner_b").await;
+    overwrite_rejects_statistics_of_another_table(
+        catalog.as_ref(),
+        ("stats_owner_a", &table_a),
+        &table_b,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn object_native_commit_overwrite_rejects_statistics_of_another_table() {
+    use cayenne::metadata::{CreateTableOptions, VortexConfig};
+    use cayenne::metastore::object_native::ObjectNativeCatalog;
+    use object_store::{ObjectStore, memory::InMemory, path::Path};
+
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let catalog = ObjectNativeCatalog::create(store, Path::from("catalog"))
+        .await
+        .expect("create the catalog");
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("value", DataType::Int64, false),
+    ]));
+    let mut ids = Vec::new();
+    for name in ["stats_owner_a", "stats_owner_b"] {
+        ids.push(
+            catalog
+                .create_table(CreateTableOptions {
+                    table_name: name.to_string(),
+                    schema: Arc::clone(&schema),
+                    primary_key: vec![],
+                    on_conflict: None,
+                    base_path: format!("s3://bucket/v1/datasets/{name}/data"),
+                    partition_column: None,
+                    vortex_config: VortexConfig::default(),
+                })
+                .await
+                .expect("create table"),
+        );
+    }
+    overwrite_rejects_statistics_of_another_table(&catalog, ("stats_owner_a", &ids[0]), &ids[1])
+        .await;
 }

@@ -52,6 +52,13 @@ pub(super) struct OpenedCatalog {
     native: Option<Arc<ObjectNativeCatalog>>,
 }
 
+impl OpenedCatalog {
+    /// The object-native catalog, when the dataset is in the state location.
+    pub(super) fn native(&self) -> Option<&Arc<ObjectNativeCatalog>> {
+        self.native.as_ref()
+    }
+}
+
 const OBJECT_NATIVE_DIR: &str = "object_native";
 
 /// `runtime.params` key that puts new file-mode Cayenne datasets on the
@@ -138,8 +145,8 @@ impl CayenneAccelerator {
     }
 
     /// Whether the local SQLite metastore database exists.
-    pub(super) fn metadata_db_exists(source: &dyn AccelerationSource) -> bool {
-        let metadata_dir = Self::resolve_metadata_dir(source.acceleration());
+    pub(super) fn metadata_db_exists(&self, source: &dyn AccelerationSource) -> bool {
+        let metadata_dir = self.metadata_dir_for(source.acceleration());
         let metadata_db_path = format!("{metadata_dir}/{METASTORE_DB_FILE}");
         PathBuf::from(metadata_db_path).exists()
     }
@@ -471,7 +478,15 @@ impl CayenneAccelerator {
             }
             Metastore::Sqlite => {
                 let connection_string = format!("sqlite://{metadata_dir}/{METASTORE_DB_FILE}");
-                let catalog = Self::init_cayenne_catalog(&self.catalog, connection_string).await?;
+                let cell = {
+                    let mut catalogs = self.catalogs.lock();
+                    Arc::clone(
+                        catalogs
+                            .entry(connection_string.clone())
+                            .or_insert_with(|| Arc::new(OnceCell::new())),
+                    )
+                };
+                let catalog = Self::init_cayenne_catalog(&cell, connection_string).await?;
                 Ok(OpenedCatalog {
                     catalog,
                     native: None,
@@ -487,8 +502,8 @@ impl CayenneAccelerator {
         &self,
         source: &dyn AccelerationSource,
     ) -> Result<Arc<dyn cayenne::MetadataCatalog>> {
-        Self::ensure_supported_metastore(source).await?;
-        let metadata_dir = Self::resolve_metadata_dir(source.acceleration());
+        self.ensure_supported_metastore(source).await?;
+        let metadata_dir = self.metadata_dir_for(source.acceleration());
         let metastore_type = self.metastore_type_for(source, &metadata_dir).await?;
         self.get_or_create_catalog(&metadata_dir, metastore_type, source)
             .await
@@ -502,10 +517,13 @@ impl CayenneAccelerator {
     /// the dataset before anything opens, creates, or changes a file. Otherwise the param
     /// has no effect: the dataset runs on the `SQLite` metastore and loads, including in
     /// `mode: memory`, which never had a Turso metastore to select.
-    pub(super) async fn ensure_supported_metastore(source: &dyn AccelerationSource) -> Result<()> {
+    pub(super) async fn ensure_supported_metastore(
+        &self,
+        source: &dyn AccelerationSource,
+    ) -> Result<()> {
         let acceleration = source.acceleration();
         if source.is_file_accelerated() {
-            let metadata_dir = Self::resolve_metadata_dir(acceleration);
+            let metadata_dir = self.metadata_dir_for(acceleration);
             let metastore_path = Path::new(&metadata_dir).join(METASTORE_DB_FILE);
             if is_turso_metastore(&metastore_path).await {
                 return TursoMetastoreOnDiskSnafu {
@@ -539,11 +557,29 @@ impl CayenneAccelerator {
         cell: &OnceCell<Arc<cayenne::metastore::object_native::ObjectNativeCatalog>>,
         source: &dyn AccelerationSource,
     ) -> Result<Arc<cayenne::metastore::object_native::ObjectNativeCatalog>> {
-        let location = effective_state_location(&source.app())?;
+        let app = source.app();
+        let location = effective_state_location(&app)?;
         let location_url = location.location.clone();
         let secrets = source.secrets();
         let catalog = cell
             .get_or_try_init(move || async move {
+                // Datasets that share a change source's consumer are written
+                // by one instance together, so a consumer is never split. The
+                // consumer is named by the resolved slot, so it is decided
+                // before any store is opened.
+                let mut groups = cayenne::metastore::object_native::WriteUnits::default();
+                for dataset in &app.datasets {
+                    if let Some(consumer) =
+                        runtime_acceleration::acceleration::shared_change_consumer(
+                            dataset, &secrets,
+                        )
+                        .await
+                        .boxed()
+                        .context(AccelerationInitializationFailedSnafu)?
+                    {
+                        groups.insert(dataset.name.clone(), consumer);
+                    }
+                }
                 // One client for the location; the logs' requests and the data files'
                 // are measured apart.
                 let (store, prefix) = runtime_state_location::build_unmetered_object_store(
@@ -562,14 +598,24 @@ impl CayenneAccelerator {
                     Arc::clone(&store),
                     runtime_state_location::StateFeature::CayenneData,
                 );
-                let native =
-                    cayenne::metastore::object_native::ObjectNativeCatalog::open_or_create_at(
+                // Instances on one location share its accelerations: a writer
+                // lease on each dataset decides which instance writes it, and
+                // the others serve it as replicas until it lapses.
+                let config = cayenne::metastore::object_native::NativeCatalogConfig {
+                    access: cayenne::metastore::object_native::Access::Leased(
+                        cayenne::metastore::object_native::LeaseSettings::default(),
+                    ),
+                    ..cayenne::metastore::object_native::NativeCatalogConfig::default()
+                };
+                let native = cayenne::metastore::object_native::ObjectNativeCatalog::open_or_create_at_with_units(
                         runtime_state_location::metrics::metered(
                             store,
                             runtime_state_location::StateFeature::CayenneMetastore,
                         ),
                         prefix.join("v1").join("catalog"),
                         &format!("{}/cayenne/v1", location.location.trim_end_matches('/')),
+                        config,
+                        groups,
                     )
                     .await
                     .map(|native| native.with_data_store(data_store));
@@ -623,13 +669,13 @@ impl CayenneAccelerator {
 
             // The sidecar opens `cayenne.db` itself, so it refuses a Turso metastore
             // here as well as through the catalog.
-            Self::ensure_supported_metastore(source)
+            self.ensure_supported_metastore(source)
                 .await
                 .map_err(|source| CheckpointError::Store {
                     source: Box::new(source),
                 })?;
 
-            let metadata_dir = Self::resolve_metadata_dir(source.acceleration());
+            let metadata_dir = self.metadata_dir_for(source.acceleration());
             let metastore_type = self
                 .metastore_type_for(source, &metadata_dir)
                 .await
@@ -696,11 +742,23 @@ impl CayenneAccelerator {
         }
 
         let metadata_db_path = format!("{metadata_dir}/{METASTORE_DB_FILE}");
-        if open_option == OpenOption::OpenExisting && !path_exists(&metadata_db_path).await {
-            return Err(CheckpointError::Store {
-                source: format!("Cayenne metadata directory does not exist at {metadata_db_path}")
-                    .into(),
-            });
+        if open_option == OpenOption::OpenExisting {
+            match tokio::fs::try_exists(&metadata_db_path).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    return Err(CheckpointError::NotFound {
+                        source: format!(
+                            "Cayenne metadata directory does not exist at {metadata_db_path}"
+                        )
+                        .into(),
+                    });
+                }
+                Err(source) => {
+                    return Err(CheckpointError::Store {
+                        source: Box::new(source),
+                    });
+                }
+            }
         }
 
         if let Some(parent) = std::path::Path::new(&metadata_db_path).parent() {
@@ -712,11 +770,15 @@ impl CayenneAccelerator {
         }
 
         let sqlite_factory = SqliteTableProviderFactory::new();
+        // As long as the metastore waits: a restore writes here while the restores of
+        // other datasets in the same database hold its write lock.
         let pool = sqlite_factory
             .get_or_init_instance(
                 Arc::from(metadata_db_path.as_str()),
                 datafusion_table_providers::sql::db_connection_pool::Mode::File,
-                std::time::Duration::from_secs(5),
+                std::time::Duration::from_millis(
+                    cayenne::sqlite_metastore_config().busy_timeout_ms,
+                ),
             )
             .await
             .map_err(|source| CheckpointError::Store {
@@ -728,11 +790,16 @@ impl CayenneAccelerator {
             source.name().to_string(),
         )))
     }
-    /// Clears the dataset checkpoint and append cursor `source` has in the
-    /// `metastore_type` metastore, whose catalog does not hold its table: the table is
-    /// about to be created there empty, and either one, left from a table that metastore
-    /// held before (a dataset moved to the other metastore and back, a drop that did not
-    /// reach the sidecar), would mark the empty table loaded and skip its initial load.
+    /// Clears the dataset checkpoint, append cursor and source positions `source` has
+    /// in the `metastore_type` metastore, whose catalog does not hold its table: the
+    /// table is about to be created there empty. A checkpoint or cursor left from a
+    /// table that metastore held before (a `mode: file_create` drop, a dataset moved to
+    /// the other metastore and back) would mark the empty table loaded and skip its
+    /// initial load, and a source position would resume a connector that reads it after
+    /// this point past every row the table lost. Kafka and Debezium read theirs when
+    /// they are built, before the table opens. Without such a load record the positions
+    /// stay: they are this start's own, as a connector records its consumer group
+    /// before the table opens.
     pub(super) async fn clear_load_state_of_new_table(
         &self,
         source: &dyn AccelerationSource,
@@ -788,6 +855,11 @@ impl CayenneAccelerator {
                 .context(AccelerationCreationFailedSnafu)?;
         }
         if had_checkpoint || had_cursor {
+            sidecar
+                .clear_source_positions()
+                .await
+                .boxed()
+                .context(AccelerationCreationFailedSnafu)?;
             tracing::info!(
                 target: "spiced::acceleration::cayenne",
                 "Dataset '{table_name}' (cayenne) has no table in its metastore, so it is created empty and loaded from its source; the load record left from an earlier table of the same name is cleared."
@@ -806,7 +878,7 @@ impl CayenneAccelerator {
         source: &dyn AccelerationSource,
         table_name: &str,
     ) -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let metadata_dir = Self::resolve_metadata_dir(source.acceleration());
+        let metadata_dir = self.metadata_dir_for(source.acceleration());
         if !self
             .existing_native_catalog_holds(&metadata_dir, source, table_name)
             .await?

@@ -26,14 +26,15 @@ use cayenne::metadata::{CreateTableOptions, ObjectStoreConfig, VortexConfig};
 use cayenne::metastore::object_native::{
     Access, LeaseSettings, NativeCatalogConfig, ObjectNativeCatalog,
 };
-use cayenne::{CayenneTableProviderBuilder, MetadataCatalog};
+use cayenne::{CayenneTableProvider, CayenneTableProviderBuilder, MetadataCatalog};
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::prelude::SessionContext;
+use futures::TryStreamExt;
 use object_store::memory::InMemory;
 use object_store::path::Path;
-use object_store::{ObjectStore, ObjectStoreExt};
+use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
 use object_store_sim::Op;
-use object_store_sim::fault::FaultStore;
+use object_store_sim::fault::{Applied, Fault, FaultStore};
 
 const LOCATION: &str = "s3://bucket/state/cayenne/v1";
 const TABLE: &str = "orders";
@@ -50,6 +51,14 @@ fn schema() -> Arc<Schema> {
 /// `(count, sum(v))` of the rows `ids` with `v = id * 10`.
 fn expected(ids: impl Iterator<Item = i64>) -> (i64, i64) {
     ids.fold((0, 0), |(count, sum), id| (count + 1, sum + id * 10))
+}
+
+/// Whether `request` stored a whole data file: a small one is one PUT, a
+/// larger one a completed multipart upload.
+fn uploaded_data_file(request: &Applied) -> bool {
+    matches!(request.op, Op::Put | Op::MultipartComplete)
+        && request.path.as_ref().ends_with(".vortex")
+        && request.result.is_ok()
 }
 
 /// One process of instance `identity` over the shared objects. Its requests go
@@ -170,6 +179,54 @@ impl Instance {
             }
             Err(error) => Err(format!("get_table: {error}")),
         }
+    }
+
+    /// Load the dataset as the accelerator does, defined as `definition`.
+    async fn load_defined(
+        &self,
+        definition: Option<cayenne::DatasetDefinition>,
+    ) -> Result<(), String> {
+        let table = self
+            .builder(&self.data_url)
+            .create(CreateTableOptions {
+                table_name: TABLE.to_string(),
+                schema: schema(),
+                primary_key: Vec::new(),
+                on_conflict: None,
+                base_path: self.data_url.clone(),
+                partition_column: None,
+                vortex_config: VortexConfig {
+                    inline_max_rows: 0,
+                    inline_max_bytes: 0,
+                    definition: definition.map(Arc::new),
+                    ..VortexConfig::default()
+                },
+            })
+            .await
+            .map_err(|error| error.to_string())?;
+        let _ = self.ctx.deregister_table(TABLE);
+        self.ctx
+            .register_table(TABLE, Arc::new(table))
+            .map_err(|error| error.to_string())?;
+        Ok(())
+    }
+
+    /// The writer this instance's status names for the dataset now.
+    fn named_writer(&self) -> Option<String> {
+        self.catalog
+            .as_any()
+            .downcast_ref::<ObjectNativeCatalog>()
+            .and_then(|catalog| catalog.writer_identity(TABLE))
+            .and_then(|watch| watch.borrow().as_deref().map(str::to_owned))
+    }
+
+    /// Whether this instance writes the dataset now.
+    fn writes_dataset(&self) -> bool {
+        self.catalog
+            .as_any()
+            .downcast_ref::<ObjectNativeCatalog>()
+            .and_then(|catalog| catalog.writer_watch(TABLE))
+            .is_some_and(|watch| *watch.borrow())
     }
 
     /// Open (or open again) the table, as the runtime does when it loads a
@@ -495,14 +552,19 @@ async fn a_writer_that_cannot_renew_its_lease_deletes_nothing_its_successor_comm
     );
     // Every data file B uploaded is still in the store: B committed each one
     // in an acknowledged insert (none of them was retired since).
-    for request in b.requests.log() {
-        if request.op == Op::MultipartComplete && request.path.as_ref().ends_with(".vortex") {
-            assert!(
-                objects.head(&request.path).await.is_ok(),
-                "B's committed data file {} is gone from the store",
-                request.path
-            );
-        }
+    let b_files: Vec<Path> = b
+        .requests
+        .log()
+        .iter()
+        .filter(|request| uploaded_data_file(request))
+        .map(|request| request.path.clone())
+        .collect();
+    assert_ne!(b_files, Vec::<Path>::new(), "B uploaded data files");
+    for path in b_files {
+        assert!(
+            objects.head(&path).await.is_ok(),
+            "B's committed data file {path} is gone from the store"
+        );
     }
     let deletes: Vec<String> = a
         .requests
@@ -556,4 +618,1907 @@ async fn a_writer_whose_lease_requests_recover_writes_again() {
         }
     }
     assert_eq!(a.count_and_sum().await, expected(1..=200));
+}
+
+/// `orders` from one `from`, at the server `host` names.
+fn defined_at(app: &str, host: &str) -> cayenne::DatasetDefinition {
+    cayenne::DatasetDefinition::new(app)
+        .with_setting("from", "postgres:public.orders")
+        .with_connection([("pg_connection_string", host, true)])
+}
+
+/// The dataset's own writer lease object, not the registry's.
+fn dataset_lease(path: &Path) -> bool {
+    path.as_ref().contains("/datasets/") && path.as_ref().ends_with("leases/writer.json")
+}
+
+/// An instance whose Spicepod defines the dataset differently is refused its
+/// copy, and never becomes its writer: not even when the lease request that
+/// takes the copy over, once its writer stopped, was in flight while it was
+/// refused. It hands that lease back, so the next instance that matches the
+/// copy writes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_instance_refused_its_copy_hands_back_a_lease_it_won_meanwhile() {
+    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let a = Instance::start(&objects, "a", LEASE).await;
+    a.load_defined(Some(defined_at("shop", "db-a")))
+        .await
+        .expect("A creates the copy");
+    let b = Instance::start(&objects, "b", LEASE).await;
+    assert!(!b.writes_dataset(), "B opens the copy as a replica");
+
+    // A stops without handing its lease back. Once it lapses, B's request to
+    // take the dataset over is held before it reaches the store.
+    b.requests.arm(Op::Cas, dataset_lease, Fault::Hold);
+    drop(a);
+    let held = b.requests.wait_held(None).await;
+
+    let error = b
+        .load_defined(Some(defined_at("store", "db-b")))
+        .await
+        .expect_err("another definition is refused");
+    assert!(
+        error.contains(
+            "was built from a different definition (one of the secret settings `pg_connection_string` changed)"
+        ),
+        "{error}"
+    );
+    assert!(
+        !error.contains("db-a") && !error.contains("db-b"),
+        "{error}"
+    );
+
+    // The takeover lands, and B learns it holds the lease.
+    b.requests.deliver(held).await.expect("the takeover lands");
+    b.requests.respond(held).expect("B reads its answer");
+    let deadline = Instant::now() + LEASE * 2;
+    while Instant::now() < deadline {
+        assert!(
+            !b.writes_dataset(),
+            "B became the writer of a copy it does not serve"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // An instance with the copy's definition writes it.
+    let c = Instance::start(&objects, "c", LEASE).await;
+    c.load_defined(Some(defined_at("shop", "db-a")))
+        .await
+        .expect("C serves the copy");
+    c.insert_once_writer(&c.data_url.clone(), 1, 10).await;
+    assert_eq!(c.count_and_sum().await, expected(1..=10));
+}
+
+/// The writer an instance's status names stops being this instance once it is
+/// refused its copy and hands the writer lease back: it no longer writes the
+/// dataset, and no later renewal of the declined lease refreshes the name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_instance_refused_its_copy_stops_naming_itself_the_writer() {
+    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let a = Instance::start(&objects, "a", LEASE).await;
+    a.load_defined(Some(defined_at("shop", "db-a")))
+        .await
+        .expect("A creates the copy");
+    assert!(a.writes_dataset(), "A writes the copy it created");
+    assert_eq!(a.named_writer().as_deref(), Some("a"));
+
+    a.load_defined(Some(defined_at("store", "db-b")))
+        .await
+        .expect_err("another definition is refused");
+    assert!(
+        !a.writes_dataset(),
+        "A no longer writes a copy it does not serve"
+    );
+    let deadline = Instant::now() + LEASE * 2;
+    while Instant::now() < deadline {
+        assert_ne!(
+            a.named_writer().as_deref(),
+            Some("a"),
+            "A's status still names it the writer after it handed the lease back"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// A copy built with no definition (as by DDL) says nothing about its source,
+/// so a dataset a Spicepod defines is refused it rather than serve its rows:
+/// both the instance that writes it and a replica.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_copy_with_no_recorded_definition_is_refused() {
+    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let a = Instance::start(&objects, "a", LEASE).await;
+    a.load_defined(None)
+        .await
+        .expect("A creates a copy with no definition");
+    let b = Instance::start(&objects, "b", LEASE).await;
+    for (instance, name) in [(&b, "the replica"), (&a, "the writer")] {
+        let error = instance
+            .load_defined(Some(defined_at("store", "db-b")))
+            .await
+            .expect_err("a copy with no definition is refused");
+        assert!(
+            error
+                .contains("was built from a different definition (the copy records no definition)"),
+            "{name}: {error}"
+        );
+    }
+}
+
+/// The same takeover, but A's own clock stood still while B wrote for two
+/// hours of store time, as a suspended VM's or a sleeping laptop's monotonic
+/// clock does: on A's clock its lease has not lapsed, so its write gate is
+/// still open. A's orphan sweep, which judges unnamed from A's view of the
+/// table, predates every commit of B; that judgment alone must delete nothing.
+/// The sweep retires through A's fenced log, which refuses it, and A's
+/// retirement sweep deletes only what a commit retired.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_writer_whose_clock_stood_still_deletes_nothing_its_successor_commits() {
+    let clock = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
+    let objects: Arc<dyn ObjectStore> = Arc::clone(&clock) as Arc<dyn ObjectStore>;
+    let a = Instance::start(&objects, "a", LEASE).await;
+    let a_table = Arc::new(
+        a.builder(&a.data_url)
+            .create(CreateTableOptions {
+                table_name: TABLE.to_string(),
+                schema: schema(),
+                primary_key: Vec::new(),
+                on_conflict: None,
+                base_path: a.data_url.clone(),
+                partition_column: None,
+                vortex_config: VortexConfig {
+                    inline_max_rows: 0,
+                    inline_max_bytes: 0,
+                    ..VortexConfig::default()
+                },
+            })
+            .await
+            .expect("create the table"),
+    );
+    a.ctx
+        .register_table(
+            TABLE,
+            Arc::clone(&a_table) as Arc<dyn datafusion::datasource::TableProvider>,
+        )
+        .expect("register");
+    let data_url = a.data_url.clone();
+    a.insert(1, 100).await.expect("A writes");
+    let table_id = a.catalog.get_table(TABLE).await.expect("table").table_id;
+
+    let b = Instance::start(&objects, "b", LEASE).await;
+    b.open_table(&data_url).await;
+    let is_lease = |path: &Path| path.as_ref().contains("/leases/");
+    for op in [Op::Get, Op::GetConditional, Op::Head, Op::Put] {
+        a.requests.fail_while(op, is_lease);
+    }
+    b.insert_once_writer(&data_url, 101, 200).await;
+    clock.advance_clock(Duration::from_hours(2));
+    b.insert(201, 300).await.expect("B writes again");
+    assert_eq!(b.count_and_sum().await, expected(1..=300), "B took over");
+
+    // A resumes: on its own clock its lease's deadline is still ahead, and
+    // the task that suspends its writes at that deadline has not fired.
+    let gate = a.catalog.data_write_gate(&table_id);
+    gate.hold_until_boot_ns(u64::MAX);
+    gate.set(true);
+    assert!(gate.allows(), "A's write gate is open, as its clock says");
+
+    let swept = a_table
+        .sweep_orphan_files_now()
+        .await
+        .expect_err("A's orphan sweep is refused after the takeover");
+    assert!(
+        swept
+            .to_string()
+            .contains("is now written by another instance"),
+        "{swept}"
+    );
+    a_table.reclaim_retired_snapshots_now().await;
+
+    let mut missing = Vec::new();
+    let mut checked = 0;
+    for request in b.requests.log() {
+        if uploaded_data_file(&request) {
+            checked += 1;
+            if objects.head(&request.path).await.is_err() {
+                missing.push(request.path.to_string());
+            }
+        }
+    }
+    assert_ne!(checked, 0, "B uploaded data files");
+    assert_eq!(
+        missing,
+        Vec::<String>::new(),
+        "B's committed data files are all still stored"
+    );
+    // A third instance, with nothing cached, reads every row B committed.
+    let c = Instance::start(&objects, "c", LEASE).await;
+    c.open_table(&data_url).await;
+    let rows = c
+        .ctx
+        .sql(&format!(
+            "SELECT count(*), coalesce(sum(v), 0) FROM (SELECT id, v FROM {TABLE} WHERE v >= 0)"
+        ))
+        .await
+        .expect("plan")
+        .collect()
+        .await
+        .expect("a fresh instance reads every committed file");
+    let value = |column: usize| {
+        rows[0]
+            .column(column)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("Int64")
+            .value(0)
+    };
+    assert_eq!((value(0), value(1)), expected(1..=300));
+}
+
+/// A writer is taken over in the middle of a sweep, with its deletes still in
+/// flight: A retired orphans while it held the lease, and its retirement sweep
+/// has sent their deletes, which the network holds. A's lease requests then
+/// fail, B takes over and commits for two hours of store time, and only then
+/// do A's held deletes land. They remove only what A's committed record
+/// retired; A's forget record is refused, so A learns it was fenced and a
+/// later orphan sweep of A's retires nothing; and every file A or B committed
+/// is still stored, so a fresh instance reads every row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_writer_taken_over_mid_sweep_with_deletes_in_flight_deletes_nothing_its_successor_commits()
+ {
+    let clock = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
+    let objects: Arc<dyn ObjectStore> = Arc::clone(&clock) as Arc<dyn ObjectStore>;
+    let a = Instance::start(&objects, "a", LEASE).await;
+    let a_table = Arc::new(
+        a.builder(&a.data_url)
+            .create(CreateTableOptions {
+                table_name: TABLE.to_string(),
+                schema: schema(),
+                primary_key: Vec::new(),
+                on_conflict: None,
+                base_path: a.data_url.clone(),
+                partition_column: None,
+                vortex_config: VortexConfig {
+                    inline_max_rows: 0,
+                    inline_max_bytes: 0,
+                    ..VortexConfig::default()
+                },
+            })
+            .await
+            .expect("create the table"),
+    );
+    a.ctx
+        .register_table(
+            TABLE,
+            Arc::clone(&a_table) as Arc<dyn datafusion::datasource::TableProvider>,
+        )
+        .expect("register");
+    let data_url = a.data_url.clone();
+    a.insert(1, 100).await.expect("A writes");
+    let table_id = a.catalog.get_table(TABLE).await.expect("table").table_id;
+
+    // Objects no commit names beside A's data file, as a crashed write leaves
+    // them, then two hours of store time and a commit that dates the head.
+    let table_dir = a
+        .requests
+        .log()
+        .into_iter()
+        .find(uploaded_data_file)
+        .and_then(|request| {
+            request
+                .path
+                .as_ref()
+                .rsplit_once('/')
+                .map(|(dir, _)| dir.to_string())
+        })
+        .expect("A's data file");
+    let orphans: Vec<Path> = (0..3)
+        .map(|i| {
+            Path::from(format!(
+                "{table_dir}/{}_{i:05}.vortex",
+                uuid::Uuid::now_v7().simple()
+            ))
+        })
+        .collect();
+    for orphan in &orphans {
+        objects
+            .put(orphan, PutPayload::from_static(b"orphan"))
+            .await
+            .expect("plant an orphan");
+    }
+    clock.advance_clock(Duration::from_hours(2));
+    a.insert(101, 200).await.expect("A writes again");
+    let retired = a_table
+        .sweep_orphan_files_now()
+        .await
+        .expect("A's orphan sweep");
+    assert_eq!(
+        retired.retired.len(),
+        orphans.len(),
+        "A retired the orphans: {retired:?}"
+    );
+
+    // A's retirement sweep sends their deletes; the first is held in flight,
+    // and the rest of its batch waits behind it.
+    let is_orphan = {
+        let orphans = orphans.clone();
+        move |path: &Path| orphans.contains(path)
+    };
+    a.requests
+        .arm(Op::Delete, is_orphan, object_store_sim::fault::Fault::Hold);
+    let sweeping = {
+        let a_table = Arc::clone(&a_table);
+        tokio::spawn(async move { a_table.reclaim_retired_snapshots_now().await })
+    };
+    let held = tokio::time::timeout(Duration::from_secs(15), a.requests.wait_held(None))
+        .await
+        .expect("A's delete is held in flight");
+    assert!(
+        orphans.iter().all(|orphan| clock
+            .log()
+            .iter()
+            .all(|r| r.path != *orphan || r.op != Op::Delete)),
+        "no delete has landed yet"
+    );
+
+    // B takes over and writes for two hours of store time.
+    let b = Instance::start(&objects, "b", LEASE).await;
+    b.open_table(&data_url).await;
+    let is_lease = |path: &Path| path.as_ref().contains("/leases/");
+    for op in [Op::Get, Op::GetConditional, Op::Head, Op::Put] {
+        a.requests.fail_while(op, is_lease);
+    }
+    b.insert_once_writer(&data_url, 201, 300).await;
+    clock.advance_clock(Duration::from_hours(2));
+    b.insert(301, 400).await.expect("B writes again");
+    assert_eq!(b.count_and_sum().await, expected(1..=400), "B took over");
+
+    // A's deletes in flight land now.
+    a.requests
+        .deliver(held)
+        .await
+        .expect("the held delete lands");
+    a.requests.respond(held).expect("A hears it");
+    tokio::time::timeout(Duration::from_secs(15), sweeping)
+        .await
+        .expect("A's retirement sweep finishes")
+        .expect("join");
+
+    // The sweep's `ForgetRetired` record, sent once its deletes returned, is
+    // refused: A learns it was fenced, even with its lease's deadline ahead on
+    // its own clock, and a later orphan sweep of A's retires nothing.
+    let gate = a.catalog.data_write_gate(&table_id);
+    gate.hold_until_boot_ns(u64::MAX);
+    assert!(!gate.allows(), "A learned it no longer writes the dataset");
+    let late = a_table.sweep_orphan_files_now().await;
+    assert!(
+        late.as_ref().map_or(true, |sweep| sweep.retired.is_empty()),
+        "A's late orphan sweep retires nothing: {late:?}"
+    );
+    let landed: Vec<String> = clock
+        .log()
+        .into_iter()
+        .filter(|request| request.op == Op::Delete && request.result.is_ok())
+        .map(|request| request.path.to_string())
+        .collect();
+    let mut deleted_orphans: Vec<&Path> = orphans
+        .iter()
+        .filter(|orphan| landed.iter().any(|path| path == orphan.as_ref()))
+        .collect();
+    deleted_orphans.sort();
+    let mut expected_orphans: Vec<&Path> = orphans.iter().collect();
+    expected_orphans.sort();
+    assert_eq!(
+        deleted_orphans, expected_orphans,
+        "A's in-flight deletes landed after the takeover, on the orphans A retired"
+    );
+
+    let mut missing = Vec::new();
+    let mut checked = 0;
+    for request in a.requests.log().into_iter().chain(b.requests.log()) {
+        if uploaded_data_file(&request) {
+            checked += 1;
+            if objects.head(&request.path).await.is_err() {
+                missing.push(request.path.to_string());
+            }
+        }
+    }
+    assert_ne!(checked, 0, "A and B uploaded data files");
+    assert_eq!(
+        missing,
+        Vec::<String>::new(),
+        "every data file A and B committed is still stored"
+    );
+    let c = Instance::start(&objects, "c", LEASE).await;
+    c.open_table(&data_url).await;
+    let rows = c
+        .ctx
+        .sql(&format!(
+            "SELECT count(*), coalesce(sum(v), 0) FROM (SELECT id, v FROM {TABLE} WHERE v >= 0)"
+        ))
+        .await
+        .expect("plan")
+        .collect()
+        .await
+        .expect("a fresh instance reads every committed file");
+    let value = |column: usize| {
+        rows[0]
+            .column(column)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("Int64")
+            .value(0)
+    };
+    assert_eq!((value(0), value(1)), expected(1..=400));
+}
+
+/// A lookup-index run file over `files`, one row each, as an index sync
+/// writes one: its name and bytes.
+fn run_file(files: &[&str]) -> (String, Vec<u8>) {
+    let encoder = key_index::KeyEncoder::new(vec![key_index::KeyField::new(DataType::Int64, true)])
+        .expect("an encoder");
+    let mut builder = key_index::tiered::RunBuilder::new(encoder);
+    for (i, file) in files.iter().enumerate() {
+        let keys: arrow::array::ArrayRef = Arc::new(Int64Array::from(vec![
+            i64::try_from(i).expect("a small index"),
+        ]));
+        builder.add_batch(file, 0, &[keys]).expect("index a row");
+    }
+    let run = builder.finish().expect("a run");
+    (run.file_name(), run.to_bytes())
+}
+
+/// A reopens the table, and its load of the persisted lookup-index runs is
+/// paused on a run read. B takes over and persists a run of its own. A's clock
+/// stands still, so its lease's deadline is still ahead, and A's load then
+/// removes the run files that the registered set it read before the pause
+/// does not name. It must not delete the run B registered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_paused_index_load_deletes_no_run_its_successor_registers() {
+    let clock = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
+    let objects: Arc<dyn ObjectStore> = Arc::clone(&clock) as Arc<dyn ObjectStore>;
+    let indexed = |builder: CayenneTableProviderBuilder| {
+        builder.with_secondary_indexes(vec![vec!["v".to_string()]])
+    };
+    let a = Instance::start(&objects, "a", LEASE).await;
+    let data_url = a.data_url.clone();
+    let a_first = indexed(a.builder(&data_url))
+        .create(CreateTableOptions {
+            table_name: TABLE.to_string(),
+            schema: schema(),
+            primary_key: Vec::new(),
+            on_conflict: None,
+            base_path: data_url.clone(),
+            partition_column: None,
+            vortex_config: VortexConfig {
+                inline_max_rows: 0,
+                inline_max_bytes: 0,
+                ..VortexConfig::default()
+            },
+        })
+        .await
+        .expect("create the table");
+    a.ctx
+        .register_table(TABLE, Arc::new(a_first))
+        .expect("register");
+    a.insert(1, 100).await.expect("A writes");
+    let table_id = a.catalog.get_table(TABLE).await.expect("table").table_id;
+    let runs = |catalog: Arc<dyn MetadataCatalog>, table_id: String| async move {
+        let mut names: Vec<String> = catalog
+            .list_index_runs(&table_id)
+            .await
+            .expect("list runs")
+            .into_iter()
+            .map(|run| format!("{}/{}", run.index_key, run.run_name))
+            .collect();
+        names.sort();
+        names
+    };
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while runs(Arc::clone(&a.catalog), table_id.clone())
+        .await
+        .is_empty()
+    {
+        assert!(Instant::now() < deadline, "A persisted no index run");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let a_runs = runs(Arc::clone(&a.catalog), table_id.clone()).await;
+    eprintln!("A's registered runs: {a_runs:?}");
+
+    // A reopens the table; its load pauses on the first run read.
+    let is_run = |path: &Path| path.as_ref().contains("/_lookup_index/");
+    a.requests.gate_reads(is_run);
+    let reopening = {
+        let builder = indexed(a.builder(&data_url));
+        tokio::spawn(async move { builder.open(TABLE).await.map(|_| ()) })
+    };
+    tokio::time::timeout(Duration::from_secs(15), a.requests.wait_gated(1))
+        .await
+        .expect("A's load reads a run");
+
+    // B takes over and persists a run of its own, as its index sync does:
+    // the run file first, then its registration. (B opens no table here: in
+    // this one test process both instances' index loads would share one lock.)
+    let b = Instance::start(&objects, "b", LEASE).await;
+    for op in [Op::Get, Op::GetConditional, Op::Head, Op::Put] {
+        a.requests
+            .fail_while(op, |path: &Path| path.as_ref().contains("/leases/"));
+    }
+    let (key, a_name) = a_runs[0].split_once('/').expect("key/run");
+    // A run over a data file A's view of the table does not name, as one over
+    // a file B wrote after the takeover is.
+    let (b_name, b_bytes) = run_file(&["01b0000000000000000000000000000b_00000.vortex"]);
+    let b_name = b_name.as_str();
+    let b_path = {
+        let stored: Vec<String> = objects
+            .list(None)
+            .map_ok(|meta| meta.location.to_string())
+            .try_collect::<Vec<_>>()
+            .await
+            .expect("list");
+        let a_path = stored
+            .into_iter()
+            .find(|path| path.ends_with(&format!("{key}/{a_name}")))
+            .expect("A's run file");
+        Path::from(a_path.replace(a_name, b_name))
+    };
+    let record = cayenne::metadata::IndexRunRecord {
+        table_id: table_id.clone(),
+        index_key: key.to_string(),
+        run_name: b_name.to_string(),
+        row_count: 1,
+        size_bytes: b_bytes.len() as u64,
+    };
+    objects
+        .put(&b_path, PutPayload::from(b_bytes.clone()))
+        .await
+        .expect("B's run file");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        if b.catalog.register_index_run(&record).await.is_ok() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "B never became the writer");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let b_runs = runs(Arc::clone(&b.catalog), table_id.clone()).await;
+    eprintln!("B's registered runs: {b_runs:?}");
+
+    // A's clock stood still; its load resumes.
+    a.catalog
+        .data_write_gate(&table_id)
+        .hold_until_boot_ns(u64::MAX);
+    a.requests.open_reads();
+    let reopened = tokio::time::timeout(Duration::from_secs(30), reopening)
+        .await
+        .expect("A's reopen finishes")
+        .expect("join");
+    eprintln!("A's reopen: {reopened:?}");
+    // A's load tried to retire B's run, which it judged over a gone file from
+    // its stale view: the commit was refused, and A learned it was fenced.
+    assert!(
+        !a.catalog.data_write_gate(&table_id).allows(),
+        "A's retire commit was refused, so A no longer writes the dataset"
+    );
+
+    let stored: Vec<String> = objects
+        .list(None)
+        .map_ok(|meta| meta.location.to_string())
+        .try_collect::<Vec<_>>()
+        .await
+        .expect("list")
+        .into_iter()
+        .filter(|path| path.contains("/_lookup_index/"))
+        .collect();
+    eprintln!("stored run files: {stored:?}");
+    let deletes: Vec<String> = a
+        .requests
+        .log()
+        .into_iter()
+        .filter(|request| {
+            request.op == Op::Delete && request.path.as_ref().contains("/_lookup_index/")
+        })
+        .map(|request| format!("{} ok={}", request.path, request.result.is_ok()))
+        .collect();
+    assert!(
+        deletes.iter().all(|delete| delete.ends_with("ok=false")),
+        "A deletes no run file: {deletes:?}"
+    );
+    let missing: Vec<&String> = b_runs
+        .iter()
+        .filter(|run| !stored.iter().any(|path| path.ends_with(run.as_str())))
+        .collect();
+    assert_eq!(
+        missing,
+        Vec::<&String>::new(),
+        "every run B registered keeps its file"
+    );
+}
+
+/// One instance with a lookup index on `v`: its catalog, table and the
+/// location's store.
+async fn indexed_instance() -> (
+    Instance,
+    Arc<dyn ObjectStore>,
+    Arc<CayenneTableProvider>,
+    String,
+) {
+    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let a = Instance::start(&objects, "a", LEASE).await;
+    let data_url = a.data_url.clone();
+    let table = Arc::new(
+        a.builder(&data_url)
+            .with_secondary_indexes(vec![vec!["v".to_string()]])
+            .create(CreateTableOptions {
+                table_name: TABLE.to_string(),
+                schema: schema(),
+                primary_key: Vec::new(),
+                on_conflict: None,
+                base_path: data_url.clone(),
+                partition_column: None,
+                vortex_config: VortexConfig {
+                    inline_max_rows: 0,
+                    inline_max_bytes: 0,
+                    ..VortexConfig::default()
+                },
+            })
+            .await
+            .expect("create the table"),
+    );
+    a.ctx
+        .register_table(
+            TABLE,
+            Arc::clone(&table) as Arc<dyn datafusion::datasource::TableProvider>,
+        )
+        .expect("register");
+    let table_id = a.catalog.get_table(TABLE).await.expect("table").table_id;
+    (a, objects, table, table_id)
+}
+
+/// Every run file stored under the location's lookup-index directories.
+async fn stored_run_files(objects: &Arc<dyn ObjectStore>) -> Vec<String> {
+    let mut files: Vec<String> = objects
+        .list(None)
+        .map_ok(|meta| meta.location.to_string())
+        .try_collect::<Vec<_>>()
+        .await
+        .expect("list")
+        .into_iter()
+        .filter(|path| path.contains("/_lookup_index/"))
+        .collect();
+    files.sort();
+    files
+}
+
+/// The registered runs, as `key/name`.
+async fn registered_runs(a: &Instance, table_id: &str) -> Vec<String> {
+    let mut runs: Vec<String> = a
+        .catalog
+        .list_index_runs(table_id)
+        .await
+        .expect("runs")
+        .into_iter()
+        .map(|run| format!("{}/{}", run.index_key, run.run_name))
+        .collect();
+    runs.sort();
+    runs
+}
+
+/// Waits until `condition` holds of the registered runs and the stored run
+/// files.
+async fn wait_for_runs(
+    a: &Instance,
+    objects: &Arc<dyn ObjectStore>,
+    table_id: &str,
+    what: &str,
+    condition: impl Fn(&[String], &[String]) -> bool,
+) -> (Vec<String>, Vec<String>) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let registered = registered_runs(a, table_id).await;
+        let stored = stored_run_files(objects).await;
+        if condition(&registered, &stored) {
+            return (registered, stored);
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{what}: registered {registered:?}, stored {stored:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// A run file no run is registered for, as a sync that stopped before
+/// registering it leaves, over a data file that is gone: no run over that
+/// file is ever built again, so loading the persisted index retires the
+/// file, and the retirement sweep deletes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unregistered_run_over_a_gone_data_file_is_retired_and_deleted() {
+    let (a, objects, _table, table_id) = indexed_instance().await;
+    a.insert(1, 100).await.expect("A writes");
+    let (registered, stored) =
+        wait_for_runs(&a, &objects, &table_id, "A persists a run", |r, f| {
+            !r.is_empty() && f.len() == r.len()
+        })
+        .await;
+    let key = registered[0].split_once('/').expect("key/run").0;
+    let (stray_name, stray_bytes) = run_file(&["01b0000000000000000000000000000a_00000.vortex"]);
+    let stray = stored[0].replace(
+        registered[0].split_once('/').expect("key/run").1,
+        &stray_name,
+    );
+    objects
+        .put(&Path::from(stray.as_str()), PutPayload::from(stray_bytes))
+        .await
+        .expect("plant the run file");
+
+    let reopened = Arc::new(
+        a.builder(&a.data_url)
+            .with_secondary_indexes(vec![vec!["v".to_string()]])
+            .open(TABLE)
+            .await
+            .expect("reopen"),
+    );
+    let retired = a
+        .catalog
+        .retired_files(&table_id)
+        .await
+        .expect("retired files")
+        .expect("settled");
+    assert!(
+        retired.contains(&format!("_lookup_index/{key}/{stray_name}")),
+        "the run file is retired: {retired:?}"
+    );
+    assert!(
+        stored_run_files(&objects).await.contains(&stray),
+        "and not deleted before the retention"
+    );
+    reopened.reclaim_retired_snapshots_now().await;
+    let files = stored_run_files(&objects).await;
+    assert_eq!(
+        (files.contains(&stray), files.contains(&stored[0])),
+        (false, true),
+        "the retirement sweep deletes it and keeps the registered run's file: {files:?}"
+    );
+}
+
+/// A run file no run is registered for whose data files are all still live
+/// is kept when the persisted index loads: the same run, built again, has the
+/// same name and registers that file, and deleting it could remove the file
+/// that registration names.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unregistered_run_over_live_data_files_is_kept() {
+    let (a, objects, _table, table_id) = indexed_instance().await;
+    a.insert(1, 100).await.expect("A writes");
+    let (registered, stored) =
+        wait_for_runs(&a, &objects, &table_id, "A persists a run", |r, f| {
+            !r.is_empty() && f.len() == r.len()
+        })
+        .await;
+    // Unregistered with its file left, as a sync that wrote the file and
+    // stopped before registering it leaves it.
+    let (key, name) = registered[0].split_once('/').expect("key/run");
+    a.catalog
+        .remove_index_run(&table_id, key, name)
+        .await
+        .expect("unregister");
+
+    let reopened = Arc::new(
+        a.builder(&a.data_url)
+            .with_secondary_indexes(vec![vec!["v".to_string()]])
+            .open(TABLE)
+            .await
+            .expect("reopen"),
+    );
+    let retired = a
+        .catalog
+        .retired_files(&table_id)
+        .await
+        .expect("retired files")
+        .expect("settled");
+    assert!(
+        !retired.iter().any(|key| key.starts_with("_lookup_index/")),
+        "no run file is retired: {retired:?}"
+    );
+    reopened.reclaim_retired_snapshots_now().await;
+    assert_eq!(
+        stored_run_files(&objects).await,
+        stored,
+        "the run file is kept"
+    );
+}
+
+/// After a compaction the runs over the files it replaced are no longer
+/// wanted, but those files stay readable for the retention: their run files
+/// are unregistered and kept. Once the replaced files are deleted and
+/// forgotten, the next sync retires those run files, and the retirement
+/// sweep deletes them. The new run's file is kept throughout.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_run_file_is_deleted_only_once_a_data_file_it_covers_is_gone() {
+    let (a, objects, table, table_id) = indexed_instance().await;
+    for i in 0..3 {
+        a.insert(i * 100 + 1, (i + 1) * 100)
+            .await
+            .expect("A writes");
+    }
+    let (before, _) = wait_for_runs(&a, &objects, &table_id, "three runs persist", |r, f| {
+        r.len() >= 3 && f.len() == r.len()
+    })
+    .await;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !table.force_full_compaction().await.expect("compaction") {
+        assert!(Instant::now() < deadline, "the compaction never ran");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    table.drain_in_flight_maintenance().await.expect("drain");
+    let old = |name: &String| before.contains(name);
+    // The old runs are unregistered and their files kept.
+    let (after, stored) = wait_for_runs(
+        &a,
+        &objects,
+        &table_id,
+        "the old runs are unregistered",
+        |r, _| !r.is_empty() && !r.iter().any(old),
+    )
+    .await;
+    for run in &before {
+        assert!(
+            stored.iter().any(|path| path.ends_with(run.as_str())),
+            "{run}'s file is kept while its data files are retired: {stored:?}"
+        );
+    }
+    // The replaced data files are deleted and forgotten; a later write's sync
+    // retires the old run files, and the retirement sweep deletes them.
+    table.reclaim_retired_snapshots_now().await;
+    a.insert(301, 400).await.expect("A writes again");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let retired = a
+            .catalog
+            .retired_files(&table_id)
+            .await
+            .expect("retired files")
+            .unwrap_or_default();
+        if before
+            .iter()
+            .all(|run| retired.contains(&format!("_lookup_index/{run}")))
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the old run files were not retired: {retired:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    table.reclaim_retired_snapshots_now().await;
+    let files = stored_run_files(&objects).await;
+    for run in &before {
+        assert!(
+            !files.iter().any(|path| path.ends_with(run.as_str())),
+            "{run}'s file is deleted once its data files are gone: {files:?}"
+        );
+    }
+    for run in &after {
+        assert!(
+            files.iter().any(|path| path.ends_with(run.as_str())),
+            "the new run {run}'s file is kept: {files:?}"
+        );
+    }
+    assert_eq!(a.count_and_sum().await, expected(1..=400));
+}
+
+/// A compaction records its new snapshot's manifest, and stops holding the
+/// snapshot's files as uncommitted uploads, before the snapshot goes live.
+/// A file named only by that manifest is not gone: the snapshot may still go
+/// live, and a run over it built again. A run over it is neither retired nor
+/// refused registration.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_run_over_a_file_of_a_snapshot_not_yet_live_is_not_retired() {
+    let (a, _objects, _table, table_id) = indexed_instance().await;
+    a.insert(1, 100).await.expect("A writes");
+    let file = "01b0000000000000000000000000000c_00000.vortex";
+    a.catalog
+        .replace_snapshot_files(
+            &table_id,
+            "01b00000-0000-7000-8000-00000000000c",
+            &[cayenne::metadata::SnapshotFile {
+                table_id: table_id.clone(),
+                snapshot_id: "01b00000-0000-7000-8000-00000000000c".to_string(),
+                file_path: file.to_string(),
+                row_count: 1,
+                file_size_bytes: 1,
+                min_sequence: 1,
+                max_sequence: 1,
+                digest: None,
+                recorded_statistics: None,
+            }],
+        )
+        .await
+        .expect("record the manifest of a snapshot not yet live");
+    let native = a
+        .catalog
+        .as_any()
+        .downcast_ref::<ObjectNativeCatalog>()
+        .expect("the object-native catalog");
+    let (name, bytes) = run_file(&[file]);
+    let key = "50c8036caa9bfa1774ae2bf50241a307";
+    let run_key = format!("_lookup_index/{key}/{name}");
+    let none = std::collections::HashSet::new();
+    let retired = native
+        .retire_index_run(&table_id, key, &name, &[file.to_string()], &run_key, &none)
+        .await
+        .expect("retire");
+    let registered = native
+        .register_index_run_covering(
+            &cayenne::metadata::IndexRunRecord {
+                table_id: table_id.clone(),
+                index_key: key.to_string(),
+                run_name: name.clone(),
+                row_count: 1,
+                size_bytes: bytes.len() as u64,
+            },
+            &[file.to_string()],
+            &run_key,
+            &none,
+        )
+        .await
+        .expect("register");
+    assert_eq!(
+        (retired, registered),
+        (false, true),
+        "a run over a file only a not-yet-live snapshot's manifest names is kept and may register"
+    );
+}
+
+/// Removing a table's last index unregisters its runs; while the data files
+/// they cover can still be read, their files are kept, since the same index
+/// added back would build the same runs under the same names. No index sync
+/// runs any more to reconsider them, so the orphan sweep retires each once a
+/// data file it covers is gone, and the retirement sweep deletes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_removed_indexs_run_files_are_reclaimed_once_their_data_files_are_gone() {
+    let (a, objects, _table, table_id) = indexed_instance().await;
+    a.insert(1, 100).await.expect("A writes");
+    let (_, stored) = wait_for_runs(&a, &objects, &table_id, "A persists a run", |r, f| {
+        !r.is_empty() && f.len() == r.len()
+    })
+    .await;
+
+    // The index is removed: the table opens with none.
+    let plain = Arc::new(a.builder(&a.data_url).open(TABLE).await.expect("reopen"));
+    let _ = a.ctx.deregister_table(TABLE);
+    a.ctx
+        .register_table(
+            TABLE,
+            Arc::clone(&plain) as Arc<dyn datafusion::datasource::TableProvider>,
+        )
+        .expect("register");
+    let (registered, kept) = wait_for_runs(
+        &a,
+        &objects,
+        &table_id,
+        "the runs are unregistered",
+        |r, _| r.is_empty(),
+    )
+    .await;
+    assert_eq!(
+        (registered, kept.clone()),
+        (Vec::<String>::new(), stored.clone()),
+        "unregistered, and their files kept while their data files are live"
+    );
+    let swept = plain.sweep_orphan_files_now().await.expect("sweep");
+    assert_eq!(
+        swept.retired_index_runs,
+        Vec::<String>::new(),
+        "nothing retired while the data files are live"
+    );
+
+    // The data file is rewritten, and the old one deleted and forgotten.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !plain.force_full_compaction().await.expect("compaction") {
+        assert!(Instant::now() < deadline, "the compaction never ran");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    plain.drain_in_flight_maintenance().await.expect("drain");
+    plain.reclaim_retired_snapshots_now().await;
+    let swept = plain.sweep_orphan_files_now().await.expect("sweep");
+    assert_eq!(
+        swept.retired_index_runs.len(),
+        kept.len(),
+        "the orphan sweep retires the kept run files: {swept:?}"
+    );
+    plain.reclaim_retired_snapshots_now().await;
+    assert_eq!(
+        stored_run_files(&objects).await,
+        Vec::<String>::new(),
+        "and the retirement sweep deletes them"
+    );
+    assert_eq!(a.count_and_sum().await, expected(1..=100));
+}
+
+/// A run over a hundred thousand data files, whose file list alone is
+/// larger than four MiB, left unregistered after its data files are gone: the
+/// orphan sweep reads its whole file list, retires it, and the retirement
+/// sweep deletes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unregistered_run_with_a_long_file_list_is_reclaimed() {
+    let (a, objects, table, table_id) = indexed_instance().await;
+    a.insert(1, 100).await.expect("A writes");
+    let (registered, stored) =
+        wait_for_runs(&a, &objects, &table_id, "A persists a run", |r, f| {
+            !r.is_empty() && f.len() == r.len()
+        })
+        .await;
+    let names: Vec<String> = (0..100_000)
+        .map(|i| format!("01b0000000000000000000000000{i:06}_00000.vortex"))
+        .collect();
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    let (run_name, run_bytes) = run_file(&refs);
+    let list_bytes: usize = names.iter().map(|name| name.len() + 4).sum();
+    assert!(
+        list_bytes > 4 * 1024 * 1024,
+        "the file list alone is {list_bytes} bytes"
+    );
+    let run_path = stored[0].replace(registered[0].split_once('/').expect("key/run").1, &run_name);
+    objects
+        .put(&Path::from(run_path.as_str()), PutPayload::from(run_bytes))
+        .await
+        .expect("plant the run file");
+
+    let swept = table.sweep_orphan_files_now().await.expect("sweep");
+    let key = registered[0].split_once('/').expect("key/run").0;
+    assert_eq!(
+        swept.retired_index_runs,
+        vec![format!("_lookup_index/{key}/{run_name}")],
+        "the orphan sweep reads the whole file list and retires the run"
+    );
+    table.reclaim_retired_snapshots_now().await;
+    assert!(
+        !stored_run_files(&objects).await.contains(&run_path),
+        "the retirement sweep deletes it"
+    );
+}
+
+/// A run file the orphan sweep retires, with no data-file orphan beside it,
+/// still starts its retention and is deleted by the retirement sweep once the
+/// retention passes, as on an idle table no later write reconsiders.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_run_file_only_the_orphan_sweep_retires_is_deleted_after_the_retention() {
+    let (a, objects, table, table_id) = indexed_instance().await;
+    a.insert(1, 100).await.expect("A writes");
+    let (registered, stored) =
+        wait_for_runs(&a, &objects, &table_id, "A persists a run", |r, f| {
+            !r.is_empty() && f.len() == r.len()
+        })
+        .await;
+    let (run_name, run_bytes) = run_file(&["01b0000000000000000000000000000e_00000.vortex"]);
+    let run_path = stored[0].replace(registered[0].split_once('/').expect("key/run").1, &run_name);
+    objects
+        .put(&Path::from(run_path.as_str()), PutPayload::from(run_bytes))
+        .await
+        .expect("plant the run file");
+    let swept = table.sweep_orphan_files_now().await.expect("sweep");
+    assert_eq!(
+        (swept.retired.clone(), swept.retired_index_runs.len()),
+        (Vec::<String>::new(), 1),
+        "only the run file is retired: {swept:?}"
+    );
+    // The retention passes on the timers already running, and the retirement
+    // sweep runs; nothing observes the retired set afresh first.
+    table.elapse_data_file_retention();
+    table.sweep_retired_snapshot_dirs_now().await;
+    assert!(
+        !stored_run_files(&objects).await.contains(&run_path),
+        "the retirement sweep deletes the run file"
+    );
+}
+
+/// A file the orphan sweep could not read as a run, later rewritten under the
+/// same name with a valid run over data files that are gone, is read again
+/// and retired: what the sweep remembers of a file holds only while the file
+/// is unchanged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rewritten_run_file_is_read_again() {
+    let (a, objects, table, table_id) = indexed_instance().await;
+    a.insert(1, 100).await.expect("A writes");
+    let (registered, stored) =
+        wait_for_runs(&a, &objects, &table_id, "A persists a run", |r, f| {
+            !r.is_empty() && f.len() == r.len()
+        })
+        .await;
+    let (run_name, run_bytes) = run_file(&["01b0000000000000000000000000000f_00000.vortex"]);
+    let run_path = Path::from(
+        stored[0]
+            .replace(registered[0].split_once('/').expect("key/run").1, &run_name)
+            .as_str(),
+    );
+    objects
+        .put(&run_path, PutPayload::from_static(b"not a run file"))
+        .await
+        .expect("plant a damaged run file");
+    let swept = table.sweep_orphan_files_now().await.expect("sweep");
+    assert_eq!(
+        swept.retired_index_runs,
+        Vec::<String>::new(),
+        "a file that cannot be read as a run is left"
+    );
+    objects
+        .put(&run_path, PutPayload::from(run_bytes))
+        .await
+        .expect("rewrite it as a valid run");
+    let swept = table.sweep_orphan_files_now().await.expect("sweep");
+    assert_eq!(
+        swept.retired_index_runs.len(),
+        1,
+        "the rewritten file is read again and retired: {swept:?}"
+    );
+}
+
+/// One instance that loads several datasets, for the tests of write units.
+struct Node {
+    store: Arc<dyn ObjectStore>,
+    catalog: Arc<ObjectNativeCatalog>,
+    ctx: SessionContext,
+}
+
+impl Node {
+    async fn start(
+        objects: &Arc<dyn ObjectStore>,
+        identity: &'static str,
+        units: cayenne::metastore::object_native::WriteUnits,
+    ) -> Self {
+        let store = Arc::clone(objects);
+        let catalog = ObjectNativeCatalog::open_or_create_at_with_units(
+            Arc::clone(&store),
+            Path::from(crate::common::LOCATION_CATALOG),
+            LOCATION,
+            NativeCatalogConfig {
+                access: Access::Leased(LeaseSettings {
+                    duration: LEASE,
+                    identity: Some(identity),
+                }),
+                ..NativeCatalogConfig::default()
+            },
+            units,
+        )
+        .await
+        .expect("open the object-native catalog");
+        catalog.init().await.expect("init");
+        Self {
+            store,
+            catalog: Arc::new(catalog),
+            ctx: SessionContext::new(),
+        }
+    }
+
+    fn builder(&self, name: &str) -> CayenneTableProviderBuilder {
+        let url = crate::common::location_data_url(&self.catalog, name);
+        crate::common::table_builder_on_store(
+            Arc::clone(&self.catalog) as Arc<dyn MetadataCatalog>,
+            self.ctx.runtime_env(),
+            ObjectStoreConfig {
+                url: url::Url::parse(&url).expect("data url"),
+                store: Arc::clone(&self.store),
+            },
+        )
+    }
+
+    /// Open dataset `name`, creating it when the location has none.
+    async fn load(&self, name: &str) {
+        let table = if self.catalog.get_table(name).await.is_ok() {
+            self.builder(name).open(name).await.expect("open")
+        } else {
+            let url = crate::common::location_data_url(&self.catalog, name);
+            self.builder(name)
+                .create(CreateTableOptions {
+                    table_name: name.to_string(),
+                    schema: schema(),
+                    primary_key: Vec::new(),
+                    on_conflict: None,
+                    base_path: url,
+                    partition_column: None,
+                    vortex_config: VortexConfig {
+                        inline_max_rows: 0,
+                        inline_max_bytes: 0,
+                        ..VortexConfig::default()
+                    },
+                })
+                .await
+                .expect("create")
+        };
+        let _ = self.ctx.deregister_table(name);
+        self.ctx
+            .register_table(name, Arc::new(table))
+            .expect("register");
+    }
+
+    /// Load dataset `name` as the accelerator does, defined as `definition`:
+    /// create it, or open the copy the location has when it matches.
+    async fn load_defined(
+        &self,
+        name: &str,
+        definition: cayenne::DatasetDefinition,
+    ) -> Result<(), String> {
+        let url = crate::common::location_data_url(&self.catalog, name);
+        let table = self
+            .builder(name)
+            .create(CreateTableOptions {
+                table_name: name.to_string(),
+                schema: schema(),
+                primary_key: Vec::new(),
+                on_conflict: None,
+                base_path: url,
+                partition_column: None,
+                vortex_config: VortexConfig {
+                    inline_max_rows: 0,
+                    inline_max_bytes: 0,
+                    definition: Some(Arc::new(definition)),
+                    ..VortexConfig::default()
+                },
+            })
+            .await
+            .map_err(|error| error.to_string())?;
+        let _ = self.ctx.deregister_table(name);
+        self.ctx
+            .register_table(name, Arc::new(table))
+            .map_err(|error| error.to_string())?;
+        Ok(())
+    }
+
+    fn writes(&self, name: &str) -> bool {
+        self.catalog
+            .writer_watch(name)
+            .is_some_and(|watch| *watch.borrow())
+    }
+
+    async fn insert(&self, name: &str, first: i64, last: i64) -> datafusion::error::Result<()> {
+        self.ctx
+            .sql(&format!(
+                "INSERT INTO {name} SELECT value AS id, value * 10 AS v FROM generate_series({first}, {last})"
+            ))
+            .await?
+            .collect()
+            .await
+            .map(|_| ())
+    }
+
+    async fn count(&self, name: &str) -> i64 {
+        let batches = self
+            .ctx
+            .sql(&format!("SELECT count(*) FROM {name}"))
+            .await
+            .expect("plan")
+            .collect()
+            .await
+            .expect("execute");
+        batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("Int64")
+            .value(0)
+    }
+}
+
+/// Wait up to `limit` for `condition`, then report `what` and the last state.
+async fn wait_for(limit: Duration, what: &str, mut condition: impl FnMut() -> bool) {
+    let deadline = Instant::now() + limit;
+    while !condition() {
+        assert!(Instant::now() < deadline, "{what} within {limit:?}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// The generation in the lease object at `path`, and in the head of the log
+/// at `log`, both read straight from storage.
+async fn lease_and_head_generation(
+    store: &Arc<dyn ObjectStore>,
+    lease: &Path,
+    log: &Path,
+) -> (u64, u64) {
+    let bytes = store
+        .get(lease)
+        .await
+        .expect("lease stored")
+        .bytes()
+        .await
+        .expect("read lease");
+    let record = object_store_occ::lease::LeaseRecord::parse(&bytes).expect("a lease record");
+    let head = object_store_occ::headlog::head_generation(store.as_ref(), log)
+        .await
+        .expect("read head")
+        .expect("a head");
+    (record.generation, head)
+}
+
+/// Two datasets that share a change source's consumer are one write unit:
+/// one instance writes both, and when it stops, another takes both over, at
+/// the generation its lease grants, never one of them alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn datasets_on_one_consumer_are_written_by_one_instance() {
+    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let units = || {
+        cayenne::metastore::object_native::WriteUnits::default()
+            .with_consumer("postgres slot shared", &["orders", "audit"])
+    };
+    let a = Node::start(&objects, "a", units()).await;
+    a.load("orders").await;
+    a.load("audit").await;
+    let b = Node::start(&objects, "b", units()).await;
+    b.load("orders").await;
+    b.load("audit").await;
+    wait_for(LEASE, "A writes both datasets", || {
+        a.writes("orders") && a.writes("audit")
+    })
+    .await;
+    assert!(
+        !b.writes("orders") && !b.writes("audit"),
+        "B writes neither"
+    );
+    // `orders` opened before its unit was complete, so it reopens before
+    // writing, as the runtime reloads a dataset when writing starts.
+    a.load("orders").await;
+    a.load("audit").await;
+    a.insert("orders", 1, 10).await.expect("A writes orders");
+    a.insert("audit", 1, 20).await.expect("A writes audit");
+
+    // One lease for the pair, beside the registry.
+    let leases: Vec<Path> = objects
+        .list(Some(&Path::from("state/cayenne/v1/leases")))
+        .try_collect::<Vec<_>>()
+        .await
+        .expect("list leases")
+        .into_iter()
+        .map(|meta| meta.location)
+        .filter(|path| path.extension() == Some("json"))
+        .collect();
+    assert_eq!(leases.len(), 1, "{leases:?}");
+    let lease = leases[0].clone();
+    for dataset in ["orders", "audit"] {
+        let log = a.catalog.dataset_log(dataset).expect("a log");
+        assert_eq!(
+            lease_and_head_generation(&objects, &lease, &log).await,
+            (1, 1),
+            "{dataset}: the head is taken over at the lease's generation"
+        );
+    }
+
+    // A stops; B takes over both, together, at the next generation.
+    drop(a);
+    wait_for(LEASE * 4, "B writes both datasets", || {
+        b.writes("orders") && b.writes("audit")
+    })
+    .await;
+    for dataset in ["orders", "audit"] {
+        let log = b.catalog.dataset_log(dataset).expect("a log");
+        let (lease_generation, head) = lease_and_head_generation(&objects, &lease, &log).await;
+        assert_eq!(lease_generation, head, "{dataset}");
+        assert!(head >= 2, "{dataset}: the takeover fences A");
+    }
+    b.load("orders").await;
+    b.load("audit").await;
+    assert_eq!((b.count("orders").await, b.count("audit").await), (10, 20));
+    b.insert("orders", 11, 15).await.expect("B writes orders");
+    b.insert("audit", 21, 25).await.expect("B writes audit");
+}
+
+/// An instance refused the copy of one dataset on a shared consumer writes
+/// none of that consumer's datasets, since a consumer is never started for
+/// some of them only, and hands back the consumer's lease and every dataset's
+/// own lease at once, so an instance whose Spicepod matches takes the whole
+/// unit over without waiting for a lease to lapse.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_copy_refused_one_dataset_of_a_consumer_hands_back_the_whole_unit() {
+    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let units = || {
+        cayenne::metastore::object_native::WriteUnits::default()
+            .with_consumer("postgres slot shared", &["orders", "audit"])
+    };
+    let a = Node::start(&objects, "a", units()).await;
+    let b = Node::start(&objects, "b", units()).await;
+    for node in [&a, &b] {
+        for dataset in ["orders", "audit"] {
+            node.load_defined(dataset, defined_at("shop", "db-a"))
+                .await
+                .expect("the copy matches");
+        }
+    }
+    wait_for(LEASE * 2, "A writes both datasets", || {
+        a.writes("orders") && a.writes("audit")
+    })
+    .await;
+    assert!(
+        !b.writes("orders") && !b.writes("audit"),
+        "B writes neither"
+    );
+
+    let error = a
+        .load_defined("audit", defined_at("store", "db-b"))
+        .await
+        .expect_err("another definition is refused");
+    assert!(
+        error.contains("was built from a different definition"),
+        "{error}"
+    );
+    assert!(
+        !a.writes("orders") && !a.writes("audit"),
+        "A stops writing every dataset of the unit"
+    );
+
+    // The consumer's lease and both datasets' own leases are released.
+    let mut released = 0;
+    let leases: Vec<Path> = objects
+        .list(None)
+        .try_collect::<Vec<_>>()
+        .await
+        .expect("list objects")
+        .into_iter()
+        .map(|meta| meta.location)
+        .filter(|path| {
+            path.extension() == Some("json")
+                && (dataset_lease(path) || path.as_ref().starts_with("state/cayenne/v1/leases/"))
+        })
+        .collect();
+    for path in &leases {
+        let bytes = objects
+            .get(path)
+            .await
+            .expect("lease stored")
+            .bytes()
+            .await
+            .expect("read lease");
+        let Some(record) = object_store_occ::lease::LeaseRecord::parse(&bytes) else {
+            continue;
+        };
+        if record.holder_identity != "a" {
+            continue;
+        }
+        assert_eq!(record.lease_duration_ms, 0, "{path} is handed back");
+        released += 1;
+    }
+    assert_eq!(
+        released, 3,
+        "the consumer's lease and two datasets' own: {leases:?}"
+    );
+
+    wait_for(LEASE * 4, "B takes both datasets over", || {
+        b.writes("orders") && b.writes("audit")
+    })
+    .await;
+    let deadline = Instant::now() + LEASE * 2;
+    while Instant::now() < deadline {
+        assert!(
+            !a.writes("orders") && !a.writes("audit"),
+            "A writes a dataset of a unit it declined"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// An explicit drop (`mode: file_create`) replaces the copy of the dataset it
+/// names whatever it was built from, as for a dataset leased on its own, even
+/// while another dataset on the same consumer is refused its copy here: the
+/// drop and the rebuild after it take that dataset's own lease, so no other
+/// instance writes it meanwhile. The consumer still ingests nowhere on this
+/// instance, since the refused dataset keeps the unit from being written whole.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_drop_replaces_a_dataset_while_its_consumer_is_declined() {
+    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let units = || {
+        cayenne::metastore::object_native::WriteUnits::default()
+            .with_consumer("postgres slot shared", &["orders", "audit"])
+    };
+    let a = Node::start(&objects, "a", units()).await;
+    for dataset in ["orders", "audit"] {
+        a.load_defined(dataset, defined_at("shop", "db-a"))
+            .await
+            .expect("A creates the copy");
+    }
+    wait_for(LEASE * 2, "A writes both datasets", || {
+        a.writes("orders") && a.writes("audit")
+    })
+    .await;
+    a.load_defined("audit", defined_at("store", "db-b"))
+        .await
+        .expect_err("another definition is refused");
+
+    let dropped = a
+        .catalog
+        .drop_table("orders")
+        .await
+        .expect("the drop of orders is not refused");
+    assert!(dropped, "orders is dropped");
+    a.load_defined("orders", defined_at("store", "db-b"))
+        .await
+        .expect("orders is rebuilt from its new definition");
+    assert!(
+        !a.writes("orders") && !a.writes("audit"),
+        "the consumer stays unwritten here while audit is refused"
+    );
+
+    // The dataset's own lease is handed back after the drop and the rebuild.
+    for path in objects
+        .list(None)
+        .try_collect::<Vec<_>>()
+        .await
+        .expect("list objects")
+        .into_iter()
+        .map(|meta| meta.location)
+        .filter(dataset_lease)
+    {
+        let bytes = objects
+            .get(&path)
+            .await
+            .expect("lease stored")
+            .bytes()
+            .await
+            .expect("read lease");
+        let record = object_store_occ::lease::LeaseRecord::parse(&bytes).expect("a lease record");
+        assert_eq!(record.lease_duration_ms, 0, "{path} is handed back");
+    }
+}
+
+/// A drop of a dataset another instance writes is still refused while its
+/// consumer is declined here: that instance holds the dataset's own lease.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_drop_is_refused_while_another_instance_writes_the_declined_consumer() {
+    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let units = || {
+        cayenne::metastore::object_native::WriteUnits::default()
+            .with_consumer("postgres slot shared", &["orders", "audit"])
+    };
+    let b = Node::start(&objects, "b", units()).await;
+    for dataset in ["orders", "audit"] {
+        b.load_defined(dataset, defined_at("shop", "db-a"))
+            .await
+            .expect("B creates the copy");
+    }
+    wait_for(LEASE * 2, "B writes both datasets", || {
+        b.writes("orders") && b.writes("audit")
+    })
+    .await;
+    let a = Node::start(&objects, "a", units()).await;
+    a.load_defined("orders", defined_at("shop", "db-a"))
+        .await
+        .expect("orders matches");
+    a.load_defined("audit", defined_at("store", "db-b"))
+        .await
+        .expect_err("another definition is refused");
+    let error = a
+        .catalog
+        .drop_table("orders")
+        .await
+        .expect_err("B writes orders");
+    assert!(
+        error
+            .to_string()
+            .contains("is written by another Spice instance"),
+        "{error}"
+    );
+    assert!(b.writes("orders") && b.writes("audit"), "B writes on");
+    b.load("orders").await;
+    b.insert("orders", 1, 10).await.expect("B writes orders");
+    assert_eq!(b.count("orders").await, 10);
+}
+
+/// An instance that writes fewer datasets than its share asks the instance
+/// writing the most for one, through the location; that instance hands it
+/// over at a commit boundary, and the two settle at one each, with every row
+/// either committed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_joining_instance_is_handed_its_share() {
+    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let none = cayenne::metastore::object_native::WriteUnits::default;
+    let a = Node::start(&objects, "a", none()).await;
+    a.load("orders").await;
+    a.load("audit").await;
+    a.insert("orders", 1, 10).await.expect("A writes orders");
+    a.insert("audit", 1, 20).await.expect("A writes audit");
+    assert!(a.writes("orders") && a.writes("audit"));
+
+    let b = Node::start(&objects, "b", none()).await;
+    b.load("orders").await;
+    b.load("audit").await;
+    // B asks once a lease duration; A answers at its next renewal.
+    wait_for(LEASE * 8, "each instance writes one dataset", || {
+        let a_writes = usize::from(a.writes("orders")) + usize::from(a.writes("audit"));
+        let b_writes = usize::from(b.writes("orders")) + usize::from(b.writes("audit"));
+        a_writes == 1 && b_writes == 1
+    })
+    .await;
+    // Stays there: neither asks again.
+    tokio::time::sleep(LEASE * 3).await;
+    let moved = if b.writes("orders") {
+        "orders"
+    } else {
+        "audit"
+    };
+    assert!(b.writes(moved) && !a.writes(moved), "{moved} stayed with B");
+    // B serves every row A committed, and writes on.
+    b.load(moved).await;
+    let before = b.count(moved).await;
+    assert_eq!(before, if moved == "orders" { 10 } else { 20 });
+    b.insert(moved, 1_000, 1_004)
+        .await
+        .expect("B writes what it was handed");
+    assert_eq!(b.count(moved).await, before + 5);
+}
+
+/// A run file of another format version: `run_file`'s bytes with the version
+/// in its header replaced, as a release that changed the run layout writes.
+fn run_file_of_version(files: &[&str], version: u32) -> (String, Vec<u8>) {
+    let (name, mut bytes) = run_file(files);
+    bytes[4..8].copy_from_slice(&version.to_le_bytes());
+    (name, bytes)
+}
+
+/// Run files no run is registered for, over a data file that is gone, that
+/// this release cannot load: one of an older and one of a newer format
+/// version, each in the key directory of its format as a release with that
+/// layout writes it, and one whose first bytes are not a run's. A run file of
+/// an earlier version names its covered files the way this one does, so the
+/// orphan sweep reads it and retires it; the retirement sweep deletes it. What
+/// a later version's file lists is that release's to judge, and the damaged
+/// file names no data file, so the run its name stands for could still be
+/// built again: both are left.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn run_files_of_an_earlier_format_version_are_reclaimed_once_their_data_files_are_gone() {
+    let (a, objects, table, table_id) = indexed_instance().await;
+    a.insert(1, 100).await.expect("A writes");
+    let (registered, stored) =
+        wait_for_runs(&a, &objects, &table_id, "A persists a run", |r, f| {
+            !r.is_empty() && f.len() == r.len()
+        })
+        .await;
+    let (key, registered_name) = registered[0].split_once('/').expect("key/run");
+    // The key directory's name is a digest that includes the run format, so a
+    // run file of another version sits in a directory of its own.
+    let (older_key, newer_key) = (
+        "0000000000000000000000000000000a",
+        "0000000000000000000000000000000b",
+    );
+    let plant_in = |dir: &str, name: &str| {
+        Path::from(
+            stored[0]
+                .replace(key, dir)
+                .replace(registered_name, name)
+                .as_str(),
+        )
+    };
+    let version = key_index::persist::VERSION;
+    let (older, older_bytes) = run_file_of_version(
+        &["01b0000000000000000000000000001a_00000.vortex"],
+        version - 1,
+    );
+    let (newer, newer_bytes) = run_file_of_version(
+        &["01b0000000000000000000000000001b_00000.vortex"],
+        version + 1,
+    );
+    let (damaged, _) = run_file(&["01b0000000000000000000000000001c_00000.vortex"]);
+    let (older_path, newer_path, damaged_path) = (
+        plant_in(older_key, &older),
+        plant_in(newer_key, &newer),
+        plant_in(key, &damaged),
+    );
+    for (path, bytes) in [
+        (&older_path, older_bytes),
+        (&newer_path, newer_bytes),
+        (&damaged_path, b"not a run file".to_vec()),
+    ] {
+        objects
+            .put(path, PutPayload::from(bytes))
+            .await
+            .expect("plant a run file");
+    }
+
+    let swept = table.sweep_orphan_files_now().await.expect("sweep");
+    assert_eq!(
+        swept.retired_index_runs,
+        vec![format!("_lookup_index/{older_key}/{older}")],
+        "the sweep retires the earlier version's run file, and leaves the later one's and the damaged one"
+    );
+    table.reclaim_retired_snapshots_now().await;
+    let files = stored_run_files(&objects).await;
+    assert_eq!(
+        (
+            files.contains(&older_path.to_string()),
+            files.contains(&newer_path.to_string()),
+            files.contains(&damaged_path.to_string()),
+            files.contains(&stored[0]),
+        ),
+        (false, true, true, true),
+        "the retirement sweep deletes the earlier version's, and keeps the rest: {files:?}"
+    );
+}
+
+/// A registered run whose file is of an earlier format version, in the key
+/// directory of its format, as an earlier release registered it, cannot be
+/// loaded. When the table opens, the run is unregistered, and its file,
+/// whose data file is gone, retired; the retirement sweep deletes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_registered_run_of_an_earlier_format_version_is_retired_when_the_table_opens() {
+    let (a, objects, _table, table_id) = indexed_instance().await;
+    a.insert(1, 100).await.expect("A writes");
+    let (registered, stored) =
+        wait_for_runs(&a, &objects, &table_id, "A persists a run", |r, f| {
+            !r.is_empty() && f.len() == r.len()
+        })
+        .await;
+    let (current_key, registered_name) = registered[0].split_once('/').expect("key/run");
+    let key = "0000000000000000000000000000000d";
+    let (name, bytes) = run_file_of_version(
+        &["01b0000000000000000000000000001d_00000.vortex"],
+        key_index::persist::VERSION - 1,
+    );
+    let path = Path::from(
+        stored[0]
+            .replace(current_key, key)
+            .replace(registered_name, &name)
+            .as_str(),
+    );
+    let size = bytes.len() as u64;
+    objects
+        .put(&path, PutPayload::from(bytes))
+        .await
+        .expect("plant the run file");
+    a.catalog
+        .register_index_run(&cayenne::metadata::IndexRunRecord {
+            table_id: table_id.clone(),
+            index_key: key.to_string(),
+            run_name: name.clone(),
+            row_count: 1,
+            size_bytes: size,
+        })
+        .await
+        .expect("register it");
+
+    let reopened = Arc::new(
+        a.builder(&a.data_url)
+            .with_secondary_indexes(vec![vec!["v".to_string()]])
+            .open(TABLE)
+            .await
+            .expect("reopen"),
+    );
+    let retired = a
+        .catalog
+        .retired_files(&table_id)
+        .await
+        .expect("retired files")
+        .expect("settled");
+    assert_eq!(
+        (
+            retired.contains(&format!("_lookup_index/{key}/{name}")),
+            registered_runs(&a, &table_id)
+                .await
+                .contains(&format!("{key}/{name}"))
+        ),
+        (true, false),
+        "the run is unregistered and its file retired: {retired:?}"
+    );
+    reopened.reclaim_retired_snapshots_now().await;
+    assert!(
+        !stored_run_files(&objects).await.contains(&path.to_string()),
+        "the retirement sweep deletes it"
+    );
+}
+
+/// Kept run files are retired together: one judgment of which data files are
+/// gone, and one commit for every run file it allows, however many are kept.
+/// A run over a gone data file is retired (and unregistered, when it is
+/// registered); a run whose data files are all live is left as it was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn kept_run_files_are_retired_together_in_one_commit() {
+    let (a, objects, _table, table_id) = indexed_instance().await;
+    a.insert(1, 100).await.expect("A writes");
+    // The write's own index sync is done, so no other commit lands below.
+    wait_for_runs(&a, &objects, &table_id, "A persists a run", |r, f| {
+        !r.is_empty() && f.len() == r.len()
+    })
+    .await;
+    let live = a
+        .catalog
+        .get_all_snapshot_files(&table_id)
+        .await
+        .expect("files")
+        .into_iter()
+        .map(|file| {
+            file.file_path
+                .rsplit('/')
+                .next()
+                .expect("a name")
+                .to_string()
+        })
+        .next()
+        .expect("a live data file");
+    let native = a
+        .catalog
+        .as_any()
+        .downcast_ref::<ObjectNativeCatalog>()
+        .expect("the object-native catalog");
+    let key = "50c8036caa9bfa1774ae2bf50241a307";
+    let gone = |n: u8| format!("01b000000000000000000000000000{n:02x}_00000.vortex");
+    // Registered before the file went, as a registration that raced it left it.
+    a.catalog
+        .register_index_run(&cayenne::metadata::IndexRunRecord {
+            table_id: table_id.clone(),
+            index_key: key.to_string(),
+            run_name: "0000000000000002.run".to_string(),
+            row_count: 2,
+            size_bytes: 1,
+        })
+        .await
+        .expect("register");
+    let runs = [
+        ("0000000000000001.run", vec![gone(1)]),
+        ("0000000000000002.run", vec![live.clone(), gone(2)]),
+        ("0000000000000003.run", vec![live.clone()]),
+        ("0000000000000004.run", vec![gone(4)]),
+    ];
+    let run_keys: Vec<String> = runs
+        .iter()
+        .map(|(name, _)| format!("_lookup_index/{key}/{name}"))
+        .collect();
+    let none = std::collections::HashSet::new();
+    // The requests that change the dataset's log, not its lease's renewals.
+    let commits = || {
+        a.writes()
+            .into_iter()
+            .filter(|write| !write.contains("/leases/"))
+            .count()
+    };
+
+    // A single retirement first, to count the requests one commit sends.
+    let before_single = commits();
+    assert!(
+        native
+            .retire_index_run(&table_id, key, runs[3].0, &runs[3].1, &run_keys[3], &none)
+            .await
+            .expect("retire one")
+    );
+    let one_commit = commits() - before_single;
+
+    let files: Vec<cayenne::metastore::object_native::IndexRunFile<'_>> = runs[..3]
+        .iter()
+        .zip(&run_keys)
+        .map(
+            |((name, files), run_key)| cayenne::metastore::object_native::IndexRunFile {
+                index_key: key,
+                run_name: name,
+                files,
+                run_key,
+            },
+        )
+        .collect();
+    let before = commits();
+    let retired = native
+        .retire_index_runs(&table_id, &files, &none)
+        .await
+        .expect("retire");
+    let sent = commits() - before;
+    let retired_files = a
+        .catalog
+        .retired_files(&table_id)
+        .await
+        .expect("retired files")
+        .expect("settled");
+    assert_eq!(
+        (
+            retired,
+            run_keys
+                .iter()
+                .map(|key| retired_files.contains(key))
+                .collect::<Vec<_>>(),
+            registered_runs(&a, &table_id)
+                .await
+                .contains(&format!("{key}/0000000000000002.run")),
+            sent,
+        ),
+        (
+            vec![true, true, false],
+            vec![true, true, false, true],
+            false,
+            one_commit,
+        ),
+        "the two runs over a gone file are retired, the registered one unregistered, in one commit"
+    );
 }

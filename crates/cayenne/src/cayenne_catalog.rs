@@ -17,7 +17,8 @@ limitations under the License.
 //! Metadata catalog implementation for Cayenne.
 
 use super::catalog::{
-    CatalogError, CatalogResult, MemTierDurableCommit, MetadataCatalog, SnapshotSequenceCommit,
+    CatalogError, CatalogResult, ColdTombstoneKeep, MemTierDurableCommit, MetadataCatalog,
+    SnapshotSequenceCommit,
 };
 use super::metadata::{
     ColdTierFile, CompressionStrategy, CreateTableOptions, DeleteFile, DeletionType,
@@ -1213,8 +1214,8 @@ impl CayenneCatalog {
     /// forward — so the prior manifest rows are cleared first and re-registered
     /// from `cold_files`, which keeps a repeated promotion from double-counting.
     ///
-    /// `retain_tombstones_above` narrows the overwrite clear's deletion-state
-    /// half: see [`MetadataCatalog::commit_overwrite_to_cold`].
+    /// `keep` narrows the overwrite clear's deletion-state half: see
+    /// [`MetadataCatalog::commit_overwrite_to_cold`].
     ///
     /// # Errors
     ///
@@ -1226,8 +1227,19 @@ impl CayenneCatalog {
         table_id: &str,
         new_snapshot_id: &str,
         cold_files: &[ColdTierFile],
-        retain_tombstones_above: Option<i64>,
+        keep: ColdTombstoneKeep<'_>,
     ) -> CatalogResult<()> {
+        let (clear, rewritten_delete_files) = match keep {
+            ColdTombstoneKeep::Nothing => (TombstoneClear::All, &[][..]),
+            ColdTombstoneKeep::Above(cutoff) => (TombstoneClear::AtOrBelow(cutoff), &[][..]),
+            ColdTombstoneKeep::Rewritten {
+                delete_files,
+                insert_records_above,
+            } => (
+                TombstoneClear::DeleteFilesAndInsertRecordsAtOrBelow(insert_records_above),
+                delete_files,
+            ),
+        };
         // The proven overwrite clear FIRST (it also clears the cold manifest —
         // replace-all), then register this graduation's cold files, so cold
         // graduation is exactly an overwrite whose new content lives on the
@@ -1239,8 +1251,8 @@ impl CayenneCatalog {
             table_id,
             new_snapshot_id,
             None,
-            &[],
-            retain_tombstones_above,
+            rewritten_delete_files,
+            clear,
         )
         .await?;
         // One statement per file rather than `execute_many`: each row carries
@@ -1291,15 +1303,14 @@ impl CayenneCatalog {
             new_snapshot_id,
             inlined,
             delete_files,
-            None,
+            TombstoneClear::All,
         )
         .await
     }
 
     /// [`Self::commit_overwrite_in_txn`], with the deletion-state clear narrowed
-    /// by `retain_tombstones_above` (see
-    /// [`MetadataCatalog::commit_overwrite_to_cold`]). `None` is the overwrite's
-    /// wholesale clear.
+    /// by `clear` (see [`MetadataCatalog::commit_overwrite_to_cold`]).
+    /// [`TombstoneClear::All`] is the overwrite's wholesale clear.
     async fn commit_overwrite_clearing_in_txn(
         &self,
         txn: &mut dyn MetastoreTransaction,
@@ -1307,7 +1318,7 @@ impl CayenneCatalog {
         new_snapshot_id: &str,
         inlined: Option<&InlinedData>,
         delete_files: &[crate::metadata::DeleteFile],
-        retain_tombstones_above: Option<i64>,
+        clear: TombstoneClear,
     ) -> CatalogResult<()> {
         for (name, value) in [("table_id", table_id), ("new_snapshot_id", new_snapshot_id)] {
             if uuid::Uuid::parse_str(value).is_err() {
@@ -1335,14 +1346,21 @@ impl CayenneCatalog {
         // and insert record above the cutoff survives. Position-based delete
         // files name warm files this clear retires, so they go regardless.
         // `cutoff` is an i64, interpolated as a bare integer literal.
-        let tombstone_clear = match retain_tombstones_above {
-            None => format!(
+        let tombstone_clear = match clear {
+            TombstoneClear::All => format!(
                 "DELETE FROM cayenne_delete_file WHERE table_id = {table_id_literal}; \
                  DELETE FROM cayenne_insert_record WHERE table_id = {insert_record_table_id_literal}; "
             ),
-            Some(cutoff) => format!(
+            TombstoneClear::AtOrBelow(cutoff) => format!(
                 "DELETE FROM cayenne_delete_file WHERE table_id = {table_id_literal} \
                    AND (source_data_file_path IS NOT NULL OR sequence_number <= {cutoff}); \
+                 DELETE FROM cayenne_insert_record WHERE table_id = {insert_record_table_id_literal} \
+                   AND sequence_number <= {cutoff}; "
+            ),
+            // The kept tombstones arrive rewritten in `delete_files`, inserted
+            // below, so every existing delete file goes.
+            TombstoneClear::DeleteFilesAndInsertRecordsAtOrBelow(cutoff) => format!(
+                "DELETE FROM cayenne_delete_file WHERE table_id = {table_id_literal}; \
                  DELETE FROM cayenne_insert_record WHERE table_id = {insert_record_table_id_literal} \
                    AND sequence_number <= {cutoff}; "
             ),
@@ -1386,8 +1404,9 @@ impl CayenneCatalog {
                 })?;
         }
 
-        // The position deletes that hide the copies later copies superseded, after
-        // the batch above cleared the previous snapshot's.
+        // The position deletes that hide the copies later copies superseded, or
+        // a promotion's rewritten key deletes, after the batch above cleared the
+        // previous snapshot's.
         for chunk in delete_files.chunks(32_000 / 10) {
             let (sql, params) = Self::build_insert_delete_files_chunk_sql(chunk);
             txn.execute(ExecuteParams { sql: &sql, params }).await?;
@@ -1780,15 +1799,16 @@ impl CayenneCatalog {
             SchemaEvolution::Widening(plan)
                 if options.vortex_config.schema_evolution.allows(&plan) =>
             {
-                // A scale change and leftover stats blobs cannot be committed
-                // separately: the blobs store unscaled integers decoded with
-                // the *current* schema's scale (123.45 at scale 2 becomes
-                // 1.2345 at scale 4). One transaction publishes the schema
-                // and drops table, snapshot-file, and cold-tier stats.
+                // A scale or unit change and leftover stats blobs cannot be
+                // committed separately: the blobs store raw integers decoded
+                // with the *current* schema's scale or unit (123.45 at scale 2
+                // becomes 1.2345 at scale 4; a seconds bound read as
+                // milliseconds). One transaction publishes the schema and
+                // drops table, snapshot-file, and cold-tier stats.
                 self.persist_table_schema(
                     &stored_metadata.table_id,
                     &plan.evolved_schema,
-                    plan.changes_decimal_scale(),
+                    plan.reinterprets_stored_bounds(),
                 )
                 .await?;
                 tracing::info!(
@@ -2621,9 +2641,16 @@ impl MetadataCatalog for CayenneCatalog {
         crate::catalog::DataWriteGate::open()
     }
 
-    async fn follow_commits(&self, _table_id: &str) -> CatalogResult<u64> {
+    async fn follow_commits(
+        &self,
+        _table_id: &str,
+        _served_revision: u64,
+    ) -> CatalogResult<crate::catalog::FollowedCommits> {
         // One process writes a SQLite metastore; its state is always current.
-        Ok(0)
+        Ok(crate::catalog::FollowedCommits {
+            revision: 0,
+            oldest_unserved_ms: None,
+        })
     }
 
     async fn init(&self) -> CatalogResult<()> {
@@ -3371,16 +3398,7 @@ impl MetadataCatalog for CayenneCatalog {
                     if let Some(stats) = &commit.table_statistics {
                         tx.execute(ExecuteParams {
                             sql: TABLE_STATISTICS_UPSERT_SQL,
-                            params: vec![
-                                MetastoreValue::Text(stats.table_id.clone()),
-                                MetastoreValue::Blob(stats.statistics_blob.clone()),
-                                MetastoreValue::Integer(stats.num_rows),
-                                stats
-                                    .ndv_sketches
-                                    .clone()
-                                    .map_or(MetastoreValue::Null, MetastoreValue::Blob),
-                                MetastoreValue::Integer(i64::from(stats.num_rows_exact)),
-                            ],
+                            params: table_statistics_params(stats),
                         })
                         .await?;
                     }
@@ -4200,6 +4218,7 @@ impl MetadataCatalog for CayenneCatalog {
         inlined: Option<&InlinedData>,
         delete_files: &[crate::metadata::DeleteFile],
         files: Option<&[SnapshotFile]>,
+        table_statistics: Option<&TableStatistics>,
     ) -> CatalogResult<()> {
         // Same retry-on-conflict shape as commit_compaction; the only
         // additional work happens inside the transaction via
@@ -4207,6 +4226,11 @@ impl MetadataCatalog for CayenneCatalog {
         // a conflicted attempt rolled back, so the next one re-runs the same
         // clear-then-insert against the unchanged pre-state and cannot duplicate
         // the row (`inlined_id` is fixed by the caller, not minted per attempt).
+        if table_statistics.is_some_and(|stats| stats.table_id != table_id) {
+            return Err(CatalogError::InvalidOperationNoSource {
+                message: format!("Overwrite statistics must belong to table '{table_id}'"),
+            });
+        }
         let max_attempts = DEFAULT_CONCURRENT_WRITE_MAX_ATTEMPTS;
         if max_attempts == 0 {
             return Err(CatalogError::InvalidOperationNoSource {
@@ -4233,7 +4257,16 @@ impl MetadataCatalog for CayenneCatalog {
                     inlined,
                     delete_files,
                 )
-                .await
+                .await?;
+                // After the clear, which deletes the replaced rows' record.
+                if let Some(stats) = table_statistics {
+                    tx.execute(ExecuteParams {
+                        sql: TABLE_STATISTICS_UPSERT_SQL,
+                        params: table_statistics_params(stats),
+                    })
+                    .await?;
+                }
+                Ok::<(), CatalogError>(())
             }
             .await;
             match applied {
@@ -4452,16 +4485,7 @@ impl MetadataCatalog for CayenneCatalog {
         self.metastore
             .execute_helper(ExecuteParams {
                 sql: TABLE_STATISTICS_UPSERT_SQL,
-                params: vec![
-                    MetastoreValue::Text(stats.table_id.clone()),
-                    MetastoreValue::Blob(stats.statistics_blob.clone()),
-                    MetastoreValue::Integer(stats.num_rows),
-                    stats
-                        .ndv_sketches
-                        .clone()
-                        .map_or(MetastoreValue::Null, MetastoreValue::Blob),
-                    MetastoreValue::Integer(i64::from(stats.num_rows_exact)),
-                ],
+                params: table_statistics_params(stats),
             })
             .await
     }
@@ -4685,6 +4709,7 @@ impl MetadataCatalog for CayenneCatalog {
                         min_sequence: row.get_i64(5)?,
                         max_sequence: row.get_i64(6)?,
                         digest: row.get_optional_string(7)?,
+                        recorded_statistics: None,
                     })
                 },
             )
@@ -4758,6 +4783,7 @@ impl MetadataCatalog for CayenneCatalog {
                         min_sequence: row.get_i64(5)?,
                         max_sequence: row.get_i64(6)?,
                         digest: row.get_optional_string(7)?,
+                        recorded_statistics: None,
                     })
                 },
             )
@@ -4860,7 +4886,7 @@ impl MetadataCatalog for CayenneCatalog {
         table_id: &str,
         new_snapshot_id: &str,
         cold_files: &[ColdTierFile],
-        retain_tombstones_above: Option<i64>,
+        keep: ColdTombstoneKeep<'_>,
     ) -> CatalogResult<()> {
         // Atomic warm→cold graduation with the same retry-on-conflict shape as
         // commit_compaction/commit_overwrite; the per-attempt work lives in
@@ -4888,7 +4914,7 @@ impl MetadataCatalog for CayenneCatalog {
                     table_id,
                     new_snapshot_id,
                     cold_files,
-                    retain_tombstones_above,
+                    keep,
                 )
                 .await
             {
@@ -6436,6 +6462,18 @@ fn blob_keyed_table_id_value(table_id: &str) -> MetastoreValue {
     )
 }
 
+/// Which deletion state an overwrite-shaped commit clears.
+#[derive(Debug, Clone, Copy)]
+enum TombstoneClear {
+    /// Every delete file and insert record.
+    All,
+    /// Every position-based delete file, and the key-based delete files and
+    /// insert records at or below the sequence.
+    AtOrBelow(i64),
+    /// Every delete file, and the insert records at or below the sequence.
+    DeleteFilesAndInsertRecordsAtOrBelow(i64),
+}
+
 /// SQL `BLOB` literal (`x'<hex>'`) of the `cayenne_insert_record` `table_id`
 /// key for the batch paths that interpolate it (`commit_compaction_in_txn`,
 /// `commit_overwrite_in_txn`) rather than binding a parameter. The bytes are
@@ -6492,6 +6530,20 @@ const SNAPSHOT_SEQUENCE_UPSERT_SQL: &str = "INSERT INTO cayenne_snapshot_sequenc
      ON CONFLICT(table_id, snapshot_id) DO UPDATE SET sequence_number = excluded.sequence_number";
 
 /// Upsert of a table's `cayenne_table_statistics` row.
+/// The parameters of [`TABLE_STATISTICS_UPSERT_SQL`] for `stats`.
+fn table_statistics_params(stats: &TableStatistics) -> Vec<MetastoreValue> {
+    vec![
+        MetastoreValue::Text(stats.table_id.clone()),
+        MetastoreValue::Blob(stats.statistics_blob.clone()),
+        MetastoreValue::Integer(stats.num_rows),
+        stats
+            .ndv_sketches
+            .clone()
+            .map_or(MetastoreValue::Null, MetastoreValue::Blob),
+        MetastoreValue::Integer(i64::from(stats.num_rows_exact)),
+    ]
+}
+
 const TABLE_STATISTICS_UPSERT_SQL: &str = "INSERT INTO cayenne_table_statistics \
      (table_id, statistics_blob, num_rows, ndv_sketches, num_rows_exact) \
      VALUES (?1, ?2, ?3, ?4, ?5) \
@@ -7526,6 +7578,7 @@ mod tests {
             min_sequence: 3,
             max_sequence: 4,
             digest: Some("xxh3-128:01".to_string()),
+            recorded_statistics: None,
         };
         let second = SnapshotFile {
             row_count: 10,
@@ -7620,6 +7673,7 @@ mod tests {
             min_sequence: 11,
             max_sequence: 11,
             digest: None,
+            recorded_statistics: None,
         };
         catalog
             .set_snapshot_sequence(
@@ -7671,6 +7725,7 @@ mod tests {
                 min_sequence: i,
                 max_sequence: i + 1,
                 digest: (i % 2 == 0).then(|| format!("xxh3-128:{i:032x}")),
+                recorded_statistics: None,
             })
             .collect();
 
@@ -7761,7 +7816,7 @@ mod tests {
                 &table_id,
                 &new_snapshot_id,
                 &[with_bloom.clone(), without_bloom.clone()],
-                None,
+                ColdTombstoneKeep::Nothing,
             )
             .await
             .expect("commit cold files");
@@ -7877,7 +7932,7 @@ mod tests {
                 &table_id,
                 &uuid::Uuid::now_v7().to_string(),
                 std::slice::from_ref(&cold),
-                Some(10),
+                ColdTombstoneKeep::Above(10),
             )
             .await
             .expect("commit keeping tombstones above 10");
@@ -7910,12 +7965,61 @@ mod tests {
             "the manifest is registered in the same commit"
         );
 
+        // Rewritten: the commit replaces every delete file with the rewritten
+        // ones, keeping their sequences, and cuts insert records at its own
+        // sequence.
+        let rewritten = DeleteFile {
+            delete_file_id: uuid::Uuid::now_v7().to_string(),
+            table_id: table_id.clone(),
+            source_data_file_path: None,
+            path: "/tmp/cold_retain_rewritten.arrow".to_string(),
+            path_is_relative: false,
+            format: "arrow_ipc".to_string(),
+            delete_count: 1,
+            file_size_bytes: 64,
+            deletion_type: DeletionType::KeyBased,
+            sequence_number: 11,
+            reinsert_sequence: Some(11),
+        };
         catalog
             .commit_overwrite_to_cold(
                 &table_id,
                 &uuid::Uuid::now_v7().to_string(),
                 std::slice::from_ref(&cold),
-                None,
+                ColdTombstoneKeep::Rewritten {
+                    delete_files: std::slice::from_ref(&rewritten),
+                    insert_records_above: 12,
+                },
+            )
+            .await
+            .expect("commit replacing the delete files with rewritten ones");
+        let kept: Vec<(String, i64, Option<i64>)> = catalog
+            .get_table_delete_files(&table_id)
+            .await
+            .expect("list delete files")
+            .into_iter()
+            .map(|f| (f.path, f.sequence_number, f.reinsert_sequence))
+            .collect();
+        assert_eq!(
+            kept,
+            vec![("/tmp/cold_retain_rewritten.arrow".to_string(), 11, Some(11))],
+            "only the rewritten delete file remains, with its sequence and reinsert sequence"
+        );
+        assert!(
+            catalog
+                .get_insert_records(&table_id)
+                .await
+                .expect("list insert records")
+                .is_empty(),
+            "the insert record at the rewritten commit's cutoff is cleared"
+        );
+
+        catalog
+            .commit_overwrite_to_cold(
+                &table_id,
+                &uuid::Uuid::now_v7().to_string(),
+                std::slice::from_ref(&cold),
+                ColdTombstoneKeep::Nothing,
             )
             .await
             .expect("commit clearing every tombstone");
@@ -7998,7 +8102,7 @@ mod tests {
                     cold("s3://b/b.vortex", 2),
                     cold("s3://b/c.vortex", 3),
                 ],
-                None,
+                ColdTombstoneKeep::Nothing,
             )
             .await
             .expect("seed the manifest");
@@ -8101,7 +8205,7 @@ mod tests {
                 &table_id,
                 &uuid::Uuid::now_v7().to_string(),
                 std::slice::from_ref(&cold),
-                None,
+                ColdTombstoneKeep::Nothing,
             )
             .await
             .expect("seed a cold file whose statistics blob is the scale-2 bound");
@@ -10870,6 +10974,7 @@ mod tests {
             min_sequence: 1,
             max_sequence: 1,
             digest: None,
+            recorded_statistics: None,
         };
         catalog
             .replace_snapshot_files(&table_id, &snapshot_id, std::slice::from_ref(&old))
@@ -10962,6 +11067,7 @@ mod tests {
             min_sequence: 1,
             max_sequence: 1,
             digest: None,
+            recorded_statistics: None,
         };
         for file in [
             row(&current_snapshot_id, "c0.vortex", 10, 100),
@@ -11172,6 +11278,7 @@ mod tests {
             min_sequence: seq,
             max_sequence: seq,
             digest: None,
+            recorded_statistics: None,
         };
 
         // The per-file stats cache (`cayenne_snapshot_file_statistics`) is the
@@ -11361,6 +11468,7 @@ mod tests {
             min_sequence: seq,
             max_sequence: seq,
             digest: None,
+            recorded_statistics: None,
         };
 
         let seed_stats = |snapshot_id: &str, path: &str| SnapshotFileStatistics {
@@ -11486,6 +11594,7 @@ mod tests {
             min_sequence: seq,
             max_sequence: seq,
             digest: None,
+            recorded_statistics: None,
         };
         let seed_stats = |snapshot_id: &str, path: &str| SnapshotFileStatistics {
             table_id: table_id.clone(),
@@ -13709,6 +13818,7 @@ mod tests {
                 min_sequence: 0,
                 max_sequence: 0,
                 digest: None,
+                recorded_statistics: None,
             });
         }
         catalog
@@ -13906,6 +14016,7 @@ mod tests {
                     min_sequence: 7,
                     max_sequence: 7,
                     digest: None,
+                    recorded_statistics: None,
                 }],
             )
             .await

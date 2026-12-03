@@ -15,7 +15,7 @@ limitations under the License.
 */
 
 //! Credential redaction for URLs, for component sources that hold one, and for
-//! messages that embed them.
+//! messages that embed them — including resolved secret values and S3 error bodies.
 //!
 //! A URL can carry a credential in three places: its userinfo
 //! (`https://user:password@host/...`), the values of secret-looking query keys
@@ -35,9 +35,10 @@ const SPECIAL_URL_SCHEMES: &[&str] = &["http", "https", "ws", "wss", "ftp"];
 /// file name (`file://alice@report.csv`).
 const NON_CREDENTIAL_USERINFO_SCHEMES: &[&str] = &["abfs", "abfss", "wasb", "wasbs", "file"];
 
-/// Query keys whose values are credentials, compared with case and
-/// punctuation removed (`api_key` and `apiKey` are both `apikey`).
-const SECRET_QUERY_KEYS: &[&str] = &["key", "sig", "auth", "pwd", "pass"];
+/// Query keys whose values are credentials, or a URL that can hold one (`proxy_url`
+/// with a login), compared with case and punctuation removed (`api_key` and
+/// `apiKey` are both `apikey`).
+const SECRET_QUERY_KEYS: &[&str] = &["key", "sig", "auth", "pwd", "pass", "proxyurl"];
 
 /// Endings of query keys whose values are credentials (`password`,
 /// `client_secret`, `access_token`, `X-Amz-Signature`, `x-goog-credential`),
@@ -61,6 +62,71 @@ const SECRET_QUERY_KEY_ENDINGS: &[&str] = &[
 ];
 
 const REDACTED: &str = "***";
+
+/// Secrets shorter than this are only replaced where they stand alone (not
+/// inside a longer alphanumeric word), so a short password does not mangle the
+/// message. Values of this length or more are replaced wherever they appear.
+pub const MIN_UNBOUNDED_SECRET_LEN: usize = 4;
+
+/// Parameter names (punctuation stripped, lowercased) that hold credentials.
+/// `auth` is not in this list: its values name a method (`key`, `iam_role`),
+/// not a secret.
+const CREDENTIAL_PARAM_NAMES: &[&str] = &[
+    "key",
+    "secret",
+    "password",
+    "passwd",
+    "pwd",
+    "pass",
+    "token",
+    "sessiontoken",
+    "accesskey",
+    "secretkey",
+    "accesstoken",
+    "clientsecret",
+    "accountkey",
+    "sharedkey",
+    "sasstring",
+    "bearertoken",
+    "privatekey",
+    "connectionstring",
+    "serviceaccountkey",
+    "apikey",
+    "authorization",
+];
+
+/// Endings of parameter names that hold credentials (`mysql_password`,
+/// `odbc_connection_string`), compared the same way. `sort_key` does not match.
+const CREDENTIAL_PARAM_ENDINGS: &[&str] = &[
+    "password",
+    "passwd",
+    "secret",
+    "token",
+    "apikey",
+    "accesskey",
+    "secretkey",
+    "privatekey",
+    "accountkey",
+    "sharedkey",
+    "sasstring",
+    "connectionstring",
+    "credential",
+    "credentials",
+    "authorization",
+    "bearertoken",
+];
+
+/// AWS S3 error-body elements that echo credentials or the request they signed.
+/// Tag match is case-insensitive. `SignatureDoesNotMatch` includes
+/// `SignatureProvided` and the access key id; both are stripped.
+const S3_ERROR_BODY_TAGS: &[&str] = &[
+    "AWSAccessKeyId",
+    "StringToSign",
+    "StringToSignBytes",
+    "CanonicalRequest",
+    "CanonicalRequestBytes",
+    "SignatureProvided",
+];
 
 fn is_scheme_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')
@@ -100,10 +166,11 @@ fn is_host_and_port(authority: &str) -> bool {
 /// `/` and `\\` after its `:`, or none (`https:host`), as URL parsers read it; any other
 /// scheme needs `//`.
 fn authority_start(s: &str) -> Option<usize> {
-    let colon = s.find(':')?;
+    // The scheme ends at the first character that cannot be in a scheme, so a long message
+    // is not searched for a `:` at every word.
+    let colon = s.find(|c: char| !is_scheme_char(c))?;
     let scheme = &s[..colon];
-    if !scheme.starts_with(|c: char| c.is_ascii_alphabetic()) || !scheme.chars().all(is_scheme_char)
-    {
+    if !s[colon..].starts_with(':') || !scheme.starts_with(|c: char| c.is_ascii_alphabetic()) {
         return None;
     }
     let after_colon = &s[colon + 1..];
@@ -116,29 +183,29 @@ fn authority_start(s: &str) -> Option<usize> {
     }
 }
 
-/// If `s` starts with a URL that has an authority, `s`'s URL prefix with the
+/// If `text` starts with a URL that has an authority, `text`'s URL prefix with the
 /// userinfo removed and secret query values replaced, plus how many bytes of
-/// `s` that prefix covers. `None` when `s` does not start with such a URL.
+/// `text` that prefix covers. `None` when `text` does not start with such a URL.
 ///
-/// `embedded` is set when `s` is free text (an error message), where
-/// whitespace and quotes end the URL; otherwise `s` is a whole source.
+/// `embedded` is set when `text` is free text (an error message), where
+/// whitespace and quotes end the URL; otherwise `text` is a whole source.
 ///
 /// This is a string scan, not a URL parse, so it also fails closed for URLs a
 /// parser would reject (a bad port, an unknown scheme, a raw `?`, `#` or quote
 /// inside the password).
-fn redact_url_at(s: &str, embedded: bool) -> Option<(String, usize)> {
-    let authority_start = authority_start(s)?;
+fn redact_url_at(text: &str, embedded: bool) -> Option<(String, usize)> {
+    // A connector prefix written with `://` (`iceberg://https://u:p@h/...`):
+    // redact the innermost URL and keep the prefixes before it as written.
+    let mut prefix_len = 0;
+    let mut authority = authority_start(text)?;
+    while let Some(inner) = authority_start(&text[prefix_len + authority..]) {
+        prefix_len += authority;
+        authority = inner;
+    }
+    let (prefix, s) = text.split_at(prefix_len);
+    let authority_start = authority;
     let scheme = s[..s.find(':')?].to_ascii_lowercase();
     let ends_url = |c: char| embedded && ends_embedded_url(c);
-
-    // A connector prefix written with `://` (`iceberg://https://u:p@h/...`):
-    // redact the inner URL.
-    if let Some((inner, len)) = redact_url_at(&s[authority_start..], embedded) {
-        return Some((
-            format!("{}{inner}", &s[..authority_start]),
-            authority_start + len,
-        ));
-    }
 
     // The authority as a URL parser would read it ends at the path, query or
     // fragment. A password can hold a raw `?`, `#`, quote or tab, though
@@ -177,7 +244,8 @@ fn redact_url_at(s: &str, embedded: bool) -> Option<(String, usize)> {
     let authority_end = authority_start + authority_len;
     let authority = &s[authority_start..authority_end];
 
-    let mut out = String::with_capacity(s.len());
+    let mut out = String::with_capacity(text.len());
+    out.push_str(prefix);
     out.push_str(&s[..authority_start]);
     match authority.rfind('@') {
         Some(at) if !NON_CREDENTIAL_USERINFO_SCHEMES.contains(&scheme.as_str()) => {
@@ -210,7 +278,7 @@ fn redact_url_at(s: &str, embedded: bool) -> Option<(String, usize)> {
         }
         _ => out.push_str(fragment),
     }
-    Some((out, authority_end + url_len))
+    Some((out, prefix_len + authority_end + url_len))
 }
 
 /// Appends `&`-separated `key=value` pairs to `out`, with the values of
@@ -330,11 +398,16 @@ fn connector_prefix_len(from: &str) -> Option<usize> {
 }
 
 /// `message` with every URL in it redacted as [`redact_url_credentials`]
-/// would. For error messages, which connectors often build from a source URL.
-/// A URL in free text ends at whitespace or a quote, so a message that quotes a
-/// whole source redacts it with [`redact_source_credentials`] instead.
+/// would, and S3 error-body fields that echo credentials stripped. For error
+/// messages, which connectors often build from a source URL. A URL in free
+/// text ends at whitespace or a quote, so a message that quotes a whole source
+/// redacts it with [`redact_source_credentials`] instead.
 #[must_use]
 pub fn redact_message_credentials(message: &str) -> String {
+    redact_s3_error_body(&redact_embedded_urls(message))
+}
+
+fn redact_embedded_urls(message: &str) -> String {
     let mut out = String::with_capacity(message.len());
     let mut rest = message;
     let mut prev: Option<char> = None;
@@ -355,17 +428,161 @@ pub fn redact_message_credentials(message: &str) -> String {
     out
 }
 
+/// Whether `name` is a component parameter that holds a credential (`key`,
+/// `secret`, `password`, `connection_string`, `session_token`, …). Compared
+/// with case and punctuation removed. `auth` is not a credential: it names
+/// the method (`key`, `iam_role`). `region` and `endpoint` are not either.
+#[must_use]
+pub fn is_credential_param_name(name: &str) -> bool {
+    let key: String = name
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    CREDENTIAL_PARAM_NAMES.contains(&key.as_str())
+        || CREDENTIAL_PARAM_ENDINGS
+            .iter()
+            .any(|ending| key.ends_with(ending))
+}
+
+fn percent_decoded(value: &str) -> String {
+    percent_encoding::percent_decode_str(value)
+        .decode_utf8_lossy()
+        .into_owned()
+}
+
+/// The distinct secret strings in `values`, each as written and percent-decoded,
+/// longest first so a secret that contains another is replaced whole. Empty
+/// strings are dropped. Callers decide which values are secrets; this only
+/// prepares them for [`scrub_secret_values`].
+#[must_use]
+pub fn collect_secret_values<'a, I>(values: I) -> Vec<String>
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    let mut secrets = Vec::new();
+    for value in values {
+        push_secret_form(&mut secrets, value);
+        let decoded = percent_decoded(value);
+        if decoded != value {
+            push_secret_form(&mut secrets, &decoded);
+        }
+    }
+    secrets.sort_by_key(|secret| std::cmp::Reverse(secret.len()));
+    secrets
+}
+
+fn push_secret_form(secrets: &mut Vec<String>, value: &str) {
+    if value.is_empty() || secrets.iter().any(|existing| existing == value) {
+        return;
+    }
+    secrets.push(value.to_string());
+}
+
+/// `message` with every value from `secrets` replaced by `***`.
+///
+/// A secret of [`MIN_UNBOUNDED_SECRET_LEN`] bytes or more is replaced wherever
+/// it appears. A shorter secret is replaced only where it is not part of a
+/// longer alphanumeric word, so a two-character password does not mangle the
+/// message. Pass values collected by [`collect_secret_values`] or an ADBC
+/// connection's own secret list; longest-first order is required when one
+/// secret contains another.
+#[must_use]
+pub fn scrub_secret_values(message: &str, secrets: &[String]) -> String {
+    secrets.iter().fold(message.to_string(), |message, secret| {
+        if secret.len() >= MIN_UNBOUNDED_SECRET_LEN {
+            return message.replace(secret.as_str(), REDACTED);
+        }
+        let is_word = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
+        let mut out = String::with_capacity(message.len());
+        let mut last = 0;
+        for (start, _) in message.match_indices(secret.as_str()) {
+            if start < last {
+                continue;
+            }
+            let end = start + secret.len();
+            if is_word(message[..start].chars().next_back())
+                || is_word(message[end..].chars().next())
+            {
+                continue;
+            }
+            out.push_str(&message[last..start]);
+            out.push_str(REDACTED);
+            last = end;
+        }
+        out.push_str(&message[last..]);
+        out
+    })
+}
+
+/// `message` with URL credentials, S3 error-body credential fields, and every
+/// configured secret value removed. This is the function dataset and catalog
+/// errors go through before they reach the status API, logs, or task history.
+#[must_use]
+pub fn redact_error_message(message: &str, secrets: &[String]) -> String {
+    scrub_secret_values(&redact_message_credentials(message), secrets)
+}
+
+fn find_ignore_ascii_case(haystack: &str, needle: &str) -> Option<usize> {
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .position(|window| window.eq_ignore_ascii_case(needle.as_bytes()))
+}
+
+fn replace_xml_element(message: &str, tag: &str) -> String {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let mut out = String::with_capacity(message.len());
+    let mut rest = message;
+    loop {
+        let Some(start) = find_ignore_ascii_case(rest, &open) else {
+            out.push_str(rest);
+            break;
+        };
+        out.push_str(&rest[..start]);
+        out.push_str(&rest[start..start + open.len()]);
+        out.push_str(REDACTED);
+        let after_open = start + open.len();
+        match find_ignore_ascii_case(&rest[after_open..], &close) {
+            Some(relative) => {
+                let close_at = after_open + relative;
+                out.push_str(&rest[close_at..close_at + close.len()]);
+                rest = &rest[close_at + close.len()..];
+            }
+            None => break,
+        }
+    }
+    out
+}
+
+/// `message` with the contents of AWS S3 error-body elements that echo an
+/// access key or the signed request (`AWSAccessKeyId`, `StringToSign`,
+/// `CanonicalRequest`, their `Bytes` variants, and `SignatureProvided`)
+/// replaced with `***`. Tag names are matched case-insensitively. The rest of
+/// the body, including `<Code>` and `<Message>`, is kept so the error can
+/// still be classified.
+#[must_use]
+pub fn redact_s3_error_body(message: &str) -> String {
+    S3_ERROR_BODY_TAGS
+        .iter()
+        .fold(message.to_string(), |message, tag| {
+            replace_xml_element(&message, tag)
+        })
+}
+
 /// The URL [`redact_url_at`] found at the start of `rest`, `len` bytes long, without the
 /// `)`s at its end that close a parenthesis opened before it: `for url (https://h/x)`, as
 /// errors from HTTP clients put it. A `)` is the URL's own while the URL opens as many as
 /// it closes (`https://h/wiki/Foo_(bar)`), the rule autolinkers use. Without this, a
 /// secret query value at the end of the URL would take the `)` with it when it is replaced.
 fn without_closing_parentheses(rest: &str, redacted: String, len: usize) -> (String, usize) {
+    let opened = rest[..len].matches('(').count();
+    let mut closed = rest[..len].matches(')').count();
     let mut end = len;
-    while rest[..end].ends_with(')')
-        && rest[..end].matches(')').count() > rest[..end].matches('(').count()
-    {
+    while rest[..end].ends_with(')') && closed > opened {
         end -= 1;
+        closed -= 1;
     }
     if end == len {
         return (redacted, len);
@@ -423,6 +640,10 @@ mod tests {
             (
                 "gs://bucket/p/#service_account_key=K&client_timeout=30s",
                 "gs://bucket/p/#service_account_key=***&client_timeout=30s",
+            ),
+            (
+                "abfs://container/p/#account=acct&proxy_url=http%3A%2F%2Fuser%3Apass%40proxy%3A3128",
+                "abfs://container/p/#account=acct&proxy_url=***",
             ),
         ] {
             assert_eq!(redact_url_credentials(url), expected, "url: {url}");
@@ -516,6 +737,19 @@ mod tests {
         ] {
             assert_eq!(redact_message_credentials(message), expected, "{message}");
         }
+    }
+
+    #[test]
+    fn redact_message_credentials_handles_a_long_chain_of_connector_prefixes() {
+        let chain = "a://".repeat(200_000);
+        assert_eq!(
+            redact_url_credentials(&format!("{chain}u:p@h/x")),
+            format!("{chain}h/x")
+        );
+        assert_eq!(
+            redact_message_credentials(&format!("Utf8(\"{chain}u:p@h/x\")")),
+            format!("Utf8(\"{chain}h/x\")")
+        );
     }
 
     #[test]
@@ -740,5 +974,151 @@ mod tests {
         ] {
             assert_eq!(redact_source_credentials(from), want, "{from:?}");
         }
+    }
+
+    #[test]
+    fn is_credential_param_name_covers_keys_and_not_auth_or_region() {
+        for name in [
+            "key",
+            "secret",
+            "password",
+            "session_token",
+            "connection_string",
+            "sas_string",
+            "service_account_key",
+            "api_key",
+        ] {
+            assert!(is_credential_param_name(name), "{name}");
+        }
+        for name in ["auth", "region", "endpoint", "file_format", "sort_key"] {
+            assert!(!is_credential_param_name(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn scrub_secret_values_replaces_four_or_more_and_short_standalone() {
+        let secrets = collect_secret_values(["AKIAMINREPRO0000TEST", "abc"]);
+        assert_eq!(
+            scrub_secret_values(
+                "InvalidAccessKeyId AKIAMINREPRO0000TEST and password abc inside abcd",
+                &secrets
+            ),
+            "InvalidAccessKeyId *** and password *** inside abcd"
+        );
+    }
+
+    /// Real-shaped `InvalidAccessKeyId` body from S3 (`object_store` wraps this
+    /// after `Server returned non-2xx status code: 403 Forbidden:`).
+    fn s3_invalid_access_key_id_xml(key: &str) -> String {
+        format!(
+            "Server returned non-2xx status code: 403 Forbidden: \
+             <?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+             <Error>\
+             <Code>InvalidAccessKeyId</Code>\
+             <Message>The AWS Access Key Id you provided does not exist in our records.</Message>\
+             <AWSAccessKeyId>{key}</AWSAccessKeyId>\
+             <RequestId>EXAMPLEREQUESTID</RequestId>\
+             <HostId>ePyh1examplehostid</HostId>\
+             </Error>"
+        )
+    }
+
+    /// Real-shaped `SignatureDoesNotMatch` body. S3 echoes the access key id
+    /// and the signature that was sent.
+    fn s3_signature_does_not_match_xml(key: &str, signature: &str) -> String {
+        format!(
+            "Server returned non-2xx status code: 403 Forbidden: \
+             <?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+             <Error>\
+             <Code>SignatureDoesNotMatch</Code>\
+             <Message>The request signature we calculated does not match the signature you provided. Check your key and signing method.</Message>\
+             <AWSAccessKeyId>{key}</AWSAccessKeyId>\
+             <StringToSign>AWS4-HMAC-SHA256\n20261130T031900Z\n20261130/us-east-1/s3/aws4_request\ncanonical-hash</StringToSign>\
+             <StringToSignBytes>41 57 53 34 2d 48 4d 41 43 2d 53 48 41 32 35 36</StringToSignBytes>\
+             <CanonicalRequest>GET\n/tpch/nation/\n\nhost:spiceai-demo-datasets.s3.amazonaws.com\nx-amz-content-sha256:UNSIGNED-PAYLOAD\nx-amz-date:20261130T031900Z\n\nhost;x-amz-content-sha256;x-amz-date\nUNSIGNED-PAYLOAD</CanonicalRequest>\
+             <CanonicalRequestBytes>47 45 54 0a 2f 74 70 63 68</CanonicalRequestBytes>\
+             <SignatureProvided>{signature}</SignatureProvided>\
+             <RequestId>EXAMPLEREQUESTID</RequestId>\
+             <HostId>ePyh1examplehostid</HostId>\
+             </Error>"
+        )
+    }
+
+    #[test]
+    fn redact_s3_error_body_strips_invalid_access_key_id_xml() {
+        const KEY: &str = "AKIAMINREPRO0000TEST";
+        let redacted = redact_s3_error_body(&s3_invalid_access_key_id_xml(KEY));
+        assert!(!redacted.contains(KEY), "{redacted}");
+        assert!(
+            redacted.contains("<AWSAccessKeyId>***</AWSAccessKeyId>"),
+            "{redacted}"
+        );
+        assert!(
+            redacted.contains("<Code>InvalidAccessKeyId</Code>"),
+            "{redacted}"
+        );
+        assert!(
+            redacted.contains("does not exist in our records"),
+            "{redacted}"
+        );
+        assert!(
+            redacted.contains("<HostId>ePyh1examplehostid</HostId>"),
+            "{redacted}"
+        );
+    }
+
+    #[test]
+    fn redact_s3_error_body_strips_signature_does_not_match_xml() {
+        const KEY: &str = "AKIAMINREPRO0000TEST";
+        const SIGNATURE: &str = "7a9c3e1f0b2d4e6a8c0e1f3b5d7a9c1e2f4b6d8a";
+        let redacted = redact_s3_error_body(&s3_signature_does_not_match_xml(KEY, SIGNATURE));
+        assert!(!redacted.contains(KEY), "{redacted}");
+        assert!(!redacted.contains(SIGNATURE), "{redacted}");
+        assert!(!redacted.contains("AWS4-HMAC-SHA256"), "{redacted}");
+        assert!(!redacted.contains("GET\n/tpch/nation/"), "{redacted}");
+        assert!(
+            redacted.contains("<AWSAccessKeyId>***</AWSAccessKeyId>"),
+            "{redacted}"
+        );
+        assert!(
+            redacted.contains("<SignatureProvided>***</SignatureProvided>"),
+            "{redacted}"
+        );
+        assert!(
+            redacted.contains("<StringToSign>***</StringToSign>"),
+            "{redacted}"
+        );
+        assert!(
+            redacted.contains("<CanonicalRequest>***</CanonicalRequest>"),
+            "{redacted}"
+        );
+        assert!(
+            redacted.contains("<Code>SignatureDoesNotMatch</Code>"),
+            "{redacted}"
+        );
+        assert!(
+            redacted.contains("does not match the signature you provided"),
+            "{redacted}"
+        );
+    }
+
+    #[test]
+    fn redact_error_message_scrubs_urls_xml_and_secret_values() {
+        let secrets = collect_secret_values(["AKIAMINREPRO0000TEST", "tok-secret-1"]);
+        let message = concat!(
+            "Cannot connect (https). GET https://alice:tok-secret-1@files.example.com/x ",
+            "Server returned non-2xx status code: 403 Forbidden: ",
+            "<Error><Code>InvalidAccessKeyId</Code>",
+            "<AWSAccessKeyId>AKIAMINREPRO0000TEST</AWSAccessKeyId></Error> ",
+            "echoed token tok-secret-1"
+        );
+        let redacted = redact_error_message(message, &secrets);
+        assert!(!redacted.contains("tok-secret-1"), "{redacted}");
+        assert!(!redacted.contains("AKIAMINREPRO0000TEST"), "{redacted}");
+        assert!(!redacted.contains("alice"), "{redacted}");
+        assert!(
+            redacted.contains("<AWSAccessKeyId>***</AWSAccessKeyId>"),
+            "{redacted}"
+        );
     }
 }

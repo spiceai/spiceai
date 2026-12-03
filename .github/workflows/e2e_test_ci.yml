@@ -199,8 +199,8 @@ jobs:
     needs: check_changes
     if: ${{ needs.check_changes.outputs.relevant_changes == 'true' }}
     # A backstop above the compile step's own bound below, leaving room for the artifact
-    # upload and the post steps.
-    timeout-minutes: 200
+    # upload and the post steps, including rust-cache's save on a trunk push.
+    timeout-minutes: ${{ github.ref == 'refs/heads/trunk' && 260 || 200 }}
     env:
       # `http-functions` for test/spicescript/secret-redaction.yaml, which registers
       # remote functions.
@@ -262,7 +262,16 @@ jobs:
         # so that a wedge here is cut by *this step* — which attributes the failure to the
         # compile — rather than by the job bound, which GitHub renders as the whole job
         # being cancelled.
-        timeout-minutes: 150
+        #
+        # A trunk push gets 210. It is the only run that saves the rust-cache entry
+        # (`save-if` above), and it saves only when the build succeeds. When a
+        # dependency change gives the entry a new key, every build restores the previous
+        # entry by prefix and recompiles most dependencies, which takes 130-160 minutes. A
+        # trunk build cut at 150 then saves nothing, so every later build is nearly cold
+        # too, and merge groups keep timing out until one trunk build happens to finish
+        # under the bound. Letting the trunk build finish ends that after one push. Merge
+        # groups keep 150, for the dequeue cost described above.
+        timeout-minutes: ${{ github.ref == 'refs/heads/trunk' && 210 || 150 }}
         id: build
         uses: $/.github/actions/build-spiced
         with:
@@ -457,7 +466,7 @@ jobs:
           CARGO_INCREMENTAL: 0
           CARGO_NET_GIT_FETCH_WITH_CLI: true
         run: |
-          cargo build --release -p testoperator
+          cargo build --locked --release -p testoperator
           mkdir -p "$RUNNER_TEMP/spicescript-bin"
           cp "$CARGO_TARGET_DIR/release/testoperator" "$RUNNER_TEMP/spicescript-bin/testoperator"
 
@@ -1491,9 +1500,23 @@ jobs:
         id: changed
         if: ${{ matrix.changed }}
         env:
-          BASE_SHA: ${{ github.event.merge_group.base_sha || github.event.before }}
+          BASE_REF: ${{ github.event.merge_group.base_ref }}
+          BEFORE_SHA: ${{ github.event.before }}
         run: |
           set -euo pipefail
+          # In a merge group, compare with the target branch's tip rather than
+          # `merge_group.base_sha`, which is the previous queue entry's commit: the
+          # queue merges the entries below one that passes, so a script changed by
+          # an entry below must run here too (see .github/actions/check-code-changes).
+          # The tip is HEAD's ancestor when only the queue advances the branch; a
+          # commit pushed around the queue only adds files that HEAD lacks, which
+          # the `--diff-filter` below drops.
+          if [ -n "$BASE_REF" ]; then
+            git fetch --no-tags --depth=1 origin "$BASE_REF"
+            BASE_SHA=$(git rev-parse FETCH_HEAD)
+          else
+            BASE_SHA="$BEFORE_SHA"
+          fi
           if [ -z "$BASE_SHA" ] || [ "$BASE_SHA" = 0000000000000000000000000000000000000000 ]; then
             echo "No base commit to compare with; no changed scripts to run."
             exit 0
@@ -1727,3 +1750,78 @@ jobs:
           fi
 
           echo "All E2E Test CI jobs succeeded"
+
+  # Preserve the ruleset's required context while the connector cases run in
+  # the shared scenario shards. No separate Rust archive or driver setup job.
+  embedded-connector-gate:
+    environment: secret-free
+    name: ADBC Integration Tests
+    runs-on: spiceai-dev-runners
+    permissions: {}
+    if: ${{ always() && github.event_name != 'pull_request' }}
+    timeout-minutes: 5
+    needs: [e2e-gate, check_changes, test_spicescript]
+    steps:
+      - name: Require the embedded connector scenarios
+        shell: bash
+        env:
+          E2E: ${{ needs.e2e-gate.result }}
+          CHANGES_JOB: ${{ needs.check_changes.result }}
+          RELEVANT: ${{ needs.check_changes.outputs.relevant_changes }}
+          QUEUE_PASSED: ${{ needs.check_changes.outputs.merge_queue_passed }}
+          SHARDS: ${{ needs.test_spicescript.result }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          set -eu
+          gate() {
+            local e2e="$1" changes="$2" relevant="$3" queued="$4" shards="$5" event="$6"
+            [[ "$e2e" == success && "$changes" == success ]] || return 1
+            case "$relevant:$queued:$shards:$event" in
+              true:false:success:merge_group|true:false:success:push|true:false:success:workflow_dispatch|true:true:success:push) return 0 ;;
+              false:false:skipped:merge_group|false:false:skipped:push|false:true:skipped:push) return 0 ;;
+              true:true:skipped:push) return 0 ;;
+              *) return 1 ;;
+            esac
+          }
+
+          # Exercise the actual gate before trusting it. Relevant merge groups
+          # require executed shards; only the existing docs-only and already
+          # tested push exemptions admit skipped shards. Unknown/missing states fail.
+          while IFS='|' read -r expected e2e changes relevant queued shards event; do
+            if gate "$e2e" "$changes" "$relevant" "$queued" "$shards" "$event"; then actual=0; else actual=1; fi
+            if [[ "$actual" != "$expected" ]]; then
+              echo "::error::Connector gate self-test failed for $e2e:$changes:$relevant:$queued:$shards:$event"
+              exit 1
+            fi
+          done <<'CASES'
+          0|success|success|true|false|success|merge_group
+          0|success|success|true|false|success|workflow_dispatch
+          0|success|success|true|false|success|push
+          0|success|success|false|false|skipped|merge_group
+          0|success|success|false|false|skipped|push
+          0|success|success|false|true|skipped|push
+          0|success|success|true|true|skipped|push
+          0|success|success|true|true|success|push
+          1|success|success|true|false|skipped|merge_group
+          1|success|success|true|false|failure|merge_group
+          1|success|success|true|false|cancelled|merge_group
+          1|success|success|true|true|skipped|merge_group
+          1|failure|success|true|false|success|merge_group
+          1|skipped|success|true|false|success|merge_group
+          1|success|failure|true|false|success|merge_group
+          1|success|skipped|true|false|success|merge_group
+          1|success|success||false|success|merge_group
+          1|success|success|true||skipped|merge_group
+          1|success|success|true|false||merge_group
+          1|success|success|true|false|unknown|merge_group
+          1|success|success|false|false|skipped|workflow_dispatch
+          1|success|success|true|false|success|
+          1|success|success|true|false|success|unknown
+          1|success|success|false|false|skipped|unknown
+          CASES
+
+          if ! gate "$E2E" "$CHANGES_JOB" "$RELEVANT" "$QUEUE_PASSED" "$SHARDS" "$EVENT"; then
+            echo "::error::Embedded connector coverage did not run successfully: E2E=$E2E changes=$CHANGES_JOB relevant=$RELEVANT queue_passed=$QUEUE_PASSED shards=$SHARDS event=$EVENT"
+            exit 1
+          fi
+          echo "Embedded connector coverage satisfied the required check"

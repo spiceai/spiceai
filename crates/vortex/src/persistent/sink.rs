@@ -69,6 +69,9 @@ use vortex_utils::aliases::hash_set::HashSet;
 use crate::persistent::cache::CachedVortexMetadata;
 use crate::persistent::cache::cache_footer;
 use crate::persistent::cache::synthetic_object_meta;
+use crate::persistent::upload::FileObjectWrite;
+use crate::persistent::upload::FileUpload;
+use crate::persistent::upload::SinglePutWhenSmallWrite;
 
 /// How [`VortexSink`] fans a single input stream into N concurrent file writers.
 ///
@@ -437,6 +440,8 @@ pub(super) struct FileWriterConfig {
     pub(super) session: VortexSession,
     /// Replaces the writer's default layout strategy when set.
     pub(super) strategy: Option<Arc<dyn LayoutStrategy>>,
+    /// How each file reaches the object store.
+    pub(super) upload: FileUpload,
 }
 
 impl FileWriterConfig {
@@ -667,7 +672,7 @@ impl DataSink for VortexSink {
             // listings carrying real store mtimes miss and read the footer as
             // before.
             if let Some(observer) = self.write_observer.as_ref() {
-                observer.file_written(&path, summary.size());
+                observer.file_written(&path, summary.size(), summary.footer());
             }
             cache_footer(
                 &file_metadata_cache,
@@ -1450,14 +1455,21 @@ fn start_file_writer(
     let path_for_task = path.clone();
 
     let task = tokio::spawn(async move {
-        let mut object_writer = ObjectStoreWrite::new(object_store, &path_for_task)
-            .await
-            .map_err(|e| {
-                exec_datafusion_err!(
-                    "Failed to create ObjectStoreWrite for '{}': {e}",
-                    path_for_task
-                )
-            })?;
+        let mut object_writer = match writer.upload {
+            FileUpload::Multipart => FileObjectWrite::Multipart(
+                ObjectStoreWrite::new(object_store, &path_for_task)
+                    .await
+                    .map_err(|e| {
+                        exec_datafusion_err!(
+                            "Failed to create ObjectStoreWrite for '{}': {e}",
+                            path_for_task
+                        )
+                    })?,
+            ),
+            FileUpload::SinglePutWhenSmall => FileObjectWrite::SinglePutWhenSmall(
+                SinglePutWhenSmallWrite::new(object_store, path_for_task.clone()),
+            ),
+        };
 
         let array_session = writer.session.clone();
         let stream = receiver.map(move |rb| {
@@ -1700,6 +1712,8 @@ mod tests {
     use crate::persistent::sink::run_sort_supports;
     use crate::persistent::sink::sort_scratch_bytes_per_row;
     use crate::persistent::sink::write_record_batch_stream_to_files;
+    use crate::persistent::upload::FileUpload;
+    use crate::persistent::upload::recording_store::RecordingStore;
 
     /// A file the sink writes records each numeric column's sum in its statistics, exactly,
     /// and a string column, which has no sum, keeps its bounds.
@@ -3260,6 +3274,27 @@ mod tests {
         shard_spec: ShardSpec,
         memory_pool: &Arc<dyn MemoryPool>,
     ) -> datafusion_common::Result<Vec<(Path, WriteSummary)>> {
+        run_sharded_write_uploading(
+            store,
+            schema,
+            data,
+            target_file_size,
+            shard_spec,
+            memory_pool,
+            FileUpload::Multipart,
+        )
+        .await
+    }
+
+    async fn run_sharded_write_uploading(
+        store: Arc<dyn object_store::ObjectStore>,
+        schema: SchemaRef,
+        data: SendableRecordBatchStream,
+        target_file_size: Option<u64>,
+        shard_spec: ShardSpec,
+        memory_pool: &Arc<dyn MemoryPool>,
+        upload: FileUpload,
+    ) -> datafusion_common::Result<Vec<(Path, WriteSummary)>> {
         let session = VortexSession::default();
         let dtype = super::writer_dtype(&session, &schema)?;
         let base = ListingTableUrl::parse("file:///table/")
@@ -3268,6 +3303,7 @@ mod tests {
             super::FileWriterConfig {
                 session,
                 strategy: None,
+                upload,
             },
             store,
             dtype,
@@ -4704,6 +4740,127 @@ mod tests {
         assert!(
             !msg.contains("receiver is gone"),
             "must not mask the root cause behind the demux send failure, got: {msg}"
+        );
+
+        Ok(())
+    }
+
+    /// With single-PUT uploads, each small file of a sharded write is one PUT
+    /// and no multipart request, and the files hold every row written.
+    #[tokio::test]
+    async fn test_single_put_upload_sends_each_small_file_as_one_put() -> anyhow::Result<()> {
+        use object_store::ObjectStore as _;
+        use object_store::ObjectStoreExt as _;
+
+        let schema = one_col_schema();
+        let store = Arc::new(RecordingStore::default());
+        let batches: Vec<RecordBatch> = (0i64..12)
+            .map(|i| one_col_batch(&schema, vec![i; 16]))
+            .collect();
+        let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+        let results = run_sharded_write_uploading(
+            Arc::clone(&store) as Arc<dyn object_store::ObjectStore>,
+            Arc::clone(&schema),
+            batches_to_stream(Arc::clone(&schema), batches),
+            None,
+            ShardSpec::RoundRobin(4),
+            &pool,
+            FileUpload::SinglePutWhenSmall,
+        )
+        .await?;
+
+        assert_eq!(results.len(), 4, "one file per shard");
+        for (path, _) in &results {
+            let requests = store.requests_for(path.as_ref());
+            assert!(
+                matches!(requests.as_slice(), [put] if put.starts_with("put ")),
+                "{path} is one PUT: {requests:?}"
+            );
+        }
+        assert_eq!(
+            store.requests().len(),
+            results.len(),
+            "no request but one PUT per file: {:?}",
+            store.requests()
+        );
+
+        // The files decode to every row written.
+        let ctx = TestSessionContext::default();
+        let stored = store
+            .inner
+            .list(Some(&"table".into()))
+            .try_collect::<Vec<_>>()
+            .await?;
+        assert_eq!(stored.len(), results.len());
+        for meta in stored {
+            let bytes = store.inner.get(&meta.location).await?.bytes().await?;
+            ctx.store.put(&meta.location, bytes.into()).await?;
+        }
+        let got = ctx
+            .session
+            .sql("SELECT count(*), sum(a) FROM '/table/'")
+            .await?
+            .collect()
+            .await?;
+        let value = |column: usize| {
+            got[0]
+                .column(column)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("Int64 aggregate")
+                .value(0)
+        };
+        assert_eq!((value(0), value(1)), (12 * 16, 16 * (0..12).sum::<i64>()));
+
+        Ok(())
+    }
+
+    /// A single-PUT file whose PUT fails fails the write, and the write leaves
+    /// no file of any shard behind. The store refuses only single PUTs, so the
+    /// write fails only if its files go out as single PUTs.
+    #[tokio::test]
+    async fn test_failed_single_put_fails_the_write_and_leaves_no_file() -> anyhow::Result<()> {
+        use object_store::ObjectStore as _;
+
+        let schema = one_col_schema();
+        let store = Arc::new(RecordingStore::refusing_puts_containing("_p002_"));
+        let batches: Vec<RecordBatch> = (0i64..12)
+            .map(|i| one_col_batch(&schema, vec![i; 16]))
+            .collect();
+        let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+
+        // `WriteSummary` is not `Debug`, so match rather than `expect_err`.
+        let err = match run_sharded_write_uploading(
+            Arc::clone(&store) as Arc<dyn object_store::ObjectStore>,
+            Arc::clone(&schema),
+            batches_to_stream(Arc::clone(&schema), batches),
+            None,
+            ShardSpec::RoundRobin(4),
+            &pool,
+            FileUpload::SinglePutWhenSmall,
+        )
+        .await
+        {
+            Ok(_) => panic!("a failing PUT must fail the whole write"),
+            Err(e) => e,
+        };
+        let msg = err.to_string();
+        assert!(
+            msg.contains("the put is refused"),
+            "expected the PUT's error, got: {msg}"
+        );
+        let remaining = store
+            .inner
+            .list(Some(&"table".into()))
+            .try_collect::<Vec<_>>()
+            .await?;
+        assert!(
+            remaining.is_empty(),
+            "a failed write leaves no file, found {:?}",
+            remaining
+                .iter()
+                .map(|meta| meta.location.to_string())
+                .collect::<Vec<_>>()
         );
 
         Ok(())

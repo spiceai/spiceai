@@ -42,7 +42,7 @@ use serde_json::{Map, Value, json};
 use crate::{
     compare,
     script::{
-        Action, RunVariants, Script, SidecarSpec, Step, Tier, Timing, VariantSpec,
+        Action, ProxyFault, RunVariants, Script, SidecarSpec, Step, Tier, Timing, VariantSpec,
         matrix_combinations,
     },
     source::{self, Source},
@@ -79,8 +79,10 @@ mod checks;
 mod cluster;
 mod generators;
 mod load;
+mod plan;
 mod query;
 mod steps;
+mod timing;
 
 use api::{http_step, refresh, source_query, spice_cli};
 use background::{start_background, stop_background};
@@ -322,6 +324,7 @@ fn schedule(script: &Script, steps: &[Step]) -> Schedule {
                     | Action::StopSource(_)
                     | Action::PauseSource(_)
                     | Action::UnpauseSource(_)
+                    | Action::ProxyFault { .. }
             )
         })
     {
@@ -477,10 +480,47 @@ impl std::fmt::Display for QueryFailures {
 
 impl std::error::Error for QueryFailures {}
 
+/// The latency samples of a timed step that passed, for `--results`.
+#[derive(Debug, Clone)]
+pub struct StepTiming {
+    /// The script and matrix combination, as `name[key=value,…]`.
+    pub run: String,
+    /// The instance.
+    pub who: String,
+    pub step: usize,
+    pub what: String,
+    pub samples: Samples,
+}
+
+/// What a timed step measured.
+#[derive(Debug, Clone, Default)]
+pub struct Samples {
+    /// Every latency, in the order taken.
+    pub all: Vec<Duration>,
+    /// A load's latencies again, by query, in the load's query order.
+    pub by_query: Vec<(String, Vec<Duration>)>,
+    /// A load's right answers per second, or a background's successful
+    /// iterations per second.
+    pub per_second: Option<f64>,
+    /// A background paced by `every:`, whose rate is that pace, not capacity.
+    pub paced_every: Option<Duration>,
+}
+
+impl From<Vec<Duration>> for Samples {
+    fn from(all: Vec<Duration>) -> Self {
+        Self {
+            all,
+            ..Self::default()
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Report {
     pub passed: usize,
     pub failures: Vec<Failure>,
+    /// Every timed step's samples, in the order the steps finished.
+    pub timings: Vec<StepTiming>,
     /// How long the script held slots: its run time, without the time it
     /// waited for them.
     pub ran: Duration,
@@ -528,6 +568,9 @@ struct Instance {
     cache_dir: PathBuf,
     /// Work running in the background, by id, until a `stop-background`.
     background: BTreeMap<String, Background>,
+    /// The iteration latencies of each background stopped so far, by id, for
+    /// a `lag` sampler to show beside its lags the writer that stamped them.
+    stopped_background: BTreeMap<String, Vec<Duration>>,
     /// `/metrics` scrapes taken by `mark-metrics`, by id.
     metric_marks: BTreeMap<String, String>,
     /// Files recorded by `mark-files`, by id.
@@ -537,6 +580,8 @@ struct Instance {
     corpus_started: BTreeMap<usize, Instant>,
     /// The application sidecar in front of `spiced` (`sidecar:`).
     sidecar: Option<Sidecar>,
+    /// The latencies the step running now timed, which `record` takes.
+    samples: Option<Samples>,
 }
 
 /// An instance's application sidecar: a `spiced --role sidecar` whose
@@ -575,14 +620,24 @@ struct Background {
     stop: Arc<std::sync::atomic::AtomicBool>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
     stats: Arc<parking_lot::Mutex<BackgroundStats>>,
+    measure: Option<crate::script::Measure>,
+    /// What a `lag` sampler has seen.
+    lag: Option<Arc<background::LagSampler>>,
+    started: Instant,
+    /// `every:`: each loop runs at most once per this long, so its rate is
+    /// set by the script rather than measured.
+    every: Option<Duration>,
 }
 
 #[derive(Default)]
 struct BackgroundStats {
     iterations: u64,
+    /// How long each iteration that succeeded took.
     latencies: Vec<Duration>,
     /// Every failure's time and message, in order.
     errors: Vec<(chrono::DateTime<chrono::Utc>, String)>,
+    /// The `measure` column's value in each answer.
+    measured: Vec<f64>,
 }
 
 impl Instance {
@@ -620,6 +675,8 @@ struct Sources {
     state: BTreeMap<String, SourceState>,
     /// Each source's resolved kind (`postgres`, `mysql`).
     kinds: BTreeMap<String, String>,
+    /// Sources whose instances all share one namespace (`shared: true`).
+    shared: std::collections::BTreeSet<String>,
 }
 
 impl Sources {
@@ -658,6 +715,14 @@ impl Sources {
             _ => unreachable!("every pair of states is handled"),
         }
         self.state.insert(name.to_string(), target);
+        Ok(())
+    }
+
+    fn inject_fault(&self, name: &str, fault: ProxyFault) -> Result<()> {
+        ensure!(
+            self.get(name)?.inject_fault(fault),
+            "source '{name}' is not partitionable"
+        );
         Ok(())
     }
 }
@@ -727,6 +792,7 @@ pub async fn run_script(script: &Script, options: &Options, slots: &Slots) -> Re
         say!("{}", out.trim_end_matches('\n'));
         report.passed += part.passed;
         report.failures.extend(part.failures);
+        report.timings.extend(part.timings);
     }
     report.ran = script_busy.total();
     Ok(report)
@@ -816,6 +882,7 @@ async fn run_combination(
         by_name: IndexMap::new(),
         state: BTreeMap::new(),
         kinds: BTreeMap::new(),
+        shared: std::collections::BTreeSet::new(),
     };
     let result = async {
         // Bridged executors reach the sources at this address, not loopback.
@@ -834,6 +901,11 @@ async fn run_combination(
         // still being created is removed by the task creating it). Those
         // that had started are registered first, so the removal below stops
         // them.
+        for (name, spec, _, _) in &resolved {
+            if spec.shared {
+                sources.shared.insert(String::clone(name));
+            }
+        }
         let work = options.work_dir.join(run_id).join("sources");
         let mut starting: futures::stream::FuturesUnordered<_> = resolved
             .into_iter()
@@ -931,7 +1003,8 @@ async fn run_combination(
                 script.defaults.compare_to.as_deref(),
                 report,
                 run_label,
-            )?;
+            )
+            .await?;
         } else if options.targets.len() > 1 {
             // Variants may differ from one another, but each answers the same
             // on every binary.
@@ -943,7 +1016,7 @@ async fn run_combination(
                     .push(instance);
             }
             for group in by_variant.values() {
-                compare_instances(&steps, group, None, report, run_label)?;
+                compare_instances(&steps, group, None, report, run_label).await?;
             }
         }
         // Every process of every instance at once.
@@ -1164,6 +1237,10 @@ async fn create_instances(
         "host.docker.internal".to_string()
     };
     let mut instances = Vec::new();
+    // The `--spiced` target of each instance, in `instances` order.
+    let mut instance_targets: Vec<String> = Vec::new();
+    // A shared source's namespace, created by the first instance.
+    let mut shared_namespaces: BTreeMap<String, crate::source::Namespace> = BTreeMap::new();
     for target in &options.targets {
         for (variant_name, variant) in variants {
             if !when_matches(&variant.when, combo) {
@@ -1179,10 +1256,29 @@ async fn create_instances(
             let mut namespaces = BTreeMap::new();
             let mut source_ctx = Map::new();
             for (name, src) in &sources.by_name {
-                let namespace = format!("i{index}_{}", sanitize(variant_name));
-                let created = src.create_namespace(&namespace).await?;
+                let shared = sources.shared.contains(name);
+                let namespace = if shared {
+                    "shared".to_string()
+                } else {
+                    format!("i{index}_{}", sanitize(variant_name))
+                };
+                let created = match shared_namespaces.get(name) {
+                    Some(created) if shared => created.clone(),
+                    _ => {
+                        let created = src.create_namespace(&namespace).await?;
+                        if shared {
+                            shared_namespaces.insert(name.clone(), created.clone());
+                        }
+                        created
+                    }
+                };
                 let mut entry = created.extra;
                 entry.insert("namespace".into(), json!(namespace));
+                if let Some(container) = src.container()
+                    && let Some(ip) = container.bridge_ip().await?
+                {
+                    entry.insert("container_ip".into(), json!(ip));
+                }
                 let kind = sources.kinds.get(name).map_or("", String::as_str);
                 let (from_prefix, from_suffix, file_based) = table_from(kind, &entry);
                 let mut table_params = created.params.clone();
@@ -1213,11 +1309,14 @@ async fn create_instances(
             } else {
                 loopback_ip
             };
+            // Spice derives replication slot names from this, so instances
+            // sharing a source do not take each other's slots.
+            let instance_id = format!("{run_id}-{index}");
             let context = json!({
                 "sources": source_ctx,
                 "matrix": combo,
                 "variant": { "name": variant_name },
-                "instance": { "name": label, "dir": dir.display().to_string(), "port": crate::docker::free_port_on(node_ip)?,
+                "instance": { "name": label, "id": instance_id, "dir": dir.display().to_string(), "port": crate::docker::free_port_on(node_ip)?,
                     "executor_port": crate::docker::free_port_on(node_ip)?, "http_port": http_port,
                     "flight_port": crate::docker::free_port_on(node_ip)?,
                     "host_from_container": host_from_container },
@@ -1305,9 +1404,7 @@ async fn create_instances(
                     );
                 }
             }
-            // Spice derives replication slot names from this, so instances
-            // sharing a source do not take each other's slots.
-            env.insert("SPICE_INSTANCE_ID".into(), format!("{run_id}-{index}"));
+            env.insert("SPICE_INSTANCE_ID".into(), instance_id.clone());
             let first_binary = options
                 .from_override
                 .as_ref()
@@ -1397,7 +1494,9 @@ async fn create_instances(
             if let Some(port) = port("http_port") {
                 spiced.set_http_port(port);
             }
-            spiced.set_http_on_every_interface(rootless_reach);
+            spiced.set_http_on_every_interface(
+                rootless_reach || variant.http_bind == crate::script::HttpBind::EveryInterface,
+            );
             if let Some(port) = port("flight_port") {
                 spiced.set_flight_port(port);
             }
@@ -1407,6 +1506,7 @@ async fn create_instances(
                 spiced_args.extend(scheduler.iter().cloned());
             }
             spiced.set_extra_args(spiced_args);
+            instance_targets.push(target.name.clone());
             instances.push(Instance {
                 label,
                 variant: variant_name.clone(),
@@ -1428,14 +1528,61 @@ async fn create_instances(
                 context: context_for_steps,
                 spice_cli: options.spice_cli.clone(),
                 background: BTreeMap::new(),
+                stopped_background: BTreeMap::new(),
                 cache_dir: options.work_dir.join("cache"),
                 corpus_started: BTreeMap::new(),
                 sidecar,
                 key_room: None,
+                samples: None,
             });
         }
     }
+    // Every instance's steps can name every instance's `SPICE_INSTANCE_ID`,
+    // as `${instances.<name>.id}`.
+    let contexts = {
+        let identities: Vec<InstanceIdentity<'_>> = instances
+            .iter()
+            .zip(&instance_targets)
+            .map(|(instance, target)| InstanceIdentity {
+                target,
+                variant: &instance.variant,
+                id: &instance.context["instance"]["id"],
+            })
+            .collect();
+        instances_contexts(&identities)
+    };
+    for (instance, context) in instances.iter_mut().zip(contexts) {
+        instance.context["instances"] = context;
+    }
     Ok(instances)
+}
+
+/// What `${instances.<name>.id}` resolves against for one instance.
+struct InstanceIdentity<'a> {
+    /// The `--spiced` target the instance runs.
+    target: &'a str,
+    variant: &'a str,
+    id: &'a Value,
+}
+
+/// Each instance's `instances` placeholder mapping, in `identities` order:
+/// its own target's instances, by variant name. A script that names another
+/// instance runs one `--spiced` target at a time (see
+/// [`crate::script::Script::shares_state_across_instances`]), so a name never
+/// reaches another target's instance.
+fn instances_contexts(identities: &[InstanceIdentity<'_>]) -> Vec<Value> {
+    identities
+        .iter()
+        .map(|own| {
+            Value::Object(
+                identities
+                    .iter()
+                    .filter(|other| other.target == own.target)
+                    .map(|other| (other.variant.to_string(), json!({ "id": other.id })))
+                    .collect(),
+            )
+        })
+        .collect()
 }
 
 /// The sidecar of the instance whose placeholders are `context`, in a
@@ -1495,6 +1642,7 @@ fn is_source_step(action: &Action) -> bool {
             | Action::StopSource(_)
             | Action::PauseSource(_)
             | Action::UnpauseSource(_)
+            | Action::ProxyFault { .. }
             | Action::Sleep(_)
     )
 }
@@ -1510,7 +1658,7 @@ async fn run_lockstep(
     for step in steps {
         if is_source_step(&step.action) {
             let outcome = run_source_step(&step.action, sources).await;
-            record(report, run_label, "all", step, outcome);
+            record(report, run_label, "all", step, outcome, None);
             continue;
         }
         let shared: &Sources = sources;
@@ -1526,7 +1674,8 @@ async fn run_lockstep(
         .await;
         for (instance, mut outcome) in outcomes {
             note_broken(instance, step, &mut outcome).await;
-            record(report, run_label, &instance.label, step, outcome);
+            let samples = instance.samples.take();
+            record(report, run_label, &instance.label, step, outcome, samples);
         }
     }
 }
@@ -1549,7 +1698,8 @@ async fn run_sequential(
             run_instance_step(script, instance, step, sources).await
         };
         note_broken(instance, step, &mut outcome).await;
-        record(report, run_label, &instance.label, step, outcome);
+        let samples = instance.samples.take();
+        record(report, run_label, &instance.label, step, outcome, samples);
     }
 }
 
@@ -1603,7 +1753,15 @@ async fn run_independent(
                     _ => run_instance_step(script, instance, step, sources).await,
                 };
                 note_broken(instance, step, &mut outcome).await;
-                record(&mut part, run_label, &instance.label, step, outcome);
+                let samples = instance.samples.take();
+                record(
+                    &mut part,
+                    run_label,
+                    &instance.label,
+                    step,
+                    outcome,
+                    samples,
+                );
             }
             stop_processes(instance).await;
             part
@@ -1615,6 +1773,7 @@ async fn run_independent(
         }
         report.passed += part.passed;
         report.failures.extend(part.failures);
+        report.timings.extend(part.timings);
     }
 }
 
@@ -1742,11 +1901,27 @@ fn base_release_feature_gap(log: &str, version: &str, spec: &str) -> Option<Stri
     ))
 }
 
-fn record(report: &mut Report, run_label: &str, who: &str, step: &Step, outcome: Result<String>) {
+fn record(
+    report: &mut Report,
+    run_label: &str,
+    who: &str,
+    step: &Step,
+    outcome: Result<String>,
+    samples: Option<Samples>,
+) {
     let what = describe_step(step);
     match outcome {
         Ok(detail) => {
             report.passed += 1;
+            if let Some(samples) = samples {
+                report.timings.push(StepTiming {
+                    run: run_label.to_string(),
+                    who: who.to_string(),
+                    step: step.index,
+                    what: what.clone(),
+                    samples,
+                });
+            }
             say!("   ok   {who:<20} {:>3} {what}{detail}", step.index);
         }
         Err(e) => {
@@ -1889,6 +2064,10 @@ fn apply_patch(instance: &mut Instance, patch: Option<&VariantSpec>) -> Result<(
         patch.env.is_empty(),
         "a start's `patch` cannot change `env`; an instance's environment is fixed when it is created"
     );
+    ensure!(
+        patch.http_bind == crate::script::HttpBind::Loopback,
+        "a start's `patch` cannot change `http-bind`; an instance's listeners are fixed when it is created"
+    );
     let resolved = VariantSpec {
         spicepod: patch
             .spicepod
@@ -1906,6 +2085,7 @@ fn apply_patch(instance: &mut Instance, patch: Option<&VariantSpec>) -> Result<(
             .map(|(k, v)| Ok((k.clone(), template::substitute(v, &instance.context)?)))
             .collect::<Result<_>>()?,
         env: patch.env.clone(),
+        http_bind: crate::script::HttpBind::Loopback,
         when: Map::new(),
     };
     template::apply_variant(&mut instance.spicepod, &resolved)?;
@@ -1926,7 +2106,7 @@ fn namespace(instance: &Instance, source: &str) -> Result<String> {
 }
 
 /// Every instance must have given the same final answer to every query.
-fn compare_instances(
+async fn compare_instances(
     steps: &[Step],
     instances: &[&Instance],
     compare_to: Option<&str>,
@@ -1958,7 +2138,16 @@ fn compare_instances(
         };
         let mut mismatches = String::new();
         for (label, answer) in rest {
-            if let Some(diff) = compare::compare(label, &q.sql, answer, base, q.expect_empty)? {
+            if let Some(diff) = compare::compare_mode_async(
+                label,
+                &q.sql,
+                answer,
+                base,
+                q.expect_empty,
+                q.comparison,
+            )
+            .await?
+            {
                 let _ = writeln!(mismatches, "{label} vs {base_label}: {diff}");
             }
         }
@@ -2095,6 +2284,47 @@ steps: [{ start: {} }]
                 .contains("unknown placeholder '${instance.flight_port}'"),
             "{err}"
         );
+    }
+
+    /// `${instances.<variant>.id}` names that variant's instance on the
+    /// instance's own target, and never another target's.
+    #[test]
+    fn instance_names_resolve_within_the_own_target() {
+        let ids = [
+            json!("rel-a"),
+            json!("rel-b"),
+            json!("dev-a"),
+            json!("dev-b"),
+        ];
+        let identities = [
+            ("release", "a"),
+            ("release", "b"),
+            ("dev", "a"),
+            ("dev", "b"),
+        ]
+        .iter()
+        .zip(&ids)
+        .map(|(&(target, variant), id)| InstanceIdentity {
+            target,
+            variant,
+            id,
+        })
+        .collect::<Vec<_>>();
+        let contexts = instances_contexts(&identities);
+        assert_eq!(
+            contexts[1],
+            json!({ "a": { "id": "rel-a" }, "b": { "id": "rel-b" } })
+        );
+        assert_eq!(
+            contexts[3],
+            json!({ "a": { "id": "dev-a" }, "b": { "id": "dev-b" } })
+        );
+        let render = |at: usize, text: &str| {
+            crate::template::substitute_text(text, &json!({ "instances": contexts[at] }))
+                .expect("placeholder resolves")
+        };
+        assert_eq!(render(1, "${instances.a.id}"), "rel-a");
+        assert_eq!(render(3, "${instances.a.id}"), "dev-a");
     }
 
     #[test]

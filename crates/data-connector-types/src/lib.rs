@@ -71,6 +71,13 @@ impl std::fmt::Display for ConnectorComponent {
     }
 }
 
+/// Dataset and catalog errors reach the status API, logs, and task history
+/// through `Display`. URL credentials and S3 error-body fields are stripped
+/// here even when construction-time value-based redaction did not run.
+fn redacted_source(source: impl std::fmt::Display) -> String {
+    redact::redact_message_credentials(&source.to_string())
+}
+
 #[derive(Debug, Snafu)]
 #[snafu(visibility(pub))]
 pub enum DataConnectorError {
@@ -118,14 +125,20 @@ pub enum DataConnectorError {
         connector_component: ConnectorComponent,
     },
 
-    #[snafu(display("Failed to load the {connector_component} ({dataconnector}). {source}"))]
+    #[snafu(display(
+        "Failed to load the {connector_component} ({dataconnector}). {}",
+        redacted_source(source)
+    ))]
     UnableToGetReadProvider {
         dataconnector: String,
         connector_component: ConnectorComponent,
         source: Box<dyn std::error::Error + Send + Sync>,
     },
 
-    #[snafu(display("Failed to load the {connector_component} ({dataconnector}). {source}"))]
+    #[snafu(display(
+        "Failed to load the {connector_component} ({dataconnector}). {}",
+        redacted_source(source)
+    ))]
     UnableToGetReadWriteProvider {
         dataconnector: String,
         connector_component: ConnectorComponent,
@@ -133,7 +146,8 @@ pub enum DataConnectorError {
     },
 
     #[snafu(display(
-        "Failed to set up durable write-back delivery for the {connector_component} ({dataconnector}). {source}"
+        "Failed to set up durable write-back delivery for the {connector_component} ({dataconnector}). {}",
+        redacted_source(source)
     ))]
     UnableToGetWriteBackDeliverer {
         dataconnector: String,
@@ -141,7 +155,10 @@ pub enum DataConnectorError {
         source: Box<dyn std::error::Error + Send + Sync>,
     },
 
-    #[snafu(display("Failed to setup the {connector_component} ({dataconnector}). {source}"))]
+    #[snafu(display(
+        "Failed to setup the {connector_component} ({dataconnector}). {}",
+        redacted_source(source)
+    ))]
     UnableToGetCatalogProvider {
         dataconnector: String,
         connector_component: ConnectorComponent,
@@ -149,7 +166,8 @@ pub enum DataConnectorError {
     },
 
     #[snafu(display(
-        "The {connector_component} ({dataconnector}) has been rate limited. {source}"
+        "The {connector_component} ({dataconnector}) has been rate limited. {}",
+        redacted_source(source)
     ))]
     RateLimited {
         dataconnector: String,
@@ -196,7 +214,8 @@ pub enum DataConnectorError {
     // runtime starts, so the dataset load must keep retrying until the files
     // appear rather than failing permanently. See `is_retriable`.
     #[snafu(display(
-        "No data files are yet available for the {connector_component} ({dataconnector}). {message} The runtime will keep retrying until the source data becomes available."
+        "No data files are yet available for the {connector_component} ({dataconnector}). {} The runtime will keep retrying until the source data becomes available.",
+        redact::redact_message_credentials(message)
     ))]
     ObjectStoreNoFilesAvailable {
         dataconnector: String,
@@ -241,7 +260,8 @@ pub enum DataConnectorError {
     },
 
     #[snafu(display(
-        "Failed to load the {connector_component} ({dataconnector}). An unknown Data Connector Error occurred: {source} Report a bug on GitHub: https://github.com/spiceai/spiceai/issues"
+        "Failed to load the {connector_component} ({dataconnector}). An unknown Data Connector Error occurred: {} Report a bug on GitHub: https://github.com/spiceai/spiceai/issues",
+        redacted_source(source)
     ))]
     InternalWithSource {
         dataconnector: String,
@@ -260,7 +280,8 @@ pub enum DataConnectorError {
     },
 
     #[snafu(display(
-        "Failed to load the {connector_component} ({dataconnector}). Failed to infer the table schema. Report a bug on GitHub (https://github.com/spiceai/spiceai/issues) and reference the error: {source}"
+        "Failed to load the {connector_component} ({dataconnector}). Failed to infer the table schema. Report a bug on GitHub (https://github.com/spiceai/spiceai/issues) and reference the error: {}",
+        redacted_source(source)
     ))]
     UnableToGetSchemaInternal {
         dataconnector: String,
@@ -319,7 +340,8 @@ pub enum DataConnectorError {
     },
 
     #[snafu(display(
-        "Insufficient permissions to access the {connector_component} ({dataconnector}). {source}"
+        "Insufficient permissions to access the {connector_component} ({dataconnector}). {}",
+        redacted_source(source)
     ))]
     InsufficientPermissions {
         dataconnector: String,
@@ -398,5 +420,55 @@ mod tests {
                 "{shown}"
             );
         }
+    }
+
+    fn s3_connect_error(body: String) -> DataConnectorError {
+        DataConnectorError::UnableToConnectInternal {
+            dataconnector: "s3".to_string(),
+            connector_component: ConnectorComponent::from(&DatasetSpec::new(
+                "s3://spiceai-demo-datasets/tpch/nation/",
+                "nation".into(),
+            )),
+            source: body.into(),
+        }
+    }
+
+    #[test]
+    fn s3_error_body_hides_access_key_id_in_connect_error() {
+        const KEY: &str = "AKIAMINREPRO0000TEST";
+        let body = format!(
+            "Generic {{ store: S3 }}: Server returned non-2xx status code: 403 Forbidden: \
+             <Error><Code>InvalidAccessKeyId</Code>\
+             <Message>The AWS Access Key Id you provided does not exist in our records.</Message>\
+             <AWSAccessKeyId>{KEY}</AWSAccessKeyId></Error>"
+        );
+        let shown = s3_connect_error(body).to_string();
+        assert!(!shown.contains(KEY), "{shown}");
+        assert!(
+            shown.contains("<AWSAccessKeyId>***</AWSAccessKeyId>"),
+            "{shown}"
+        );
+        assert!(shown.contains("InvalidAccessKeyId"), "{shown}");
+    }
+
+    #[test]
+    fn s3_error_body_hides_signature_does_not_match_material() {
+        const KEY: &str = "AKIAMINREPRO0000TEST";
+        const SIGNATURE: &str = "7a9c3e1f0b2d4e6a8c0e1f3b5d7a9c1e2f4b6d8a";
+        let body = format!(
+            "Generic {{ store: S3 }}: Server returned non-2xx status code: 403 Forbidden: \
+             <Error><Code>SignatureDoesNotMatch</Code>\
+             <Message>The request signature we calculated does not match the signature you provided.</Message>\
+             <AWSAccessKeyId>{KEY}</AWSAccessKeyId>\
+             <SignatureProvided>{SIGNATURE}</SignatureProvided></Error>"
+        );
+        let shown = s3_connect_error(body).to_string();
+        assert!(!shown.contains(KEY), "{shown}");
+        assert!(!shown.contains(SIGNATURE), "{shown}");
+        assert!(
+            shown.contains("<SignatureProvided>***</SignatureProvided>"),
+            "{shown}"
+        );
+        assert!(shown.contains("SignatureDoesNotMatch"), "{shown}");
     }
 }
