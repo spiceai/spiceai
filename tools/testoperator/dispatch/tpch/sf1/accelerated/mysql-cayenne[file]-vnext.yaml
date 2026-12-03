@@ -1,4 +1,5 @@
 # mysql-cayenne[file].yaml on `cayenne_vnext` (bench only).
+schedule: weekly
 tests:
   bench:
     spicepod_path: accelerated/mysql-cayenne[file]-vnext.yaml

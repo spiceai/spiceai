@@ -8,11 +8,11 @@ tests:
     runner_type: spiceai-dev-runners
     validate_results: true
     layouts:
-      - primary_key
-      - indexes
-      - sort
-      - cluster
-      - time_column
-      - primary_key,indexes
-      - primary_key,sort,time_column
-      - primary_key,indexes,sort,time_column
+    - primary_key
+    - indexes
+    - sort
+    - cluster
+    - time_column
+    - primary_key,indexes
+    - primary_key,sort,time_column
+    - primary_key,indexes,sort,time_column

@@ -1,5 +1,9 @@
 # spicecloud-cayenne[file].yaml on `cayenne_vnext` (bench only).
+schedule: weekly
 tests:
   bench:
     spicepod_path: accelerated/spicecloud-cayenne[file]-vnext.yaml
     query_set: tpcds
+    runner_type: spiceai-dev-runners
+    ready_wait: 300
+    validate_results: true
