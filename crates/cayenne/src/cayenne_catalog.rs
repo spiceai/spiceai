@@ -13518,7 +13518,10 @@ mod tests {
                 .record_partition_expressions("partitioned", &[expression.to_string()])
                 .await
                 .expect("record the expressions");
-            assert_eq!(recorded(&catalog).await, Some(partitioned_by(&["bucket(8, id)"])));
+            assert_eq!(
+                recorded(&catalog).await,
+                Some(partitioned_by(&["bucket(8, id)"]))
+            );
         }
         assert_eq!(
             catalog
@@ -13537,7 +13540,10 @@ mod tests {
             SettingsChangeAction::HoldUntilSourceReadable,
         ] {
             let error = catalog
-                .create_table(options(Some(partitioned_by(&["bucket(3, id)"])), settings_change))
+                .create_table(options(
+                    Some(partitioned_by(&["bucket(3, id)"])),
+                    settings_change,
+                ))
                 .await
                 .expect_err("a changed expression is refused");
             assert!(
@@ -13571,7 +13577,10 @@ mod tests {
                 .expect("an open without expressions is no change"),
             table_id
         );
-        assert_eq!(recorded(&catalog).await, Some(partitioned_by(&["bucket(8, id)"])));
+        assert_eq!(
+            recorded(&catalog).await,
+            Some(partitioned_by(&["bucket(8, id)"]))
+        );
 
         let db_path = test_db.strip_prefix("sqlite://").unwrap_or(&test_db);
         let _ = std::fs::remove_file(db_path);
