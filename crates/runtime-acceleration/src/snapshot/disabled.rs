@@ -16,7 +16,7 @@ limitations under the License.
 
 //! The messages for Spicepods that configure acceleration snapshots, which are
 //! disabled: their settings are ignored, and a dataset that can only be served from
-//! snapshots fails to load. An acceleration is kept in `runtime.state.location`.
+//! snapshots fails to load.
 
 /// The guide each message links to: how object-native accelerations replace each use
 /// of snapshots, and where existing snapshot files are.
@@ -35,22 +35,20 @@ pub fn snapshot_settings_ignored_warning(datasets: &[&str]) -> Option<String> {
         [dataset] => format!("dataset '{}' ignores its", dataset.escape_debug()),
         _ => format!("datasets {} ignore their", name_list(datasets)),
     };
-    let kept = if datasets.len() == 1 {
-        "This acceleration is"
-    } else {
-        "These accelerations are"
-    };
     Some(format!(
-        "Acceleration snapshots are disabled, so {subject} snapshot settings. {kept} kept in `runtime.state.location`. Remove the snapshot settings. See: {SNAPSHOTS_REMOVAL_DOCS}"
+        "Acceleration snapshots are disabled, so {subject} snapshot settings. Remove the snapshot settings. See: {SNAPSHOTS_REMOVAL_DOCS}"
     ))
 }
 
 /// The cause of the load failure of a dataset that sets `setting`
 /// (`refresh_mode: snapshot` or `file_format: snapshot`), which reads only snapshots.
+/// Instances share an acceleration only through the object-native Cayenne metastore,
+/// which needs file mode and `runtime.params.cayenne_vnext` and does not run in a
+/// cluster.
 #[must_use]
 pub fn snapshot_only_dataset_message(setting: &str) -> String {
     format!(
-        "acceleration snapshots are disabled, so `{setting}` has no data to serve. To serve an acceleration that another instance writes, give both instances the same dataset definition and `runtime.state.location`. See: {SNAPSHOTS_REMOVAL_DOCS}"
+        "acceleration snapshots are disabled, so `{setting}` has no data to serve. To serve an acceleration that another instance writes, give both instances the same dataset definition with Cayenne `mode: file`, the same `runtime.state.location`, and `runtime.params.cayenne_vnext: enabled`. Cluster mode is not supported yet. See: {SNAPSHOTS_REMOVAL_DOCS}"
     )
 }
 
@@ -95,7 +93,7 @@ mod tests {
             snapshot_settings_ignored_warning(&["orders"]).as_deref(),
             Some(
                 format!(
-                    "Acceleration snapshots are disabled, so dataset 'orders' ignores its snapshot settings. This acceleration is kept in `runtime.state.location`. Remove the snapshot settings. See: {DOCS}"
+                    "Acceleration snapshots are disabled, so dataset 'orders' ignores its snapshot settings. Remove the snapshot settings. See: {DOCS}"
                 )
                 .as_str()
             )
@@ -108,7 +106,7 @@ mod tests {
             snapshot_settings_ignored_warning(&["a", "b"]).as_deref(),
             Some(
                 format!(
-                    "Acceleration snapshots are disabled, so datasets 'a' and 'b' ignore their snapshot settings. These accelerations are kept in `runtime.state.location`. Remove the snapshot settings. See: {DOCS}"
+                    "Acceleration snapshots are disabled, so datasets 'a' and 'b' ignore their snapshot settings. Remove the snapshot settings. See: {DOCS}"
                 )
                 .as_str()
             )
@@ -117,7 +115,7 @@ mod tests {
             snapshot_settings_ignored_warning(&["a", "b", "c", "d", "e"]).as_deref(),
             Some(
                 format!(
-                    "Acceleration snapshots are disabled, so datasets 'a', 'b', 'c', 'd' and 'e' ignore their snapshot settings. These accelerations are kept in `runtime.state.location`. Remove the snapshot settings. See: {DOCS}"
+                    "Acceleration snapshots are disabled, so datasets 'a', 'b', 'c', 'd' and 'e' ignore their snapshot settings. Remove the snapshot settings. See: {DOCS}"
                 )
                 .as_str()
             )
@@ -130,7 +128,7 @@ mod tests {
             snapshot_settings_ignored_warning(&["a", "b", "c", "d", "e", "f", "g"]).as_deref(),
             Some(
                 format!(
-                    "Acceleration snapshots are disabled, so datasets 'a', 'b', 'c', 'd', 'e' and 2 more ignore their snapshot settings. These accelerations are kept in `runtime.state.location`. Remove the snapshot settings. See: {DOCS}"
+                    "Acceleration snapshots are disabled, so datasets 'a', 'b', 'c', 'd', 'e' and 2 more ignore their snapshot settings. Remove the snapshot settings. See: {DOCS}"
                 )
                 .as_str()
             )
@@ -149,7 +147,7 @@ mod tests {
         assert_eq!(
             snapshot_only_dataset_message("refresh_mode: snapshot"),
             format!(
-                "acceleration snapshots are disabled, so `refresh_mode: snapshot` has no data to serve. To serve an acceleration that another instance writes, give both instances the same dataset definition and `runtime.state.location`. See: {DOCS}"
+                "acceleration snapshots are disabled, so `refresh_mode: snapshot` has no data to serve. To serve an acceleration that another instance writes, give both instances the same dataset definition with Cayenne `mode: file`, the same `runtime.state.location`, and `runtime.params.cayenne_vnext: enabled`. Cluster mode is not supported yet. See: {DOCS}"
             )
         );
     }

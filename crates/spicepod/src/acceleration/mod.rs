@@ -34,8 +34,7 @@ pub enum RefreshMode {
     Changes,
     Caching,
     /// Deprecated: acceleration snapshots are disabled, so a dataset with this
-    /// refresh mode fails to load. An acceleration is kept in
-    /// `runtime.state.location`.
+    /// refresh mode fails to load when its acceleration is enabled.
     #[cfg_attr(feature = "schemars", schemars(extend("deprecated" = true)))]
     Snapshot,
 }
@@ -640,8 +639,7 @@ pub struct Acceleration {
     )]
     pub partition_by: Vec<PartitionedBy>,
 
-    /// Deprecated and ignored: acceleration snapshots are disabled, and an
-    /// acceleration is kept in `runtime.state.location`.
+    /// Deprecated and ignored: acceleration snapshots are disabled.
     #[serde(default, skip_serializing_if = "is_default_snapshot_behavior")]
     #[cfg_attr(feature = "schemars", schemars(extend("deprecated" = true)))]
     pub snapshots: SnapshotBehavior,

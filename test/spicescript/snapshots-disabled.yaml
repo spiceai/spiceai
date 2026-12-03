@@ -1,13 +1,14 @@
 name: snapshots-disabled
-duration: 24s
+duration: 25s
 description: >
   Acceleration snapshots are disabled. A dataset with `snapshots: enabled`
   loads its rows from its source, creates no snapshot after a refresh, and Spice
   warns that its snapshot settings are ignored, as it does for the top-level
   `snapshots` section. The snapshot routes answer `404` like any unknown route.
   A dataset with `refresh_mode: snapshot` or `file_format: snapshot` fails to
-  load with an error naming the setting, and the other datasets load. Both
-  metastores behave the same.
+  load with an error naming the setting, and the other datasets load, including
+  one whose disabled acceleration sets `refresh_mode: snapshot`. A hot reload
+  repeats both warnings. Both metastores behave the same.
 
 sources:
   duck: { kind: duckdb }
@@ -38,6 +39,7 @@ spicepod:
 
 defaults:
   compare-variants: false
+  spiced-args: [--pods-watcher-enabled]
 
 steps:
   - source-exec:
@@ -49,7 +51,7 @@ steps:
     expect: { rows: [['1', 'a'], ['2', 'b'], ['3', null]] }
   - assert-log:
       count:
-        "Acceleration snapshots are disabled, so dataset 'items' ignores its snapshot settings\\. This acceleration is kept in `runtime\\.state\\.location`\\. Remove the snapshot settings\\. See: https://spiceai\\.org/docs/features/data-acceleration/snapshots#removal": 1
+        "Acceleration snapshots are disabled, so dataset 'items' ignores its snapshot settings\\. Remove the snapshot settings\\. See: https://spiceai\\.org/docs/features/data-acceleration/snapshots#removal": 1
         "The top-level `snapshots` section is ignored because acceleration snapshots are disabled\\. Remove the section\\. See: https://spiceai\\.org/docs/features/data-acceleration/snapshots#removal": 1
 
   # A snapshot was created after each refresh: none is, or even attempted, and
@@ -80,8 +82,9 @@ steps:
   - query: SELECT id, v FROM items ORDER BY id
     expect: { rows: [['1', 'a'], ['2', 'b'], ['3', null], ['4', 'd']] }
 
-  # Datasets that read only snapshots fail to load, each with its own error, and
-  # `items` still loads.
+  # Datasets that read only snapshots fail to load, each with its own error.
+  # `items` still loads, and so does `federated`: its acceleration is disabled, so
+  # its `refresh_mode` is ignored and it is served from the source.
   - restart:
       ready: false
       patch:
@@ -98,10 +101,14 @@ steps:
             - from: s3://snapshots-disabled/snapshots/
               name: snapshot_files
               params: { file_format: snapshot }
+            - from: duckdb:items
+              name: federated
+              params: ${sources.duck.params}
+              acceleration: { enabled: false, refresh_mode: snapshot, snapshots: enabled }
   - assert-log:
       count:
-        "Failed to load dataset 'reader': acceleration snapshots are disabled, so `refresh_mode: snapshot` has no data to serve\\. To serve an acceleration that another instance writes, give both instances the same dataset definition and `runtime\\.state\\.location`\\. See: https://spiceai\\.org/docs/features/data-acceleration/snapshots#removal": 1
-        "Failed to load dataset 'snapshot_files': acceleration snapshots are disabled, so `file_format: snapshot` has no data to serve\\. To serve an acceleration that another instance writes, give both instances the same dataset definition and `runtime\\.state\\.location`\\. See: https://spiceai\\.org/docs/features/data-acceleration/snapshots#removal": 1
+        "Failed to load dataset 'reader': acceleration snapshots are disabled, so `refresh_mode: snapshot` has no data to serve\\. To serve an acceleration that another instance writes, give both instances the same dataset definition with Cayenne `mode: file`, the same `runtime\\.state\\.location`, and `runtime\\.params\\.cayenne_vnext: enabled`\\. Cluster mode is not supported yet\\. See: https://spiceai\\.org/docs/features/data-acceleration/snapshots#removal": 1
+        "Failed to load dataset 'snapshot_files': acceleration snapshots are disabled, so `file_format: snapshot` has no data to serve\\. To serve an acceleration that another instance writes, give both instances the same dataset definition with Cayenne `mode: file`, the same `runtime\\.state\\.location`, and `runtime\\.params\\.cayenne_vnext: enabled`\\. Cluster mode is not supported yet\\. See: https://spiceai\\.org/docs/features/data-acceleration/snapshots#removal": 1
     eventually: 30s
   - query: SELECT id, v FROM items ORDER BY id
     expect: { rows: [['1', 'a'], ['2', 'b'], ['3', null], ['4', 'd']] }
@@ -110,3 +117,19 @@ steps:
     expect-error: true
   - query: SELECT * FROM snapshot_files
     expect-error: true
+  - query: SELECT id, v FROM federated ORDER BY id
+    expect: { rows: [['1', 'a'], ['2', 'b'], ['3', null], ['4', 'd']] }
+    eventually: 30s
+
+  # A hot reload warns again about the section and `items`, once each: one warning
+  # for each of the three starts, and one for the reload. The warning names only
+  # `items`, not the disabled acceleration of `federated`.
+  - edit-spicepod:
+      datasets:
+        federated: { description: reloaded }
+  - assert-log:
+      count:
+        "Acceleration snapshots are disabled, so dataset 'items' ignores its snapshot settings\\. Remove the snapshot settings\\. See: https://spiceai\\.org/docs/features/data-acceleration/snapshots#removal": 4
+        "The top-level `snapshots` section is ignored because acceleration snapshots are disabled\\. Remove the section\\. See: https://spiceai\\.org/docs/features/data-acceleration/snapshots#removal": 4
+    eventually: 30s
+  - assert-log: { lacks: ['ignore their snapshot settings'] }

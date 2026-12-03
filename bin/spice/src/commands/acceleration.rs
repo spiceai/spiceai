@@ -25,7 +25,7 @@ use clap::{Args, Subcommand};
 #[derive(Args, Debug)]
 #[command(
     about = "Deprecated: acceleration snapshots are disabled",
-    long_about = "Deprecated: acceleration snapshots are disabled, so each subcommand fails. An acceleration is kept in `runtime.state.location`."
+    long_about = "Deprecated: acceleration snapshots are disabled, so each subcommand fails."
 )]
 pub struct AccelerationArgs {
     #[command(subcommand)]

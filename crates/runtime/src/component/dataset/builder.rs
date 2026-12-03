@@ -198,7 +198,9 @@ impl TryFrom<spicepod_dataset::Dataset> for DatasetBuilder {
 }
 
 /// The setting of `dataset` that makes it read only acceleration snapshots, which are
-/// disabled: such a dataset has no data to serve, so it fails to load.
+/// disabled: such a dataset has no data to serve, so it fails to load. A disabled
+/// acceleration's `refresh_mode` is ignored, as its other settings are, and the
+/// dataset is served from its source.
 pub(crate) fn snapshot_only_setting(dataset: &spicepod_dataset::Dataset) -> Option<&'static str> {
     if dataset
         .params
@@ -211,7 +213,8 @@ pub(crate) fn snapshot_only_setting(dataset: &spicepod_dataset::Dataset) -> Opti
         .acceleration
         .as_ref()
         .is_some_and(|acceleration| {
-            acceleration.refresh_mode == Some(spicepod_acceleration::RefreshMode::Snapshot)
+            acceleration.enabled
+                && acceleration.refresh_mode == Some(spicepod_acceleration::RefreshMode::Snapshot)
         })
         .then_some("refresh_mode: snapshot")
 }

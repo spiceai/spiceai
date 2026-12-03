@@ -298,8 +298,7 @@ pub struct SpicepodDefinition {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub management: Option<Management>,
 
-    /// Deprecated and ignored: acceleration snapshots are disabled, and an
-    /// acceleration is kept in `runtime.state.location`.
+    /// Deprecated and ignored: acceleration snapshots are disabled.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "schemars", schemars(extend("deprecated" = true)))]
     pub snapshots: Option<Snapshots>,

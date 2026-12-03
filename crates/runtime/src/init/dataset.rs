@@ -175,19 +175,24 @@ pub(crate) fn warn_about_acceleration_block(
     }
 }
 
-/// Warn once about every dataset whose acceleration snapshot settings are ignored,
-/// because acceleration snapshots are disabled. A dataset that reads only snapshots
-/// is left out: it fails to load with its own error.
+/// Warn about the snapshot settings of `app` that are ignored because acceleration
+/// snapshots are disabled: the top-level `snapshots` section, and once for every
+/// dataset with an enabled acceleration that sets them. A dataset that reads only
+/// snapshots is left out: it fails to load with its own error.
 pub(crate) fn warn_about_snapshot_settings(app: &App) {
+    if app.snapshots.is_some() {
+        tracing::warn!(
+            "{}",
+            runtime_acceleration::snapshot::disabled::section_ignored_warning()
+        );
+    }
     let datasets: Vec<&str> = app
         .datasets
         .iter()
         .filter(|dataset| {
-            dataset
-                .acceleration
-                .as_ref()
-                .is_some_and(spicepod::acceleration::Acceleration::sets_snapshot_settings)
-                && crate::component::dataset::builder::snapshot_only_setting(dataset).is_none()
+            dataset.acceleration.as_ref().is_some_and(|acceleration| {
+                acceleration.enabled && acceleration.sets_snapshot_settings()
+            }) && crate::component::dataset::builder::snapshot_only_setting(dataset).is_none()
         })
         .map(|dataset| dataset.name.as_str())
         .collect();
@@ -322,12 +327,6 @@ impl Runtime {
                 )
             {
                 tracing::warn!("{warning}");
-            }
-            if app.snapshots.is_some() {
-                tracing::warn!(
-                    "{}",
-                    runtime_acceleration::snapshot::disabled::section_ignored_warning()
-                );
             }
             warn_about_snapshot_settings(&app);
         }
