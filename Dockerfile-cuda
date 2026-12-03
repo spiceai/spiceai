@@ -10,6 +10,8 @@ RUN apt update \
     && apt install --yes pkg-config libssl-dev build-essential libsqlite3-dev cmake protobuf-compiler unixodbc-dev curl \
     && rm -rf /var/lib/{apt,dpkg,cache,log}
 
+# The global RUST_VERSION above, which a stage reads only once it declares it again.
+ARG RUST_VERSION
 # rustup from the rustup-init .github/ci-cache/pins.json pins, checked against its SHA-256
 # before it runs; check_ci_cache_pins.py keeps these values equal to the pins.
 ARG RUSTUP_VERSION=1.29.3

@@ -21,7 +21,8 @@ runs:
         if [ ! -e "$workspace" ] && [ ! -L "$workspace" ]; then
           exit 0
         fi
-        if [ -d "$workspace" ] && [ ! -L "$workspace" ] && [ -z "$(ls -A "$workspace")" ]; then
+        # Empty only when the listing succeeds: a workspace it cannot read lists as nothing too.
+        if [ -d "$workspace" ] && [ ! -L "$workspace" ] && listing="$(ls -A "$workspace" 2>/dev/null)" && [ -z "$listing" ]; then
           echo "The workspace is empty."
           exit 0
         fi

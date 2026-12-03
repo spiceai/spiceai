@@ -179,12 +179,32 @@ jobs:
           ref: trunk
           persist-credentials: false
 
+      # A version without release notes is published as a pre-release (get_release_version.py),
+      # and the cold-start baseline and `X.Y.x` resolve among the recorded releases, so only a
+      # release GitHub shows as published and final is recorded.
+      - name: Check that the release is a full release
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          state="$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json isDraft,isPrerelease \
+            --jq 'if .isDraft then "a draft" elif .isPrerelease then "a pre-release" else "full" end')"
+          if [ "$state" != full ]; then
+            echo "::notice::$RELEASE_TAG is $state on GitHub, so it is not recorded, and trunk's checks do not run it."
+            echo "record=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "record=true" >> "$GITHUB_OUTPUT"
+
       - name: Download SHA256SUMS
+        if: steps.release.outputs.record == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --pattern SHA256SUMS --dir "$RUNNER_TEMP/release"
 
       - name: Verify SHA256SUMS's build attestation
+        if: steps.release.outputs.record == 'true'
         uses: $/.github/actions/verify-attestation
         with:
           file: ${{ runner.temp }}/release/SHA256SUMS
@@ -192,6 +212,7 @@ jobs:
           source-commit: ${{ needs.resolve.outputs.commit }}
 
       - name: Open the pull request that records the release
+        if: steps.release.outputs.record == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           # Never fall back to an interactive prompt; fail fast if the push is refused.
@@ -204,13 +225,37 @@ jobs:
             exit 0
           fi
           branch="release-digests/$RELEASE_TAG"
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git switch -c "$branch"
-          git add .github/release-digests.json
-          git commit -q -m "ci: record $RELEASE_TAG's spiced digests"
-          git -c credential.helper='' -c credential.interactive=false \
-            push -q "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "HEAD:refs/heads/$branch"
+          remote="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          remote_git() { git -c credential.helper='' -c credential.interactive=false "$@"; }
+          # A retry finds what an earlier attempt left: its pull request, or its branch, pushed
+          # before `gh pr create` failed. A new commit pushed over that branch would be refused.
+          open_pr="$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$branch" --base trunk --state open \
+            --json url --jq '.[0].url // ""')"
+          if [ -n "$open_pr" ]; then
+            echo "The pull request that records $RELEASE_TAG is already open: $open_pr"
+            exit 0
+          fi
+          if [ -n "$(remote_git ls-remote --heads "$remote" "refs/heads/$branch")" ]; then
+            # Reuse the branch only if it records this release with these digests.
+            remote_git fetch -q --depth 1 "$remote" "+refs/heads/$branch:refs/remotes/pushed/$branch"
+            pushed="$RUNNER_TEMP/pushed-release-digests.json"
+            git show "refs/remotes/pushed/$branch:.github/release-digests.json" > "$pushed"
+            before="$(git hash-object "$pushed")"
+            python3 .github/scripts/record_release_digests.py --tag "$RELEASE_TAG" \
+              --sums "$RUNNER_TEMP/release/SHA256SUMS" --digests "$pushed"
+            if [ "$(git hash-object "$pushed")" != "$before" ]; then
+              echo "::error::Branch $branch exists but does not record $RELEASE_TAG. Delete the branch, then run this job again."
+              exit 1
+            fi
+            echo "Opening the pull request from $branch, which an earlier attempt pushed."
+          else
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git switch -c "$branch"
+            git add .github/release-digests.json
+            git commit -q -m "ci: record $RELEASE_TAG's spiced digests"
+            remote_git push -q "$remote" "HEAD:refs/heads/$branch"
+          fi
           gh pr create --repo "$GITHUB_REPOSITORY" --base trunk --head "$branch" \
             --title "ci: record $RELEASE_TAG's spiced digests" \
             --body "Records the spiced archive digests of $RELEASE_TAG from its attested SHA256SUMS in .github/release-digests.json, so trunk's upgrade scripts and benchmarks can run it. Opened by publish_release run $GITHUB_RUN_ID."

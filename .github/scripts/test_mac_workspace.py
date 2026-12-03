@@ -91,6 +91,14 @@ class CleanMacWorkspaceTest(unittest.TestCase):
         self.assertTrue(self.workspace.is_dir())
         self.assertEqual(list(self.workspace.iterdir()), [])
 
+    def test_a_workspace_it_cannot_list_is_emptied_not_taken_for_empty(self):
+        # Write and search, no read: `ls` fails and prints nothing, which is not an empty workspace.
+        self.workspace.chmod(0o300)
+        proc = self.run_step()
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertNotIn("The workspace is empty.", proc.stdout)
+        self.assertEqual(list(self.workspace.iterdir()), [])
+
     def test_a_locked_parent_directory_cannot_block_the_next_job(self):
         parent = self.workspace.parent
         parent.chmod(0o555)
