@@ -311,6 +311,12 @@ pub enum Error {
     #[snafu(display("Table '{table}' may be in an inconsistent state: {message}"))]
     IncompleteWrite { table: String, message: String },
 
+    /// A transaction across datasets whose outcome Spice could not learn: it
+    /// committed on all of them or on none. The message names the datasets,
+    /// what each refuses until Spice learns the outcome, and the cause.
+    #[snafu(display("{message}"))]
+    TransactionOutcomeUnknown { message: String },
+
     /// Operation is not yet implemented.
     #[snafu(display("Unsupported operation: {operation}"))]
     Unsupported { operation: &'static str },

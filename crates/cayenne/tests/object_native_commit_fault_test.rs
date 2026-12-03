@@ -907,6 +907,125 @@ mod data_path {
         )
     }
 
+    /// The rows of `name` are exactly ids `1..=last`, each once, with
+    /// `v = id * 10`: `last` rows, `last` distinct ids from 1 to `last`, and
+    /// no row whose `v` is not `id * 10`.
+    async fn holds_exactly(ctx: &SessionContext, name: &str, last: i64) -> bool {
+        scalars(
+            ctx,
+            &format!(
+                "SELECT count(*), count(DISTINCT id), min(id), max(id), \
+                 sum(CASE WHEN v = id * 10 THEN 0 ELSE 1 END) FROM {name}"
+            ),
+        )
+        .await
+        .is_ok_and(|totals| totals == [last, last, 1, last, 0])
+    }
+
+    /// A transaction across datasets whose decision write is lost, landed or
+    /// not, while its decision cannot be read: COMMIT cannot learn the
+    /// outcome and says so, naming both datasets and that they reload on their
+    /// own. Both tables refuse queries and ask to be reloaded. Once the
+    /// location answers, both datasets hold exactly the transaction's rows or
+    /// neither does, after the reload and after a restart.
+    async fn decision_outcome_unknown(landed: bool) {
+        let faults = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
+        let store: Arc<dyn ObjectStore> = Arc::clone(&faults) as Arc<dyn ObjectStore>;
+        let (catalog, accounts, ledger) = two_datasets(&store).await;
+        let native = catalog
+            .as_any()
+            .downcast_ref::<ObjectNativeCatalog>()
+            .expect("an object-native catalog");
+        let mut reopens = ["accounts", "ledger"].map(|name| {
+            native
+                .reopen_watch(name)
+                .expect("the dataset's log follows reopen requests")
+        });
+        if landed {
+            faults.arm(Op::Create, is_decision, Fault::DropResponse);
+        } else {
+            faults.fail_while(Op::Create, is_decision);
+        }
+        faults.fail_while(Op::Get, is_decision);
+        let tables = [Arc::clone(&accounts.table), Arc::clone(&ledger.table)];
+        let error = commit_across(&tables, 101, 150)
+            .await
+            .expect_err("a transaction whose outcome is unknown is not reported committed")
+            .to_string();
+        assert!(
+            error.starts_with(
+                "Failed to confirm the transaction across datasets 'accounts' and 'ledger' (cayenne): Spice could not learn whether it committed, so it committed on both datasets or on neither. Until Spice learns which, both datasets refuse writes and queries, and Spice reloads them on its own once the state location answers. Check whether the transaction's changes are visible before retrying it. Cause: "
+            ) && !error.contains("Restart"),
+            "landed={landed}: {error}"
+        );
+        for (placed, name) in [(&accounts, "accounts"), (&ledger, "ledger")] {
+            let refused = count(&placed.ctx, name)
+                .await
+                .expect_err("the table refuses queries until it is reloaded")
+                .to_string();
+            assert!(
+                refused.contains("writes and queries are refused until the dataset reloads"),
+                "landed={landed}: {refused}"
+            );
+        }
+        faults.clear_rules();
+        for reopen in &mut reopens {
+            tokio::time::timeout(std::time::Duration::from_secs(30), reopen.changed())
+                .await
+                .expect("each table asks to be reloaded once its log serves reads")
+                .expect("the log is open");
+        }
+        // The reload the runtime makes: new providers over the same catalog.
+        let last = if landed { 150 } else { 100 };
+        let accounts = place_with_key(
+            &store,
+            &catalog,
+            "accounts",
+            false,
+            Some(accounts.data_url.clone()),
+            true,
+        )
+        .await;
+        let ledger = place_with_key(
+            &store,
+            &catalog,
+            "ledger",
+            false,
+            Some(ledger.data_url.clone()),
+            true,
+        )
+        .await;
+        eventually("both datasets hold the transaction's outcome", || async {
+            holds_exactly(&accounts.ctx, "accounts", last).await
+                && holds_exactly(&ledger.ctx, "ledger", last).await
+        })
+        .await;
+        let restarted: Arc<dyn MetadataCatalog> = Arc::new(super::data_path::catalog(&store).await);
+        for (placed, name) in [(&accounts, "accounts"), (&ledger, "ledger")] {
+            let reopened = place_with_key(
+                &store,
+                &restarted,
+                name,
+                false,
+                Some(placed.data_url.clone()),
+                true,
+            )
+            .await;
+            assert!(
+                holds_exactly(&reopened.ctx, name, last).await,
+                "landed={landed}: a restart serves the same outcome on '{name}'"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_transaction_whose_outcome_is_unknown_commits_on_both_datasets_or_neither() {
+        tokio::join!(
+            decision_outcome_unknown(true),
+            decision_outcome_unknown(false)
+        );
+    }
+
     /// A cross-dataset transaction whose decision lands with its response lost:
     /// the coordinator reads the decision back and reports the commit, and both
     /// datasets have its rows, before and after a restart.
