@@ -514,7 +514,9 @@ fn match_plan(plan: &Arc<dyn ExecutionPlan>) -> Option<Matched> {
             node = single_child(node)?;
         } else if let Some(union) = node.downcast_ref::<UnionExec>() {
             // The union of the table's file scan and its in-memory rows, beneath
-            // the Cayenne scan.
+            // the Cayenne scan. Whether in-memory rows are there changes from
+            // run to run and changes no file's state, so the union is not part
+            // of the shape.
             cache.as_ref()?;
             let mut files = None;
             for input in union.inputs() {
@@ -526,7 +528,6 @@ fn match_plan(plan: &Arc<dyn ExecutionPlan>) -> Option<Matched> {
                     return None;
                 }
             }
-            parts.push(Part::Tag("union"));
             node = files?;
         } else {
             return None;
