@@ -68,11 +68,11 @@ use crate::dataset_checkpoint::DatasetCheckpointerFactory;
 
 mod behavior;
 pub mod directory_archive;
+pub mod disabled;
 pub mod engine;
 pub mod metrics;
 pub mod notifications;
 mod retention;
-pub mod section_deprecation;
 mod writer_lease;
 pub use crate::layout::AccelerationLayout;
 pub use behavior::{SNAPSHOTS_ENTERPRISE_ONLY_MESSAGE, SnapshotBehavior, snapshots_enabled};

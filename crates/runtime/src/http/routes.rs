@@ -443,10 +443,6 @@ pub(crate) fn routes(
             "/v1/datasets/{name}/acceleration",
             patch(v1::datasets::acceleration),
         )
-        .route(
-            "/v1/datasets/{name}/acceleration/snapshots/current",
-            post(v1::snapshots::set_current_snapshot),
-        )
         .route("/v1/packages/generate", generate_package)
         .route("/v1/queries/{query_id}/cancel", post(v1::queries::cancel))
         .route_layer(middleware::from_fn(v1::require_write_access));
@@ -457,14 +453,6 @@ pub(crate) fn routes(
         .route("/v1/catalogs", get(v1::catalogs::get))
         .route("/v1/functions", get(v1::functions::list))
         .route("/v1/datasets", get(v1::datasets::get))
-        .route(
-            "/v1/datasets/{name}/acceleration/snapshots",
-            get(v1::snapshots::list_snapshots),
-        )
-        .route(
-            "/v1/datasets/{name}/acceleration/snapshots/{snapshot_id}",
-            get(v1::snapshots::get_snapshot),
-        )
         .route("/v1/spicepods", get(v1::spicepods::get))
         .merge(write_router);
 

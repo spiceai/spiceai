@@ -19,15 +19,12 @@ use std::{collections::HashMap, sync::Arc, time::Duration};
 use super::{
     CheckAvailability, Dataset, Error, InvalidColumnTypeSnafu, InvalidConfigurationSnafu,
     OnSchemaChange, ReadyState, Result, TimeFormat, UnsupportedTypeAction, acceleration,
-    declared_schema, replication, snapshot_source::SnapshotSource, validate_identifier,
+    declared_schema, replication, snapshot_source::is_snapshot_format, validate_identifier,
 };
 use crate::Runtime;
 use crate::component::access::AccessMode;
 use app::App;
 use datafusion::common::TableReference;
-use runtime_acceleration::snapshot::{
-    SNAPSHOTS_ENTERPRISE_ONLY_MESSAGE, SnapshotBehavior, snapshots_enabled,
-};
 use snafu::prelude::*;
 use spicepod::{
     acceleration as spicepod_acceleration,
@@ -56,8 +53,6 @@ pub struct DatasetBuilder {
     pub time_partition_column: Option<String>,
     pub time_partition_format: Option<TimeFormat>,
     pub acceleration: Option<acceleration::Acceleration>,
-    /// The acceleration as written in the spicepod, for its snapshot settings.
-    pub acceleration_spec: Option<spicepod_acceleration::Acceleration>,
     pub embeddings: Vec<ColumnEmbeddingConfig>,
     pub app: Option<Arc<App>>,
     pub unsupported_type_action: Option<UnsupportedTypeAction>,
@@ -70,9 +65,6 @@ pub struct DatasetBuilder {
     pub drasi: Option<spicepod::drasi::Drasi>,
     pub check_availability: CheckAvailability,
     pub check_availability_interval: Option<Duration>,
-    /// Set when the dataset reads acceleration snapshots (`file_format: snapshot`). Its
-    /// acceleration is built from this once the snapshots' engine is known.
-    pub(crate) snapshot_source: Option<SnapshotSource>,
 }
 
 impl TryFrom<spicepod_dataset::Dataset> for DatasetBuilder {
@@ -90,33 +82,29 @@ impl TryFrom<spicepod_dataset::Dataset> for DatasetBuilder {
             _ => ReadyState::from(dataset.ready_state),
         };
 
-        let acceleration_spec = dataset.acceleration.clone();
+        if let Some(setting) = snapshot_only_setting(&dataset) {
+            return Err(crate::Error::DatasetReadsOnlySnapshots {
+                dataset: dataset.name,
+                setting,
+            });
+        }
 
         let metadata = dataset.metadata();
 
-        let snapshot_source =
-            SnapshotSource::from_spicepod(&dataset).context(crate::InvalidSpicepodDatasetSnafu)?;
-
-        // A snapshot dataset's acceleration block is completed only once the engine that
-        // created its snapshots is known; see `build`.
-        let acceleration = if snapshot_source.is_some() {
-            None
-        } else {
-            let name = &dataset.name;
-            dataset
-                .acceleration
-                .map(acceleration::Acceleration::try_from)
-                .transpose()
-                .map_err(|err| match err {
-                    runtime_acceleration::AccelerationParseError::AcceleratorEngineRemoved {
-                        name: engine,
-                    } => crate::Error::AcceleratedDatasetEngineRemoved {
-                        dataset: name.clone(),
-                        engine,
-                    },
-                    err => err.into(),
-                })?
-        };
+        let name = &dataset.name;
+        let acceleration = dataset
+            .acceleration
+            .map(acceleration::Acceleration::try_from)
+            .transpose()
+            .map_err(|err| match err {
+                runtime_acceleration::AccelerationParseError::AcceleratorEngineRemoved {
+                    name: engine,
+                } => crate::Error::AcceleratedDatasetEngineRemoved {
+                    dataset: name.clone(),
+                    engine,
+                },
+                err => err.into(),
+            })?;
 
         if runtime_component::vector_engine::uses_removed_vector_engine(
             dataset.vectors.as_ref(),
@@ -192,7 +180,6 @@ impl TryFrom<spicepod_dataset::Dataset> for DatasetBuilder {
             time_partition_format: dataset.time_partition_format.map(TimeFormat::from),
             embeddings: dataset.embeddings,
             acceleration,
-            acceleration_spec,
             app: None,
             unsupported_type_action: dataset
                 .unsupported_type_action
@@ -206,9 +193,27 @@ impl TryFrom<spicepod_dataset::Dataset> for DatasetBuilder {
             drasi: dataset.drasi,
             check_availability: CheckAvailability::from(dataset.check_availability),
             check_availability_interval,
-            snapshot_source,
         })
     }
+}
+
+/// The setting of `dataset` that makes it read only acceleration snapshots, which are
+/// disabled: such a dataset has no data to serve, so it fails to load.
+pub(crate) fn snapshot_only_setting(dataset: &spicepod_dataset::Dataset) -> Option<&'static str> {
+    if dataset
+        .params
+        .as_ref()
+        .is_some_and(|params| is_snapshot_format(&params.as_string_map()))
+    {
+        return Some("file_format: snapshot");
+    }
+    dataset
+        .acceleration
+        .as_ref()
+        .is_some_and(|acceleration| {
+            acceleration.refresh_mode == Some(spicepod_acceleration::RefreshMode::Snapshot)
+        })
+        .then_some("refresh_mode: snapshot")
 }
 
 impl DatasetBuilder {
@@ -227,7 +232,6 @@ impl DatasetBuilder {
             time_partition_column: None,
             time_partition_format: None,
             acceleration: None,
-            acceleration_spec: None,
             embeddings: Vec::default(),
             app: None,
             unsupported_type_action: None,
@@ -240,7 +244,6 @@ impl DatasetBuilder {
             drasi: None,
             check_availability: CheckAvailability::default(),
             check_availability_interval: None,
-            snapshot_source: None,
         })
     }
 
@@ -304,43 +307,6 @@ impl DatasetBuilder {
             dataset: self.name.to_string(),
             missing_component: "runtime".to_string(),
         })?;
-
-        if let Some(source) = self.snapshot_source.take() {
-            ensure!(
-                snapshots_enabled(),
-                InvalidConfigurationSnafu {
-                    config_key: "params.file_format",
-                    message: format!(
-                        "Dataset '{}' reads acceleration snapshots (`file_format: snapshot`), which this build of Spice does not include. {SNAPSHOTS_ENTERPRISE_ONLY_MESSAGE}",
-                        self.name
-                    ),
-                }
-            );
-            // Until its snapshots have been described the dataset has no acceleration: it
-            // is pending, and loading it resolves the engine (`resolve_snapshot_source`).
-            if let Some(engine) = runtime
-                .snapshot_sources()
-                .engine(&self.name, source.location())
-            {
-                let mut acceleration =
-                    acceleration::Acceleration::try_from(source.acceleration(&self.name, engine)?)?;
-                acceleration.snapshot_behavior = SnapshotBehavior::bootstrap_only(
-                    Arc::new(source.snapshots(&self.params)),
-                    runtime.secrets_weak(),
-                    runtime.tokio_io_runtime(),
-                );
-                self.acceleration = Some(acceleration);
-            }
-        } else if let Some(acceleration) = self.acceleration.as_mut() {
-            let spec = self.acceleration_spec.unwrap_or_default();
-            acceleration.snapshot_behavior = SnapshotBehavior::from(
-                Some(app.dataset_snapshots(&spec)),
-                spec.snapshots,
-                runtime.secrets_weak(),
-                runtime.tokio_io_runtime(),
-                spec.snapshots_compaction,
-            );
-        }
 
         self.vectors = enable_vector_store_from_column_overrides(self.vectors, &self.columns);
         self.full_text_search =

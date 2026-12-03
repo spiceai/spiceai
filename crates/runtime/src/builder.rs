@@ -599,14 +599,6 @@ impl RuntimeBuilder {
             .state
             .as_ref()
             .map(|state| runtime_state_location::StateLocationCheck::new(&state.location));
-        if let Some(check) = &state_location_check
-            && self
-                .app
-                .as_deref()
-                .is_some_and(crate::state_location::snapshots_use_runtime_state)
-        {
-            check.record_feature(runtime_state_location::StateFeature::Snapshots);
-        }
 
         // Create the shared app reference early so DataFusion, Runtime, and PartitionService share it.
         let shared_app: Arc<RwLock<Option<Arc<App>>>> = Arc::new(RwLock::new(self.app));

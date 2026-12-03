@@ -1069,15 +1069,6 @@ impl TryFrom<spicepod_acceleration::Acceleration> for Acceleration {
             }
         })?;
 
-        if matches!(
-            acceleration.snapshots_reset_expiry_on_load,
-            spicepod_acceleration::SnapshotsResetExpiryOnLoad::Enabled
-        ) {
-            tracing::warn!(
-                "Resetting expiry on load is not supported by the `{engine}` acceleration engine. Ignoring snapshots_reset_expiry_on_load."
-            );
-        }
-
         let disable_federation = parse_is_query_federation_disabled(&mut params)?;
 
         let caching_ttl = parse_caching_ttl(&mut params)?;

@@ -1,0 +1,112 @@
+name: snapshots-disabled
+duration: 24s
+description: >
+  Acceleration snapshots are disabled. A dataset with `snapshots: enabled`
+  loads its rows from its source, creates no snapshot after a refresh, and Spice
+  warns that its snapshot settings are ignored, as it does for the top-level
+  `snapshots` section. The snapshot routes answer `404` like any unknown route.
+  A dataset with `refresh_mode: snapshot` or `file_format: snapshot` fails to
+  load with an error naming the setting, and the other datasets load. Both
+  metastores behave the same.
+
+sources:
+  duck: { kind: duckdb }
+
+variants:
+  sqlite: {}
+  # The object-native Cayenne metastore (`runtime.params.cayenne_vnext`).
+  object-native: { spicepod: { runtime: { params: { cayenne_vnext: enabled } } } }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: snapshots-disabled
+  snapshots:
+    enabled: true
+    location: file://${instance.dir}/snapshots/
+  datasets:
+    - from: duckdb:items
+      name: items
+      params: ${sources.duck.params}
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: full
+        snapshots: enabled
+        snapshots_creation_policy: always
+
+defaults:
+  compare-variants: false
+
+steps:
+  - source-exec:
+      duck: |
+        CREATE TABLE items (id INTEGER PRIMARY KEY, v VARCHAR);
+        INSERT INTO items VALUES (1, 'a'), (2, 'b'), (3, NULL);
+  - start: {}
+  - query: SELECT id, v FROM items ORDER BY id
+    expect: { rows: [['1', 'a'], ['2', 'b'], ['3', null]] }
+  - assert-log:
+      count:
+        "Acceleration snapshots are disabled, so dataset 'items' ignores its snapshot settings\\. This acceleration is kept in `runtime\\.state\\.location`\\. Remove the snapshot settings\\. See: https://spiceai\\.org/docs/features/data-acceleration/snapshots#removal": 1
+        "The top-level `snapshots` section is ignored because acceleration snapshots are disabled\\. Remove the section\\. See: https://spiceai\\.org/docs/features/data-acceleration/snapshots#removal": 1
+
+  # A snapshot was created after each refresh: none is, or even attempted, and
+  # nothing is written to the snapshot location.
+  - refresh: items
+  - assert-log: { lacks: ['Snapshot created', 'Failed to create snapshot', 'Snapshots for dataset .* will be created'] }
+    consistently: 10s
+  - assert-files: { lacks: ['^snapshots/'] }
+
+  # Unknown routes: the `404` names no snapshot.
+  - http: { path: /v1/datasets/items/acceleration/snapshots }
+    expect: { status: 404, body-lacks: ['napshot'] }
+  - http: { path: /v1/datasets/items/acceleration/snapshots/1 }
+    expect: { status: 404, body-lacks: ['napshot'] }
+  - http:
+      path: /v1/datasets/items/acceleration/snapshots/current
+      method: POST
+      headers: { Content-Type: application/json }
+      body: '{"snapshot_id": 1}'
+    expect: { status: 404, body-lacks: ['napshot'] }
+
+  # The source changes while spiced is stopped. A refresh loads the change from
+  # the source.
+  - stop: {}
+  - source-exec: { duck: "INSERT INTO items VALUES (4, 'd')" }
+  - start: {}
+  - refresh: items
+  - query: SELECT id, v FROM items ORDER BY id
+    expect: { rows: [['1', 'a'], ['2', 'b'], ['3', null], ['4', 'd']] }
+
+  # Datasets that read only snapshots fail to load, each with its own error, and
+  # `items` still loads.
+  - restart:
+      ready: false
+      patch:
+        spicepod:
+          datasets:
+            - from: duckdb:items
+              name: items
+              params: ${sources.duck.params}
+              acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, snapshots: enabled }
+            - from: duckdb:items
+              name: reader
+              params: ${sources.duck.params}
+              acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: snapshot, snapshots: bootstrap_only }
+            - from: s3://snapshots-disabled/snapshots/
+              name: snapshot_files
+              params: { file_format: snapshot }
+  - assert-log:
+      count:
+        "Failed to load dataset 'reader': acceleration snapshots are disabled, so `refresh_mode: snapshot` has no data to serve\\. To serve an acceleration that another instance writes, give both instances the same dataset definition and `runtime\\.state\\.location`\\. See: https://spiceai\\.org/docs/features/data-acceleration/snapshots#removal": 1
+        "Failed to load dataset 'snapshot_files': acceleration snapshots are disabled, so `file_format: snapshot` has no data to serve\\. To serve an acceleration that another instance writes, give both instances the same dataset definition and `runtime\\.state\\.location`\\. See: https://spiceai\\.org/docs/features/data-acceleration/snapshots#removal": 1
+    eventually: 30s
+  - query: SELECT id, v FROM items ORDER BY id
+    expect: { rows: [['1', 'a'], ['2', 'b'], ['3', null], ['4', 'd']] }
+    eventually: 30s
+  - query: SELECT * FROM reader
+    expect-error: true
+  - query: SELECT * FROM snapshot_files
+    expect-error: true

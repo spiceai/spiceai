@@ -298,10 +298,8 @@ pub struct SpicepodDefinition {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub management: Option<Management>,
 
-    /// Deprecated: snapshots are stored in the `snapshots/` folder of
-    /// `runtime.state.location`. A dataset sets `acceleration.snapshots_location`,
-    /// `acceleration.snapshots_params` and
-    /// `acceleration.snapshots_bootstrap_on_failure_behavior` to override it.
+    /// Deprecated and ignored: acceleration snapshots are disabled, and an
+    /// acceleration is kept in `runtime.state.location`.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "schemars", schemars(extend("deprecated" = true)))]
     pub snapshots: Option<Snapshots>,

@@ -175,6 +175,29 @@ pub(crate) fn warn_about_acceleration_block(
     }
 }
 
+/// Warn once about every dataset whose acceleration snapshot settings are ignored,
+/// because acceleration snapshots are disabled. A dataset that reads only snapshots
+/// is left out: it fails to load with its own error.
+pub(crate) fn warn_about_snapshot_settings(app: &App) {
+    let datasets: Vec<&str> = app
+        .datasets
+        .iter()
+        .filter(|dataset| {
+            dataset
+                .acceleration
+                .as_ref()
+                .is_some_and(spicepod::acceleration::Acceleration::sets_snapshot_settings)
+                && crate::component::dataset::builder::snapshot_only_setting(dataset).is_none()
+        })
+        .map(|dataset| dataset.name.as_str())
+        .collect();
+    if let Some(warning) =
+        runtime_acceleration::snapshot::disabled::snapshot_settings_ignored_warning(&datasets)
+    {
+        tracing::warn!("{warning}");
+    }
+}
+
 /// Publish `dataset_acceleration_rows_superseded` at `0` for each reason a
 /// refresh of `ds` can report, so the series exist before the first one. A
 /// dataset whose refreshes report none gets no series.
@@ -300,24 +323,13 @@ impl Runtime {
             {
                 tracing::warn!("{warning}");
             }
-            if let Some(section) = app.snapshots.as_deref() {
+            if app.snapshots.is_some() {
                 tracing::warn!(
                     "{}",
-                    runtime_acceleration::snapshot::section_deprecation::section_deprecation_warning(
-                        section,
-                        app.runtime.state.as_ref(),
-                    )
+                    runtime_acceleration::snapshot::disabled::section_ignored_warning()
                 );
             }
-        }
-        // A scheduler loads no accelerations, so it reads no queue whatever its datasets.
-        if self.df.snapshot_notifications().is_some() {
-            for setting in app.unread_snapshot_queues() {
-                tracing::warn!(
-                    "{}",
-                    runtime_acceleration::snapshot::notifications::unread_queue_warning(&setting)
-                );
-            }
+            warn_about_snapshot_settings(&app);
         }
 
         let init_results = self
@@ -7186,8 +7198,3 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
         Arc::new(builder.build())
     }
 }
-
-#[cfg(test)]
-#[cfg(feature = "snapshots")]
-#[path = "dataset_snapshot_bootstrap_tests.rs"]
-mod snapshot_bootstrap_tests;

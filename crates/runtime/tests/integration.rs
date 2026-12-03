@@ -157,10 +157,6 @@ mod s3_parquet_overwrite;
 mod schema_evolution;
 #[cfg(feature = "sharepoint")]
 mod sharepoint;
-#[cfg(feature = "snapshots")]
-mod snapshot_integration;
-#[cfg(feature = "snapshots")]
-mod snapshot_source;
 #[cfg(feature = "snowflake")]
 mod snowflake;
 #[cfg(feature = "snowflake")]

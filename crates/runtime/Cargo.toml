@@ -497,10 +497,6 @@ path = "tests/retention_oom.rs"
 name = "integration_aws_sdk"
 path = "tests/integration_aws_sdk.rs"
 
-[[test]]
-name = "integration_snapshot_refresh"
-path = "tests/integration_snapshot_refresh.rs"
-
 # Built with the `models` feature set by `integration_models.yml`.
 [[test]]
 name = "integration_models"

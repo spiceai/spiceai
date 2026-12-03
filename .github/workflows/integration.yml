@@ -322,7 +322,7 @@ jobs:
 
           archive all_targets cargo nextest archive "${PKGS[@]}" \
             --test integration --test retention_oom --test integration_aws_sdk \
-            --test integration_snapshot_refresh --test credential_provider \
+            --test credential_provider \
             --test partition_table_provider \
             --features "${FEAT}" --archive-file integration_tests.tar.zst
 
@@ -1332,84 +1332,6 @@ jobs:
             python3 -c 'import json, sys; sys.stdout.write(json.load(sys.stdin)["value"])' \
               > "$AWS_WEB_IDENTITY_TOKEN_FILE"
           INSTA_WORKSPACE_ROOT="${PWD}" CARGO_MANIFEST_DIR="${PWD}" cargo nextest run --workspace-remap "${PWD}" --archive-file ./integration_tests/integration_tests.tar.zst -E 'binary_id(=aws-sdk-credential-bridge::credential_provider)'
-
-  test-snapshot-refresh:
-    environment: ci
-    name: Snapshot Refresh Mode Integration Tests
-    needs: [build, check_changes]
-    # Slowest successful job from 2026-08-20 to 2026-09-25 (UTC): 10.9 min (run 34213792762).
-    # 60 is kept deliberately as a stuck-runner backstop, 5.5x that.
-    timeout-minutes: 60
-    if: needs.check_changes.outputs.relevant_changes == 'true'
-    permissions:
-      contents: read
-      id-token: write  # RustFS credentials
-    runs-on: spiceai-dev-runners
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 1
-
-      - name: Set up Rust
-        uses: $/.github/actions/setup-rust
-
-      - name: Get RustFS credentials
-        id: rustfs
-        if: env.HAS_RUSTFS_ACCESS == 'true'
-        uses: $/.github/actions/rustfs-credentials
-        with:
-          endpoint: ${{ vars.TEST_MINIO_ENDPOINT }}
-          duration-seconds: '3600'
-          export-env: 'false'
-
-      - name: Set up MinIO client
-        if: env.HAS_RUSTFS_ACCESS == 'true'
-        uses: $/.github/actions/setup-minio
-        with:
-          minio_endpoint: ${{ vars.TEST_MINIO_ENDPOINT }}
-          minio_access_key: ${{ steps.rustfs.outputs.access-key-id }}
-          minio_secret_key: ${{ steps.rustfs.outputs.secret-access-key }}
-          minio_session_token: ${{ steps.rustfs.outputs.session-token }}
-
-      - name: Download snapshot refresh test archive from local MinIO
-        if: env.HAS_RUSTFS_ACCESS == 'true'
-        env:
-          MINIO_ENDPOINT: ${{ vars.TEST_MINIO_ENDPOINT }}
-        run: |
-          set -euo pipefail
-          : "${MINIO_ENDPOINT:?TEST_MINIO_ENDPOINT is required to download snapshot refresh test archive}"
-          mkdir -p ./integration_tests
-          bash .github/scripts/mc_cp.sh "spice-minio/${INTEGRATION_TESTS_ARCHIVE_S3_URI#s3://}" ./integration_tests/integration_tests.tar.zst
-
-      - name: Download snapshot refresh test archive
-        if: env.HAS_RUSTFS_ACCESS != 'true'
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: integration-tests-archive
-          path: ./integration_tests
-
-      - name: Set up Nextest
-        uses: $/.github/actions/setup-nextest
-
-      - name: Assume the Iceberg role
-        id: aws-iceberg
-        if: env.HAS_RUSTFS_ACCESS == 'true'
-        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
-        with:
-          role-to-assume: ${{ secrets.CI_AWS_ICEBERG_ROLE_ARN }}
-          role-session-name: gha-iceberg-${{ github.run_id }}
-          aws-region: us-east-1
-          output-env-credentials: false
-          output-credentials: true
-
-      - name: Run snapshot refresh integration tests
-        env:
-          AWS_EC2_METADATA_DISABLED: true
-          AWS_SNAPSHOT_KEY: ${{ steps.aws-iceberg.outputs.aws-access-key-id }}
-          AWS_SNAPSHOT_SECRET: ${{ steps.aws-iceberg.outputs.aws-secret-access-key }}
-          AWS_SNAPSHOT_SESSION_TOKEN: ${{ steps.aws-iceberg.outputs.aws-session-token }}
-        run: |
-          INSTA_WORKSPACE_ROOT="${PWD}" CARGO_MANIFEST_DIR="${PWD}" cargo nextest run --workspace-remap "${PWD}" --archive-file ./integration_tests/integration_tests.tar.zst -E 'binary_id(=runtime::integration_snapshot_refresh)'
 
   test-data-components:
     environment: ci

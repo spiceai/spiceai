@@ -33,9 +33,10 @@ pub enum RefreshMode {
     Append,
     Changes,
     Caching,
-    /// Refresh exclusively by reloading newer snapshots from the configured
-    /// snapshot location. The federated source is never queried for refreshes.
-    /// Requires `snapshots` to be enabled and a snapshot-supporting engine.
+    /// Deprecated: acceleration snapshots are disabled, so a dataset with this
+    /// refresh mode fails to load. An acceleration is kept in
+    /// `runtime.state.location`.
+    #[cfg_attr(feature = "schemars", schemars(extend("deprecated" = true)))]
     Snapshot,
 }
 
@@ -639,60 +640,57 @@ pub struct Acceleration {
     )]
     pub partition_by: Vec<PartitionedBy>,
 
-    /// Enables snapshots for this dataset. Snapshots are stored in the first of
-    /// `snapshots_location`, the deprecated top-level `snapshots.location` and the
-    /// `snapshots/` folder of `runtime.state.location` that is set.
-    ///
-    /// Options: `enabled` / `disabled` / `bootstrap_only` / `create_only`.
-    ///
-    /// `disabled` (default) will turn off snapshots for this dataset.
-    /// `enabled` will enable both creating and bootstrapping from snapshots.
-    /// `bootstrap_only` will only bootstrap on startup, it won't attempt to write new snapshots.
-    /// `create_only` will only create snapshots, it won't attempt to bootstrap from one.
+    /// Deprecated and ignored: acceleration snapshots are disabled, and an
+    /// acceleration is kept in `runtime.state.location`.
     #[serde(default, skip_serializing_if = "is_default_snapshot_behavior")]
+    #[cfg_attr(feature = "schemars", schemars(extend("deprecated" = true)))]
     pub snapshots: SnapshotBehavior,
 
+    /// Deprecated and ignored: acceleration snapshots are disabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schemars", schemars(extend("deprecated" = true)))]
     pub snapshots_trigger: Option<SnapshotsTrigger>,
 
+    /// Deprecated and ignored: acceleration snapshots are disabled.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
         deserialize_with = "deserialize_string_or_number"
     )]
+    #[cfg_attr(feature = "schemars", schemars(extend("deprecated" = true)))]
     pub snapshots_trigger_threshold: Option<String>,
 
+    /// Deprecated and ignored: acceleration snapshots are disabled.
     #[serde(default, skip_serializing_if = "is_default_snapshot_compaction")]
+    #[cfg_attr(feature = "schemars", schemars(extend("deprecated" = true)))]
     pub snapshots_compaction: SnapshotsCompaction,
 
+    /// Deprecated and ignored: acceleration snapshots are disabled.
     #[serde(
         default,
         skip_serializing_if = "is_default_snapshots_reset_expiry_on_load"
     )]
+    #[cfg_attr(feature = "schemars", schemars(extend("deprecated" = true)))]
     pub snapshots_reset_expiry_on_load: SnapshotsResetExpiryOnLoad,
 
+    /// Deprecated and ignored: acceleration snapshots are disabled.
     #[serde(default, skip_serializing_if = "is_default_snapshots_creation_policy")]
+    #[cfg_attr(feature = "schemars", schemars(extend("deprecated" = true)))]
     pub snapshots_creation_policy: SnapshotsCreationPolicy,
 
-    /// The object store location of this dataset's snapshots, for example
-    /// `s3://my-bucket/spice/snapshots/`. Defaults to the deprecated top-level
-    /// `snapshots.location`, then to the `snapshots/` folder of
-    /// `runtime.state.location`.
+    /// Deprecated and ignored: acceleration snapshots are disabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schemars", schemars(extend("deprecated" = true)))]
     pub snapshots_location: Option<String>,
 
-    /// Object store params for this dataset's snapshots, such as `s3_region` or
-    /// `s3_queue_url`. When set, they are the only params used. Otherwise a
-    /// `snapshots_location` uses no params, the deprecated top-level
-    /// `snapshots.location` uses `snapshots.params`, and the `runtime.state`
-    /// location uses `snapshots.params` when set, else `runtime.state.params`.
+    /// Deprecated and ignored: acceleration snapshots are disabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schemars", schemars(extend("deprecated" = true)))]
     pub snapshots_params: Option<Params>,
 
-    /// The behavior when loading a snapshot fails: `warn`, `retry` or `fallback`.
-    /// Defaults to the deprecated top-level `snapshots.bootstrap_on_failure_behavior`,
-    /// then to `warn`.
+    /// Deprecated and ignored: acceleration snapshots are disabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schemars", schemars(extend("deprecated" = true)))]
     pub snapshots_bootstrap_on_failure_behavior: Option<BootstrapOnFailureBehavior>,
 }
 
@@ -786,6 +784,22 @@ impl Acceleration {
             .collect();
         ignored.sort();
         ignored
+    }
+
+    /// Whether this block sets an `acceleration.snapshots*` setting other than
+    /// `snapshots: disabled`. Acceleration snapshots are disabled, so each one is
+    /// ignored.
+    #[must_use]
+    pub fn sets_snapshot_settings(&self) -> bool {
+        self.snapshots != SnapshotBehavior::default()
+            || self.snapshots_trigger.is_some()
+            || self.snapshots_trigger_threshold.is_some()
+            || self.snapshots_compaction != SnapshotsCompaction::default()
+            || self.snapshots_reset_expiry_on_load != SnapshotsResetExpiryOnLoad::default()
+            || self.snapshots_creation_policy != SnapshotsCreationPolicy::default()
+            || self.snapshots_location.is_some()
+            || self.snapshots_params.is_some()
+            || self.snapshots_bootstrap_on_failure_behavior.is_some()
     }
 }
 
