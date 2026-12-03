@@ -468,7 +468,7 @@ impl PredicateCache {
             self.counters.hits.fetch_add(1, Ordering::Relaxed);
             return Some(positions);
         }
-        let fill = {
+        let shared_fill = {
             let mut in_flight = self.fills.lock();
             if let Some(running) = in_flight.get(&key) {
                 running.clone()
@@ -501,16 +501,16 @@ impl PredicateCache {
                 evaluation
             }
         };
-        let positions = fill.clone().await;
-        // The first waiter to finish publishes the answer and retires the fill,
+        let positions = shared_fill.clone().await;
+        // The first waiter to finish publishes the answer and retires the shared_fill,
         // in that order and under the fills lock, so no caller can find neither
-        // the entry nor the fill and evaluate the file again. A fill started
+        // the entry nor the shared_fill and evaluate the file again. A shared_fill started
         // after this one finished is left alone.
         {
             let mut in_flight = self.fills.lock();
             if in_flight
                 .get(&key)
-                .is_some_and(|current| current.ptr_eq(&fill))
+                .is_some_and(|current| current.ptr_eq(&shared_fill))
             {
                 match positions.as_ref() {
                     Some(positions) => {
