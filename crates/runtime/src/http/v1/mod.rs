@@ -525,7 +525,7 @@ pub(crate) fn redact_message_credentials(message: &str) -> String {
         prev = Some(c);
         rest = &rest[c.len_utf8()..];
     }
-    out
+    redact::redact_s3_error_body(&out)
 }
 
 fn dataset_status(df: &DataFusion, ds: &Dataset) -> ComponentStatus {
@@ -1447,6 +1447,18 @@ mod tests {
         assert_eq!(
             redact_message_credentials("GET https://h:8443?email=a@b.example failed"),
             "GET https://h:8443?email=a@b.example failed"
+        );
+    }
+
+    #[test]
+    fn redact_message_credentials_strips_s3_access_key_xml() {
+        const KEY: &str = "AKIAMINREPRO0000TEST";
+        let msg = format!("403 Forbidden: <AWSAccessKeyId>{KEY}</AWSAccessKeyId>");
+        let redacted = redact_message_credentials(&msg);
+        assert!(!redacted.contains(KEY), "{redacted}");
+        assert!(
+            redacted.contains("<AWSAccessKeyId>***</AWSAccessKeyId>"),
+            "{redacted}"
         );
     }
 

@@ -363,6 +363,7 @@ impl ListingTableConnector for AzureBlobFS {
                     };
                 }
 
+                let source = self.params.redact_error_source(source);
                 // Try to provide more specific error messages based on auth method
                 let has_msi = self.params.get("msi_endpoint").expose().ok().is_some();
                 let has_use_cli = self
@@ -409,7 +410,7 @@ impl ListingTableConnector for AzureBlobFS {
             error => DataConnectorError::UnableToConnectInternal {
                 dataconnector: format!("{self}"),
                 connector_component: ConnectorComponent::from(dataset),
-                source: error.into(),
+                source: self.params.redact_error_source(error.into()),
             },
         }
     }
