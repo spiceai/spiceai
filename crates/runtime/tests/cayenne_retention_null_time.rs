@@ -23,6 +23,10 @@ limitations under the License.
 //! (and the documentation) say such rows are kept. The load window must be
 //! `time_column > now() - retention_period OR time_column IS NULL`, whatever the engine
 //! mode, refresh mode, and `retention_check_enabled` setting.
+//!
+//! One row expires shortly after the load. With `retention_check_enabled`, the test waits
+//! (bounded) until a retention pass has deleted it, so the NULL-row check after it runs
+//! against a retention task that demonstrably executed a delete.
 
 #![cfg(not(windows))]
 #![recursion_limit = "256"]
@@ -34,6 +38,7 @@ use accelerator_cayenne as _;
 
 use std::{
     collections::HashMap,
+    fmt::Write as _,
     path::Path,
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -56,6 +61,13 @@ const LIVE_ROWS: usize = 6;
 const EXPIRED_ROWS: usize = 4;
 /// Rows whose `ts` is NULL.
 const NULL_ROWS: usize = 2;
+/// The `id` of the one row that is inside the retention window at load and leaves it
+/// [`EXPIRES_AFTER`] after the fixture is written, so a retention pass must delete it.
+const EXPIRING_ID: usize = LIVE_ROWS + EXPIRED_ROWS + NULL_ROWS + 1;
+/// How long after the fixture is written the [`EXPIRING_ID`] row leaves the window.
+const EXPIRES_AFTER: Duration = Duration::from_secs(60);
+/// How long a retention pass may take to delete the expired row once it leaves the window.
+const RETENTION_DEADLINE: Duration = Duration::from_mins(2);
 
 fn format_ts(epoch_seconds: u64) -> String {
     chrono::DateTime::from_timestamp(i64::try_from(epoch_seconds).expect("fits"), 0)
@@ -64,8 +76,8 @@ fn format_ts(epoch_seconds: u64) -> String {
         .to_string()
 }
 
-/// A CSV with [`LIVE_ROWS`] live rows, [`EXPIRED_ROWS`] expired rows and [`NULL_ROWS`]
-/// rows with an empty (NULL) `ts`.
+/// A CSV with [`LIVE_ROWS`] live rows, [`EXPIRED_ROWS`] expired rows, [`NULL_ROWS`]
+/// rows with an empty (NULL) `ts`, and the [`EXPIRING_ID`] row.
 fn write_source(path: &Path) {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -75,16 +87,23 @@ fn write_source(path: &Path) {
     let mut id = 0;
     for i in 0..LIVE_ROWS {
         id += 1;
-        csv.push_str(&format!("{id},{}\n", format_ts(now - 60 - 30 * i as u64)));
+        writeln!(csv, "{id},{}", format_ts(now - 60 - 30 * i as u64)).expect("write");
     }
     for i in 0..EXPIRED_ROWS {
         id += 1;
-        csv.push_str(&format!("{id},{}\n", format_ts(now - 1800 - 60 * i as u64)));
+        writeln!(csv, "{id},{}", format_ts(now - 1800 - 60 * i as u64)).expect("write");
     }
     for _ in 0..NULL_ROWS {
         id += 1;
-        csv.push_str(&format!("{id},\n"));
+        writeln!(csv, "{id},").expect("write");
     }
+    // Inside the 10 minute window for EXPIRES_AFTER, then expired.
+    writeln!(
+        csv,
+        "{EXPIRING_ID},{}",
+        format_ts(now - 600 + EXPIRES_AFTER.as_secs())
+    )
+    .expect("write");
     std::fs::write(path, csv).expect("the fixture CSV must be written");
 }
 
@@ -206,6 +225,7 @@ async fn retention_period_keeps_null_time_rows_at_load_and_after_retention_runs(
     let dir = tempfile::tempdir().expect("temp dir");
     let source = dir.path().join("source.csv");
     write_source(&source);
+    let written = std::time::Instant::now();
 
     runtime::dataconnector::register_all().await;
     runtime::catalogconnector::register_all().await;
@@ -227,25 +247,60 @@ async fn retention_period_keeps_null_time_rows_at_load_and_after_retention_runs(
     }
     assert!(rt.status().is_ready(), "the runtime must become ready");
 
-    let kept = (LIVE_ROWS + NULL_ROWS) as i64;
-    let nulls = NULL_ROWS as i64;
+    let live = i64::try_from(LIVE_ROWS).expect("fits");
+    let nulls = i64::try_from(NULL_ROWS).expect("fits");
     let mut failures = Vec::new();
-    // Once right after the load, and again after several 1s retention passes.
-    for (checkpoint, wait) in [("after load", 0), ("after retention passes", 6)] {
-        tokio::time::sleep(Duration::from_secs(wait)).await;
-        for case in &CASES {
-            let (count, null_rows, expired) = observe(&rt, case.name).await;
-            eprintln!(
-                "{checkpoint}: {}: count={count} nulls={null_rows} expired_visible={expired}",
+
+    // Right after the load, every case holds the live rows, the NULL rows and the
+    // not-yet-expired row.
+    assert!(
+        written.elapsed() + Duration::from_secs(5) < EXPIRES_AFTER,
+        "the load took {:?}, too close to the expiring row leaving the window",
+        written.elapsed()
+    );
+    for case in &CASES {
+        let observed = observe(&rt, case.name).await;
+        eprintln!("after load: {}: {observed:?}", case.name);
+        if observed != (live + nulls + 1, nulls, 0) {
+            failures.push(format!(
+                "after load: {}: (count, nulls, expired_visible) = {observed:?}, expected ({}, {nulls}, 0)",
+                case.name,
+                live + nulls + 1
+            ));
+        }
+    }
+
+    // Wait until the expiring row has left the window, then (bounded) until every case
+    // with a retention check has deleted it: a retention pass demonstrably ran a delete.
+    tokio::time::sleep(EXPIRES_AFTER.saturating_sub(written.elapsed())).await;
+    let deadline = std::time::Instant::now() + RETENTION_DEADLINE;
+    for case in CASES.iter().filter(|case| case.retention_check_enabled) {
+        let expiring = format!(
+            "SELECT COUNT(*) FROM {} WHERE id = {EXPIRING_ID}",
+            case.name
+        );
+        while scalar(&rt, &expiring).await != 0 && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        let observed = observe(&rt, case.name).await;
+        eprintln!("after a retention delete: {}: {observed:?}", case.name);
+        if observed != (live + nulls, nulls, 0) {
+            failures.push(format!(
+                "after a retention delete: {}: (count, nulls, expired_visible) = {observed:?}, \
+                 expected ({}, {nulls}, 0) within {RETENTION_DEADLINE:?}",
+                case.name,
+                live + nulls
+            ));
+        }
+    }
+    // Without a retention check nothing deletes rows, and the NULL rows stay.
+    for case in CASES.iter().filter(|case| !case.retention_check_enabled) {
+        let (_, null_rows, _) = observe(&rt, case.name).await;
+        if null_rows != nulls {
+            failures.push(format!(
+                "without a retention check: {}: nulls = {null_rows}, expected {nulls}",
                 case.name
-            );
-            if (count, null_rows, expired) != (kept, nulls, 0) {
-                failures.push(format!(
-                    "{checkpoint}: {}: (count, nulls, expired_visible) = ({count}, {null_rows}, {expired}), \
-                     expected ({kept}, {nulls}, 0)",
-                    case.name
-                ));
-            }
+            ));
         }
     }
     assert!(
