@@ -126,6 +126,7 @@ mod object_native_partition_logs_test;
 mod object_native_partition_reads_test;
 mod object_native_partition_writers_test;
 mod object_native_replica_test;
+mod object_native_schema_replay_test;
 mod object_native_source_replay_test;
 mod object_native_transaction_test;
 mod object_native_writer_lease_test;

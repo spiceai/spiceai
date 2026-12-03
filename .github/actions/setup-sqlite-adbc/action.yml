@@ -1,0 +1,19 @@
+name: Set up SQLite for spicescript
+description: Install the independent SQLite CLI oracle and pinned SQLite ADBC driver.
+runs:
+  using: composite
+  steps:
+    - name: Install SQLite CLI and ADBC driver
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y sqlite3 python3-venv
+        python3 -m venv "$RUNNER_TEMP/spicescript-sqlite"
+        "$RUNNER_TEMP/spicescript-sqlite/bin/pip" install 'adbc-driver-sqlite==1.12.0'
+        "$RUNNER_TEMP/spicescript-sqlite/bin/python" - <<'PYTHON' >> "$GITHUB_ENV"
+        import pathlib
+        import adbc_driver_sqlite
+        driver = pathlib.Path(adbc_driver_sqlite.__file__).parent / "libadbc_driver_sqlite.so"
+        assert driver.is_file(), driver
+        print(f"SPICESCRIPT_SQLITE_DRIVER={driver}")
+        PYTHON

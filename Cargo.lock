@@ -2482,7 +2482,7 @@ dependencies = [
 [[package]]
 name = "ballista-api-types"
 version = "55.0.0"
-source = "git+https://github.com/spiceai/datafusion-ballista.git?rev=6e7a8775a6deb99c2ebf924f1ff5b3111d38e615#6e7a8775a6deb99c2ebf924f1ff5b3111d38e615"
+source = "git+https://github.com/spiceai/datafusion-ballista.git?rev=dcae2414f0dec863c4e6364d78e9c28ca00a7f2c#dcae2414f0dec863c4e6364d78e9c28ca00a7f2c"
 dependencies = [
  "serde",
  "utoipa 6.0.0",
@@ -2491,7 +2491,7 @@ dependencies = [
 [[package]]
 name = "ballista-core"
 version = "55.0.0"
-source = "git+https://github.com/spiceai/datafusion-ballista.git?rev=6e7a8775a6deb99c2ebf924f1ff5b3111d38e615#6e7a8775a6deb99c2ebf924f1ff5b3111d38e615"
+source = "git+https://github.com/spiceai/datafusion-ballista.git?rev=dcae2414f0dec863c4e6364d78e9c28ca00a7f2c#dcae2414f0dec863c4e6364d78e9c28ca00a7f2c"
 dependencies = [
  "arrow-flight",
  "async-trait",
@@ -2527,7 +2527,7 @@ dependencies = [
 [[package]]
 name = "ballista-executor"
 version = "55.0.0"
-source = "git+https://github.com/spiceai/datafusion-ballista.git?rev=6e7a8775a6deb99c2ebf924f1ff5b3111d38e615#6e7a8775a6deb99c2ebf924f1ff5b3111d38e615"
+source = "git+https://github.com/spiceai/datafusion-ballista.git?rev=dcae2414f0dec863c4e6364d78e9c28ca00a7f2c#dcae2414f0dec863c4e6364d78e9c28ca00a7f2c"
 dependencies = [
  "arrow",
  "arrow-flight",
@@ -2563,7 +2563,7 @@ dependencies = [
 [[package]]
 name = "ballista-history"
 version = "55.0.0"
-source = "git+https://github.com/spiceai/datafusion-ballista.git?rev=6e7a8775a6deb99c2ebf924f1ff5b3111d38e615#6e7a8775a6deb99c2ebf924f1ff5b3111d38e615"
+source = "git+https://github.com/spiceai/datafusion-ballista.git?rev=dcae2414f0dec863c4e6364d78e9c28ca00a7f2c#dcae2414f0dec863c4e6364d78e9c28ca00a7f2c"
 dependencies = [
  "ballista-api-types",
  "log",
@@ -2575,7 +2575,7 @@ dependencies = [
 [[package]]
 name = "ballista-scheduler"
 version = "55.0.0"
-source = "git+https://github.com/spiceai/datafusion-ballista.git?rev=6e7a8775a6deb99c2ebf924f1ff5b3111d38e615#6e7a8775a6deb99c2ebf924f1ff5b3111d38e615"
+source = "git+https://github.com/spiceai/datafusion-ballista.git?rev=dcae2414f0dec863c4e6364d78e9c28ca00a7f2c#dcae2414f0dec863c4e6364d78e9c28ca00a7f2c"
 dependencies = [
  "arrow-flight",
  "async-trait",
@@ -18419,6 +18419,7 @@ version = "2.5.0-unstable"
 dependencies = [
  "async-trait",
  "itertools 0.14.0",
+ "redact",
  "runtime-parameter-spec",
  "runtime-parameters-derive",
  "runtime-parameters-typed",
@@ -22139,7 +22140,7 @@ dependencies = [
 [[package]]
 name = "tiberius"
 version = "0.12.3"
-source = "git+https://github.com/spiceai/tiberius?rev=9ae93c65222b51b0579945ffce5cba053cb23cca#9ae93c65222b51b0579945ffce5cba053cb23cca"
+source = "git+https://github.com/spiceai/tiberius?rev=bee2c7f12a2d47c788e81f166d730f885c29c311#bee2c7f12a2d47c788e81f166d730f885c29c311"
 dependencies = [
  "async-trait",
  "asynchronous-codec",

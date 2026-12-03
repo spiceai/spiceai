@@ -202,10 +202,12 @@ steps:
     expect: { status: 202 }
   - http: { method: POST, path: /v1/queries, headers: { content-type: application/json }, body: '{"sql": "SELECT count(*) AS n FROM nums a, nums b, wide c WHERE a.id + b.id + c.id > 64"}' }
     expect: { status: 202 }
+    capture: { query_64: /query_id }
   - http: { method: POST, path: /v1/queries, headers: { content-type: application/json }, body: '{"sql": "SELECT count(*) AS n FROM nums a, nums b, wide c WHERE a.id + b.id + c.id > 65"}' }
     expect: { status: 202 }
   - http: { method: POST, path: /v1/queries, headers: { content-type: application/json }, body: '{"sql": "SELECT count(*) AS n FROM nums a, nums b, wide c WHERE a.id + b.id + c.id > 66"}' }
     expect: { status: 202 }
+    capture: { query_66: /query_id }
   - http: { method: POST, path: /v1/queries, headers: { content-type: application/json }, body: '{"sql": "SELECT count(*) AS n FROM nums a, nums b, wide c WHERE a.id + b.id + c.id > 67"}' }
     expect: { status: 202 }
   - http: { method: POST, path: /v1/queries, headers: { content-type: application/json }, body: '{"sql": "SELECT count(*) AS n FROM nums a, nums b, wide c WHERE a.id + b.id + c.id > 68"}' }
@@ -214,6 +216,7 @@ steps:
     expect: { status: 202 }
   - http: { method: POST, path: /v1/queries, headers: { content-type: application/json }, body: '{"sql": "SELECT count(*) AS n FROM nums a, nums b, wide c WHERE a.id + b.id + c.id > 70"}' }
     expect: { status: 202 }
+    capture: { query_70: /query_id }
   - http: { method: GET, path: /v1/queries, query: { status: running } }
     expect: { status: 200, json: [ { pointer: /total_count, equals: 64 } ] }
     eventually: 60s
@@ -233,10 +236,10 @@ steps:
   - wait-metric: { name: async_query_submissions_rejected, labels: { reason: result_budget }, below: 1, timeout: 30s }
 
   # Cancelling a running query starts the oldest waiting one, and the rest keep waiting.
-  - http: { method: GET, path: /v1/queries, query: { status: running } }
-    expect: { status: 200, json: [ { pointer: /queries/0/sql_preview, matches: '> 64$' } ] }
-    capture: { newest_running: /queries/0/query_id }
-  - http: { method: POST, path: '/v1/queries/${captured.newest_running}/cancel' }
+  # Use the submitted ID: creation timestamps can tie, so list position does not identify it.
+  - http: { method: GET, path: '/v1/queries/${captured.query_64}' }
+    expect: { status: 200, json: [ { pointer: /status, equals: RUNNING } ] }
+  - http: { method: POST, path: '/v1/queries/${captured.query_64}/cancel' }
     expect: { status: 200, json: [ { pointer: /status, equals: CANCELLED } ] }
   - http: { method: GET, path: /v1/queries, query: { status: pending } }
     expect:
@@ -308,11 +311,7 @@ steps:
   # They failed with the request to resubmit, not for any other reason: the newest, which was
   # waiting, says so through the API, and the log names each running query (this caller's 64
   # and the other caller's 1) and each of the 4 waiting.
-  - http: { method: GET, path: /v1/queries, query: { status: failed } }
-    expect: { status: 200, json: [ { pointer: /queries/0/sql_preview, matches: '> 70$' } ] }
-    capture: { newest_failed: /queries/0/query_id }
-    only: authenticated
-  - http: { method: GET, path: '/v1/queries/${captured.newest_failed}' }
+  - http: { method: GET, path: '/v1/queries/${captured.query_70}' }
     expect:
       status: 200
       json:
@@ -352,11 +351,10 @@ steps:
         - { pointer: /total_count, equals: 5 }
         - { pointer: /queries/*/sql_preview, matches: '> (67|68|69|70|71)$' }
     only: public
-  - http: { method: GET, path: /v1/queries, query: { status: running } }
-    expect: { status: 200, json: [ { pointer: /queries/0/sql_preview, matches: '> 66$' } ] }
-    capture: { newest_running: /queries/0/query_id }
+  - http: { method: GET, path: '/v1/queries/${captured.query_66}' }
+    expect: { status: 200, json: [ { pointer: /status, equals: RUNNING } ] }
     only: public
-  - http: { method: POST, path: '/v1/queries/${captured.newest_running}/cancel' }
+  - http: { method: POST, path: '/v1/queries/${captured.query_66}/cancel' }
     expect: { status: 200, json: [ { pointer: /status, equals: CANCELLED } ] }
     only: public
   - http: { method: GET, path: /v1/queries, query: { status: pending } }

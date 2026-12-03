@@ -420,7 +420,7 @@ pub(crate) async fn served(
         .await
         .expect("the partition's child table")
         .table_id;
-    catalog.follow_commits(&child).await.expect("follow");
+    catalog.follow_commits(&child, 0).await.expect("follow");
     let mut rows = Vec::new();
     for entry in catalog.get_inlined_data(&child).await.expect("rows") {
         for batch in
@@ -917,6 +917,7 @@ async fn register(location: &Location, folder: &Path) {
         .encode_to_vec(),
     );
     let record = Record {
+        committed_unix_ms: 0,
         actions: vec![Action::new(Kind::AdvanceSourcePosition(
             proto::AdvanceSourcePosition {
                 source: "cayenne:datasets".into(),
@@ -1335,7 +1336,7 @@ async fn an_idle_dataset_writer_follows_the_partitions_other_executors_register(
         let writes_before = a.head_writes(&head);
 
         a.catalog
-            .follow_commits(&parent)
+            .follow_commits(&parent, 0)
             .await
             .expect("A follows the dataset");
         let partitions: Vec<Vec<String>> = a

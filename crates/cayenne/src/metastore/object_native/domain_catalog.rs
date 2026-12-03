@@ -216,10 +216,14 @@ impl MetadataCatalog for Domain {
         // One log holds every partition of its tables, read together.
         Ok(None)
     }
-    async fn follow_commits(&self, _table_id: &str) -> CatalogResult<u64> {
+    async fn follow_commits(
+        &self,
+        _table_id: &str,
+        served_revision: u64,
+    ) -> CatalogResult<crate::catalog::FollowedCommits> {
         // Only a table that may not write asks: a replica's, or one opened
         // before this instance last became the writer.
-        self.inner.take().await.follow().await
+        self.inner.take().await.follow(served_revision).await
     }
     async fn init(&self) -> CatalogResult<()> {
         self.read().await?;
@@ -1754,7 +1758,8 @@ impl Domain {
         if by_partition_writer {
             // Newer registrations by other executors, before deciding whether
             // this one is already registered.
-            inner.follow().await?;
+            let served = inner.revision;
+            inner.follow(served).await?;
         }
         let existing = inner
             .table(&partition.table_id)?

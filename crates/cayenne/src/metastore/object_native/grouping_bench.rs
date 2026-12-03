@@ -85,6 +85,7 @@ impl GroupingBench {
         domain.commit_actions(actions).await?;
         let child = format!("child-{:08}", partitions - 1);
         let record = Record {
+            committed_unix_ms: 0,
             actions: vec![
                 Action::new(Kind::ClearInsertRecords(proto::ClearInsertRecords {
                     table_id: child.clone(),
@@ -125,6 +126,7 @@ impl GroupingBench {
             },
         };
         let register = Record {
+            committed_unix_ms: 0,
             actions: vec![Action::new(Kind::AddPartition(proto::AddPartition {
                 table_id: "parent".into(),
                 partition_id: format!("{:08}", self.partitions),

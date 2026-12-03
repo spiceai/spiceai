@@ -841,6 +841,24 @@ impl Builder {
         self
     }
 
+    /// Whether the cluster's executors load and refresh this table rather than
+    /// this instance: on a cluster scheduler, which starts no refresh for it.
+    #[must_use]
+    pub fn loaded_by_executors(&self) -> bool {
+        matches!(self.cluster_role, Some(ClusterRole::Scheduler))
+    }
+
+    /// Record that this table's acceleration is not shared with other
+    /// instances through one location, so this instance alone writes it.
+    /// Records nothing when the executors load it ([`Self::loaded_by_executors`]):
+    /// this instance then writes nothing, and its writer stays unknown.
+    pub fn record_not_shared(&self) {
+        if !self.loaded_by_executors() {
+            self.runtime_status
+                .set_dataset_not_shared(&self.dataset_name);
+        }
+    }
+
     /// The acceleration is shared with other instances through one location,
     /// and this instance is its writer or a replica (see
     /// `DataAccelerator::writer_role`).
@@ -1220,6 +1238,7 @@ impl Builder {
     /// a time column, or a refresh SQL that does not plan against the schema.
     pub async fn build(self) -> AcceleratedTableBuilderResult<AcceleratedTable> {
         let replica = self.is_replica();
+        let loaded_by_executors = self.loaded_by_executors();
         if self.refresh.mode != RefreshMode::Changes && self.changes_stream.is_some() {
             return ExpectedChangesModeForChangesStreamSnafu.fail();
         }
@@ -1556,9 +1575,7 @@ impl Builder {
             None
         };
 
-        let (refresh_handle, refresh_trigger) = if replica
-            || matches!(self.cluster_role, Some(ClusterRole::Scheduler))
-        {
+        let (refresh_handle, refresh_trigger) = if replica || loaded_by_executors {
             // A replica starts no refresh: the instance that writes the
             // acceleration refreshes it, and the replica is ready once that
             // instance has loaded it (see `wait_for_writer_load`).
@@ -3808,6 +3825,52 @@ mod tests {
         assert!(
             completion.closed_without_a_refresh(),
             "the scheduler closes the signal without recording a refresh"
+        );
+    }
+
+    /// A cluster scheduler starts no refresh for an accelerated table, so it
+    /// does not write it: an acceleration not shared through a location
+    /// records no writer there, while off the scheduler this instance is the
+    /// writer.
+    #[test]
+    fn a_scheduler_records_no_writer_for_an_unshared_acceleration() {
+        let writer_on = |cluster_role: Option<ClusterRole>| {
+            let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+            let table = || {
+                Arc::new(
+                    data_components::arrow::write::MemTable::try_new(
+                        Arc::clone(&schema),
+                        vec![vec![]],
+                    )
+                    .expect("table builds"),
+                )
+            };
+            let runtime_status = status::RuntimeStatus::new();
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .expect("runtime builds");
+            let mut builder = Builder::new(
+                Arc::clone(&runtime_status),
+                TableReference::bare("test"),
+                Arc::new(FederatedTable::new_unchecked(table())),
+                "mem_table".to_string(),
+                table() as Arc<dyn TableProvider>,
+                refresh::Refresh::new(RefreshMode::Full),
+                runtime.handle().clone(),
+            );
+            builder.cluster_role(cluster_role);
+            builder.record_not_shared();
+            runtime_status.dataset_writer(&TableReference::bare("test"))
+        };
+        assert_eq!(
+            writer_on(Some(ClusterRole::Scheduler)),
+            status::WriterKnown::Unknown,
+            "a scheduler, which starts no refresh, must not report itself as the writer"
+        );
+        assert_eq!(writer_on(None), status::WriterKnown::NotShared);
+        assert_eq!(
+            writer_on(Some(ClusterRole::Executor)),
+            status::WriterKnown::NotShared
         );
     }
 

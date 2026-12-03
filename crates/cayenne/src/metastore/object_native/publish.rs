@@ -156,6 +156,11 @@ impl Inner {
             return Ok(());
         }
         let record = Record {
+            committed_unix_ms: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |since| {
+                    u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+                }),
             actions: buffers
                 .into_iter()
                 .flat_map(|buffer| buffer.actions)
@@ -343,6 +348,13 @@ impl Inner {
         let payload: bytes::Bytes = object_store_occ::headlog::Group {
             payloads: vec![
                 Record {
+                    // When the executor built the registration, so a replica
+                    // following the dataset's log measures its lag from it.
+                    committed_unix_ms: std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |since| {
+                            u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+                        }),
                     actions: vec![action.clone()],
                 }
                 .encode_to_vec()
@@ -353,7 +365,8 @@ impl Inner {
         .into();
         let mut last = String::from("the dataset's log changed at every attempt");
         for _ in 0..REGISTRATION_ATTEMPTS {
-            if let Err(error) = self.follow().await {
+            let served = self.revision;
+            if let Err(error) = self.follow(served).await {
                 last = error.to_string();
                 continue;
             }
@@ -392,7 +405,8 @@ impl Inner {
             match outcome {
                 Ok(Outcome::Accepted { .. }) => {
                     // Its state shows the registration once it follows it.
-                    self.follow().await?;
+                    let served = self.revision;
+                    self.follow(served).await?;
                     return Ok(());
                 }
                 Ok(Outcome::Rejected) => {}
@@ -417,6 +431,7 @@ impl Inner {
         self.ensure_accepting()?;
         self.flush().await?;
         let record = Record {
+            committed_unix_ms: 0,
             actions: vec![action],
         };
         self.revision += 1;

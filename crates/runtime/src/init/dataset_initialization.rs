@@ -983,6 +983,13 @@ mod tests {
             self.inner.hold_partitions(source, partitions).await
         }
 
+        async fn stored_data_is_shared(
+            &self,
+            source: &dyn data_accelerator_api::AccelerationSource,
+        ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+            self.inner.stored_data_is_shared(source).await
+        }
+
         fn as_any(&self) -> &dyn Any {
             self
         }

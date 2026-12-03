@@ -265,6 +265,11 @@ impl<T> MutexOption<T> {
 
 #[async_trait]
 impl CommitChange for IngestCommitter {
+    /// A dropped change is reported to the HTTP caller that posted it.
+    fn redelivered_when_dropped(&self) -> bool {
+        true
+    }
+
     async fn commit(&self) -> std::result::Result<(), CommitError> {
         if let Some(tx) = self.result_tx.take() {
             let _ = tx.send(Ok(()));
@@ -655,6 +660,30 @@ mod tests {
     use super::*;
     use arrow::datatypes::{DataType, Field, Schema};
     use data_components::cdc::changes_schema;
+
+    /// A posted change an index cannot take is an error reported to its caller, not one
+    /// that stops the stream for every later post.
+    #[test]
+    fn a_posted_change_an_index_cannot_take_is_a_reported_error() {
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let data = arrow::array::RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(arrow::array::Int64Array::from(vec![1]))],
+        )
+        .expect("batch builds");
+        let (tx, _rx) = oneshot::channel();
+        let envelope = data_components::cdc::ChangeEnvelope::new(
+            Box::new(IngestCommitter {
+                result_tx: MutexOption::new(tx),
+            }),
+            data_components::cdc::wrap_data_as_change_batch(&schema, &data).expect("rows wrap"),
+            false,
+        );
+        assert!(matches!(
+            crate::changes::unapplied(envelope.redelivered_when_dropped(), "index".to_string()),
+            data_components::cdc::StreamError::External(_)
+        ));
+    }
 
     #[tokio::test]
     async fn json_ingest_applies_and_acks() {

@@ -477,7 +477,7 @@ impl PartitionCreator for CayennePartitionCreator {
             return Ok(());
         }
         self.catalog
-            .follow_commits(&self.table_id)
+            .follow_commits(&self.table_id, 0)
             .await
             .map_err(|source| DataFusionError::External(Box::new(source)))?;
         let partitions = self

@@ -601,7 +601,7 @@ async fn follow_requests(replica: &Replica, children: &[String]) -> (usize, usiz
     for child in children {
         replica
             .catalog
-            .follow_commits(child)
+            .follow_commits(child, 0)
             .await
             .expect("follow the partition");
     }

@@ -531,8 +531,8 @@ const SNAPSHOTTING: u8 = 0b010;
 const STREAMING: u8 = 0b100;
 
 /// Per-member LSN accounting — one cache-line-isolated slot per member. The
-/// consumer commit path (the hot ~5.5M/run write) uses lock-free atomic
-/// advances on the member's own horizons, never a shared mutex; the pump
+/// consumer commit path (the hot ~5.5M/run write) is a single lock-free atomic
+/// advance on the member's own `committed`, never a shared mutex; the pump
 /// advances `delivered` (and, for idle members, both — see
 /// [`AckTable::credit_idle`]). During streaming both fields advance monotonically,
 /// so a torn pair-read across a concurrent writer can only under-observe, never
@@ -547,14 +547,8 @@ const STREAMING: u8 = 0b100;
 /// not "clean up".
 #[repr(align(64))]
 struct AckSlot {
-    /// Highest commit LSN durably applied by this member's sink, including idle
-    /// intervals that the pump proved contained no changes for it.
+    /// Highest commit LSN durably applied by this member's sink.
     committed: AtomicU64,
-    /// Acknowledgement horizon established by a durable change commit or a
-    /// successful applied-position writer save. Idle credit alone never moves it.
-    /// A saved snapshot boundary may lead `committed`; [`Self::flush_lsn`] caps
-    /// the acknowledgement at the pump's coverage until it catches up.
-    flush: AtomicU64,
     /// Highest commit LSN staged for this member, either in the pump-local eager
     /// coalescer or its mailbox.
     delivered: AtomicU64,
@@ -574,8 +568,8 @@ struct AckSlot {
     /// the premise [`flush_idle_watermarks`] needs before it may carry the position
     /// forward over an interval that contained nothing to apply.
     ///
-    /// All fields still fit within the one 64-byte line this type is aligned to,
-    /// so they add no false sharing.
+    /// Still within the one 64-byte line this type is aligned to (33 of 64 bytes
+    /// used), so it adds no false sharing.
     recorded: AtomicU64,
     /// Whether a mid-stream rebuild request is outstanding for this member.
     ///
@@ -606,7 +600,6 @@ impl AckSlot {
     fn new(at: u64, snapshotting: bool) -> Self {
         Self {
             committed: AtomicU64::new(at),
-            flush: AtomicU64::new(at),
             delivered: AtomicU64::new(at),
             state: AtomicU8::new(LIVE | if snapshotting { SNAPSHOTTING } else { 0 }),
             recorded: AtomicU64::new(0),
@@ -622,7 +615,6 @@ impl AckSlot {
     fn reserved(at: u64) -> Self {
         Self {
             committed: AtomicU64::new(at),
-            flush: AtomicU64::new(at),
             delivered: AtomicU64::new(at),
             state: AtomicU8::new(0),
             recorded: AtomicU64::new(0),
@@ -635,10 +627,23 @@ impl AckSlot {
         self.committed.load(Ordering::Acquire)
     }
 
-    /// The member's source acknowledgement cannot exceed either the pump's
-    /// coverage or the position established by a durable commit or store save.
-    fn flush_lsn(&self) -> u64 {
-        self.committed().min(self.flush.load(Ordering::Acquire))
+    /// How far the slot may be acknowledged on this member's behalf: its committed
+    /// floor, but never past the position durably recorded for it once it has one.
+    ///
+    /// The recorded position is where the next writer resumes, on this process's
+    /// restart or on another instance taking the acceleration over. A slot
+    /// acknowledged past it holds no record of the changes in between, so the
+    /// next writer cannot tell an interval with nothing to apply from changes
+    /// acknowledged but never applied, and rebuilds the acceleration from the
+    /// source. A member with no recorded position yet (still loading its initial
+    /// snapshot, or never recorded) has no resume point to protect, and holds the
+    /// slot at its committed floor.
+    fn acknowledgeable(&self) -> u64 {
+        let committed = self.committed();
+        match self.recorded() {
+            0 => committed,
+            recorded => committed.min(recorded),
+        }
     }
 
     fn delivered(&self) -> u64 {
@@ -692,7 +697,6 @@ impl AckSlot {
         self.note_recorded(lsn);
         self.note_pending(lsn);
         advance_monotonic(&self.committed, lsn);
-        advance_monotonic(&self.flush, lsn);
         advance_monotonic(&self.delivered, lsn);
     }
 
@@ -700,7 +704,6 @@ impl AckSlot {
     /// the consumer commit path via [`SharedLsnCommitter`].
     fn commit(&self, lsn: u64) {
         advance_monotonic(&self.committed, lsn);
-        advance_monotonic(&self.flush, lsn);
     }
 
     /// Record an envelope staged for this member (monotonic). The pump is the
@@ -722,7 +725,7 @@ impl AckSlot {
 }
 
 /// Per-member LSN accounting for a shared slot. The slot-level acknowledgment
-/// (`shared_flush`) is the minimum [`AckSlot::flush_lsn`] over **all** members — live or
+/// (`shared_flush`) is the minimum `committed` over **all** members — live or
 /// held — advanced monotonically and recomputed *lazily on read*
 /// ([`Self::flush_lsn`]), not eagerly on every commit.
 ///
@@ -738,6 +741,8 @@ impl AckSlot {
 struct AckTable {
     members: RwLock<HashMap<MemberKey, Arc<AckSlot>>>,
     shared_flush: AtomicU64,
+    /// The position the slot is acknowledged at; see [`Self::acknowledged_lsn`].
+    acknowledged: AtomicU64,
 }
 
 impl AckTable {
@@ -834,7 +839,7 @@ impl AckTable {
     }
 
     /// Called by the pump immediately after a successful connect, whose
-    /// `start_lsn` was the floor (min over all member acknowledgements, held members
+    /// `start_lsn` was the floor (min over all `committed`, held members
     /// included): every held, snapshot-complete member's gap is covered by
     /// this connection's replay, so they become routable and creditable.
     fn promote_ready_members(&self) {
@@ -918,7 +923,6 @@ impl AckTable {
             // `committed` before `delivered`, per [`AckSlot`]: a torn read must
             // never be able to show `delivered > committed`.
             advance_monotonic(&slot.committed, at);
-            advance_monotonic(&slot.flush, at);
             advance_monotonic(&slot.delivered, at);
         }
     }
@@ -926,14 +930,39 @@ impl AckTable {
     /// Seed the shared flush with the slot's consistent LSN so we never ack 0.
     fn seed(&self, lsn: u64) {
         advance_monotonic(&self.shared_flush, lsn);
+        advance_monotonic(&self.acknowledged, lsn);
     }
 
-    /// Read-time slot-level floor: the minimum [`AckSlot::flush_lsn`] over all members
+    /// The position to acknowledge to the server as the slot's
+    /// `confirmed_flush_lsn`: the minimum over all members of
+    /// [`AckSlot::acknowledgeable`], advanced monotonically and never past
+    /// [`Self::flush_lsn`].
+    ///
+    /// Separate from [`Self::flush_lsn`], which is how far every member has
+    /// applied: the slot waits until that is also recorded, so whoever resumes it
+    /// next — this process after a crash, or another instance taking over a
+    /// shared acceleration — resumes from the recorded position instead of
+    /// rebuilding the acceleration. An idle member's position is recorded by the
+    /// next pass of the applied-position writer, so the slot trails the applied
+    /// floor by at most one such pass.
+    fn acknowledged_lsn(&self) -> u64 {
+        let applied = self.flush_lsn();
+        let floor = read_lock(&self.members)
+            .values()
+            .map(|slot| slot.acknowledgeable())
+            .min();
+        if let Some(floor) = floor {
+            advance_monotonic(&self.acknowledged, floor.min(applied));
+        }
+        self.acknowledged.load(Ordering::Acquire)
+    }
+
+    /// Read-time slot-level floor: the minimum `committed` over all members
     /// (held members included — their frozen floor pins WAL by design), advanced
     /// monotonically into `shared_flush`. Recomputed on read, so nobody should
     /// cache the result expecting eager freshness. The monotonic CAS preserves
     /// the never-regress guarantee even if a `register` seeds a slot below the
-    /// last reported floor mid-sweep. The sweep reads each member's two horizons
+    /// last reported floor mid-sweep. The sweep is one atomic load per entry
     /// under an uncontended read lock — typically ≤ 8 members, transiently more
     /// on a resuming slot that is still holding floors for tables whose
     /// datasets have not joined ([`Self::reserve`]) — and it replaces the old
@@ -941,7 +970,7 @@ impl AckTable {
     fn flush_lsn(&self) -> u64 {
         let floor = read_lock(&self.members)
             .values()
-            .map(|slot| slot.flush_lsn())
+            .map(|slot| slot.committed())
             .min();
         if let Some(floor) = floor {
             advance_monotonic(&self.shared_flush, floor);
@@ -998,8 +1027,8 @@ fn advance_monotonic(flush: &AtomicU64, to: u64) {
 }
 
 /// `CommitChange` impl for shared-slot envelopes: advances this member's
-/// committed LSN via its own cache-line-isolated [`AckSlot`] — lock-free
-/// atomic advances, no shared mutex and no floor recompute (the floor is read
+/// committed LSN via its own cache-line-isolated [`AckSlot`] — a single
+/// lock-free atomic, no shared mutex and no floor recompute (the floor is read
 /// lazily at the next boundary by [`AckTable::flush_lsn`]).
 struct SharedLsnCommitter {
     slot: Arc<AckSlot>,
@@ -3280,10 +3309,12 @@ async fn run_applied_lsn_writer(source: Arc<SharedSource>, interval: std::time::
 /// Publish each idle member's carried-forward position for recording before
 /// the slot may acknowledge it.
 ///
-/// [`AckTable::credit_idle`] advances the coverage of a member that had nothing
-/// to apply, routing no envelope and running no committer. The writer saves that
-/// position before advancing its acknowledgement horizon, so a failed save leaves
-/// the source retaining the interval after the member's recorded position.
+/// [`AckTable::credit_idle`] advances the committed floor of a member that had
+/// nothing to apply, routing no envelope and running no committer. The slot is
+/// acknowledged no further than the member's recorded position
+/// ([`AckSlot::acknowledgeable`]), so it advances past that only once the writer
+/// has saved the position, and a failed save leaves the source retaining the
+/// interval after it.
 ///
 /// Publishing here claims nothing new: crediting requires `delivered == committed`,
 /// so everything routed to the member has been committed (durability-gated), and the
@@ -3365,11 +3396,6 @@ async fn write_one(
     match store.save(AppliedLsn { lsn: pending }).await {
         Ok(()) => {
             slot.note_recorded(pending);
-            // Only the captured position was saved: a concurrent idle credit may
-            // already have carried `committed` farther. Keep this separate from
-            // `note_recorded`, which the change committer can call inside a
-            // catalog transaction before that transaction commits.
-            advance_monotonic(&slot.flush, pending);
             // The durable applied floor for this member has advanced to `pending`.
             // Any registered write-back whose echo committed at or below it is now
             // durably consumed and can never be replayed, so drop it — the only
@@ -3633,11 +3659,16 @@ async fn run_pump(source: Arc<SharedSource>, shutdown_drain: crate::cdc::Shutdow
         // from it: a replacement installed after this point is one this connection
         // never saw, and a refusal it reports must not be attributed to it.
         let connection_generation = source.slot_generation.load(Ordering::Acquire);
+        // Start at the acknowledged position, not the applied floor: the client
+        // seeds the slot's acknowledgement from its start position and never
+        // lowers it, so starting at the applied floor would acknowledge the slot
+        // past positions not yet recorded. The commits in between are replayed
+        // and skipped by every member that already applied them.
         let config = client::build_replication_config(
             &params,
             &slot_name,
             &publication_name,
-            source.ack.flush_lsn(),
+            source.ack.acknowledged_lsn(),
         );
         let mut client = match ReplicationClient::connect(config).await {
             Ok(c) => {
@@ -3989,7 +4020,7 @@ async fn run_pump(source: Arc<SharedSource>, shutdown_drain: crate::cdc::Shutdow
                     // member by the single consolidated boundary flush below, not
                     // a separate per-member pass.
                     commit_watermark = Some(client::pg_epoch_to_system_time(commit_time_micros));
-                    client.update_applied_lsn(Lsn(source.ack.flush_lsn()));
+                    client.update_applied_lsn(Lsn(source.ack.acknowledged_lsn()));
                     should_flush = true;
                 }
                 ReplicationEvent::KeepAlive {
@@ -4130,7 +4161,7 @@ async fn run_pump(source: Arc<SharedSource>, shutdown_drain: crate::cdc::Shutdow
                             }
                         }
                     }
-                    client.update_applied_lsn(Lsn(source.ack.flush_lsn()));
+                    client.update_applied_lsn(Lsn(source.ack.acknowledged_lsn()));
                 }
                 ReplicationEvent::Message { .. } => {}
                 ReplicationEvent::StoppedAt { reached } => {
@@ -4170,7 +4201,7 @@ async fn run_pump(source: Arc<SharedSource>, shutdown_drain: crate::cdc::Shutdow
                     input_wait_us: input_us_acc,
                     processing_us: proc_us_acc,
                     server_wal_end: max_wal_end,
-                    confirmed_flush_lsn: source.ack.flush_lsn(),
+                    confirmed_flush_lsn: source.ack.acknowledged_lsn(),
                     commit_watermark,
                 });
                 input_us_acc = 0;
@@ -6335,17 +6366,6 @@ mod tests {
         ));
     }
 
-    /// Complete a successful writer pass for the positions in a pure ack test.
-    fn record_ack_positions(ack: &AckTable) {
-        let slots: Vec<_> = read_lock(&ack.members).values().cloned().collect();
-        let store: Arc<dyn AppliedLsnStore> =
-            Arc::new(crate::postgres_replication::NoopAppliedLsnStore);
-        for slot in slots {
-            slot.note_pending(slot.committed());
-            futures::executor::block_on(write_one("test", &store, &slot, None));
-        }
-    }
-
     #[test]
     fn ack_floor_is_min_across_members() {
         let ack = AckTable::default();
@@ -6375,17 +6395,12 @@ mod tests {
         ack.deliver(&key("a"), 300);
         ack.credit_idle(500);
 
-        // b (idle) was credited to 500; its acknowledgement waits for a save.
-        assert_eq!(ack.flush_lsn(), 100);
-        record_ack_positions(&ack);
-        // a still holds the floor at its committed 100.
+        // b (idle) was credited to 500; a holds the floor at its committed 100.
         assert_eq!(ack.flush_lsn(), 100);
         ack.commit(&key("a"), 300);
         assert_eq!(ack.flush_lsn(), 300);
-        // Now a is idle again; a later credit advances everyone after a save.
+        // Now a is idle again — a later credit advances everyone.
         ack.credit_idle(600);
-        assert_eq!(ack.flush_lsn(), 300);
-        record_ack_positions(&ack);
         assert_eq!(ack.flush_lsn(), 600);
     }
 
@@ -6420,9 +6435,48 @@ mod tests {
         ack.promote_ready_members();
         assert!(ack.is_streaming(&key("a")));
         ack.credit_idle(400);
-        assert_eq!(ack.flush_lsn(), 100);
-        record_ack_positions(&ack);
         assert_eq!(ack.flush_lsn(), 400);
+    }
+
+    /// The slot is acknowledged only as far as every member's position is
+    /// recorded: an idle member credited to the WAL head holds the slot at its
+    /// recorded position until the applied-position writer records the credit,
+    /// so whoever resumes the slot next resumes it from the recorded position
+    /// rather than finding the slot acknowledged past it and rebuilding.
+    #[test]
+    fn acknowledgement_waits_for_the_recorded_position() {
+        let ack = AckTable::default();
+        ack.seed(100);
+        ack.register(&key("a"), false);
+        ack.register(&key("b"), false);
+        ack.promote_ready_members();
+        let a = ack.slot(&key("a")).expect("a registered");
+        let b = ack.slot(&key("b")).expect("b registered");
+        a.seat_recorded(100);
+        b.seat_recorded(100);
+
+        // a applies and records 300; b has nothing to apply and is credited to
+        // the WAL head. Both have applied to 300, but b has recorded only 100.
+        ack.deliver(&key("a"), 300);
+        a.note_recorded(300);
+        ack.commit(&key("a"), 300);
+        ack.credit_idle(300);
+        assert_eq!(ack.flush_lsn(), 300);
+        assert_eq!(ack.acknowledged_lsn(), 100);
+
+        // The writer records b's credit: now the slot may be acknowledged there.
+        b.note_recorded(300);
+        assert_eq!(ack.acknowledged_lsn(), 300);
+
+        // A recorded position ahead of the applied one does not lead the slot.
+        a.note_recorded(500);
+        b.note_recorded(500);
+        assert_eq!(ack.acknowledged_lsn(), 300);
+
+        // A member with no recorded position yet holds the slot at its applied
+        // floor, and the acknowledgement never moves back.
+        ack.register(&key("c"), false);
+        assert_eq!(ack.acknowledged_lsn(), 300);
     }
 
     #[test]
@@ -6447,8 +6501,6 @@ mod tests {
         ack.register(&key("b"), false);
         ack.promote_ready_members();
         ack.credit_idle(200);
-        assert_eq!(ack.flush_lsn(), 100);
-        record_ack_positions(&ack);
         assert_eq!(ack.flush_lsn(), 200);
 
         ack.detach(&key("a"));
@@ -6463,8 +6515,6 @@ mod tests {
         ack.deliver(&key("a"), 900);
         ack.commit(&key("a"), 900);
         ack.credit_idle(900);
-        assert_eq!(ack.flush_lsn(), 200);
-        record_ack_positions(&ack);
         assert_eq!(ack.flush_lsn(), 900);
     }
 
@@ -6853,8 +6903,6 @@ mod tests {
         assert_eq!(ack.flush_lsn(), 500);
         // And the member still counts as idle for crediting.
         ack.credit_idle(700);
-        assert_eq!(ack.flush_lsn(), 500);
-        record_ack_positions(&ack);
         assert_eq!(ack.flush_lsn(), 700);
     }
 
@@ -7038,8 +7086,11 @@ mod tests {
         }
     }
 
-    /// Sequential reference model with eager floor recomputation. Idle coverage
-    /// and permission to acknowledge it advance in separate operations.
+    /// Reference model: a direct, deliberately naive reimplementation of the
+    /// *pre-`AckSlot`* semantics (mutex-`HashMap` + eager `recompute` on every
+    /// commit/credit, `flush_lsn` = the eagerly-maintained floor). The
+    /// differential test (below) asserts the new lock-free `AckTable` is
+    /// byte-identical to this on every operation.
     #[derive(Default)]
     struct Model {
         entries: HashMap<MemberKey, ModelEntry>,
@@ -7048,7 +7099,6 @@ mod tests {
     #[derive(Clone, Copy)]
     struct ModelEntry {
         committed: u64,
-        flush: u64,
         delivered: u64,
         live: bool,
         snapshotting: bool,
@@ -7070,7 +7120,6 @@ mod tests {
                 })
                 .or_insert(ModelEntry {
                     committed: at,
-                    flush: at,
                     delivered: at,
                     live: true,
                     snapshotting,
@@ -7097,7 +7146,6 @@ mod tests {
         fn commit(&mut self, key: &MemberKey, lsn: u64) {
             if let Some(e) = self.entries.get_mut(key) {
                 e.committed = e.committed.max(lsn);
-                e.flush = e.flush.max(lsn);
             }
             self.recompute();
         }
@@ -7117,14 +7165,8 @@ mod tests {
                 e.streaming = false;
             }
         }
-        fn record_positions(&mut self) {
-            for e in self.entries.values_mut() {
-                e.flush = e.committed;
-            }
-            self.recompute();
-        }
         fn recompute(&mut self) {
-            if let Some(floor) = self.entries.values().map(|e| e.flush).min() {
+            if let Some(floor) = self.entries.values().map(|e| e.committed).min() {
                 self.shared_flush = self.shared_flush.max(floor);
             }
         }
@@ -7158,7 +7200,7 @@ mod tests {
             for _ in 0..800 {
                 let m = usize::try_from(rng.below(MEMBERS)).expect("member index fits usize");
                 let k = &members[m];
-                match rng.below(8) {
+                match rng.below(7) {
                     0 => {
                         let snap = rng.below(2) == 0;
                         ack.register(k, snap);
@@ -7194,13 +7236,9 @@ mod tests {
                         ack.snapshot_finished(k);
                         model.snapshot_finished(k);
                     }
-                    6 => {
+                    _ => {
                         ack.detach(k);
                         model.detach(k);
-                    }
-                    _ => {
-                        record_ack_positions(&ack);
-                        model.record_positions();
                     }
                 }
 
@@ -7305,8 +7343,8 @@ mod tests {
 
         // Quiescence: `credit_idle` may legitimately have advanced an idle
         // member up to its `upto` (N+1000), so `committed` lands somewhere in
-        // [N, N+1000]. Only the actual commits may be acknowledged until the
-        // writer saves the idle credit.
+        // [N, N+1000]. What must hold is convergence: the floor equals the
+        // member's committed (single member ⇒ the floor *is* its committed).
         let final_committed = slot.committed();
         assert!(
             (N..=N + 1000).contains(&final_committed),
@@ -7314,14 +7352,8 @@ mod tests {
         );
         assert_eq!(
             ack.flush_lsn(),
-            N,
-            "unrecorded idle credit cannot be acknowledged"
-        );
-        record_ack_positions(&ack);
-        assert_eq!(
-            ack.flush_lsn(),
             final_committed,
-            "floor converged to the saved idle position"
+            "floor converged to the member's committed"
         );
     }
 
@@ -8655,7 +8687,7 @@ mod tests {
             assert_eq!(*store.stored.lock(), 100);
             assert_eq!(source.ack.slot(&key("t0")).expect("slot").recorded(), 100);
             assert_eq!(
-                source.ack.flush_lsn(),
+                source.ack.acknowledged_lsn(),
                 100,
                 "idle acknowledgement must wait for the position save"
             );
@@ -8671,7 +8703,7 @@ mod tests {
         assert_eq!(*store.attempts.lock(), vec![200]);
         assert_eq!(*store.stored.lock(), 100);
         assert_eq!(
-            source.ack.flush_lsn(),
+            source.ack.acknowledged_lsn(),
             100,
             "a refused save cannot advance the floor"
         );
@@ -8682,7 +8714,7 @@ mod tests {
         assert_eq!(*store.stored.lock(), 200);
         assert_eq!(source.ack.slot(&key("t0")).expect("slot").recorded(), 200);
         assert_eq!(
-            source.ack.flush_lsn(),
+            source.ack.acknowledged_lsn(),
             200,
             "a successful retry releases the idle floor"
         );
@@ -8747,7 +8779,7 @@ mod tests {
         publish_idle_positions(&source);
         assert_eq!(slot.pending(), 300);
         assert_eq!(
-            source.ack.flush_lsn(),
+            source.ack.acknowledged_lsn(),
             100,
             "the in-flight save has not succeeded"
         );
@@ -8756,14 +8788,14 @@ mod tests {
         assert_eq!(*store.stored.lock(), Some(200));
         assert_eq!(slot.recorded(), 200);
         assert_eq!(
-            source.ack.flush_lsn(),
+            source.ack.acknowledged_lsn(),
             200,
             "only the captured position was saved"
         );
         write_published_positions(&source).await;
         assert_eq!(*store.stored.lock(), Some(300));
         assert_eq!(slot.recorded(), 300);
-        assert_eq!(source.ack.flush_lsn(), 300);
+        assert_eq!(source.ack.acknowledged_lsn(), 300);
     }
 
     #[tokio::test]
@@ -8776,7 +8808,7 @@ mod tests {
         write_published_positions(&source).await;
         assert_eq!(slot.recorded(), 200);
         assert_eq!(*store.stored.lock(), 200);
-        assert_eq!(source.ack.flush_lsn(), 100);
+        assert_eq!(source.ack.acknowledged_lsn(), 100);
         source.ack.credit_idle(200);
         publish_idle_positions(&source);
         write_published_positions(&source).await;
@@ -8785,7 +8817,40 @@ mod tests {
             vec![200],
             "no duplicate save is needed"
         );
-        assert_eq!(source.ack.flush_lsn(), 200);
+        assert_eq!(source.ack.acknowledged_lsn(), 200);
+    }
+
+    /// A busy member whose accelerator does not save the position with its data
+    /// commits past the recorded position, and the applied-position writer saves
+    /// it on its next pass: until that save lands, the slot stays at the recorded
+    /// position, so a writer resuming the slot never finds it acknowledged past
+    /// where it resumes.
+    #[tokio::test]
+    async fn busy_ack_waits_for_the_background_position_save() {
+        let (source, store) = idle_member_with_fallible_store();
+        store.fail.store(false, Ordering::Release);
+        source.ack.deliver(&key("t0"), 300);
+        SharedLsnCommitter {
+            slot: source.ack.slot(&key("t0")).expect("slot"),
+            flush_to: 300,
+            dataset: "ds0".to_string(),
+            source_commit_ts_ms: None,
+            watermark_notify: Arc::new(Notify::new()),
+            position: None,
+        }
+        .commit()
+        .await
+        .expect("commit");
+        assert_eq!(source.ack.flush_lsn(), 300, "the member applied to 300");
+        assert_eq!(*store.stored.lock(), 100);
+        assert_eq!(
+            source.ack.acknowledged_lsn(),
+            100,
+            "the slot waits for the position to be saved"
+        );
+        write_published_positions(&source).await;
+        assert_eq!(*store.stored.lock(), 300);
+        assert_eq!(source.ack.acknowledged_lsn(), 300);
     }
 
     /// The pump's final write at shutdown must not be overtaken by a writer pass

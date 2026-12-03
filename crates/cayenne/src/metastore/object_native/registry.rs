@@ -657,37 +657,48 @@ impl ObjectNativeCatalog {
         let domain = Arc::new(domain);
         domain.join_unit().await;
         let definition = options.vortex_config.definition.clone();
-        let id = domain
-            .create_identified_with_shape(
-                options,
-                uuid::Uuid::now_v7().to_string(),
-                uuid::Uuid::now_v7().to_string(),
-                shape,
-            )
-            .await?;
-        // The dataset's bookkeeping kept while it had no log moves to its log,
-        // which commits before the registry names it: a crash between leaves a
-        // log nothing names and the values where they were.
-        let moved = self.registry.positions_of(&name).await;
-        // The copy records the definition it is built from in the same commit.
-        domain
-            .commit_actions(
-                moved
-                    .iter()
-                    .map(|((source, partition), value)| {
-                        position(source, partition, Some(value.clone()))
-                    })
-                    .chain(definition.as_deref().map(|definition| {
-                        position(
-                            DEFINITION_KEY,
-                            "",
-                            Some(definition.record().encode_to_vec()),
-                        )
-                    }))
-                    .collect(),
-            )
-            .await?;
-        domain.commit_pending().await?;
+        // While another dataset on its consumer is refused its copy here, the
+        // new log is created under its own lease, then followed as a replica.
+        let alone = domain.write_alone().await?;
+        let created = async {
+            let id = domain
+                .create_identified_with_shape(
+                    options,
+                    uuid::Uuid::now_v7().to_string(),
+                    uuid::Uuid::now_v7().to_string(),
+                    shape,
+                )
+                .await?;
+            // The dataset's bookkeeping kept while it had no log moves to its log,
+            // which commits before the registry names it: a crash between leaves a
+            // log nothing names and the values where they were.
+            let moved = self.registry.positions_of(&name).await;
+            // The copy records the definition it is built from in the same commit.
+            domain
+                .commit_actions(
+                    moved
+                        .iter()
+                        .map(|((source, partition), value)| {
+                            position(source, partition, Some(value.clone()))
+                        })
+                        .chain(definition.as_deref().map(|definition| {
+                            position(
+                                DEFINITION_KEY,
+                                "",
+                                Some(definition.record().encode_to_vec()),
+                            )
+                        }))
+                        .collect(),
+                )
+                .await?;
+            domain.commit_pending().await?;
+            Ok::<_, CatalogError>((id, moved))
+        }
+        .await;
+        if alone {
+            domain.end_alone().await;
+        }
+        let (id, moved) = created?;
         let mut register = vec![position(
             REGISTRY,
             &name,
@@ -809,6 +820,9 @@ impl ObjectNativeCatalog {
             return self.registry.drop_table(name).await;
         };
         domain.reclaim_declined_lease().await;
+        // A drop replaces this dataset's copy alone, under its own lease, even
+        // while another dataset on its consumer keeps the consumer declined.
+        let alone = domain.write_alone().await?;
         let mut table_ids: Vec<String> = domain
             .tables()
             .await
@@ -827,7 +841,14 @@ impl ObjectNativeCatalog {
         for partition in &partition_domains {
             table_ids.extend(partition.tables().await.into_iter().map(|(id, _, _)| id));
         }
-        let dropped = domain.drop_table(name).await?;
+        let dropped = domain.drop_table(name).await;
+        if alone {
+            // Followed as a replica before the lease is handed back, so a log
+            // the registry still names after a failed commit below is
+            // written by no instance that holds no lease.
+            domain.end_alone().await;
+        }
+        let dropped = dropped?;
         if own.is_some_and(|own| Arc::ptr_eq(&own, &domain)) {
             // Written before the registry forgets the name, so a log no name
             // refers to either has this marker or was never named.
@@ -889,6 +910,21 @@ impl ObjectNativeCatalog {
     /// Returns an error when the catalog must be reopened.
     pub async fn sidecar_value(&self, key: &str) -> CatalogResult<Option<Vec<u8>>> {
         self.for_key(key).sidecar_value(key).await
+    }
+
+    /// The bookkeeping value under `key`, recording `make()` first when there
+    /// is none and this instance writes the log that holds it, so concurrent
+    /// callers all get the one value recorded first. `None` on a replica while
+    /// the writer has recorded none.
+    /// # Errors
+    /// Returns an error when the catalog must be reopened, or the commit is
+    /// not accepted.
+    pub async fn sidecar_value_or_record(
+        &self,
+        key: &str,
+        make: impl FnOnce() -> Vec<u8>,
+    ) -> CatalogResult<Option<Vec<u8>>> {
+        self.for_key(key).sidecar_value_or_record(key, make).await
     }
 
     /// The counters kept under `key` by [`Self::advance_sidecar_counters`], by name.
@@ -1186,7 +1222,7 @@ impl ObjectNativeCatalog {
             if self.registry.data_writes.allows() {
                 return Ok(());
             }
-            self.registry.follow_commits("").await?;
+            self.registry.follow_commits("", 0).await?;
             self.open_new_dataset_logs().await?;
             if self.routes.read().by_name.contains_key(name) {
                 return Ok(());
@@ -1255,6 +1291,24 @@ impl ObjectNativeCatalog {
         if let Some(units) = &self.units {
             units.release_all().await;
         }
+    }
+
+    /// Follow which instance writes dataset `name`, by the identity its write
+    /// unit's lease names: this instance's own while it writes the dataset.
+    /// `None` for a dataset that is not open, or whose log has no writer
+    /// lease; the value is `None` until the lease has been read, while it
+    /// names no holder, and once this instance stops writing a dataset whose
+    /// unit it declined.
+    #[must_use]
+    pub fn writer_identity(
+        &self,
+        name: &str,
+    ) -> Option<tokio::sync::watch::Receiver<Option<Arc<str>>>> {
+        self.routes
+            .read()
+            .datasets
+            .get(name)
+            .and_then(|domain| domain.writer_identity())
     }
     /// The prefix of the dataset folders (`…/cayenne/v1/datasets`) in [`Self::store`].
     #[must_use]
@@ -1532,7 +1586,7 @@ impl ObjectNativeCatalog {
         let unit = units.partition_unit(dataset, label, &prefix, self.holds(dataset, values));
         let generation = match unit.open_as(&prefix).await? {
             super::unit::OpenAs::Writer { generation, .. } => Some(generation),
-            super::unit::OpenAs::Replica => None,
+            super::unit::OpenAs::Replica { .. } => None,
         };
         Ok((Some(unit), generation))
     }
@@ -1889,7 +1943,7 @@ impl ObjectNativeCatalog {
         // log, by the instance that writes it.
         let parent = self.routes.read().datasets.get(dataset).cloned();
         if let Some(parent) = parent {
-            parent.follow_commits("").await?;
+            parent.follow_commits("", 0).await?;
             self.refresh_routes(&parent).await;
             self.open_partitions_of(&parent).await?;
         }

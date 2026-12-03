@@ -685,6 +685,7 @@ impl Replay {
                 use prost::Message;
                 let writer = self.other.as_mut().ok_or("no other writer")?;
                 let record = Record {
+                    committed_unix_ms: 0,
                     actions: vec![Action::new(Kind::AdvanceSourcePosition(
                         proto::AdvanceSourcePosition {
                             source: "other".into(),

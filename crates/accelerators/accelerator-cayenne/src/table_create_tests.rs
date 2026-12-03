@@ -1012,6 +1012,7 @@ async fn cluster_changes_keeps_one_dataset_log_and_one_writer() {
             .writer_role(&source)
             .await
             .expect("writer role")
+            .writes
             .borrow()
     );
     assert!(
@@ -1019,6 +1020,7 @@ async fn cluster_changes_keeps_one_dataset_log_and_one_writer() {
             .writer_role(&source)
             .await
             .expect("replica role")
+            .writes
             .borrow()
     );
     assert!(!first.partitions_on_executor(&source));

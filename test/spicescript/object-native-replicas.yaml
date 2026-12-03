@@ -1,5 +1,6 @@
 name: object-native-replicas
-duration: 83s
+duration: 625s
+tags: [long]
 description: >
   Three instances run the same Spicepod against one state location and one
   Postgres source. The first to start writes every dataset; each that joins
@@ -7,7 +8,13 @@ description: >
   until the nine write units (seven datasets with a slot each, a dataset with
   no change stream, and two datasets sharing one explicitly named slot) settle
   at three per instance, with no instance killed and no slot added. The two
-  datasets on one slot are always written by one instance. A graceful shutdown
+  datasets on one slot are always written by one instance. Each instance
+  reports which instance writes a dataset, and a replica reports how far
+  behind the writer it is. A replica query that runs longer than the data-file
+  retention while the writer compacts and reclaims the files it captured stops
+  with an error rather than read them, and a replica query whose read of the
+  dataset head the location does not answer fails rather than answer from an
+  unconfirmed state. A graceful shutdown
   hands its datasets over without a lease's lapse of ingest, and an instance
   that loses the state location but keeps its source stops consuming at once,
   so the instances taking over resume within a lease of the takeover. When a
@@ -27,12 +34,16 @@ sources:
   # reach the store directly.
   lake: { kind: rustfs, latency: 1ms }
 
+# Files a commit removes stay for 20 seconds rather than an hour, so a replica
+# query can outlive them within the run. Every instance on one location must
+# agree on it.
 variants:
   a:
     spicepod:
       runtime: { state: { params: { s3_endpoint: '${sources.lake.endpoint}' } } }
-  b: {}
-  c: {}
+    env: { SPICE_TEST_CAYENNE_DATA_FILE_RETENTION_SECS: '20' }
+  b: { env: { SPICE_TEST_CAYENNE_DATA_FILE_RETENTION_SECS: '20' } }
+  c: { env: { SPICE_TEST_CAYENNE_DATA_FILE_RETENTION_SECS: '20' } }
 
 spicepod:
   version: v1
@@ -170,6 +181,11 @@ spicepod:
         primary_key: id
         params:
           cayenne_cdc_mem_tier_min_flush_bytes: '0'
+    # A federated view that answers after a minute: a scalar subquery over it
+    # holds a scan of `orders` open until then.
+    - from: postgres:public.slow
+      name: slow
+      params: ${sources.src.params}
 
 defaults:
   # The instances work together, so they run side by side; each answers from
@@ -201,6 +217,8 @@ steps:
         INSERT INTO s1 SELECT i, i * 1 FROM generate_series(1, 200) AS i;
         CREATE TABLE s2 (id bigint PRIMARY KEY, v bigint);
         INSERT INTO s2 SELECT i, i * 2 FROM generate_series(1, 200) AS i;
+        CREATE FUNCTION slow_k() RETURNS integer LANGUAGE sql AS 'SELECT pg_sleep(60); SELECT 1';
+        CREATE VIEW slow AS SELECT slow_k() AS k;
     only: a
 
   # A starts first and writes the dataset.
@@ -224,7 +242,7 @@ steps:
   # B writes fewer units than its share, so it asks A for them one at a time,
   # through the location, until the nine units are split five and four. No
   # instance is killed.
-  - source-query: { lake: "lease-holders state/cayenne/v1" }
+  - source-query: { lake: "lease-holders ${sources.lake.shared_bucket} state/cayenne/v1" }
     expect: { rows: [['5'], ['4']] }
     eventually: 240s
     only: a
@@ -232,6 +250,20 @@ steps:
   # its empty acceleration.
   - query: SELECT count(*) AS n, sum(u_v) AS total FROM unloaded
     only: b
+
+  # B asks for the units whose names sort first, so A still writes `orders`.
+  # Both instances name A as its writer. B reports its lag behind A, zero once
+  # it serves every commit it has read; A, the writer, reports none.
+  - assert-status: { dataset: orders, fields: { writer: '${instances.a.id}' } }
+    eventually: 30s
+    only: a
+  - assert-status: { dataset: orders, fields: { writer: '${instances.a.id}' } }
+    eventually: 30s
+    only: b
+  - wait-metric: { name: dataset_acceleration_replica_lag_ms, labels: { dataset: orders }, below: 1, timeout: 30s }
+    only: b
+  - wait-metric: { name: dataset_acceleration_replica_lag_ms, labels: { dataset: orders }, absent: true, timeout: 30s }
+    only: a
 
   # Changes A applies reach B.
   - source-exec:
@@ -247,15 +279,58 @@ steps:
     eventually: 60s
     only: b
 
+  # A query on B plans its scan of `orders` from a head confirmed when it
+  # starts, then waits a minute for `slow` before it reads a file. Meanwhile A
+  # applies a change every second, compacts the files B's scan captured and,
+  # 20 seconds later, deletes them. B's scan stops at the retention with an
+  # error naming it, rather than read a deleted file.
+  - background:
+      id: churn
+      source-exec: { src: "INSERT INTO orders SELECT 100000 + ${round} * 10 + i, 'C', i FROM generate_series(1, 10) AS i" }
+      every: 1s
+    only: a
+  - query: SELECT count(*) AS n FROM orders WHERE o_id > (SELECT max(k) - 1 FROM slow)
+    expect-error: "the query ran longer than 20 seconds, the time files are kept after compaction, so it stopped rather than return partial results. Rerun the query."
+    only: b
+  - stop-background: { id: churn }
+    only: a
+  # A reclaimed files while B's scan was held.
+  - wait-metric: { name: cayenne_maintenance_reclaimed_files_total, labels: { table: orders, op: retired_dir_sweep }, above: 0, timeout: 60s }
+    only: a
+  - query: SELECT o_status, count(*) AS n, sum(o_total) AS total FROM orders GROUP BY o_status ORDER BY o_status
+    eventually: 60s
+    only: b
+
+  # While the location does not answer, a query on B fails rather than answer
+  # from a state it cannot confirm, and answers again once the location is
+  # back.
+  - pause-source: lake
+    only: b
+  - query: SELECT count(*) AS n FROM orders
+    expect-error: "did not respond, so the query fails rather than return results that may miss acknowledged writes. Retry once the location responds."
+    only: b
+  - unpause-source: lake
+    only: b
+  - query: SELECT o_status, count(*) AS n, sum(o_total) AS total FROM orders GROUP BY o_status ORDER BY o_status
+    eventually: 60s
+    only: b
+
   # C joins and takes its share: three units each.
   - start: {}
     only: c
-  - source-query: { lake: "lease-holders state/cayenne/v1" }
+  - source-query: { lake: "lease-holders ${sources.lake.shared_bucket} state/cayenne/v1" }
     expect: { rows: [['3'], ['3'], ['3']] }
     eventually: 300s
     only: a
   - query: SELECT o_status, count(*) AS n, sum(o_total) AS total FROM orders GROUP BY o_status ORDER BY o_status
     eventually: 60s
+    only: c
+  # A hands its two units whose names sort first, `d5` and `d6`, or B hands
+  # one, so A still writes `orders`: C names A and reports its lag.
+  - assert-status: { dataset: orders, fields: { writer: '${instances.a.id}' } }
+    eventually: 30s
+    only: c
+  - wait-metric: { name: dataset_acceleration_replica_lag_ms, labels: { dataset: orders }, below: 1, timeout: 30s }
     only: c
 
   # Changes to every unit reach every instance, wherever each unit is
@@ -295,7 +370,7 @@ steps:
     only: b
   - stop: {}
     only: c
-  - source-query: { lake: "lease-holders state/cayenne/v1" }
+  - source-query: { lake: "lease-holders ${sources.lake.shared_bucket} state/cayenne/v1" }
     expect: { rows: [['5'], ['4']] }
     eventually: 240s
     only: a
@@ -314,7 +389,7 @@ steps:
   # C starts again and takes its share back.
   - start: {}
     only: c
-  - source-query: { lake: "lease-holders state/cayenne/v1" }
+  - source-query: { lake: "lease-holders ${sources.lake.shared_bucket} state/cayenne/v1" }
     expect: { rows: [['3'], ['3'], ['3']] }
     eventually: 300s
     only: a
@@ -341,7 +416,7 @@ steps:
   # A reaches the location again, follows B and C, and asks for its share back.
   - source-exec: { lake: proxy-enable }
     only: a
-  - source-query: { lake: "lease-holders state/cayenne/v1" }
+  - source-query: { lake: "lease-holders ${sources.lake.shared_bucket} state/cayenne/v1" }
     expect: { rows: [['3'], ['3'], ['3']] }
     eventually: 300s
     only: a

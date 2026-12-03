@@ -317,14 +317,14 @@ jobs:
           # cannot reuse what the previous one built. Seven invocations paid that seven times.
           #
           # `--features` must name its owning package once more than one package is selected.
-          PKGS="-p runtime -p aws-sdk-credential-bridge -p runtime-table-partition -p data_components"
+          PKGS=(-p runtime -p aws-sdk-credential-bridge -p runtime-table-partition -p data_components)
           FEAT="$(echo "${FEATURES}" | tr ',' '\n' | sed 's|^|runtime/|' | paste -sd, -)"
 
-          archive all_targets cargo nextest archive ${PKGS} \
+          archive all_targets cargo nextest archive "${PKGS[@]}" \
             --test integration --test retention_oom --test integration_aws_sdk \
             --test integration_snapshot_refresh --test credential_provider \
             --test partition_table_provider \
-            --features ${FEAT} --archive-file integration_tests.tar.zst
+            --features "${FEAT}" --archive-file integration_tests.tar.zst
 
           echo "--- archive size ---"
           ls -l integration_tests.tar.zst
@@ -608,13 +608,10 @@ jobs:
           AWS_S3_VECTORS_SECRET: ${{ steps.aws-s3-vectors.outputs.aws-secret-access-key }}
           AWS_S3_VECTORS_SESSION_TOKEN: ${{ steps.aws-s3-vectors.outputs.aws-session-token }}
         run: |
-          # `adbc::` runs in `ADBC Integration Tests` (integration_adbc.yml), the one job that
-          # installs the SQLite ADBC driver those tests load; the `adbc` feature in this
-          # archive is here for the `duckdb:` and DuckLake source tests.
           if [ -n "$SPICE_SECRET_SPICEAI_KEY" ]; then
-            INSTA_WORKSPACE_ROOT="${PWD}" CARGO_MANIFEST_DIR="${PWD}" cargo nextest run --workspace-remap "${PWD}" --partition '${{ matrix.partition }}' --archive-file ./integration_tests/integration_tests.tar.zst -E 'binary_id(=runtime::integration) - test(/^github::/) - test(/^adbc::/)'
+            INSTA_WORKSPACE_ROOT="${PWD}" CARGO_MANIFEST_DIR="${PWD}" cargo nextest run --workspace-remap "${PWD}" --partition '${{ matrix.partition }}' --archive-file ./integration_tests/integration_tests.tar.zst -E 'binary_id(=runtime::integration) - test(/^github::/)'
           else
-            INSTA_WORKSPACE_ROOT="${PWD}" CARGO_MANIFEST_DIR="${PWD}" cargo nextest run --workspace-remap "${PWD}" --partition '${{ matrix.partition }}' --archive-file ./integration_tests/integration_tests.tar.zst -E 'binary_id(=runtime::integration) - test(spiceai_integration_test) - test(/^github::/) - test(/^adbc::/)'
+            INSTA_WORKSPACE_ROOT="${PWD}" CARGO_MANIFEST_DIR="${PWD}" cargo nextest run --workspace-remap "${PWD}" --partition '${{ matrix.partition }}' --archive-file ./integration_tests/integration_tests.tar.zst -E 'binary_id(=runtime::integration) - test(spiceai_integration_test) - test(/^github::/)'
           fi
 
       - name: Configure apt mirrors for the retention OOM test

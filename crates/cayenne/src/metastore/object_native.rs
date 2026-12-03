@@ -73,6 +73,12 @@ struct Domain {
     name: Arc<str>,
     /// The partition a partition log holds, as [`partition_label`] names it.
     partition: Option<Arc<str>>,
+    /// The instance that writes the log, by the identity its unit's lease
+    /// names, as this instance last read the lease: its own while it writes
+    /// the log. `None` until the lease has been read, while it names no
+    /// holder, and once this instance stops writing a log whose unit it
+    /// declined. Only reported for a log with a lease.
+    writer: tokio::sync::watch::Sender<Option<Arc<str>>>,
     /// Set while this instance's Spicepod defines the dataset differently from
     /// its copy: the instance then writes no member of the log's unit, so it
     /// never becomes the writer of a copy it does not serve.
@@ -140,6 +146,11 @@ struct Inner {
     /// what it caches from the catalog when the revision differs from the one
     /// it last loaded at (see [`crate::catalog::MetadataCatalog::follow_commits`]).
     revision: u64,
+    /// For the latest revisions a replica reached by following the writer,
+    /// oldest first: the revision, and when the writer prepared the oldest
+    /// commit that revision added (Unix milliseconds on its clock). Bounded by
+    /// [`FOLLOWED_REVISIONS_KEPT`].
+    followed_revisions: std::collections::VecDeque<(u64, u64)>,
     /// A batch of followed records failed to apply, and the reader's cursor
     /// already covers it: the next follow reads the log again rather than
     /// resume from there.
@@ -229,7 +240,10 @@ pub struct NativeCatalogConfig {
     pub reclaim_after: std::time::Duration,
     /// How long after a dataset is dropped the instance that dropped it waits
     /// before it deletes the dataset's folder, once no restore point or export
-    /// holds its tables' deletions. Running scans do not extend this retention.
+    /// holds its tables' deletions: as long as a retired file waits
+    /// ([`crate::metastore_layout::data_file_reclaim_after`]), so a replica
+    /// query that reads until the retention, on a clock that may run slower,
+    /// never meets a deleted file. Running scans do not extend this retention.
     pub dropped_grace: std::time::Duration,
     /// How long the coordinator of a transaction across datasets tries to
     /// commit it before it aborts it instead, so its client gets an answer and
@@ -261,7 +275,7 @@ impl Default for NativeCatalogConfig {
             attempt_horizon: object_store_occ::headlog::DEFAULT_ATTEMPT_HORIZON,
             retain_below_floor: object_store_occ::headlog::DEFAULT_RETENTION,
             reclaim_after: std::time::Duration::from_hours(1),
-            dropped_grace: crate::metastore_layout::DATA_FILE_RETENTION,
+            dropped_grace: crate::metastore_layout::data_file_reclaim_after(),
             transaction_deadline: std::time::Duration::from_secs(60),
             publish_attempts: 8,
             retry_delay: std::time::Duration::from_millis(100),
@@ -285,9 +299,27 @@ fn position(source: &str, partition: &str, value: Option<Vec<u8>>) -> Action {
         position: value.unwrap_or_default(),
     }))
 }
+/// How many followed revisions a log remembers the commit times of (see
+/// `Inner::followed_revisions`). A table more revisions behind than this reports
+/// the oldest one remembered.
+const FOLLOWED_REVISIONS_KEPT: usize = 256;
+
 fn invalid(error: impl std::fmt::Display) -> CatalogError {
     CatalogError::InvalidOperationNoSource {
         message: error.to_string(),
+    }
+}
+/// A failed read of a log: [`CatalogError::LocationUnreachable`] when the
+/// store did not answer (a transport failure or a server error, after the
+/// store's own retries), any other error when its answer cannot be used.
+fn read_failure(error: object_store_occ::headlog::Error) -> CatalogError {
+    match &error {
+        object_store_occ::headlog::Error::Storage {
+            source: object_store::Error::Generic { .. } | object_store::Error::JoinError { .. },
+        } => CatalogError::LocationUnreachable {
+            message: error.to_string(),
+        },
+        _ => invalid(error),
     }
 }
 fn validate_uuid(name: &str, value: &str) -> CatalogResult<()> {
@@ -529,6 +561,61 @@ pub(crate) fn replica_change_message(dataset: &str) -> String {
         "{} is written by another Spice instance; this instance serves its queries from the saved state and accepts no change.",
         subject(dataset)
     )
+}
+
+/// Logged when a replica takes up a schema change its writer applied.
+pub(crate) fn replica_schema_adopted_message(dataset: &str, change: &str) -> String {
+    format!(
+        "{} now serves the schema change its writer applied ({change}), without a restart.",
+        subject(dataset)
+    )
+}
+
+/// The refusal a replica gives a query when the writer stored a schema the
+/// replica's live schema cannot widen to.
+pub(crate) fn replica_schema_unservable_message(dataset: &str, reason: &str) -> String {
+    format!(
+        "Failed to query dataset '{dataset}' (cayenne): its writer stored a schema this instance cannot widen to ({reason}), so the query fails rather than return columns that do not match it. Restart this instance to load the dataset with the stored schema. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+    )
+}
+
+#[cfg(test)]
+mod dropped_grace_tests {
+    /// A dropped or replaced dataset's folder holds files a replica's query
+    /// may still read until the retention after its last head read, on a clock
+    /// that may run slower than the writer's. The folder is deleted only after
+    /// the same margin a retired file waits for, never at the retention itself.
+    #[test]
+    fn a_dropped_folder_waits_as_long_as_a_retired_file() {
+        let grace = super::NativeCatalogConfig::default().dropped_grace;
+        assert_eq!(grace, crate::metastore_layout::data_file_reclaim_after());
+        assert!(
+            grace > crate::metastore_layout::data_file_retention(),
+            "a dropped folder is deleted at the retention a replica's query reads until: {grace:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod replica_schema_message_tests {
+    #[test]
+    fn an_adopted_schema_names_the_dataset_and_the_change() {
+        assert_eq!(
+            super::replica_schema_adopted_message("orders", "1 added column (extra)"),
+            "Dataset 'orders' (cayenne) now serves the schema change its writer applied (1 added column (extra)), without a restart."
+        );
+    }
+
+    #[test]
+    fn an_unservable_schema_names_the_dataset_the_reason_and_the_fix() {
+        assert_eq!(
+            super::replica_schema_unservable_message(
+                "orders",
+                "The type of `v` changed from `Int64` to `Int32`, which is not a lossless widening"
+            ),
+            "Failed to query dataset 'orders' (cayenne): its writer stored a schema this instance cannot widen to (The type of `v` changed from `Int64` to `Int32`, which is not a lossless widening), so the query fails rather than return columns that do not match it. Restart this instance to load the dataset with the stored schema. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+        );
+    }
 }
 
 #[cfg(test)]

@@ -110,16 +110,21 @@ impl ObjectNativeCatalog {
     }
 
     /// Follow partition log `domain` as one turn of its dataset's partitions
-    /// (see the module documentation), and return its revision.
-    pub(super) async fn follow_partition(&self, domain: &Arc<Domain>) -> CatalogResult<u64> {
+    /// (see the module documentation), and return its revision and, as
+    /// [`Domain::follow_commits`] does, the oldest commit after `served`.
+    pub(super) async fn follow_partition(
+        &self,
+        domain: &Arc<Domain>,
+        served: u64,
+    ) -> CatalogResult<crate::catalog::FollowedCommits> {
         let Some(dataset) = dataset_folder_of(&domain.folder) else {
-            return domain.inner.take().await.follow().await;
+            return domain.inner.take().await.follow(served).await;
         };
         let view = self.partition_view(dataset);
         let mut snapshot = tokio::time::timeout(WAIT, view.snapshot.lock())
             .await
             .map_err(|_| snapshot_wait_error(domain.dataset_name()))?;
-        self.follow_resolving(domain, &mut snapshot).await
+        self.follow_resolving(domain, &mut snapshot, served).await
     }
 
     /// Follow every partition log of every dataset this instance opened, as a
@@ -127,30 +132,33 @@ impl ObjectNativeCatalog {
     /// left prepared shows from its decision on the first read.
     pub(super) async fn resolve_every_partition(&self) -> CatalogResult<()> {
         for domain in self.partition_domains() {
-            self.follow_partition(&domain).await?;
+            let served = domain.inner.take().await.revision;
+            self.follow_partition(&domain, served).await?;
         }
         Ok(())
     }
 
     /// Follow one partition log and resolve what it holds prepared from each
     /// transaction's decision, raising `snapshot` when what it shows of the
-    /// transactions across logs may have changed. Returns its revision.
+    /// transactions across logs may have changed. Returns its revision and
+    /// the oldest commit after `served`.
     async fn follow_resolving(
         &self,
         domain: &Arc<Domain>,
         snapshot: &mut u64,
-    ) -> CatalogResult<u64> {
+        served: u64,
+    ) -> CatalogResult<crate::catalog::FollowedCommits> {
         let mut inner = domain.inner.take().await;
         if !inner.is_replica() {
             // The instance that writes a partition's log serves its own state.
-            return inner.follow().await;
+            return inner.follow(served).await;
         }
         let transactions_path = inner.transactions();
         for _ in 0..MAX_REREADS {
             // Raised before anything can change, so a step cancelled midway
             // still moves the number; lowered again when nothing changed.
             *snapshot += 1;
-            inner.follow().await?;
+            inner.follow(served).await?;
             let (shown, unresolved) = inner.take_shown();
             let mut changed = shown.reread || shown.resolved;
             let mut gone = false;
@@ -168,7 +176,7 @@ impl ObjectNativeCatalog {
                 *snapshot -= 1;
             }
             if !gone {
-                return Ok(inner.revision);
+                return Ok(inner.followed(served));
             }
         }
         Err(snapshot_unsettled_error(

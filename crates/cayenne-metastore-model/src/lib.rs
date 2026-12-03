@@ -29,6 +29,7 @@ mod reads;
 mod refresh_markers;
 mod replicas;
 mod retention;
+mod schema;
 mod seq_order;
 mod source_positions;
 mod standby;
@@ -113,18 +114,25 @@ const RULE_NOT_REQUIRED: [&str; 17] = [
 ];
 
 /// Runs that check a property stronger than the design guarantees, and fail it.
-const STRONGER_PROPERTIES: [&str; 2] = [
+const STRONGER_PROPERTIES: [&str; 3] = [
     "replicas-readers-adoption-all-present",
     "partition-logs-registrations-stale-owner-registers",
+    "retention-deadline-all-present",
 ];
 
 /// Runs that model the current code and reproduce a known defect in it.
-const CURRENT_DEFECTS: [&str; 5] = [
+const CURRENT_DEFECTS: [&str; 7] = [
     "mem-tier-current-3-exhaust",
     "partition-logs-takeover-txn-holder-reads-without-takeover",
     "partition-logs-takeover-txn-current",
     "partition-logs-takeover-txn-current-coordinator-crash",
     "partition-logs-takeover-txn-holder-reads",
+    // A writer cut off from the location keeps the source consumer until it
+    // reaches the location again and learns it was demoted (#16757).
+    "standby-partition-current",
+    // A demoted writer keeps serving the rows it applied but never committed
+    // beside the new writer's committed rows: duplicate rows.
+    "standby-demoted-keeps-buffer",
 ];
 
 /// Runs whose traces are replayed against the implementation: the trace files
@@ -132,7 +140,7 @@ const CURRENT_DEFECTS: [&str; 5] = [
 /// (including the data-file replay),
 /// and the runs `crates/cayenne`'s mem-tier replay names directly. A test keeps
 /// this list equal to the runs those files name.
-const REPLAYED_AGAINST_CODE: [&str; 64] = [
+const REPLAYED_AGAINST_CODE: [&str; 73] = [
     "commits-restart-no-persist-before-send",
     "commits-restart-turnover",
     "data-files",
@@ -178,6 +186,15 @@ const REPLAYED_AGAINST_CODE: [&str; 64] = [
     "partition-logs-takeover-txn-holder-aborts-at-takeover-coordinator-crash",
     "partition-logs-takeover-txn-holder-resolves",
     "partition-logs-takeover-txn-holder-resolves-coordinator-crash",
+    "schema",
+    "schema-no-adopt",
+    "schema-no-conform",
+    "schema-positional",
+    "schema-recreate-drops",
+    "schema-replica-commits",
+    "schema-stale-plan",
+    "schema-takeover-narrows",
+    "schema-takeover-trusts-checkpoint",
     "source-ack-before-acceptance",
     "source-no-redelivery-skip",
     "source-position-before-data",
@@ -477,6 +494,78 @@ pub fn runs() -> Vec<Run> {
             failure: "a copy's writer serves it",
         },
         Run {
+            name: "schema",
+            family: "schema",
+            mode: "schema",
+            bound: 0,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "schema-positional",
+            family: "schema",
+            mode: "schema-positional",
+            bound: 0,
+            seed: None,
+            failure: "a replica never serves rows misaligned with its schema",
+        },
+        Run {
+            name: "schema-recreate-drops",
+            family: "schema",
+            mode: "schema-recreate-drops",
+            bound: 0,
+            seed: None,
+            failure: "no instance drops a copy another serves",
+        },
+        Run {
+            name: "schema-takeover-narrows",
+            family: "schema",
+            mode: "schema-takeover-narrows",
+            bound: 0,
+            seed: None,
+            failure: "a copy's schema never narrows below its data",
+        },
+        Run {
+            name: "schema-replica-commits",
+            family: "schema",
+            mode: "schema-replica-commits",
+            bound: 0,
+            seed: None,
+            failure: "an instance fails only for a change it cannot apply",
+        },
+        Run {
+            name: "schema-stale-plan",
+            family: "schema",
+            mode: "schema-stale-plan",
+            bound: 0,
+            seed: None,
+            failure: "a query answers in the schema its instance serves",
+        },
+        Run {
+            name: "schema-no-conform",
+            family: "schema",
+            mode: "schema-no-conform",
+            bound: 0,
+            seed: None,
+            failure: "a replica never serves rows misaligned with its schema",
+        },
+        Run {
+            name: "schema-takeover-trusts-checkpoint",
+            family: "schema",
+            mode: "schema-takeover-trusts-checkpoint",
+            bound: 0,
+            seed: None,
+            failure: "a copy's schema never narrows below its data",
+        },
+        Run {
+            name: "schema-no-adopt",
+            family: "schema",
+            mode: "schema-no-adopt",
+            bound: 0,
+            seed: None,
+            failure: "a replica that followed the log serves the committed schema",
+        },
+        Run {
             name: "source-positions",
             family: "source-positions",
             mode: "source",
@@ -515,6 +604,30 @@ pub fn runs() -> Vec<Run> {
             bound: 2,
             seed: None,
             failure: "I10 source append prefix exactly once",
+        },
+        Run {
+            name: "source-positions-idle",
+            family: "source-positions",
+            mode: "source-idle",
+            bound: 3,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "source-idle-ack-applied",
+            family: "source-positions",
+            mode: "source-idle-ack-applied",
+            bound: 3,
+            seed: None,
+            failure: "I2 source acknowledgement covered",
+        },
+        Run {
+            name: "source-idle-reconnect-applied",
+            family: "source-positions",
+            mode: "source-idle-reconnect-applied",
+            bound: 3,
+            seed: None,
+            failure: "I2 source acknowledgement covered",
         },
         Run {
             name: "object-names",
@@ -691,6 +804,129 @@ pub fn runs() -> Vec<Run> {
             bound: 0,
             seed: None,
             failure: "a head takeover carries its lease's generation",
+        },
+        Run {
+            name: "standby-reads",
+            family: "standby",
+            mode: "standby-reads",
+            bound: 0,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "standby-reads-response-time",
+            family: "standby",
+            mode: "standby-reads-response-time",
+            bound: 0,
+            seed: None,
+            failure: "a query sees every commit acknowledged before it started",
+        },
+        Run {
+            name: "standby-reads-no-gate",
+            family: "standby",
+            mode: "standby-reads-no-gate",
+            bound: 0,
+            seed: None,
+            failure: "a query sees every commit acknowledged before it started",
+        },
+        Run {
+            name: "standby-reads-from-written",
+            family: "standby",
+            mode: "standby-reads-from-written",
+            bound: 0,
+            seed: None,
+            failure: "a query sees every commit acknowledged before it started",
+        },
+        Run {
+            name: "standby-reads-clock-rate",
+            family: "standby",
+            mode: "standby-reads-clock-rate",
+            bound: 0,
+            seed: None,
+            failure: "a query sees every commit acknowledged before it started",
+        },
+        Run {
+            name: "standby-reads-reclaim",
+            family: "standby",
+            mode: "standby-reads-reclaim",
+            bound: 0,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "standby-reads-reclaim-missing-as-empty",
+            family: "standby",
+            mode: "standby-reads-reclaim-missing-as-empty",
+            bound: 0,
+            seed: None,
+            failure: "rows or an error",
+        },
+        Run {
+            name: "standby-reads-boot-clock",
+            family: "standby",
+            mode: "standby-reads-boot-clock",
+            bound: 0,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "standby-reads-boot-clock-suspend-monotonic",
+            family: "standby",
+            mode: "standby-reads-boot-clock-suspend-monotonic",
+            bound: 0,
+            seed: None,
+            failure: "a query sees every commit acknowledged before it started",
+        },
+        Run {
+            name: "standby-reads-boot-clock-no-rate-margin",
+            family: "standby",
+            mode: "standby-reads-boot-clock-no-rate-margin",
+            bound: 0,
+            seed: None,
+            failure: "a query sees every commit acknowledged before it started",
+        },
+        Run {
+            name: "standby-reads-boot-clock-short-rate-margin",
+            family: "standby",
+            mode: "standby-reads-boot-clock-short-rate-margin",
+            bound: 0,
+            seed: None,
+            failure: "a query sees every commit acknowledged before it started",
+        },
+        Run {
+            name: "standby-partition",
+            family: "standby",
+            mode: "standby-partition",
+            bound: 0,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "standby-partition-no-self-fence",
+            family: "standby",
+            mode: "standby-partition-no-self-fence",
+            bound: 0,
+            seed: None,
+            failure: "new lease holder not blocked from the source consumer",
+        },
+        // The same graph as `standby-partition-no-self-fence`, declared as the
+        // current code: a cut-off writer releases the consumer only on
+        // reaching the location again (#16757).
+        Run {
+            name: "standby-partition-current",
+            family: "standby",
+            mode: "standby-partition-no-self-fence",
+            bound: 0,
+            seed: None,
+            failure: "new lease holder not blocked from the source consumer",
+        },
+        Run {
+            name: "standby-demoted-keeps-buffer",
+            family: "standby",
+            mode: "standby-demoted-keeps-buffer",
+            bound: 0,
+            seed: None,
+            failure: "every instance reads a source prefix, with no row twice",
         },
         Run {
             name: "commits-restart-turnover",
@@ -939,6 +1175,62 @@ pub fn runs() -> Vec<Run> {
             bound: 0,
             seed: None,
             failure: "a query within the retention never fails",
+        },
+        Run {
+            name: "retention-deadline",
+            family: "retention",
+            mode: "retention-deadline",
+            bound: 0,
+            seed: None,
+            failure: "",
+        },
+        Run {
+            name: "retention-deadline-no-margin",
+            family: "retention",
+            mode: "retention-deadline-no-margin",
+            bound: 0,
+            seed: None,
+            failure: "a query fails only past confirm_sent + T, as outlived",
+        },
+        Run {
+            name: "retention-deadline-from-start",
+            family: "retention",
+            mode: "retention-deadline-from-start",
+            bound: 0,
+            seed: None,
+            failure: "a query fails only past confirm_sent + T, as outlived",
+        },
+        Run {
+            name: "retention-deadline-response-time",
+            family: "retention",
+            mode: "retention-deadline-response-time",
+            bound: 0,
+            seed: None,
+            failure: "a query fails only past confirm_sent + T, as outlived",
+        },
+        Run {
+            name: "retention-deadline-ignores-deadline",
+            family: "retention",
+            mode: "retention-deadline-ignores-deadline",
+            bound: 0,
+            seed: None,
+            failure: "a query fails only past confirm_sent + T, as outlived",
+        },
+        Run {
+            name: "retention-deadline-missing-as-empty",
+            family: "retention",
+            mode: "retention-deadline-missing-as-empty",
+            bound: 0,
+            seed: None,
+            failure: "rows or an error",
+        },
+        Run {
+            name: "retention-deadline-all-present",
+            family: "retention",
+            mode: "retention-deadline-all-present",
+            bound: 0,
+            seed: None,
+            failure: "a replica read never finds a deleted object",
         },
         Run {
             name: "naming",
@@ -3155,6 +3447,36 @@ fn additional_runs() -> Vec<Run> {
             failure,
         });
     }
+    // Instances that may disagree on a write unit's members.
+    for (name, failure) in [
+        ("write-units-grouping", ""),
+        (
+            "write-units-grouping-groups-unopened",
+            "every dataset that opens is written once the leases settle",
+        ),
+        (
+            "write-units-grouping-no-own-lease",
+            "at most one instance has data writes open on each dataset",
+        ),
+        (
+            "write-units-grouping-partial-own-lease",
+            "every dataset that opens is written once the leases settle",
+        ),
+        ("write-units-grouping-declined", ""),
+        (
+            "write-units-grouping-declined-no-own-lease",
+            "a dataset operated on alone has no data writes open elsewhere",
+        ),
+    ] {
+        runs.push(Run {
+            name,
+            family: "write-units-grouping",
+            mode: name,
+            bound: 0,
+            seed: None,
+            failure,
+        });
+    }
     // Persisted lookup-index runs, named for the data files they cover.
     for (name, failure) in [
         ("index-runs", ""),
@@ -3259,15 +3581,23 @@ where
         let mut actions = Vec::new();
         let mut failed: Vec<&str> = Vec::new();
         for _ in 0..max_steps {
-            let mut enabled = vec![];
-            model.actions(&state, &mut enabled);
+            // A model may list an action its `next_state` then refuses (the
+            // standby model lists every action of every instance), so the walk
+            // picks among the transitions that step, and ends only where none
+            // does, rather than at the first refused pick.
+            let mut listed = vec![];
+            model.actions(&state, &mut listed);
+            let mut enabled: Vec<(M::Action, M::State)> = listed
+                .into_iter()
+                .filter_map(|action| {
+                    let after = model.next_state(&state, action.clone())?;
+                    Some((action, after))
+                })
+                .collect();
             if enabled.is_empty() {
                 break;
             }
-            let action = enabled[next(enabled.len())].clone();
-            let Some(after) = model.next_state(&state, action.clone()) else {
-                break;
-            };
+            let (action, after) = enabled.swap_remove(next(enabled.len()));
             state = after;
             actions.push(action);
             for p in &properties {
@@ -3612,7 +3942,9 @@ fn required_witness(run: &Run, name: &str, expectation: &Expectation) -> bool {
     // including the lost GC commit, the stale delete and the root rebuild.
     let remote_retention_required = run.family == "retention"
         && run.failure.is_empty()
-        && (run.mode.contains("remote-gc") || run.mode.contains("checkpoint"))
+        && (run.mode.contains("remote-gc")
+            || run.mode.contains("checkpoint")
+            || run.mode.contains("deadline"))
         && *expectation == Expectation::Sometimes;
     let standby_required = matches!(
         run.family,
@@ -3745,7 +4077,9 @@ fn required_witness(run: &Run, name: &str, expectation: &Expectation) -> bool {
             && match run.name {
                 "dataset-lifecycle"
                 | "definitions"
+                | "schema"
                 | "source-positions"
+                | "source-positions-idle"
                 | "retention"
                 | "replicas"
                 | "replicas-readers"
@@ -3996,13 +4330,21 @@ fn dispatch(r: Run, v: &mut impl Visitor) -> Option<bool> {
         "dataset-lifecycle" => v.visit(dataset_lifecycle::Protocol::new(r.mode, r.bound), r, None),
         "source-positions" => v.visit(source_positions::Protocol::new(r.mode, r.bound), r, None),
         "definitions" => v.visit(definitions::Protocol::new(r.mode), r, None),
+        "standby" if r.mode.contains("reads") => {
+            v.visit(standby::reads::Protocol::new(r.mode), r, None)
+        }
+        "schema" => v.visit(schema::Protocol::new(r.mode), r, None),
         "standby" => v.visit(standby::Protocol::new(r.mode), r, None),
         "write-units" => v.visit(write_units::Protocol::new(r.mode), r, None),
+        "write-units-grouping" => v.visit(write_units::grouping::Protocol::new(r.mode), r, None),
         "object-names" => v.visit(object_names::Protocol::new(r.mode, r.bound), r, None),
         "reads" => v.visit(reads::Protocol::new(r.mode, r.bound), r, None),
         "data-files" => v.visit(data_files::Protocol::new(r.mode, r.bound), r, None),
         "index-runs" => v.visit(index_runs::Protocol::new(r.mode), r, None),
         "action-compatibility" => v.visit(action_compatibility::Protocol::new(r.mode), r, None),
+        "retention" if r.mode.contains("deadline") => {
+            v.visit(retention::deadline::Protocol::new(r.mode), r, None)
+        }
         "retention" => v.visit(retention::Protocol::new(r.mode), r, None),
         "replicas" => v.visit(replicas::Protocol::new(r.mode), r, None),
         "commits" => v.visit(commits::Protocol::new(r.mode, r.bound), r, None),
@@ -4111,6 +4453,14 @@ pub fn mem_tier_steps(run: &str, actions: &[String]) -> Option<Vec<MemTierStep>>
         .find(|r| r.name == run && r.family == "mem-tier")?;
     mem_tier::steps(run.mode, run.bound, actions)
 }
+
+/// The `schema` family, for a replay of its traces through the real code
+/// (`crates/cayenne/tests/object_native_schema_replay_test.rs`).
+pub use schema::{
+    Action as SchemaAction, Copy as SchemaCopy, INCOMPATIBLE as SCHEMA_INCOMPATIBLE,
+    INSTANCES as SCHEMA_INSTANCES, Instance as SchemaInstance, Protocol as SchemaProtocol,
+    State as SchemaState, Status as SchemaStatus,
+};
 
 pub use transactions::Step as TransactionStep;
 
@@ -4394,12 +4744,13 @@ mod explorer_tests {
     use std::collections::BTreeSet;
 
     /// Families that show text only; every other family draws its state.
-    const TEXT_ONLY: [&str; 6] = [
+    const TEXT_ONLY: [&str; 7] = [
         "action-compatibility",
         "index-runs",
         "position-deletes",
         "predicate-progress",
         "read-delivery",
+        "schema",
         "state-rules",
     ];
 

@@ -199,6 +199,7 @@ async fn object_native_grouping_index_matches_scan_across_checkpoint_reopen() {
             txn: txn.into(),
             footprint: vec!["z-parent".into()],
             actions: Record {
+                committed_unix_ms: 0,
                 actions: vec![partition("z-parent", "txn", &["pending"])],
             }
             .encode_to_vec(),
@@ -336,13 +337,11 @@ async fn object_native_grouping_index_matches_scan_across_checkpoint_reopen() {
         }
         check(&domain, step, SEED).await;
         check_previous(&domain, &ids, &names, step, SEED).await;
-        replica
-            .inner
-            .take()
-            .await
-            .follow()
-            .await
-            .expect("follow writes");
+        {
+            let mut inner = replica.inner.take().await;
+            let served = inner.revision;
+            inner.follow(served).await.expect("follow writes");
+        }
         check(&replica, step, SEED).await;
         check_previous(&replica, &ids, &names, step, SEED).await;
         assert_eq!(

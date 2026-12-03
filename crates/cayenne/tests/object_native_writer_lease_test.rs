@@ -203,6 +203,15 @@ impl Instance {
         Ok(())
     }
 
+    /// The writer this instance's status names for the dataset now.
+    fn named_writer(&self) -> Option<String> {
+        self.catalog
+            .as_any()
+            .downcast_ref::<ObjectNativeCatalog>()
+            .and_then(|catalog| catalog.writer_identity(TABLE))
+            .and_then(|watch| watch.borrow().as_deref().map(str::to_owned))
+    }
+
     /// Whether this instance writes the dataset now.
     fn writes_dataset(&self) -> bool {
         self.catalog
@@ -667,6 +676,37 @@ async fn an_instance_refused_its_copy_hands_back_a_lease_it_won_meanwhile() {
     assert_eq!(c.count_and_sum().await, expected(1..=10));
 }
 
+/// The writer an instance's status names stops being this instance once it is
+/// refused its copy and hands the writer lease back: it no longer writes the
+/// dataset, and no later renewal of the declined lease refreshes the name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_instance_refused_its_copy_stops_naming_itself_the_writer() {
+    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let a = Instance::start(&objects, "a", LEASE).await;
+    a.load_defined(Some(defined_at("shop", "db-a")))
+        .await
+        .expect("A creates the copy");
+    assert!(a.writes_dataset(), "A writes the copy it created");
+    assert_eq!(a.named_writer().as_deref(), Some("a"));
+
+    a.load_defined(Some(defined_at("store", "db-b")))
+        .await
+        .expect_err("another definition is refused");
+    assert!(
+        !a.writes_dataset(),
+        "A no longer writes a copy it does not serve"
+    );
+    let deadline = Instant::now() + LEASE * 2;
+    while Instant::now() < deadline {
+        assert_ne!(
+            a.named_writer().as_deref(),
+            Some("a"),
+            "A's status still names it the writer after it handed the lease back"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 /// A copy built with no definition (as by DDL) says nothing about its source,
 /// so a dataset a Spicepod defines is refused it rather than serve its rows:
 /// both the instance that writes it and a replica.
@@ -745,7 +785,7 @@ async fn a_writer_whose_clock_stood_still_deletes_nothing_its_successor_commits(
     // A resumes: on its own clock its lease's deadline is still ahead, and
     // the task that suspends its writes at that deadline has not fired.
     let gate = a.catalog.data_write_gate(&table_id);
-    gate.hold_until(Instant::now() + Duration::from_hours(3));
+    gate.hold_until_boot_ns(u64::MAX);
     gate.set(true);
     assert!(gate.allows(), "A's write gate is open, as its clock says");
 
@@ -934,7 +974,7 @@ async fn a_writer_taken_over_mid_sweep_with_deletes_in_flight_deletes_nothing_it
     // refused: A learns it was fenced, even with its lease's deadline ahead on
     // its own clock, and a later orphan sweep of A's retires nothing.
     let gate = a.catalog.data_write_gate(&table_id);
-    gate.hold_until(Instant::now() + Duration::from_hours(3));
+    gate.hold_until_boot_ns(u64::MAX);
     assert!(!gate.allows(), "A learned it no longer writes the dataset");
     let late = a_table.sweep_orphan_files_now().await;
     assert!(
@@ -1131,7 +1171,7 @@ async fn a_paused_index_load_deletes_no_run_its_successor_registers() {
     // A's clock stood still; its load resumes.
     a.catalog
         .data_write_gate(&table_id)
-        .hold_until(Instant::now() + Duration::from_hours(3));
+        .hold_until_boot_ns(u64::MAX);
     a.requests.open_reads();
     let reopened = tokio::time::timeout(Duration::from_secs(30), reopening)
         .await
@@ -1947,9 +1987,9 @@ async fn datasets_on_one_consumer_are_written_by_one_instance() {
 
 /// An instance refused the copy of one dataset on a shared consumer writes
 /// none of that consumer's datasets, since a consumer is never started for
-/// some of them only, and hands back the consumer's lease at once, so an
-/// instance whose Spicepod matches takes the whole unit over without waiting
-/// for the lease to lapse.
+/// some of them only, and hands back the consumer's lease and every dataset's
+/// own lease at once, so an instance whose Spicepod matches takes the whole
+/// unit over without waiting for a lease to lapse.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_copy_refused_one_dataset_of_a_consumer_hands_back_the_whole_unit() {
     let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
@@ -1988,8 +2028,8 @@ async fn a_copy_refused_one_dataset_of_a_consumer_hands_back_the_whole_unit() {
         "A stops writing every dataset of the unit"
     );
 
-    // The consumer's lease is released.
-    let mut released = Vec::new();
+    // The consumer's lease and both datasets' own leases are released.
+    let mut released = 0;
     let leases: Vec<Path> = objects
         .list(None)
         .try_collect::<Vec<_>>()
@@ -1999,8 +2039,7 @@ async fn a_copy_refused_one_dataset_of_a_consumer_hands_back_the_whole_unit() {
         .map(|meta| meta.location)
         .filter(|path| {
             path.extension() == Some("json")
-                && path.as_ref().starts_with("state/cayenne/v1/leases/")
-                && !path.as_ref().ends_with("-request.json")
+                && (dataset_lease(path) || path.as_ref().starts_with("state/cayenne/v1/leases/"))
         })
         .collect();
     for path in &leases {
@@ -2018,9 +2057,12 @@ async fn a_copy_refused_one_dataset_of_a_consumer_hands_back_the_whole_unit() {
             continue;
         }
         assert_eq!(record.lease_duration_ms, 0, "{path} is handed back");
-        released.push(path.clone());
+        released += 1;
     }
-    assert_eq!(released.len(), 1, "the consumer's lease: {leases:?}");
+    assert_eq!(
+        released, 3,
+        "the consumer's lease and two datasets' own: {leases:?}"
+    );
 
     wait_for(LEASE * 4, "B takes both datasets over", || {
         b.writes("orders") && b.writes("audit")
@@ -2034,6 +2076,112 @@ async fn a_copy_refused_one_dataset_of_a_consumer_hands_back_the_whole_unit() {
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+}
+
+/// An explicit drop (`mode: file_create`) replaces the copy of the dataset it
+/// names whatever it was built from, as for a dataset leased on its own, even
+/// while another dataset on the same consumer is refused its copy here: the
+/// drop and the rebuild after it take that dataset's own lease, so no other
+/// instance writes it meanwhile. The consumer still ingests nowhere on this
+/// instance, since the refused dataset keeps the unit from being written whole.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_drop_replaces_a_dataset_while_its_consumer_is_declined() {
+    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let units = || {
+        cayenne::metastore::object_native::WriteUnits::default()
+            .with_consumer("postgres slot shared", &["orders", "audit"])
+    };
+    let a = Node::start(&objects, "a", units()).await;
+    for dataset in ["orders", "audit"] {
+        a.load_defined(dataset, defined_at("shop", "db-a"))
+            .await
+            .expect("A creates the copy");
+    }
+    wait_for(LEASE * 2, "A writes both datasets", || {
+        a.writes("orders") && a.writes("audit")
+    })
+    .await;
+    a.load_defined("audit", defined_at("store", "db-b"))
+        .await
+        .expect_err("another definition is refused");
+
+    let dropped = a
+        .catalog
+        .drop_table("orders")
+        .await
+        .expect("the drop of orders is not refused");
+    assert!(dropped, "orders is dropped");
+    a.load_defined("orders", defined_at("store", "db-b"))
+        .await
+        .expect("orders is rebuilt from its new definition");
+    assert!(
+        !a.writes("orders") && !a.writes("audit"),
+        "the consumer stays unwritten here while audit is refused"
+    );
+
+    // The dataset's own lease is handed back after the drop and the rebuild.
+    for path in objects
+        .list(None)
+        .try_collect::<Vec<_>>()
+        .await
+        .expect("list objects")
+        .into_iter()
+        .map(|meta| meta.location)
+        .filter(dataset_lease)
+    {
+        let bytes = objects
+            .get(&path)
+            .await
+            .expect("lease stored")
+            .bytes()
+            .await
+            .expect("read lease");
+        let record = object_store_occ::lease::LeaseRecord::parse(&bytes).expect("a lease record");
+        assert_eq!(record.lease_duration_ms, 0, "{path} is handed back");
+    }
+}
+
+/// A drop of a dataset another instance writes is still refused while its
+/// consumer is declined here: that instance holds the dataset's own lease.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_drop_is_refused_while_another_instance_writes_the_declined_consumer() {
+    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let units = || {
+        cayenne::metastore::object_native::WriteUnits::default()
+            .with_consumer("postgres slot shared", &["orders", "audit"])
+    };
+    let b = Node::start(&objects, "b", units()).await;
+    for dataset in ["orders", "audit"] {
+        b.load_defined(dataset, defined_at("shop", "db-a"))
+            .await
+            .expect("B creates the copy");
+    }
+    wait_for(LEASE * 2, "B writes both datasets", || {
+        b.writes("orders") && b.writes("audit")
+    })
+    .await;
+    let a = Node::start(&objects, "a", units()).await;
+    a.load_defined("orders", defined_at("shop", "db-a"))
+        .await
+        .expect("orders matches");
+    a.load_defined("audit", defined_at("store", "db-b"))
+        .await
+        .expect_err("another definition is refused");
+    let error = a
+        .catalog
+        .drop_table("orders")
+        .await
+        .expect_err("B writes orders");
+    assert!(
+        error
+            .to_string()
+            .contains("is written by another Spice instance"),
+        "{error}"
+    );
+    assert!(b.writes("orders") && b.writes("audit"), "B writes on");
+    b.load("orders").await;
+    b.insert("orders", 1, 10).await.expect("B writes orders");
+    assert_eq!(b.count("orders").await, 10);
 }
 
 /// An instance that writes fewer datasets than its share asks the instance
