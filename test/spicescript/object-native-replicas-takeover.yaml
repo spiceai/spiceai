@@ -283,13 +283,12 @@ steps:
   # A, still writing, is cut off from the location but not from the source.
   # It can no longer commit, so it must acknowledge nothing more; B takes over
   # once A's lease lapses and resumes the slot from the last commit.
-  # Expected to fail for now (recordings/expected-failures.json): A only learns
-  # it lost the lease once it reaches the location again, so it keeps the slot
-  # and B cannot stream until then (#16757). B's checks are may-pass: whether B
-  # is still loading when they run depends on timing, and in 1 of 4 runs it
-  # was not. A never serves rows it did not commit. Expected to fail until
+  # A serves only committed rows, so it never answers with rows B also holds
+  # (#16931). Expected to fail (recordings/expected-failures.json) until
   # #17086: B finds the slot acknowledged past the recorded position and
-  # rebuilds from the source (the `acknowledged_past` check at the end).
+  # rebuilds the acceleration from the source (the `acknowledged_past` check
+  # at the end). B's checks below are may-pass because that rebuild may still
+  # be loading when they run.
   - pause-source: cut
     when: { src: postgres }
   - source-exec:
