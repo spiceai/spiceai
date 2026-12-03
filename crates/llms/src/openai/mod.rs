@@ -482,28 +482,37 @@ impl<C: Config + Clone> Openai<C> {
         self.client.config().api_base() == OPENAI_API_BASE && self.model.starts_with("gpt-4o")
     }
 
-    /// Returns true if the endpoint accepts `max_completion_tokens` in [`CreateChatCompletionRequest`].
+    /// Returns true if the request should limit tokens with `max_completion_tokens` in
+    /// [`CreateChatCompletionRequest`] instead of the deprecated `max_tokens`.
     ///
     /// This is useful for limiting the number of tokens used in health checks.
     fn supports_max_completion_tokens(&self) -> bool {
         match self.endpoint {
-            Endpoint::Azure(version) => version >= AzureApiVersion::MAX_COMPLETION_TOKENS,
+            // Reasoning models refuse `max_tokens` at every `api-version`, so
+            // `max_completion_tokens` is their only chance even on an old one.
+            Endpoint::Azure(version) => {
+                version >= AzureApiVersion::MAX_COMPLETION_TOKENS || self.is_reasoning_model()
+            }
             Endpoint::OpenAiCompatible => self.client.config().api_base() == OPENAI_API_BASE,
         }
     }
 
-    /// Returns true if the model is a reasoning model (GPT-5, o3, o4) served by `OpenAI` or by
-    /// an Azure `api-version` that accepts `reasoning_effort` (not any other compatible server).
+    /// Returns true if the model accepts `reasoning_effort`: a reasoning model served by `OpenAI`,
+    /// or by an Azure `api-version` that has the parameter (not any other compatible server).
     /// <https://platform.openai.com/docs/api-reference/chat/create#chat-create-reasoning_effort>
     fn supports_reasoning_effort(&self) -> bool {
         let endpoint_accepts = match self.endpoint {
             Endpoint::Azure(version) => version >= AzureApiVersion::REASONING_EFFORT,
             Endpoint::OpenAiCompatible => self.client.config().api_base() == OPENAI_API_BASE,
         };
-        endpoint_accepts
-            && (self.model.starts_with("gpt-5")
-                || self.model.starts_with("o3")
-                || self.model.starts_with("o4"))
+        endpoint_accepts && self.is_reasoning_model()
+    }
+
+    /// Returns true if the model name is a GPT-5 or o-series (o3, o4) reasoning model.
+    fn is_reasoning_model(&self) -> bool {
+        self.model.starts_with("gpt-5")
+            || self.model.starts_with("o3")
+            || self.model.starts_with("o4")
     }
 }
 
@@ -880,7 +889,8 @@ mod azure_api_version_tests {
 
 /// The health check runs when a model loads, and a failed one fails the load, so its request
 /// must carry only parameters the Azure deployment accepts. Reasoning models refuse
-/// `max_tokens`; `api-version`s before `2024-09-01-preview` refuse `max_completion_tokens`.
+/// `max_tokens`; `api-version`s before `2024-09-01-preview` do not define
+/// `max_completion_tokens`.
 #[cfg(test)]
 mod azure_health_check_tests {
     use std::time::Duration;
@@ -921,6 +931,14 @@ mod azure_health_check_tests {
     #[tokio::test]
     async fn a_non_reasoning_model_gets_no_reasoning_effort() {
         let sent = health_check_body("gpt-4.1-mini", "2024-10-21").await;
+        assert_eq!(sent["max_completion_tokens"], 300, "{sent}");
+        assert!(sent.get("max_tokens").is_none(), "{sent}");
+        assert!(sent.get("reasoning_effort").is_none(), "{sent}");
+    }
+
+    #[tokio::test]
+    async fn a_reasoning_model_on_an_old_api_version_still_gets_max_completion_tokens() {
+        let sent = health_check_body("gpt-5-mini", "2024-08-01-preview").await;
         assert_eq!(sent["max_completion_tokens"], 300, "{sent}");
         assert!(sent.get("max_tokens").is_none(), "{sent}");
         assert!(sent.get("reasoning_effort").is_none(), "{sent}");
