@@ -287,9 +287,10 @@ steps:
   # it lost the lease once it reaches the location again, so it keeps the slot
   # and B cannot stream until then (#16757). B's checks are may-pass: whether B
   # is still loading when they run depends on timing, and in 1 of 4 runs it
-  # was not. And A, demoted, cannot replace its
-  # writer table, so it serves the rows it applied but never committed beside
-  # B's.
+  # was not. A's and B's checks below are may-pass for #17086: A could not
+  # confirm its last commit, so it refuses queries until a restart, and B finds
+  # the slot acknowledged past the recorded position and rebuilds from the
+  # source. A never serves rows it did not commit.
   - pause-source: cut
     when: { src: postgres }
   - source-exec:

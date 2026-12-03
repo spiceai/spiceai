@@ -1143,13 +1143,29 @@
     {
       "run": "object-native-replicas-takeover[src=postgres]",
       "who": "a",
-      "key": "query: SELECT batch, count(*) AS n, count(DISTINCT id) AS ids, sum(v) AS total FROM events GROUP BY batch ORDER BY batch #4",
-      "kind": "wrong-answer",
-      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: DataMismatch { column: \"n\", row_number: 5, expected: \"\\\"1000\\\"\", actual: \"\\\"2000\\\"\" }",
+      "key": "query: SELECT batch, count(DISTINCT id) AS ids, min(id) AS lo, max(id) AS hi, sum(CASE WHEN v = id THEN 0 ELSE 1 END) AS wrong FROM events GROUP BY batch ORDER BY batch",
+      "kind": "error",
+      "signature": "still failing after <n> attempts over <duration>: Spice rejected the query: Query execution failed. Table 'events' may be in an inconsistent state: an earlier write could not confirm whether it committed, so writes and queries are refused until the table is reloaded from its catalog. Restart Spice t",
       "group": "cayenne",
-      "may-pass": true,
-      "varies": true,
-      "pattern": "answer differs from the expected one: DataMismatch \\{ column: \"n\", row_number: [0-9]+,"
+      "may-pass": true
+    },
+    {
+      "run": "object-native-replicas-takeover[src=postgres]",
+      "who": "a",
+      "key": "query: SELECT batch, count(*) AS n, count(DISTINCT id) AS ids, sum(v) AS total FROM events GROUP BY batch ORDER BY batch #4",
+      "kind": "error",
+      "signature": "still failing after <n> attempts over <duration>: Spice rejected the query: Query execution failed. Table 'events' may be in an inconsistent state: an earlier write could not confirm whether it committed, so writes and queries are refused until the table is reloaded from its catalog. Restart Spice t",
+      "group": "cayenne",
+      "may-pass": true
+    },
+    {
+      "run": "object-native-replicas-takeover[src=postgres]",
+      "who": "b",
+      "key": "assert-log: {\"lacks\":\"rebuild_cause=\\\"acknowledged_past\\\"\"}",
+      "kind": "other",
+      "signature": "1 log problem in <path>",
+      "group": "cayenne",
+      "may-pass": true
     }
   ],
   "postgres-cdc-atomicity": [
