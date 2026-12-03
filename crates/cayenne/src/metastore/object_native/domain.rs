@@ -1398,6 +1398,10 @@ impl Inner {
                     Ok((mut reopened, _)) => {
                         reopened.data_writes = self.data_writes.clone();
                         reopened.retake = self.retake;
+                        // This recovery keeps running until it succeeds: a
+                        // reopened state that stops again must not start
+                        // another one when its lease returns.
+                        reopened.recovering = self.recovering;
                         // Changes buffered but never committed were never
                         // acknowledged; the reopened state is what committed.
                         *self = reopened;

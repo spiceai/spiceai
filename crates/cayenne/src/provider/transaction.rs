@@ -532,9 +532,12 @@ async fn resolve_failed_fused_commit(
         }
         None if committed == 0 => Err(FusedFailure::Uncommitted(error)),
         _ => {
-            let refuses_queries = prepared
+            let in_location = prepared
                 .iter()
                 .any(PreparedTxnCommit::data_in_object_native_location);
+            let elsewhere = prepared
+                .iter()
+                .any(|pc| !pc.data_in_object_native_location());
             for pc in prepared.iter_mut() {
                 pc.retain_after_unknown_outcome();
             }
@@ -549,17 +552,41 @@ async fn resolve_failed_fused_commit(
             );
             Err(FusedFailure::Unknown(Error::IncompleteWrite {
                 table: "<transaction>".to_string(),
-                message: format!(
-                    "a transaction's commit failed ({error}), and {read_back}. Its files are kept, and {} until they are reloaded from their catalog. Restart Spice to reload them",
-                    if refuses_queries {
-                        "writes to its tables, and queries of those whose data is in the state location, are refused"
-                    } else {
-                        "writes to its tables are refused"
-                    }
+                message: unknown_transaction_outcome_message(
+                    &error,
+                    &read_back,
+                    in_location,
+                    elsewhere,
                 ),
             }))
         }
     }
+}
+
+/// The error of a transaction whose commit failed with `error` and whose
+/// outcome `read_back` could not settle. A table whose data is in the state
+/// location (`in_location`) refuses writes and queries until its dataset
+/// reloads, which Spice does on its own; a table elsewhere refuses writes until
+/// a restart reloads it.
+fn unknown_transaction_outcome_message(
+    error: &dyn std::fmt::Display,
+    read_back: &str,
+    in_location: bool,
+    elsewhere: bool,
+) -> String {
+    const RELOADS: &str = "until their datasets reload from the state location, which Spice does on its own once the location answers";
+    const RESTART: &str =
+        "until they are reloaded from their catalog. Restart Spice to reload them";
+    let refused = match (in_location, elsewhere) {
+        (true, false) => {
+            format!(", and writes to its tables and queries of them are refused {RELOADS}")
+        }
+        (true, true) => format!(
+            ". Writes to its tables in the state location and queries of them are refused {RELOADS}; writes to its other tables are refused {RESTART}"
+        ),
+        (false, _) => format!(", and writes to its tables are refused {RESTART}"),
+    };
+    format!("a transaction's commit failed ({error}), and {read_back}. Its files are kept{refused}")
 }
 
 /// Roll back staged-but-unprepared writes: remove each staged snapshot directory.
@@ -601,5 +628,44 @@ impl TransactionCommit {
 impl runtime_request_context::Extension for CayenneTransaction {
     fn as_any(&self) -> &dyn Any {
         self
+    }
+}
+
+#[cfg(test)]
+mod unknown_outcome_message_tests {
+    use super::unknown_transaction_outcome_message;
+
+    const PREFIX: &str = "a transaction's commit failed (lost), and 1 of 2 tables read back as committed. Its files are kept";
+
+    /// Tables in the state location reload on their own, so the message never
+    /// asks for a restart for them.
+    #[test]
+    fn names_the_reload_each_participant_gets() {
+        let message = |in_location, elsewhere| {
+            unknown_transaction_outcome_message(
+                &"lost",
+                "1 of 2 tables read back as committed",
+                in_location,
+                elsewhere,
+            )
+        };
+        assert_eq!(
+            message(true, false),
+            format!(
+                "{PREFIX}, and writes to its tables and queries of them are refused until their datasets reload from the state location, which Spice does on its own once the location answers"
+            )
+        );
+        assert_eq!(
+            message(false, true),
+            format!(
+                "{PREFIX}, and writes to its tables are refused until they are reloaded from their catalog. Restart Spice to reload them"
+            )
+        );
+        assert_eq!(
+            message(true, true),
+            format!(
+                "{PREFIX}. Writes to its tables in the state location and queries of them are refused until their datasets reload from the state location, which Spice does on its own once the location answers; writes to its other tables are refused until they are reloaded from their catalog. Restart Spice to reload them"
+            )
+        );
     }
 }

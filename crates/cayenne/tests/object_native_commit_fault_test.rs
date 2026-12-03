@@ -1960,6 +1960,57 @@ mod data_path {
         prepare_landed_unconfirmed_is_resolved(true).await;
     }
 
+    /// As above, with every read of the decision failing for a while: one
+    /// recovery retries, with its growing wait, rather than a new one starting
+    /// at each failure. A single recovery makes about ten attempts in 2 s
+    /// (waits of 10 ms doubling to 640 ms); recoveries that multiply make far
+    /// more.
+    #[tokio::test]
+    async fn failed_decision_reads_are_retried_by_one_recovery() {
+        let faults = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
+        let store: Arc<dyn ObjectStore> = Arc::clone(&faults) as Arc<dyn ObjectStore>;
+        let (catalog, accounts, ledger) = two_datasets(&store).await;
+        let native = catalog
+            .as_any()
+            .downcast_ref::<ObjectNativeCatalog>()
+            .expect("an object-native catalog");
+        let accounts_head = dataset_head(native, "accounts");
+        let fired = lose_the_nth_commit(&faults, &accounts_head, 1, true);
+        let tables = [Arc::clone(&accounts.table), Arc::clone(&ledger.table)];
+        let outcome = commit_across(&tables, 101, 150).await;
+        assert!(
+            fired.load(std::sync::atomic::Ordering::SeqCst) && outcome.is_err(),
+            "the `Prepare` on accounts landed unconfirmed"
+        );
+        faults.clear_rules();
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&reads);
+        faults.fail_while(Op::Get, move |path: &Path| {
+            let hit = is_decision(path);
+            if hit {
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            hit
+        });
+        let failed_decision_reads = || reads.load(std::sync::atomic::Ordering::SeqCst);
+        eventually("the recovery reads the decision", || async {
+            failed_decision_reads() > 0
+        })
+        .await;
+        let first = failed_decision_reads();
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        let attempts = failed_decision_reads() - first;
+        assert!(
+            (1..=15).contains(&attempts),
+            "{attempts} decision reads in 2 s: the recovery retries alone, with its growing wait"
+        );
+        faults.clear_rules();
+        eventually("accounts reads its state back", || async {
+            !reading_back(native, "accounts")
+        })
+        .await;
+    }
+
     async fn prepare_landed_unconfirmed_is_resolved(fail_one_decision_read: bool) {
         let faults = Arc::new(FaultStore::new(Arc::new(InMemory::new())));
         let store: Arc<dyn ObjectStore> = Arc::clone(&faults) as Arc<dyn ObjectStore>;
