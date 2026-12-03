@@ -146,7 +146,7 @@ impl Location {
 /// `FaultStore`, whose log shows what it sent.
 pub(crate) struct Instance {
     pub(crate) requests: Arc<FaultStore>,
-    pub(crate) catalog: ObjectNativeCatalog,
+    pub(crate) catalog: Arc<ObjectNativeCatalog>,
 }
 
 impl Instance {
@@ -187,7 +187,10 @@ impl Instance {
         .await
         .expect("open the object-native catalog");
         catalog.init().await.expect("init");
-        Self { requests, catalog }
+        Self {
+            requests,
+            catalog: Arc::new(catalog),
+        }
     }
 
     /// Create the dataset in the partition-log shape and register `east` and
@@ -1988,5 +1991,236 @@ async fn a_recreate_empties_a_partition_and_its_load_state_in_one_record() {
                 "local={local}"
             );
         }
+    }
+}
+
+/// The rows of each of `east` and `west` as a scan of the partitioned table
+/// on `catalog` reads them: the dataset's snapshot number, then each
+/// partition followed and read in turn, then the number again, planned again
+/// while it moved (as `PartitionTableProvider` does). `between` runs once,
+/// after the first partition is read.
+async fn scan_at_one_snapshot<F>(
+    catalog: &ObjectNativeCatalog,
+    order: [&str; 2],
+    between: F,
+) -> (Vec<i64>, Vec<i64>)
+where
+    F: std::future::Future<Output = ()>,
+{
+    let parent = catalog
+        .get_table(DATASET)
+        .await
+        .expect("the dataset")
+        .table_id;
+    // The partitions other executors registered, as the scan's partition
+    // inference follows them.
+    catalog
+        .follow_commits(&parent, 0)
+        .await
+        .expect("follow the dataset log");
+    let mut between = Some(between);
+    for _ in 0..16 {
+        let before = catalog
+            .partition_snapshot(&parent)
+            .await
+            .expect("read the snapshot");
+        assert!(before.is_some(), "the dataset is numbered");
+        let mut east = Vec::new();
+        let mut west = Vec::new();
+        for (index, value) in order.iter().enumerate() {
+            let rows = served(catalog, value).await.0;
+            if *value == EAST {
+                east = rows;
+            } else {
+                west = rows;
+            }
+            if index == 0
+                && let Some(step) = between.take()
+            {
+                step.await;
+            }
+        }
+        let after = catalog
+            .partition_snapshot(&parent)
+            .await
+            .expect("read the snapshot");
+        if after == before {
+            return (east, west);
+        }
+    }
+    panic!("the snapshot kept moving");
+}
+
+/// A writes `east` (row 1) and `west` (row 2), then is assigned `east` alone
+/// and hands `west` back; C is assigned `west` and takes it. A has both
+/// partitions' logs open: it writes `east` and serves `west` as a replica.
+/// C's lease is long, so it never lapses within a test.
+async fn a_writes_east_and_c_west(location: &Location, a_lease: Duration) -> (Instance, Instance) {
+    let a = Instance::start(location, "a", a_lease).await;
+    a.create(&[EAST, WEST]).await;
+    a.commit(EAST, &[1], None).await.expect("A writes east");
+    a.commit(WEST, &[2], None).await.expect("A writes west");
+    a.hold(&[EAST]).await.expect("A hands west back");
+    let c = Instance::start(location, "c", LONG_LEASE).await;
+    c.hold(&[WEST]).await.expect("C takes west");
+    // A short lease's gate may close for a moment on a loaded machine until
+    // its renewal lands.
+    wait_for(WAIT, "A writes east only", || {
+        a.writes(EAST) && !a.writes(WEST)
+    })
+    .await;
+    wait_for(WAIT, "C writes west only", || {
+        c.writes(WEST) && !c.writes(EAST)
+    })
+    .await;
+    (a, c)
+}
+
+/// Executor A writes `east` and serves `west`, which C writes. C is then
+/// assigned `east` and takes it over at once, while A's lease is live and its
+/// data-write gate open, and commits a write replacing both partitions' rows.
+/// A, before its next renewal, serves C's write in both partitions: through
+/// the catalog, through a scan of the partitioned table (never `east` from
+/// before the write with `west` from after it), and through `east`'s table.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_partition_writer_taken_over_before_its_next_renewal_serves_the_new_writers_commits() {
+    for local in [false, true] {
+        let location = Location::new(local);
+        let (a, c) = a_writes_east_and_c_west(&location, LONG_LEASE).await;
+        assert_eq!(
+            scan_at_one_snapshot(&a.catalog, [EAST, WEST], async {}).await,
+            (vec![1], vec![2]),
+            "local={local}: before"
+        );
+        let started = Instant::now();
+        c.hold(&[EAST, WEST]).await.expect("C takes east over");
+        c.overwrite(&[10, 11], &[20])
+            .await
+            .expect("C replaces both partitions' rows");
+        assert!(
+            started.elapsed() < LONG_LEASE / 4,
+            "local={local}: no lease lapsed"
+        );
+        assert!(
+            a.writes(EAST),
+            "local={local}: A has not renewed since, so its gate is open"
+        );
+        let step = format!("local={local}: after C's write");
+        assert_eq!(
+            scan_at_one_snapshot(&a.catalog, [EAST, WEST], async {}).await,
+            (vec![10, 11], vec![20]),
+            "{step}: a scan of the partitioned table"
+        );
+        assert_eq!(served(&a.catalog, EAST).await.0, [10, 11], "{step}");
+        assert!(!a.writes(EAST), "{step}: A stopped writing east");
+    }
+}
+
+/// The same takeover read through `east`'s own table on A, as a query of the
+/// partition does: A serves C's commit, not its own earlier rows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_partition_table_taken_over_before_its_next_renewal_serves_the_new_writers_commits() {
+    for local in [false, true] {
+        let location = Location::new(local);
+        let a = Instance::start(&location, "a", LONG_LEASE).await;
+        a.create(&[EAST]).await;
+        a.commit(EAST, &[1], None).await.expect("A writes east");
+        let ctx = datafusion::prelude::SessionContext::new();
+        let table = crate::common::table_builder_on_store(
+            Arc::clone(&a.catalog) as Arc<dyn MetadataCatalog>,
+            ctx.runtime_env(),
+            cayenne::metadata::ObjectStoreConfig {
+                url: url::Url::parse(DATA).expect("data url"),
+                store: Arc::clone(&a.requests) as Arc<dyn ObjectStore>,
+            },
+        )
+        .open(&child_name(EAST))
+        .await
+        .expect("open east's table on A");
+        ctx.register_table(EAST, Arc::new(table))
+            .expect("register east");
+        assert_eq!(table_ids(&ctx).await, [1], "local={local}: before");
+
+        let c = Instance::start(&location, "c", LONG_LEASE).await;
+        c.hold(&[EAST]).await.expect("C takes east over");
+        c.commit(EAST, &[2], None).await.expect("C writes east");
+        assert!(
+            a.writes(EAST),
+            "local={local}: A has not renewed since, so its gate is open"
+        );
+        assert_eq!(
+            table_ids(&ctx).await,
+            [1, 2],
+            "local={local}: a query of east's table on A"
+        );
+    }
+}
+
+async fn table_ids(ctx: &datafusion::prelude::SessionContext) -> Vec<i64> {
+    let mut ids: Vec<i64> = ctx
+        .sql(&format!("SELECT id FROM {EAST}"))
+        .await
+        .expect("plan")
+        .collect()
+        .await
+        .expect("execute")
+        .iter()
+        .flat_map(|batch| {
+            batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("id")
+                .values()
+                .to_vec()
+        })
+        .collect();
+    ids.sort_unstable();
+    ids
+}
+
+/// Executor A writes `east` and serves `west`, which C writes. A's renewal of
+/// `east` is held in flight past its lease's deadline, so its writes close
+/// while it still holds `east` as its writer; C then takes `east` over. A scan
+/// on A reads `west`, then C commits a write replacing both partitions' rows,
+/// then the scan follows `east`, which finds C's head and reads it as a
+/// replica. The scan returns the write in both partitions or in neither.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_partition_writer_that_finds_a_takeover_mid_scan_shows_a_write_across_partitions_whole() {
+    for local in [false, true] {
+        let location = Location::new(local);
+        // Long enough that A renews on a loaded machine, short enough that a
+        // held renewal lets its writes close within the test.
+        let (a, c) = a_writes_east_and_c_west(&location, Duration::from_secs(3)).await;
+        // A follows what C's taking `west` wrote to its log, so the scan below
+        // starts from a settled snapshot.
+        assert_eq!(
+            scan_at_one_snapshot(&a.catalog, [WEST, EAST], async {}).await,
+            (vec![1], vec![2]),
+            "local={local}: before"
+        );
+
+        let east_log = location.partition_log(EAST).await;
+        let lease = east_log.join("leases").join("writer.json");
+        a.requests
+            .arm(Op::Cas, move |path: &Path| path == &lease, Fault::Hold);
+        tokio::time::timeout(WAIT, a.requests.wait_held(None))
+            .await
+            .expect("A's renewal of east is sent");
+        wait_for(WAIT, "A's writes to east close at its deadline", || {
+            !a.writes(EAST)
+        })
+        .await;
+        c.hold(&[EAST, WEST]).await.expect("C takes east over");
+
+        let step = format!("local={local}: C's write between the two partitions' reads");
+        let scanned = scan_at_one_snapshot(&a.catalog, [WEST, EAST], async {
+            c.overwrite(&[10, 11], &[20])
+                .await
+                .expect("C replaces both partitions' rows");
+        })
+        .await;
+        assert_eq!(scanned, (vec![10, 11], vec![20]), "{step}");
+        a.requests.clear_rules();
     }
 }

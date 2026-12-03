@@ -595,6 +595,9 @@ impl Domain {
         if let Some(until) = valid_until_boot_ns {
             data_writes.hold_until_boot_ns(until);
         }
+        if unit.as_ref().is_some_and(|unit| unit.taken_over_at_once()) {
+            data_writes.mark_taken_over_at_once();
+        }
         let opening = Inner::open(
             Arc::clone(&store),
             prefix.clone(),
@@ -1469,6 +1472,7 @@ impl Inner {
                         reopened.retake = self.retake;
                         // Changes buffered but never committed were never
                         // acknowledged; the reopened state is what committed.
+                        self.data_writes.note_state_replaced();
                         *self = reopened;
                         self.resolve_decided_transactions(false).await?;
                         tracing::info!(
@@ -1597,6 +1601,7 @@ impl Inner {
         writer.data_writes = self.data_writes.clone();
         writer.retake = self.retake;
         writer.revision = self.revision + 1;
+        self.data_writes.note_state_replaced();
         *self = writer;
         Ok(())
     }
@@ -1788,12 +1793,15 @@ impl Inner {
         Ok(self.followed(served))
     }
 
-    /// A writer's state is current while its data-write gate is open: no other
-    /// instance takes the log over before the gate closes, a margin ahead of
-    /// the lease. Once it has closed (the lease lapsed before a renewal, or was
-    /// handed back) another instance may have taken over and committed, so the
-    /// writer reads the shared head: unchanged, its state is still current;
-    /// changed, it reads what committed and serves it as a replica until it
+    /// A writer's state is current while its data-write gate is open, on a log
+    /// no other instance takes over before the gate closes, a margin ahead of
+    /// the lease. Otherwise another instance may have taken over and committed:
+    /// once the gate has closed (the lease lapsed before a renewal, or was
+    /// handed back), and at any time on a log taken over at once (a partition
+    /// the scheduler assigned to another instance, which takes it without
+    /// waiting for this instance's next renewal). The writer then reads the
+    /// shared head: unchanged, its state is still current; changed, it closes
+    /// its writes, reads what committed and serves it as a replica until it
     /// holds the lease again. A head it cannot read fails the query rather
     /// than answer from a state it could not confirm.
     async fn confirm_writer_current(
@@ -1803,7 +1811,7 @@ impl Inner {
         let Head::Writer(writer) = &self.head else {
             return Ok(self.followed(served));
         };
-        if self.data_writes.allows() {
+        if self.data_writes.allows() && !self.data_writes.confirms_reads() {
             return Ok(self.followed(served));
         }
         let Some(head) = writer.changed_head().await.map_err(super::read_failure)? else {
@@ -1999,6 +2007,7 @@ impl Inner {
         let oldest =
             Self::oldest_committed(&opened.records).unwrap_or_else(|| reader.published_ms());
         let replayed = replay_state(opened)?;
+        self.data_writes.note_state_replaced();
         self.replace_state(replayed.state);
         self.revision += 1;
         self.note_followed_revision(oldest);

@@ -108,7 +108,10 @@ pub(crate) async fn start(
     cayenne::MetadataCatalog::init(&catalog)
         .await
         .expect("init");
-    Instance { requests, catalog }
+    Instance {
+        requests,
+        catalog: Arc::new(catalog),
+    }
 }
 
 /// The partition key of model partition `p`.

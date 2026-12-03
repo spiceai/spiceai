@@ -386,6 +386,15 @@ struct GateState {
     valid_until_ns: std::sync::atomic::AtomicU64,
     /// Whether writes are allowed, for whoever waits for a change of writer.
     changes: tokio::sync::watch::Sender<bool>,
+    /// Another instance may take the log over at once, without waiting for
+    /// this gate to close: a partition the scheduler assigns elsewhere is
+    /// taken over by the instance it is assigned to. Writes allowed then do
+    /// not show the state is current, so a read confirms the head first.
+    taken_over_at_once: std::sync::atomic::AtomicBool,
+    /// Rises just before the log's state is replaced whole (read again from
+    /// the head, or taken over), so a read that spans the replacement sees
+    /// it moved.
+    replaced: std::sync::atomic::AtomicU64,
 }
 
 impl DataWriteGate {
@@ -397,6 +406,8 @@ impl DataWriteGate {
                 generation: std::sync::atomic::AtomicU64::new(0),
                 valid_until_ns: std::sync::atomic::AtomicU64::new(u64::MAX),
                 changes: tokio::sync::watch::Sender::new(allowed),
+                taken_over_at_once: std::sync::atomic::AtomicBool::new(false),
+                replaced: std::sync::atomic::AtomicU64::new(0),
             }),
             bound: None,
         }
@@ -458,6 +469,42 @@ impl DataWriteGate {
                     .valid_until_ns
                     .load(std::sync::atomic::Ordering::Acquire)
             })
+    }
+
+    /// Mark the log as one another instance may take over at once, without
+    /// waiting for this gate to close (see [`Self::confirms_reads`]).
+    pub(crate) fn mark_taken_over_at_once(&self) {
+        self.state
+            .taken_over_at_once
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Whether a read confirms the log's head even while writes are allowed:
+    /// another instance may have taken the log over at once and committed
+    /// before this instance's gate closes, so allowed writes do not show its
+    /// state is current.
+    #[must_use]
+    pub fn confirms_reads(&self) -> bool {
+        self.state
+            .taken_over_at_once
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Note that the log's state is about to be replaced whole. Called before
+    /// the replacement is visible, so a read that sees the new state also sees
+    /// the count moved.
+    pub(crate) fn note_state_replaced(&self) {
+        self.state
+            .replaced
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+
+    /// How many times the log's state was replaced whole.
+    #[must_use]
+    pub(crate) fn state_replacements(&self) -> u64 {
+        self.state
+            .replaced
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Refuse writes from `deadline` on, in [`crate::boot_clock::now_ns`]

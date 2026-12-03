@@ -37192,6 +37192,30 @@ impl CayenneTableProvider {
         !self.table_writes.allows() && self.data_in_object_native_location()
     }
 
+    /// On the instance that writes this table, confirm it still does before a
+    /// scan serves its own state, when another instance may take the dataset
+    /// over at once (a partition the scheduler assigned elsewhere, see
+    /// [`crate::catalog::DataWriteGate::confirms_reads`]): one conditional read
+    /// of the head. A head another instance took over closes this table's
+    /// writes, so the scan then serves what committed, as a replica does.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the head cannot be read; the query then fails
+    /// rather than answer from a state it could not confirm.
+    async fn confirm_still_writer(&self) -> datafusion_common::Result<()> {
+        if !self.table_writes.confirms_reads()
+            || !self.table_writes.allows()
+            || !self.data_in_object_native_location()
+        {
+            return Ok(());
+        }
+        self.follow_head_within_deadline(self.loaded_revision.load(Ordering::Acquire))
+            .await
+            .map(|_| ())
+            .map_err(|error| DataFusionError::External(Box::new(error)))
+    }
+
     /// How long a replica's scan view serves queries before a query confirms
     /// the head again. Zero by default: every query serves at least each commit
     /// acknowledged before it started, waiting for the first view whose head
@@ -49539,6 +49563,7 @@ impl CayenneTableProvider {
         // or once every file has been verified this process.
         self.verify_data_file_integrity().await?;
 
+        self.confirm_still_writer().await?;
         let current = state.config().get_extension::<CurrentScanView>().is_some();
         let follows = self.serves_from_writer();
         let reuse = if follows {

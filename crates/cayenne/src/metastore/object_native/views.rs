@@ -96,6 +96,13 @@ impl ObjectNativeCatalog {
     /// `table_id`, once no step of theirs is running: equal before and after a
     /// scan plans them exactly when no step that could change which
     /// transactions show ran in between. `None` for the name registry's tables.
+    ///
+    /// A partition log's state is also replaced whole outside these steps:
+    /// when this instance takes it over, or stops writing it (its lease found
+    /// another holder, it handed it back, or a commit found it taken over).
+    /// Each replacement counts before it is visible, and the number includes
+    /// the counts, so a scan that read a partition after a replacement also
+    /// reads a moved number.
     pub(super) async fn partition_snapshot(&self, table_id: &str) -> CatalogResult<Option<u64>> {
         let domain = self.for_table(table_id);
         let folder = dataset_folder_of(&domain.folder).unwrap_or(&domain.folder);
@@ -106,7 +113,14 @@ impl ObjectNativeCatalog {
         let snapshot = tokio::time::timeout(WAIT, view.snapshot.lock())
             .await
             .map_err(|_| snapshot_wait_error(domain.dataset_name()))?;
-        Ok(Some(*snapshot))
+        let replaced = self
+            .partition_domains()
+            .iter()
+            .filter(|partition| dataset_folder_of(&partition.folder) == Some(folder))
+            .fold(0u64, |sum, partition| {
+                sum.wrapping_add(partition.data_writes.state_replacements())
+            });
+        Ok(Some(snapshot.wrapping_add(replaced)))
     }
 
     /// Follow partition log `domain` as one turn of its dataset's partitions
@@ -149,18 +163,24 @@ impl ObjectNativeCatalog {
         served: u64,
     ) -> CatalogResult<crate::catalog::FollowedCommits> {
         let mut inner = domain.inner.take().await;
-        if !inner.is_replica() {
-            // The instance that writes a partition's log serves its own state.
-            return inner.follow(served).await;
-        }
         let transactions_path = inner.transactions();
         for _ in 0..MAX_REREADS {
             // Raised before anything can change, so a step cancelled midway
             // still moves the number; lowered again when nothing changed.
             *snapshot += 1;
-            inner.follow(served).await?;
+            let was_writer = !inner.is_replica();
+            let followed = inner.follow(served).await?;
+            if !inner.is_replica() {
+                // The instance that writes a partition's log serves its own
+                // state, which this step did not change.
+                *snapshot -= 1;
+                return Ok(followed);
+            }
+            // A writer whose follow found another instance's head now reads
+            // what committed as a replica: any transaction may show, and what
+            // that state holds prepared is served from its decision.
             let (shown, unresolved) = inner.take_shown();
-            let mut changed = shown.reread || shown.resolved;
+            let mut changed = was_writer || shown.reread || shown.resolved;
             let mut gone = false;
             for txn in unresolved {
                 match transactions::read_outcome(&self.store, &transactions_path, &txn).await? {

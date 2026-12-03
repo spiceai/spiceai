@@ -1307,6 +1307,13 @@ impl UnitLease {
         }
     }
 
+    /// Whether another instance may take this unit over at once, without
+    /// waiting for this instance's lease to lapse: a partition's unit, which
+    /// the instance it is assigned to takes over whoever holds it.
+    pub(super) fn taken_over_at_once(&self) -> bool {
+        self.assigned.is_some()
+    }
+
     /// Take a partition's unit as the instance it is assigned to: take its
     /// lease over at once, whoever holds it, then its log's head at the
     /// lease's generation, from the log's committed state, and open its data
