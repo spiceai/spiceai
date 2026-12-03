@@ -435,6 +435,15 @@ async fn crash_partitioned_append(
             .expect("move staged files");
         drop(fence);
         receipt.prepare_deferred_manifest().await.expect("manifest");
+        // Every file the deferred manifest names carries the content digest the
+        // open-time check compares, the files this append wrote included.
+        for file in receipt.deferred_manifest().unwrap_or_default() {
+            assert!(
+                file.digest.is_some(),
+                "deferred manifest row {} has no digest",
+                file.file_path
+            );
+        }
     }
     let overlays = prepared
         .iter()

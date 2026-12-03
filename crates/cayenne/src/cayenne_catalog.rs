@@ -4819,13 +4819,17 @@ impl MetadataCatalog for CayenneCatalog {
             .await
     }
 
-    async fn verify_existing_stored_data_files(&self, table_name: &str) -> CatalogResult<()> {
+    async fn verify_existing_stored_data_files(
+        &self,
+        table_name: &str,
+        verify_digests: bool,
+    ) -> CatalogResult<()> {
         let table = self.get_table(table_name).await?;
         self.verify_stored_data_files_with(
             &table,
             table.vortex_config.memory_mode,
             SettingsChangeAction::KeepStored,
-            table.vortex_config.verifies_data_file_digests(),
+            verify_digests,
         )
         .await
     }
@@ -6883,7 +6887,19 @@ async fn inspect_stored_data_files(
                                 damage.corrupted.push(file.file_path);
                             }
                             Ok(_) => {}
-                            Err(source) => return Err(CatalogError::Io { source }),
+                            Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
+                                damage.missing.push(file.file_path);
+                            }
+                            Err(source) => {
+                                return Err(CatalogError::InvalidOperation {
+                                    message: format!(
+                                        "Could not read data file '{}' to check it against its recorded content digest. \
+                                         Check the file's permissions and the health of its storage",
+                                        path.display()
+                                    ),
+                                    source: Box::new(source),
+                                });
+                            }
                         }
                     }
                 }
@@ -14211,19 +14227,19 @@ mod tests {
         let (catalog, _base_path, snapshot_dir, _db, _root) =
             table_with_stored_files("child").await;
         catalog
-            .verify_existing_stored_data_files("child")
+            .verify_existing_stored_data_files("child", true)
             .await
             .expect("a table whose files are in place passes");
 
         std::fs::remove_file(snapshot_dir.join("b.vortex")).expect("remove a data file");
         catalog
-            .verify_existing_stored_data_files("child")
+            .verify_existing_stored_data_files("child", true)
             .await
             .expect("a table only missing files is kept, with a WARN");
 
         std::fs::write(snapshot_dir.join("a.vortex"), vec![0_u8; 3]).expect("truncate a file");
         let error = catalog
-            .verify_existing_stored_data_files("child")
+            .verify_existing_stored_data_files("child", true)
             .await
             .expect_err("a table with a truncated file is refused");
         assert!(

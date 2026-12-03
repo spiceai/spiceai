@@ -1575,7 +1575,11 @@ pub trait MetadataCatalog: Send + Sync {
     /// are still on disk, with the non-rebuildable (`KeepStored`) handling:
     /// a missing snapshot directory or a resized file is an error, and files
     /// that are only missing are logged at WARN.
-    async fn verify_existing_stored_data_files(&self, table_name: &str) -> CatalogResult<()>;
+    async fn verify_existing_stored_data_files(
+        &self,
+        table_name: &str,
+        verify_digests: bool,
+    ) -> CatalogResult<()>;
 
     /// List every cold-tier file for a table (the cold scan's file source).
     /// Read under the scan's listing fence so the cold file set is captured

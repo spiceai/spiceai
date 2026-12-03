@@ -28717,9 +28717,37 @@ impl CayenneTableProvider {
         // already recorded for this (snapshot, file) is reused rather than
         // recomputed — bounding the whole-file read-back to a file's first
         // appearance.
+        // A compaction links the files it keeps into a snapshot with no manifest
+        // yet, under the names they had. Their bytes are the ones already
+        // recorded, so they keep the digest recorded for that name and size in
+        // the snapshot they came from instead of being hashed again: hashing a
+        // file damaged since it was recorded would accept the damage.
+        let known_digests: std::collections::HashMap<(String, i64), String> = if self
+            .records_data_file_digests()
+            && files.iter().any(|(name, _)| {
+                existing
+                    .get(name)
+                    .is_none_or(|existing| existing.digest.is_none())
+            }) {
+            self.catalog
+                .get_all_snapshot_files(&table_id)
+                .await?
+                .into_iter()
+                .filter_map(|file| {
+                    let digest = file.digest?;
+                    Some(((file.file_path, file.file_size_bytes), digest))
+                })
+                .collect()
+        } else {
+            std::collections::HashMap::new()
+        };
+
         let mut replacement = Vec::with_capacity(files.len());
         for (file_name, size) in &files {
             let existing_entry = existing.get(file_name);
+            let known_digest = known_digests
+                .get(&(file_name.clone(), i64::try_from(*size).unwrap_or(i64::MAX)))
+                .cloned();
             let (min_sequence, max_sequence) = match tag {
                 ManifestSequenceTag::Uniform { min, max } => (min, max),
                 // Preserve a compaction-authored merged range; for a brand-new
@@ -28740,6 +28768,7 @@ impl CayenneTableProvider {
                     *size,
                     (min_sequence, max_sequence),
                     existing_entry,
+                    known_digest,
                 )
                 .await,
             );
@@ -28782,9 +28811,10 @@ impl CayenneTableProvider {
         size: u64,
         (min_sequence, max_sequence): (i64, i64),
         existing: Option<&SnapshotFile>,
+        known_digest: Option<String>,
     ) -> SnapshotFile {
         let table_id = self.table_metadata.table_id.clone();
-        let existing_digest = existing.and_then(|row| row.digest.clone());
+        let existing_digest = existing.and_then(|row| row.digest.clone()).or(known_digest);
         // Any table but one whose writers record statistics reuses the count
         // the scan path persisted for this exact (snapshot, file); the manifest
         // entry is a hint until the manifest becomes the scan's file source, so
@@ -28868,8 +28898,15 @@ impl CayenneTableProvider {
         let mut rows = Vec::with_capacity(files.len());
         for (file_name, size) in files {
             rows.push(
-                self.manifest_row(snapshot_id, file_name, *size, (sequence, sequence), None)
-                    .await,
+                self.manifest_row(
+                    snapshot_id,
+                    file_name,
+                    *size,
+                    (sequence, sequence),
+                    None,
+                    None,
+                )
+                .await,
             );
         }
         rows

@@ -860,14 +860,18 @@ impl MetadataCatalog for Domain {
         }
         inner.commit(batch).await
     }
-    async fn verify_existing_stored_data_files(&self, table_name: &str) -> CatalogResult<()> {
+    async fn verify_existing_stored_data_files(
+        &self,
+        table_name: &str,
+        verify_digests: bool,
+    ) -> CatalogResult<()> {
         let reader = self.read().await?;
         let table = reader.get_table(table_name).await?;
         crate::cayenne_catalog::verify_stored_data_files_in(
             &table,
             table.vortex_config.memory_mode,
             crate::metadata::SettingsChangeAction::KeepStored,
-            table.vortex_config.verifies_data_file_digests(),
+            verify_digests,
             async { Ok(reader.get_all_snapshot_sequences(&table.table_id)) },
             |snapshot_id| {
                 std::future::ready(Ok(reader.get_snapshot_files(&table.table_id, &snapshot_id)))
