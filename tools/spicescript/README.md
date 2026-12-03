@@ -1029,8 +1029,9 @@ cannot do:
   first group finds at least one value in this failure's message, and every
   value it finds is among those `cause-capture` finds in the other's. A
   rebuild that also reloads a dataset is one example: a reload is expected
-  only for a dataset the rebuild names. A failed `assert-log` lists the lines
-  each `lacks` or `count` matched (up to 20) under its problem for this. A
+  only for a dataset the rebuild names. A failed `assert-log` lists the whole
+  lines each `lacks` or `count` matched (up to 20) under its problem for this;
+  a failure that matched more than it lists is never explained by `with`. A
   failure that matches the signature but not `with` is reported as changed,
   with the reason; recording keeps `with`.
 
