@@ -217,7 +217,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo test --locked --profile dev -p object_store_occ --lib -- --nocapture
-          cargo test --locked --profile dev -p object_store_occ --test integration -- --nocapture state_store:: transactional_wal:: local_cancellation:: fault:: headlog:: headlog_replay:: data_file_replay:: prefix_listing:: local_root_overlap::
+          cargo test --locked --profile dev -p object_store_occ --test integration -- --nocapture state_store:: transactional_wal:: local_cancellation:: fault:: headlog:: headlog_replay:: lease_replay:: data_file_replay:: prefix_listing:: local_root_overlap::
       - name: Build the process worker
         id: driver
         if: ${{ !cancelled() }}
