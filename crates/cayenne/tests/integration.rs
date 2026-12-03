@@ -76,6 +76,7 @@ mod filtered_delete_scan_test;
 mod fixed_offset_timezone_test;
 mod fixture_lock_test;
 mod fixture_pairing_test;
+mod float_equality_pushdown_test;
 mod float_nan_predicate_test;
 mod float_zero_predicate_test;
 mod fold_listing_cache_test;
