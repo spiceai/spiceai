@@ -496,16 +496,41 @@ async fn check_archive(archive: &Path, expected: &Expected) -> Result<()> {
     Ok(())
 }
 
-/// A directory of this process's own, under `RUNNER_TEMP` when it is set.
+/// A new directory of this process's own, under `RUNNER_TEMP` when it is set.
 async fn scratch_dir(name: &str) -> Result<PathBuf> {
     let base = std::env::var_os("RUNNER_TEMP").map_or_else(std::env::temp_dir, PathBuf::from);
-    let dir = base
-        .join(format!("spicescript-{}", std::process::id()))
-        .join(name);
-    if tokio::fs::try_exists(&dir).await? {
-        tokio::fs::remove_dir_all(&dir).await?;
-    }
-    tokio::fs::create_dir_all(&dir)
+    scratch_dir_in(&base, name).await
+}
+
+/// `<base>/spicescript-<random>/<name>`, where the random directory is created
+/// here and nowhere else (mode 0700 on Unix), so another user of a shared temp
+/// directory cannot create it first and replace what is checked in it before it
+/// runs. The directory is kept: the binary unpacked in it runs after this
+/// returns.
+async fn scratch_dir_in(base: &Path, name: &str) -> Result<PathBuf> {
+    let parent = base.to_path_buf();
+    let root = tokio::task::spawn_blocking(move || {
+        let mut builder = tempfile::Builder::new();
+        builder.prefix("spicescript-");
+        // tempfile leaves the mode to the umask unless it is given one.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            builder.permissions(std::fs::Permissions::from_mode(0o700));
+        }
+        builder
+            .tempdir_in(&parent)
+            .map(tempfile::TempDir::keep)
+            .with_context(|| {
+                format!(
+                    "Failed to create a scratch directory in {}",
+                    parent.display()
+                )
+            })
+    })
+    .await??;
+    let dir = root.join(name);
+    tokio::fs::create_dir(&dir)
         .await
         .with_context(|| format!("Failed to create {}", dir.display()))?;
     Ok(dir)
@@ -621,6 +646,57 @@ mod tests {
             "{error}"
         );
         std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    // Regression test for a predictable scratch path: another user of a shared temp
+    // directory could create it first, then swap the binary between its check and its run.
+    #[tokio::test]
+    async fn a_scratch_directory_is_new_private_and_never_one_planted_before_it() {
+        let base = tempfile::tempdir().expect("base dir");
+        let name = "spiced-1.2.3";
+        let planted = base
+            .path()
+            .join(format!("spicescript-{}", std::process::id()))
+            .join(name);
+        std::fs::create_dir_all(&planted).expect("planted dir");
+        std::fs::write(planted.join("spiced"), b"planted").expect("planted file");
+
+        let first = scratch_dir_in(base.path(), name)
+            .await
+            .expect("scratch dir");
+        let second = scratch_dir_in(base.path(), name)
+            .await
+            .expect("scratch dir");
+
+        assert_ne!(
+            first, planted,
+            "the directory planted at the old name is not used"
+        );
+        assert_ne!(first, second, "each call gets a directory of its own");
+        for dir in [&first, &second] {
+            assert!(dir.ends_with(name), "{}", dir.display());
+            assert_eq!(
+                std::fs::read_dir(dir).expect("read dir").count(),
+                0,
+                "{} starts empty",
+                dir.display()
+            );
+            let root = dir.parent().expect("a parent");
+            assert!(root.starts_with(base.path()), "{}", root.display());
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(root)
+                    .expect("metadata")
+                    .permissions()
+                    .mode();
+                assert_eq!(mode & 0o777, 0o700, "{} is private", root.display());
+            }
+        }
+        assert_eq!(
+            std::fs::read(planted.join("spiced")).expect("planted file"),
+            b"planted"
+        );
     }
 
     #[test]

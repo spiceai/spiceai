@@ -494,14 +494,14 @@ is verified:
   GitHub Actions run on trunk, or with `CI_ROLE_FULL=true`, refuses it.
 
 A cached archive is verified again each time, and `spiced` is unpacked from it
-into a directory of the run's own under `RUNNER_TEMP` (or the system temporary
-directory). An older cache, `~/.cache/spicescript/spiced-<version>/`, is never
+into a new directory of the run's own under `RUNNER_TEMP` (or the system temporary
+directory), with a random name that only this run creates, readable by its user alone. An older cache, `~/.cache/spicescript/spiced-<version>/`, is never
 used. The binary's `--version` is checked too. The output names the release
 behind each `from:`, and each run the release it starts on:
 
 ```
-from 2.3.x: v2.3.4 (newest recorded), $RUNNER_TEMP/spicescript-<pid>/spiced-2.3.4/spiced
-from 2.4.x: v2.4.3 (newest recorded), $RUNNER_TEMP/spicescript-<pid>/spiced-2.4.3/spiced
+from 2.3.x: v2.3.4 (newest recorded), $RUNNER_TEMP/spicescript-<random>/spiced-2.3.4/spiced
+from 2.4.x: v2.4.3 (newest recorded), $RUNNER_TEMP/spicescript-<random>/spiced-2.4.3/spiced
 == orders-upgrade[from=2.3.x]: …
    from   v2.3.4 (2.3.x)
 ```
