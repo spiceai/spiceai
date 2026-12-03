@@ -365,34 +365,7 @@ impl Domain {
     /// child tables may take (empty for a table with no partitions), so a child
     /// accepted when creating its registered children.
     pub(super) async fn tables(&self) -> Vec<(String, String, Vec<String>)> {
-        self.inner
-            .take()
-            .await
-            .reader
-            .state
-            .tables
-            .iter()
-            .map(|(id, table)| {
-                let accepted_names = if table.log_shape == proto::LogShape::Partition as i32 {
-                    1
-                } else {
-                    2
-                };
-                let children = table
-                    .partitions
-                    .values()
-                    .flat_map(|partition| {
-                        crate::partition_naming::partition_child_candidate_names(
-                            &table.name,
-                            &partition.values,
-                        )
-                        .into_iter()
-                        .take(accepted_names)
-                    })
-                    .collect();
-                (id.clone(), table.name.clone(), children)
-            })
-            .collect()
+        self.inner.take().await.table_routes()
     }
 
     /// The positions whose key names `dataset` (`<store>/<dataset>`), with
@@ -657,6 +630,7 @@ impl Domain {
                 inner: Mutex::new(Some(inner)),
                 published: arc_swap::ArcSwapOption::empty(),
                 replica: std::sync::atomic::AtomicBool::new(false),
+                routes: std::sync::OnceLock::new(),
                 #[cfg(test)]
                 before_load: Mutex::new(None),
                 #[cfg(test)]
@@ -704,6 +678,35 @@ pub(super) fn replay_state(opened: Opened) -> CatalogResult<Replayed> {
 }
 
 impl Inner {
+    /// [`Domain::tables`] of this state.
+    pub(super) fn table_routes(&self) -> Vec<(String, String, Vec<String>)> {
+        self.reader
+            .state
+            .tables
+            .iter()
+            .map(|(id, table)| {
+                let accepted_names = if table.log_shape == proto::LogShape::Partition as i32 {
+                    1
+                } else {
+                    2
+                };
+                let children = table
+                    .partitions
+                    .values()
+                    .flat_map(|partition| {
+                        crate::partition_naming::partition_child_candidate_names(
+                            &table.name,
+                            &partition.values,
+                        )
+                        .into_iter()
+                        .take(accepted_names)
+                    })
+                    .collect();
+                (id.clone(), table.name.clone(), children)
+            })
+            .collect()
+    }
+
     /// Checkpoint at the newest sealed batch once enough batches are listed. The
     /// root is the floor state with every record up to that batch end applied.
     pub(super) async fn maybe_checkpoint(&mut self) -> CatalogResult<()> {

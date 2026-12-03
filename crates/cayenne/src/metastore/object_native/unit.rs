@@ -721,7 +721,14 @@ impl UnitLease {
                 object_store_occ::headlog::head_generation(self.store.as_ref(), prefix)
                     .await
                     .map_err(invalid)?;
-            if head_generation.is_some_and(|head| head >= held.generation) {
+            // A member this process already writes at the held generation
+            // has its head at exactly that generation: it opens at it.
+            // Advancing would leave that member behind the lease, and the next
+            // renewal would take it over again, closing the data writes of
+            // every table already open on it.
+            let written_here = head_generation == Some(held.generation)
+                && self.writes_member_at(prefix, held.generation).await;
+            if !written_here && head_generation.is_some_and(|head| head >= held.generation) {
                 match self.advance(&mut held, Some(prefix)).await? {
                     Some(generation) => generation,
                     None => return Ok(OpenAs::Replica { holder: None }),
@@ -1086,6 +1093,17 @@ impl UnitLease {
             }
         }
         true
+    }
+
+    /// Whether this process writes the member log at `prefix` at `generation`.
+    async fn writes_member_at(&self, prefix: &Path, generation: u64) -> bool {
+        for member in self.members() {
+            let at_prefix = member.inner.take().await.reader.prefix.as_ref() == prefix.as_ref();
+            if at_prefix {
+                return member.writer_generation().await == Some(generation);
+            }
+        }
+        false
     }
 
     /// Whether every member is written by this process at `generation`.
