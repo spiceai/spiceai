@@ -74,12 +74,13 @@ steps:
     id: written
   # A snapshot written after the change. Memory mode can apply a source
   # transaction in parts, and a snapshot of an early part leaves a newer change
-  # behind, which `on_change` snapshots on a later 2s trigger. Wait past a
-  # trigger (snapshots here take milliseconds), so the newest covers every change.
+  # behind, which `on_change` snapshots on a later trigger. A trigger that then
+  # skips found nothing newer than the last snapshot, so that one covers every change.
   - assert-log:
       count: { 'Snapshot created dataset=t\b': '>=2' }
     eventually: 30s
-  - sleep: 5s
+  - mark-metrics: after-change
+  - wait-metric: { name: dataset_acceleration_snapshot_skipped_count, labels: { dataset: t }, increased-by: 1, since: after-change, timeout: 30s }
 
   # Empty local storage, source down: the reader serves what the writer served.
   - stop: {}
