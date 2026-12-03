@@ -757,22 +757,32 @@ async fn test_retry_on_conflict_loses_no_concurrent_increment() {
         return;
     };
     let path = object_store::path::Path::from(format!("{}counter/doc.json", get_test_prefix()));
-    let uncertain = concurrent_increments(store, &path).await;
-    eprintln!("writes with an unknown outcome: {uncertain}");
+    let outcomes = concurrent_increments(store, &path, INCREMENT_WRITERS).await;
+    eprintln!("{outcomes:?}");
 }
 
-/// Writers whose increments `concurrent_increments` runs.
+/// Concurrent writers the real-store test runs.
 pub(crate) const INCREMENT_WRITERS: usize = 8;
-/// Increments each of [`INCREMENT_WRITERS`] makes.
+/// Increments each writer makes.
 pub(crate) const INCREMENTS_PER_WRITER: u64 = 5;
 /// Writes per increment whose outcome may be unknown before an increment gives
 /// up and reports the store's error.
 pub(crate) const UNCERTAIN_BUDGET: usize = 3;
 
-/// Runs [`INCREMENT_WRITERS`] concurrent writers, each making
-/// [`INCREMENTS_PER_WRITER`] increments of the counter at `path` through
-/// `retry_on_conflict`, then asserts that every increment landed exactly once.
-/// Returns how many writes had an unknown outcome.
+/// What [`concurrent_increments`] saw on its way to the exact counter.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct IncrementOutcomes {
+    /// Writes that failed with an unknown outcome ([`ConditionalWriteError::Store`]).
+    pub(crate) uncertain: usize,
+    /// Increments found already applied after their write had an unknown outcome.
+    pub(crate) own_after_unknown: usize,
+    /// Increments found already applied after their write was reported as a conflict.
+    pub(crate) own_after_conflict: usize,
+}
+
+/// Runs `writers` concurrent writers, each making [`INCREMENTS_PER_WRITER`]
+/// increments of the counter at `path` through `retry_on_conflict`, then
+/// asserts that every increment landed exactly once.
 ///
 /// A conditional write whose connection drops after the request went out may or
 /// may not have landed, and the object store client does not retry it. One the
@@ -784,8 +794,8 @@ pub(crate) const UNCERTAIN_BUDGET: usize = 3;
 pub(crate) async fn concurrent_increments(
     store: Arc<dyn ObjectStore>,
     path: &object_store::path::Path,
-) -> usize {
-    let writers = INCREMENT_WRITERS;
+    writers: usize,
+) -> IncrementOutcomes {
     let increments_per_writer = INCREMENTS_PER_WRITER;
     let uncertain_budget = UNCERTAIN_BUDGET;
     let policy = ConflictRetry {
@@ -793,6 +803,8 @@ pub(crate) async fn concurrent_increments(
         ..ConflictRetry::default()
     };
     let uncertain_total = Arc::new(AtomicUsize::new(0));
+    let own_after_unknown = Arc::new(AtomicUsize::new(0));
+    let own_after_conflict = Arc::new(AtomicUsize::new(0));
 
     let mut tasks = Vec::new();
     for writer in 0..writers {
@@ -800,9 +812,14 @@ pub(crate) async fn concurrent_increments(
         let path = path.clone();
         let policy = policy.clone();
         let uncertain_total = Arc::clone(&uncertain_total);
+        let own_after_unknown = Arc::clone(&own_after_unknown);
+        let own_after_conflict = Arc::clone(&own_after_conflict);
         tasks.push(tokio::spawn(async move {
             for increment in 1..=increments_per_writer {
                 let uncertain = AtomicUsize::new(0);
+                // How this increment's previous write ended: 0 none, 1 conflict,
+                // 2 unknown outcome.
+                let previous = AtomicUsize::new(0);
                 retry_on_conflict(&policy, || async {
                     let (mut counter, expected) = match store.get(&path).await {
                         Ok(result) => {
@@ -824,7 +841,11 @@ pub(crate) async fn concurrent_increments(
                     };
                     counter.applied.resize(writers, 0);
                     if counter.applied[writer] >= increment {
-                        // An earlier attempt landed although its response was lost.
+                        // An earlier attempt landed although it looked lost.
+                        match previous.load(Ordering::Relaxed) {
+                            1 => own_after_conflict.fetch_add(1, Ordering::Relaxed),
+                            _ => own_after_unknown.fetch_add(1, Ordering::Relaxed),
+                        };
                         return Ok(Attempt::Done(()));
                     }
                     counter.value += 1;
@@ -833,13 +854,17 @@ pub(crate) async fn concurrent_increments(
                     match conditional_put(store.as_ref(), &path, payload.into(), &expected).await
                     {
                         Ok(_) => Ok(Attempt::Done(())),
-                        Err(err) if err.is_conflict() => Ok(Attempt::Conflict),
+                        Err(err) if err.is_conflict() => {
+                            previous.store(1, Ordering::Relaxed);
+                            Ok(Attempt::Conflict)
+                        }
                         // Whether a write that failed this way landed is unknown;
                         // the next attempt's read settles it.
                         Err(err @ ConditionalWriteError::Store { .. })
                             if uncertain.fetch_add(1, Ordering::Relaxed) < uncertain_budget =>
                         {
                             uncertain_total.fetch_add(1, Ordering::Relaxed);
+                            previous.store(2, Ordering::Relaxed);
                             eprintln!("writer {writer} increment {increment}: outcome unknown, re-reading: {err}");
                             Ok(Attempt::Conflict)
                         }
@@ -873,5 +898,9 @@ pub(crate) async fn concurrent_increments(
         increments_per_writer * u64::try_from(writers).expect("fits"),
         "every increment must survive concurrent writers, and none may apply twice"
     );
-    uncertain_total.load(Ordering::Relaxed)
+    IncrementOutcomes {
+        uncertain: uncertain_total.load(Ordering::Relaxed),
+        own_after_unknown: own_after_unknown.load(Ordering::Relaxed),
+        own_after_conflict: own_after_conflict.load(Ordering::Relaxed),
+    }
 }

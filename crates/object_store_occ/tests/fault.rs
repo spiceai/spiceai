@@ -638,67 +638,91 @@ async fn listing_faults_refuse_every_listing_call() {
 /// Concurrent increments land exactly once when writes are applied but their
 /// response is lost, refused before they apply, or applied and then reported as
 /// the conflict a client's retry of a 5xx sees. Removing the counter's record
-/// of each writer's applied increments makes the retried writes apply twice.
+/// of each writer's applied increments makes those writes apply twice.
+///
+/// One writer meets every fault on its own write, so the exact outcomes are
+/// known; eight writers add contention, where a fault can also meet a write
+/// that was going to lose its race anyway.
 #[tokio::test]
 async fn concurrent_increments_resolve_lost_and_retried_writes() {
     let dir = tempfile::tempdir().expect("directory");
-    let backends: Vec<Arc<dyn ObjectStore>> = vec![
-        Arc::new(object_store::memory::InMemory::new()),
-        Arc::new(LocalConditionalPut::new_durable(dir.path()).expect("local")),
-    ];
-    for (index, inner) in backends.into_iter().enumerate() {
-        let store = Arc::new(FaultStore::new(inner));
-        // Three writes with an unknown outcome stay within the budget one
-        // increment allows, whichever writers they fall on.
-        store.arm(Op::Create, |_| true, Fault::DropResponse);
-        store.arm(Op::Cas, |_| true, Fault::DropResponse);
-        store.arm(Op::Cas, |_| true, Fault::Fail);
-        for _ in 0..3 {
-            store.arm(Op::Cas, |_| true, Fault::RetriedConflict);
-        }
-        let path = Path::from(format!("counter-{index}/doc.json"));
-        let uncertain = crate::s3_integration::concurrent_increments(
-            Arc::clone(&store) as Arc<dyn ObjectStore>,
-            &path,
-        )
-        .await;
+    for writers in [1, 8] {
+        let local_root = dir.path().join(format!("w{writers}"));
+        std::fs::create_dir(&local_root).expect("local root");
+        let backends: Vec<(&str, Arc<dyn ObjectStore>)> = vec![
+            ("memory", Arc::new(object_store::memory::InMemory::new())),
+            (
+                "local",
+                Arc::new(LocalConditionalPut::new_durable(&local_root).expect("local")),
+            ),
+        ];
+        for (backend, inner) in backends {
+            let case = format!("{backend} with {writers} writers");
+            let store = Arc::new(FaultStore::new(inner));
+            // Three writes with an unknown outcome stay within the budget one
+            // increment allows, whichever writers they fall on.
+            store.arm(Op::Create, |_| true, Fault::DropResponse);
+            store.arm(Op::Cas, |_| true, Fault::DropResponse);
+            store.arm(Op::Cas, |_| true, Fault::Fail);
+            for _ in 0..3 {
+                store.arm(Op::Cas, |_| true, Fault::RetriedConflict);
+            }
+            let path = Path::from("counter/doc.json");
+            let outcomes = crate::s3_integration::concurrent_increments(
+                Arc::clone(&store) as Arc<dyn ObjectStore>,
+                &path,
+                writers,
+            )
+            .await;
 
-        assert_eq!(
-            uncertain, 3,
-            "backend {index}: the three injected unknown outcomes"
-        );
-        let landed = store
-            .log()
-            .into_iter()
-            .filter(|applied| matches!(applied.op, Op::Create | Op::Cas) && applied.result.is_ok())
-            .count();
-        let expected = crate::s3_integration::INCREMENT_WRITERS
-            * usize::try_from(crate::s3_integration::INCREMENTS_PER_WRITER).expect("fits");
-        assert_eq!(
-            landed, expected,
-            "backend {index}: every increment is written exactly once"
-        );
-        // Every armed fault fired: a later create or update would otherwise
-        // still meet one.
-        let probe = Path::from(format!("probe-{index}"));
-        let created = store
-            .put_opts(
-                &probe,
-                Bytes::from_static(b"probe").into(),
-                PutOptions::from(PutMode::Create),
-            )
-            .await
-            .expect("no fault left armed for a create");
-        store
-            .put_opts(
-                &probe,
-                Bytes::from_static(b"probe again").into(),
-                PutOptions::from(PutMode::Update(UpdateVersion {
-                    e_tag: created.e_tag,
-                    version: created.version,
-                })),
-            )
-            .await
-            .expect("no fault left armed for an update");
+            assert_eq!(
+                outcomes.uncertain, 3,
+                "{case}: the three injected unknown outcomes"
+            );
+            if writers == 1 {
+                // The two lost responses and the three retried conflicts all
+                // carried this writer's applied increment.
+                assert_eq!(
+                    (outcomes.own_after_unknown, outcomes.own_after_conflict),
+                    (2, 3),
+                    "{case}: every applied write that looked lost was recognized"
+                );
+            }
+            let landed = store
+                .log()
+                .into_iter()
+                .filter(|applied| {
+                    matches!(applied.op, Op::Create | Op::Cas) && applied.result.is_ok()
+                })
+                .count();
+            let expected = writers
+                * usize::try_from(crate::s3_integration::INCREMENTS_PER_WRITER).expect("fits");
+            assert_eq!(
+                landed, expected,
+                "{case}: every increment is written exactly once"
+            );
+            // Every armed fault fired: a later create or update would otherwise
+            // still meet one.
+            let probe = Path::from("probe");
+            let created = store
+                .put_opts(
+                    &probe,
+                    Bytes::from_static(b"probe").into(),
+                    PutOptions::from(PutMode::Create),
+                )
+                .await
+                .expect("no fault left armed for a create");
+            store
+                .put_opts(
+                    &probe,
+                    Bytes::from_static(b"probe again").into(),
+                    PutOptions::from(PutMode::Update(UpdateVersion {
+                        e_tag: created.e_tag,
+                        version: created.version,
+                    })),
+                )
+                .await
+                .expect("no fault left armed for an update");
+        }
     }
 }

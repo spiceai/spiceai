@@ -73,10 +73,14 @@ mkdir -p "$dir"
 child=''
 
 # Runs a command in the background and waits for it, so a signal interrupts the
-# wait at once instead of after the command finishes, and cleanup stops it.
+# wait at once instead of after the command finishes, and cleanup stops it. Job
+# control gives the command its own process group, so cleanup reaches every
+# process it started, however deep.
 interruptible() {
+  set -m
   "$@" &
   child=$!
+  set +m
   local status=0
   wait "$child" || status=$?
   child=''
@@ -88,17 +92,15 @@ cleanup() {
   set +e
   # A second signal must not cut the purge or the shutdown short.
   trap '' INT TERM
-  # Stop a command a signal interrupted, and its children, before anything it
-  # writes to is purged or shut down.
+  # Stop a command a signal interrupted, and every process it started, before
+  # anything they write to is purged or shut down.
   if [ -n "$child" ]; then
-    pkill -TERM -P "$child" 2> /dev/null
-    kill -TERM "$child" 2> /dev/null
+    kill -TERM -- "-$child" 2> /dev/null
     for _ in $(seq 1 20); do
-      kill -0 "$child" 2> /dev/null || break
+      kill -0 -- "-$child" 2> /dev/null || break
       sleep 0.5
     done
-    pkill -KILL -P "$child" 2> /dev/null
-    kill -KILL "$child" 2> /dev/null
+    kill -KILL -- "-$child" 2> /dev/null
     wait "$child" 2> /dev/null
   fi
   # The WAL keeps no garbage collector, and the share is shared. spiceio keeps
