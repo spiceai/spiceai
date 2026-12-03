@@ -22,9 +22,8 @@ use std::{
 
 use crate::{
     init_tracing,
-    utils::{register_test_connectors, test_request_context, wait_until_true},
+    utils::{free_ports, register_test_connectors, test_request_context, wait_until_true},
 };
-use rand::RngExt;
 use runtime::{Runtime, auth::EndpointAuth, config::Config};
 use runtime_auth::{HttpAuth, api_key::ApiKeyAuth};
 use spicepod::component::runtime::ApiKey;
@@ -44,10 +43,10 @@ async fn test_http_auth() -> Result<(), anyhow::Error> {
             let span = tracing::info_span!("test_http_auth");
             let _span_guard = span.enter();
 
-            let mut rng = rand::rng();
-            let http_port: u16 = rng.random_range(50000..60000);
-            let flight_port: u16 = http_port + 1;
-            let metrics_port: u16 = http_port + 2;
+            // Ports the operating system reports free. A port picked blind can
+            // already be held, for example as the local end of another test's
+            // outbound connection, and a server that cannot bind it never starts.
+            let [http_port, flight_port, metrics_port] = free_ports();
 
             tracing::debug!(
                 "Ports: http: {http_port}, flight: {flight_port}, metrics: {metrics_port}"
@@ -72,14 +71,19 @@ async fn test_http_auth() -> Result<(), anyhow::Error> {
             let api_key_auth = Arc::new(ApiKeyAuth::new(vec![ApiKey::parse_str("valid")]))
                 as Arc<dyn HttpAuth + Send + Sync>;
 
-            // Start the servers
+            // Start the servers. Print a failure with `eprintln!`, not `tracing`:
+            // the test subscriber is thread-local, and a server that fails to
+            // bind would otherwise stop without a trace.
             tokio::spawn(async move {
-                Box::pin(Arc::clone(&cloned_rt).start_servers(
+                if let Err(err) = Box::pin(Arc::clone(&cloned_rt).start_servers(
                     api_config,
                     None,
                     EndpointAuth::default().with_http_auth(api_key_auth),
                 ))
                 .await
+                {
+                    eprintln!("test_http_auth: the runtime's servers stopped: {err}");
+                }
             });
 
             let http_client = reqwest::Client::builder().build()?;
