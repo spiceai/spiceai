@@ -231,6 +231,11 @@ jobs:
           branch="release-digests/$RELEASE_TAG"
           remote="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
           remote_git() { git -c credential.helper='' -c credential.interactive=false "$@"; }
+          # A pull request as GitHub has it now: its head commit, its state, and its base branch.
+          pr_now() {
+            gh pr view "$1" --repo "$GITHUB_REPOSITORY" --json headRefOid,state,baseRefName \
+              --jq '"\(.headRefOid) \(.state) \(.baseRefName)"'
+          }
           # Anyone who can push to this repository can push this branch, so a commit on it is used
           # only when the pull request it heads changes exactly what this job changes: one commit,
           # on a trunk commit, that records this release in the digests file and changes nothing
@@ -293,10 +298,11 @@ jobs:
               echo "::error::Pull request $url is open from $branch, but it does not only record $RELEASE_TAG: $why. Close it and delete the branch, then run this job again."
               exit 1
             fi
-            # The branch can move while it is checked, so the pull request counts only at the commit checked.
-            now="$(gh pr view "$url" --repo "$GITHUB_REPOSITORY" --json headRefOid --jq .headRefOid)"
-            if [ "$now" != "$head" ]; then
-              echo "::error::Pull request $url moved from $head to $now while this job checked it. Close it and delete the branch, then run this job again."
+            # The pull request can change while it is checked, so it counts only as it was checked:
+            # at that commit, still open, and still against trunk.
+            now="$(pr_now "$url")"
+            if [ "$now" != "$head OPEN trunk" ]; then
+              echo "::error::Pull request $url changed while this job checked it: it was open against trunk at $head, and is now $now (head, state, base). Close it and delete the branch, then run this job again."
               exit 1
             fi
             echo "The pull request that records $RELEASE_TAG is already open: $url"
@@ -323,11 +329,16 @@ jobs:
             --body "Records the spiced archive digests of $RELEASE_TAG from its attested SHA256SUMS in .github/release-digests.json, so trunk's upgrade scripts and benchmarks can run it. Opened by publish_release run $GITHUB_RUN_ID.")"
           # The branch can move between the check above and the pull request, so the pull request
           # stays open only at the commit this job pushed or checked.
-          head="$(gh pr view "$url" --repo "$GITHUB_REPOSITORY" --json headRefOid --jq .headRefOid)"
+          now="$(pr_now "$url")"
+          read -r head _ <<<"$now"
           if [ "$head" != "$commit" ]; then
             gh pr close "$url" --repo "$GITHUB_REPOSITORY" \
               --comment "Closed by publish_release run $GITHUB_RUN_ID: $branch moved to $head while this pull request was opened from $commit, which records $RELEASE_TAG."
             echo "::error::$branch moved to $head while this job opened $url from $commit, so this job closed it. Delete the branch, then run this job again."
+            exit 1
+          fi
+          if [ "$now" != "$commit OPEN trunk" ]; then
+            echo "::error::Pull request $url, opened from $commit, is now $now (head, state, base), not open against trunk. Reopen it against trunk, or close it and delete the branch, then run this job again."
             exit 1
           fi
           echo "Opened $url, which records $RELEASE_TAG."

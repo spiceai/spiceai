@@ -18,7 +18,8 @@ WORKFLOW = Path(__file__).resolve().parents[1] / "workflows" / "publish_release.
 # and `pr list` print FAKE_RELEASE_JSON and FAKE_PR_LIST_JSON through the call's own `--jq`.
 # `pr create` fails while FAKE_CREATE_FAILS is 1, and otherwise runs FAKE_CREATE_HOOK first, as
 # someone who pushes while the pull request is opened. `pr view` reads the pull request's head
-# (the created one's, or release-digests/<tag>) from the remote, and `api .../compare/A...B`
+# (the created one's, or release-digests/<tag>) from the remote, with FAKE_PR_STATE (OPEN) and
+# FAKE_PR_BASE (trunk) as its state and base, and `api .../compare/A...B`
 # answers GitHub's `status` from the remote's history, after running FAKE_COMPARE_HOOK, or fails
 # while FAKE_COMPARE_FAILS is 1. Each call is logged to FAKE_GH_LOG.
 FAKE_GH = """#!/usr/bin/env bash
@@ -43,7 +44,8 @@ case "$1 $2" in
   "pr view")
     if [ -f "$FAKE_GH_LOG.head" ]; then head="$(cat "$FAKE_GH_LOG.head")"; else head="release-digests/$RELEASE_TAG"; fi
     oid="$(remote rev-parse "refs/heads/$head")"
-    jq -n --arg oid "$oid" '{headRefOid: $oid}' | jq -r "$jq_expr" ;;
+    jq -n --arg oid "$oid" --arg state "${FAKE_PR_STATE:-OPEN}" --arg base "${FAKE_PR_BASE:-trunk}" \
+      '{headRefOid: $oid, state: $state, baseRefName: $base}' | jq -r "$jq_expr" ;;
   "pr close") ;;
   "api repos/spiceai/spiceai/compare/"*)
     if [ "${FAKE_COMPARE_FAILS:-0}" = 1 ]; then echo "HTTP 502" >&2; exit 1; fi
@@ -420,8 +422,30 @@ class RecordDigestsJobTest(unittest.TestCase):
                 f" && git push -q origin HEAD:refs/heads/release-digests/{self.TAG}")
         proc = self.open_pr(self.checkout("attempt-2"), FAKE_COMPARE_HOOK=hook, FAKE_PR_LIST_JSON=json.dumps(
             [{"url": "https://github.com/spiceai/spiceai/pull/7", "headRefOid": pushed, "isCrossRepository": False}]))
-        self.assert_refused(proc, "moved from")
+        self.assert_refused(proc, "changed while this job checked it")
         self.assertNotIn("is already open", proc.stdout)
+
+    def test_an_open_pull_request_closed_or_moved_off_trunk_while_it_is_checked_fails(self):
+        first = self.open_pr(self.checkout("attempt-1"))
+        self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+        listed = json.dumps([{"url": "https://github.com/spiceai/spiceai/pull/7", "headRefOid": self.remote_branch(),
+                              "isCrossRepository": False}])
+        for change in ({"FAKE_PR_STATE": "CLOSED"}, {"FAKE_PR_BASE": "release/2.4"}):
+            with self.subTest(**change):
+                self.log.write_text("")
+                proc = self.open_pr(self.checkout(f"attempt-{len(change)}-{next(iter(change.values()))}"),
+                                    FAKE_PR_LIST_JSON=listed, **change)
+                self.assert_refused(proc, "changed while this job checked it")
+                self.assertNotIn("is already open", proc.stdout)
+
+    def test_a_pull_request_closed_or_moved_off_trunk_as_it_is_opened_fails(self):
+        for change in ({"FAKE_PR_STATE": "CLOSED"}, {"FAKE_PR_BASE": "release/2.4"}):
+            with self.subTest(**change):
+                self.git(self.remote, "update-ref", "-d", f"refs/heads/release-digests/{self.TAG}")
+                proc = self.open_pr(self.checkout(f"attempt-{next(iter(change.values()))}"), **change)
+                self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertIn("not open against trunk", proc.stdout + proc.stderr)
+                self.assertNotIn("which records", proc.stdout)
 
     def test_a_branch_that_moves_while_its_pull_request_is_opened_closes_it(self):
         mover = self.tmp / "mover"
