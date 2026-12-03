@@ -1175,7 +1175,10 @@ mod tests {
             } else {
                 faults.respond(held).expect("release the answer");
             }
-            let lost = attempt.await.expect("the loser's task");
+            let lost = tokio::time::timeout(Duration::from_secs(10), attempt)
+                .await
+                .expect("the loser's take-over returns")
+                .expect("the loser's task");
             assert!(
                 !matches!(lost, Ok(Some(_))),
                 "drop_answer={drop_answer}: the scheduler that lost the race does not claim the job: {lost:?}"
