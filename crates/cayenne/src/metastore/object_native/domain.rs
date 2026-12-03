@@ -450,9 +450,9 @@ impl Domain {
     /// learn whether its own commit landed would read that it did not and be
     /// retried, applying the commit twice. The read waits for the recovery
     /// instead, for up to
-    /// [`super::NativeCatalogConfig::read_back_wait`], and then fails as the
-    /// stopped log does. The wait sends nothing to the store; only the recovery
-    /// does.
+    /// [`super::NativeCatalogConfig::read_back_wait`], including any wait for
+    /// the state the recovery holds, and then fails as the stopped log does.
+    /// The wait sends nothing to the store; only the recovery does.
     async fn take_serving(&self) -> CatalogResult<StateLease<'_>> {
         let started = tokio::time::Instant::now();
         loop {
@@ -461,7 +461,20 @@ impl Domain {
             let serving = self.inner.serving.notified();
             tokio::pin!(serving);
             serving.as_mut().enable();
-            let inner = self.inner.take().await;
+            // A log reading its state back may have lent its state to the
+            // recovery, which holds it across storage requests that can hang:
+            // the wait for the state is bounded too, and past it the read fails
+            // as the stopped log does.
+            let reading_back = self.inner.reading_back.lock().clone();
+            let inner = match reading_back {
+                None => self.inner.take().await,
+                Some((message, wait)) => {
+                    match tokio::time::timeout_at(started + wait, self.inner.take()).await {
+                        Ok(inner) => inner,
+                        Err(_) => return Err(CatalogError::InvalidOperationNoSource { message }),
+                    }
+                }
+            };
             match inner.stop {
                 None | Some(Stop::Replica) => return Ok(inner),
                 Some(Stop::Unresolved | Stop::Fenced)
@@ -576,7 +589,7 @@ impl Domain {
                 published: arc_swap::ArcSwapOption::empty(),
                 replica: std::sync::atomic::AtomicBool::new(false),
                 serving: Notify::new(),
-                reading_back: std::sync::atomic::AtomicBool::new(false),
+                reading_back: Mutex::new(None),
                 #[cfg(test)]
                 before_load: Mutex::new(None),
                 #[cfg(test)]
@@ -1314,14 +1327,18 @@ impl Inner {
     pub(super) async fn recover(&mut self) -> CatalogResult<()> {
         match self.stop {
             Some(Stop::Unresolved) => {
-                if self.resolve_unresolved_attempt().await? {
+                // The generation this writer held, read before the head is:
+                // reading it records the head's state, which may be another
+                // writer's, and the reopen must not take that generation as
+                // its own.
+                let held = self.writer()?.state().head.lease;
+                if self.resolve_unresolved_attempt(held).await? {
                     tracing::info!(
                         "{} read its state back after an unconfirmed change and accepts changes again.",
                         subject(&self.dataset)
                     );
                     return Ok(());
                 }
-                let held = self.writer()?.state().head.lease;
                 let reopened = Self::open(
                     Arc::clone(&self.reader.store),
                     self.reader.prefix.clone(),
@@ -1361,8 +1378,9 @@ impl Inner {
     }
     /// Learn from the head whether the commit whose outcome stopped the log
     /// landed: one read of the head once the store answers. `Ok(true)` when it
-    /// was accepted: its record is already applied, so the log accepts changes
-    /// again with nothing read back. `Ok(false)` otherwise, and the log is
+    /// was accepted and the head still ends at it, at the generation `held`
+    /// this writer holds: its record is already applied, so the log accepts
+    /// changes again with nothing read back. `Ok(false)` otherwise, and the log is
     /// reopened from what committed: no attempt is known, it was rejected or
     /// fenced (another instance moved the head), the head no longer holds the
     /// evidence to tell (past the horizon an attempt is never retried), or the
@@ -1371,12 +1389,21 @@ impl Inner {
     /// reopen takes the log over at a new generation, after which a copy of the
     /// attempt still in flight can no longer land. `Err`, keeping the attempt,
     /// while the head cannot be read.
-    async fn resolve_unresolved_attempt(&mut self) -> CatalogResult<bool> {
+    async fn resolve_unresolved_attempt(&mut self, held: u64) -> CatalogResult<bool> {
         let Some(unresolved) = self.unresolved_attempt.take() else {
             return Ok(false);
         };
         match self.writer_mut()?.observe(&unresolved.attempt).await {
             Ok(Some(Outcome::Accepted { commit })) => {
+                // Only a head that still ends at this commit, at the generation
+                // this writer holds, is this writer's state with the commit
+                // applied. One another writer moved since, by taking the log
+                // over or committing after it, holds changes this state lacks:
+                // the reopen reads them, and finds this writer fenced.
+                let current = &self.writer()?.state().head;
+                if current.commit != commit || current.lease != held {
+                    return Ok(false);
+                }
                 self.accepted(commit, unresolved.record).await;
                 Ok(true)
             }
@@ -1464,7 +1491,13 @@ impl Inner {
     }
     /// The error a caller gets from a log stopped for `stop`.
     fn stopped(&self, stop: Stop) -> CatalogError {
-        let message = match stop {
+        CatalogError::InvalidOperationNoSource {
+            message: self.stop_message(stop),
+        }
+    }
+    /// What [`Self::stopped`] says.
+    pub(super) fn stop_message(&self, stop: Stop) -> String {
+        match stop {
             Stop::Unresolved => format!(
                 "{} is reading its state back after a change whose outcome is unknown, so it accepts no change until that finishes; retry shortly.",
                 subject(&self.dataset)
@@ -1472,8 +1505,7 @@ impl Inner {
             Stop::Fenced => fenced_message(&self.dataset),
             Stop::Refused => refused_change_message(&self.dataset, "see the earlier error"),
             Stop::Replica => replica_change_message(&self.dataset),
-        };
-        CatalogError::InvalidOperationNoSource { message }
+        }
     }
     /// `Err` when this log accepts no change.
     pub(super) fn ensure_accepting(&self) -> CatalogResult<()> {

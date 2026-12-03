@@ -249,6 +249,131 @@ async fn reads_never_see_a_commit_before_it_returns() {
     assert_eq!(reopened, Some(b"2".to_vec()));
 }
 
+/// A catalog whose commit landed with its response lost, over a store whose
+/// head reads fail, beside the inner store it writes, which another instance
+/// reaches directly.
+async fn landed_unconfirmed() -> (Arc<FaultStore>, Arc<InMemory>, Arc<ObjectNativeCatalog>) {
+    let inner = Arc::new(InMemory::new());
+    let faults = Arc::new(FaultStore::new(Arc::clone(&inner) as Arc<dyn ObjectStore>));
+    let store: Arc<dyn ObjectStore> = Arc::clone(&faults) as Arc<dyn ObjectStore>;
+    let catalog = Arc::new(
+        ObjectNativeCatalog::create_with_config(
+            store,
+            Path::from("catalog"),
+            cayenne::metastore::object_native::NativeCatalogConfig {
+                publish_attempts: 2,
+                retry_delay: std::time::Duration::from_millis(10),
+                read_back_wait: std::time::Duration::from_millis(300),
+                ..cayenne::metastore::object_native::NativeCatalogConfig::default()
+            },
+        )
+        .await
+        .expect("create the catalog"),
+    );
+    catalog
+        .set_sidecar_value("position", Some(b"1".to_vec()))
+        .await
+        .expect("first commit");
+    faults.arm(Op::Cas, is_head, Fault::DropResponse);
+    faults.fail_while(Op::Get, is_head);
+    let unknown = catalog
+        .set_sidecar_value("position", Some(b"2".to_vec()))
+        .await
+        .expect_err("a commit whose response was lost is not acknowledged");
+    assert!(
+        unknown.to_string().contains(
+            "The outcome of this change to the Cayenne object-native metastore is unknown"
+        ),
+        "the commit's outcome is unknown: {unknown}"
+    );
+    (faults, inner, catalog)
+}
+
+/// A commit lands with its response lost, then another instance takes the log
+/// over and commits. The first instance's recovery finds its commit landed,
+/// and must not resume as the writer of a state that lacks the successor's
+/// commit: it reads what the successor committed.
+#[tokio::test]
+async fn a_landed_unconfirmed_commit_recovers_the_commits_of_a_writer_that_took_over() {
+    let (faults, inner, catalog) = landed_unconfirmed().await;
+    let successor = ObjectNativeCatalog::open(
+        Arc::clone(&inner) as Arc<dyn ObjectStore>,
+        Path::from("catalog"),
+    )
+    .await
+    .expect("another instance takes the log over");
+    successor
+        .set_sidecar_value("other", Some(b"successor".to_vec()))
+        .await
+        .expect("the successor commits");
+
+    faults.clear_rules();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    loop {
+        let read = catalog.sidecar_value("other").await;
+        if matches!(&read, Ok(Some(value)) if value == b"successor") {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the recovered catalog does not read the successor's commit: {read:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        catalog.sidecar_value("position").await.expect("read"),
+        Some(b"2".to_vec()),
+        "and it reads its own commit that landed"
+    );
+    // The recovery did not take the log back: the successor still writes it.
+    successor
+        .set_sidecar_value("after", Some(b"successor".to_vec()))
+        .await
+        .expect("the successor still writes the log");
+}
+
+/// A read of a log whose recovery holds its state while a storage request
+/// hangs answers within the read-back wait, with the stopped log's error,
+/// rather than wait for the request; once the request returns, reads answer.
+#[tokio::test]
+async fn a_read_during_a_hung_recovery_is_bounded_by_the_read_back_wait() {
+    let (faults, _inner, catalog) = landed_unconfirmed().await;
+    // The recovery's next head read hangs, holding the log's state.
+    faults.gate_reads(is_head);
+    faults.clear_rules();
+    tokio::time::timeout(std::time::Duration::from_secs(10), faults.wait_gated(1))
+        .await
+        .expect("the recovery reads the head");
+
+    let started = std::time::Instant::now();
+    let read = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        catalog.sidecar_value("position"),
+    )
+    .await
+    .expect("a read returns within the read-back wait, not when the hung request does");
+    let error = read.expect_err("the log is still reading its state back");
+    assert!(
+        error.to_string().contains("is reading its state back"),
+        "the stopped log's error: {error}"
+    );
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "answered after {:?}",
+        started.elapsed()
+    );
+
+    faults.open_reads();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while catalog.sidecar_value("position").await.ok().flatten() != Some(b"2".to_vec()) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "reads answer once it returns"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
 /// Another writer took the log over: the old catalog's commit is fenced, it
 /// refuses further work, and its change is not in the log.
 #[tokio::test]
@@ -2050,8 +2175,14 @@ mod data_path {
                     .fail_while(Op::Get, move |path: &Path| path == &head);
             }
 
-            /// Drive `action`, with `planned` the batch the model planned.
-            async fn drive(&mut self, action: &Action, planned: Option<u8>) -> Result<(), String> {
+            /// Drive `action`, with `planned` the batch the model planned and
+            /// `lands` whether the model has a delivered copy land.
+            async fn drive(
+                &mut self,
+                action: &Action,
+                planned: Option<u8>,
+                lands: bool,
+            ) -> Result<(), String> {
                 match action {
                     Action::Plan => {
                         let ids = ids(&self.placed.ctx)
@@ -2094,8 +2225,19 @@ mod data_path {
                     }
                     Action::Deliver => {
                         let held = self.held.take().expect("a held request");
-                        // It lands, or fails its condition; the model says which.
-                        let _outcome = self.faults.deliver(held).await;
+                        // It lands, or fails its condition, as the model says.
+                        let outcome = self.faults.deliver(held).await;
+                        if outcome.is_ok() != lands {
+                            return Err(format!(
+                                "the late copy {} where the model has it {}: {outcome:?}",
+                                if outcome.is_ok() {
+                                    "landed"
+                                } else {
+                                    "was refused"
+                                },
+                                if lands { "land" } else { "refused" },
+                            ));
+                        }
                     }
                     Action::Drop => {
                         self.held = None;
@@ -2200,7 +2342,8 @@ mod data_path {
                     }
                     return Ok(());
                 };
-                real.drive(&action, next.planned().or(state.planned()))
+                let lands = next.log().len() > state.log().len();
+                real.drive(&action, next.planned().or(state.planned()), lands)
                     .await
                     .map_err(|error| format!("step {i} {name}: {error}"))?;
                 state = next;

@@ -44,10 +44,13 @@ pub(super) struct StateSlot {
     /// Notified whenever a lease is returned to a log that serves reads, so a
     /// read waiting for a stopped log to read its state back checks again.
     pub(super) serving: Notify,
-    /// Whether the log, as of the last lease returned, is reading its state
-    /// back: stopped by a commit whose outcome is unknown, or by a fence whose
-    /// committed state is not reloaded yet. Its reads wait meanwhile.
-    pub(super) reading_back: std::sync::atomic::AtomicBool,
+    /// While the log, as of the last lease returned, is reading its state back
+    /// (stopped by a commit whose outcome is unknown, or by a fence whose
+    /// committed state is not reloaded yet): the stopped log's error message
+    /// and how long a read waits for the read-back. A read bounds even its wait
+    /// for the state by it, since the recovery holds the state across storage
+    /// requests that may hang.
+    pub(super) reading_back: Mutex<Option<(String, std::time::Duration)>>,
     /// Runs in [`Self::published`] between its reservation check and its load,
     /// so a test can take a reservation there.
     #[cfg(test)]
@@ -141,10 +144,12 @@ impl StateSlot {
     /// the one already published, and a lease that changed nothing publishes
     /// nothing.
     fn publish(&self, inner: &Inner) {
-        self.reading_back.store(
-            matches!(inner.stop, Some(Stop::Unresolved | Stop::Fenced)),
-            std::sync::atomic::Ordering::Release,
-        );
+        *self.reading_back.lock() = match inner.stop {
+            Some(stop @ (Stop::Unresolved | Stop::Fenced)) => {
+                Some((inner.stop_message(stop), inner.config.read_back_wait))
+            }
+            _ => None,
+        };
         if !matches!(inner.stop, None | Some(Stop::Replica)) {
             self.published.store(None);
             return;
@@ -330,7 +335,7 @@ mod tests {
             published: ArcSwapOption::from(Some(Arc::clone(&before))),
             replica: AtomicBool::new(false),
             serving: Notify::new(),
-            reading_back: AtomicBool::new(false),
+            reading_back: Mutex::new(None),
             before_load: Mutex::new(None),
             between_role_and_state: Mutex::new(None),
             after_writer_gate_open: Mutex::new(None),

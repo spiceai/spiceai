@@ -1057,12 +1057,11 @@ impl ObjectNativeCatalog {
     #[doc(hidden)]
     #[must_use]
     pub fn is_reading_back(&self, name: &str) -> bool {
-        self.routes.read().datasets.get(name).is_some_and(|domain| {
-            domain
-                .inner
-                .reading_back
-                .load(std::sync::atomic::Ordering::Acquire)
-        })
+        self.routes
+            .read()
+            .datasets
+            .get(name)
+            .is_some_and(|domain| domain.inner.reading_back.lock().is_some())
     }
 
     /// Follow requests to reopen dataset `name` from what committed while this
