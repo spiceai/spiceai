@@ -443,6 +443,11 @@ async fn conjuncts_proven_true_by_file_statistics_keep_answers_exact() {
                 let (batches, proven, _) = run(ctx, &sql).await;
                 proven_total += proven;
                 let actual = rendered(&batches);
+                eprintln!(
+                    "{:<20} {label:<11} rows={:<6} left_out={proven} expected={low}..={high} `{sql}`",
+                    case.name,
+                    actual.len()
+                );
                 let wanted = if sql.starts_with(&format!("SELECT {COLUMNS} ")) {
                     expected.clone()
                 } else if sql.starts_with("SELECT id, sev") {
