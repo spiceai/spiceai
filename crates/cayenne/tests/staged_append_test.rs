@@ -1256,6 +1256,14 @@ async fn test_corrupt_data_file_detected_on_read_impl(
 // ============================================================================
 
 #[test]
+fn test_same_size_damage_in_appended_file_detected_on_reopen() -> Result<(), String> {
+    common::run_with_backend_blocking(
+        common::BackendType::Sqlite,
+        test_same_size_damage_in_appended_file_detected_on_reopen_impl,
+    )
+}
+
+#[test]
 fn test_same_size_damage_detected_on_reopen_by_default() -> Result<(), String> {
     common::run_with_backend_blocking(
         common::BackendType::Sqlite,
@@ -1266,7 +1274,22 @@ fn test_same_size_damage_detected_on_reopen_by_default() -> Result<(), String> {
 async fn test_same_size_damage_detected_on_reopen_by_default_impl(
     fixture: common::TestFixture,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let table_name = "same_size_damage";
+    same_size_damage_is_detected_on_reopen(fixture, "same_size_damage", false).await
+}
+
+/// Appended files, written by committed plain appends rather than an overwrite,
+/// are digested and checked the same way.
+async fn test_same_size_damage_in_appended_file_detected_on_reopen_impl(
+    fixture: common::TestFixture,
+) -> Result<(), Box<dyn std::error::Error>> {
+    same_size_damage_is_detected_on_reopen(fixture, "same_size_append", true).await
+}
+
+async fn same_size_damage_is_detected_on_reopen(
+    fixture: common::TestFixture,
+    table_name: &str,
+    append: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
     // No `integrity_checksums`: the default a spicepod without
     // `cayenne_integrity_checksums` gets.
     let vortex_config = cayenne::metadata::VortexConfig {
@@ -1277,7 +1300,13 @@ async fn test_same_size_damage_detected_on_reopen_by_default_impl(
     assert!(!vortex_config.integrity_checksums);
     let (table, ctx) = setup_table_with_context(&fixture, table_name, vortex_config.clone()).await;
 
-    overwrite_batch(&table, large_batch(0, 50_000)).await?;
+    if append {
+        for start in [0, 25_000] {
+            common::insert_batch(&table, large_batch(start, 25_000)).await?;
+        }
+    } else {
+        overwrite_batch(&table, large_batch(0, 50_000)).await?;
+    }
     let sum_ids = |ctx: SessionContext| async move {
         let batches = ctx
             .sql(&format!("SELECT SUM(id) FROM {table_name}"))

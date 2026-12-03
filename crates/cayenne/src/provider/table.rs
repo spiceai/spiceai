@@ -23983,6 +23983,30 @@ impl CayenneTableProvider {
                 std::collections::HashMap::new()
             };
 
+        // A compaction links the files it keeps into a snapshot with no manifest
+        // yet, under the names they had. Their bytes are the ones already
+        // recorded, so they keep the digest recorded for that name and size in
+        // the snapshot they came from instead of being hashed again: hashing a
+        // file damaged since it was recorded would accept the damage.
+        let known_digests: std::collections::HashMap<(String, i64), String> = if compute_digests
+            && files.iter().any(|(name, _)| {
+                existing
+                    .get(name)
+                    .is_none_or(|(_, _, digest)| digest.is_none())
+            }) {
+            self.catalog
+                .get_all_snapshot_files(&table_id)
+                .await?
+                .into_iter()
+                .filter_map(|file| {
+                    let digest = file.digest?;
+                    Some(((file.file_path, file.file_size_bytes), digest))
+                })
+                .collect()
+        } else {
+            std::collections::HashMap::new()
+        };
+
         let mut replacement = Vec::with_capacity(files.len());
         for (file_name, size) in &files {
             // Reuse the per-file footer row count when the scan path already
@@ -23998,6 +24022,9 @@ impl CayenneTableProvider {
                 .map_or(0, |stats| stats.num_rows);
 
             let existing_entry = existing.get(file_name);
+            let known_digest = known_digests
+                .get(&(file_name.clone(), i64::try_from(*size).unwrap_or(i64::MAX)))
+                .cloned();
             let (min_sequence, max_sequence) = match tag {
                 ManifestSequenceTag::Uniform { min, max } => (min, max),
                 // Preserve a compaction-authored merged range; for a brand-new
@@ -24016,9 +24043,13 @@ impl CayenneTableProvider {
             // file (preserved even when the feature is now off, so toggling off
             // never wipes it); otherwise compute one from the file bytes when
             // the feature is on.
-            let digest = if let Some(existing_digest) =
-                existing_entry.and_then(|(_, _, digest)| digest.clone())
-            {
+            let digest = if let Some(existing_digest) = existing_entry
+                .and_then(|(_, _, digest)| digest.clone())
+                .or_else(|| {
+                    known_digests
+                        .get(&(file_name.clone(), i64::try_from(*size).unwrap_or(i64::MAX)))
+                        .cloned()
+                }) {
                 Some(existing_digest)
             } else if compute_digests {
                 self.data_file_digest(snapshot_id, file_name).await
