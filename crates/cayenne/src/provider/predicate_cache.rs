@@ -502,9 +502,9 @@ impl PredicateCache {
             }
         };
         let positions = shared_fill.clone().await;
-        // The first waiter to finish publishes the answer and retires the shared_fill,
+        // The first waiter to finish publishes the answer and retires the fill,
         // in that order and under the fills lock, so no caller can find neither
-        // the entry nor the shared_fill and evaluate the file again. A shared_fill started
+        // the entry nor the fill and evaluate the file again. A fill started
         // after this one finished is left alone.
         {
             let mut in_flight = self.fills.lock();

@@ -27,6 +27,7 @@ limitations under the License.
 
 use crate::common;
 
+use std::fmt::Write;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -465,7 +466,7 @@ async fn every_split_of_a_file_reads_its_own_cached_rows() -> TestResult {
                 state ^= state << 13;
                 state ^= state >> 7;
                 state ^= state << 17;
-                text.push_str(&format!("{state:016x}"));
+                write!(text, "{state:016x}").expect("writing to a String cannot fail");
             }
             match id % 9 {
                 0 => None,
