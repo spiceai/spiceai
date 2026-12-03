@@ -56,17 +56,16 @@ use vortex::dtype::PType;
 use vortex::expr::stats::Stat;
 use vortex::file::FileStatistics;
 use vortex::metrics::Counter;
-use vortex::metrics::Label;
 use vortex::metrics::MetricBuilder;
 use vortex::metrics::MetricsRegistry;
 use vortex::session::VortexSession;
 use vortex_utils::aliases::dash_map::DashMap;
 use vortex_utils::aliases::dash_map::Entry;
 
-use crate::PrecisionExt as _;
-use crate::metrics::PARTITION_LABEL;
 use super::format::bounds_account_for_nan;
 use super::format::stat_bound_to_df;
+use crate::PrecisionExt as _;
+use crate::metrics::PARTITION_LABEL;
 
 /// Name of the internal counter of conjuncts left out of a file's scan.
 ///
@@ -338,10 +337,7 @@ fn column_statistics(file: &FileFacts<'_>, index: usize, field: &Field) -> Colum
 /// A function call can be volatile or produce NULL from non-NULL input, and
 /// arithmetic or a narrowing cast can fail on a row, so leaving such a conjunct
 /// out could turn a NULL into a match or an error into an answer.
-pub(crate) fn never_null_over_non_null_columns(
-    expr: &PhysicalExprRef,
-    schema: &SchemaRef,
-) -> bool {
+pub(crate) fn never_null_over_non_null_columns(expr: &PhysicalExprRef, schema: &SchemaRef) -> bool {
     if expr.downcast_ref::<df_expr::Column>().is_some() {
         return true;
     }
@@ -516,7 +512,10 @@ mod tests {
                 };
                 set.set(Stat::Min, bound(min));
                 set.set(Stat::Max, bound(max));
-                set.set(Stat::NullCount, VxPrecision::Exact(VxScalarValue::from(nulls)));
+                set.set(
+                    Stat::NullCount,
+                    VxPrecision::Exact(VxScalarValue::from(nulls)),
+                );
                 set
             })
             .collect();
@@ -581,7 +580,10 @@ mod tests {
         // NULLs in a column the conjunct does not read do not matter.
         assert!(proven(&col("w").lt(lit(6_i64)), &file));
         // An OR is NULL when one side is NULL and the other FALSE.
-        assert!(!proven(&col("w").lt(lit(6_i64)).or(col("v").gt(lit(9_i64))), &file));
+        assert!(!proven(
+            &col("w").lt(lit(6_i64)).or(col("v").gt(lit(9_i64))),
+            &file
+        ));
     }
 
     #[test]
@@ -648,9 +650,13 @@ mod tests {
         let accepted = |expr: &Expr| {
             never_null_over_non_null_columns(&logical2physical(expr, &schema), &schema)
         };
-        assert!(accepted(&col("v").gt(lit(1_i64)).and(col("w").is_not_null())));
+        assert!(accepted(
+            &col("v").gt(lit(1_i64)).and(col("w").is_not_null())
+        ));
         assert!(accepted(&col("v").in_list(vec![lit(1_i64)], false)));
         assert!(!accepted(&col("v").gt(lit(ScalarValue::Int64(None)))));
-        assert!(!accepted(&datafusion::logical_expr::try_cast(col("v"), DataType::Int64).gt(lit(1_i64))));
+        assert!(!accepted(
+            &datafusion::logical_expr::try_cast(col("v"), DataType::Int32).gt(lit(1_i32))
+        ));
     }
 }

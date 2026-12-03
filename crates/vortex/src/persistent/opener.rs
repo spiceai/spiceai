@@ -1270,11 +1270,7 @@ mod tests {
             scan_concurrency: None,
             runtime_access_plan_provider: None,
             key_column: None,
-            proven_true: ProvenTrue::new(
-                Default::default(),
-                &DefaultMetricsRegistry::default(),
-                0,
-            ),
+            proven_true: ProvenTrue::new(Default::default(), &DefaultMetricsRegistry::default(), 0),
         }
     }
 
@@ -1840,11 +1836,7 @@ mod tests {
             scan_concurrency: None,
             runtime_access_plan_provider: None,
             key_column: None,
-            proven_true: ProvenTrue::new(
-                Default::default(),
-                &DefaultMetricsRegistry::default(),
-                0,
-            ),
+            proven_true: ProvenTrue::new(Default::default(), &DefaultMetricsRegistry::default(), 0),
         };
 
         let filter = col("a").lt(lit(100_i32));
@@ -1924,11 +1916,7 @@ mod tests {
             scan_concurrency: None,
             runtime_access_plan_provider: None,
             key_column: None,
-            proven_true: ProvenTrue::new(
-                Default::default(),
-                &DefaultMetricsRegistry::default(),
-                0,
-            ),
+            proven_true: ProvenTrue::new(Default::default(), &DefaultMetricsRegistry::default(), 0),
         };
 
         let stream = opener.open(file)?.await?;
@@ -2079,11 +2067,7 @@ mod tests {
             scan_concurrency: None,
             runtime_access_plan_provider: None,
             key_column: None,
-            proven_true: ProvenTrue::new(
-                Default::default(),
-                &DefaultMetricsRegistry::default(),
-                0,
-            ),
+            proven_true: ProvenTrue::new(Default::default(), &DefaultMetricsRegistry::default(), 0),
         };
 
         // This should succeed and return the correctly projected and cast data
@@ -2144,11 +2128,7 @@ mod tests {
             scan_concurrency: None,
             runtime_access_plan_provider: None,
             key_column: None,
-            proven_true: ProvenTrue::new(
-                Default::default(),
-                &DefaultMetricsRegistry::default(),
-                0,
-            ),
+            proven_true: ProvenTrue::new(Default::default(), &DefaultMetricsRegistry::default(), 0),
         }
     }
 
@@ -2379,11 +2359,7 @@ mod tests {
             scan_concurrency: None,
             runtime_access_plan_provider: None,
             key_column: None,
-            proven_true: ProvenTrue::new(
-                Default::default(),
-                &DefaultMetricsRegistry::default(),
-                0,
-            ),
+            proven_true: ProvenTrue::new(Default::default(), &DefaultMetricsRegistry::default(), 0),
         };
 
         let file = PartitionedFile::new(file_path.to_string(), data_size);

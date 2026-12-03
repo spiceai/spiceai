@@ -69,7 +69,11 @@ fn schema() -> SchemaRef {
             DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
             true,
         ),
-        Field::new("ts_ns", DataType::Timestamp(TimeUnit::Nanosecond, None), false),
+        Field::new(
+            "ts_ns",
+            DataType::Timestamp(TimeUnit::Nanosecond, None),
+            false,
+        ),
         Field::new("k", DataType::Int32, false),
         Field::new("n", DataType::Int32, false),
         Field::new("s", DataType::Utf8, false),
@@ -88,7 +92,10 @@ fn file_batch(k: i64) -> RecordBatch {
     let rows = 0..ROWS;
     let second = |row: i64| T0 + k * ROWS + row;
     let letter = char::from(b'a' + u8::try_from(k).expect("file index fits u8"));
-    let text: Vec<String> = rows.clone().map(|row| format!("{letter}{row:06}")).collect();
+    let text: Vec<String> = rows
+        .clone()
+        .map(|row| format!("{letter}{row:06}"))
+        .collect();
     let ts: TimestampMicrosecondArray = rows
         .clone()
         .map(|row| (k != NULL_FILE || row % 7 != 0).then(|| second(row) * 1_000_000))
@@ -106,7 +113,8 @@ fn file_batch(k: i64) -> RecordBatch {
             rows.clone().map(|_| i32::try_from(k).expect("fits")),
         )),
         Arc::new(Int32Array::from_iter_values(
-            rows.clone().map(|row| i32::try_from(row % 100).expect("fits")),
+            rows.clone()
+                .map(|row| i32::try_from(row % 100).expect("fits")),
         )),
         Arc::new(StringArray::from(text.clone())),
         Arc::new(StringViewArray::from(text)),
@@ -115,9 +123,9 @@ fn file_batch(k: i64) -> RecordBatch {
                 .map(|row| Some(format!("{letter}{:02}", row % 50)))
                 .collect::<DictionaryArray<Int32Type>>(),
         ),
-        Arc::new(StringArray::from_iter_values(rows.map(|row| {
-            if row % 13 == 0 { "ERROR" } else { "INFO" }
-        }))),
+        Arc::new(StringArray::from_iter_values(
+            rows.map(|row| if row % 13 == 0 { "ERROR" } else { "INFO" }),
+        )),
     ];
     RecordBatch::try_new(schema(), columns).expect("file batch")
 }
@@ -133,7 +141,8 @@ fn without_deleted(batch: &RecordBatch) -> RecordBatch {
         .as_any()
         .downcast_ref::<Int64Array>()
         .expect("id is Int64");
-    let keep: arrow::array::BooleanArray = ids.iter().map(|id| id.map(|id| !is_deleted(id))).collect();
+    let keep: arrow::array::BooleanArray =
+        ids.iter().map(|id| id.map(|id| !is_deleted(id))).collect();
     arrow::compute::filter_record_batch(batch, &keep).expect("filter")
 }
 
@@ -184,10 +193,7 @@ fn cases() -> Vec<Case> {
             "offset_time_zone",
             "ts >= arrow_cast('2024-06-01T02:00:00+02:00', 'Timestamp(Microsecond, Some(\"+02:00\"))')",
         ),
-        case(
-            "nanosecond_naive",
-            &format!("ts_ns >= {}", ts_lit(r)),
-        ),
+        case("nanosecond_naive", &format!("ts_ns >= {}", ts_lit(r))),
         case("now_window", "ts > now() - INTERVAL '36500 days'"),
         case("utf8_range", "s >= 'b'"),
         case("utf8view_range", "sv < 'c'"),
@@ -233,7 +239,12 @@ fn mem(batches: Vec<RecordBatch>) -> Arc<MemTable> {
 }
 
 async fn count_where<T: TableProvider + 'static>(table: &Arc<T>, predicate: &str) -> usize {
-    let batches = query(table, "t", &format!("SELECT count(*) FROM t WHERE {predicate}")).await;
+    let batches = query(
+        table,
+        "t",
+        &format!("SELECT count(*) FROM t WHERE {predicate}"),
+    )
+    .await;
     let count = batches[0]
         .column(0)
         .as_any()
@@ -267,8 +278,7 @@ impl Oracle {
             let mut all_true = 0;
             for (conjunct, covered) in &case.conjuncts {
                 if *covered
-                    && count_where(file, conjunct).await
-                        == usize::try_from(ROWS).expect("fits")
+                    && count_where(file, conjunct).await == usize::try_from(ROWS).expect("fits")
                 {
                     all_true += 1;
                 }
@@ -373,7 +383,14 @@ async fn conjuncts_proven_true_by_file_statistics_keep_answers_exact() {
     let mut proven_total = 0;
     for case in cases() {
         let (low, high) = oracle.expected_proven(&case).await;
-        let expected = rendered(&query(&oracle.table, "t", &format!("SELECT * FROM t WHERE {}", case.predicate)).await);
+        let expected = rendered(
+            &query(
+                &oracle.table,
+                "t",
+                &format!("SELECT * FROM t WHERE {}", case.predicate),
+            )
+            .await,
+        );
         let expected_count = expected.len();
         for (label, ctx) in [("one split", &one_split), ("byte splits", &byte_splits)] {
             for sql in [
@@ -430,11 +447,18 @@ async fn limit_over_a_file_read_unfiltered_keeps_deletes() {
         // Only the file with deletes matches `k = 1`; both conjuncts hold for
         // all its rows, so its scan has no filter left.
         (
-            format!("SELECT id FROM t WHERE k = 1 AND ts >= {} LIMIT 37", ts_lit(0)),
+            format!(
+                "SELECT id FROM t WHERE k = 1 AND ts >= {} LIMIT 37",
+                ts_lit(0)
+            ),
             Some(DELETE_FILE),
             2,
         ),
-        (format!("SELECT id FROM t WHERE ts >= {} LIMIT 37", ts_lit(0)), None, 0),
+        (
+            format!("SELECT id FROM t WHERE ts >= {} LIMIT 37", ts_lit(0)),
+            None,
+            0,
+        ),
     ] {
         let (batches, left_out, _) = run(&ctx, &sql).await;
         let ids: Vec<i64> = batches
