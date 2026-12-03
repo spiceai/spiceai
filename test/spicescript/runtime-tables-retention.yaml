@@ -40,4 +40,4 @@ steps:
   - query: SELECT count(*) AS n FROM runtime.task_history WHERE task = 'sql_query' AND input = 'SELECT 2 AS th_new'
     expect: { rows: [['1']] }
 
-  - assert-log: { lacks: ['(?i)task.history.*(error|fail|invalid)'] }
+  - assert-log: { lacks: ['(?i)task.history.*(error|fail|invalid)', '(?i)metrics.*(error|fail)'] }

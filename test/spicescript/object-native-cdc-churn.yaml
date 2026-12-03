@@ -1,5 +1,5 @@
 name: object-native-cdc-churn
-duration: 293s
+duration: 295s
 tags: [long]
 description: >
   A PostgreSQL CDC dataset whose data is in an S3 state location (#16131) keeps
@@ -7,8 +7,9 @@ description: >
   fixed rate (#16133): sampled every 10 s they stay under a bound, the data
   files and deletion vectors stay within their bounds afterwards, the table
   still matches the source, and Cayenne never falls back to rewriting the whole
-  snapshot. The dataset first goes through the changes, restart and kill of
-  postgres-cdc-parity.yaml, so the churn starts from the files those leave.
+  snapshot. Before the churn, the datasets go through the same steps as in
+  postgres-cdc-parity.yaml, whose `object-native-s3` variant this is, so the
+  churn starts from the files those steps leave.
 
 sources:
   src: { kind: postgres }
@@ -33,6 +34,16 @@ spicepod:
         refresh_mode: changes
         primary_key: o_id
         on_conflict: { o_id: upsert }
+    - from: postgres:public.customers
+      name: customers
+      params: ${sources.src.params}
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: changes
+        primary_key: c_id
+        on_conflict: { c_id: upsert }
 
 defaults:
   expect: { oracle: src }
@@ -40,6 +51,14 @@ defaults:
 steps:
   - source-exec:
       src: |
+        CREATE TABLE customers (
+          c_id      integer PRIMARY KEY,
+          c_name    text NOT NULL,
+          c_segment varchar(16),
+          c_balance numeric(15, 2),
+          c_active  boolean,
+          c_since   date
+        );
         CREATE TABLE orders (
           o_id       bigint PRIMARY KEY,
           o_custkey  integer,
@@ -53,6 +72,10 @@ steps:
           o_updated  timestamptz,
           o_payload  bytea
         );
+        INSERT INTO customers
+          SELECT i, 'Customer#' || i, (ARRAY['AUTO', 'BUILDING', 'FURNITURE', NULL])[1 + i % 4],
+                 (i * 37 % 10000) / 7.0, i % 3 <> 0, DATE '2020-01-01' + i
+          FROM generate_series(1, 500) AS i;
         INSERT INTO orders
           SELECT i, 1 + i % 500, (ARRAY['O', 'F', 'P'])[1 + i % 3], (i * 7919 % 1000000) / 100.0,
                  (i % 50)::smallint, i * 0.125, (i % 97) / 7.0, CASE WHEN i % 10 = 0 THEN NULL ELSE 'note ' || i END,
@@ -62,58 +85,106 @@ steps:
           FROM generate_series(1, 20000) AS i;
 
   - start: {}
+
+  # Bootstrap: the initial snapshot matches the source.
   - query: SELECT * FROM orders
     eventually: 90s
+  - query: SELECT * FROM customers
+    eventually: 30s
 
-  # The history postgres-cdc-parity.yaml gives orders before its churn:
-  # single-row changes, a key change, a delete and re-insert in one
-  # transaction, one large transaction, 90 s of one commit a second, changes
-  # while stopped, and changes in flight at a kill.
+  # Single-row changes on every path.
   - source-exec:
       src:
+        - INSERT INTO customers VALUES (501, 'Customer#501', 'AUTO', 12.50, true, DATE '2024-02-29')
+        - UPDATE customers SET c_balance = -c_balance, c_segment = NULL WHERE c_id % 50 = 0
         - UPDATE orders SET o_note = NULL, o_total = o_total + 0.01 WHERE o_id % 101 = 0
         - DELETE FROM orders WHERE o_id % 97 = 0
+        # A primary-key change is a delete of the old key and an insert of the new one.
         - UPDATE orders SET o_id = o_id + 1000000 WHERE o_id BETWEEN 100 AND 120
+        # Delete and re-insert the same keys inside one transaction.
         - |
           BEGIN;
           DELETE FROM orders WHERE o_id BETWEEN 200 AND 260;
           INSERT INTO orders (o_id, o_custkey, o_status, o_note) SELECT i, 1, 'X', 'reinserted' FROM generate_series(200, 260) AS i;
           COMMIT;
-        - UPDATE orders SET o_qty = (o_qty + 1) % 50, o_updated = o_updated + INTERVAL '1 day' WHERE o_id % 3 = 0
+  - query: SELECT * FROM orders
+    eventually: 60s
+  - query: SELECT * FROM customers
+    eventually: 30s
+
+  # One large transaction touching most rows.
+  - source-exec:
+      src: UPDATE orders SET o_qty = (o_qty + 1) % 50, o_updated = o_updated + INTERVAL '1 day' WHERE o_id % 3 = 0
   - query: SELECT * FROM orders
     eventually: 90s
+
+  # Sustained changes: one committed transaction a second for 90 s, so the
+  # metastore commits often enough to seal and checkpoint its log before the
+  # restart and the kill below.
   - source-exec:
       src: |
         DO $$
         BEGIN
           FOR i IN 1..90 LOOP
             UPDATE orders SET o_qty = (o_qty + 1) % 50 WHERE o_id % 90 = i % 90;
+            UPDATE customers SET c_balance = c_balance + 1 WHERE c_id % 90 = i % 90;
             COMMIT;
             PERFORM pg_sleep(1);
           END LOOP;
         END $$;
   - query: SELECT * FROM orders
     eventually: 90s
+  - query: SELECT * FROM customers
+    eventually: 30s
+
+  # Changes made while spiced is stopped arrive after it starts again.
   - stop: {}
   - source-exec:
       src:
+        - DELETE FROM customers WHERE c_id BETWEEN 10 AND 30
         - INSERT INTO orders (o_id, o_custkey, o_status) SELECT i, 7, 'N' FROM generate_series(2000000, 2000500) AS i
         - UPDATE orders SET o_status = 'S' WHERE o_custkey = 7
   - start: {}
   - query: SELECT * FROM orders
     eventually: 90s
+  - query: SELECT * FROM customers
+    eventually: 30s
+
+  # The same after a kill, with changes in flight when it dies.
   - source-exec:
       src: UPDATE orders SET o_weight = o_weight * 2 WHERE o_id % 5 = 0
   - kill-spiced: {}
   - source-exec:
-      src: DELETE FROM orders WHERE o_id % 11 = 0
+      src:
+        - DELETE FROM orders WHERE o_id % 11 = 0
+        - UPDATE customers SET c_active = NOT c_active
   - start: {}
   - query: SELECT * FROM orders
     eventually: 90s
+  - query: SELECT * FROM customers
+    eventually: 30s
+  - query: SELECT o_status, count(*), sum(o_total), min(o_placed), max(o_updated) FROM orders GROUP BY o_status ORDER BY o_status NULLS LAST
+    eventually: 30s
+  # Both tables replicated to the same point.
+  - query: SELECT c.c_segment, count(*), sum(o.o_total) FROM orders o JOIN customers c ON o.o_custkey = c.c_id GROUP BY c.c_segment
+    eventually: 30s
 
-  # The churn. The samples also trend upward, which the ledger records: a
-  # retired file is deleted only after the one-hour data file retention, so
-  # every file the churn retires is still stored when the samples are taken.
+  # Data in an S3 state location: deletion vectors are objects in the bucket,
+  # none is on local disk, and nothing is at a local `s3:` path.
+  - assert-objects: { source: lake, prefix: state/cayenne/v1/datasets/orders-, contains: .arrow, min: 1 }
+  - assert-files: { lacks: ['(^|/)s3:', '\.arrow$'] }
+
+  # The churn starts from data files and deletion vectors in the location, so
+  # the bounds below are checked against objects that exist.
+  - assert-objects: { source: lake, prefix: state/cayenne/v1/datasets/orders-, contains: /data/, min: 1 }
+
+  # 180 s of CDC updates and deletes at a fixed rate: the dataset's objects in
+  # the state location, sampled every 10 s, stay under a bound, the data files
+  # and deletion vectors stay within their bounds afterwards, and the table
+  # still matches the source (#16133). The samples also trend upward, which
+  # the ledger records: a retired file is deleted only after the one-hour data
+  # file retention, so every file the churn retires is still stored when the
+  # samples are taken.
   - background:
       id: churn
       source-exec: { src: "UPDATE orders SET o_qty = (o_qty + 1) % 50 WHERE o_id % 97 = ${round} % 97; DELETE FROM orders WHERE o_id % 991 = ${round} % 991" }

@@ -103,9 +103,9 @@ spicepod:
 defaults:
   expect: { oracle: src }
   # Every query is checked against its instance's own source. The instances do
-  # not end with the same rows: the timed churn and the writes under readers
-  # below run on some variants only, for a number of rounds that depends on
-  # timing, so their final answers are not compared with one another.
+  # not end with the same rows: the writes under readers below run on some
+  # variants only, for a number of rounds that depends on timing, so their
+  # final answers are not compared with one another.
   compare-variants: false
 
 steps:
