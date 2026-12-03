@@ -784,6 +784,16 @@ impl FullTextDatabaseIndex {
     /// Deletes every document whose primary key matches a row of `keys` — the tantivy
     /// counterpart of `update_index`'s delete-then-insert, minus the insert.
     async fn delete_terms_for(&self, keys: &RecordBatch) -> Result<(), super::Error> {
+        // Without its key, a deleted row's document would silently stay searchable.
+        let missing: Vec<String> = self
+            .primary_key
+            .iter()
+            .filter(|column| keys.column_by_name(column).is_none())
+            .cloned()
+            .collect();
+        if !missing.is_empty() {
+            return Err(super::Error::DeleteKeyMissing { columns: missing });
+        }
         let rb = if needs_unique_field(&self.primary_key, &self.search_fields) {
             vec![with_json_subset_column(
                 keys,
@@ -1693,6 +1703,32 @@ mod tests {
             vec![3],
             "id 3 stays"
         );
+    }
+
+    /// Keys without the index's `row_id` column cannot address a document, so the delete is
+    /// refused rather than leaving the deleted row searchable.
+    #[tokio::test]
+    async fn delete_by_keys_without_the_row_id_is_refused() {
+        let index = new_test_index();
+        index
+            .compute_index(vec![
+                record_batch!(
+                    ("id", Int32, [1, 2]),
+                    ("content", Utf8, ["apple", "cherry"])
+                )
+                .expect("Failed to create test batch"),
+            ])
+            .await
+            .expect("failed to compute_index");
+
+        let err = index
+            .delete_by_keys(record_batch!(("source_key", Int32, [2])).expect("key batch"))
+            .await
+            .expect_err("keys without the row_id must be refused");
+        let message = err.to_string();
+        assert!(message.contains("`id`"), "{message}");
+        assert!(message.contains("primary key"), "{message}");
+        assert_eq!(search_ids(&index, "cherry").await, vec![2]);
     }
 
     // Regression test for #12228.
