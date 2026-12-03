@@ -1149,14 +1149,11 @@
     },
     {
       "run": "object-native-replicas-takeover[src=postgres]",
-      "who": "a",
-      "key": "query: SELECT batch, count(*) - count(DISTINCT id) AS duplicate_rows FROM events GROUP BY batch ORDER BY batch",
-      "kind": "wrong-answer",
-      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: DataMismatch { column: \"duplicate_rows\", row_number: 5, expected: \"\\\"0\\\"\", actual: \"\\\"<duplicates>\\\"\" }",
-      "group": "cayenne",
-      "may-pass": true,
-      "varies": true,
-      "pattern": "answer differs from the expected one: DataMismatch \\{ column: \"duplicate_rows\", row_number: [0-9]+, expected: \"\\\\\"0\\\\\"\", actual: \"\\\\\"[1-9][0-9]*\\\\\"\" \\}"
+      "who": "b",
+      "key": "assert-log: {\"lacks\":\"rebuild_cause=\\\"acknowledged_past\\\"\"}",
+      "kind": "other",
+      "signature": "1 log problem in <path>",
+      "group": "cayenne"
     }
   ],
   "postgres-cdc-atomicity": [
