@@ -73,6 +73,10 @@ download the same file with no bound.
   check it against a download. `check_ci_cache_pins.py` fails a host `setup-rust` maps
   that has no pin.
 
+- **`wal-e2e-stores`**: the servers `test/object_store_occ/ci_store.sh` runs on the
+  self-hosted Macs for the WAL E2E workflow: the RustFS release binary, and the Go
+  toolchain that builds MinIO, which publishes no binary. The MinIO build itself is kept
+  on each Mac, named by its commit and Go version.
 ### Tools fetched through `fetch_pinned.sh`
 
 The tools and files below are downloaded by name with
