@@ -77,6 +77,8 @@ use crate::persistent::cache::cache_footer;
 use crate::persistent::cache::can_cache_footer_after_open;
 use crate::persistent::deferred_projection::DeferredProjectionReader;
 use crate::persistent::key_blocks;
+use crate::persistent::proven_true::FileFacts;
+use crate::persistent::proven_true::ProvenTrue;
 use crate::persistent::reader::VortexReaderFactory;
 use crate::persistent::segment_cache::SharedSegmentCache;
 use crate::persistent::stream::PrunableStream;
@@ -132,6 +134,9 @@ pub(crate) struct VortexOpener {
     /// Column whose equality predicates a whole-file scan answers from the file's
     /// key blocks (see [`key_blocks`]).
     pub key_column: Option<Arc<str>>,
+    /// The filter conjuncts each file's footer statistics prove TRUE for every
+    /// row of the file, which that file's scan leaves out.
+    pub proven_true: ProvenTrue,
 }
 
 /// Most candidate ranges a point read serves; more fall back to a scan.
@@ -180,6 +185,7 @@ impl FileOpener for VortexOpener {
             self.runtime_access_plan_provider.as_ref().map(Arc::clone);
         let runtime_predicate = self.filter.as_ref().map(Arc::clone);
         let key_column = self.key_column.as_ref().map(Arc::clone);
+        let proven_true = self.proven_true.clone();
 
         // Replace column access for partition columns with literals
         let literal_value_cols: std::collections::HashMap<String, ScalarValue> = self
@@ -514,6 +520,7 @@ impl FileOpener for VortexOpener {
 
                     let PushdownConjuncts {
                         pushed,
+                        pushed_from_dynamic,
                         unpushed,
                         skipped_dynamic,
                     } = match split_vortex_pushdown_conjuncts(
@@ -533,6 +540,25 @@ impl FileOpener for VortexOpener {
                     if !skipped_dynamic.is_empty() {
                         tracing::debug!(filters = ?skipped_dynamic, "Skipping dynamic filter fragments that Vortex can't push down");
                     }
+
+                    // A conjunct the file's own statistics prove TRUE for every row
+                    // removes nothing from this file, so its scan leaves it out and
+                    // reads none of the columns only it references. When every
+                    // conjunct is left out, the file is read unfiltered.
+                    let pushed = match vxf.file_stats() {
+                        Some(stats) => proven_true.retain_unproven(
+                            &file.object_meta.location,
+                            pushed,
+                            &pushed_from_dynamic,
+                            &FileFacts {
+                                schema: &this_file_schema,
+                                stats,
+                                row_count: vxf.row_count(),
+                                session: &session,
+                            },
+                        ),
+                        None => pushed,
+                    };
 
                     match make_vortex_predicate(expr_convertor.as_ref(), &pushed) {
                         Ok(predicate) => predicate.map(Ok),
@@ -856,6 +882,8 @@ async fn read_range(
 
 struct PushdownConjuncts {
     pushed: Vec<PhysicalExprRef>,
+    /// Whether each entry of `pushed` came from a dynamic filter.
+    pushed_from_dynamic: Vec<bool>,
     unpushed: Vec<PhysicalExprRef>,
     skipped_dynamic: Vec<PhysicalExprRef>,
 }
@@ -867,6 +895,7 @@ fn split_vortex_pushdown_conjuncts(
 ) -> DFResult<PushdownConjuncts> {
     let mut conjuncts = PushdownConjuncts {
         pushed: Vec::new(),
+        pushed_from_dynamic: Vec::new(),
         unpushed: Vec::new(),
         skipped_dynamic: Vec::new(),
     };
@@ -909,6 +938,9 @@ fn collect_vortex_pushdown_conjunct(
     }
 
     if expr_convertor.can_be_pushed_down(&expr, schema) {
+        conjuncts
+            .pushed_from_dynamic
+            .push(from_dynamic_filter || contains_dynamic_filter(&expr));
         conjuncts.pushed.push(expr);
     } else if from_dynamic_filter || contains_dynamic_filter(&expr) {
         conjuncts.skipped_dynamic.push(expr);
@@ -1238,6 +1270,7 @@ mod tests {
             scan_concurrency: None,
             runtime_access_plan_provider: None,
             key_column: None,
+            proven_true: ProvenTrue::new(Default::default(), &DefaultMetricsRegistry::default(), 0),
         }
     }
 
@@ -1462,15 +1495,34 @@ mod tests {
         predicate: &datafusion::logical_expr::Expr,
         key_column: Option<&str>,
     ) -> anyhow::Result<Vec<(Option<i64>, String)>> {
+        Ok(
+            read_keyed_counting(object_store, schema, file, predicate, key_column)
+                .await?
+                .0,
+        )
+    }
+
+    /// As [`read_keyed`], also returning how many conjuncts the file's
+    /// statistics proved TRUE for every row, which its scan left out.
+    async fn read_keyed_counting(
+        object_store: &Arc<dyn ObjectStore>,
+        schema: &SchemaRef,
+        file: &PartitionedFile,
+        predicate: &datafusion::logical_expr::Expr,
+        key_column: Option<&str>,
+    ) -> anyhow::Result<(Vec<(Option<i64>, String)>, u64)> {
         use datafusion::arrow::array::Array;
         use datafusion::arrow::array::AsArray;
         use datafusion::arrow::datatypes::Int64Type;
+        use vortex::metrics::MetricValue;
 
         let table_schema = TableSchema::from(Arc::clone(schema));
         let filter = logical2physical(predicate, table_schema.table_schema());
         let mut opener = make_opener(Arc::clone(object_store), table_schema, Some(filter));
         opener.projection = ProjectionExprs::from_indices(&[0, 1], schema);
         opener.key_column = key_column.map(Arc::from);
+        let registry = DefaultMetricsRegistry::default();
+        opener.proven_true = ProvenTrue::new(Default::default(), &registry, 0);
         let batches = opener
             .open(file.clone())?
             .await?
@@ -1500,7 +1552,16 @@ mod tests {
             }
         }
         rows.sort();
-        Ok(rows)
+        let proven = registry
+            .snapshot()
+            .iter()
+            .filter(|metric| metric.name() == crate::CONJUNCTS_PROVEN_TRUE_METRIC)
+            .map(|metric| match metric.value() {
+                MetricValue::Counter(counter) => counter.value(),
+                _ => 0,
+            })
+            .sum();
+        Ok((rows, proven))
     }
 
     /// Reads `file` with `predicate`, projecting only `p`, and returns its values.
@@ -1623,6 +1684,84 @@ mod tests {
         assert_eq!(looked_up.len(), 3, "{looked_up:?}");
         assert_eq!((take_point_reads(), take_scans_built()), (0, 1));
 
+        Ok(())
+    }
+
+    /// A conjunct the file's statistics prove TRUE for every row is left out
+    /// beside a key lookup: the point read still runs on what remains, and a
+    /// file read with no filter left keeps the scan. The rows match a scan of
+    /// the same file without the key column, and the counts show the
+    /// conjuncts left out and the path taken.
+    #[tokio::test]
+    async fn key_lookups_with_conjuncts_proven_true() -> anyhow::Result<()> {
+        const BLOCK: i64 = 8_192;
+
+        let object_store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+        let path = "key_lookups_with_conjuncts_proven_true.vortex";
+        let keys = (0..3 * BLOCK).map(Some).collect();
+        let (schema, size) = write_keyed(Arc::clone(&object_store), path, keys).await?;
+        let file = PartitionedFile::new(path.to_string(), size);
+
+        // (predicate, rows, conjuncts left out, point reads, scans)
+        let cases = [
+            // Every `p` is `row-N`, so `p >= 'row-'` holds for every row.
+            (
+                col("a").eq(lit(5_i64)).and(col("p").gt_eq(lit("row-"))),
+                vec![(Some(5), "row-5".to_string())],
+                1,
+                1,
+                0,
+            ),
+            (
+                col("a").gt_eq(lit(0_i64)).and(col("a").eq(lit(BLOCK + 3))),
+                vec![(Some(BLOCK + 3), format!("row-{}", BLOCK + 3))],
+                1,
+                1,
+                0,
+            ),
+            // `p > 'row-1'` fails on `row-0` and `row-1`, so nothing is left out.
+            (
+                col("a").eq(lit(1_i64)).and(col("p").gt(lit("row-1"))),
+                vec![],
+                0,
+                1,
+                0,
+            ),
+        ];
+        for (predicate, expected, proven, point_reads, scans) in cases {
+            let scanned = read_keyed(&object_store, &schema, &file, &predicate, None).await?;
+            take_scans_built();
+            take_point_reads();
+            let (looked_up, left_out) =
+                read_keyed_counting(&object_store, &schema, &file, &predicate, Some("a")).await?;
+            assert_eq!(
+                looked_up, scanned,
+                "{predicate}: point read and scan disagree"
+            );
+            assert_eq!(looked_up, expected, "{predicate}");
+            assert_eq!(left_out, proven, "{predicate}: conjuncts left out");
+            assert_eq!(
+                (take_point_reads(), take_scans_built()),
+                (point_reads, scans),
+                "{predicate}: path taken"
+            );
+        }
+
+        // A file holding one key: `a = 7` is proven, nothing is left to filter,
+        // and the file is scanned whole rather than point-read.
+        let path = "key_lookup_proven_for_the_whole_file.vortex";
+        let (schema, size) =
+            write_keyed(Arc::clone(&object_store), path, vec![Some(7); 2 * 8_192]).await?;
+        let file = PartitionedFile::new(path.to_string(), size);
+        let predicate = col("a").eq(lit(7_i64));
+        take_scans_built();
+        take_point_reads();
+        let (rows, left_out) =
+            read_keyed_counting(&object_store, &schema, &file, &predicate, Some("a")).await?;
+        assert_eq!(rows.len(), 2 * 8_192);
+        assert!(rows.iter().all(|(key, _)| *key == Some(7)), "{rows:?}");
+        assert_eq!(left_out, 1);
+        assert_eq!((take_point_reads(), take_scans_built()), (0, 1));
         Ok(())
     }
 
@@ -1803,6 +1942,7 @@ mod tests {
             scan_concurrency: None,
             runtime_access_plan_provider: None,
             key_column: None,
+            proven_true: ProvenTrue::new(Default::default(), &DefaultMetricsRegistry::default(), 0),
         };
 
         let filter = col("a").lt(lit(100_i32));
@@ -1882,6 +2022,7 @@ mod tests {
             scan_concurrency: None,
             runtime_access_plan_provider: None,
             key_column: None,
+            proven_true: ProvenTrue::new(Default::default(), &DefaultMetricsRegistry::default(), 0),
         };
 
         let stream = opener.open(file)?.await?;
@@ -2032,6 +2173,7 @@ mod tests {
             scan_concurrency: None,
             runtime_access_plan_provider: None,
             key_column: None,
+            proven_true: ProvenTrue::new(Default::default(), &DefaultMetricsRegistry::default(), 0),
         };
 
         // This should succeed and return the correctly projected and cast data
@@ -2092,6 +2234,7 @@ mod tests {
             scan_concurrency: None,
             runtime_access_plan_provider: None,
             key_column: None,
+            proven_true: ProvenTrue::new(Default::default(), &DefaultMetricsRegistry::default(), 0),
         }
     }
 
@@ -2322,6 +2465,7 @@ mod tests {
             scan_concurrency: None,
             runtime_access_plan_provider: None,
             key_column: None,
+            proven_true: ProvenTrue::new(Default::default(), &DefaultMetricsRegistry::default(), 0),
         };
 
         let file = PartitionedFile::new(file_path.to_string(), data_size);
