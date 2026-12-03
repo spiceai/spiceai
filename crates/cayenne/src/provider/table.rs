@@ -7914,6 +7914,20 @@ impl CayenneTableProvider {
         self.append_admission.try_read().is_err()
     }
 
+    /// Whether writes' statistics are queued for a maintenance pass, so a test
+    /// can tell when a pass has taken them to persist. `#[doc(hidden)]`: not a
+    /// stable API.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn statistics_queued(&self) -> bool {
+        !self
+            .post_write_maintenance
+            .state
+            .lock()
+            .statistics
+            .is_empty()
+    }
+
     /// Wait for in-flight pipelined Stage-B publishes (staged WALs, staged
     /// inline tombstones, and inline writes waiting for their record's commit)
     /// to drain, up to `timeout`. Returns `false` on timeout — the caller turns
@@ -37977,12 +37991,65 @@ impl CayenneTableProvider {
         (counted, persisted)
     }
 
+    /// Take the statistics persistence lock, for an overwrite that commits its
+    /// statistics with its flip.
+    pub(crate) async fn lock_table_statistics_persistence(
+        &self,
+    ) -> tokio::sync::MutexGuard<'_, ()> {
+        self.table_statistics_persistence_lock.lock().await
+    }
+
+    /// The statistics record an overwrite commits with its flip: the
+    /// overwrite's accumulator replaces the aggregate (the prior data is gone,
+    /// so the old min/max/NDV must not survive — see [`RowCountUpdate`]) and
+    /// the live count is set to `live_rows`, or to every row written when
+    /// `None`. `None` when the overwrite wrote no rows, or the record could not
+    /// be built (the update is then abandoned): the commit leaves no record.
+    /// Hold `table_statistics_persistence_lock` until
+    /// [`Self::drop_replaced_table_stats_locked`] has run, or the commit fails.
+    pub(crate) async fn overwrite_table_stats_locked(
+        &self,
+        accumulator: &ColumnStatsAccumulator,
+        live_rows: Option<u64>,
+    ) -> Option<TableStatistics> {
+        let new_rows = live_rows.map_or_else(
+            || accumulator.row_count(),
+            |rows| i64::try_from(rows).unwrap_or(i64::MAX),
+        );
+        self.prepare_table_stats_locked(accumulator, RowCountUpdate::Set(new_rows), true)
+            .await
+    }
+
+    /// Drop the statistics of the rows an overwrite's commit has just replaced:
+    /// start a new statistics epoch, so a maintenance pass discards the deltas
+    /// queued or taken for them instead of recording them over the overwrite's
+    /// record, and clear the cached aggregate, which describes them. The flip
+    /// in [`Self::publish_overwrite_snapshot`] does the same again; until it
+    /// runs, scans read the replaced rows with no statistics. Call it holding
+    /// `table_statistics_persistence_lock`, taken before the commit.
+    pub(crate) fn drop_replaced_table_stats_locked(&self) {
+        self.post_write_maintenance
+            .start_statistics_epoch_after_overwrite();
+        self.clear_cached_table_statistics_unlocked();
+    }
+
+    /// Serve the statistics record an overwrite committed with its flip, once
+    /// the flip has made its rows visible. `None` leaves the cache empty, as
+    /// the record is.
+    pub(crate) async fn publish_overwrite_table_stats(&self, committed: Option<TableStatistics>) {
+        if let Some(stats) = committed {
+            let _stats_persistence_guard = self.table_statistics_persistence_lock.lock().await;
+            self.table_stats_recorded(stats);
+        }
+    }
+
     /// Replace the aggregate entirely with the overwrite's accumulator and reset
     /// the live count to the rewritten row count (the prior data is gone, so the
     /// old min/max/NDV must not survive — see [`RowCountUpdate`]). An overwrite
     /// with no rows clears the record instead. The flip in
     /// [`Self::publish_overwrite_snapshot`] has already dropped the statistics
-    /// queued for the replaced rows and the cached aggregate.
+    /// queued for the replaced rows and the cached aggregate. For an overwrite
+    /// committed in a caller's transaction, which records no statistics.
     pub(crate) async fn reset_table_stats_after_overwrite(
         &self,
         accumulator: &ColumnStatsAccumulator,
@@ -38043,12 +38110,18 @@ impl CayenneTableProvider {
     /// its delta may still be queued or held by a maintenance pass; once the count
     /// is written those deltas are dropped, or they would count the rows again.
     /// Survivors are stamped with `input_epoch` or later and keep theirs.
+    ///
+    /// Nothing is recorded when a count written since the capture covers the
+    /// input: an overwrite that committed after the rewrite replaced its rows.
     pub(crate) async fn persist_table_stats_after_snapshot_rewrite(
         &self,
         accumulator: &ColumnStatsAccumulator,
         input_epoch: u64,
     ) {
         let _stats_persistence_guard = self.table_statistics_persistence_lock.lock().await;
+        if input_epoch < self.post_write_maintenance.counted_below_epoch() {
+            return;
+        }
         let new_rows = accumulator.row_count();
         let measured_every_live_row =
             self.protected_snapshots.load().is_empty() && self.cached_inlined_row_count() == 0;
@@ -55926,22 +55999,43 @@ mod tests {
     /// the two publishes first, the flip then puts the compacted old rows back in
     /// the live table, and the table serves them while the catalog points at the
     /// overwrite.
+    ///
+    /// The compaction's statistics, measured from the replaced rows, must not
+    /// be recorded over the overwrite's either: a restart would serve their
+    /// count as exact.
     #[tokio::test]
     async fn full_compaction_flip_does_not_land_over_an_overwrite_committed_after_it() {
+        full_compaction_flip_vs_a_later_overwrite(false).await;
+    }
+
+    /// [`full_compaction_flip_does_not_land_over_an_overwrite_committed_after_it`]
+    /// on the object-native catalog.
+    #[tokio::test]
+    async fn full_compaction_flip_does_not_land_over_an_overwrite_committed_after_it_object_native()
+    {
+        full_compaction_flip_vs_a_later_overwrite(true).await;
+    }
+
+    async fn full_compaction_flip_vs_a_later_overwrite(object_native: bool) {
         use arrow::datatypes::{DataType, Field, Schema};
 
         const NAME: &str = "full_compaction_flip_vs_overwrite";
         let ctx = SessionContext::new();
-        let (provider, catalog, _tmp) = create_cdc_upsert_table_with_vortex_config(
-            NAME,
-            ctx.runtime_env(),
-            VortexConfig {
-                inline_max_rows: 0,
-                compaction_background_interval_ms: 3_600_000,
-                ..VortexConfig::default()
-            },
-        )
-        .await;
+        let vortex_config = VortexConfig {
+            inline_max_rows: 0,
+            compaction_background_interval_ms: 3_600_000,
+            ..VortexConfig::default()
+        };
+        let (provider, catalog, object_store, _tmp) = if object_native {
+            let (provider, catalog, object_store) =
+                create_object_native_upsert_table(NAME, &ctx, vortex_config).await;
+            (provider, catalog, Some(object_store), None)
+        } else {
+            let (provider, catalog, tmp) =
+                create_cdc_upsert_table_with_vortex_config(NAME, ctx.runtime_env(), vortex_config)
+                    .await;
+            (provider, catalog, None, Some(tmp))
+        };
         let schema = Arc::new(Schema::new(vec![
             Field::new("id", DataType::Int64, false),
             Field::new("value", DataType::Int64, false),
@@ -56037,7 +56131,22 @@ mod tests {
             vec![(100, 1000)],
             "the live table must serve the replacement, not a compaction of the rows it replaced"
         );
-        let reopened = CayenneTableProviderBuilder::new(catalog, ctx.runtime_env())
+        let table_id = provider.table_metadata.table_id.clone();
+        let persisted = catalog
+            .get_table_statistics(&table_id)
+            .await
+            .expect("read table statistics")
+            .map(|stats| (stats.num_rows, stats.num_rows_exact));
+        assert_eq!(
+            persisted,
+            Some((1, true)),
+            "the statistics record must describe the replacement's one row"
+        );
+        let mut builder = CayenneTableProviderBuilder::new(catalog, ctx.runtime_env());
+        if let Some(object_store) = object_store {
+            builder = builder.with_object_store(object_store);
+        }
+        let reopened = builder
             .open(NAME)
             .await
             .expect("reopen the table from its catalog");
@@ -56046,6 +56155,76 @@ mod tests {
             vec![(100, 1000)],
             "after a restart the table must hold the replacement's rows"
         );
+        assert_eq!(
+            reopened
+                .optimizer_table_statistics()
+                .map(|stats| stats.num_rows),
+            Some(DFPrecision::Exact(1)),
+            "after a restart the optimizer must be given the replacement's row count"
+        );
+    }
+
+    /// An upsert table keyed by `id` whose data and metastore are in the
+    /// object-native location of an in-memory store, with the store's config
+    /// for reopening it.
+    async fn create_object_native_upsert_table(
+        name: &str,
+        ctx: &SessionContext,
+        vortex_config: VortexConfig,
+    ) -> (
+        CayenneTableProvider,
+        Arc<dyn MetadataCatalog>,
+        crate::metadata::ObjectStoreConfig,
+    ) {
+        use crate::metastore::object_native::{ObjectNativeCatalog, new_dataset_folder};
+        use arrow::datatypes::{DataType, Field, Schema};
+
+        let bucket: Arc<dyn object_store::ObjectStore> =
+            Arc::new(object_store::memory::InMemory::new());
+        let catalog = ObjectNativeCatalog::open_or_create_at(
+            Arc::clone(&bucket),
+            object_store::path::Path::from("state/cayenne/v1/catalog"),
+            "s3://bucket/state/cayenne/v1",
+        )
+        .await
+        .expect("open the object-native catalog");
+        catalog.init().await.expect("init the catalog");
+        let data_url = format!(
+            "s3://bucket/{}/{}/data",
+            catalog.datasets_prefix(),
+            new_dataset_folder(name)
+        );
+        ctx.runtime_env().register_object_store(
+            &url::Url::parse("s3://bucket").expect("bucket url"),
+            Arc::clone(&bucket),
+        );
+        let object_store = crate::metadata::ObjectStoreConfig {
+            url: url::Url::parse(&data_url).expect("data url"),
+            store: bucket,
+        };
+        let catalog = Arc::new(catalog) as Arc<dyn MetadataCatalog>;
+        let provider = CayenneTableProviderBuilder::new(Arc::clone(&catalog), ctx.runtime_env())
+            .with_object_store(object_store.clone())
+            .create(CreateTableOptions {
+                table_name: name.to_string(),
+                schema: Arc::new(Schema::new(vec![
+                    Field::new("id", DataType::Int64, false),
+                    Field::new("value", DataType::Int64, false),
+                ])),
+                primary_key: vec!["id".to_string()],
+                on_conflict: Some(OnConflict::Upsert(
+                    datafusion_table_providers::util::column_reference::ColumnReference::new(vec![
+                        "id".to_string(),
+                    ]),
+                )),
+                base_path: data_url,
+                partition_column: None,
+                vortex_config,
+            })
+            .await
+            .expect("create the object-native table");
+        assert!(provider.data_in_object_native_location());
+        (provider, catalog, object_store)
     }
 
     /// A table replacement can commit its catalog pointer while a full compaction
@@ -77304,11 +77483,13 @@ mod tests {
         );
     }
 
-    /// A maintenance pass that persists a write's statistics after an overwrite
-    /// commits but before its in-memory flip must not leave the replaced rows'
-    /// count in the metastore, where a reopen serves it as exact.
+    /// A maintenance pass that took a write's statistics before an overwrite
+    /// commits and runs after the commit, before the in-memory flip, records
+    /// nothing over the overwrite's statistics, which the commit recorded:
+    /// the replaced rows' count never reaches the metastore, where a reopen
+    /// would serve it as exact.
     #[tokio::test]
-    async fn overwrite_replaces_statistics_persisted_between_its_commit_and_flip() {
+    async fn overwrite_keeps_its_statistics_from_a_pass_between_its_commit_and_flip() {
         for (overwrite_rows, expected) in [(0_i64, None), (2, Some((2, true)))] {
             let table_name = format!("overwrite_commit_flip_window_{overwrite_rows}");
             let ctx = SessionContext::new();
@@ -77341,22 +77522,22 @@ mod tests {
                 .await
                 .expect("commit the overwrite");
             release.send(()).expect("release maintenance");
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-            loop {
-                let persisted = catalog
-                    .get_table_statistics(&table_id)
-                    .await
-                    .expect("read table statistics");
-                if persisted.is_some() {
-                    break;
-                }
-                assert!(
-                    tokio::time::Instant::now() < deadline,
-                    "maintenance never persisted the insert's statistics, so the window \
-                     this test exists to cover never opened"
-                );
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
+            tokio::time::timeout(
+                Duration::from_secs(30),
+                provider.drain_in_flight_maintenance(),
+            )
+            .await
+            .expect("the maintenance pass ends before the flip")
+            .expect("drain post-write maintenance");
+            let persisted = catalog
+                .get_table_statistics(&table_id)
+                .await
+                .expect("read table statistics")
+                .map(|stats| (stats.num_rows, stats.num_rows_exact));
+            assert_eq!(
+                persisted, expected,
+                "between the commit and the flip of an overwrite with {overwrite_rows} rows"
+            );
             prepared.finish().await.expect("publish the overwrite");
             provider
                 .drain_in_flight_maintenance()

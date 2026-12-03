@@ -122,16 +122,16 @@ jobs:
         env:
           ELASTICSEARCH_URL: http://localhost:9200
         run: |
-          RUSTC_WRAPPER="" cargo test -p elasticsearch --test integration_test -- --nocapture
+          RUSTC_WRAPPER="" cargo test --locked -p elasticsearch --test integration_test -- --nocapture
 
       - name: Run elasticsearch data_components tests
         env:
           ELASTICSEARCH_URL: http://localhost:9200
         run: |
-          RUSTC_WRAPPER="" cargo test -p data_components --features elasticsearch --test integration -- elasticsearch_test:: --nocapture
+          RUSTC_WRAPPER="" cargo test --locked -p data_components --features elasticsearch --test integration -- elasticsearch_test:: --nocapture
 
       - name: Run elasticsearch search index tests
         env:
           ELASTICSEARCH_URL: http://localhost:9200
         run: |
-          RUSTC_WRAPPER="" cargo test -p search --features elasticsearch --test integration -- elasticsearch_full_refresh:: --nocapture
+          RUSTC_WRAPPER="" cargo test --locked -p search --features elasticsearch --test integration -- elasticsearch_full_refresh:: --nocapture
