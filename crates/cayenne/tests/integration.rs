@@ -124,6 +124,7 @@ mod object_native_mem_tier_publication_test;
 mod object_native_partition_logs_replay;
 mod object_native_partition_logs_test;
 mod object_native_partition_reads_test;
+mod object_native_partition_reregistration_test;
 mod object_native_partition_routes_test;
 mod object_native_partition_writers_test;
 mod object_native_replica_test;
