@@ -466,6 +466,47 @@ async fn new_and_compacted_files_are_filled_as_written_and_retired_files_dropped
     Ok(())
 }
 
+/// A differential check of the two ways an entry is filled: the positions a
+/// write records for its files must be exactly those a scan computes over the
+/// same files, for a `LIKE` and for a `NOT LIKE` over NULL bodies.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn write_filled_positions_equal_scan_filled_positions() -> TestResult {
+    let mut fixture = Fixture::new("pc_write_vs_scan").await?;
+    fixture.insert(rows(0..2_000)?).await?;
+    for _ in 0..2 {
+        fixture.check(LIKE).await?;
+        fixture.check(NOT_LIKE).await?;
+    }
+    let admitted = fixture.counters();
+    fixture.insert(rows(2_000..5_000)?).await?;
+    fixture.insert(rows(5_000..9_000)?).await?;
+    let written = fixture.counters();
+    assert_eq!(
+        written.write_fills,
+        admitted.write_fills + 4,
+        "precondition: two writes, two admitted conjuncts each"
+    );
+    let by_write = fixture.table.predicate_cache_entries();
+    assert_eq!(by_write.len(), 6, "precondition: three files, two conjuncts each");
+
+    fixture.table.drop_predicate_cache_entries();
+    fixture.check(LIKE).await?;
+    fixture.check(NOT_LIKE).await?;
+    let rescanned = fixture.counters();
+    assert_eq!(
+        rescanned.fills,
+        written.fills + 6,
+        "every entry is filled again by a scan"
+    );
+    let by_scan = fixture.table.predicate_cache_entries();
+    assert_eq!(by_write, by_scan, "write-filled and scan-filled positions differ");
+    assert!(
+        by_scan.iter().all(|(_, _, _, positions)| !positions.is_empty()),
+        "every file holds rows of both answers"
+    );
+    Ok(())
+}
+
 /// A file large enough to be read as several byte-range splits: each split
 /// selects its own rows from the one whole-file evaluation, whose positions
 /// count from the file's first row.

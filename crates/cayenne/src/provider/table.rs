@@ -46846,6 +46846,22 @@ impl CayenneTableProvider {
         self.context.predicate_cache().counters()
     }
 
+    /// This table's predicate cache entries as `(file path, file size,
+    /// conjunct, positions)`, sorted. Exposed so tests can compare positions a
+    /// write recorded with those a scan computes for the same files.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn predicate_cache_entries(&self) -> Vec<(String, u64, String, Vec<u64>)> {
+        self.context.predicate_cache().entries()
+    }
+
+    /// Drops this table's predicate cache entries, keeping its admissions, so
+    /// the next scan fills them again. For tests.
+    #[doc(hidden)]
+    pub fn drop_predicate_cache_entries(&self) {
+        self.context.predicate_cache().drop_entries();
+    }
+
     /// How many JSON key column reads this table's file scans have answered from
     /// the values a data file stores, rather than by computing them from the
     /// file's JSON column. Exposed so tests can require that a scan read the

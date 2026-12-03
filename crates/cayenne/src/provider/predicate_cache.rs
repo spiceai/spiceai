@@ -432,6 +432,35 @@ impl PredicateCache {
             .retain(|key| key.cache != id || !paths.contains(&key.path));
     }
 
+    /// Every entry of this table: file path, file size, conjunct, positions.
+    /// For checks that compare how entries were filled.
+    pub(crate) fn entries(&self) -> Vec<(String, u64, String, Vec<u64>)> {
+        let id = self.id;
+        let mut entries: Vec<(String, u64, String, Vec<u64>)> = self
+            .store
+            .lock()
+            .entries
+            .iter()
+            .filter(|(key, _)| key.cache == id)
+            .map(|(key, entry)| {
+                (
+                    key.path.to_string(),
+                    key.size,
+                    key.conjunct.conjunct.to_string(),
+                    entry.positions.iter().collect(),
+                )
+            })
+            .collect();
+        entries.sort();
+        entries
+    }
+
+    /// Drops every entry of this table, keeping what it has admitted.
+    pub(crate) fn drop_entries(&self) {
+        let id = self.id;
+        self.store.lock().retain(|key| key.cache != id);
+    }
+
     pub(crate) fn counters(&self) -> PredicateCacheCounters {
         let load = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
         let id = self.id;
