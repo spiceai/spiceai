@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::ops::BitAnd;
 use std::ops::Range;
 use std::sync::Arc;
+use std::sync::LazyLock;
 use std::sync::Weak;
 
 use arrow_schema::SchemaRef;
@@ -192,6 +193,13 @@ impl VortexConjunctEvaluator for FileConjunctEvaluator {
     }
 }
 
+/// Splits evaluated at once across every whole-file evaluation in the process:
+/// several partitions of a scan can each be evaluating a different file, and
+/// together they must not decode more splits at once than there are cores.
+static SPLIT_EVALUATIONS: LazyLock<tokio::sync::Semaphore> = LazyLock::new(|| {
+    tokio::sync::Semaphore::new(cpu_budget::cpu_budget().scan_split_concurrency().max(1))
+});
+
 /// The rows of `range` for which every conjunct is TRUE, as a mask relative to
 /// the range's first row: each conjunct is pruned by the zone map and then
 /// evaluated, as a scan split evaluates its filter.
@@ -200,6 +208,10 @@ async fn true_rows_in_range(
     range: Range<u64>,
     conjuncts: Arc<[BoundExpression]>,
 ) -> VortexResult<(Range<u64>, Mask)> {
+    let _permit = SPLIT_EVALUATIONS
+        .acquire()
+        .await
+        .map_err(|_| vortex_err!("The split evaluation limiter closed"))?;
     let rows = usize::try_from(range.end - range.start)
         .map_err(|_| vortex_err!("Vortex split row range exceeds usize"))?;
     let mut mask = Mask::new_true(rows);

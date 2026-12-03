@@ -235,55 +235,6 @@ impl FileOpener for VortexOpener {
             });
 
         Ok(async move {
-            let runtime_access_plan =
-                match (runtime_access_plan_provider.as_ref(), conjunct_evaluator.as_ref()) {
-                    (Some(provider), Some(evaluator)) => {
-                        provider
-                            .runtime_access_plan_for_file(
-                                &file,
-                                runtime_predicate.as_ref(),
-                                evaluator,
-                            )
-                            .await
-                    }
-                    _ => None,
-                };
-
-            // A runtime index may prove that this file has no candidate rows. Return
-            // before opening the Vortex footer or constructing its layout reader.
-            if runtime_access_plan
-                .as_deref()
-                .is_some_and(VortexAccessPlan::is_empty)
-            {
-                return Ok(stream::empty().boxed());
-            }
-
-            // Conjuncts the runtime plan decides are left out of this file's filter:
-            // every row its selection reads already satisfies them, so their columns
-            // are not read to evaluate them again.
-            let decided = runtime_access_plan
-                .as_deref()
-                .map(VortexAccessPlan::decided_conjuncts)
-                .unwrap_or_default();
-            let dropped_decided_conjuncts = !decided.is_empty()
-                && runtime_predicate
-                    .as_ref()
-                    .is_some_and(|predicate| holds_any_conjunct(predicate, decided));
-            let filter = match runtime_predicate.as_ref() {
-                Some(predicate) if dropped_decided_conjuncts => {
-                    without_conjuncts(predicate, decided)
-                        .map(|remaining| {
-                            if literal_value_cols.is_empty() {
-                                Ok(remaining)
-                            } else {
-                                replace_columns_with_literals(remaining, &literal_value_cols)
-                            }
-                        })
-                        .transpose()?
-                }
-                _ => filter,
-            };
-
             // A key lookup on a file whose key blocks are already cached is decided
             // here, before the file is opened. A file with no block that can hold the
             // key is skipped. Otherwise the file pruner is not built: its statistics
@@ -336,6 +287,57 @@ impl FileOpener for VortexOpener {
             {
                 return Ok(stream::empty().boxed());
             }
+
+            let runtime_access_plan =
+                match (runtime_access_plan_provider.as_ref(), conjunct_evaluator.as_ref()) {
+                    (Some(provider), Some(evaluator)) => {
+                        provider
+                            .runtime_access_plan_for_file(
+                                &file,
+                                runtime_predicate.as_ref(),
+                                evaluator,
+                            )
+                            .await
+                    }
+                    _ => None,
+                };
+
+            // A runtime index may prove that this file has no candidate rows. Return
+            // before opening the Vortex footer or constructing its layout reader.
+            // Consulted only once the cheaper checks above kept the file: a
+            // provider may evaluate a conjunct over the whole file to answer.
+            if runtime_access_plan
+                .as_deref()
+                .is_some_and(VortexAccessPlan::is_empty)
+            {
+                return Ok(stream::empty().boxed());
+            }
+
+            // Conjuncts the runtime plan decides are left out of this file's filter:
+            // every row its selection reads already satisfies them, so their columns
+            // are not read to evaluate them again.
+            let decided = runtime_access_plan
+                .as_deref()
+                .map(VortexAccessPlan::decided_conjuncts)
+                .unwrap_or_default();
+            let dropped_decided_conjuncts = !decided.is_empty()
+                && runtime_predicate
+                    .as_ref()
+                    .is_some_and(|predicate| holds_any_conjunct(predicate, decided));
+            let filter = match runtime_predicate.as_ref() {
+                Some(predicate) if dropped_decided_conjuncts => {
+                    without_conjuncts(predicate, decided)
+                        .map(|remaining| {
+                            if literal_value_cols.is_empty() {
+                                Ok(remaining)
+                            } else {
+                                replace_columns_with_literals(remaining, &literal_value_cols)
+                            }
+                        })
+                        .transpose()?
+                }
+                _ => filter,
+            };
 
             let vxf = open_vortex_file(
                 &session,
@@ -2243,6 +2245,7 @@ mod tests {
             &self,
             _file: &PartitionedFile,
             _predicate: Option<&PhysicalExprRef>,
+            _evaluator: &Arc<dyn VortexConjunctEvaluator>,
         ) -> Option<Arc<VortexAccessPlan>> {
             Some(Arc::new(
                 VortexAccessPlan::default()
