@@ -929,11 +929,26 @@ pub(crate) mod tests {
             let columns = cacheable_columns(&conjunct, &schema).expect("cacheable");
             ConjunctKey { conjunct, columns }
         };
-        assert_eq!(key(col("body").like(lit("%a%"))), key(col("body").like(lit("%a%"))));
-        assert_ne!(key(col("body").like(lit("%a%"))), key(col("body").like(lit("%b%"))));
-        assert_ne!(key(col("body").like(lit("%a%"))), key(col("body").not_like(lit("%a%"))));
-        assert_ne!(key(col("body").like(lit("%a%"))), key(col("body").ilike(lit("%a%"))));
-        assert_ne!(key(col("body").like(lit("%a%"))), key(col("sev").like(lit("%a%"))));
+        assert_eq!(
+            key(col("body").like(lit("%a%"))),
+            key(col("body").like(lit("%a%")))
+        );
+        assert_ne!(
+            key(col("body").like(lit("%a%"))),
+            key(col("body").like(lit("%b%")))
+        );
+        assert_ne!(
+            key(col("body").like(lit("%a%"))),
+            key(col("body").not_like(lit("%a%")))
+        );
+        assert_ne!(
+            key(col("body").like(lit("%a%"))),
+            key(col("body").ilike(lit("%a%")))
+        );
+        assert_ne!(
+            key(col("body").like(lit("%a%"))),
+            key(col("sev").like(lit("%a%")))
+        );
     }
 
     fn entry(cache: u64, path: &str, conjunct: &Arc<ConjunctKey>) -> EntryKey {
