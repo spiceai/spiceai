@@ -174,9 +174,10 @@ steps:
   - assert-objects: { source: lake, prefix: state/cayenne/v1/datasets/orders-, contains: .arrow, min: 1 }
   - assert-files: { lacks: ['(^|/)s3:', '\.arrow$'] }
 
-  # The churn starts from data files and deletion vectors in the location, so
-  # the bounds below are checked against objects that exist.
-  - assert-objects: { source: lake, prefix: state/cayenne/v1/datasets/orders-, contains: /data/, min: 1 }
+  # The churn starts from data files (and the deletion vectors checked above)
+  # in the location, so the bounds below are checked against objects that
+  # exist. `/data/` would also match deletion vectors alone.
+  - assert-objects: { source: lake, prefix: state/cayenne/v1/datasets/orders-, contains: .vortex, min: 1 }
 
   # 180 s of CDC updates and deletes at a fixed rate: the dataset's objects in
   # the state location, sampled every 10 s, stay under a bound, the data files
