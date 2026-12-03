@@ -28,3 +28,11 @@ Revisit this assessment when updating either dependency, enabling Tantivy's
 `quickwit` feature, or introducing a call that polls a Tantivy future, such
 as awaiting a commit, explicit merge, or garbage collection. The conclusion
 is specific to Spice's use of the locked versions. [Tracking issue #12552](https://github.com/spiceai/spiceai/issues/12552)
+
+The workspace Clippy rules flag calls to `PreparedCommit::commit_future`,
+`IndexWriter::merge`, and `IndexWriter::garbage_collect_files`. Use
+`commit()` for commits. If explicit merge or garbage collection is needed,
+consume the result with `.wait()` on a blocking thread and explain the
+synchronous wait in a local `#[expect(clippy::disallowed_methods, reason = "...")]`.
+Run `make check-tantivy-features` to check the resolved `spiced` dependency
+graph for `quickwit`. CI runs the same check through `make lint-rust`.

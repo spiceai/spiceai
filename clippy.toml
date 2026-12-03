@@ -22,6 +22,9 @@ too-many-lines-threshold = 200
 # that check; a wrapper forwarding a call already authorized says so in its
 # `#[expect]`.
 disallowed-methods = [
+    { path = "tantivy::indexer::PreparedCommit::commit_future", reason = "use commit() on a blocking thread to avoid polling Tantivy's oneshot receiver" },
+    { path = "tantivy::IndexWriter::merge", reason = "for explicit merges, call .wait() on a blocking thread and document that boundary with #[expect]" },
+    { path = "tantivy::IndexWriter::garbage_collect_files", reason = "for explicit garbage collection, call .wait() on a blocking thread and document that boundary with #[expect]" },
     { path = "std::thread::available_parallelism", reason = "use cpu_budget::cpu_budget() — this reports the node's cores when a pod sets requests.cpu without limits.cpu" },
     { path = "num_cpus::get", reason = "use cpu_budget::cpu_budget() — this reports the node's cores when a pod sets requests.cpu without limits.cpu" },
     { path = "datafusion_common::utils::get_available_parallelism", reason = "use cpu_budget::cpu_budget() — this reports the node's cores when a pod sets requests.cpu without limits.cpu" },

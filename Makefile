@@ -470,7 +470,7 @@ endif
 lint: lint-rust
 
 # Full workspace lint (default), or scoped via PACKAGES=… for a fast fail-first pass.
-lint-rust:
+lint-rust: check-tantivy-features
 	cargo fmt $(_FMT_FLAGS) -- --check
 	## Shared guard helpers (fast, no compile): each guard below that reads `cargo metadata` must exit 2, never 1, when cargo cannot answer — 1 would report a broken toolchain as a violation
 	$(PYTHON) scripts/test_rust_guard_common.py
@@ -501,6 +501,11 @@ lint-rust:
 	$(PYTHON) scripts/test_nextest_build_targets.py
 	## All except metal, cuda, nfs (nfs requires system libnfs library)
 	cargo clippy $(CARGO_PROFILE) --keep-going $(_LINT_TARGET_FLAGS) $(_FEATURES_FLAGS) $(_LINT_WORKSPACE_FLAGS) -- $(_CLIPPY_LINT_FLAGS)
+
+.PHONY: check-tantivy-features
+check-tantivy-features:
+	@graph=$$(cargo tree --locked -p spiced --all-features --target all -e normal --prefix none --format '{p}|{f}|') || exit $$?; \
+	printf '%s\n' "$$graph" | awk -F '[|]' '$$1 ~ /^tantivy v/ && $$2 ~ /(^|,)quickwit(,|$$)/ { print "Tantivy quickwit is enabled in spiced. Reassess oneshot cancellation before enabling it. See crates/search/README.md."; exit 1 }'
 
 lint-rust-fix:
 	cargo fmt $(_FMT_FLAGS)
