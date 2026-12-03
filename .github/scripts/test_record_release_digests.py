@@ -17,9 +17,10 @@ WORKFLOW = Path(__file__).resolve().parents[1] / "workflows" / "publish_release.
 # A `gh` that answers from the environment and from the local remote FAKE_REMOTE: `release view`
 # and `pr list` print FAKE_RELEASE_JSON and FAKE_PR_LIST_JSON through the call's own `--jq`.
 # `pr create` fails while FAKE_CREATE_FAILS is 1, and otherwise runs FAKE_CREATE_HOOK first, as
-# someone who pushes while the pull request is opened. `pr view` reads the created pull request's
-# head from the remote, and `api .../compare/A...B` answers GitHub's `status` from the remote's
-# history. Each call is logged to FAKE_GH_LOG.
+# someone who pushes while the pull request is opened. `pr view` reads the pull request's head
+# (the created one's, or release-digests/<tag>) from the remote, and `api .../compare/A...B`
+# answers GitHub's `status` from the remote's history, after running FAKE_COMPARE_HOOK, or fails
+# while FAKE_COMPARE_FAILS is 1. Each call is logged to FAKE_GH_LOG.
 FAKE_GH = """#!/usr/bin/env bash
 set -euo pipefail
 echo "gh $*" >> "$FAKE_GH_LOG"
@@ -40,11 +41,13 @@ case "$1 $2" in
     echo "$head" > "$FAKE_GH_LOG.head"
     echo "https://github.com/spiceai/spiceai/pull/1" ;;
   "pr view")
-    oid="$(remote rev-parse "refs/heads/$(cat "$FAKE_GH_LOG.head")")"
+    if [ -f "$FAKE_GH_LOG.head" ]; then head="$(cat "$FAKE_GH_LOG.head")"; else head="release-digests/$RELEASE_TAG"; fi
+    oid="$(remote rev-parse "refs/heads/$head")"
     jq -n --arg oid "$oid" '{headRefOid: $oid}' | jq -r "$jq_expr" ;;
   "pr close") ;;
   "api repos/spiceai/spiceai/compare/"*)
     if [ "${FAKE_COMPARE_FAILS:-0}" = 1 ]; then echo "HTTP 502" >&2; exit 1; fi
+    if [ -n "${FAKE_COMPARE_HOOK:-}" ]; then bash -c "$FAKE_COMPARE_HOOK" >&2; fi
     range="${2##*/compare/}"
     base="$(remote rev-parse "${range%%...*}^{commit}")"
     tip="$(remote rev-parse "${range##*...}^{commit}")"
@@ -403,6 +406,22 @@ class RecordDigestsJobTest(unittest.TestCase):
         self.assert_refused(proc, "gone.git")
         self.assertNotIn("Close it and delete the branch", proc.stdout + proc.stderr)
         self.assertNotIn("gh pr list", self.log.read_text(), "the job stops before it reads the pull requests")
+
+    def test_an_open_pull_request_whose_branch_moves_while_it_is_checked_fails(self):
+        first = self.open_pr(self.checkout("attempt-1"))
+        self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+        pushed = self.remote_branch()
+        self.log.write_text("")
+        mover = self.tmp / "mover"
+        self.git(self.tmp, "clone", "-q", str(self.remote), str(mover))
+        hook = (f"cd {mover} && git fetch -q origin && git checkout -q --detach origin/release-digests/{self.TAG}"
+                " && echo x > other.txt && git add other.txt"
+                " && git -c user.name=t -c user.email=t@example.invalid commit -q -m moved"
+                f" && git push -q origin HEAD:refs/heads/release-digests/{self.TAG}")
+        proc = self.open_pr(self.checkout("attempt-2"), FAKE_COMPARE_HOOK=hook, FAKE_PR_LIST_JSON=json.dumps(
+            [{"url": "https://github.com/spiceai/spiceai/pull/7", "headRefOid": pushed, "isCrossRepository": False}]))
+        self.assert_refused(proc, "moved from")
+        self.assertNotIn("is already open", proc.stdout)
 
     def test_a_branch_that_moves_while_its_pull_request_is_opened_closes_it(self):
         mover = self.tmp / "mover"

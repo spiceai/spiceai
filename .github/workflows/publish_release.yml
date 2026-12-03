@@ -293,6 +293,12 @@ jobs:
               echo "::error::Pull request $url is open from $branch, but it does not only record $RELEASE_TAG: $why. Close it and delete the branch, then run this job again."
               exit 1
             fi
+            # The branch can move while it is checked, so the pull request counts only at the commit checked.
+            now="$(gh pr view "$url" --repo "$GITHUB_REPOSITORY" --json headRefOid --jq .headRefOid)"
+            if [ "$now" != "$head" ]; then
+              echo "::error::Pull request $url moved from $head to $now while this job checked it. Close it and delete the branch, then run this job again."
+              exit 1
+            fi
             echo "The pull request that records $RELEASE_TAG is already open: $url"
             exit 0
           fi
