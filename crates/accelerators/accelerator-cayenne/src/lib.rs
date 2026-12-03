@@ -18,10 +18,14 @@ limitations under the License.
 // (the runtime's Cayenne catalog connector) can seed the adaptive-tuning knobs from
 // the same hardware-derived profile this accelerator path uses.
 pub(crate) mod autotune;
+mod catalog;
+pub mod cayenne_ddl;
 mod change_sink;
+mod hooks;
 mod imds;
 mod metastore;
 mod planning;
+pub mod store;
 use metastore::{effective_state_location, location_datasets_url, object_native_data_unsupported};
 mod native_sidecar;
 pub mod partitioned_insert_strategy;
@@ -42,7 +46,6 @@ use cayenne::optimizer_rules::{
 };
 use datafusion::common::TableReference;
 use runtime_datafusion::join_accumulator::clamp_maximum_shared_inlist_memory_bytes;
-
 
 use std::any::Any;
 use std::collections::{HashMap, HashSet};
@@ -4204,11 +4207,39 @@ impl DataAccelerator for CayenneAccelerator {
     ) -> Vec<Arc<dyn datafusion::physical_planner::ExtensionPlanner + Send + Sync>> {
         vec![Arc::new(CayenneCteMaterializationPlanner)]
     }
-    fn is_engine_table(&self, provider: &dyn TableProvider) -> bool {
-        provider.is::<cayenne::CayenneTableProvider>()
-    }
     fn physical_codec(&self) -> Arc<dyn data_accelerator_api::EnginePhysicalCodec> {
         Arc::new(CayennePhysicalCodec)
+    }
+
+    fn begin_transaction(&self) -> Arc<dyn data_accelerator_api::EngineTransaction> {
+        Arc::new(store::CayenneEngineTransaction(
+            cayenne::CayenneTransaction::new(),
+        ))
+    }
+
+    async fn table_partition_expr(
+        &self,
+        catalog: &dyn datafusion::catalog::CatalogProvider,
+        schema_name: &str,
+        table_name: &str,
+    ) -> Option<Result<Option<String>, data_accelerator_api::catalog::PartitionMetadataReadError>>
+    {
+        let provider = cayenne::ddl::get_cayenne_provider(catalog)?;
+        let metadata_table_name = format!("{schema_name}/{table_name}");
+        Some(
+            provider
+                .metadata_catalog()
+                .get_table(&metadata_table_name)
+                .await
+                .map(|metadata| metadata.partition_column)
+                .map_err(
+                    |source| data_accelerator_api::catalog::PartitionMetadataReadError {
+                        schema_name: schema_name.to_string(),
+                        table_name: table_name.to_string(),
+                        source: Box::new(source),
+                    },
+                ),
+        )
     }
 
     fn with_optimizer_config(
@@ -4227,6 +4258,38 @@ impl DataAccelerator for CayenneAccelerator {
             Some(usize::try_from(settings.effective_memory_limit).unwrap_or(usize::MAX));
         optimizer.exact_join_filter_max_bytes = settings.exact_join_filter_memory_limit;
         config.with_option_extension(optimizer)
+    }
+
+    async fn catalog_provider(
+        &self,
+        request: data_accelerator_api::catalog::CatalogProviderRequest,
+    ) -> Result<
+        Arc<dyn data_components::RefreshableCatalogProvider>,
+        data_accelerator_api::store::BoxError,
+    > {
+        catalog::catalog_provider(self, request).await
+    }
+
+    fn distributed_ddl_handler(
+        &self,
+        executor_registry: Arc<runtime_cluster::ExecutorRegistry>,
+    ) -> Arc<dyn datafusion_ddl::CatalogDdlHandler> {
+        Arc::new(cayenne_ddl::DistributedCayenneDdlHandler::new(
+            executor_registry,
+        ))
+    }
+
+    fn distributed_dml_handler(
+        &self,
+        executor_registry: Arc<runtime_cluster::ExecutorRegistry>,
+        io_runtime: Option<tokio::runtime::Handle>,
+        partition_exprs: Arc<dyn data_accelerator_api::catalog::PartitionExprResolver>,
+    ) -> Arc<dyn datafusion_dml::CatalogDmlHandler> {
+        Arc::new(cayenne_ddl::DistributedCayenneDmlHandler::new(
+            executor_registry,
+            io_runtime,
+            partition_exprs,
+        ))
     }
 
     fn install_budgets(&self, budgets: &data_accelerator_api::EngineBudgets) {

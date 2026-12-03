@@ -62,7 +62,6 @@ use flight_client::{
 };
 use tonic::transport::{ClientTlsConfig, Endpoint};
 
-use cayenne::catalog_provider::CayenneSchemaProvider;
 use data_components::flightsql::{FlightSQLTable, FlightSqlClient};
 
 use crate::cluster::peer::ClusterPeerRole;
@@ -178,13 +177,14 @@ impl TableFunctionImpl for ExecutorTableFunc {
         let schema_provider = catalog.schema(sch_name).ok_or_else(|| {
             DataFusionError::Plan(format!("executor_table: schema '{sch_name}' not found"))
         })?;
-        let cayenne_schema = schema_provider
-            .downcast_ref::<CayenneSchemaProvider>()
-            .ok_or_else(|| {
-                DataFusionError::Plan(format!(
-                    "executor_table: schema '{cat_name}.{sch_name}' is not a Cayenne catalog schema"
-                ))
-            })?;
+        let cayenne_schema = data_accelerator_api::engine_metadata_schema(Arc::clone(
+            &schema_provider,
+        ))
+        .ok_or_else(|| {
+            DataFusionError::Plan(format!(
+                "executor_table: schema '{cat_name}.{sch_name}' is not a Cayenne catalog schema"
+            ))
+        })?;
         let provider = cayenne_schema
             .table_sync(table_ref.table())
             .ok_or_else(|| {

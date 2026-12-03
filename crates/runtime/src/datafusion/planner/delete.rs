@@ -30,7 +30,7 @@ use datafusion::logical_expr::{Extension, LogicalPlan};
 use datafusion_dml::{CatalogDmlHandler, DeleteParams, DmlExtensionNode, DmlNodeOp};
 use datafusion_expr::DmlStatement;
 
-use crate::datafusion::cayenne_ddl::dml_planner::extract_filters;
+use super::dml_filters::extract_filters;
 
 /// Wrap a `DataFusion` `DmlStatement` (DELETE) into a generic DML extension
 /// node for forwarding to executor nodes.

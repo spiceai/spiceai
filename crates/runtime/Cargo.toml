@@ -47,7 +47,6 @@ byte-unit.workspace = true
 bytes.workspace = true
 ctor.workspace = true
 cache = { path = "../cache" }
-cayenne = { path = "../cayenne", features = ["partition-table-provider"] }
 chrono.workspace = true
 chunking = { path = "../chunking" }
 clap.workspace = true
@@ -248,6 +247,7 @@ vortex-datafusion.workspace = true
 yaml = { path = "../yaml" }
 
 [dev-dependencies]
+cayenne = { path = "../cayenne", features = ["partition-table-provider"] }
 anyhow.workspace = true
 # `TestAccelerationSource`, for unit tests that create a Cayenne table, which
 # needs a source.

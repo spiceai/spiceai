@@ -30,7 +30,7 @@ limitations under the License.
 //! 1. [`prepare_transaction`] resolves every table the body reads or writes to
 //!    its underlying Cayenne provider, captures each participant's
 //!    optimistic-concurrency token **before** the gate read, and installs a
-//!    [`CayenneTransaction`] on the request context.
+//!    engine transaction on the request context.
 //! 2. Every statement runs through [`QueryBuilder`] with the results cache
 //!    bypassed (gate reads must see live committed state). Each write's sink
 //!    detects the active transaction and *stages* its rows off-lock instead of
@@ -43,7 +43,7 @@ use std::sync::Arc;
 
 use arrow::array::RecordBatch;
 use cache::result::CacheStatus;
-use cayenne::{CayenneTableProvider, CayenneTransaction};
+use data_accelerator_api::{AcceleratedStore, EngineTransaction, TransactionCommitError};
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{DataFusionError, ParamValues, TableReference};
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
@@ -249,12 +249,12 @@ pub async fn run_transaction(
     // atomically; the orchestrator rolls back internally on a conflict or error.
     if let Some(handle) = &handle {
         match handle.txn.commit().await {
-            Ok(_summary) => {}
-            Err(cayenne::provider::Error::WriteConflict { table }) => {
+            Ok(()) => {}
+            Err(TransactionCommitError::WriteConflict { table }) => {
                 return Err(TransactionError::Conflict { table });
             }
-            Err(e) => {
-                return Err(TransactionError::Publish(e.to_string()));
+            Err(TransactionCommitError::Publish(message)) => {
+                return Err(TransactionError::Publish(message));
             }
         }
         // Each write's plan-time cache invalidation ran before the rows were
@@ -311,19 +311,19 @@ async fn run_transaction_statement(
         .await
 }
 
-/// A prepared transaction: the installed [`CayenneTransaction`] plus each
+/// A prepared transaction: the installed engine transaction plus each
 /// written table's [`TableReference`] (for the post-commit results-cache
 /// invalidation).
 struct TransactionHandle {
     /// The transaction shared with the write path via the request context.
-    txn: CayenneTransaction,
+    txn: Arc<dyn EngineTransaction>,
     /// `(table_id, table_ref)` for every written table, invalidated after commit.
     written: Vec<(String, TableReference)>,
 }
 
 /// Identify every table the body reads or writes, validate each write target as
 /// a non-partitioned accelerator-only Cayenne table, capture each participant's
-/// begin token, and install the [`CayenneTransaction`] on the current request
+/// begin token, and install the engine transaction on the current request
 /// context.
 ///
 /// Returns `Ok(None)` for a body with no write (a read-only transaction), or a
@@ -379,7 +379,12 @@ async fn prepare_transaction(
         return Ok(None);
     }
 
-    let txn = CayenneTransaction::new();
+    let Some(engine) = df.accelerator_engine.as_ref() else {
+        return Err(TransactionError::Rejected(
+            data_accelerator_api::planning::engine_unavailable().to_string(),
+        ));
+    };
+    let txn = engine.begin_transaction();
     let mut written: Vec<(String, TableReference)> = Vec::new();
 
     // Register every write target. It must be an accelerator-only, non-partitioned
@@ -393,9 +398,7 @@ async fn prepare_transaction(
                 "transaction target '{table_name}' must be a non-partitioned Cayenne dataset with 'acceleration.write_mode: acceleration', or 'write_mode: write_back' with 'refresh_mode: changes'; other modes route writes to the federated source"
             )));
         };
-        let token = provider.transaction_write_token().await;
-        let table_id = provider.table_id().to_string();
-        txn.register(table_id.clone(), token, provider);
+        let table_id = txn.register(provider).await;
         written.push((table_id, table_ref.clone()));
     }
 
@@ -405,15 +408,11 @@ async fn prepare_transaction(
     // marks the transaction for a fail-closed abort.
     for table_ref in &read_refs {
         if let Some(provider) = resolve_cayenne_staged(df, table_ref.table()).await {
-            let table_id = provider.table_id().to_string();
-            if !txn.is_participant(&table_id) {
-                let token = provider.transaction_write_token().await;
-                txn.register(table_id, token, provider);
-            }
+            txn.register_read(provider).await;
         }
     }
 
-    RequestContext::current(AsyncMarker::new().await).insert_extension(txn.clone());
+    txn.install(&RequestContext::current(AsyncMarker::new().await));
     Ok(Some(TransactionHandle { txn, written }))
 }
 
@@ -423,7 +422,7 @@ async fn prepare_transaction(
 async fn resolve_cayenne_staged(
     df: &Arc<DataFusion>,
     table_name: &str,
-) -> Option<CayenneTableProvider> {
+) -> Option<Arc<dyn AcceleratedStore>> {
     let provider = df.get_accelerated_table_provider(table_name).await.ok()?;
     let accel = spice_table::find_layer::<AcceleratedTable>(
         provider.as_ref(),
@@ -437,7 +436,7 @@ async fn resolve_cayenne_staged(
         return None;
     }
     match extract_cayenne_write_target(&accel.get_accelerator()) {
-        Some(CayenneWriteTarget::Staged(cayenne)) => Some(*cayenne),
+        Some(CayenneWriteTarget::Staged(store)) => Some(store),
         _ => None,
     }
 }

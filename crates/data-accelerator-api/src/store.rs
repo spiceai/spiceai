@@ -1,0 +1,153 @@
+/*
+Copyright 2024-2026 The Spice.ai OSS Authors
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+     https://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+//! Engine-owned handles to an accelerated table, so the runtime can drive the
+//! engine's write path (staged appends, durable write-back, snapshot holds)
+//! without naming the engine's concrete table type.
+
+use std::any::Any;
+use std::sync::Arc;
+
+use arrow::array::ArrayRef;
+use arrow_schema::SchemaRef;
+use async_trait::async_trait;
+use datafusion::catalog::TableProvider;
+use datafusion::common::Statistics;
+use datafusion::execution::SendableRecordBatchStream;
+use datafusion::execution::runtime_env::RuntimeEnv;
+
+pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
+
+/// A write in progress against one accelerated table: staged rows that are
+/// published by [`StagedAppend::commit`] or discarded by [`StagedAppend::rollback`].
+#[async_trait]
+pub trait StagedAppend: Send + Sync {
+    /// Rows to be published on commit.
+    fn row_count(&self) -> u64;
+
+    /// Publishes the staged rows, returning how many were published.
+    ///
+    /// # Errors
+    /// Returns an error if the engine cannot publish the staged rows.
+    async fn commit(self: Box<Self>) -> datafusion::error::Result<u64>;
+
+    /// Discards the staged rows.
+    ///
+    /// # Errors
+    /// Returns an error if the engine cannot discard the staged rows.
+    async fn rollback(self: Box<Self>) -> datafusion::error::Result<()>;
+
+    fn as_any(&self) -> &dyn Any;
+}
+
+/// The engine operations the runtime needs on one accelerated table.
+#[async_trait]
+pub trait AcceleratedStore: Send + Sync + std::fmt::Debug {
+    /// The engine table this handle drives, as a `TableProvider`.
+    fn table_provider(&self) -> Arc<dyn TableProvider>;
+
+    /// A handle for an independent write against the same table.
+    fn clone_for_write(&self) -> Arc<dyn AcceleratedStore>;
+
+    /// Waits for the table's background maintenance to settle.
+    async fn quiesce(&self);
+
+    /// Stages `data` for an atomic append.
+    ///
+    /// # Errors
+    /// Returns an error if the table cannot take a staged append.
+    async fn begin_staged_append(
+        &self,
+        data: SendableRecordBatchStream,
+        target_partitions: usize,
+    ) -> datafusion::error::Result<Box<dyn StagedAppend>>;
+
+    fn is_durable_write_back(&self) -> bool;
+
+    async fn takes_versioned_append(&self) -> bool;
+
+    async fn prepare_scan_view_for_reads(&self);
+
+    /// Keeps the table's files from being deleted while the returned guard lives.
+    async fn hold_file_deletions(&self) -> Box<dyn Any + Send>;
+
+    /// Persists the lookup index for a snapshot; the returned guard keeps it valid.
+    async fn persist_lookup_index_for_snapshot(&self) -> Box<dyn Any + Send>;
+
+    fn pk_column_names(&self) -> Vec<String>;
+
+    fn table_schema(&self) -> SchemaRef;
+
+    fn runtime_env(&self) -> Arc<RuntimeEnv>;
+
+    /// # Errors
+    /// Returns an error if the undelivered-marker backlog cannot be read.
+    async fn dirty_key_count(&self) -> Result<i64, BoxError>;
+
+    /// # Errors
+    /// Returns an error if the undelivered markers cannot be read.
+    async fn list_dirty_keys(
+        &self,
+        limit: usize,
+        after: Option<&(i64, Vec<u8>)>,
+    ) -> Result<Vec<(Vec<u8>, i64)>, BoxError>;
+
+    /// # Errors
+    /// Returns an error if the encoded keys cannot be decoded.
+    fn decode_pk_keys(&self, pk_bytes: &[Vec<u8>]) -> Result<Vec<ArrayRef>, BoxError>;
+
+    /// # Errors
+    /// Returns an error if the delivered markers cannot be cleared.
+    async fn clear_dirty_keys(&self, keys: &[(Vec<u8>, i64)]) -> Result<(), BoxError>;
+
+    fn optimizer_table_statistics(&self) -> Option<Statistics>;
+
+    fn as_any(&self) -> &dyn Any;
+
+    fn into_any(self: Arc<Self>) -> Arc<dyn Any + Send + Sync>;
+}
+
+/// Why a transaction failed to commit.
+#[derive(Debug)]
+pub enum TransactionCommitError {
+    /// Another writer changed `table` after this transaction read or staged it.
+    WriteConflict { table: String },
+    /// The engine could not publish the transaction.
+    Publish(String),
+}
+
+/// A multi-statement transaction over engine tables.
+#[async_trait]
+pub trait EngineTransaction: Send + Sync {
+    /// Takes `store`'s begin token and registers it as a participant, returning
+    /// its table id.
+    async fn register(&self, store: Arc<dyn AcceleratedStore>) -> String;
+
+    /// Registers `store` as a read participant unless it already is one.
+    async fn register_read(&self, store: Arc<dyn AcceleratedStore>);
+
+    /// Makes this transaction the current request's, so the engine's write path
+    /// stages against it.
+    fn install(&self, request_context: &runtime_request_context::RequestContext);
+
+    /// # Errors
+    /// Returns [`TransactionCommitError::WriteConflict`] when a participant
+    /// changed underneath the transaction, or `Publish` when publishing failed.
+    async fn commit(&self) -> Result<(), TransactionCommitError>;
+
+    /// Discards every staged write and drops the transaction state.
+    async fn abort(&self);
+}

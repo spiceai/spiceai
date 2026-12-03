@@ -16,7 +16,6 @@ arrow_tools = { path = "../arrow_tools" }
 async-stream.workspace = true
 async-trait.workspace = true
 cache = { path = "../cache" }
-cayenne = { path = "../cayenne", features = ["partition-table-provider"] }
 chrono.workspace = true
 data-accelerator-api = { path = "../data-accelerator-api" }
 data-connector-api = { path = "../data-connector-api" }
@@ -77,6 +76,8 @@ kafka = ["data_components/kafka"]
 openapi = ["dep:utoipa", "runtime-acceleration/openapi"]
 
 [dev-dependencies]
+accelerator-cayenne = { path = "../accelerators/accelerator-cayenne" }
+cayenne = { path = "../cayenne", features = ["partition-table-provider"] }
 cpu-budget = { path = "../cpu-budget" }
 ctor.workspace = true
 http-body-limit = { path = "../http-body-limit" }

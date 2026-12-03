@@ -31,10 +31,10 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 
 use super::get_cayenne_provider;
-use crate::cluster::ExecutorRegistry;
 use arrow::array::{RecordBatch, StringArray, UInt64Array};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use cayenne::ddl::operations::{self, create_schema, create_table, drop_table};
+use data_accelerator_api::catalog::PartitionExprResolver;
 use datafusion::catalog::CatalogProviderList;
 use datafusion::common::utils::quote_identifier;
 use datafusion::error::{DataFusionError, Result as DFResult};
@@ -47,6 +47,7 @@ use datafusion::physical_plan::{
 };
 use datafusion_ddl::arrow_datatype_to_sql;
 use futures::StreamExt;
+use runtime_cluster::ExecutorRegistry;
 
 // Re-export single-node merge exec (no broadcast needed for local merge).
 pub use cayenne::ddl::physical_plans::CayenneMergeExec;
@@ -387,7 +388,7 @@ impl ExecutionPlan for DistributedCayenneCreateTableExec {
 
             // 5. Copy partition assignments for LIKE tables.
             let like_detail = if let Some(ref source) = like_source_table {
-                use crate::cluster::partition::CopyAssignmentsResult;
+                use runtime_cluster::CopyAssignmentsResult;
                 let pm = executor_registry.federated_partition_store();
                 tracing::info!(
                     source = %source,
@@ -976,6 +977,7 @@ impl ExecutionPlan for DistributedCayenneUpdateExec {
 pub struct DistributedCayenneInsertExec {
     table_name: datafusion::common::TableReference,
     executor_registry: Arc<ExecutorRegistry>,
+    partition_exprs: Arc<dyn PartitionExprResolver>,
     ctx: Arc<datafusion::prelude::SessionContext>,
     io_runtime: tokio::runtime::Handle,
     input: Arc<dyn ExecutionPlan>,
@@ -995,6 +997,7 @@ impl DistributedCayenneInsertExec {
     pub fn new(
         table_name: datafusion::common::TableReference,
         executor_registry: Arc<ExecutorRegistry>,
+        partition_exprs: Arc<dyn PartitionExprResolver>,
         ctx: Arc<datafusion::prelude::SessionContext>,
         io_runtime: tokio::runtime::Handle,
         input: Arc<dyn ExecutionPlan>,
@@ -1004,6 +1007,7 @@ impl DistributedCayenneInsertExec {
         Self {
             table_name,
             executor_registry,
+            partition_exprs,
             ctx,
             io_runtime,
             input,
@@ -1059,6 +1063,7 @@ impl ExecutionPlan for DistributedCayenneInsertExec {
         Ok(Arc::new(Self::new(
             self.table_name.clone(),
             Arc::clone(&self.executor_registry),
+            Arc::clone(&self.partition_exprs),
             Arc::clone(&self.ctx),
             self.io_runtime.clone(),
             input,
@@ -1071,6 +1076,7 @@ impl ExecutionPlan for DistributedCayenneInsertExec {
     ) -> DFResult<datafusion::execution::SendableRecordBatchStream> {
         let table_name = self.table_name.clone();
         let executor_registry = Arc::clone(&self.executor_registry);
+        let partition_exprs = Arc::clone(&self.partition_exprs);
         let ctx = Arc::clone(&self.ctx);
         let io_runtime = self.io_runtime.clone();
         let input = Arc::clone(&self.input);
@@ -1082,17 +1088,14 @@ impl ExecutionPlan for DistributedCayenneInsertExec {
                     "INSERT on '{table_name}' cannot be forwarded: no executors connected"
                 )));
             }
-            let partition_expr = crate::datafusion::DataFusion::get_table_partition_expr_from_ctx(
-                &ctx,
-                &executor_registry,
-                &table_name,
-            )
-            .await
-            .map_err(|e| {
-                DataFusionError::Execution(format!(
-                    "Failed to resolve partition expression for '{table_name}': {e}"
-                ))
-            })?;
+            let partition_expr = partition_exprs
+                .resolve(&ctx, &executor_registry, &table_name)
+                .await
+                .map_err(|e| {
+                    DataFusionError::Execution(format!(
+                        "Failed to resolve partition expression for '{table_name}': {e}"
+                    ))
+                })?;
             let Some(partition_expr) = partition_expr else {
                 return Err(DataFusionError::Execution(format!(
                     "INSERT on '{table_name}' cannot be forwarded: table has no partition expression"
@@ -1106,7 +1109,7 @@ impl ExecutionPlan for DistributedCayenneInsertExec {
                     dyn futures::Stream<
                             Item = std::result::Result<
                                 arrow::array::RecordBatch,
-                                crate::cluster::partition::write_through::Error,
+                                runtime_cluster::write_through::Error,
                             >,
                         > + Send,
                 >,
@@ -1116,17 +1119,24 @@ impl ExecutionPlan for DistributedCayenneInsertExec {
                     let counter = Arc::clone(&row_counter);
                     async move {
                         match result {
-                        Ok(batch) if batch.num_rows() > 0 => {
-                            counter.fetch_add(batch.num_rows() as u64, std::sync::atomic::Ordering::Relaxed);
-                            Some(Ok(batch))
+                            Ok(batch) if batch.num_rows() > 0 => {
+                                counter.fetch_add(
+                                    batch.num_rows() as u64,
+                                    std::sync::atomic::Ordering::Relaxed,
+                                );
+                                Some(Ok(batch))
+                            }
+                            Ok(_) => None,
+                            Err(e) => Some(Err(
+                                runtime_cluster::write_through::Error::UpstreamExecution {
+                                    source: e,
+                                },
+                            )),
                         }
-                        Ok(_) => None,
-                        Err(e) => Some(Err(crate::cluster::partition::write_through::Error::UpstreamExecution { source: e })),
-                    }
                     }
                 },
             ));
-            crate::cluster::partition::write_through::forward_partitioned_batches(
+            runtime_cluster::write_through::forward_partitioned_batches(
                 &executor_registry,
                 Arc::clone(&ctx),
                 io_runtime,
@@ -1162,6 +1172,7 @@ pub struct DistributedCayenneMergeExec {
     on_keys: Vec<(String, String)>,
     original_sql: String,
     executor_registry: Arc<ExecutorRegistry>,
+    partition_exprs: Arc<dyn PartitionExprResolver>,
     ctx: Arc<datafusion::prelude::SessionContext>,
     properties: Arc<PlanProperties>,
 }
@@ -1183,6 +1194,7 @@ impl DistributedCayenneMergeExec {
         on_keys: Vec<(String, String)>,
         original_sql: String,
         executor_registry: Arc<ExecutorRegistry>,
+        partition_exprs: Arc<dyn PartitionExprResolver>,
         ctx: Arc<datafusion::prelude::SessionContext>,
     ) -> Self {
         let schema = dml_count_schema();
@@ -1193,6 +1205,7 @@ impl DistributedCayenneMergeExec {
             on_keys,
             original_sql,
             executor_registry,
+            partition_exprs,
             ctx,
             properties,
         }
@@ -1252,10 +1265,12 @@ impl ExecutionPlan for DistributedCayenneMergeExec {
         let on_keys = self.on_keys.clone();
         let original_sql = self.original_sql.clone();
         let executor_registry = Arc::clone(&self.executor_registry);
+        let partition_exprs = Arc::clone(&self.partition_exprs);
         let ctx = Arc::clone(&self.ctx);
         let result_schema = dml_count_schema();
         let stream = futures::stream::once(async move {
             validate_partition_compatibility(
+                partition_exprs.as_ref(),
                 &executor_registry,
                 &ctx,
                 &target_table,
@@ -1277,6 +1292,7 @@ impl ExecutionPlan for DistributedCayenneMergeExec {
 }
 
 async fn validate_partition_compatibility(
+    partition_exprs: &dyn PartitionExprResolver,
     registry: &ExecutorRegistry,
     ctx: &datafusion::prelude::SessionContext,
     target_table: &datafusion::common::TableReference,
@@ -1307,18 +1323,8 @@ async fn validate_partition_compatibility(
         }
     }
 
-    let target_partition = crate::datafusion::DataFusion::get_table_partition_expr_from_ctx(
-        ctx,
-        registry,
-        target_table,
-    )
-    .await?;
-    let source_partition = crate::datafusion::DataFusion::get_table_partition_expr_from_ctx(
-        ctx,
-        registry,
-        source_table,
-    )
-    .await?;
+    let target_partition = partition_exprs.resolve(ctx, registry, target_table).await?;
+    let source_partition = partition_exprs.resolve(ctx, registry, source_table).await?;
 
     let target_part_sql_expr: SqlExpr = match (source_partition, target_partition) {
         (None, _) => {
@@ -1386,6 +1392,22 @@ mod tests {
     use runtime_cluster::PartitionStore;
     use runtime_cluster::cluster_state::ClusterStateStore;
 
+    /// Planning never resolves a partition expression; only execution does.
+    #[derive(Debug)]
+    struct NoPartitionExprs;
+
+    #[async_trait::async_trait]
+    impl PartitionExprResolver for NoPartitionExprs {
+        async fn resolve(
+            &self,
+            _: &datafusion::prelude::SessionContext,
+            _: &ExecutorRegistry,
+            _: &datafusion::common::TableReference,
+        ) -> DFResult<Option<String>> {
+            Ok(None)
+        }
+    }
+
     /// An input of several partitions reaches the distributed insert as one,
     /// so the insert forwards every row, not only its input's first partition.
     #[tokio::test]
@@ -1409,6 +1431,7 @@ mod tests {
         let insert: Arc<dyn ExecutionPlan> = Arc::new(DistributedCayenneInsertExec::new(
             datafusion::common::TableReference::bare("t"),
             registry,
+            Arc::new(NoPartitionExprs),
             Arc::new(datafusion::prelude::SessionContext::new()),
             tokio::runtime::Handle::current(),
             input,

@@ -29,7 +29,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use datafusion::error::{DataFusionError, Result as DFResult};
 use datafusion::execution::SessionState;
-use datafusion::logical_expr::{Expr, LogicalPlan, dml::InsertOp};
+use datafusion::logical_expr::{Expr, dml::InsertOp};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::sql::unparser::expr_to_sql;
 use datafusion_dml::{CatalogDmlHandler, DeleteParams, InsertParams, MergeParams, UpdateParams};
@@ -39,7 +39,8 @@ use super::physical_plans::{
     DistributedCayenneDeleteExec, DistributedCayenneInsertExec, DistributedCayenneMergeExec,
     DistributedCayenneUpdateExec,
 };
-use crate::cluster::ExecutorRegistry;
+use data_accelerator_api::catalog::PartitionExprResolver;
+use runtime_cluster::ExecutorRegistry;
 
 /// The row condition of a distributed `DELETE`/`UPDATE`, as predicate
 /// expressions.
@@ -56,58 +57,6 @@ use crate::cluster::ExecutorRegistry;
 ///
 /// [`DataFusionError::Plan`] when the input plan restricts rows in a way these
 /// predicates cannot express.
-pub fn extract_filters(plan: &LogicalPlan, table_name: &str) -> DFResult<Vec<Expr>> {
-    match plan {
-        LogicalPlan::Filter(filter) => Ok(vec![filter.predicate.clone()]),
-        LogicalPlan::Projection(proj) => extract_filters(&proj.input, table_name),
-        LogicalPlan::SubqueryAlias(alias) => extract_filters(&alias.input, table_name),
-        // The one shape that legitimately affects every row: a statement with
-        // no `WHERE`. A filter already pushed into the scan is still a
-        // condition and has to be carried, not dropped.
-        LogicalPlan::TableScan(scan) => Ok(scan.filters.clone()),
-        _ => Err(DataFusionError::Plan(format!(
-            "Failed to plan a distributed statement for table '{table_name}': the rows it affects are restricted in a way that cannot be carried to the table as a row condition, \
-            so every row would be affected instead of the rows the condition selected. \
-            Rewrite the statement so the rows are selected by a condition on the table's own columns. \
-            See: https://spiceai.org/docs/reference/sql"
-        ))),
-    }
-}
-
-/// Extract `(column_name, value_expr)` assignment pairs from an UPDATE input
-/// plan.
-///
-/// The UPDATE input is a `Projection` over a (possibly filtered) `TableScan`.
-/// Each projection expression is either:
-/// - `col AS col` — identity (unchanged column), skipped.
-/// - `<expr> AS col` — SET assignment, included.
-pub fn extract_update_assignments(
-    plan: &LogicalPlan,
-    table_name: &datafusion::common::TableReference,
-) -> DFResult<Vec<(String, Expr)>> {
-    let LogicalPlan::Projection(proj) = plan else {
-        return Ok(Vec::new());
-    };
-
-    let mut assignments = Vec::new();
-    for expr in &proj.expr {
-        let Expr::Alias(alias) = expr else {
-            continue;
-        };
-        let col_name = &alias.name;
-
-        if let Expr::Column(col) = alias.expr.as_ref()
-            && col.name == *col_name
-            && col.relation.as_ref().is_none_or(|r| *r == *table_name)
-        {
-            continue;
-        }
-
-        assignments.push((col_name.clone(), alias.expr.as_ref().clone()));
-    }
-    Ok(assignments)
-}
-
 fn filters_to_sql(filters: &[Expr]) -> DFResult<Option<String>> {
     if filters.is_empty() {
         return Ok(None);
@@ -136,6 +85,7 @@ fn assignments_to_sql(assignments: &[(String, Expr)]) -> DFResult<Vec<(String, S
 pub struct DistributedCayenneDmlHandler {
     executor_registry: Arc<ExecutorRegistry>,
     io_runtime: Option<tokio::runtime::Handle>,
+    partition_exprs: Arc<dyn PartitionExprResolver>,
 }
 
 impl DistributedCayenneDmlHandler {
@@ -143,10 +93,12 @@ impl DistributedCayenneDmlHandler {
     pub fn new(
         executor_registry: Arc<ExecutorRegistry>,
         io_runtime: Option<tokio::runtime::Handle>,
+        partition_exprs: Arc<dyn PartitionExprResolver>,
     ) -> Self {
         Self {
             executor_registry,
             io_runtime,
+            partition_exprs,
         }
     }
 }
@@ -242,6 +194,7 @@ impl CatalogDmlHandler for DistributedCayenneDmlHandler {
         Ok(Arc::new(DistributedCayenneInsertExec::new(
             params.table_name,
             Arc::clone(&self.executor_registry),
+            Arc::clone(&self.partition_exprs),
             ctx,
             io_runtime,
             Arc::clone(input),
@@ -270,6 +223,7 @@ impl CatalogDmlHandler for DistributedCayenneDmlHandler {
             params.on_keys,
             original_sql,
             Arc::clone(&self.executor_registry),
+            Arc::clone(&self.partition_exprs),
             ctx,
         )))
     }

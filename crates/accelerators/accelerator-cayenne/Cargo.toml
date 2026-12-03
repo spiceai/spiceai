@@ -25,6 +25,8 @@ autotests = false
 description = "Cayenne data accelerator: implements data-accelerator-api::DataAccelerator over the native Cayenne engine."
 
 [dependencies]
+runtime-cluster = { path = "../../runtime-cluster" }
+runtime-request-context = { path = "../../runtime-request-context" }
 datafusion-ddl = { path = "../../datafusion-ddl" }
 datafusion-dml = { path = "../../datafusion-dml" }
 runtime-proto = { path = "../../runtime-proto" }
@@ -91,7 +93,6 @@ criterion = { version = "0.7", features = ["html_reports", "async_tokio"] }
 # dependency would be an upward edge. The cache-refresh tests live here because they
 # need this crate's `create_table_provider`.
 runtime-table = { path = "../../runtime-table" }
-spice-table = { path = "../../spice-table" }
 insta.workspace = true
 tracing-subscriber.workspace = true
 tempfile.workspace = true

@@ -73,7 +73,7 @@ use crate::accelerated::refresh::Refresher;
 /// than accepted under a durability guarantee that would not hold.
 fn request_in_transaction(context: &TaskContext) -> bool {
     resolve_request_context(context, false)
-        .is_some_and(|rc| rc.extension::<cayenne::CayenneTransaction>().is_some())
+        .is_some_and(|rc| data_accelerator_api::has_engine_transaction(&rc))
 }
 
 /// The error a write-back dataset returns for a write that is not in a

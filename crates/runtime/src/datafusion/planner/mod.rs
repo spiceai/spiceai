@@ -39,9 +39,9 @@ limitations under the License.
 
 mod create_table;
 mod delete;
+mod dml_filters;
 mod insert;
 mod merge;
-pub mod physical_execs;
 mod update;
 
 use std::sync::Arc;
@@ -126,12 +126,17 @@ impl PlannerContext {
                     ));
                 };
 
-                Ok(Arc::new(
-                    crate::datafusion::cayenne_ddl::DistributedCayenneDmlHandler::new(
-                        Arc::clone(executor_registry),
-                        Some(self.io_runtime.clone()),
-                    ),
-                ) as Arc<dyn CatalogDmlHandler>)
+                let engine = self
+                    .accelerator_engine
+                    .as_ref()
+                    .ok_or_else(data_accelerator_api::planning::engine_unavailable)?;
+                Ok(engine.distributed_dml_handler(
+                    Arc::clone(executor_registry),
+                    Some(self.io_runtime.clone()),
+                    Arc::new(crate::datafusion::RuntimePartitionExprResolver::new(Some(
+                        Arc::clone(engine),
+                    ))),
+                ))
             }
             _ => Ok(self
                 .accelerator_engine

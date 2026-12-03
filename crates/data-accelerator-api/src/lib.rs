@@ -59,10 +59,19 @@ use std::path::PathBuf;
 use std::{any::Any, collections::HashMap, sync::Arc};
 use tokio::sync::RwLock;
 
+pub mod catalog;
+pub mod hooks;
+pub use hooks::{
+    engine_metadata_schema, engine_store, engine_table_statistics, find_engine_store,
+    has_engine_transaction, is_engine_catalog, is_engine_partition_creator, is_engine_table,
+};
 pub mod planning;
+pub mod store;
+pub use catalog::MetadataSchema;
 pub use planning::{
     CayenneOptimizerRules, EnginePhysicalCodec, LocalMergePlanInput, OptimizerConfigSettings,
 };
+pub use store::{AcceleratedStore, EngineTransaction, StagedAppend, TransactionCommitError};
 
 pub mod keep_first;
 pub mod pk_write_guard;
@@ -636,8 +645,19 @@ pub trait DataAccelerator: Send + Sync {
     fn extension_planners(
         &self,
     ) -> Vec<Arc<dyn datafusion::physical_planner::ExtensionPlanner + Send + Sync>>;
-    fn is_engine_table(&self, provider: &dyn TableProvider) -> bool;
     fn physical_codec(&self) -> Arc<dyn EnginePhysicalCodec>;
+
+    /// Starts a multi-statement transaction over this engine's tables.
+    fn begin_transaction(&self) -> Arc<dyn EngineTransaction>;
+
+    /// The partition label recorded for `schema_name.table_name` in one of this
+    /// engine's catalogs, or `None` when `catalog` is not one of them.
+    async fn table_partition_expr(
+        &self,
+        catalog: &dyn datafusion::catalog::CatalogProvider,
+        schema_name: &str,
+        table_name: &str,
+    ) -> Option<Result<Option<String>, catalog::PartitionMetadataReadError>>;
 
     /// Adds the engine's optimizer configuration to a session config.
     fn with_optimizer_config(
@@ -645,6 +665,29 @@ pub trait DataAccelerator: Send + Sync {
         config: datafusion::prelude::SessionConfig,
         settings: OptimizerConfigSettings,
     ) -> datafusion::prelude::SessionConfig;
+
+    /// The DDL handler a cluster scheduler uses for this engine's catalogs.
+    fn distributed_ddl_handler(
+        &self,
+        executor_registry: Arc<runtime_cluster::ExecutorRegistry>,
+    ) -> Arc<dyn datafusion_ddl::CatalogDdlHandler>;
+
+    /// Opens one of this engine's catalogs.
+    ///
+    /// # Errors
+    /// Returns an error if the engine cannot open the catalog.
+    async fn catalog_provider(
+        &self,
+        request: catalog::CatalogProviderRequest,
+    ) -> Result<Arc<dyn data_components::RefreshableCatalogProvider>, store::BoxError>;
+
+    /// The DML handler a cluster scheduler uses for this engine's catalogs.
+    fn distributed_dml_handler(
+        &self,
+        executor_registry: Arc<runtime_cluster::ExecutorRegistry>,
+        io_runtime: Option<tokio::runtime::Handle>,
+        partition_exprs: Arc<dyn catalog::PartitionExprResolver>,
+    ) -> Arc<dyn datafusion_dml::CatalogDmlHandler>;
 
     fn as_any(&self) -> &dyn Any;
 

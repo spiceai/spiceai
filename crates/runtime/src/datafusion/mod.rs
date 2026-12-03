@@ -2533,6 +2533,7 @@ impl DataFusion {
     ) -> Result<Option<String>, DataFusionError> {
         let catalog = self.resolve_catalog_provider(table_reference);
         resolve_table_partition_expr(
+            self.accelerator_engine.as_deref(),
             catalog.as_deref(),
             self.executor_registry().map(Arc::as_ref),
             table_reference,
@@ -2546,6 +2547,7 @@ impl DataFusion {
     /// This is used by `DistributedCayenneInsertExec` which is constructed from the
     /// extension planner and only has access to the session context.
     pub async fn get_table_partition_expr_from_ctx(
+        engine: Option<&dyn data_accelerator_api::DataAccelerator>,
         ctx: &datafusion::prelude::SessionContext,
         executor_registry: &ExecutorRegistry,
         table_reference: &TableReference,
@@ -2553,6 +2555,7 @@ impl DataFusion {
         let catalog_name = table_reference.catalog().unwrap_or(SPICE_DEFAULT_CATALOG);
         let catalog = ctx.catalog(catalog_name);
         let partition_expr = resolve_table_partition_expr(
+            engine,
             catalog.as_deref(),
             Some(executor_registry),
             table_reference,
@@ -8121,6 +8124,32 @@ fn strip_outer_parens(s: String) -> String {
     }
 }
 
+/// Resolves a table's partition expression for the engine's distributed DML,
+/// the same way [`DataFusion::get_table_partition_expr`] does.
+#[derive(Debug)]
+pub(crate) struct RuntimePartitionExprResolver {
+    engine: Option<Arc<dyn data_accelerator_api::DataAccelerator>>,
+}
+
+impl RuntimePartitionExprResolver {
+    pub(crate) fn new(engine: Option<Arc<dyn data_accelerator_api::DataAccelerator>>) -> Self {
+        Self { engine }
+    }
+}
+
+#[async_trait::async_trait]
+impl data_accelerator_api::catalog::PartitionExprResolver for RuntimePartitionExprResolver {
+    async fn resolve(
+        &self,
+        ctx: &datafusion::prelude::SessionContext,
+        registry: &ExecutorRegistry,
+        table: &TableReference,
+    ) -> Result<Option<String>, DataFusionError> {
+        DataFusion::get_table_partition_expr_from_ctx(self.engine.as_deref(), ctx, registry, table)
+            .await
+    }
+}
+
 /// Shared implementation for resolving a table's partition expression from its catalog
 /// provider and optional [`ExecutorRegistry`] metadata.
 ///
@@ -8128,6 +8157,7 @@ fn strip_outer_parens(s: String) -> String {
 /// partition expressions such as `bucket(3, c_nationkey)`), the original SQL expression
 /// string is resolved from [`TablePartitionMetadata`] stored in the partition manager.
 async fn resolve_table_partition_expr(
+    engine: Option<&dyn data_accelerator_api::DataAccelerator>,
     catalog: Option<&dyn CatalogProvider>,
     executor_registry: Option<&ExecutorRegistry>,
     table_reference: &TableReference,
@@ -8135,13 +8165,12 @@ async fn resolve_table_partition_expr(
     let schema_name = table_reference.schema().unwrap_or(SPICE_DEFAULT_SCHEMA);
 
     let expr_string = if let Some(catalog) = catalog
-        && let Some(aware) = cayenne_ddl::as_partition_aware(catalog)
-    {
-        aware
-            .table_partition_expr(schema_name, table_reference.table())
+        && let Some(engine) = engine
+        && let Some(recorded) = engine
+            .table_partition_expr(catalog, schema_name, table_reference.table())
             .await
-            .boxed()
-            .map_err(DataFusionError::External)?
+    {
+        recorded.boxed().map_err(DataFusionError::External)?
     } else {
         None
     };

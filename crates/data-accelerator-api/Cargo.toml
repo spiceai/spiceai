@@ -10,6 +10,9 @@ rust-version.workspace = true
 version.workspace = true
 
 [dependencies]
+data_components = { path = "../data_components" }
+runtime-cluster = { path = "../runtime-cluster" }
+runtime-request-context = { path = "../runtime-request-context" }
 datafusion-ddl = { path = "../datafusion-ddl" }
 datafusion-dml = { path = "../datafusion-dml" }
 app = { path = "../app" }

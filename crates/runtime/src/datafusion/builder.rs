@@ -34,8 +34,8 @@ use crate::{
 use crate::{dataaccelerator::AcceleratorEngineRegistry, datafusion::SPICE_SCP_SCHEMA};
 use cache::Caching;
 pub(crate) use data_accelerator_api::CayenneOptimizerRules;
-use data_accelerator_api::upsert_dedup::UpsertDedupTableProvider;
 use data_accelerator_api::DataAccelerator;
+use data_accelerator_api::upsert_dedup::UpsertDedupTableProvider;
 use data_components::poly::PolyTableProvider;
 use datafusion::catalog::TableProvider;
 use datafusion::logical_expr::ScalarUDF;
@@ -1122,9 +1122,10 @@ impl DataFusionBuilder {
 
                 // Distributed Cayenne DDL analyzer rule.
                 Some(
-                    Arc::new(super::cayenne_ddl::DistributedCayenneDdlHandler::new(
-                        Arc::clone(executor_registry),
-                    )) as Arc<dyn datafusion_ddl::CatalogDdlHandler>,
+                    self.accelerator_engine.as_ref().map_or_else(
+                        || Arc::new(MissingEngineDdlHandler) as Arc<dyn datafusion_ddl::CatalogDdlHandler>,
+                        |engine| engine.distributed_ddl_handler(Arc::clone(executor_registry)),
+                    ),
                 )
             } else {
                 Some(self.accelerator_engine.as_ref().map_or_else(
@@ -1268,14 +1269,11 @@ fn with_spice_logical_optimizers(
 
     insert_regexp_match_null_check_rewrite(&mut optimizer_rules);
     if let Some(engine) = accelerator_engine {
-        let predicate_engine = Arc::clone(engine);
         engine.install_logical_rules(
             &mut optimizer_rules,
             cayenne_optimizer_rules,
             cte_materialization,
-            Arc::new(move |provider| {
-                is_cayenne_accelerated_table_provider(provider, predicate_engine.as_ref())
-            }),
+            Arc::new(is_cayenne_accelerated_table_provider),
         );
     }
     if accelerator_engine.is_some() && cayenne_optimizer_rules.join_reorder() {
@@ -1327,32 +1325,30 @@ fn insert_cayenne_join_reorder_rule(rules: &mut Vec<Arc<dyn OptimizerRule + Send
     }
 }
 
-fn is_cayenne_accelerated_table_provider(
-    provider: &dyn TableProvider,
-    engine: &dyn DataAccelerator,
-) -> bool {
-    if is_cayenne_table_provider(provider, engine) {
+fn is_cayenne_accelerated_table_provider(provider: &dyn TableProvider) -> bool {
+    if is_cayenne_table_provider(provider) {
         return true;
     }
 
     spice_table::find_layer::<AcceleratedTable>(provider, spice_table::LayerWalk::Read)
-        .is_some_and(|table| is_cayenne_table_provider(table.get_accelerator().as_ref(), engine))
+        .is_some_and(|table| is_cayenne_table_provider(table.get_accelerator().as_ref()))
 }
 
-fn is_cayenne_table_provider(provider: &dyn TableProvider, engine: &dyn DataAccelerator) -> bool {
-    if engine.is_engine_table(provider) || has_cayenne_accelerator_metadata(provider) {
+fn is_cayenne_table_provider(provider: &dyn TableProvider) -> bool {
+    if data_accelerator_api::is_engine_table(provider) || has_cayenne_accelerator_metadata(provider)
+    {
         return true;
     }
 
     if let Some(poly) =
         spice_table::find_layer::<PolyTableProvider>(provider, spice_table::LayerWalk::Write)
     {
-        return is_cayenne_table_provider(poly.writer().as_ref(), engine)
-            || is_cayenne_table_provider(poly.get_federated_table_provider().as_ref(), engine);
+        return is_cayenne_table_provider(poly.writer().as_ref())
+            || is_cayenne_table_provider(poly.get_federated_table_provider().as_ref());
     }
 
     if let Some(dedup) = provider.downcast_ref::<UpsertDedupTableProvider>() {
-        return is_cayenne_table_provider(dedup.inner().as_ref(), engine);
+        return is_cayenne_table_provider(dedup.inner().as_ref());
     }
 
     false
@@ -1574,7 +1570,6 @@ pub(crate) fn coordinated_mem_tier_budget(
     let ceiling = base_ceiling.max(float_room.min(total_memory / MEM_TIER_FLOAT_CEILING_FRACTION));
     remainder.clamp(floor, ceiling)
 }
-
 
 /// Fraction (1/N) of the runtime memory limit budgeted for the opt-in
 /// `CayenneJoinRewriter` exact in-list join accumulator.
@@ -3988,8 +3983,7 @@ mod tests {
         .into_table();
 
         assert!(super::is_cayenne_accelerated_table_provider(
-            provider.as_ref(),
-            &accelerator_cayenne::CayenneAccelerator::default(),
+            provider.as_ref()
         ));
     }
 

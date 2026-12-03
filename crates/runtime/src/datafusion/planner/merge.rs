@@ -202,7 +202,7 @@ fn extract_table_ref(factor: &TableFactor, role: &str) -> DFResult<(String, Opti
 /// Validate that the target table does not have `primary_key` or `on_conflict`
 /// configured, which would conflict with MERGE's delete+insert execution.
 ///
-/// Uses the Cayenne metadata catalog directly (via `CayenneSchemaProvider`)
+/// Uses the Cayenne metadata catalog directly (through the engine's metastore view)
 /// rather than downcasting the `TableProvider`, because partitioned tables
 /// are wrapped in `PartitionTableProvider` which doesn't expose the inner
 /// `CayenneTableProvider`.
@@ -211,8 +211,6 @@ async fn validate_target_metadata(
     target_ref: &TableReference,
     target_name: &str,
 ) -> DFResult<()> {
-    use cayenne::CayenneSchemaProvider;
-
     let catalog_name = target_ref.catalog().unwrap_or(SPICE_DEFAULT_CATALOG);
     let schema_name = target_ref.schema().unwrap_or(SPICE_DEFAULT_SCHEMA);
     let table_name = target_ref.table();
@@ -225,32 +223,30 @@ async fn validate_target_metadata(
         .schema(schema_name)
         .ok_or_else(|| DataFusionError::Plan(format!("Schema '{schema_name}' not found")))?;
 
-    // Downcast to CayenneSchemaProvider to access the metadata catalog.
-    // This works for all Cayenne table shapes (plain and partitioned).
-    let Some(cayenne_schema) = schema.downcast_ref::<CayenneSchemaProvider>() else {
+    // The engine's metastore view of the schema covers every Cayenne table
+    // shape (plain and partitioned).
+    let Some(cayenne_schema) = data_accelerator_api::engine_metadata_schema(Arc::clone(&schema))
+    else {
         // Not a Cayenne schema — skip validation (caller already verified
         // this is a Cayenne catalog table via `is_cayenne_table`).
         return Ok(());
     };
 
     let full_name = format!("{schema_name}/{table_name}");
-    let metadata = cayenne_schema
-        .metadata_catalog()
-        .get_table(&full_name)
-        .await
-        .map_err(|e| {
+    let (has_primary_key, has_on_conflict) =
+        cayenne_schema.key_settings(&full_name).await.map_err(|e| {
             DataFusionError::Plan(format!(
                 "Failed to read metadata for table '{target_name}': {e}"
             ))
         })?;
 
-    if !metadata.primary_key.is_empty() {
+    if has_primary_key {
         return Err(DataFusionError::Plan(format!(
             "MERGE is not supported on table '{target_name}' because it has a primary key configured. \
              MERGE uses delete+insert execution which conflicts with primary key on-conflict behavior."
         )));
     }
-    if metadata.on_conflict.is_some() {
+    if has_on_conflict {
         return Err(DataFusionError::Plan(format!(
             "MERGE is not supported on table '{target_name}' because it has on_conflict configured."
         )));

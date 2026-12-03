@@ -1022,13 +1022,55 @@ mod tests {
         ) -> Vec<Arc<dyn datafusion::physical_planner::ExtensionPlanner + Send + Sync>> {
             Vec::new()
         }
-        fn is_engine_table(&self, _provider: &dyn datafusion::catalog::TableProvider) -> bool {
-            false
-        }
         fn physical_codec(&self) -> Arc<dyn data_accelerator_api::EnginePhysicalCodec> {
             data_accelerator_api::DataAccelerator::physical_codec(
                 &accelerator_cayenne::CayenneAccelerator::default(),
             )
+        }
+        fn begin_transaction(&self) -> Arc<dyn data_accelerator_api::EngineTransaction> {
+            data_accelerator_api::DataAccelerator::begin_transaction(
+                &accelerator_cayenne::CayenneAccelerator::default(),
+            )
+        }
+        async fn catalog_provider(
+            &self,
+            _: data_accelerator_api::catalog::CatalogProviderRequest,
+        ) -> Result<
+            Arc<dyn data_components::RefreshableCatalogProvider>,
+            data_accelerator_api::store::BoxError,
+        > {
+            Err("test accelerator opens no catalogs".into())
+        }
+        fn distributed_ddl_handler(
+            &self,
+            registry: Arc<runtime_cluster::ExecutorRegistry>,
+        ) -> Arc<dyn datafusion_ddl::CatalogDdlHandler> {
+            data_accelerator_api::DataAccelerator::distributed_ddl_handler(
+                &accelerator_cayenne::CayenneAccelerator::default(),
+                registry,
+            )
+        }
+        fn distributed_dml_handler(
+            &self,
+            registry: Arc<runtime_cluster::ExecutorRegistry>,
+            io_runtime: Option<tokio::runtime::Handle>,
+            partition_exprs: Arc<dyn data_accelerator_api::catalog::PartitionExprResolver>,
+        ) -> Arc<dyn datafusion_dml::CatalogDmlHandler> {
+            data_accelerator_api::DataAccelerator::distributed_dml_handler(
+                &accelerator_cayenne::CayenneAccelerator::default(),
+                registry,
+                io_runtime,
+                partition_exprs,
+            )
+        }
+        async fn table_partition_expr(
+            &self,
+            _: &dyn datafusion::catalog::CatalogProvider,
+            _: &str,
+            _: &str,
+        ) -> Option<Result<Option<String>, data_accelerator_api::catalog::PartitionMetadataReadError>>
+        {
+            None
         }
         fn with_optimizer_config(
             &self,

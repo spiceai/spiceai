@@ -30,7 +30,7 @@ use datafusion::logical_expr::{Extension, LogicalPlan};
 use datafusion_dml::{CatalogDmlHandler, DmlExtensionNode, DmlNodeOp, UpdateParams};
 use datafusion_expr::DmlStatement;
 
-use crate::datafusion::cayenne_ddl::dml_planner::{extract_filters, extract_update_assignments};
+use super::dml_filters::{extract_filters, extract_update_assignments};
 
 /// Wrap a `DataFusion` `DmlStatement` (UPDATE) into a generic DML extension
 /// node for forwarding to executor nodes.

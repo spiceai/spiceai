@@ -1560,7 +1560,6 @@ pub(crate) async fn evaluate_acked_tables_readiness(datafusion: &DataFusion) {
 /// for Cayenne tables are forwarded to the executor.
 pub(crate) async fn discover_cayenne_tables(datafusion: &DataFusion) -> Vec<TableReference> {
     use crate::datafusion::cayenne_ddl::is_cayenne_catalog;
-    use cayenne::CayenneSchemaProvider;
 
     let mut tables = Vec::new();
     let mut seen = HashSet::new();
@@ -1577,25 +1576,13 @@ pub(crate) async fn discover_cayenne_tables(datafusion: &DataFusion) -> Vec<Tabl
             };
 
             // Prefer metadata-catalog discovery to avoid relying on in-memory schema cache.
-            if let Some(cayenne_schema) = schema.downcast_ref::<CayenneSchemaProvider>() {
-                let namespace_prefix = format!("{}/", cayenne_schema.namespace());
-                match cayenne_schema.metadata_catalog().list_table_names().await {
-                    Ok(all_table_names) => {
-                        for full_name in all_table_names {
-                            let Some(short_name) = full_name.strip_prefix(&namespace_prefix) else {
-                                continue;
-                            };
-                            // Listing the metadata catalog reaches tables the
-                            // catalog's include/exclude withheld, which the
-                            // schema provider itself never registered.
-                            if !cayenne_schema.selects_table(short_name) {
-                                continue;
-                            }
-                            let key = (
-                                catalog_name.clone(),
-                                schema_name.clone(),
-                                short_name.to_string(),
-                            );
+            if let Some(cayenne_schema) =
+                data_accelerator_api::engine_metadata_schema(Arc::clone(&schema))
+            {
+                match cayenne_schema.selected_table_names().await {
+                    Ok(short_names) => {
+                        for short_name in short_names {
+                            let key = (catalog_name.clone(), schema_name.clone(), short_name);
                             if seen.insert(key.clone()) {
                                 tables.push(TableReference::full(key.0, key.1, key.2));
                             }

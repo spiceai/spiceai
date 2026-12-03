@@ -1,0 +1,262 @@
+/*
+Copyright 2024-2026 The Spice.ai OSS Authors
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+     https://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+//! [`AcceleratedStore`] over a Cayenne table.
+
+use std::any::Any;
+use std::sync::Arc;
+
+use arrow::array::ArrayRef;
+use arrow_schema::SchemaRef;
+use async_trait::async_trait;
+use cayenne::CayenneTransaction;
+use cayenne::{CayenneStagedAppend, CayenneTableProvider};
+use data_accelerator_api::store::BoxError;
+use data_accelerator_api::{
+    AcceleratedStore, EngineTransaction, StagedAppend, TransactionCommitError,
+};
+use datafusion::catalog::TableProvider;
+use datafusion::common::Statistics;
+use datafusion::error::DataFusionError;
+use datafusion::execution::SendableRecordBatchStream;
+use datafusion::execution::runtime_env::RuntimeEnv;
+
+#[derive(Debug)]
+pub struct CayenneStore(pub Arc<CayenneTableProvider>);
+
+impl CayenneStore {
+    /// A handle on a write clone of `provider`, which is what every runtime
+    /// write path has used to drive a Cayenne table.
+    pub fn for_write(provider: &CayenneTableProvider) -> Arc<dyn AcceleratedStore> {
+        Arc::new(Self(Arc::new(provider.clone_for_write_operations())))
+    }
+
+    #[must_use]
+    pub fn provider(&self) -> &CayenneTableProvider {
+        &self.0
+    }
+}
+
+#[async_trait]
+impl AcceleratedStore for CayenneStore {
+    fn table_provider(&self) -> Arc<dyn TableProvider> {
+        Arc::clone(&self.0) as Arc<dyn TableProvider>
+    }
+
+    fn clone_for_write(&self) -> Arc<dyn AcceleratedStore> {
+        Self::for_write(&self.0)
+    }
+
+    async fn quiesce(&self) {
+        self.0.quiesce().await;
+    }
+
+    async fn begin_staged_append(
+        &self,
+        data: SendableRecordBatchStream,
+        target_partitions: usize,
+    ) -> datafusion::error::Result<Box<dyn StagedAppend>> {
+        let staged = self
+            .0
+            .begin_staged_append(data, target_partitions)
+            .await
+            .map_err(DataFusionError::from)?;
+        Ok(Box::new(CayenneStaged(staged)))
+    }
+
+    fn is_durable_write_back(&self) -> bool {
+        self.0.is_durable_write_back()
+    }
+
+    async fn takes_versioned_append(&self) -> bool {
+        self.0.takes_versioned_append().await
+    }
+
+    async fn prepare_scan_view_for_reads(&self) {
+        self.0.prepare_scan_view_for_reads().await;
+    }
+
+    async fn hold_file_deletions(&self) -> Box<dyn Any + Send> {
+        Box::new(self.0.hold_file_deletions().await)
+    }
+
+    async fn persist_lookup_index_for_snapshot(&self) -> Box<dyn Any + Send> {
+        Box::new(self.0.persist_lookup_index_for_snapshot().await)
+    }
+
+    fn pk_column_names(&self) -> Vec<String> {
+        self.0.pk_column_names()
+    }
+
+    fn table_schema(&self) -> SchemaRef {
+        self.0.table_schema()
+    }
+
+    fn runtime_env(&self) -> Arc<RuntimeEnv> {
+        self.0.runtime_env()
+    }
+
+    async fn dirty_key_count(&self) -> Result<i64, BoxError> {
+        Ok(self.0.dirty_key_count().await?)
+    }
+
+    async fn list_dirty_keys(
+        &self,
+        limit: usize,
+        after: Option<&(i64, Vec<u8>)>,
+    ) -> Result<Vec<(Vec<u8>, i64)>, BoxError> {
+        Ok(self.0.list_dirty_keys(limit, after).await?)
+    }
+
+    fn decode_pk_keys(&self, pk_bytes: &[Vec<u8>]) -> Result<Vec<ArrayRef>, BoxError> {
+        Ok(self.0.decode_pk_keys(pk_bytes)?)
+    }
+
+    async fn clear_dirty_keys(&self, keys: &[(Vec<u8>, i64)]) -> Result<(), BoxError> {
+        Ok(self.0.clear_dirty_keys(keys).await?)
+    }
+
+    fn optimizer_table_statistics(&self) -> Option<Statistics> {
+        self.0.optimizer_table_statistics()
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn into_any(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
+        self
+    }
+}
+
+pub struct CayenneStaged(pub CayenneStagedAppend);
+
+#[async_trait]
+impl StagedAppend for CayenneStaged {
+    fn row_count(&self) -> u64 {
+        self.0.row_count()
+    }
+
+    async fn commit(self: Box<Self>) -> datafusion::error::Result<u64> {
+        self.0.commit().await.map_err(DataFusionError::from)
+    }
+
+    async fn rollback(self: Box<Self>) -> datafusion::error::Result<()> {
+        self.0.rollback().await.map_err(DataFusionError::from)
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+/// Recovers the owned Cayenne table behind a handle this engine created.
+fn into_provider(store: Arc<dyn AcceleratedStore>) -> Option<CayenneTableProvider> {
+    let store = store.into_any().downcast::<CayenneStore>().ok()?;
+    let provider = match Arc::try_unwrap(store) {
+        Ok(CayenneStore(provider)) => provider,
+        Err(shared) => Arc::clone(&shared.0),
+    };
+    Some(Arc::try_unwrap(provider).unwrap_or_else(|shared| shared.clone_for_write_operations()))
+}
+
+pub struct CayenneEngineTransaction(pub CayenneTransaction);
+
+#[async_trait]
+impl EngineTransaction for CayenneEngineTransaction {
+    async fn register(&self, store: Arc<dyn AcceleratedStore>) -> String {
+        let Some(provider) = into_provider(store) else {
+            return String::new();
+        };
+        let token = provider.transaction_write_token().await;
+        let table_id = provider.table_id().to_string();
+        self.0.register(table_id.clone(), token, provider);
+        table_id
+    }
+
+    async fn register_read(&self, store: Arc<dyn AcceleratedStore>) {
+        let Some(provider) = into_provider(store) else {
+            return;
+        };
+        let table_id = provider.table_id().to_string();
+        if !self.0.is_participant(&table_id) {
+            let token = provider.transaction_write_token().await;
+            self.0.register(table_id, token, provider);
+        }
+    }
+
+    fn install(&self, request_context: &runtime_request_context::RequestContext) {
+        request_context.insert_extension(self.0.clone());
+    }
+
+    async fn commit(&self) -> Result<(), TransactionCommitError> {
+        match self.0.commit().await {
+            Ok(_summary) => Ok(()),
+            Err(cayenne::provider::Error::WriteConflict { table }) => {
+                Err(TransactionCommitError::WriteConflict { table })
+            }
+            Err(e) => Err(TransactionCommitError::Publish(e.to_string())),
+        }
+    }
+
+    async fn abort(&self) {
+        self.0.abort().await;
+    }
+}
+
+/// [`MetadataSchema`] over a Cayenne catalog schema.
+pub struct CayenneMetadataSchema(pub Arc<dyn datafusion::catalog::SchemaProvider>);
+
+impl CayenneMetadataSchema {
+    fn schema(&self) -> Option<&cayenne::CayenneSchemaProvider> {
+        self.0.downcast_ref::<cayenne::CayenneSchemaProvider>()
+    }
+}
+
+#[async_trait]
+impl data_accelerator_api::MetadataSchema for CayenneMetadataSchema {
+    fn table_sync(&self, name: &str) -> Option<Arc<dyn TableProvider>> {
+        self.schema()?.table_sync(name)
+    }
+
+    async fn selected_table_names(&self) -> Result<Vec<String>, BoxError> {
+        let Some(schema) = self.schema() else {
+            return Ok(Vec::new());
+        };
+        let namespace_prefix = format!("{}/", schema.namespace());
+        let all_table_names = schema.metadata_catalog().list_table_names().await?;
+        Ok(all_table_names
+            .into_iter()
+            .filter_map(|full_name| {
+                let short_name = full_name.strip_prefix(&namespace_prefix)?;
+                schema
+                    .selects_table(short_name)
+                    .then(|| short_name.to_string())
+            })
+            .collect())
+    }
+
+    async fn key_settings(&self, full_name: &str) -> Result<(bool, bool), BoxError> {
+        let Some(schema) = self.schema() else {
+            return Ok((false, false));
+        };
+        let metadata = schema.metadata_catalog().get_table(full_name).await?;
+        Ok((
+            !metadata.primary_key.is_empty(),
+            metadata.on_conflict.is_some(),
+        ))
+    }
+}

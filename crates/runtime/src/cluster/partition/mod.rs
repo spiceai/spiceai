@@ -184,8 +184,7 @@ pub(crate) async fn local_executor_table_statistics(
     // `TableProvider::statistics` — available even while position-based deletions
     // are pending (the CDC case). Encode NDV into the reported max so it survives
     // `UnionExec` over the per-executor scans.
-    if let Some(cayenne) = provider.downcast_ref::<cayenne::CayenneTableProvider>()
-        && let Some(mut stats) = cayenne.optimizer_table_statistics()
+    if let Some(mut stats) = data_accelerator_api::engine_table_statistics(provider.as_ref())
         && stats.num_rows.get_value().is_some()
     {
         encode_ndv_into_bounds(&mut stats);
