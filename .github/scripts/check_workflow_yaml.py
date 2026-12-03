@@ -515,6 +515,10 @@ def check_share_off_trunk(jobs: dict) -> list[str]:
 # `"$venv/bin/pip"''`, which bash reads as the same word), then any options before the `install` subcommand.
 PIP_INSTALL = re.compile(r"(?<![\w-])pip(?:3(?:\.\d+)?)?[\"']*(?:\s+-[\w-]+(?:[= ](?!install\b)[^\s-]\S*)?)*\s+install\b")
 REQUIRE_HASHES = re.compile(r"(?:^|\s)--require-hashes(?:\s|$)")
+# An empty quoted string next to other characters adds nothing to the word bash builds, so
+# `pip ''install`, `pi""p install` and `pip -q'' install` all run `pip install`: these are dropped
+# before a command is matched. (A command named by a variable, such as `$PIP install`, is not read.)
+EMPTY_QUOTES = re.compile(r"''|\"\"")
 SECRET_OTHER_THAN_TOKEN = re.compile(r"\bsecrets\s*(?:\.\s*(?!GITHUB_TOKEN\b)[A-Za-z_]|\[)")
 
 
@@ -526,7 +530,8 @@ def _pip_installs_without_hashes(script: str) -> list[str]:
         # A comment after the command says nothing about what pip is told.
         line = re.sub(r"(?:^|\s)#.*$", "", line)
         for command in re.split(r"&&|\|\||;|\|", line):
-            if PIP_INSTALL.search(command) and not REQUIRE_HASHES.search(command):
+            words = EMPTY_QUOTES.sub("", command)
+            if PIP_INSTALL.search(words) and not REQUIRE_HASHES.search(words):
                 found.append(command.strip())
     return found
 

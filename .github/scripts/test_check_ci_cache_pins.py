@@ -385,12 +385,28 @@ class CheckCiCachePinsTest(unittest.TestCase):
         hashed = '"$RUNNER_TEMP/spicescript-sqlite/bin/python" -m pip install --require-hashes'
         self.assertIn(hashed, text)
         # bash joins an empty quoted string to the word before it, so the second is still `pip install`.
-        for pip in ('"$RUNNER_TEMP/spicescript-sqlite/bin/pip"', '"$RUNNER_TEMP/spicescript-sqlite/bin/pip"\'\''):
-            with self.subTest(pip=pip):
-                path.write_text(text.replace(hashed, f"{pip} install requests\n        {hashed}"))
+        for unhashed in ('"$RUNNER_TEMP/spicescript-sqlite/bin/pip" install requests',
+                         '"$RUNNER_TEMP/spicescript-sqlite/bin/pip"\'\' -q install requests',
+                         "python3 -m pip ''install requests", "pip install requests  # --require-hashes"):
+            with self.subTest(unhashed=unhashed):
+                path.write_text(text.replace(hashed, f"{unhashed}\n        {hashed}"))
                 result = self.run_check()
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-                self.assertIn(f"runs `{pip} install requests` without --require-hashes", result.stdout)
+                self.assertIn(f"runs `{unhashed.split('  #')[0]}` without --require-hashes", result.stdout)
+        # A hashed install on the same line does not cover another command on it.
+        path.write_text(text.replace(hashed, "pip install requests && " + hashed))
+        result = self.run_check()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("runs `pip install requests` without --require-hashes", result.stdout)
+
+    def test_both_checks_read_a_pip_install_the_same_way(self):
+        sys.path.insert(0, str(ROOT / ".github" / "scripts"))
+        import check_ci_cache_pins
+        import check_workflow_yaml
+
+        for name in ("PIP_INSTALL", "REQUIRE_HASHES", "EMPTY_QUOTES"):
+            with self.subTest(name=name):
+                self.assertEqual(getattr(check_ci_cache_pins, name).pattern, getattr(check_workflow_yaml, name).pattern)
 
     def test_the_ducklake_bootstrap_pins_the_newest_listed_duckdb(self):
         path = self.tmp / "test/duckdb_versions.json"

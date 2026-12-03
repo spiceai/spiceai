@@ -109,6 +109,11 @@ DUCKDB_VERSIONS = ROOT / "test" / "duckdb_versions.json"
 REQUIREMENT = re.compile(
     r"([A-Za-z0-9][A-Za-z0-9._-]*)==([A-Za-z0-9][A-Za-z0-9._+!-]*)\s*(?:;(?:(?!--hash=).)*)?((?:\s*--hash=sha256:[0-9a-f]{64})+)\s*"
 )
+# A `pip install` command, read as check_workflow_yaml.py reads it: the same pattern
+# (test_check_ci_cache_pins.py keeps the two equal), with empty quoted strings dropped first.
+PIP_INSTALL = re.compile(r"(?<![\w-])pip(?:3(?:\.\d+)?)?[\"']*(?:\s+-[\w-]+(?:[= ](?!install\b)[^\s-]\S*)?)*\s+install\b")
+REQUIRE_HASHES = re.compile(r"(?:^|\s)--require-hashes(?:\s|$)")
+EMPTY_QUOTES = re.compile(r"''|\"\"")
 SHELL_VARIABLE = re.compile(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?")
 SETUP_PDFIUM = ROOT / ".github" / "actions" / "setup-pdfium" / "action.yml"
 # The arms of setup-pdfium's `case "$(uname -s)-$(uname -m)"`, such as
@@ -316,6 +321,19 @@ def _logical_lines(text: str) -> list:
     return text.replace("\\\n", " ").splitlines()
 
 
+def _pip_installs(text: str) -> list:
+    """Each `pip install` command in a file, as (the command, whether it passes --require-hashes)."""
+    installs = []
+    for line in _logical_lines(text):
+        # A comment after the command says nothing about what pip is told.
+        line = re.sub(r"(?:^|\s)#.*$", "", line)
+        for command in re.split(r"&&|\|\||;|\|", line):
+            words = EMPTY_QUOTES.sub("", command)
+            if PIP_INSTALL.search(words):
+                installs.append((command.strip(), words, bool(REQUIRE_HASHES.search(words))))
+    return installs
+
+
 def requirements_errors() -> list:
     """Each requirements file pins and hashes every requirement; each installer passes --require-hashes."""
     errors = []
@@ -337,13 +355,13 @@ def requirements_errors() -> list:
             else:
                 pinned.setdefault(name, {})[match.group(1).lower().replace("_", "-")] = match.group(2)
         for user in users:
-            installs = [line for line in _logical_lines((ROOT / user).read_text()) if re.search(r"\bpip3?(?:\.\d+)?[\"']*\s+install\b", line)]
-            if not any(path.name in line and "--require-hashes" in line for line in installs):
+            installs = _pip_installs((ROOT / user).read_text())
+            if not any(path.name in words and hashed for _, words, hashed in installs):
                 errors.append(f"{user} does not install {name} with `pip install --require-hashes -r`.")
-            for line in installs:
-                if "--require-hashes" not in line:
+            for command, _, hashed in installs:
+                if not hashed:
                     errors.append(
-                        f"{user} runs `{line.strip()[:100]}` without --require-hashes; install from a hashed "
+                        f"{user} runs `{command[:100]}` without --require-hashes; install from a hashed "
                         "requirements file listed in REQUIREMENTS instead."
                     )
     duckdb = pinned.get(DUCKLAKE_REQUIREMENTS, {}).get("duckdb")
