@@ -36,8 +36,9 @@ remote() { git --git-dir="$FAKE_REMOTE" "$@"; }
 case "$1 $2" in
   "release view") jq -r "$jq_expr" <<<"$FAKE_RELEASE_JSON" ;;
   "pr list")
-    # The listed pull requests stand for open ones into trunk: refuse a call that asks for others.
-    for want in "--base trunk" "--state open"; do
+    # The listed pull requests stand for open ones from release-digests/<tag> into trunk: refuse a
+    # call that asks for others.
+    for want in "--head release-digests/$RELEASE_TAG" "--base trunk" "--state open"; do
       case " $* " in
         *" $want "*) ;;
         *) echo "fake gh: pr list must ask for $want" >&2; exit 1 ;;
@@ -425,7 +426,9 @@ class RecordDigestsJobTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertNotIn("which an earlier attempt pushed", proc.stdout)
         self.assertTrue(self.remote_branch(), "the job pushed release-digests/<tag> itself")
-        self.assertIn(f"--head release-digests/{self.TAG}", self.log.read_text())
+        creates = [line for line in self.log.read_text().splitlines() if line.startswith("gh pr create")]
+        self.assertEqual(len(creates), 1, creates)
+        self.assertIn(f"--head release-digests/{self.TAG}", creates[0])
 
     def test_an_open_pull_request_whose_branch_moves_while_it_is_checked_fails(self):
         first = self.open_pr(self.checkout("attempt-1"))
