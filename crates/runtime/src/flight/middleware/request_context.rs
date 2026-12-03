@@ -454,6 +454,9 @@ mod tests {
         }
     }
 
+    /// The four status codes each async-action call observed.
+    type ObservedCodes = Arc<Mutex<Vec<[tonic::Code; 4]>>>;
+
     /// Terminal service that invokes the four Flight async-query actions with a
     /// body no handler can parse, and records the status code each returns. An
     /// `Unavailable` code means the handler found no job executor in the
@@ -461,7 +464,7 @@ mod tests {
     /// reject the body.
     #[derive(Clone)]
     struct CallAsyncActions {
-        codes: Arc<Mutex<Vec<[tonic::Code; 4]>>>,
+        codes: ObservedCodes,
     }
 
     impl Service<http::Request<Body>> for CallAsyncActions {
@@ -510,10 +513,7 @@ mod tests {
 
     fn async_actions_service(
         job_executor: Option<JobExecutorHandle>,
-    ) -> (
-        RequestContextMiddleware<CallAsyncActions>,
-        Arc<Mutex<Vec<[tonic::Code; 4]>>>,
-    ) {
+    ) -> (RequestContextMiddleware<CallAsyncActions>, ObservedCodes) {
         let df = Arc::new(
             DataFusionBuilder::new(
                 RuntimeStatus::new(),
