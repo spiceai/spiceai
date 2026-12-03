@@ -2223,6 +2223,91 @@ mod tests {
         );
     }
 
+    /// Runs one recovery sweep over the stopped scheduler's queued public job, with `fault` (if
+    /// any) armed on the take-over write, then a later sweep once the job is past the unheld
+    /// grace period, and returns what this scheduler holds after the first sweep and the job
+    /// as stored after each sweep.
+    async fn take_over_queued_with(
+        fault: Option<object_store_sim::fault::Fault>,
+    ) -> ((usize, usize), JobState, JobState) {
+        let inner: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+        let job = job_written_by(&inner, "node-gone", PUBLIC_JOB_OWNER).await;
+        let faults = Arc::new(object_store_sim::fault::FaultStore::new(inner));
+        if let Some(fault) = fault {
+            faults.arm(object_store_sim::Op::Cas, |_| true, fault);
+        }
+        let store: Arc<dyn object_store::ObjectStore> = Arc::clone(&faults) as _;
+        let job_store = Arc::new(JobStore::new(store, "test", "node-1"));
+        let executor = limited_executor(Arc::clone(&job_store), QUEUE_ONLY);
+        executor
+            .recover_queued(
+                std::slice::from_ref(&job),
+                &std::collections::HashSet::new(),
+            )
+            .await;
+        let held = executor.runner.budgets.counts(PUBLIC_JOB_OWNER);
+        let after_take_over = job_store.get_job(&job.job_id).await.expect("exists");
+
+        // A later sweep, by when the job is older than the grace an unheld job gets.
+        let mut listed = after_take_over.clone();
+        listed.created_at_ms = listed.created_at_ms.saturating_sub(UNHELD_GRACE_MS + 1_000);
+        executor
+            .recover_queued(&[listed], &std::collections::HashSet::new())
+            .await;
+        let after_next_sweep = job_store.get_job(&job.job_id).await.expect("exists");
+        (held, after_take_over, after_next_sweep)
+    }
+
+    /// A queued public job taken over from a stopped scheduler is held here and stays queued.
+    #[tokio::test]
+    async fn a_taken_over_queued_job_is_held_here() {
+        let (held, taken, later) = take_over_queued_with(None).await;
+        assert_eq!(
+            (taken.status, taken.scheduler_node.as_deref()),
+            (JobStatus::Pending, Some("node-1"))
+        );
+        assert_eq!(held, (0, 1), "queued here");
+        assert_eq!(later.status, JobStatus::Pending, "a held job is not failed");
+    }
+
+    /// The take-over write lands, but its answer is lost (`DropResponse`), or looks like a
+    /// conflict because the object store client retried a 5xx and the retry failed its
+    /// condition (`RetriedConflict`). This scheduler now owns the job in storage, so it must
+    /// hold it, as it does when the answer arrives.
+    #[tokio::test]
+    async fn a_taken_over_queued_job_is_held_when_the_take_over_answer_is_lost() {
+        use object_store_sim::fault::Fault;
+        for fault in [Fault::DropResponse, Fault::RetriedConflict] {
+            assert_taken_over_queued_job_is_held(fault).await;
+        }
+    }
+
+    async fn assert_taken_over_queued_job_is_held(fault: object_store_sim::fault::Fault) {
+        let (held, taken, later) = take_over_queued_with(Some(fault)).await;
+        let observed = format!(
+            "{fault:?}: after the take-over: stored {:?} on {:?}, held here {held:?}; after the next sweep: stored {:?}, error {:?}",
+            taken.status,
+            taken.scheduler_node,
+            later.status,
+            later.error.as_ref().map(|e| e.message.as_str()),
+        );
+        assert_eq!(
+            (taken.status, taken.scheduler_node.as_deref()),
+            (JobStatus::Pending, Some("node-1")),
+            "the take-over write landed; {observed}"
+        );
+        assert_eq!(
+            held,
+            (0, 1),
+            "the job this scheduler took over is queued here; {observed}"
+        );
+        assert_eq!(
+            later.status,
+            JobStatus::Pending,
+            "the job this scheduler took over is not failed as an abandoned submission; {observed}"
+        );
+    }
+
     /// A result budget full on this scheduler refuses the caller here, naming when the oldest
     /// result expires.
     #[tokio::test]
