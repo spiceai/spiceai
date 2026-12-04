@@ -635,6 +635,117 @@ enum CommitScope {
 tokio::task_local! {
     static DEFERRED_COMMITS: CommitScope;
     static AFTER_COMMIT: Arc<AfterCommit>;
+    static PARTITION_SCAN: PartitionScan;
+}
+
+/// What one attempt to plan a partitioned scan ([`plan_partitions_at_one_state`])
+/// holds and learned.
+#[derive(Default)]
+pub(crate) struct PartitionScanState {
+    /// The shared logs the attempt followed, by folder, each with what the
+    /// attempt holds for that log until it ends.
+    followed: std::collections::HashMap<String, Box<dyn std::any::Any + Send>>,
+    /// The write lock of a partition the attempt could not read without
+    /// waiting for it.
+    busy: Option<Arc<tokio::sync::Mutex<()>>>,
+}
+
+pub(crate) type PartitionScan = Arc<parking_lot::Mutex<PartitionScanState>>;
+
+/// How long, inside [`plan_partitions_at_one_state`], a partition waits for its
+/// write lock before the attempt ends to wait for it without the fence. Other
+/// scans' reloads hold the lock for far less; a write waiting for the fence
+/// holds it until the attempt ends.
+pub(crate) const PARTITION_SCAN_LOCK_PATIENCE: std::time::Duration =
+    std::time::Duration::from_secs(1);
+
+/// Run one attempt to plan a scan of a partitioned table's partitions, which
+/// the table runs holding its publication fence: `Ok(output)`, or `Err` with
+/// what to wait for, without the fence, before the next attempt.
+///
+/// The partitions of a dataset with one shared log are that log's tables, and
+/// a replica's scan of each follows the log first. Inside this scope a replica
+/// plans the dataset's partitions one attempt at a time, and follows the log
+/// once per attempt, at its first read of the snapshot number
+/// ([`MetadataCatalog::partition_snapshot`]): each partition's follow in the
+/// attempt serves the state that follow reached, which no other query's
+/// follow replaces before the attempt ends.
+///
+/// A partition that serves another instance's commits, or whose writes are
+/// suspended, reads them under its write lock. A write across partitions
+/// holds those locks while it waits for the publication fence, so inside this
+/// scope a partition waits for its lock only briefly
+/// ([`PARTITION_SCAN_LOCK_PATIENCE`]): then the attempt ends, and the returned
+/// wait takes the lock once the write releases it.
+///
+/// # Errors
+///
+/// The wait for a partition's write lock, when the attempt ended for it.
+pub async fn plan_partitions_at_one_state<F>(
+    attempt: F,
+) -> Result<F::Output, futures::future::BoxFuture<'static, ()>>
+where
+    F: std::future::Future,
+{
+    /// Releases what the attempt holds when it ends or is dropped, even while
+    /// a follow it started and abandoned still holds the scope.
+    struct Release(PartitionScan);
+    impl Drop for Release {
+        fn drop(&mut self) {
+            self.0.lock().followed.clear();
+        }
+    }
+    let scan = PartitionScan::default();
+    let release = Release(Arc::clone(&scan));
+    let output = PARTITION_SCAN.scope(Arc::clone(&scan), attempt).await;
+    drop(release);
+    let busy = scan.lock().busy.take();
+    match busy {
+        Some(lock) => Err(Box::pin(async move {
+            drop(lock.lock().await);
+        })),
+        None => Ok(output),
+    }
+}
+
+/// The current task's [`plan_partitions_at_one_state`] scope, if any.
+pub(crate) fn partition_scan() -> Option<PartitionScan> {
+    PARTITION_SCAN.try_with(Arc::clone).ok()
+}
+
+/// Whether the current task's [`plan_partitions_at_one_state`] scope followed
+/// the shared log in `folder`.
+pub(crate) fn scan_followed(folder: &str) -> bool {
+    !folder.is_empty()
+        && PARTITION_SCAN
+            .try_with(|scan| scan.lock().followed.contains_key(folder))
+            .unwrap_or(false)
+}
+
+/// Record in `scan` that a partition must wait for `lock`, so its attempt ends.
+pub(crate) fn note_busy_partition(scan: &PartitionScan, lock: Arc<tokio::sync::Mutex<()>>) {
+    scan.lock().busy = Some(lock);
+}
+
+/// Record that `folder`'s shared log was followed in `scan`, with what the
+/// attempt holds for it.
+pub(crate) fn note_followed(
+    scan: &PartitionScan,
+    folder: String,
+    held: Box<dyn std::any::Any + Send>,
+) {
+    scan.lock().followed.insert(folder, held);
+}
+
+/// Run `work` inside `scan`, as a task spawned from inside it does.
+pub(crate) async fn in_partition_scan<F>(scan: Option<PartitionScan>, work: F) -> F::Output
+where
+    F: std::future::Future,
+{
+    match scan {
+        Some(scan) => PARTITION_SCAN.scope(scan, work).await,
+        None => work.await,
+    }
 }
 
 /// One step a write inside [`with_same_record_commits`] left for the scope's

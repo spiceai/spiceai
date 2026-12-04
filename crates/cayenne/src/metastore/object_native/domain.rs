@@ -630,6 +630,7 @@ impl Domain {
                 inner: Mutex::new(Some(inner)),
                 published: arc_swap::ArcSwapOption::empty(),
                 replica: std::sync::atomic::AtomicBool::new(false),
+                replica_changes: std::sync::atomic::AtomicU64::new(0),
                 routes: std::sync::OnceLock::new(),
                 #[cfg(test)]
                 before_load: Mutex::new(None),

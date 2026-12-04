@@ -104,16 +104,12 @@ impl MetadataCatalog for ObjectNativeCatalog {
         if super::views::dataset_folder_of(&domain.folder).is_some() {
             return self.follow_partition(&domain, served_revision).await;
         }
-        let before = domain.inner.take().await.revision;
-        let followed = domain.follow_commits(table_id, served_revision).await?;
-        // Partitions other executors registered since: open their logs, so
-        // this instance serves their rows.
-        if followed.revision != before && self.is_dataset_log(&domain) {
-            let _ddl = self.ddl.lock().await;
-            self.refresh_routes(&domain).await;
-            self.open_partitions_of(&domain).await?;
+        if crate::catalog::scan_followed(&domain.folder) {
+            // This attempt to plan a partitioned scan followed the log, and
+            // holds its dataset's planning turn until it ends.
+            return Ok(domain.inner.take().await.followed(served_revision));
         }
-        Ok(followed)
+        self.follow_shared(&domain, table_id, served_revision).await
     }
     async fn partition_snapshot(&self, table_id: &str) -> CatalogResult<Option<u64>> {
         ObjectNativeCatalog::partition_snapshot(self, table_id).await

@@ -2760,6 +2760,15 @@ async fn try_append_rows(
     table: &Arc<dyn TableProvider>,
     rows: &[(i64, i64)],
 ) -> datafusion::error::Result<()> {
+    write_rows(table, rows, InsertOp::Append).await
+}
+
+/// Write `(id, v)` rows to `table` with `op`.
+async fn write_rows(
+    table: &Arc<dyn TableProvider>,
+    rows: &[(i64, i64)],
+    op: InsertOp,
+) -> datafusion::error::Result<()> {
     let batch = RecordBatch::try_new(
         schema(),
         vec![
@@ -2774,9 +2783,7 @@ async fn try_append_rows(
     .expect("batch");
     let ctx = SessionContext::new();
     let input = MemorySourceConfig::try_new_exec(&[vec![batch]], schema(), None).expect("input");
-    let plan = table
-        .insert_into(&ctx.state(), input, InsertOp::Append)
-        .await?;
+    let plan = table.insert_into(&ctx.state(), input, op).await?;
     collect(plan, ctx.task_ctx()).await.map(drop)
 }
 
@@ -2855,4 +2862,557 @@ async fn a_source_key_on_a_dropped_column_is_refused() {
             .contains("Primary key column 'elapsed' not found in schema"),
         "{error}"
     );
+}
+
+/// Rows in `table` with `v = 10` and with `v = 20`, from one scan.
+async fn pair_counts(table: &Arc<dyn TableProvider>) -> (usize, usize) {
+    let rows = cluster_rows(table).await;
+    (
+        rows.iter().filter(|(_, v)| *v == 10).count(),
+        rows.iter().filter(|(_, v)| *v == 20).count(),
+    )
+}
+
+/// Append `writes` statements, each one row to the `v = 10` partition and one
+/// to the `v = 20` partition, while scans run, and return every scan that saw
+/// the partitions at different statements.
+async fn torn_scans_during_pair_appends(
+    table: &Arc<dyn TableProvider>,
+    writes: i64,
+    op: InsertOp,
+) -> (usize, Vec<(usize, usize)>) {
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let reader = {
+        let table = Arc::clone(table);
+        let done = Arc::clone(&done);
+        tokio::spawn(async move {
+            let mut scans = 0;
+            let mut torn = Vec::new();
+            while !done.load(std::sync::atomic::Ordering::Acquire) {
+                let (ten, twenty) = pair_counts(&table).await;
+                scans += 1;
+                if ten != twenty {
+                    torn.push((ten, twenty));
+                }
+            }
+            (scans, torn)
+        })
+    };
+    for i in 0..writes {
+        // An overwrite replaces every row with one more pair than the last.
+        let first = if op == InsertOp::Overwrite { 0 } else { i };
+        let rows: Vec<(i64, i64)> = (first..=i)
+            .flat_map(|pair| [(1_000 + 2 * pair, 10), (1_001 + 2 * pair, 20)])
+            .collect();
+        write_rows(table, &rows, op).await.expect("write a pair");
+        tokio::task::yield_now().await;
+    }
+    done.store(true, std::sync::atomic::Ordering::Release);
+    reader.await.expect("reader")
+}
+
+/// One statement that appends to or overwrites two partitions shows in both or
+/// neither, to a scan on the instance that writes them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_scan_sees_a_write_across_partitions_in_both_or_neither() {
+    use datafusion_table_providers::util::column_reference::ColumnReference;
+    use datafusion_table_providers::util::constraints::UpsertOptions;
+    use runtime_acceleration::acceleration::OnConflictBehavior;
+    let mut failures = Vec::new();
+    for (flag, keyed, op) in [
+        ("disabled", false, InsertOp::Append),
+        ("disabled", true, InsertOp::Append),
+        ("enabled", false, InsertOp::Append),
+        ("enabled", true, InsertOp::Append),
+        ("disabled", false, InsertOp::Overwrite),
+        ("disabled", true, InsertOp::Overwrite),
+        ("enabled", false, InsertOp::Overwrite),
+        ("enabled", true, InsertOp::Overwrite),
+    ] {
+        {
+            let base = tempfile::tempdir().expect("directory");
+            let mut source = dataset(base.path(), "orders", flag, Mode::File);
+            let mut acceleration = source.acceleration().expect("acceleration").clone();
+            if keyed {
+                let key = ColumnReference::new(vec!["id".into()]);
+                acceleration.primary_key = Some(key.clone());
+                acceleration
+                    .on_conflict
+                    .insert(key, OnConflictBehavior::Upsert(UpsertOptions::default()));
+            }
+            acceleration.partition_by = vec![spicepod::partitioning::PartitionedBy {
+                name: "v".into(),
+                expression: "v".into(),
+            }];
+            source.set_acceleration(acceleration);
+            let (accelerator, table) = start(&source).await;
+            load(&accelerator, &source, &table, 1..3).await;
+            let writes = if op == InsertOp::Overwrite { 100 } else { 300 };
+            let (scans, torn) = torn_scans_during_pair_appends(&table, writes, op).await;
+            eprintln!(
+                "flag={flag} keyed={keyed} op={op}: {scans} scans, {} torn, first {:?}",
+                torn.len(),
+                torn.first()
+            );
+            assert!(scans > 0, "{flag} keyed={keyed} {op}: no scan ran");
+            let expected = if op == InsertOp::Overwrite { 100 } else { 301 };
+            assert_eq!(
+                pair_counts(&table).await,
+                (expected, expected),
+                "{flag} keyed={keyed} {op}"
+            );
+            if !torn.is_empty() {
+                failures.push(format!(
+                    "flag={flag} keyed={keyed} op={op}: {} of {scans} scans saw one partition's half of a write, first {:?}",
+                    torn.len(),
+                    torn.first()
+                ));
+            }
+            accelerator.release_writer_leases().await;
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// Rows with `v = 10` and with `v = 20` in one scan of `table`, or the scan's
+/// error.
+async fn try_pair_counts(table: &Arc<dyn TableProvider>) -> Result<(usize, usize), String> {
+    let ctx = SessionContext::new();
+    let plan = table
+        .scan(&ctx.state(), None, &[], None)
+        .await
+        .map_err(|error| error.to_string())?;
+    let batches = collect(plan, ctx.task_ctx())
+        .await
+        .map_err(|error| error.to_string())?;
+    let (mut ten, mut twenty) = (0, 0);
+    for batch in batches {
+        let values = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("v");
+        ten += values.iter().filter(|v| *v == Some(10)).count();
+        twenty += values.iter().filter(|v| *v == Some(20)).count();
+    }
+    Ok((ten, twenty))
+}
+
+/// What `readers` concurrent scans on a replica saw while the writer ran
+/// `writes` statements, each appending one row to the `v = 10` partition and
+/// one to the `v = 20` partition: how many scans ran, those that saw one
+/// partition's half of a statement, and those that failed.
+async fn replica_scans_during_pair_appends(
+    name: &'static str,
+    readers: usize,
+    statements: i64,
+) -> (usize, Vec<(usize, usize)>, Vec<String>) {
+    use runtime_component::ClusterRole;
+    let base = tempfile::tempdir().expect("directory");
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let mut source = placed_dataset(base.path(), name, Mode::File);
+    let mut acceleration = source.acceleration().expect("acceleration").clone();
+    acceleration.refresh_mode = Some(RefreshMode::Changes);
+    acceleration.partition_by = vec![spicepod::partitioning::PartitionedBy {
+        name: "v".into(),
+        expression: "v".into(),
+    }];
+    source.set_acceleration(acceleration);
+    let writer = cluster_accelerator(&store, ClusterRole::Executor, "pairs-writer").await;
+    let (_, writer_table) = start_with(Arc::clone(&writer), &source).await;
+    append_rows(&writer_table, &[(1, 10), (2, 20)]).await;
+    let replica = cluster_accelerator(&store, ClusterRole::Executor, "pairs-replica").await;
+    let (_, replica_table) = start_with(Arc::clone(&replica), &source).await;
+    assert_eq!(writes(&writer, name), Some(true));
+    assert_eq!(writes(&replica, name), Some(false));
+    let mut seen = (0, 0);
+    let served = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            seen = pair_counts(&replica_table).await;
+            if seen == (1, 1) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(
+        served.is_ok(),
+        "the replica serves both partitions: {seen:?}"
+    );
+
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let scanners: Vec<_> = (0..readers)
+        .map(|_| {
+            let table = Arc::clone(&replica_table);
+            let done = Arc::clone(&done);
+            tokio::spawn(async move {
+                let mut scans = 0;
+                let mut torn = Vec::new();
+                let mut failed = Vec::new();
+                while !done.load(std::sync::atomic::Ordering::Acquire) {
+                    scans += 1;
+                    match try_pair_counts(&table).await {
+                        Ok((ten, twenty)) if ten != twenty => torn.push((ten, twenty)),
+                        Ok(_) => {}
+                        Err(error) => failed.push(error),
+                    }
+                }
+                (scans, torn, failed)
+            })
+        })
+        .collect();
+    for i in 0..statements {
+        let id = 1_000 + 2 * i;
+        append_rows(&writer_table, &[(id, 10), (id + 1, 20)]).await;
+        tokio::task::yield_now().await;
+    }
+    done.store(true, std::sync::atomic::Ordering::Release);
+    let (mut scans, mut torn, mut failed) = (0, Vec::new(), Vec::new());
+    for scanner in scanners {
+        let (s, t, f) = scanner.await.expect("reader");
+        scans += s;
+        torn.extend(t);
+        failed.extend(f);
+    }
+    let expected = usize::try_from(statements + 1).expect("count");
+    let served = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            seen = pair_counts(&replica_table).await;
+            if seen == (expected, expected) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(served.is_ok(), "the replica serves every write: {seen:?}");
+    writer.release_writer_leases().await;
+    replica.release_writer_leases().await;
+    (scans, torn, failed)
+}
+
+/// A cluster dataset refreshed by `changes` is one shared dataset log with one
+/// writer. Scans on the other executor, which follows the log as a replica,
+/// show each of the writer's statements in both partitions or in neither, and
+/// are answered, with one reader or several at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_replica_scan_sees_a_write_across_partitions_in_both_or_neither() {
+    let mut problems = Vec::new();
+    for readers in [1, 4] {
+        let (scans, torn, failed) =
+            replica_scans_during_pair_appends("cluster_pairs", readers, 300).await;
+        eprintln!(
+            "replica readers={readers}: {scans} scans, {} torn, {} failed, first torn {:?}, first failure {:?}",
+            torn.len(),
+            failed.len(),
+            torn.first(),
+            failed.first()
+        );
+        assert!(scans >= readers, "readers={readers}: every reader scanned");
+        if !torn.is_empty() || !failed.is_empty() {
+            problems.push(format!(
+                "readers={readers}: of {scans} scans {} saw one partition's half of a write (first {:?}) and {} failed (first {:?})",
+                torn.len(),
+                torn.first(),
+                failed.len(),
+                failed.first()
+            ));
+        }
+    }
+    assert!(problems.is_empty(), "{problems:#?}");
+}
+
+/// A cluster dataset refreshed by `changes` is one shared dataset log with one
+/// writer. A partition the writer creates after the other executor opened the
+/// dataset is served by that executor, which follows the log as a replica.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_serves_a_partition_the_writer_creates_after_it_opened() {
+    use runtime_component::ClusterRole;
+    let base = tempfile::tempdir().expect("directory");
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let mut source = placed_dataset(base.path(), "cluster_new_partition", Mode::File);
+    let mut acceleration = source.acceleration().expect("acceleration").clone();
+    acceleration.refresh_mode = Some(RefreshMode::Changes);
+    acceleration.partition_by = vec![spicepod::partitioning::PartitionedBy {
+        name: "v".into(),
+        expression: "v".into(),
+    }];
+    source.set_acceleration(acceleration);
+    let writer = cluster_accelerator(&store, ClusterRole::Executor, "new-writer").await;
+    let (_, writer_table) = start_with(Arc::clone(&writer), &source).await;
+    append_rows(&writer_table, &[(1, 10)]).await;
+    let replica = cluster_accelerator(&store, ClusterRole::Executor, "new-replica").await;
+    let (_, replica_table) = start_with(Arc::clone(&replica), &source).await;
+    assert_eq!(writes(&replica, "cluster_new_partition"), Some(false));
+    append_rows(&writer_table, &[(2, 10), (3, 20)]).await;
+    assert_eq!(
+        cluster_rows(&writer_table).await,
+        vec![(1, 10), (2, 10), (3, 20)]
+    );
+    let expected = vec![(1, 10), (2, 10), (3, 20)];
+    let mut seen = Vec::new();
+    let served = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            seen = cluster_rows(&replica_table).await;
+            if seen == expected {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(
+        served.is_ok(),
+        "the replica serves the new partition's rows: {seen:?}"
+    );
+    writer.release_writer_leases().await;
+    replica.release_writer_leases().await;
+}
+
+/// A scan on a replica of a shared dataset log whose read of the log's head
+/// the location never answers fails within the follow deadline, naming the
+/// unanswered read, rather than waiting for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_scan_whose_log_read_stalls_fails_within_the_deadline() {
+    use object_store_sim::fault::FaultStore;
+    use runtime_component::ClusterRole;
+    let base = tempfile::tempdir().expect("directory");
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let faults = Arc::new(FaultStore::new(Arc::clone(&store)));
+    let mut source = placed_dataset(base.path(), "cluster_stall", Mode::File);
+    let mut acceleration = source.acceleration().expect("acceleration").clone();
+    acceleration.refresh_mode = Some(RefreshMode::Changes);
+    acceleration.partition_by = vec![spicepod::partitioning::PartitionedBy {
+        name: "v".into(),
+        expression: "v".into(),
+    }];
+    source.set_acceleration(acceleration);
+    let writer = cluster_accelerator(&store, ClusterRole::Executor, "stall-writer").await;
+    let (_, writer_table) = start_with(Arc::clone(&writer), &source).await;
+    append_rows(&writer_table, &[(1, 10), (2, 20)]).await;
+    let replica = cluster_accelerator(
+        &(Arc::clone(&faults) as Arc<dyn ObjectStore>),
+        ClusterRole::Executor,
+        "stall-replica",
+    )
+    .await;
+    let (_, replica_table) = start_with(Arc::clone(&replica), &source).await;
+    assert_eq!(writes(&replica, "cluster_stall"), Some(false));
+    assert_eq!(cluster_rows(&replica_table).await, vec![(1, 10), (2, 20)]);
+
+    faults.gate_polls(|path: &StorePath| {
+        let path = path.as_ref();
+        path.contains("datasets/") && path.ends_with("head")
+    });
+    let started = std::time::Instant::now();
+    let scan = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        try_pair_counts(&replica_table),
+    )
+    .await;
+    let elapsed = started.elapsed();
+    faults.open_reads();
+    let error = scan
+        .expect("the scan fails rather than wait for the stalled read")
+        .expect_err("the scan fails");
+    assert!(
+        error.contains("no answer within 10 second"),
+        "the scan names the unanswered read: {error}"
+    );
+    assert!(
+        elapsed < std::time::Duration::from_secs(20),
+        "the scan failed after {elapsed:?}"
+    );
+    writer.release_writer_leases().await;
+    replica.release_writer_leases().await;
+}
+
+/// regression test: an executor overwrites two partitions it writes, and has
+/// staged both when another executor takes one of them over, before the
+/// overwrite takes the table's publication fence. A scan of the partitioned
+/// table then holds that fence while it serves the partition taken over as a
+/// replica, which waits for the partition's write lock the overwrite holds;
+/// the overwrite must not wait for that scan's fence in turn. Both finish: the
+/// overwrite refused, the scan answered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_takeover_during_an_overwrite_across_partitions_lets_both_finish() {
+    use cayenne::MetadataCatalog;
+    use runtime_component::ClusterRole;
+    let base = tempfile::tempdir().expect("directory");
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let source = cluster_source(base.path(), Mode::File, RefreshMode::Full);
+    let a = cluster_accelerator(&store, ClusterRole::Executor, "overwrite-a").await;
+    let (_, table) = start_with(Arc::clone(&a), &source).await;
+    assign_ids(&a, &source, &table, &[1, 2]).await;
+    load(&a, &source, &table, 1..3).await;
+    assert_eq!(cluster_rows(&table).await, vec![(1, 10), (2, 20)]);
+    let parent = a
+        .native_catalog
+        .get()
+        .expect("catalog")
+        .get_table("cluster_orders")
+        .await
+        .expect("the dataset")
+        .table_id;
+
+    let staged = Arc::new(tokio::sync::Notify::new());
+    let resume = Arc::new(tokio::sync::Notify::new());
+    crate::partitioned_insert_strategy::insert::BEFORE_PARTITION_OVERWRITE_FENCE
+        .lock()
+        .push((parent, {
+            let staged = Arc::clone(&staged);
+            let resume = Arc::clone(&resume);
+            Box::pin(async move {
+                staged.notify_one();
+                resume.notified().await;
+            })
+        }));
+    let overwrite = tokio::spawn({
+        let table = Arc::clone(&table);
+        async move { write_rows(&table, &[(1, 11), (2, 21)], InsertOp::Overwrite).await }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(30), staged.notified())
+        .await
+        .expect("the overwrite stages both partitions");
+
+    let b = cluster_accelerator(&store, ClusterRole::Executor, "overwrite-b").await;
+    let (_, b_table) = start_with(Arc::clone(&b), &source).await;
+    assign_ids(&b, &source, &b_table, &[1]).await;
+
+    let scan = tokio::spawn({
+        let table = Arc::clone(&table);
+        async move { cluster_rows_or_error(&table).await }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    resume.notify_one();
+    let finished = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        (overwrite.await, scan.await)
+    })
+    .await;
+    let (overwrite, scan) = finished.expect("the overwrite and the scan both finish");
+    let overwrite = overwrite.expect("overwrite task");
+    let scan = scan.expect("scan task");
+    eprintln!("overwrite: {overwrite:?}\nscan: {scan:?}");
+    assert!(
+        overwrite.is_err(),
+        "the overwrite is refused: {overwrite:?}"
+    );
+    assert_eq!(
+        scan,
+        Ok(vec![(1, 10), (2, 20)]),
+        "the scan serves the rows before it"
+    );
+    a.release_writer_leases().await;
+    b.release_writer_leases().await;
+}
+
+/// [`cluster_rows`], or the scan's error.
+async fn cluster_rows_or_error(table: &Arc<dyn TableProvider>) -> Result<Vec<(i64, i64)>, String> {
+    let ctx = SessionContext::new();
+    let plan = table
+        .scan(&ctx.state(), None, &[], None)
+        .await
+        .map_err(|error| error.to_string())?;
+    let batches = collect(plan, ctx.task_ctx())
+        .await
+        .map_err(|error| error.to_string())?;
+    let mut rows = Vec::new();
+    for batch in batches {
+        let ids = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("id");
+        let values = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("v");
+        rows.extend((0..batch.num_rows()).map(|row| (ids.value(row), values.value(row))));
+    }
+    rows.sort_unstable();
+    Ok(rows)
+}
+
+/// regression test: an executor overwrites two partitions it writes, and has
+/// staged both when one partition's writes are suspended (its lease renewal
+/// is late) before the overwrite takes the table's publication fence. A scan
+/// of the partitioned table then holds that fence while it serves the
+/// suspended partition from its committed state, which waits for the
+/// partition's write lock the overwrite holds. The renewal then resumes
+/// writes, so the overwrite never sees them refused. Both still finish.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_suspended_and_resumed_partition_during_an_overwrite_lets_both_finish() {
+    use cayenne::MetadataCatalog;
+    use runtime_component::ClusterRole;
+    let base = tempfile::tempdir().expect("directory");
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let source = cluster_source(base.path(), Mode::File, RefreshMode::Full);
+    let a = cluster_accelerator(&store, ClusterRole::Executor, "suspend-a").await;
+    let (_, table) = start_with(Arc::clone(&a), &source).await;
+    assign_ids(&a, &source, &table, &[1, 2]).await;
+    load(&a, &source, &table, 1..3).await;
+    assert_eq!(cluster_rows(&table).await, vec![(1, 10), (2, 20)]);
+    let parent = a
+        .native_catalog
+        .get()
+        .expect("catalog")
+        .get_table("cluster_orders")
+        .await
+        .expect("the dataset")
+        .table_id;
+    let gate = partition_holding(&table, 10)
+        .await
+        .downcast_ref::<cayenne::CayenneTableProvider>()
+        .expect("a partition's Cayenne table")
+        .write_gate();
+
+    let staged = Arc::new(tokio::sync::Notify::new());
+    let resume = Arc::new(tokio::sync::Notify::new());
+    crate::partitioned_insert_strategy::insert::BEFORE_PARTITION_OVERWRITE_FENCE
+        .lock()
+        .push((parent, {
+            let staged = Arc::clone(&staged);
+            let resume = Arc::clone(&resume);
+            Box::pin(async move {
+                staged.notify_one();
+                resume.notified().await;
+            })
+        }));
+    let overwrite = tokio::spawn({
+        let table = Arc::clone(&table);
+        async move { write_rows(&table, &[(1, 11), (2, 21)], InsertOp::Overwrite).await }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(30), staged.notified())
+        .await
+        .expect("the overwrite stages both partitions");
+
+    gate.suspend();
+    let scan = tokio::spawn({
+        let table = Arc::clone(&table);
+        async move { cluster_rows_or_error(&table).await }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    gate.set(true);
+    resume.notify_one();
+    let finished = tokio::time::timeout(std::time::Duration::from_secs(90), async {
+        (overwrite.await, scan.await)
+    })
+    .await;
+    let (overwrite, scan) = finished.expect("the overwrite and the scan both finish");
+    let overwrite = overwrite.expect("overwrite task");
+    let scan = scan.expect("scan task");
+    eprintln!("overwrite: {overwrite:?}\nscan: {scan:?}");
+    assert!(
+        overwrite.is_ok(),
+        "the overwrite commits once writes resume: {overwrite:?}"
+    );
+    let scan = scan.expect("the scan is answered");
+    assert!(
+        scan == vec![(1, 10), (2, 20)] || scan == vec![(1, 11), (2, 21)],
+        "the scan shows the overwrite in both partitions or neither: {scan:?}"
+    );
+    assert_eq!(cluster_rows(&table).await, vec![(1, 11), (2, 21)]);
+    a.release_writer_leases().await;
 }

@@ -50,7 +50,7 @@ limitations under the License.
 //! [`poison_open_writer_channels`]) both sinks drive identically.
 
 mod append;
-mod insert;
+pub(crate) mod insert;
 mod moving_append;
 mod native_append;
 
@@ -531,6 +531,7 @@ impl InsertStrategy for CayennePartitionedInsertStrategy {
                 let sink = Arc::new(insert::CayennePartitionedOverwriteSink::new(
                     self.commits.clone(),
                     Arc::clone(&self.coordinator_lock),
+                    Arc::clone(&context.publication_fence),
                     Arc::clone(&context.creator),
                     Arc::clone(&context.partitions),
                     Arc::clone(&context.schema),
@@ -554,9 +555,7 @@ impl InsertStrategy for CayennePartitionedInsertStrategy {
                             append::CayennePartitionedAppendSink::new(
                                 Arc::clone(catalog),
                                 Arc::clone(&self.coordinator_lock),
-                                Arc::clone(&context.creator),
-                                Arc::clone(&context.partitions),
-                                Arc::clone(&context.schema),
+                                context,
                                 physical_exprs.clone(),
                                 self.table_root.clone(),
                             ),
@@ -565,6 +564,7 @@ impl InsertStrategy for CayennePartitionedInsertStrategy {
                             moving_append::UnmovedAppend::ObjectNative(
                                 native_append::ObjectNativePartitionedAppendSink::new(
                                     Arc::clone(&self.coordinator_lock),
+                                    Arc::clone(&context.publication_fence),
                                     Arc::clone(&context.creator),
                                     Arc::clone(&context.partitions),
                                     Arc::clone(&context.schema),
@@ -589,9 +589,7 @@ impl InsertStrategy for CayennePartitionedInsertStrategy {
                         Arc::new(append::CayennePartitionedAppendSink::new(
                             Arc::clone(catalog),
                             Arc::clone(&self.coordinator_lock),
-                            Arc::clone(&context.creator),
-                            Arc::clone(&context.partitions),
-                            Arc::clone(&context.schema),
+                            context,
                             physical_exprs,
                             self.table_root.clone(),
                         ))
@@ -599,6 +597,7 @@ impl InsertStrategy for CayennePartitionedInsertStrategy {
                     PartitionCommits::ObjectNative { .. } => {
                         Arc::new(native_append::ObjectNativePartitionedAppendSink::new(
                             Arc::clone(&self.coordinator_lock),
+                            Arc::clone(&context.publication_fence),
                             Arc::clone(&context.creator),
                             Arc::clone(&context.partitions),
                             Arc::clone(&context.schema),

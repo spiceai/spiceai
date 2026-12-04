@@ -54,8 +54,8 @@ use util::format_datafusion_error;
 
 use crate::{
     Partition,
-    creator::PartitionCreator,
     creator::filename::encode_composite_key,
+    creator::{PartitionCreator, PlannedAttempt},
     expression::{PartitionedBy, validate_scalar_compatibility},
     insert::{DefaultInsertStrategy, InsertStrategy, PartitionContext},
 };
@@ -119,30 +119,79 @@ impl PartitionTableProvider {
         data_filters: &[Expr],
         limit: Option<usize>,
     ) -> Result<Vec<Arc<dyn ExecutionPlan>>, DataFusionError> {
-        // Staging may itself read this table. Only publication excludes the
-        // capture of a scan's child views, so input scans do not wait on their
-        // own writer. The catalog token also detects remote commits.
-        let _publication = self.publication_fence.read().await;
         let snapshot_error =
             |error: super::creator::Error| DataFusionError::External(Box::new(error));
-        for _ in 0..Self::SNAPSHOT_ATTEMPTS {
-            let before = self.creator.read_snapshot().await.map_err(snapshot_error)?;
-            let plans = self
-                .plan_partitions(state, projection, partition_filters, data_filters, limit)
-                .await?;
-            if before.is_none()
-                || self.creator.read_snapshot().await.map_err(snapshot_error)? == before
-            {
-                return Ok(plans);
+        // Counts attempts the snapshot moved during; an attempt that ended to
+        // wait for a write does not count, as each such wait ends only once
+        // that write releases what the attempt waited for.
+        let mut moved = 0;
+        let mut waits = 0;
+        while moved < Self::SNAPSHOT_ATTEMPTS && waits < Self::WRITE_WAITS {
+            let partitions_changed = std::sync::atomic::AtomicBool::new(false);
+            let planned = {
+                // Staging may itself read this table. Only publication
+                // excludes the capture of a scan's child views, so input scans
+                // do not wait on their own writer. The catalog token also
+                // detects remote commits.
+                let _publication = self.publication_fence.read().await;
+                let attempt = async {
+                    let before = self.creator.read_snapshot().await.map_err(snapshot_error)?;
+                    let served: Vec<Vec<datafusion::scalar::ScalarValue>> = self
+                        .partitions
+                        .read()
+                        .await
+                        .values()
+                        .map(|partition| partition.partition_values.clone())
+                        .collect();
+                    if self
+                        .creator
+                        .partitions_changed(&served)
+                        .await
+                        .map_err(snapshot_error)?
+                    {
+                        partitions_changed.store(true, std::sync::atomic::Ordering::Release);
+                        return Ok(PlannedAttempt::Moved);
+                    }
+                    let plans = self
+                        .plan_partitions(state, projection, partition_filters, data_filters, limit)
+                        .await?;
+                    let settled = before.is_none()
+                        || self.creator.read_snapshot().await.map_err(snapshot_error)? == before;
+                    Ok(if settled {
+                        PlannedAttempt::Planned(plans)
+                    } else {
+                        PlannedAttempt::Moved
+                    })
+                };
+                self.creator.plan_attempt(Box::pin(attempt)).await?
+            };
+            match planned {
+                PlannedAttempt::Planned(plans) => return Ok(plans),
+                PlannedAttempt::Moved => moved += 1,
+                PlannedAttempt::Wait(wait) => {
+                    waits += 1;
+                    wait.await;
+                }
+            }
+            // Listed again outside the publication fence: a write that holds
+            // the write coordinator may be waiting for that fence.
+            if partitions_changed.load(std::sync::atomic::Ordering::Acquire) {
+                self.reload_partitions()
+                    .await
+                    .map_err(|error| DataFusionError::External(Box::new(error)))?;
             }
         }
         Err(snapshot_error(
-            self.creator.snapshot_unsettled(Self::SNAPSHOT_ATTEMPTS),
+            self.creator.snapshot_unsettled(moved.max(1) + waits),
         ))
     }
 
     /// How many times a scan plans its partitions while their snapshot moves.
     const SNAPSHOT_ATTEMPTS: usize = 16;
+
+    /// How many times a scan ends an attempt to wait for a write to a
+    /// partition before it fails.
+    const WRITE_WAITS: usize = 64;
 
     /// The scans of every partition `partition_filters` keeps.
     async fn plan_partitions(

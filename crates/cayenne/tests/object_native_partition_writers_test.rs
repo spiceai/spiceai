@@ -2534,6 +2534,154 @@ mod parent {
         (ids, stepped)
     }
 
+    /// A writes `east` and serves `west`, which C writes, so each query of the
+    /// partitioned table on A reads `west`'s state as a replica under its write
+    /// lock. Many such queries at once, with nothing written meanwhile, are
+    /// each answered with every row.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn many_concurrent_queries_of_a_partition_served_as_a_replica_are_answered() {
+        for local in [false, true] {
+            let location = Location::new(local);
+            let (a, _c) = a_writes_east_and_c_west(&location).await;
+            let ctx = SessionContext::new();
+            ctx.register_table(DATASET, Arc::new(partitioned_table(&a, &ctx).await))
+                .expect("register the partitioned table");
+            let queries: Vec<_> = (0..32)
+                .map(|_| {
+                    let ctx = ctx.clone();
+                    tokio::spawn(async move {
+                        let result = async {
+                            ctx.sql(&format!("SELECT id FROM {DATASET}"))
+                                .await?
+                                .collect()
+                                .await
+                        }
+                        .await;
+                        result.map(|batches| {
+                            let mut ids: Vec<i64> = batches
+                                .iter()
+                                .flat_map(|batch| {
+                                    batch
+                                        .column(0)
+                                        .as_any()
+                                        .downcast_ref::<Int64Array>()
+                                        .expect("id")
+                                        .values()
+                                        .to_vec()
+                                })
+                                .collect();
+                            ids.sort_unstable();
+                            ids
+                        })
+                    })
+                })
+                .collect();
+            let mut failures = Vec::new();
+            for query in queries {
+                match query.await.expect("query task") {
+                    Ok(ids) => assert_eq!(ids, [1, 2], "local={local}"),
+                    Err(error) => failures.push(error.to_string()),
+                }
+            }
+            assert!(
+                failures.is_empty(),
+                "local={local}: {} of 32 queries failed, first: {:?}",
+                failures.len(),
+                failures.first()
+            );
+        }
+    }
+
+    /// As [`many_concurrent_queries_of_a_partition_served_as_a_replica_are_answered`],
+    /// with A's reads of `west`'s head held for 1.5 seconds at a time, so each
+    /// query that confirms the head holds `west`'s write lock longer than a
+    /// query planning the partitioned table waits for it. Every query is still
+    /// answered with every row, within a bound.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn many_concurrent_queries_with_slow_replica_head_reads_are_answered() {
+        let location = Location::new(false);
+        let (a, _c) = a_writes_east_and_c_west(&location).await;
+        let west_head = location.partition_log(WEST).await.join("head");
+        let ctx = SessionContext::new();
+        ctx.register_table(DATASET, Arc::new(partitioned_table(&a, &ctx).await))
+            .expect("register the partitioned table");
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let slow_reads = tokio::spawn({
+            let requests = Arc::clone(&a.requests);
+            let done = Arc::clone(&done);
+            async move {
+                while !done.load(std::sync::atomic::Ordering::Acquire) {
+                    let held = west_head.clone();
+                    requests.gate_polls(move |path: &Path| path == &held);
+                    tokio::time::sleep(Duration::from_millis(1_500)).await;
+                    requests.open_reads();
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }
+        });
+        let queries: Vec<_> = (0..32)
+            .map(|_| {
+                let ctx = ctx.clone();
+                tokio::spawn(async move {
+                    async {
+                        ctx.sql(&format!("SELECT id FROM {DATASET}"))
+                            .await?
+                            .collect()
+                            .await
+                    }
+                    .await
+                    .map(|batches| {
+                        let mut ids: Vec<i64> = batches
+                            .iter()
+                            .flat_map(|batch| {
+                                batch
+                                    .column(0)
+                                    .as_any()
+                                    .downcast_ref::<Int64Array>()
+                                    .expect("id")
+                                    .values()
+                                    .to_vec()
+                            })
+                            .collect();
+                        ids.sort_unstable();
+                        ids
+                    })
+                })
+            })
+            .collect();
+        let started = std::time::Instant::now();
+        let results = tokio::time::timeout(Duration::from_secs(120), async {
+            let mut results = Vec::new();
+            for query in queries {
+                results.push(query.await.expect("query task"));
+            }
+            results
+        })
+        .await;
+        done.store(true, std::sync::atomic::Ordering::Release);
+        slow_reads.await.expect("slow reads task");
+        a.requests.open_reads();
+        let results = results.expect("every query finishes within 120s");
+        let failures: Vec<String> = results
+            .iter()
+            .filter_map(|result| result.as_ref().err().map(ToString::to_string))
+            .collect();
+        eprintln!(
+            "slow head reads: {} of 32 failed in {:?}, first: {:?}",
+            failures.len(),
+            started.elapsed(),
+            failures.first()
+        );
+        assert!(
+            failures.is_empty(),
+            "{} of 32 queries failed",
+            failures.len()
+        );
+        for result in results {
+            assert_eq!(result.expect("answered"), [1, 2]);
+        }
+    }
+
     /// regression test: A writes `east` and serves `west`, which C writes. A
     /// query of the partitioned table on A plans one partition; then C, while
     /// A's lease on `east` is live and its data-write gate open, takes `east`

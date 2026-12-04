@@ -41,6 +41,11 @@ pub(super) struct StateSlot {
     /// writer's latest commits until the replica follows them. Set before
     /// publishing replica state and cleared after publishing writer state.
     pub(super) replica: std::sync::atomic::AtomicBool,
+    /// How many times a replica's state was published changed: raised before
+    /// the state is stored, so a reader that saw the new state also sees the
+    /// raised count. The writer's own commits do not count; a commit that
+    /// publishes more than one partition excludes scans instead.
+    pub(super) replica_changes: std::sync::atomic::AtomicU64,
     /// Routes the catalog's names of this log's tables to it again each time
     /// its state changes: set for a partition log, whose tables the catalog
     /// otherwise routes only when it opens or creates them.
@@ -155,6 +160,8 @@ impl StateSlot {
                 hook(self);
             }
             if state_changed {
+                self.replica_changes
+                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                 self.published.store(Some(Arc::clone(&inner.reader)));
             }
         } else {
@@ -324,6 +331,7 @@ mod tests {
             reserved: AtomicBool::new(false),
             published: ArcSwapOption::from(Some(Arc::clone(&before))),
             replica: AtomicBool::new(false),
+            replica_changes: std::sync::atomic::AtomicU64::new(0),
             routes: std::sync::OnceLock::new(),
             before_load: Mutex::new(None),
             between_role_and_state: Mutex::new(None),

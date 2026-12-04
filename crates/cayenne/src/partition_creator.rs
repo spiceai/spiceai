@@ -834,6 +834,77 @@ impl PartitionCreator for CayennePartitionCreator {
             .context(creator::ReadingSnapshotSnafu)
     }
 
+    /// Partitions another instance registers reach a replica of a dataset
+    /// with one shared log as it follows the log: compared with the catalog's,
+    /// on such a replica only. An executor that serves its assigned partitions
+    /// lists them again when its assignment changes, and the instance that
+    /// writes a shared log creates each partition it serves.
+    async fn partitions_changed(
+        &self,
+        served: &[Vec<ScalarValue>],
+    ) -> Result<bool, creator::Error> {
+        if self.assignment_scoped {
+            return Ok(false);
+        }
+        let Some(native) = self
+            .catalog
+            .as_any()
+            .downcast_ref::<crate::metastore::object_native::ObjectNativeCatalog>()
+        else {
+            return Ok(false);
+        };
+        if native
+            .writer_watch(&self.table_name)
+            .is_none_or(|writes| *writes.borrow())
+        {
+            return Ok(false);
+        }
+        // Compared as the values each partition is served under, as
+        // `infer_existing_partitions` parses what the catalog records.
+        let df_schema = DFSchema::try_from(Arc::clone(&self.schema))
+            .boxed()
+            .context(creator::InferringPartitionsSnafu)?;
+        let mut registered = std::collections::HashSet::new();
+        for partition in self
+            .catalog
+            .get_partitions(&self.table_id)
+            .await
+            .boxed()
+            .context(creator::InferringPartitionsSnafu)?
+        {
+            let values = self
+                .partition_by
+                .iter()
+                .zip(&partition.partition_values)
+                .map(|(expression, value)| parse_partition_value(&df_schema, expression, value))
+                .collect::<Result<Vec<_>, _>>()
+                .boxed()
+                .context(creator::InferringPartitionsSnafu)?;
+            registered.insert(
+                encode_composite_key(&values)
+                    .boxed()
+                    .context(creator::InferringPartitionsSnafu)?,
+            );
+        }
+        let served = served
+            .iter()
+            .map(|values| encode_composite_key(values))
+            .collect::<Result<std::collections::HashSet<_>, _>>()
+            .boxed()
+            .context(creator::InferringPartitionsSnafu)?;
+        Ok(registered != served)
+    }
+
+    async fn plan_attempt(
+        &self,
+        attempt: futures::future::BoxFuture<'_, creator::PlanAttempt>,
+    ) -> creator::PlanAttempt {
+        match crate::catalog::plan_partitions_at_one_state(attempt).await {
+            Ok(planned) => planned,
+            Err(wait) => Ok(creator::PlannedAttempt::Wait(wait)),
+        }
+    }
+
     fn snapshot_unsettled(&self, attempts: usize) -> creator::Error {
         creator::Error::ReadingSnapshot {
             source: format!(

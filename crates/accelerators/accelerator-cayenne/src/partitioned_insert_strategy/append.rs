@@ -97,6 +97,10 @@ use super::{
 pub(super) struct CayennePartitionedAppendSink {
     catalog: Arc<CayenneCatalog>,
     coordinator_lock: Arc<tokio::sync::Mutex<()>>,
+    /// The table's scan fence: held for write while a commit publishes more
+    /// than one partition, so a scan captures every partition before it or
+    /// every partition after it.
+    publication_fence: Arc<tokio::sync::RwLock<()>>,
     creator: Arc<dyn runtime_table_partition::creator::PartitionCreator>,
     partitions: Arc<tokio::sync::RwLock<HashMap<CompositePartitionKey, Partition>>>,
     schema: SchemaRef,
@@ -347,6 +351,13 @@ impl CayennePartitionedAppendSink {
         // (f) Drop fence guards.
         prepared.sort_by(|a, b| a.table_id().cmp(b.table_id()));
 
+        // Taken before any partition's listing fence, as a scan takes it
+        // before capturing them, and held until this function returns.
+        let _publication = if prepared.len() > 1 {
+            Some(Arc::clone(&self.publication_fence).write_owned().await)
+        } else {
+            None
+        };
         let mut fence_guards: Vec<tokio::sync::OwnedRwLockWriteGuard<()>> =
             Vec::with_capacity(prepared.len());
         for p in &prepared {
@@ -708,21 +719,21 @@ impl CayennePartitionedAppendSink {
         }
     }
 
+    /// A sink for the partitioned table `context` describes.
     pub(super) fn new(
         catalog: Arc<CayenneCatalog>,
         coordinator_lock: Arc<tokio::sync::Mutex<()>>,
-        creator: Arc<dyn runtime_table_partition::creator::PartitionCreator>,
-        partitions: Arc<tokio::sync::RwLock<HashMap<CompositePartitionKey, Partition>>>,
-        schema: SchemaRef,
+        context: &runtime_table_partition::insert::PartitionContext,
         physical_exprs: Vec<Arc<dyn PhysicalExpr>>,
         table_root: PathBuf,
     ) -> Self {
         Self {
             catalog,
             coordinator_lock,
-            creator,
-            partitions,
-            schema,
+            publication_fence: Arc::clone(&context.publication_fence),
+            creator: Arc::clone(&context.creator),
+            partitions: Arc::clone(&context.partitions),
+            schema: Arc::clone(&context.schema),
             physical_exprs,
             table_root,
         }

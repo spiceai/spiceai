@@ -25,6 +25,21 @@ use snafu::prelude::*;
 
 use crate::Partition;
 
+/// What one attempt to plan a scan's partitions produced.
+pub enum PlannedAttempt {
+    /// Every partition's plan, made while the snapshot did not move.
+    Planned(Vec<std::sync::Arc<dyn datafusion::physical_plan::ExecutionPlan>>),
+    /// The snapshot moved: plan again.
+    Moved,
+    /// A partition could not be planned without waiting for a write that
+    /// waits for the table's publication fence: plan again once this, run
+    /// without the fence, finishes.
+    Wait(futures::future::BoxFuture<'static, ()>),
+}
+
+/// The outcome of one attempt to plan a scan's partitions.
+pub type PlanAttempt = Result<PlannedAttempt, DataFusionError>;
+
 pub mod filename;
 
 type StdError = Box<dyn std::error::Error + Send + Sync>;
@@ -136,6 +151,38 @@ pub trait PartitionCreator: AsAny + Debug + Send + Sync {
     /// Returns an error when the snapshot cannot be read.
     async fn read_snapshot(&self) -> Result<Option<u64>, Error> {
         Ok(None)
+    }
+
+    /// Whether the partitions this table should serve differ from `served`,
+    /// the partition values it serves now: another instance created or
+    /// removed one since this table listed them. A scan then lists them again
+    /// ([`Self::infer_existing_partitions`]) before planning. Called within
+    /// each attempt to plan a scan, after its first read of the snapshot. The
+    /// default, `false`, suits a creator whose partitions only this table
+    /// creates.
+    ///
+    /// # Errors
+    /// Returns an error when the partitions to serve cannot be read.
+    async fn partitions_changed(
+        &self,
+        _served: &[Vec<datafusion::scalar::ScalarValue>],
+    ) -> Result<bool, Error> {
+        Ok(false)
+    }
+
+    /// Run one attempt to plan a scan's partitions, which the table runs
+    /// holding its publication fence: its two reads of the snapshot
+    /// ([`Self::read_snapshot`]) and the partitions' scans between them. A
+    /// creator whose partitions follow one shared log runs them in a scope that
+    /// follows it once, so every partition is planned at one state of it, and
+    /// one whose partitions can wait for a write that waits for the fence ends
+    /// the attempt with [`PlannedAttempt::Wait`] instead. The default runs the
+    /// attempt as it is.
+    async fn plan_attempt(
+        &self,
+        attempt: futures::future::BoxFuture<'_, PlanAttempt>,
+    ) -> PlanAttempt {
+        attempt.await
     }
 
     /// The error a scan returns when the snapshot moved at every one of its

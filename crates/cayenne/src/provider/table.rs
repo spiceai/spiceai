@@ -7266,7 +7266,14 @@ impl CayenneTableProvider {
         &self.context
     }
 
-    /// Returns the name of this table.
+    /// Whether this instance may write the table now, as each of its writes
+    /// checks before it commits.
+    #[must_use]
+    pub fn write_gate(&self) -> crate::catalog::DataWriteGate {
+        self.table_writes.clone()
+    }
+
+    /// The table's name.
     #[must_use]
     pub fn table_name(&self) -> &str {
         &self.table_metadata.table_name
@@ -37314,8 +37321,10 @@ impl CayenneTableProvider {
         };
         let catalog = Arc::clone(&self.catalog);
         let table_id = self.table_metadata.table_id.clone();
-        let follow =
-            task::spawn(async move { catalog.follow_commits(&table_id, served_revision).await });
+        let scan = crate::catalog::partition_scan();
+        let follow = task::spawn(crate::catalog::in_partition_scan(scan, async move {
+            catalog.follow_commits(&table_id, served_revision).await
+        }));
         let deadline = crate::metastore_layout::HEAD_CONFIRM_DEADLINE;
         match tokio::time::timeout(deadline, follow).await {
             Err(_) => Err(unreachable(format!(
@@ -40839,7 +40848,27 @@ impl CayenneTableProvider {
         // A reload takes `write_lock`, which a rewrite holds while it waits
         // for build admission: take it first, in the same order.
         let reload_guard = if confirm_head {
-            let guard = self.write_lock.lock().await;
+            // Planning a partitioned scan, which holds the table's publication
+            // fence: a write across partitions holding this lock may wait for
+            // that fence, so past a short wait, which other scans' reloads
+            // stay within, the attempt ends and waits for the lock without it.
+            let guard = if let Some(scan) = crate::catalog::partition_scan() {
+                let Ok(guard) = tokio::time::timeout(
+                    crate::catalog::PARTITION_SCAN_LOCK_PATIENCE,
+                    self.write_lock.lock(),
+                )
+                .await
+                else {
+                    crate::catalog::note_busy_partition(&scan, Arc::clone(&self.write_lock));
+                    return Err(DataFusionError::Execution(format!(
+                        "partition '{}' is being written; its scan is planned again once the write finishes",
+                        self.table_metadata.table_name
+                    )));
+                };
+                guard
+            } else {
+                self.write_lock.lock().await
+            };
             // A confirmation that found the location unreachable after this
             // query arrived answers this query too: its read went unanswered
             // across the query's arrival, so queries queued behind it fail

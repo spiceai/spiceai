@@ -64,6 +64,10 @@ struct StagedPartition {
 pub(super) struct ObjectNativePartitionedAppendSink {
     /// See [`super::CayennePartitionedInsertStrategy::coordinator_lock`].
     coordinator_lock: Arc<tokio::sync::Mutex<()>>,
+    /// The table's scan fence: held for write while a commit publishes more
+    /// than one partition, so a scan captures every partition before it or
+    /// every partition after it.
+    publication_fence: Arc<tokio::sync::RwLock<()>>,
     creator: Arc<dyn runtime_table_partition::creator::PartitionCreator>,
     partitions: Arc<tokio::sync::RwLock<HashMap<CompositePartitionKey, Partition>>>,
     schema: SchemaRef,
@@ -87,6 +91,7 @@ impl DisplayAs for ObjectNativePartitionedAppendSink {
 impl ObjectNativePartitionedAppendSink {
     pub(super) fn new(
         coordinator_lock: Arc<tokio::sync::Mutex<()>>,
+        publication_fence: Arc<tokio::sync::RwLock<()>>,
         creator: Arc<dyn runtime_table_partition::creator::PartitionCreator>,
         partitions: Arc<tokio::sync::RwLock<HashMap<CompositePartitionKey, Partition>>>,
         schema: SchemaRef,
@@ -94,6 +99,7 @@ impl ObjectNativePartitionedAppendSink {
     ) -> Self {
         Self {
             coordinator_lock,
+            publication_fence,
             creator,
             partitions,
             schema,
@@ -259,6 +265,7 @@ impl ObjectNativePartitionedAppendSink {
         // commit scope: inside a CDC batch's same-record scope its record also
         // takes the batch's source position, and the partitions' rows become
         // visible when the batch's owner commits that record.
+        let publication_fence = (staged.len() > 1).then(|| Arc::clone(&self.publication_fence));
         let completion = tokio::spawn(cayenne::catalog::in_current_commit_scope(async move {
             let _coordinator_guard = coordinator_guard;
             let transaction = CayenneTransaction::new();
@@ -267,11 +274,12 @@ impl ObjectNativePartitionedAppendSink {
                 transaction.register(table_id.clone(), partition.token, partition.provider);
                 transaction.set_staged(&table_id, partition.staged);
             }
-            transaction
-                .commit()
-                .await
-                .map(|committed| committed.row_count)
-                .map_err(DataFusionError::from)
+            match publication_fence {
+                Some(fence) => transaction.commit_with_partition_fence(fence).await,
+                None => transaction.commit().await,
+            }
+            .map(|committed| committed.row_count)
+            .map_err(DataFusionError::from)
         }));
         completion
             .await

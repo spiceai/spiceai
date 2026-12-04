@@ -78,6 +78,10 @@ pub(super) struct CayennePartitionedOverwriteSink {
     commits: PartitionCommits,
     /// See [`super::CayennePartitionedInsertStrategy::coordinator_lock`].
     coordinator_lock: Arc<tokio::sync::Mutex<()>>,
+    /// The table's scan fence: held for write while a commit publishes more
+    /// than one partition, so a scan captures every partition before it or
+    /// every partition after it.
+    publication_fence: Arc<tokio::sync::RwLock<()>>,
     creator: Arc<dyn runtime_table_partition::creator::PartitionCreator>,
     partitions: Arc<tokio::sync::RwLock<HashMap<CompositePartitionKey, Partition>>>,
     schema: SchemaRef,
@@ -253,8 +257,19 @@ impl DataSink for CayennePartitionedOverwriteSink {
         // publishes every partition the catalog then points at, or rolls them all
         // back if the commit failed.
         let commits = self.commits.clone();
+        let publication_fence = (prepared.len() > 1).then(|| Arc::clone(&self.publication_fence));
         let completion = tokio::spawn(async move {
             let _coordinator_guard = coordinator_guard;
+            #[cfg(test)]
+            if let PartitionCommits::ObjectNative { table_id, .. } = &commits {
+                before_partition_overwrite_fence_hook(table_id).await;
+            }
+            // Held through the catalog commit and every partition's in-memory
+            // publish below.
+            let _publication = match publication_fence {
+                Some(fence) => Some(fence.write_owned().await),
+                None => None,
+            };
 
             // Step 3: catalog transaction. Open once, apply every partition's
             // mutation, commit once. If any apply fails, roll back the prepared
@@ -324,6 +339,7 @@ impl CayennePartitionedOverwriteSink {
     pub(super) fn new(
         commits: PartitionCommits,
         coordinator_lock: Arc<tokio::sync::Mutex<()>>,
+        publication_fence: Arc<tokio::sync::RwLock<()>>,
         creator: Arc<dyn runtime_table_partition::creator::PartitionCreator>,
         partitions: Arc<tokio::sync::RwLock<HashMap<CompositePartitionKey, Partition>>>,
         schema: SchemaRef,
@@ -332,6 +348,7 @@ impl CayennePartitionedOverwriteSink {
         Self {
             commits,
             coordinator_lock,
+            publication_fence,
             creator,
             partitions,
             schema,
@@ -521,6 +538,28 @@ impl CayennePartitionedOverwriteSink {
 pub(crate) static DURING_PARTITION_OVERWRITE_COMMIT: parking_lot::Mutex<
     Vec<(String, futures::future::BoxFuture<'static, ()>)>,
 > = parking_lot::Mutex::new(Vec::new());
+
+/// Runs, for tests, once a write across partitions of the table whose id it
+/// is registered under has staged every partition, before it takes the
+/// table's publication fence.
+#[cfg(test)]
+pub(crate) static BEFORE_PARTITION_OVERWRITE_FENCE: parking_lot::Mutex<
+    Vec<(String, futures::future::BoxFuture<'static, ()>)>,
+> = parking_lot::Mutex::new(Vec::new());
+
+#[cfg(test)]
+async fn before_partition_overwrite_fence_hook(table_id: &str) {
+    let hook = {
+        let mut hooks = BEFORE_PARTITION_OVERWRITE_FENCE.lock();
+        hooks
+            .iter()
+            .position(|(id, _)| id == table_id)
+            .map(|index| hooks.swap_remove(index).1)
+    };
+    if let Some(hook) = hook {
+        hook.await;
+    }
+}
 
 #[cfg(test)]
 async fn during_partition_overwrite_commit_hook(table_id: &str) {

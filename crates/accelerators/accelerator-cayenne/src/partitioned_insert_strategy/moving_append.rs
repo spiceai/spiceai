@@ -90,8 +90,9 @@ impl Participant {
 ///   partitions it writes to and those that hold one of its keys, which it
 ///   deletes there. Every other partition is a participant that stages nothing
 ///   but holds its probe's token, so the transaction refuses to commit if one of
-///   them changed after its probe. Only a statement that deletes a key in
-///   another partition takes the table's publication fence.
+///   them changed after its probe. A commit that publishes more than one
+///   partition, deleting a key in another partition or writing rows to
+///   several, takes the table's publication fence.
 pub(super) struct MovingPartitionAppendSink {
     publication_fence: Arc<tokio::sync::RwLock<()>>,
     coordinator_lock: Arc<tokio::sync::Mutex<()>>,
@@ -338,6 +339,7 @@ impl MovingPartitionAppendSink {
         }
         reservation.try_grow(input_bytes)?;
         let moves = upsert && participants.iter().any(Participant::may_hold_keys);
+        let mut staged_partitions = 0usize;
         for participant in &participants {
             let target = routed.get(&participant.key).cloned().unwrap_or_default();
             let foreign = if upsert && participant.may_hold_keys() {
@@ -374,14 +376,20 @@ impl MovingPartitionAppendSink {
                     .await
             };
             match staged {
-                Ok(staged) => transaction.set_staged(participant.provider.table_id(), staged),
+                Ok(staged) => {
+                    staged_partitions += 1;
+                    transaction.set_staged(participant.provider.table_id(), staged);
+                }
                 Err(error) => {
                     transaction.abort().await;
                     return Err(error.into());
                 }
             }
         }
-        let committed = if moves {
+        // A key moved out of a partition, or rows written to more than one:
+        // the commit publishes several partitions, which a scan must see
+        // together.
+        let committed = if moves || staged_partitions > 1 {
             transaction
                 .commit_with_partition_fence(Arc::clone(&self.publication_fence))
                 .await
