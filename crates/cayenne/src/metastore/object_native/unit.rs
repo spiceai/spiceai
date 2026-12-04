@@ -254,28 +254,6 @@ impl Units {
         }
     }
 
-    /// Whether another instance holds the lease of the consumer `consumer`'s
-    /// unit, as an instance starting now would find it: a lease another
-    /// instance wrote, and has not released or handed to this one, is held,
-    /// since a starting instance stands by for it for a lease's duration
-    /// before taking it over.
-    pub(super) async fn consumer_held_elsewhere(&self, consumer: &str) -> CatalogResult<bool> {
-        let path = self
-            .leases
-            .clone()
-            .join(format!("{}.json", consumer_file(consumer)));
-        let holder = Holder::new(Arc::clone(&self.identity), uuid::Uuid::now_v7().to_string());
-        Lease::new(holder, self.settings.duration)
-            .held_elsewhere(self.store.as_ref(), &path)
-            .await
-            .map(|elsewhere| elsewhere.is_some())
-            .map_err(|error| {
-                invalid(format!(
-                    "Could not read the writer lease of the change source consumer '{consumer}': {error}"
-                ))
-            })
-    }
-
     fn live_units(&self) -> Vec<Arc<UnitLease>> {
         self.by_key
             .lock()
@@ -1629,24 +1607,6 @@ mod tests {
                 (held_a.data_writes.allows(), held_b.data_writes.allows()),
                 (true, true),
                 "once every declared dataset is open, all are written"
-            );
-            assert_eq!(
-                (
-                    asker_units
-                        .consumer_held_elsewhere("s")
-                        .await
-                        .expect("read"),
-                    holder_units
-                        .consumer_held_elsewhere("s")
-                        .await
-                        .expect("read"),
-                    asker_units
-                        .consumer_held_elsewhere("other")
-                        .await
-                        .expect("read"),
-                ),
-                (true, false, false),
-                "only another instance's lease is held elsewhere"
             );
             let asker_a = open(&store, &asker_units, "r", "cat_a", false).await;
             let asker_b = open(&store, &asker_units, "r", "cat_b", false).await;

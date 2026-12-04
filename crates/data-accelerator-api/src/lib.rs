@@ -955,21 +955,6 @@ pub trait DataAccelerator: Send + Sync {
         consumer: &str,
         datasets: &[String],
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>>;
-
-    /// Whether another instance sharing `source`'s location writes the
-    /// datasets reading from the change source consumer `consumer`, so a
-    /// consumer active at the source is that instance's. `false` where this
-    /// instance alone writes the acceleration. No default, so every engine
-    /// states which it is.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the location cannot be read.
-    async fn change_consumer_held_elsewhere(
-        &self,
-        source: &dyn AccelerationSource,
-        consumer: &str,
-    ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>>;
 }
 
 /// Factory that re-runs the `create_accelerator_table` registry flow to

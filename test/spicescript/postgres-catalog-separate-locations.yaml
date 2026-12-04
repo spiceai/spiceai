@@ -3,10 +3,8 @@ duration: 127s
 description: >
   Two instances accelerate the same PostgreSQL catalog by change capture on the
   object-native metastore (`runtime.params.cayenne_vnext`), each with its own
-  state location. They do not share the catalog's tables, so the second must not
-  take the catalog's replication slot, which the first consumes: it waits for
-  the slot, then refuses the catalog and names the conflict, as an instance with
-  no shared location does. The first keeps following the source.
+  state location. They do not share the catalog's tables, so each reads a
+  replication slot named for its own location, and both follow the source.
 
 sources:
   # The source and the oracle, which both instances read.
@@ -57,19 +55,23 @@ steps:
     eventually: 60s
     only: a
 
-  # B's location is not A's: A's consumer of the slot is not B's writer, so B
-  # refuses the catalog once the slot stays in use past its wait.
-  - start: { ready: false }
+  # B's location is not A's: it keeps its own copy of the tables, read from a
+  # slot of its own, so neither takes the other's.
+  - start: {}
     only: b
-  - assert-log: { contains: ["Catalog 'pg': replication slot '[^']*' is already in use by"] }
-    eventually: 120s
+  - query: SELECT * FROM pg.public.orders
+    oracle-sql: SELECT * FROM orders
+    eventually: 60s
     only: b
+  - source-query: { src: "SELECT count(*), count(*) FILTER (WHERE active) FROM pg_replication_slots WHERE database = current_database() AND slot_name LIKE 'spice_catalog_pg_%'" }
+    expect: { rows: [["2", "2"]] }
+    eventually: 30s
+    only: a
 
-  # A still follows the source.
+  # Both follow the source.
   - source-exec:
       src: INSERT INTO orders VALUES (101, 1); DELETE FROM orders WHERE id = 1;
     only: a
   - query: SELECT * FROM pg.public.orders
     oracle-sql: SELECT * FROM orders
     eventually: 60s
-    only: a

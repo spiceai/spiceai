@@ -6500,14 +6500,6 @@ use the Enterprise distribution of Spice.ai. Learn more at https://docs.spice.ai
             Ok(())
         }
 
-        async fn change_consumer_held_elsewhere(
-            &self,
-            _source: &dyn data_accelerator_api::AccelerationSource,
-            _consumer: &str,
-        ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
-            Ok(false)
-        }
-
         fn as_any(&self) -> &dyn std::any::Any {
             self
         }

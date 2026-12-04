@@ -82,7 +82,7 @@ use data_components::postgres::provider::{
     ensure_replication_slot_capacity, list_schemas, list_tables, list_views, replica_identity,
     replication_slot_status, wal_sender_timeout_ms,
 };
-use data_components::postgres_replication::config::catalog_slot_name;
+use data_components::postgres_replication::config::{catalog_slot_name, catalog_slot_name_on};
 use datafusion::catalog::{CatalogProvider, SchemaProvider};
 use datafusion::common::TableReference;
 use datafusion::common::utils::quote_identifier;
@@ -432,6 +432,16 @@ const SLOT_WAIT_BUDGET_CAP: Duration = Duration::from_mins(10);
 /// How often to re-poll the slot's activity while waiting for it to free.
 const SLOT_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
+/// The replication slot a catalog's tables read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CatalogSlot {
+    name: String,
+    /// Whether the tables' acceleration is shared through a state location.
+    /// The slot is then named for that location ([`catalog_slot_name_on`]),
+    /// and only instances on it consume the slot.
+    shared: bool,
+}
+
 /// A catalog provider that CDC-accelerates every table it discovers (subject
 /// to `include`/`exclude`), holding its own `PostgreSQL` connection directly
 /// rather than wrapping the plain federated catalog provider.
@@ -444,10 +454,14 @@ pub struct AcceleratedCatalogProvider {
     /// the same `pg_host`/`pg_port`/... the catalog itself was configured
     /// with.
     dataset_params: HashMap<String, String>,
-    /// One replication slot name shared by every synthesized dataset in
-    /// this catalog, so WAL is decoded once by one shared connection rather
-    /// than once per table.
-    slot_name: String,
+    /// The catalog's replication slot when its tables are not shared through
+    /// a state location ([`catalog_slot_name`]).
+    unshared_slot_name: String,
+    /// The one replication slot every synthesized dataset in this catalog
+    /// reads, so WAL is decoded once by one shared connection rather than once
+    /// per table. Settled on the first refresh that builds a table, from where
+    /// the tables' acceleration is shared (see [`CatalogSlot`]).
+    slot: std::sync::OnceLock<CatalogSlot>,
     /// The acceleration block written onto every synthesized dataset, before the
     /// per-table `primary_key` is filled in
     /// (`CatalogAcceleration::to_dataset_acceleration`). Its `mode` -- the
@@ -480,6 +494,53 @@ impl std::fmt::Debug for AcceleratedCatalogProvider {
     }
 }
 
+/// The line logged when the catalog's unshared slot is dropped.
+fn unshared_slot_dropped_message(catalog: &str, slot_name: &str) -> String {
+    format!(
+        "Catalog '{catalog}': dropped replication slot `{slot_name}`, the slot its tables read before their slot was named for their state location, so the source no longer retains WAL for it. A rollback to the previous release rebuilds these tables from the source. See: {DOCS_URL}"
+    )
+}
+
+/// The line logged when the catalog's unshared slot is still read.
+fn unshared_slot_active_message(catalog: &str, slot_name: &str) -> String {
+    format!(
+        "Catalog '{catalog}': replication slot `{slot_name}`, the slot its tables read before their slot was named for their state location, is still in use, so it is left in place. It is dropped the next time this catalog starts while nothing uses it."
+    )
+}
+
+/// The line logged when the catalog's unshared slot could not be dropped.
+fn unshared_slot_drop_failed_message(catalog: &str, slot_name: &str, error: &str) -> String {
+    format!(
+        "Catalog '{catalog}': could not drop replication slot `{slot_name}`, the slot its tables read before their slot was named for their state location: {error}. The source retains WAL for it until it is dropped; Spice tries again the next time this catalog starts, or run `SELECT pg_drop_replication_slot('{slot_name}')`. See: {DOCS_URL}"
+    )
+}
+
+/// Log what dropping the catalog's unshared slot did.
+fn report_unshared_slot_drop(
+    catalog: &str,
+    slot_name: &str,
+    outcome: &data_components::postgres_replication::PreviousSlotDrop,
+) {
+    use data_components::postgres_replication::PreviousSlotDrop;
+    match outcome {
+        PreviousSlotDrop::Dropped => {
+            tracing::info!("{}", unshared_slot_dropped_message(catalog, slot_name));
+        }
+        PreviousSlotDrop::Absent => {
+            tracing::debug!("Catalog '{catalog}': no replication slot `{slot_name}` to drop");
+        }
+        PreviousSlotDrop::Active => {
+            tracing::info!("{}", unshared_slot_active_message(catalog, slot_name));
+        }
+        PreviousSlotDrop::Failed { error } => {
+            tracing::warn!(
+                "{}",
+                unshared_slot_drop_failed_message(catalog, slot_name, error)
+            );
+        }
+    }
+}
+
 /// The startup warning for a catalog whose acceleration `mode` starts empty on every
 /// start (`memory`, `file_create`).
 fn volatile_acceleration_warning(catalog: &str, mode: &str) -> String {
@@ -495,7 +556,7 @@ impl AcceleratedCatalogProvider {
         acceleration: &CatalogAcceleration,
         pool: Arc<PostgresConnectionPool>,
     ) -> Self {
-        let slot_name = catalog_slot_name(&catalog.name);
+        let unshared_slot_name = catalog_slot_name(&catalog.name);
 
         // Seed from the catalog's connection params, then let `dataset_params`
         // override -- the same precedence other catalog connectors use (e.g.
@@ -525,12 +586,76 @@ impl AcceleratedCatalogProvider {
             runtime: catalog.runtime(),
             app: catalog.app(),
             dataset_params,
-            slot_name,
+            unshared_slot_name,
+            slot: std::sync::OnceLock::new(),
             table_acceleration,
             selector: table_selector(catalog),
             schemas: RwLock::new(HashMap::new()),
             spawned: RwLock::new(HashMap::new()),
         }
+    }
+
+    /// The replication slot the catalog's tables read: the settled slot, or,
+    /// before the first table is built, the unshared name.
+    fn slot_name(&self) -> &str {
+        self.slot
+            .get()
+            .map_or(self.unshared_slot_name.as_str(), |slot| slot.name.as_str())
+    }
+
+    /// Settle the catalog's slot from where its tables' acceleration is
+    /// shared. Every table is accelerated the same way, so each reports the
+    /// same location, unless one is held in a metastore that is not shared (a
+    /// copy an earlier release kept): the tables then read the unshared slot,
+    /// as they did before, rather than split across two.
+    async fn resolve_slot(
+        &self,
+        tables: &[&crate::component::dataset::Dataset],
+    ) -> std::result::Result<CatalogSlot, Box<dyn std::error::Error + Send + Sync>> {
+        let mut location: Option<String> = None;
+        for table in tables {
+            match crate::dataaccelerator::spice_sys::shared_location_id(table).await? {
+                None => {
+                    return Ok(CatalogSlot {
+                        name: self.unshared_slot_name.clone(),
+                        shared: false,
+                    });
+                }
+                Some(id) => match &location {
+                    Some(seen) if *seen != id => {
+                        return Err(format!(
+                            "Catalog '{}': its tables report different state locations ('{seen}' and '{id}'), so they cannot share one replication slot. Report this at https://github.com/spiceai/spiceai/issues",
+                            self.catalog_name
+                        )
+                        .into());
+                    }
+                    Some(_) => {}
+                    None => location = Some(id),
+                },
+            }
+        }
+        Ok(CatalogSlot {
+            name: catalog_slot_name_on(&self.catalog_name, location.as_deref()),
+            shared: location.is_some(),
+        })
+    }
+
+    /// Drop the catalog's unshared slot, which the previous release read, once
+    /// its tables read a slot named for their state location. Only an inactive
+    /// slot is dropped, so an instance still reading it keeps it. A rollback
+    /// rebuilds the tables from the source, as it does for a dataset
+    /// (`previous_slot`).
+    async fn drop_unshared_slot(&self) {
+        let slot = self.unshared_slot_name.as_str();
+        let outcome = match self.pool.connect_direct().await {
+            Ok(conn) => {
+                data_components::postgres_replication::drop_previous_slot(&conn.conn, slot).await
+            }
+            Err(e) => data_components::postgres_replication::PreviousSlotDrop::Failed {
+                error: e.to_string(),
+            },
+        };
+        report_unshared_slot_drop(&self.catalog_name, slot, &outcome);
     }
 
     /// Fail loudly, before spawning anything, if this catalog's deterministic
@@ -557,16 +682,14 @@ impl AcceleratedCatalogProvider {
     /// "nothing spawned yet" so a periodic refresh never trips over *our own*
     /// active slot.
     ///
-    /// Instances sharing an object-native state location accelerate the
-    /// catalog on the same slot by design, and only the one holding the
-    /// writer lease of the tables' `consumer` consumes it. So an active slot
-    /// is accepted when another instance on this location holds that lease,
-    /// as read through `table`: this one then serves the tables as a replica
-    /// and takes the slot over if that instance stops. Any other consumer,
-    /// such as an instance on another location, is still refused.
+    /// A slot named for the tables' state location is read only by instances
+    /// on that location, and only by the one writing the tables, so an active
+    /// one is accepted: this instance serves the tables as a replica and takes
+    /// the slot over if the writer stops. An instance on another location reads
+    /// a slot of its own.
     async fn ensure_catalog_slot_available(
         &self,
-        table: Option<(&crate::component::dataset::Dataset, &str)>,
+        slot: &CatalogSlot,
     ) -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>> {
         // Size the wait from the server's wal_sender_timeout: that is how long
         // PostgreSQL keeps a crashed consumer's slot marked active before its
@@ -609,7 +732,7 @@ impl AcceleratedCatalogProvider {
         // at debug.
         let mut warned = false;
         loop {
-            let status = replication_slot_status(&self.pool, &self.slot_name)
+            let status = replication_slot_status(&self.pool, &slot.name)
                 .await
                 .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
             match status {
@@ -624,18 +747,8 @@ impl AcceleratedCatalogProvider {
                     return Ok(());
                 }
                 // Present but inactive: reused, not created -- no capacity consumed.
-                Some(status) if !status.active => return Ok(()),
+                Some(status) if !status.active || slot.shared => return Ok(()),
                 Some(status) => {
-                    // Active, and consumed by the instance on this location
-                    // that writes the tables.
-                    if let Some((table, consumer)) = table
-                        && crate::dataaccelerator::spice_sys::change_consumer_held_elsewhere(
-                            table, consumer,
-                        )
-                        .await?
-                    {
-                        return Ok(());
-                    }
                     let active_consumer = status.active_pid.map_or_else(
                         || "an unknown backend".to_string(),
                         |pid| format!("PID {pid}"),
@@ -643,7 +756,7 @@ impl AcceleratedCatalogProvider {
                     if tokio::time::Instant::now() >= deadline {
                         return Err(Box::new(SlotInUseError {
                             catalog: self.catalog_name.clone(),
-                            slot_name: self.slot_name.clone(),
+                            slot_name: slot.name.clone(),
                             active_consumer,
                             waited_secs: start.elapsed().as_secs(),
                         }));
@@ -652,7 +765,7 @@ impl AcceleratedCatalogProvider {
                         tracing::debug!(
                             "Catalog '{}': replication slot '{}' still in use by {}; continuing to wait (up to {}s total).",
                             self.catalog_name,
-                            self.slot_name,
+                            slot.name,
                             active_consumer,
                             budget.as_secs(),
                         );
@@ -660,7 +773,7 @@ impl AcceleratedCatalogProvider {
                         tracing::warn!(
                             "Catalog '{}': replication slot '{}' is currently in use by {} -- a previous instance may still be shutting down. Waiting up to {}s ({}) for the slot to be released before failing.",
                             self.catalog_name,
-                            self.slot_name,
+                            slot.name,
                             active_consumer,
                             budget.as_secs(),
                             wait_basis,
@@ -689,7 +802,7 @@ impl AcceleratedCatalogProvider {
         let dataset_name = synthesized_dataset_name(&self.catalog_name, schema_name, table_name);
 
         let mut params = self.dataset_params.clone();
-        params.insert(REPLICATION_SLOT_PARAM.to_string(), self.slot_name.clone());
+        params.insert(REPLICATION_SLOT_PARAM.to_string(), self.slot_name().to_string());
 
         // Each component is quoted (only when required) via the same
         // DataFusion helper `foreign_key_target` uses, so the joined path
@@ -932,13 +1045,38 @@ impl RefreshableCatalogProvider for AcceleratedCatalogProvider {
             plans.push((schema_name.clone(), plan));
         }
 
+        // Settle the catalog's slot from the first tables built: named for
+        // their state location when their acceleration is shared through one,
+        // so instances on another location read a slot of their own. The
+        // tables were built before it was known, so point them at it.
+        if self.slot.get().is_none() {
+            let built: Vec<&crate::component::dataset::Dataset> = plans
+                .iter()
+                .flat_map(|(_, plan)| plan.to_spawn.iter())
+                .map(|(_, _, _, dataset)| dataset)
+                .collect();
+            if !built.is_empty() {
+                let slot = self.resolve_slot(&built).await?;
+                // A concurrent refresh settling it first settled the same slot.
+                self.slot.get_or_init(|| slot);
+            }
+        }
+        let slot_name = self.slot_name().to_string();
+        for (_, plan) in &mut plans {
+            for (_, _, _, dataset) in &mut plan.to_spawn {
+                dataset
+                    .params
+                    .insert(REPLICATION_SLOT_PARAM.to_string(), slot_name.clone());
+            }
+        }
+
         // Every table reads from the catalog's one slot, so the instances
         // sharing an object-native location write them together: declare the
         // tables found as one consumer's before any is created, so each opens
         // under that consumer's writer lease. Planning builds the datasets
         // without spawning any. A location that cannot be opened fails the
         // refresh, which is retried.
-        let consumer = runtime_acceleration::acceleration::slot_change_consumer(&self.slot_name);
+        let consumer = runtime_acceleration::acceleration::slot_change_consumer(&slot_name);
         let first = plans
             .iter()
             .find_map(|(_, plan)| plan.to_spawn.first())
@@ -959,9 +1097,13 @@ impl RefreshableCatalogProvider for AcceleratedCatalogProvider {
         // slot). Guarded to the pre-ownership window -- once we've spawned our own
         // datasets, the slot is active because *we* hold it, so a periodic refresh
         // must not re-run this check and trip over ourselves.
-        if self.spawned.read().is_empty() {
-            self.ensure_catalog_slot_available(first.map(|dataset| (dataset, consumer.as_str())))
-                .await?;
+        if self.spawned.read().is_empty()
+            && let Some(slot) = self.slot.get()
+        {
+            self.ensure_catalog_slot_available(slot).await?;
+            if slot.shared {
+                self.drop_unshared_slot().await;
+            }
         }
 
         // Fail loudly when nothing is eligible: an empty result is a
@@ -1040,7 +1182,7 @@ impl RefreshableCatalogProvider for AcceleratedCatalogProvider {
         summary.emit_metrics(&self.catalog_name);
         tracing::info!(
             "{}",
-            summary.summary_message(&self.catalog_name, &self.slot_name)
+            summary.summary_message(&self.catalog_name, &slot_name)
         );
 
         Ok(())
@@ -1551,6 +1693,32 @@ mod tests {
         for removed in ["cayenne_file_path", "cayenne_cdc_durability"] {
             assert!(!message.contains(removed), "{message}");
         }
+    }
+
+    /// The unshared slot's lines name the catalog, the slot, the rollback cost
+    /// and, when the drop fails, the cause and the statement that drops it.
+    #[test]
+    fn unshared_slot_lines_name_the_slot_and_the_fix() {
+        assert_eq!(
+            unshared_slot_dropped_message("pg", "spice_catalog_pg_3f2a1b"),
+            format!(
+                "Catalog 'pg': dropped replication slot `spice_catalog_pg_3f2a1b`, the slot its tables read before their slot was named for their state location, so the source no longer retains WAL for it. A rollback to the previous release rebuilds these tables from the source. See: {DOCS_URL}"
+            )
+        );
+        assert_eq!(
+            unshared_slot_drop_failed_message(
+                "pg",
+                "spice_catalog_pg_3f2a1b",
+                "ERROR: permission denied"
+            ),
+            format!(
+                "Catalog 'pg': could not drop replication slot `spice_catalog_pg_3f2a1b`, the slot its tables read before their slot was named for their state location: ERROR: permission denied. The source retains WAL for it until it is dropped; Spice tries again the next time this catalog starts, or run `SELECT pg_drop_replication_slot('spice_catalog_pg_3f2a1b')`. See: {DOCS_URL}"
+            )
+        );
+        assert_eq!(
+            unshared_slot_active_message("pg", "spice_catalog_pg_3f2a1b"),
+            "Catalog 'pg': replication slot `spice_catalog_pg_3f2a1b`, the slot its tables read before their slot was named for their state location, is still in use, so it is left in place. It is dropped the next time this catalog starts while nothing uses it."
+        );
     }
 
     #[test]

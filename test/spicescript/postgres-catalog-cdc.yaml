@@ -159,6 +159,10 @@ steps:
     eventually: 60s
   - source-query: { src: "SELECT count(*) FROM pg_replication_slots WHERE database = current_database()" }
     expect: { rows: [["1"]] }
+  # The upgraded catalog's tables now read a slot named for their state
+  # location, and the slot they read before is gone (one slot, above).
+  - assert-log: { contains: ["Catalog 'pg_file_upgraded': dropped replication slot `spice_catalog_pg_file_upgraded_[0-9a-f]+`, the slot its tables read before"] }
+    only: file_upgraded
   # The upgraded catalog's tables are now in the object-native metastore.
   - assert-files: { contains: ['^\.spice/data/cayenne/v1/catalog/head$'] }
     only: [file_object_native, file_upgraded]

@@ -4160,17 +4160,6 @@ impl DataAccelerator for CayenneAccelerator {
         Ok(())
     }
 
-    async fn change_consumer_held_elsewhere(
-        &self,
-        source: &dyn AccelerationSource,
-        consumer: &str,
-    ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
-        match self.shared_native_catalog(source).await? {
-            Some(native) => Ok(native.consumer_held_elsewhere(consumer).await?),
-            None => Ok(false),
-        }
-    }
-
     async fn change_sink(
         &self,
         context: runtime_acceleration::change_sink::ChangeSinkContext,

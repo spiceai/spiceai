@@ -1168,19 +1168,6 @@ impl ObjectNativeCatalog {
         }
     }
 
-    /// Whether another instance on the location holds the writer lease of
-    /// the change source consumer `consumer`. `false` where no lease is held.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the lease cannot be read.
-    pub async fn consumer_held_elsewhere(&self, consumer: &str) -> CatalogResult<bool> {
-        match &self.units {
-            Some(units) => units.consumer_held_elsewhere(consumer).await,
-            None => Ok(false),
-        }
-    }
-
     /// Follow which instance writes dataset `name`, by the identity its write
     /// unit's lease names: this instance's own while it writes the dataset.
     /// `None` for a dataset that is not open, or whose log has no writer
