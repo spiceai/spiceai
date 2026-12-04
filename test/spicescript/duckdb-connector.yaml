@@ -1,5 +1,5 @@
 name: duckdb-connector
-duration: 14s
+duration: 27s
 description: >
   DuckDB connector predicates, coercions, aggregates, joins, subqueries,
   sorts and windows agree with the independent DuckDB CLI over a fixture

@@ -126,7 +126,11 @@ impl JobStore {
     /// Takes over a queued job whose scheduler stopped: this store's node holds it from now on.
     /// The takeover lands only while the job is still queued and held as in `observed`, so of
     /// the schedulers that recover the same job one takes it over and the others get `None`.
-    pub async fn take_over_pending_job(&self, observed: &JobState) -> Result<Option<JobState>> {
+    pub async fn take_over_pending_job(
+        &self,
+        observed: &JobState,
+        submission_order: Option<u64>,
+    ) -> Result<Option<JobState>> {
         let node = self.node_id.clone();
         let (state, taken) = self
             .modify_job(&observed.job_id, |state| {
@@ -136,6 +140,9 @@ impl JobStore {
                     return Ok(false);
                 }
                 state.scheduler_node = Some(node.clone());
+                if submission_order.is_some() {
+                    state.submission_order = submission_order;
+                }
                 Ok(true)
             })
             .await?;
@@ -201,22 +208,25 @@ impl JobStore {
         read_only: bool,
         owner: String,
     ) -> Result<JobState> {
-        self.create_job_with_id(Self::generate_job_id(), request, read_only, owner)
+        self.create_job_with_id(Self::generate_job_id(), request, read_only, owner, None)
             .await
     }
 
-    /// Creates a new pending job under `job_id` and stores it.
+    /// Creates a new pending job under `job_id` and stores it, with the
+    /// `submission_order` the accepting scheduler admitted it in.
     pub async fn create_job_with_id(
         &self,
         job_id: String,
         request: SubmitQueryRequest,
         read_only: bool,
         owner: String,
+        submission_order: Option<u64>,
     ) -> Result<JobState> {
         let mut state = JobState::new_pending(job_id, request.sql, request.parameters)
             .with_owner(owner)
             .with_timeout_seconds(request.timeout_seconds)
-            .with_maximum_size(request.maximum_size);
+            .with_maximum_size(request.maximum_size)
+            .with_submission_order(submission_order);
         state.read_only = read_only;
         // The scheduler that accepted the job holds it until it starts, so the recovery sweep
         // can tell a queued job whose scheduler stopped.

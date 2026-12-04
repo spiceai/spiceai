@@ -20,6 +20,12 @@
 //! A read has no side effect, so a lost response is indistinguishable from a
 //! failed request; listings report the error as their first item.
 //!
+//! `RetriedConflict` models a client that retried a write the store applied
+//! but answered with a 5xx: the retry fails its condition. A `Create` or `Cas`
+//! is applied and then answered as already existing or as a failed
+//! precondition; a put the store refused keeps its own answer. Every other
+//! operation treats it as `DropResponse`.
+//!
 //! Two more controls serve protocol replays: a read gate that holds plain GETs
 //! of chosen paths, so a reader can read a head and fetch what it lists later,
 //! and a store clock that runs ahead of or behind the process's, stamping each
@@ -55,6 +61,8 @@ pub enum Fault {
     Hold,
     DropResponse,
     Fail,
+    /// Applied, then answered as the client's retry of it would be: a conflict.
+    RetriedConflict,
 }
 
 struct Rule {
@@ -232,6 +240,28 @@ fn refused(op: Op) -> object_store::Error {
 
 fn lost() -> object_store::Error {
     injected("response lost after I/O")
+}
+
+/// Whether `fault` applies a request and then loses or replaces its answer.
+fn drops_response(fault: Option<Fault>) -> bool {
+    matches!(fault, Some(Fault::DropResponse | Fault::RetriedConflict))
+}
+
+/// What a client's retry of an applied conditional put `mode` to `path` reports:
+/// its condition no longer holds, because the first try changed the object.
+fn retried_conflict(path: &Path, mode: &PutMode) -> object_store::Error {
+    let source = injected("applied, then the retry of a 5xx answer failed its condition").into();
+    match mode {
+        PutMode::Create => object_store::Error::AlreadyExists {
+            path: path.to_string(),
+            source,
+        },
+        PutMode::Update(_) => object_store::Error::Precondition {
+            path: path.to_string(),
+            source,
+        },
+        PutMode::Overwrite => lost(),
+    }
 }
 
 /// Delete `path` from `inner` and log it.
@@ -612,11 +642,14 @@ impl ObjectStore for FaultStore {
                     .await
             }
             fault => {
+                let mode = options.mode.clone();
                 let result = self.put_inner(path, payload, options).await;
-                if fault == Some(Fault::DropResponse) {
-                    Err(lost())
-                } else {
-                    result
+                match fault {
+                    Some(Fault::DropResponse) => Err(lost()),
+                    Some(Fault::RetriedConflict) if result.is_ok() => {
+                        Err(retried_conflict(path, &mode))
+                    }
+                    _ => result,
                 }
             }
         }
@@ -663,7 +696,7 @@ impl ObjectStore for FaultStore {
             answer
         };
         let upload = answer?;
-        if fault == Some(Fault::DropResponse) {
+        if drops_response(fault) {
             // The caller never learns of the upload, so it is left open, as an
             // orphaned upload is on a real store.
             return Err(lost());
@@ -696,7 +729,7 @@ impl ObjectStore for FaultStore {
                         return Err(refused(Op::Delete));
                     }
                     let answer = delete_one(&inner, &shared, &path).await;
-                    if answer.is_ok() && fault == Some(Fault::DropResponse) {
+                    if answer.is_ok() && drops_response(fault) {
                         return Err(lost());
                     }
                     answer
@@ -752,7 +785,7 @@ impl ObjectStore for FaultStore {
         let mode = format!("copy from {from}: {options:?}");
         let answer = self.inner.copy_opts(from, to, options).await;
         self.shared.record(to, Op::Copy, &mode, None, &answer);
-        if answer.is_ok() && fault == Some(Fault::DropResponse) {
+        if answer.is_ok() && drops_response(fault) {
             return Err(lost());
         }
         answer
@@ -771,7 +804,7 @@ impl ObjectStore for FaultStore {
         let mode = format!("rename from {from}: {options:?}");
         let answer = self.inner.rename_opts(from, to, options).await;
         self.shared.record(to, Op::Rename, &mode, None, &answer);
-        if answer.is_ok() && fault == Some(Fault::DropResponse) {
+        if answer.is_ok() && drops_response(fault) {
             return Err(lost());
         }
         answer
@@ -819,7 +852,7 @@ impl MultipartUpload for FaultUpload {
                 Some(data),
                 &answer,
             );
-            if answer.is_ok() && fault == Some(Fault::DropResponse) {
+            if answer.is_ok() && drops_response(fault) {
                 return Err(lost());
             }
             answer
@@ -835,7 +868,7 @@ impl MultipartUpload for FaultUpload {
             }
             fault => {
                 let answer = self.shared.complete(&self.path, &self.inner).await;
-                if answer.is_ok() && fault == Some(Fault::DropResponse) {
+                if answer.is_ok() && drops_response(fault) {
                     return Err(lost());
                 }
                 answer
@@ -856,7 +889,7 @@ impl MultipartUpload for FaultUpload {
             None,
             &answer,
         );
-        if answer.is_ok() && fault == Some(Fault::DropResponse) {
+        if answer.is_ok() && drops_response(fault) {
             return Err(lost());
         }
         answer

@@ -1,5 +1,5 @@
 name: memory-limit
-duration: 211s
+duration: 142s
 tags: [long]
 description: >
   Under a `runtime.query.memory_limit` (1 GiB) smaller than what the
