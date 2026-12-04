@@ -2478,13 +2478,17 @@ async fn snapshot_int_test_cayenne_bootstrap_serves_lookups_from_its_index() -> 
             )
             .ok_or_else(|| anyhow!("lookups has no accelerated-table layer"))?;
             let Some(runtime_table::accelerated::write::dual_write::CayenneWriteTarget::Staged(
-                cayenne,
+                store,
             )) = runtime_table::accelerated::write::dual_write::extract_cayenne_write_target(
                 accelerated.get_accelerator_ref(),
             )
             else {
                 return Err(anyhow!("lookups is not an unpartitioned Cayenne table"));
             };
+            let table = store.table_provider();
+            let cayenne = table
+                .downcast_ref::<cayenne::CayenneTableProvider>()
+                .ok_or_else(|| anyhow!("lookups' write handle is not a Cayenne table"))?;
             let verification = cayenne
                 .verify_lookup_index_against_read_back()
                 .await

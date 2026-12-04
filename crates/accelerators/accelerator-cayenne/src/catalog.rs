@@ -25,6 +25,11 @@ use data_accelerator_api::catalog::CatalogProviderRequest;
 use data_accelerator_api::store::BoxError;
 use spicepod::component::runtime::AdaptiveTuning;
 
+/// The target for this module's events. `spiced`'s default log filter enables `runtime` but not
+/// `accelerator_cayenne`, so these user-facing lines log under the `runtime` path that users'
+/// `runtime::…` filters already select.
+const LOG_TARGET: &str = "runtime::catalogconnector::cayenne";
+
 pub(crate) async fn catalog_provider(
     engine: &crate::CayenneAccelerator,
     request: CatalogProviderRequest,
@@ -61,7 +66,7 @@ async fn parse_provider_config(
         if let Ok(parsed) = value.parse::<T>() {
             Some(parsed)
         } else {
-            tracing::warn!(
+            tracing::warn!(target: LOG_TARGET,
                 "Invalid Cayenne catalog parameter `{key}` value `{value}`; expected a number, ignoring it. See https://spiceai.org/docs/components/catalogs/cayenne"
             );
             None
@@ -85,7 +90,7 @@ async fn parse_provider_config(
         .map(String::as_str)
         .and_then(|v| parse_num_param::<usize>(v, "segment_cache_mb"));
     if params.get("segment_cache_mb").map(String::as_str).is_some() {
-        tracing::warn!(
+        tracing::warn!(target: LOG_TARGET,
             "catalog.params.cayenne_segment_cache_mb is ignored. The Vortex segment cache is now a single budget shared by every Cayenne table instead of one cache per catalog. To control it, set runtime.params.cayenne_segment_cache_mb (in MB; 0 disables caching). See: https://spiceai.org/docs/components/catalogs/cayenne"
         );
     }
@@ -98,7 +103,7 @@ async fn parse_provider_config(
             "zstd" => Some(cayenne::metadata::CompressionStrategy::Zstd),
             "btrblocks" => Some(cayenne::metadata::CompressionStrategy::Btrblocks),
             other => {
-                tracing::warn!(
+                tracing::warn!(target: LOG_TARGET,
                     "Invalid Cayenne catalog parameter `compression_strategy` value `{other}`; expected `zstd` or `btrblocks`, ignoring it."
                 );
                 None
@@ -107,7 +112,7 @@ async fn parse_provider_config(
     let pk_conflict_detection = params.get("pk_conflict_detection").map(String::as_str)
         .and_then(|v| {
             cayenne::metadata::PkConflictDetection::parse(v).or_else(|| {
-                tracing::warn!(
+                tracing::warn!(target: LOG_TARGET,
                     "Invalid Cayenne catalog parameter `pk_conflict_detection` value `{v}`; expected `auto` or `none`, ignoring it."
                 );
                 None
@@ -178,7 +183,7 @@ async fn parse_provider_config(
     .await;
 
     if let Some(warning) = ignored_targets_warning(catalog_name, adaptive_tuning, runtime_params) {
-        tracing::warn!("{warning}");
+        tracing::warn!(target: LOG_TARGET, "{warning}");
     }
 
     let dynamic_tuning = outcome.seeds.is_some();

@@ -49,6 +49,11 @@ use datafusion_ddl::arrow_datatype_to_sql;
 use futures::StreamExt;
 use runtime_cluster::ExecutorRegistry;
 
+/// The target for this module's events. `spiced`'s default log filter enables `runtime` but not
+/// `accelerator_cayenne`, so these user-facing lines log under the `runtime` path that users'
+/// `runtime::…` filters already select.
+const LOG_TARGET: &str = "runtime::datafusion::cayenne_ddl::physical_plans";
+
 // Re-export single-node merge exec (no broadcast needed for local merge).
 pub use cayenne::ddl::physical_plans::CayenneMergeExec;
 
@@ -96,7 +101,7 @@ async fn forward_to_executors(
 ) -> DFResult<()> {
     let clients = registry.flight_sql_clients_snapshot().await;
     if clients.is_empty() {
-        tracing::debug!(sql, "Skipping Cayenne forwarding: no executors connected");
+        tracing::debug!(target: LOG_TARGET, sql, "Skipping Cayenne forwarding: no executors connected");
         return Ok(());
     }
     let futures: Vec<_> = clients
@@ -115,7 +120,7 @@ async fn forward_to_executors(
                     }
                     match forward_sql_to_executor(client.clone(), &sql).await {
                         Ok(()) => {
-                            tracing::debug!(executor_id, sql, "Forwarded Cayenne DDL/DML");
+                            tracing::debug!(target: LOG_TARGET, executor_id, sql, "Forwarded Cayenne DDL/DML");
                             return (executor_id, Ok(()));
                         }
                         Err(e) => last_err = Some(e),
@@ -332,7 +337,7 @@ impl ExecutionPlan for DistributedCayenneCreateTableExec {
             if let Some(expr_sql) = partition_expr_sql.clone() {
                 let pm = executor_registry.federated_partition_store();
                 if let Err(e) = pm.initialize_metadata(&table_ref, vec![expr_sql]).await {
-                    tracing::warn!(
+                    tracing::warn!(target: LOG_TARGET,
                         table = %table_ref,
                         error = %e,
                         "Failed to initialize partition metadata"
@@ -390,14 +395,14 @@ impl ExecutionPlan for DistributedCayenneCreateTableExec {
             let like_detail = if let Some(ref source) = like_source_table {
                 use runtime_cluster::CopyAssignmentsResult;
                 let pm = executor_registry.federated_partition_store();
-                tracing::info!(
+                tracing::info!(target: LOG_TARGET,
                     source = %source,
                     target = %table_ref,
                     "Copying partition assignments from LIKE source table"
                 );
                 match pm.copy_assignments(source, &table_ref).await {
                     Ok(CopyAssignmentsResult::Copied { partition_count }) => {
-                        tracing::info!(
+                        tracing::info!(target: LOG_TARGET,
                             source = %source,
                             target = %table_ref,
                             partition_count,
@@ -409,7 +414,7 @@ impl ExecutionPlan for DistributedCayenneCreateTableExec {
                         ))
                     }
                     Ok(CopyAssignmentsResult::NoAssignments) => {
-                        tracing::info!(
+                        tracing::info!(target: LOG_TARGET,
                             source = %source,
                             target = %table_ref,
                             "Source table has no partition assignments to copy"
@@ -420,7 +425,7 @@ impl ExecutionPlan for DistributedCayenneCreateTableExec {
                         ))
                     }
                     Ok(CopyAssignmentsResult::NoSourceMetadata) => {
-                        tracing::info!(
+                        tracing::info!(target: LOG_TARGET,
                             source = %source,
                             target = %table_ref,
                             "Source table has no partition metadata"
@@ -1278,9 +1283,9 @@ impl ExecutionPlan for DistributedCayenneMergeExec {
                 &on_keys,
             )
             .await?;
-            tracing::info!(target = %target_table, source = %source_table, "Distributed MERGE: forwarding to executors");
+            tracing::info!(target: LOG_TARGET, target = %target_table, source = %source_table, "Distributed MERGE: forwarding to executors");
             forward_dml_to_executors(&executor_registry, &original_sql).await?;
-            tracing::info!(target = %target_table, "Distributed MERGE: all executors completed");
+            tracing::info!(target: LOG_TARGET, target = %target_table, "Distributed MERGE: all executors completed");
             RecordBatch::try_new(result_schema, vec![Arc::new(UInt64Array::from(vec![0u64]))])
                 .map_err(Into::into)
         });
