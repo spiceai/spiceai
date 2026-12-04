@@ -535,8 +535,12 @@ pub enum Action {
         expect_error: bool,
         error_contains: Option<String>,
     },
-    /// Kill one cluster executor (by its position, from 0).
-    KillExecutor(usize),
+    /// Kill one cluster executor.
+    KillExecutor(ExecutorRef),
+    /// Freeze one cluster executor with SIGSTOP, so it keeps its connections
+    /// and files but does nothing, or, with `false`, let a frozen one run on
+    /// (SIGCONT).
+    PauseExecutor(ExecutorRef, bool),
     /// Start every cluster executor that is not running, and wait for the
     /// scheduler to see them.
     StartExecutors,
@@ -626,6 +630,9 @@ pub enum Action {
         contains: Vec<regex::Regex>,
         lacks: Vec<regex::Regex>,
         lacks_dirs: Vec<regex::Regex>,
+        /// No file whose path matches the first pattern has a line matching
+        /// the second.
+        lacks_content: Vec<(regex::Regex, regex::Regex)>,
         unchanged_since: Option<String>,
     },
     /// Keep the size and a digest of every file under the instance's directory
@@ -713,6 +720,7 @@ impl Action {
                 | Self::Restart { .. }
                 | Self::WaitReady { .. }
                 | Self::KillExecutor(_)
+                | Self::PauseExecutor(..)
                 | Self::StartExecutors
                 | Self::AddExecutor
                 | Self::EditSpicepod(_)
@@ -1020,7 +1028,60 @@ pub struct LogStep {
     pub lacks: Vec<regex::Regex>,
     /// The number of lines matching each pattern.
     pub count: Vec<(regex::Regex, LineCount)>,
+    /// Check cluster executors' logs instead of the instance's.
+    pub executors: Option<ExecutorLogs>,
     pub timing: Timing,
+}
+
+/// Which cluster executors' logs `assert-log: { executors }` checks, among
+/// those started so far.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExecutorLogs {
+    /// Each must satisfy the step on its own (`true` or `all`).
+    All,
+    /// At least one must (`any`).
+    Any,
+    /// This one must (its position, from 0).
+    One(usize),
+}
+
+/// Which cluster executor a step acts on: its position (from 0), or the
+/// first running executor whose log has a line matching a pattern, for the
+/// one that took on a role the script cannot place in advance (the dataset's
+/// writer, say).
+#[derive(Debug, Clone)]
+pub enum ExecutorRef {
+    Position(usize),
+    LogMatches(regex::Regex),
+}
+
+impl std::fmt::Display for ExecutorRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Position(n) => write!(f, "{n}"),
+            Self::LogMatches(pattern) => write!(f, "with log /{pattern}/"),
+        }
+    }
+}
+
+impl ExecutorRef {
+    fn parse(name: &str, arg: &Value) -> Result<Self> {
+        if let Some(n) = arg.as_u64() {
+            return Ok(Self::Position(usize::try_from(n)?));
+        }
+        let pattern = arg
+            .get("log-contains")
+            .and_then(Value::as_str)
+            .filter(|_| arg.as_object().is_some_and(|m| m.len() == 1))
+            .with_context(|| {
+                format!(
+                    "`{name}` takes the executor's position, from 0, or `{{ log-contains: <regex> }}`"
+                )
+            })?;
+        Ok(Self::LogMatches(regex::Regex::new(pattern).with_context(
+            || format!("invalid `log-contains` pattern '{pattern}'"),
+        )?))
+    }
 }
 
 /// How many log lines a `count` pattern should match: `3`, `'>=3'` or `'<=3'`.
@@ -1861,6 +1922,8 @@ const ACTIONS: &[&str] = &[
     "flight-put",
     "flight-exec",
     "kill-executor",
+    "pause-executor",
+    "unpause-executor",
     "start-executors",
     "add-executor",
     "start-source",
@@ -1929,6 +1992,8 @@ const UPSTREAM_ONLY: &[&str] = &[
     "upgrade",
     "downgrade",
     "kill-executor",
+    "pause-executor",
+    "unpause-executor",
     "start-executors",
     "add-executor",
     "edit-spicepod",
@@ -1945,6 +2010,8 @@ const FAULT_ACTIONS: &[&str] = &[
     "downgrade",
     "wait-ready",
     "kill-executor",
+    "pause-executor",
+    "unpause-executor",
     "start-executors",
     "add-executor",
 ];
@@ -2061,10 +2128,10 @@ fn parse_step(index: usize, step: Value, base: &Path) -> Result<Step> {
             upgrade: name == "upgrade",
             downgrade: name == "downgrade",
         },
-        "kill-executor" => Action::KillExecutor(
-            serde_json::from_value(arg.clone())
-                .context("`kill-executor` takes the executor's position, from 0")?,
-        ),
+        "kill-executor" => Action::KillExecutor(ExecutorRef::parse(name, &arg)?),
+        "pause-executor" | "unpause-executor" => {
+            Action::PauseExecutor(ExecutorRef::parse(name, &arg)?, name == "pause-executor")
+        }
         "start-executors" => Action::StartExecutors,
         "add-executor" => Action::AddExecutor,
         "flight-put" => {
@@ -2346,24 +2413,48 @@ fn parse_step(index: usize, step: Value, base: &Path) -> Result<Step> {
         "assert-files" => {
             let mut inner = Opts::of_mapping(
                 arg,
-                "`assert-files` takes a mapping with `contains`, `lacks`, `lacks-dirs` or `unchanged-since`",
+                "`assert-files` takes a mapping with `contains`, `lacks`, `lacks-dirs`, `lacks-content` or `unchanged-since`",
             )?;
             let contains = inner.patterns("contains")?;
             let lacks = inner.patterns("lacks")?;
             let lacks_dirs = inner.patterns("lacks-dirs")?;
+            let lacks_content = match inner.take("lacks-content") {
+                None => Vec::new(),
+                Some(Value::Object(m)) => m
+                    .iter()
+                    .map(|(path, text)| {
+                        let text = text.as_str().with_context(|| {
+                            format!(
+                                "`lacks-content` maps a path pattern to a text pattern, not {text}"
+                            )
+                        })?;
+                        Ok((
+                            regex::Regex::new(path).with_context(|| {
+                                format!("invalid `lacks-content` path pattern '{path}'")
+                            })?,
+                            regex::Regex::new(text).with_context(|| {
+                                format!("invalid `lacks-content` text pattern '{text}'")
+                            })?,
+                        ))
+                    })
+                    .collect::<Result<_>>()?,
+                Some(v) => bail!("`lacks-content` maps a path pattern to a text pattern, not {v}"),
+            };
             let unchanged_since = inner.string("unchanged-since")?;
             inner.finish()?;
             ensure!(
                 !contains.is_empty()
                     || !lacks.is_empty()
                     || !lacks_dirs.is_empty()
+                    || !lacks_content.is_empty()
                     || unchanged_since.is_some(),
-                "`assert-files` needs `contains`, `lacks`, `lacks-dirs` or `unchanged-since`"
+                "`assert-files` needs `contains`, `lacks`, `lacks-dirs`, `lacks-content` or `unchanged-since`"
             );
             Action::AssertFiles {
                 contains,
                 lacks,
                 lacks_dirs,
+                lacks_content,
                 unchanged_since,
             }
         }
@@ -2752,6 +2843,18 @@ fn parse_step(index: usize, step: Value, base: &Path) -> Result<Step> {
                     .collect::<Result<_>>()?,
                 Some(v) => bail!("`count` maps a pattern to a number of lines, not {v}"),
             };
+            let executors = match inner.take("executors") {
+                None | Some(Value::Bool(false)) => None,
+                Some(Value::Bool(true)) => Some(ExecutorLogs::All),
+                Some(Value::String(s)) if s == "all" => Some(ExecutorLogs::All),
+                Some(Value::String(s)) if s == "any" => Some(ExecutorLogs::Any),
+                Some(Value::Number(n)) if n.as_u64().is_some() => Some(ExecutorLogs::One(
+                    usize::try_from(n.as_u64().unwrap_or_default())?,
+                )),
+                Some(v) => bail!(
+                    "`executors` is `true` or `all`, `any`, or an executor's position, not {v}"
+                ),
+            };
             inner.finish()?;
             ensure!(
                 clean || !contains.is_empty() || !lacks.is_empty() || !count.is_empty(),
@@ -2764,6 +2867,7 @@ fn parse_step(index: usize, step: Value, base: &Path) -> Result<Step> {
                 contains,
                 lacks,
                 count,
+                executors,
                 timing,
             })
         }
@@ -4513,7 +4617,7 @@ steps:
             ),
             (
                 "{ queries: [SELECT 1], duration: 5s, recover-within: 1s, faults: [{ at: 1s, query: SELECT 1 }] }",
-                "a fault runs one of start, stop, kill-spiced, restart, upgrade, downgrade, wait-ready, kill-executor, start-executors, add-executor, not `query`",
+                "a fault runs one of start, stop, kill-spiced, restart, upgrade, downgrade, wait-ready, kill-executor, pause-executor, unpause-executor, start-executors, add-executor, not `query`",
             ),
             (
                 "{ queries: [SELECT 1], duration: 5s, recover-within: 1s, faults: [{ kill-executor: 0 }] }",

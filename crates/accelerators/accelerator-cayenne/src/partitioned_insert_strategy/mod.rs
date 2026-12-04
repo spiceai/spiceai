@@ -50,7 +50,14 @@ limitations under the License.
 //! [`poison_open_writer_channels`]) both sinks drive identically.
 
 mod append;
-mod insert;
+pub(crate) mod insert;
+mod moving_append;
+mod native_append;
+
+#[cfg(test)]
+pub(crate) use insert::DURING_PARTITION_OVERWRITE_COMMIT;
+#[cfg(test)]
+pub(crate) use moving_append::{AFTER_PARTITION_KEY_PROBE, AT_UNMOVED_COMMIT};
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -215,6 +222,15 @@ async fn get_or_create_partition_provider(
     partitions: &Arc<tokio::sync::RwLock<HashMap<CompositePartitionKey, Partition>>>,
     partition_values: Vec<ScalarValue>,
 ) -> Result<Arc<dyn datafusion::catalog::TableProvider>, DataFusionError> {
+    if let Some(cayenne) = creator
+        .as_ref()
+        .as_any()
+        .downcast_ref::<cayenne::CayennePartitionCreator>()
+    {
+        cayenne
+            .ensure_partition_held(&partition_values)
+            .map_err(|source| DataFusionError::External(Box::new(source)))?;
+    }
     let partition_key = encode_composite_key(&partition_values)
         .map_err(|e| DataFusionError::Execution(format!("Failed to encode partition key: {e}")))?;
 
@@ -290,10 +306,28 @@ fn create_partition_physical_exprs(
         .collect()
 }
 
+/// How a write across a partitioned table's partitions commits all of them at
+/// once.
+#[derive(Clone)]
+pub enum PartitionCommits {
+    /// The SQLite metastore: one `MetastoreTransaction` on this catalog, the
+    /// one every partition was opened against.
+    Sqlite(Arc<CayenneCatalog>),
+    /// The object-native metastore: children share a dataset log or each have
+    /// a partition log. The catalog commits them atomically in either shape.
+    ObjectNative {
+        /// The catalog every partition was opened against.
+        catalog: Arc<dyn MetadataCatalog>,
+        /// The partitioned (parent) table's id. A commit for it takes the
+        /// buffered changes of every child table with it.
+        table_id: String,
+    },
+}
+
 /// Cross-partition atomic-commit strategy for Cayenne. See module-level
 /// documentation for the overwrite coordination flow.
 pub struct CayennePartitionedInsertStrategy {
-    catalog: Arc<CayenneCatalog>,
+    commits: PartitionCommits,
     /// Serializes cross-partition coordinators on this table.
     ///
     /// One coordinator may have many concurrent per-partition writer tasks
@@ -334,12 +368,12 @@ impl CayennePartitionedInsertStrategy {
     /// the table.
     #[must_use]
     pub fn new(
-        catalog: Arc<CayenneCatalog>,
+        commits: PartitionCommits,
         table_root: PathBuf,
         coordinator_lock: Arc<tokio::sync::Mutex<()>>,
     ) -> Self {
         Self {
-            catalog,
+            commits,
             coordinator_lock,
             table_root,
         }
@@ -362,6 +396,12 @@ impl CayennePartitionedInsertStrategy {
         &self,
         providers: &[Arc<dyn datafusion::catalog::TableProvider>],
     ) -> Result<(), DataFusionError> {
+        // The object-native metastore commits the manifests atomically on its
+        // logs, naming files written at their final keys, so it leaves no
+        // cross-partition WAL to reconcile.
+        let PartitionCommits::Sqlite(catalog) = &self.commits else {
+            return Ok(());
+        };
         let _coordinator_guard = Arc::clone(&self.coordinator_lock).lock_owned().await;
         let by_id: HashMap<&str, &CayenneTableProvider> = providers
             .iter()
@@ -419,13 +459,13 @@ impl CayennePartitionedInsertStrategy {
                 // The transaction that commits an overlay records its target's
                 // sequence; one that commits any other target moves the pointer.
                 let is_committed = if entry.overlay {
-                    self.catalog
+                    catalog
                         .get_snapshot_sequence(&entry.table_id, target_snapshot_id)
                         .await
                         .map_err(|error| DataFusionError::External(Box::new(error)))?
                         .is_some()
                 } else {
-                    self.catalog
+                    catalog
                         .current_snapshot_id_for_table(&entry.table_id)
                         .await
                         .map_err(|error| DataFusionError::External(Box::new(error)))?
@@ -489,8 +529,9 @@ impl InsertStrategy for CayennePartitionedInsertStrategy {
                     Arc::clone(&context.schema),
                 )?;
                 let sink = Arc::new(insert::CayennePartitionedOverwriteSink::new(
-                    Arc::clone(&self.catalog),
+                    self.commits.clone(),
                     Arc::clone(&self.coordinator_lock),
+                    Arc::clone(&context.publication_fence),
                     Arc::clone(&context.creator),
                     Arc::clone(&context.partitions),
                     Arc::clone(&context.schema),
@@ -503,15 +544,67 @@ impl InsertStrategy for CayennePartitionedInsertStrategy {
                     &context.partition_by,
                     Arc::clone(&context.schema),
                 )?;
-                let sink = Arc::new(append::CayennePartitionedAppendSink::new(
-                    Arc::clone(&self.catalog),
-                    Arc::clone(&self.coordinator_lock),
-                    Arc::clone(&context.creator),
-                    Arc::clone(&context.partitions),
-                    Arc::clone(&context.schema),
-                    physical_exprs,
-                    self.table_root.clone(),
-                ));
+                if context
+                    .creator
+                    .as_any()
+                    .downcast_ref::<cayenne::CayennePartitionCreator>()
+                    .is_some_and(cayenne::CayennePartitionCreator::keys_can_move_partitions)
+                {
+                    let unmoved = match &self.commits {
+                        PartitionCommits::Sqlite(catalog) => moving_append::UnmovedAppend::Sqlite(
+                            append::CayennePartitionedAppendSink::new(
+                                Arc::clone(catalog),
+                                Arc::clone(&self.coordinator_lock),
+                                context,
+                                physical_exprs.clone(),
+                                self.table_root.clone(),
+                            ),
+                        ),
+                        PartitionCommits::ObjectNative { .. } => {
+                            moving_append::UnmovedAppend::ObjectNative(
+                                native_append::ObjectNativePartitionedAppendSink::new(
+                                    Arc::clone(&self.coordinator_lock),
+                                    Arc::clone(&context.publication_fence),
+                                    Arc::clone(&context.creator),
+                                    Arc::clone(&context.partitions),
+                                    Arc::clone(&context.schema),
+                                    physical_exprs.clone(),
+                                ),
+                            )
+                        }
+                    };
+                    let sink = Arc::new(moving_append::MovingPartitionAppendSink::new(
+                        Arc::clone(&context.publication_fence),
+                        Arc::clone(&self.coordinator_lock),
+                        Arc::clone(&context.creator),
+                        Arc::clone(&context.partitions),
+                        Arc::clone(&context.schema),
+                        physical_exprs,
+                        Arc::new(unmoved),
+                    ));
+                    return Ok(Arc::new(DataSinkExec::new(input, sink, None)));
+                }
+                let sink: Arc<dyn datafusion_datasource::sink::DataSink> = match &self.commits {
+                    PartitionCommits::Sqlite(catalog) => {
+                        Arc::new(append::CayennePartitionedAppendSink::new(
+                            Arc::clone(catalog),
+                            Arc::clone(&self.coordinator_lock),
+                            context,
+                            physical_exprs,
+                            self.table_root.clone(),
+                        ))
+                    }
+                    PartitionCommits::ObjectNative { .. } => {
+                        Arc::new(native_append::ObjectNativePartitionedAppendSink::new(
+                            Arc::clone(&self.coordinator_lock),
+                            Arc::clone(&context.publication_fence),
+                            Arc::clone(&context.creator),
+                            Arc::clone(&context.partitions),
+                            Arc::clone(&context.schema),
+                            physical_exprs,
+                        ))
+                    }
+                };
                 Ok(Arc::new(DataSinkExec::new(input, sink, None)))
             }
         }

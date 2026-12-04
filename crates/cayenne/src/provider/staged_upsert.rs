@@ -73,6 +73,27 @@ impl TransactionWriteToken {
     }
 }
 
+/// A table's write lock, taken by [`CayenneTableProvider::hold_write_lock`].
+pub struct HeldWriteLock {
+    guard: tokio::sync::OwnedMutexGuard<()>,
+}
+
+impl std::fmt::Debug for HeldWriteLock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HeldWriteLock").finish_non_exhaustive()
+    }
+}
+
+/// What [`CayenneTableProvider::probe_held_keys`] found.
+#[derive(Debug, Clone, Copy)]
+pub struct HeldKeyProbe {
+    /// The table's token when it was probed. A transaction that registers it
+    /// refuses to commit if the table has changed since.
+    pub token: TransactionWriteToken,
+    /// Whether the table may hold one of the probed keys.
+    pub may_hold_keys: bool,
+}
+
 /// A staged upsert: the replacement rows have been written to a fresh snapshot
 /// directory, but no catalog visibility change has been made yet. The rows are
 /// published (or discarded) at [`Self::commit`] / [`Self::rollback`].
@@ -89,6 +110,7 @@ pub struct CayenneStagedUpsert {
     stats: Arc<ColumnStatsAccumulator>,
     row_count: u64,
     superseded: usize,
+    invalidate_pk_cache: bool,
 }
 
 impl std::fmt::Debug for CayenneStagedUpsert {
@@ -117,6 +139,7 @@ impl CayenneStagedUpsert {
             stats: staged.stats,
             row_count: staged.row_count,
             superseded: staged.superseded,
+            invalidate_pk_cache: false,
         }
     }
 
@@ -201,6 +224,7 @@ impl CayenneStagedUpsert {
             stats: self.stats,
             row_count: self.row_count,
             superseded: self.superseded,
+            invalidate_pk_cache: self.invalidate_pk_cache,
             publish,
         })
     }
@@ -297,6 +321,7 @@ pub struct PreparedTxnCommit {
     stats: Arc<ColumnStatsAccumulator>,
     row_count: u64,
     superseded: usize,
+    invalidate_pk_cache: bool,
     /// The deferred on-conflict publish (trunk's `durable_payload` model): its
     /// `durable_payload` carries the delete-vector files, protected-snapshot
     /// sequence, inline tombstone, and deferred flips, applied in the shared
@@ -454,7 +479,7 @@ impl PreparedTxnCommit {
             live_rows_delta,
             published_live_rows_delta,
         );
-        if retention_requested {
+        if retention_requested || self.invalidate_pk_cache {
             self.table.clear_cached_pk_keyset();
         } else {
             self.table
@@ -491,6 +516,15 @@ impl CayenneTableProvider {
         }
     }
 
+    /// [`Self::transaction_write_token`], for a caller that already holds this
+    /// table's write lock.
+    pub(crate) async fn transaction_write_token_while_locked(&self) -> TransactionWriteToken {
+        TransactionWriteToken {
+            stage_seq: self.sequence_high_water().await,
+            staging_clean: !self.has_inflight_staging_appends(),
+        }
+    }
+
     /// Stage a primary-key upsert **off-lock** for a transaction: validation +
     /// encode run without `write_lock`; the guard is acquired and `token`
     /// re-checked at [`CayenneStagedUpsert::commit`]. The caller must have
@@ -513,6 +547,175 @@ impl CayenneTableProvider {
             token,
             staged,
         ))
+    }
+
+    /// Resolve repeated keys before routing a statement across partitions.
+    ///
+    /// # Errors
+    /// Returns an error if a primary key cannot be encoded or is null.
+    pub fn resolve_partitioned_keys(
+        &self,
+        batches: Vec<arrow::array::RecordBatch>,
+    ) -> Result<Vec<arrow::array::RecordBatch>> {
+        match self.key_resolver()? {
+            Some(resolver) => resolver.collapse_write(batches),
+            None => Ok(batches),
+        }
+    }
+
+    /// Apply this partition's duplicate-key INSERT policy without publishing rows.
+    /// The coordinator uses private keysets and validates their tokens at commit.
+    ///
+    /// # Errors
+    /// Returns an error if validation or the input stream fails.
+    pub async fn filter_partitioned_insert(
+        &self,
+        data: SendableRecordBatchStream,
+    ) -> Result<Vec<arrow::array::RecordBatch>> {
+        use futures::TryStreamExt;
+        self.prepare_stream_for_insert_offlock(data)
+            .await?
+            .stream
+            .try_collect()
+            .await
+            .map_err(|source| Error::DataFusion { source })
+    }
+
+    /// Stage target rows together with deletions of keys routed to other partitions.
+    /// Neither part is published until the coordinator commits the transaction.
+    ///
+    /// # Errors
+    /// Returns an error if key validation or staging fails.
+    pub async fn begin_staged_partition_upsert_occ(
+        &self,
+        token: TransactionWriteToken,
+        data: SendableRecordBatchStream,
+        foreign: SendableRecordBatchStream,
+        target_partitions: usize,
+    ) -> Result<CayenneStagedUpsert> {
+        use futures::StreamExt;
+        let mut foreign = self.prepare_stream_for_insert_offlock(foreign).await?;
+        let state = foreign.post_validation();
+        while let Some(batch) = foreign.stream.next().await {
+            batch.map_err(|source| Error::DataFusion { source })?;
+        }
+        let mut deletions = state
+            .lock()
+            .take()
+            .unwrap_or_default()
+            .on_conflict_deletions;
+        // Deleting a moved key leaves it in the cached keyset, so only then is
+        // the cache dropped; otherwise it records the target keys as usual.
+        let deletes_foreign_keys = deletions.records_any_deletion();
+        let staged = self.stage_upsert_data(data, target_partitions).await?;
+        let mut staged = CayenneStagedUpsert::new(self.clone_for_write(), token, staged);
+        let target = &mut staged.on_conflict_deletions;
+        for (file, positions) in deletions.delete_specs.drain() {
+            target
+                .delete_specs
+                .entry(file)
+                .or_default()
+                .extend(positions);
+        }
+        target.deleted_pk_i64.append(&mut deletions.deleted_pk_i64);
+        target
+            .deleted_row_keys
+            .append(&mut deletions.deleted_row_keys);
+        target
+            .deleted_inlined_pk_i64
+            .append(&mut deletions.deleted_inlined_pk_i64);
+        target
+            .deleted_inlined_row_keys
+            .append(&mut deletions.deleted_inlined_row_keys);
+        target.reinserted_over_tombstone += deletions.reinserted_over_tombstone;
+        staged.superseded = target.total_superseded();
+        staged.invalidate_pk_cache = deletes_foreign_keys;
+        Ok(staged)
+    }
+
+    /// Take this table's write lock for [`Self::probe_held_keys`]. While it is
+    /// held, no write to this table publishes.
+    pub async fn hold_write_lock(&self) -> HeldWriteLock {
+        HeldWriteLock {
+            guard: self.write_lock_arc().lock_owned().await,
+        }
+    }
+
+    /// Whether this table may hold any of the primary keys in `batches`, read
+    /// under `held` from the shared key index an ordinary insert validates
+    /// against, with the table's transaction token at that moment.
+    ///
+    /// The keys are validated as an insert of `batches` would validate them, and
+    /// nothing is written: the probe reports whether that validation would delete
+    /// or drop a row. The index is restored unchanged, or built and cached if the
+    /// table had none. A staged append that is still publishing makes the answer
+    /// unknown, which is reported as a possible key.
+    ///
+    /// # Errors
+    /// Returns an error if `held` is not this table's write lock, or if building
+    /// the index or validating a key fails.
+    pub async fn probe_held_keys(
+        &self,
+        held: &HeldWriteLock,
+        batches: Vec<arrow::array::RecordBatch>,
+    ) -> Result<HeldKeyProbe> {
+        use futures::StreamExt;
+        if !Arc::ptr_eq(
+            tokio::sync::OwnedMutexGuard::mutex(&held.guard),
+            &self.write_lock_arc(),
+        ) {
+            return Err(Error::Internal {
+                table: self.table_name().to_string(),
+                message: "a key probe was given another table's write lock".to_string(),
+            });
+        }
+        let token = TransactionWriteToken {
+            stage_seq: self.sequence_high_water().await,
+            staging_clean: !self.has_inflight_staging_appends(),
+        };
+        let received = batches
+            .iter()
+            .map(arrow::array::RecordBatch::num_rows)
+            .sum::<usize>();
+        let Some(schema) = batches.first().map(arrow::array::RecordBatch::schema) else {
+            return Ok(HeldKeyProbe {
+                token,
+                may_hold_keys: false,
+            });
+        };
+        if !token.staging_clean {
+            return Ok(HeldKeyProbe {
+                token,
+                may_hold_keys: true,
+            });
+        }
+        let stream: SendableRecordBatchStream = Box::pin(
+            datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(
+                schema,
+                futures::stream::iter(batches.into_iter().map(Ok)),
+            ),
+        );
+        // Rows the probe drops are not a write's rows: count none of them.
+        let mut prepared = self
+            .clone_for_write_operations()
+            .with_superseded_rows(None)
+            .prepare_stream_for_insert(stream)
+            .await?;
+        let state = prepared.post_validation();
+        let mut kept = 0usize;
+        while let Some(batch) = prepared.stream.next().await {
+            kept += batch
+                .map_err(|source| Error::DataFusion { source })?
+                .num_rows();
+        }
+        let deletes = state
+            .lock()
+            .take()
+            .is_some_and(|state| state.on_conflict_deletions.records_any_deletion());
+        Ok(HeldKeyProbe {
+            token,
+            may_hold_keys: deletes || kept < received,
+        })
     }
 
     /// Validate the incoming rows for PK conflicts (off-lock: private keyset, no

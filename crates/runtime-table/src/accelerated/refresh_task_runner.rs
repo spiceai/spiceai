@@ -336,8 +336,11 @@ type RefreshRunFuture =
 /// counting requests — see [`RefreshRequestId`].
 pub type RefreshRequest = (RefreshRequestId, Option<RefreshOverrides>);
 
-/// A finished refresh, reported under the id of the request that started it.
-pub type RefreshTaskCompletion = (RefreshRequestId, super::Result<RefreshOutcome>);
+/// A finished refresh, reported under the id of the request that started it, with the
+/// [`super::refresh::Refresh`] reload generation its parameters were captured at. A
+/// checkpoint compares that generation with the current one, so a refresh that loaded a
+/// partition assignment since replaced never records the replacement as loaded.
+pub type RefreshTaskCompletion = (RefreshRequestId, super::Result<RefreshOutcome>, u64);
 
 type RefreshTaskStartSender = Sender<RefreshRequest>;
 type RefreshTaskCompletionReceiver = mpsc::UnboundedReceiver<RefreshTaskCompletion>;
@@ -400,6 +403,8 @@ impl RefreshTaskRunner {
             let mut running_request: RefreshRequestId = 0;
             // The owed reload the in-flight refresh runs as, if any.
             let mut running_reload: Option<u64> = None;
+            // The reload generation the in-flight refresh captured its parameters at.
+            let mut running_generation: u64 = 0;
 
             loop {
                 if let Some(task) = task_completion.take() {
@@ -411,13 +416,13 @@ impl RefreshTaskRunner {
                                     if let Some(generation) = running_reload.take() {
                                         base_refresh.write().await.reload_succeeded(generation);
                                     }
-                                    if let Err(err) = notify_refresh_complete.send((running_request, Ok(outcome))) {
+                                    if let Err(err) = notify_refresh_complete.send((running_request, Ok(outcome), running_generation)) {
                                         tracing::debug!("Failed to send refresh task completion for dataset {dataset_name}: {err}");
                                     }
                                 },
                                 Ok(Err(err)) => {
                                     tracing::debug!("Dataset {dataset_name} failed to refresh with error: {err}");
-                                    if let Err(err) = notify_refresh_complete.send((running_request, Err(err))) {
+                                    if let Err(err) = notify_refresh_complete.send((running_request, Err(err), running_generation)) {
                                         tracing::debug!("Failed to send refresh task completion for dataset {dataset_name}: {err}");
                                     }
                                 },
@@ -436,7 +441,7 @@ impl RefreshTaskRunner {
                                         message: panic_message.clone(),
                                     };
 
-                                    if let Err(err) = notify_refresh_complete.send((running_request, Err(panic_error))) {
+                                    if let Err(err) = notify_refresh_complete.send((running_request, Err(panic_error), running_generation)) {
                                         tracing::debug!("Failed to send refresh task completion for dataset {dataset_name}: {err}");
                                     }
                                 }
@@ -446,6 +451,7 @@ impl RefreshTaskRunner {
                             running_request = request_id;
                             let request = Self::create_refresh_from_overrides(Arc::clone(&base_refresh), overrides_opt).await;
                             running_reload = request.reload.then_some(request.reload_generation);
+                            running_generation = request.reload_generation;
                             task_completion = Some(Self::wrap_refresh_future(Arc::clone(&refresh_task), request));
                         }
                     }
@@ -455,6 +461,7 @@ impl RefreshTaskRunner {
                             running_request = request_id;
                             let request = Self::create_refresh_from_overrides(Arc::clone(&base_refresh), overrides_opt).await;
                             running_reload = request.reload.then_some(request.reload_generation);
+                            running_generation = request.reload_generation;
                             task_completion = Some(Self::wrap_refresh_future(Arc::clone(&refresh_task), request));
                         }
                         else => {
@@ -590,7 +597,7 @@ mod tests {
         let (start, mut completed) = runner.start().expect("the runner starts");
 
         start.send((1, None)).await.expect("the request is sent");
-        let (id, outcome) = completed.recv().await.expect("the refresh completes");
+        let (id, outcome, _) = completed.recv().await.expect("the refresh completes");
         assert_eq!(id, 1);
         outcome.expect("the refresh succeeds");
 
@@ -692,7 +699,7 @@ mod tests {
             .send((1, Some(overrides)))
             .await
             .expect("the request is sent");
-        let (id, outcome) = completed.recv().await.expect("the refresh completes");
+        let (id, outcome, _) = completed.recv().await.expect("the refresh completes");
         assert_eq!(id, 1);
         (outcome, acceleration_ids(&accelerator).await)
     }

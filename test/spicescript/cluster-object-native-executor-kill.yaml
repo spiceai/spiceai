@@ -1,0 +1,307 @@
+name: cluster-object-native-executor-kill
+duration: 1151s
+tags: [long]
+description: >
+  On a cluster of two executors and a spare, with the object-native Cayenne
+  metastore (`runtime.params.cayenne_vnext`), a partitioned PostgreSQL
+  dataset keeps every source row exactly once while the source is written
+  continuously and an executor stops mid-write. An `append` dataset is
+  written as one log per partition: the frozen executor's partitions move to
+  the other executors once the scheduler gives up on it, and when it runs on
+  again none of its commits is accepted, so no row is lost or duplicated. A
+  `changes` dataset keeps one log with one writer: the executor holding its
+  writer lease is killed, another takes the lease and the one replication
+  slot over, and no change is lost or applied twice.
+
+sources:
+  src: { kind: postgres }
+  # The state location of object-native-s3.
+  lake: { kind: rustfs }
+  # A source that declares its primary key, for the refusal step.
+  ddb:
+    kind: docker
+    image: docker.io/localstack/localstack:4.9
+    ports: [4566]
+    env: { SERVICES: dynamodb, AWS_DEFAULT_REGION: us-east-1 }
+    ready: awslocal dynamodb list-tables
+
+matrix:
+  refresh: [append, changes]
+
+variants:
+  object-native: object-native
+  object-native-s3: object-native-s3
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: cluster-object-native-executor-kill
+  datasets:
+    - from: postgres:public.t
+      name: t
+      params: ${sources.src.params}
+      time_column: ts
+      time_format: timestamptz
+      acceleration:
+        enabled: true
+        engine: cayenne
+        mode: file
+        refresh_mode: ${matrix.refresh}
+        refresh_check_interval: 1s
+        primary_key: id
+
+defaults:
+  cluster: { executors: 2, spare: 1 }
+  cluster-partition-by: { '*': id }
+  expect: { oracle: src }
+  # The writer runs for as long as each instance takes, so the variants'
+  # sources end with different rows; each is checked against its own.
+  compare-variants: false
+
+steps:
+  # Rows carry an increasing timestamp, so an append refresh asks only for
+  # the rows after the newest it holds.
+  - source-exec:
+      src: |
+        CREATE TABLE t (id bigint PRIMARY KEY, ts timestamptz NOT NULL, v int NOT NULL);
+        INSERT INTO t SELECT i, '2031-01-01 00:00Z'::timestamptz + i * interval '1 second', i % 7 FROM generate_series(1, 2000) i;
+  - start: {}
+  - query: SELECT count(*) AS n, count(DISTINCT id) AS ids FROM t
+    expect: { rows: [['2000', '2000']] }
+    eventually: 90s
+  - query: SELECT * FROM t
+
+  # The append dataset is one log per partition, written by the executors;
+  # the changes dataset one log for the dataset.
+  - assert-files:
+      contains: ['^state/cayenne/v1/datasets/t-[^/]+/partitions/[0-9a-f-]{36}/head$']
+      lacks-content: { '^state/cayenne/.*/leases/writer\.json$': '"holder-identity": "[^"]*[0-9]-[0-9]+"' }
+    when: { refresh: append }
+    only: object-native
+  - assert-objects: { source: lake, prefix: state/cayenne/v1/datasets/t-, contains: /partitions/ }
+    when: { refresh: append }
+    only: object-native-s3
+  - assert-files: { contains: ['^state/cayenne/v1/datasets/t-[^/]+/head$'], lacks: ['^state/cayenne/v1/datasets/t-[^/]+/partitions/'] }
+    when: { refresh: changes }
+    only: object-native
+  - assert-objects: { source: lake, prefix: state/cayenne/v1/datasets/t-, contains: /head }
+    when: { refresh: changes }
+    only: object-native-s3
+  - assert-objects: { source: lake, prefix: state/cayenne/v1/datasets/t-, contains: /partitions/, max: 0 }
+    when: { refresh: changes }
+    only: object-native-s3
+  - assert-log: { lacks: ['uses the SQLite Cayenne metastore', 'does not support cluster mode yet'] }
+  - assert-log: { lacks: ['uses the SQLite Cayenne metastore', 'does not support cluster mode yet', 'Fenced'], executors: true }
+  - source-query: { src: "SELECT count(*) AS slots FROM pg_replication_slots WHERE database = current_database()" }
+    expect: { rows: [['1']] }
+    when: { refresh: changes }
+
+  # The source is written throughout: 20 new rows every 200 ms, in timestamp
+  # order, and (for changes) an update of rows already loaded.
+  - background:
+      id: writer
+      source-exec: { src: "INSERT INTO t SELECT 100000 + ${round} * 20 + i, '2032-01-01 00:00Z'::timestamptz + (${round} * 20 + i) * interval '1 second', i % 7 FROM generate_series(1, 20) i" }
+      every: 200ms
+    when: { refresh: append }
+  - background:
+      id: writer
+      source-exec: { src: "INSERT INTO t SELECT 100000 + ${round} * 20 + i, '2032-01-01 00:00Z'::timestamptz + (${round} * 20 + i) * interval '1 second', i % 7 FROM generate_series(1, 20) i; UPDATE t SET v = v + 1 WHERE id % 97 = ${round} % 97" }
+      every: 200ms
+    when: { refresh: changes }
+  - background:
+      id: reader
+      concurrency: 2
+      query: SELECT count(*) - count(DISTINCT id) AS dup FROM t
+      expect: { dup: '0' }
+  - sleep: 5s
+
+  # Append: executor 1 freezes mid-write. The scheduler reassigns its
+  # partitions once it has been gone for the departed-executor grace (2 min).
+  - pause-executor: 1
+    when: { refresh: append }
+  - add-executor: {}
+  - assert-log: { contains: ['reassigning its partitions'] }
+    eventually: 240s
+    when: { refresh: append }
+  # Every partition is served again, by the executors still running.
+  - query: SELECT count(*) - count(DISTINCT id) AS dup, CASE WHEN count(*) > 2000 THEN 1 ELSE 0 END AS some FROM t
+    expect: { rows: [['0', '1']] }
+    eventually: 120s
+    when: { refresh: append }
+  # It runs on, with appends it began before it froze and the refreshes it
+  # still thinks are its own; the partition logs refuse every one of them.
+  # Which change it sends first depends on where in a refresh it froze: a data
+  # write is refused by the table it opened as writer, and the checkpoint that
+  # follows a refresh by the log it now reads as a replica. Either way the row
+  # checks below show none of its rows was accepted.
+  - unpause-executor: 1
+    when: { refresh: append }
+  - assert-log:
+      contains: ['accepts no change from this table|is written by another Spice instance; this instance serves its queries from the saved state and accepts no change']
+      executors: 1
+    eventually: 60s
+    when: { refresh: append }
+
+  # Changes: the executor holding the dataset's writer lease dies.
+  # The writer is the executor that consumes the slot.
+  - kill-executor: { log-contains: 'dataset joined shared replication slot dataset=t ' }
+    when: { refresh: changes }
+  - assert-log: { contains: ['is now written by this instance'], executors: any }
+    eventually: 240s
+    when: { refresh: changes }
+  - assert-log: { contains: ['reassigning its partitions'] }
+    eventually: 240s
+    when: { refresh: changes }
+
+  - stop-background: { id: writer }
+  - stop-background: { id: reader, allow: ['^[45][0-9][0-9] ', 'no ready executor serves', 'retry the query', 'error sending request', 'connection'] }
+
+  # Every row of the source, each once.
+  - query: SELECT count(*) AS n, count(DISTINCT id) AS ids, sum(v) AS sv FROM t
+    eventually: 180s
+  - query: SELECT * FROM t
+  - query: SELECT count(*) AS n, count(DISTINCT id) AS ids, sum(v) AS sv FROM t
+    consistently: 20s
+  - source-query: { src: "SELECT count(*) AS slots FROM pg_replication_slots WHERE database = current_database()" }
+    expect: { rows: [['1']] }
+    when: { refresh: changes }
+
+  # Configuration refusal on the scheduler and executors, with a key-derived
+  # partition expression beside it. A rejected dataset must not stop the
+  # process, nor keep the scheduler from assigning the other dataset's
+  # partitions. `append_refused_bucket` has a statically known partition set,
+  # which the scheduler must not assign: no executor could load it, and
+  # executors could not start. `append_refused_source_key` has no
+  # `primary_key`, so it upserts on the key its DynamoDB source declares
+  # (`id`), which leaves out its partition column; `append_source_keyed`
+  # partitions the same source by an expression of that key and loads.
+  - source-exec:
+      src: |
+        CREATE TABLE append_refusal_source (id bigint PRIMARY KEY, region text NOT NULL, ts timestamptz NOT NULL);
+        INSERT INTO append_refusal_source VALUES (1, 'east', '2031-01-01 00:00Z'), (2, 'west', '2031-01-01 00:01Z');
+    when: { refresh: append }
+  - source-exec:
+      ddb: |
+        python3 - <<'PY'
+        import boto3
+        d = boto3.resource('dynamodb', endpoint_url='http://localhost:4566', region_name='us-east-1', aws_access_key_id='test', aws_secret_access_key='test')
+        t = d.create_table(TableName='append_refusal_${sources.ddb.namespace}', KeySchema=[{'AttributeName': 'id', 'KeyType': 'HASH'}],
+            AttributeDefinitions=[{'AttributeName': 'id', 'AttributeType': 'N'}], BillingMode='PAY_PER_REQUEST')
+        t.wait_until_exists()
+        t.put_item(Item={'id': 1, 'region': 'east', 'ts': 1924992000})
+        t.put_item(Item={'id': 2, 'region': 'west', 'ts': 1924992060})
+        PY
+    when: { refresh: append }
+  - stop: {}
+    when: { refresh: append }
+  - start:
+      ready: false
+      patch:
+        spicepod:
+          datasets:
+            - from: postgres:public.append_refusal_source
+              name: append_refused
+              params: ${sources.src.params}
+              acceleration:
+                enabled: true
+                engine: cayenne
+                mode: file
+                refresh_mode: append
+                primary_key: id
+                partition_by: [region]
+            - from: postgres:public.append_refusal_source
+              name: append_refused_bucket
+              params: ${sources.src.params}
+              acceleration:
+                enabled: true
+                engine: cayenne
+                mode: file
+                refresh_mode: append
+                primary_key: id
+                partition_by: [{ bucket: 'bucket(2, region)' }]
+            - from: dynamodb:append_refusal_${sources.ddb.namespace}
+              name: append_refused_source_key
+              params: &ddb_params
+                dynamodb_aws_region: us-east-1
+                dynamodb_aws_auth: key
+                dynamodb_aws_access_key_id: test
+                dynamodb_aws_secret_access_key: test
+                endpoint_url: http://127.0.0.1:${sources.ddb.port.4566}
+              time_column: ts
+              time_format: unix_seconds
+              acceleration:
+                enabled: true
+                engine: cayenne
+                mode: file
+                refresh_mode: append
+                partition_by: [region]
+            - from: dynamodb:append_refusal_${sources.ddb.namespace}
+              name: append_source_keyed
+              params: *ddb_params
+              time_column: ts
+              time_format: unix_seconds
+              acceleration:
+                enabled: true
+                engine: cayenne
+                mode: file
+                refresh_mode: append
+                partition_by: [{ bucket: 'bucket(2, id)' }]
+            - from: postgres:public.append_refusal_source
+              name: append_keyed
+              params: ${sources.src.params}
+              time_column: ts
+              time_format: timestamptz
+              acceleration:
+                enabled: true
+                engine: cayenne
+                mode: file
+                refresh_mode: append
+                primary_key: id
+                partition_by: [{ bucket: 'bucket(2, id)' }]
+    when: { refresh: append }
+  - assert-status:
+      dataset: append_refused
+      status: Error
+      message-contains: "Failed to load dataset 'append_refused' (cayenne): partition column 'region' is not part of `primary_key` (id), so in a Spice cluster a row whose 'region' changes would move to a partition another executor writes. Add 'region' to `primary_key`, or partition by an expression of the primary key columns, for example `bucket(4, id)`. See: https://spiceai.org/docs/features/data-acceleration/constraints"
+    eventually: 60s
+    when: { refresh: append }
+  - assert-status:
+      dataset: append_refused_bucket
+      status: Error
+      message-contains: "Failed to load dataset 'append_refused_bucket' (cayenne): partition column 'region' is not part of `primary_key` (id)"
+    eventually: 60s
+    when: { refresh: append }
+  - assert-status:
+      dataset: append_refused_source_key
+      status: Error
+      message-contains: "Failed to load dataset 'append_refused_source_key' (cayenne): partition column 'region' is not part of `primary_key` (id)"
+    eventually: 60s
+    when: { refresh: append }
+  - assert-log:
+      contains:
+        - 'Failed to load dataset ''append_refused'' \(cayenne\): partition column ''region'' is not part of `primary_key`'
+        - 'Failed to load dataset ''append_refused_bucket'' \(cayenne\): partition column ''region'' is not part of `primary_key`'
+        - 'Failed to load dataset ''append_refused_source_key'' \(cayenne\): partition column ''region'' is not part of `primary_key`'
+      executors: true
+    eventually: 60s
+    when: { refresh: append }
+  - assert-status: { dataset: append_keyed, status: Ready }
+    eventually: 90s
+    when: { refresh: append }
+  - query: SELECT id, region FROM append_keyed ORDER BY id
+    expect: { rows: [['1', east], ['2', west]] }
+    eventually: 90s
+    when: { refresh: append }
+  - assert-status: { dataset: append_source_keyed, status: Ready }
+    eventually: 90s
+    when: { refresh: append }
+  - query: SELECT id, region FROM append_source_keyed ORDER BY id
+    expect: { rows: [['1', east], ['2', west]] }
+    eventually: 90s
+    when: { refresh: append }
+  - assert-log:
+      lacks: ['Failed to allocate initial partitions', 'Failed to serialize partition expression']
+      executors: true
+    when: { refresh: append }
+  - assert-log: { lacks: ['Failed to serialize partition expression'] }
+    when: { refresh: append }

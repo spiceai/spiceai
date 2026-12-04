@@ -123,7 +123,8 @@ pub struct PreparedOverwrite {
     /// The statistics record [`Self::apply_owned_txn`] committed with the flip
     /// (`Some(None)`: the commit left the table with no record), for
     /// [`Self::finish`] to publish. Unset when the caller committed through
-    /// [`Self::apply_in_txn`], which records no statistics.
+    /// [`Self::apply_in_txn`], [`Self::apply_together`] or
+    /// [`Self::apply_together_clearing_sidecars`], which record no statistics.
     committed_statistics: OnceLock<Option<TableStatistics>>,
 }
 
@@ -267,6 +268,128 @@ impl PreparedOverwrite {
         committed
     }
 
+    /// Record the partition overwrites atomically. A shared-log change buffers
+    /// inside a deferred scope; a cross-log change runs the intent protocol.
+    /// Callers must retain prepared files after any cross-log error, because a
+    /// decision may already have committed even if its acknowledgement was lost.
+    ///
+    /// # Errors
+    /// Returns an error when an overwrite is invalid or its commit cannot be acknowledged.
+    pub async fn apply_together(
+        prepared: &[Self],
+        catalog: &crate::metastore::object_native::ObjectNativeCatalog,
+    ) -> CatalogResult<()> {
+        let overwrites: Vec<_> = prepared
+            .iter()
+            .map(|prep| crate::metastore::object_native::OverwriteCommit {
+                table_id: prep.table_id(),
+                new_snapshot_id: &prep.new_snapshot_id,
+                inlined: prep.inlined.as_ref(),
+                delete_files: &prep.delete_files,
+                files: prep.manifest.as_deref(),
+            })
+            .collect();
+        let committed = catalog.commit_overwrites(&overwrites).await;
+        // As in `apply_owned_txn`: once the change is made, the files are no
+        // longer a write in flight on either outcome.
+        for prep in prepared {
+            if prep.manifest.is_some() {
+                prep.table.uncommitted_files().forget(&prep.new_snapshot_id);
+            }
+        }
+        committed
+    }
+
+    /// [`Self::apply_together`] for overwrites of tables on the one log that
+    /// holds `name`, with the removal of every bookkeeping value kept for
+    /// `name` (its load checkpoint, append cursor and source positions) in the
+    /// same record, committed now. See
+    /// [`crate::metastore::object_native::ObjectNativeCatalog::commit_overwrites_clearing_sidecars`].
+    ///
+    /// # Errors
+    /// Returns an error when an overwrite's table is on another log, or the
+    /// record is not accepted.
+    pub async fn apply_together_clearing_sidecars(
+        prepared: &[Self],
+        catalog: &crate::metastore::object_native::ObjectNativeCatalog,
+        name: &str,
+    ) -> CatalogResult<()> {
+        let overwrites: Vec<_> = prepared
+            .iter()
+            .map(|prep| crate::metastore::object_native::OverwriteCommit {
+                table_id: prep.table_id(),
+                new_snapshot_id: &prep.new_snapshot_id,
+                inlined: prep.inlined.as_ref(),
+                delete_files: &prep.delete_files,
+                files: prep.manifest.as_deref(),
+            })
+            .collect();
+        let committed = catalog
+            .commit_overwrites_clearing_sidecars(name, &overwrites)
+            .await;
+        // As in `apply_owned_txn`: once the change is made, the files are no
+        // longer a write in flight on either outcome.
+        for prep in prepared {
+            if prep.manifest.is_some() {
+                prep.table.uncommitted_files().forget(&prep.new_snapshot_id);
+            }
+        }
+        committed
+    }
+
+    /// Recreate `tables` (every table of `name` on the one log that holds it)
+    /// empty for `mode: file_create`: an empty overwrite of each and the removal
+    /// of `name`'s bookkeeping (its load checkpoint, append cursor and source
+    /// positions) commit as one record, then each table publishes its empty
+    /// snapshot. A failure leaves the rows and their state as they were, or,
+    /// when the record's outcome is unknown, both as the log reads them back.
+    ///
+    /// # Errors
+    /// Returns an error when an empty overwrite cannot be staged or the record
+    /// is not accepted.
+    pub async fn recreate_empty(
+        tables: &[&CayenneTableProvider],
+        catalog: &crate::metastore::object_native::ObjectNativeCatalog,
+        name: &str,
+    ) -> datafusion::error::Result<()> {
+        let mut prepared = Vec::with_capacity(tables.len());
+        for table in tables {
+            let schema = datafusion::catalog::TableProvider::schema(*table);
+            let empty: SendableRecordBatchStream = Box::pin(
+                datafusion::physical_plan::EmptyRecordBatchStream::new(schema),
+            );
+            match table.begin_overwrite(empty, 1).await {
+                Ok(prep) => prepared.push(prep),
+                Err(error) => {
+                    for prep in prepared {
+                        if let Err(rollback) = prep.rollback().await {
+                            tracing::debug!(
+                                "Did not remove a staged empty snapshot of '{name}' after its recreate failed: {rollback}"
+                            );
+                        }
+                    }
+                    return Err(error.into());
+                }
+            }
+        }
+        if let Err(error) = Self::apply_together_clearing_sidecars(&prepared, catalog, name).await {
+            // The record may have committed: an empty snapshot names no file, so
+            // dropping the handles loses nothing, and the log reads back what
+            // committed before it accepts another change.
+            drop(prepared);
+            return Err(datafusion::error::DataFusionError::External(Box::new(
+                error,
+            )));
+        }
+        // A table that did not publish its empty snapshot would serve the
+        // replaced rows from memory, so that fails the recreate: the caller
+        // opens the tables again from what committed.
+        for (_, finished) in Self::finish_all(prepared).await {
+            finished?;
+        }
+        Ok(())
+    }
+
     /// Publish the new snapshot in memory after the caller's transaction has
     /// committed.
     ///
@@ -284,7 +407,7 @@ impl PreparedOverwrite {
     /// - Invalidate the in-memory optimizer cache (the catalog stats row was
     ///   already dropped by `commit_overwrite_in_txn`).
     /// - Serve the statistics `apply_owned_txn` committed, or persist them
-    ///   after an `apply_in_txn` commit, which records none.
+    ///   after an `apply_in_txn` or `apply_together` commit, which records none.
     /// - Trigger background cleanup of old snapshot directories.
     ///
     /// If `finish` itself fails or the process crashes between
@@ -448,7 +571,8 @@ impl PreparedOverwrite {
 
         // Serve the overwrite's statistics now that its rows are visible; the
         // flip has cleared the cached ones. A commit made through
-        // `apply_in_txn` recorded none, so they are persisted here.
+        // `apply_in_txn` or `apply_together` recorded none, so they are
+        // persisted here.
         if let Some(committed) = self.committed_statistics.take() {
             self.table.publish_overwrite_table_stats(committed).await;
         } else {

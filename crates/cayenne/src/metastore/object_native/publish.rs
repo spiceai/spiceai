@@ -105,27 +105,34 @@ impl Inner {
                 Some(Kind::AdvanceSourcePosition(position)) => position
                     .source
                     .split_once('/')
-                    .and_then(|(_, dataset)| {
-                        self.reader
-                            .state
-                            .tables
-                            .iter()
-                            .find(|(_, table)| table.name == dataset)
-                            .map(|(id, _)| id.clone())
-                    })
+                    .and_then(|(_, dataset)| self.reader.table_named(dataset).cloned())
                     .unwrap_or_default(),
-                _ => action.table_id().unwrap_or_default().to_string(),
+                _ => action
+                    .table_id()
+                    .map(|table_id| self.dataset_table(table_id))
+                    .unwrap_or_default(),
             })
             .collect()
+    }
+
+    /// The table that stands for `table_id`'s dataset when changes are grouped:
+    /// a partition's child table groups with its parent, so a write to several
+    /// partitions and the source position recorded for the parent commit in one
+    /// record, and a commit for any of them takes the others' buffered changes.
+    fn dataset_table(&self, table_id: &str) -> String {
+        self.reader.dataset_table(table_id).to_string()
     }
 
     /// Commit the buffers touching `table_id` as one record, with the changes no
     /// table owns: a position whose key names no table cannot wait for an
     /// acknowledgement point of its own.
     pub(super) async fn flush_table(&mut self, table_id: &str) -> CatalogResult<()> {
+        let dataset_table = self.dataset_table(table_id);
         let (due, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending)
             .into_iter()
-            .partition(|buffer| buffer.tables.contains(table_id) || buffer.tables.contains(""));
+            .partition(|buffer| {
+                buffer.tables.contains(&dataset_table) || buffer.tables.contains("")
+            });
         self.pending = kept;
         self.publish_buffers(due).await
     }
@@ -164,25 +171,51 @@ impl Inner {
         // further work until it is reopened from what did commit. Set before the
         // first await, so a cancelled caller leaves the log to be resolved too.
         // A replica has no writer and refuses here, before anything changes.
-        self.writer()?;
+        let mut base = self.writer()?.state().head.commit;
         self.stop = Some(Stop::Unresolved);
-        let prepared = self
-            .writer_mut()?
-            .prepare_group(vec![record.encode_to_vec().into()])
-            .await;
-        let attempt = match prepared {
-            Ok(attempt) => attempt,
-            Err(error) => return Err(self.unresolved(&error.to_string())),
-        };
-        // Refuse subsequent mutations unless this exact attempt is accepted.
-        let outcome = match self.publish(&attempt).await {
-            Ok(outcome) => outcome,
-            Err(error) => return Err(self.unresolved(&error.to_string())),
+        let payload: bytes::Bytes = record.encode_to_vec().into();
+        let mut rebased = 0;
+        let outcome = loop {
+            let prepared = self
+                .writer_mut()?
+                .prepare_group(vec![payload.clone()])
+                .await;
+            let attempt = match prepared {
+                Ok(attempt) => attempt,
+                Err(error) => return Err(self.unresolved(&error.to_string())),
+            };
+            // Refuse subsequent mutations unless this exact attempt is accepted.
+            let outcome = match self.publish(&attempt).await {
+                Ok(outcome) => outcome,
+                Err(error) => return Err(self.unresolved(&error.to_string())),
+            };
+            // A partition writer's registration took the base: the same record
+            // commits on top of it, at once, rather than fencing this writer.
+            if outcome == Outcome::Rejected && rebased < REBASE_ATTEMPTS {
+                match self.take_registrations(base, &record).await {
+                    Ok(Some(head)) => {
+                        base = head;
+                        rebased += 1;
+                        continue;
+                    }
+                    Ok(None) => {}
+                    Err(cause) => return Err(self.unresolved(&cause)),
+                }
+            }
+            break outcome;
         };
         match outcome {
             Outcome::Accepted { commit } => {
-                self.stop = None;
                 self.since_floor.push((commit, vec![record]));
+                // Resolution can adopt a head beyond our accepted record. Replay
+                // that suffix before using the head as a base or checkpointing it.
+                let entries = self
+                    .writer()?
+                    .records_after(commit)
+                    .await
+                    .map_err(invalid)?;
+                self.take_appended(entries)?;
+                self.stop = None;
                 // The commit is acknowledged whatever happens to the checkpoint: a
                 // failed one leaves the batch index to grow until a later one lands.
                 if let Err(error) = self.maybe_checkpoint().await {
@@ -213,6 +246,182 @@ impl Inner {
                 })
             }
         }
+    }
+
+    /// After this writer's record lost its base, apply the records committed
+    /// since `base` when each only registers partitions, as partition writers
+    /// append them ([`Self::register_partition`]), and none touches what
+    /// `ours` changes; returns the head's commit they end at. `ours` is
+    /// already applied here, so the state then holds the records in another
+    /// order than the log, which is the same state because a registration
+    /// changes only its partition's entry: it conflicts with `ours` when
+    /// `ours` registers the same partition, creates or drops its table, or
+    /// prepares or resolves a transaction, whose reservation the registration
+    /// checked without it. `None` when another writer's record took the base,
+    /// which fences this one as before. `Err` with the cause when the state
+    /// cannot take the registrations: what this writer applied must then be
+    /// read back from the log.
+    async fn take_registrations(
+        &mut self,
+        base: u64,
+        ours: &Record,
+    ) -> Result<Option<u64>, String> {
+        let writer = self.writer().map_err(|error| error.to_string())?;
+        let entries = writer
+            .records_after(base)
+            .await
+            .map_err(|error| error.to_string())?;
+        let head = writer.state().head.commit;
+        if entries.is_empty() {
+            return Ok(None);
+        }
+        let mut taken = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let mut records = Vec::new();
+            for payload in object_store_occ::headlog::Group::decode(entry.record.payload)
+                .map_err(|error| error.to_string())?
+                .payloads
+            {
+                records.push(Record::decode(payload).map_err(|error| error.to_string())?);
+            }
+            let registrations_only = records.iter().all(|record| {
+                record
+                    .actions
+                    .iter()
+                    .all(|action| matches!(action.kind, Some(Kind::AddPartition(_))))
+            });
+            if !registrations_only {
+                return Ok(None);
+            }
+            taken.push((entry.commit, records));
+        }
+        for (_, records) in &taken {
+            for action in records.iter().flat_map(|record| &record.actions) {
+                if let Some(Kind::AddPartition(registration)) = &action.kind
+                    && conflicts_with_registration(ours, registration)
+                {
+                    return Err(format!(
+                        "partition {} of table {} was registered by another executor while this change also changed it",
+                        registration.partition_id, registration.table_id
+                    ));
+                }
+            }
+        }
+        self.revision += 1;
+        // Applied to a copy, so the state published for reads holds either
+        // none of the registrations or all of them.
+        let mut reader = state_reader::DatasetStateReader::clone(&self.reader);
+        let mut followed = Vec::with_capacity(taken.len());
+        for (commit, records) in taken {
+            for record in &records {
+                reader.apply(record).map_err(|error| error.to_string())?;
+            }
+            followed.push((commit, records));
+        }
+        self.reader = std::sync::Arc::new(reader);
+        self.since_floor.extend(followed);
+        Ok(Some(head))
+    }
+
+    /// Register a partition in a dataset log another instance writes, as the
+    /// executor that writes the partition under its own writer lease: append
+    /// `registration` to the log's head by an exact-base conditional write,
+    /// leaving the head's writer to commit on top of it. A lost race reads the
+    /// head again at once (backing off would only let the dataset's writer
+    /// take the base again) and decides on the newer state: a partition
+    /// registered meanwhile with the same log is registered, and a refusal of
+    /// the guard [`cayenne_metastore_actions::DatasetState::check_registration`]
+    /// is final: the partition was taken over since, or has another log.
+    /// Otherwise the unchanged record is appended again, up to
+    /// [`REGISTRATION_ATTEMPTS`] times. An append whose outcome is unknown is
+    /// decided the same way, since a registration applied twice is the same
+    /// registration.
+    pub(super) async fn register_partition(
+        &mut self,
+        registration: proto::AddPartition,
+        label: &str,
+    ) -> CatalogResult<()> {
+        let action = Action::new(Kind::AddPartition(registration));
+        let Some(Kind::AddPartition(registration)) = &action.kind else {
+            return Err(invalid("a registration is an AddPartition"));
+        };
+        let payload: bytes::Bytes = object_store_occ::headlog::Group {
+            payloads: vec![
+                Record {
+                    // When the executor built the registration, so a replica
+                    // following the dataset's log measures its lag from it.
+                    committed_unix_ms: std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |since| {
+                            u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+                        }),
+                    actions: vec![action.clone()],
+                }
+                .encode_to_vec()
+                .into(),
+            ],
+        }
+        .encode_to_vec()
+        .into();
+        let mut last = String::from("the dataset's log changed at every attempt");
+        for _ in 0..REGISTRATION_ATTEMPTS {
+            let served = self.revision;
+            if let Err(error) = self.follow(served).await {
+                last = error.to_string();
+                continue;
+            }
+            if let Err(error) = self.reader.state.check_registration(registration) {
+                return Err(CatalogError::InvalidOperationNoSource {
+                    message: super::partition_registration_refused_message(
+                        &self.dataset,
+                        label,
+                        &error.to_string(),
+                    ),
+                });
+            }
+            let registered = self
+                .reader
+                .state
+                .tables
+                .get(&registration.table_id)
+                .is_some_and(|table| table.partitions.contains_key(&registration.partition_id));
+            if registered {
+                return Ok(());
+            }
+            let super::Head::Replica(reader) = &self.head else {
+                return Err(invalid(format!(
+                    "{} registers a partition as its writer would",
+                    subject(&self.dataset)
+                )));
+            };
+            let outcome = object_store_occ::headlog::append(
+                self.reader.store.as_ref(),
+                &self.reader.prefix,
+                self.config.log,
+                reader.state(),
+                payload.clone(),
+            )
+            .await;
+            match outcome {
+                Ok(Outcome::Accepted { .. }) => {
+                    // Its state shows the registration once it follows it.
+                    let served = self.revision;
+                    self.follow(served).await?;
+                    return Ok(());
+                }
+                Ok(Outcome::Rejected) => {}
+                Ok(outcome) => last = format!("the commit was {outcome:?}"),
+                Err(error) => last = error.to_string(),
+            }
+        }
+        Err(CatalogError::InvalidOperationNoSource {
+            message: super::partition_registration_exhausted_message(
+                &self.dataset,
+                label,
+                REGISTRATION_ATTEMPTS,
+                &last,
+            ),
+        })
     }
 
     /// Commit a transaction's `Prepare` or `Resolve` now, as its own record,
@@ -293,8 +502,10 @@ impl Inner {
 
     /// Publish `attempt`, resolving an uncertain outcome by reading the head back
     /// and retrying only the same bytes under the same condition, so a transient
-    /// store error neither loses nor duplicates the commit. `Rejected` and
-    /// `Fenced` are final: another writer owns the log.
+    /// store error neither loses nor duplicates the commit. `Fenced` is final:
+    /// another writer owns the log. `Rejected` is final for this attempt: its
+    /// caller commits the record again when only partition registrations took
+    /// the base.
     async fn publish(
         &mut self,
         attempt: &object_store_occ::headlog::PreparedAttempt,
@@ -319,6 +530,32 @@ impl Inner {
         }
         outcome.map_err(invalid)
     }
+}
+
+/// How many times in a row this writer commits its record again on top of
+/// partition registrations that took its base before it reopens the log.
+const REBASE_ATTEMPTS: usize = 64;
+
+/// How many times an executor appends a partition's registration to its
+/// dataset's log before the write that needed it fails.
+pub(super) const REGISTRATION_ATTEMPTS: usize = 32;
+
+/// Whether `ours`, applied before `registration` though the log holds them in
+/// the other order, could end in another state: it changes the registered
+/// partition or its table's existence, or a transaction's reservation the
+/// registration was checked without.
+fn conflicts_with_registration(ours: &Record, registration: &proto::AddPartition) -> bool {
+    ours.actions.iter().any(|action| match &action.kind {
+        Some(Kind::AddPartition(other)) => {
+            other.table_id == registration.table_id
+                && other.partition_id == registration.partition_id
+        }
+        Some(Kind::CreateTable(_) | Kind::DropTable(_) | Kind::Unconverted(_)) => {
+            action.table_id() == Some(registration.table_id.as_str())
+        }
+        Some(Kind::Prepare(_) | Kind::Resolve(_)) => true,
+        _ => false,
+    })
 }
 
 pub(super) fn rewrite_inline(
@@ -461,9 +698,21 @@ impl Inner {
     }
     /// Whether a change to `table_id` is applied here but not yet committed.
     pub(super) fn has_uncommitted(&self, table_id: &str) -> bool {
+        let dataset_table = self.dataset_table(table_id);
         self.pending
             .iter()
-            .any(|buffer| buffer.tables.contains(table_id) || buffer.tables.contains(""))
+            .any(|buffer| buffer.tables.contains(&dataset_table) || buffer.tables.contains(""))
+    }
+    /// Drop every buffered change, which is applied here but never committed,
+    /// and stop the log until it is reopened from what did commit: a write that
+    /// buffered changes for several tables and then failed must commit none.
+    pub(super) fn abandon_pending(&mut self) {
+        if self.pending.is_empty() {
+            return;
+        }
+        self.pending.clear();
+        let cause = "a write across several tables failed before all of its changes were recorded";
+        let _ = self.unresolved(cause);
     }
     /// Whether an unresolved transaction across datasets reserves `table_id`.
     pub(super) fn reserved(&self, table_id: &str) -> bool {

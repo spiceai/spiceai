@@ -23,7 +23,8 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 
-use crate::script::{LogStep, MetricCondition, MetricWait, StatusStep};
+use crate::script::{ExecutorLogs, LogStep, MetricCondition, MetricWait, StatusStep};
+use crate::spiced::Spiced;
 
 use super::{Instance, POLL, Sources, namespace, one_line, settled};
 
@@ -77,6 +78,7 @@ pub(super) fn assert_files(
     contains: &[regex::Regex],
     lacks: &[regex::Regex],
     lacks_dirs: &[regex::Regex],
+    lacks_content: &[(regex::Regex, regex::Regex)],
     unchanged: Option<&FileMarks>,
 ) -> Result<String> {
     let mut files = Vec::new();
@@ -107,6 +109,32 @@ pub(super) fn assert_files(
     for pattern in lacks {
         for file in files.iter().filter(|f| pattern.is_match(f)) {
             problems.push(format!("/{pattern}/ matches {file}"));
+        }
+    }
+    for (path_pattern, text_pattern) in lacks_content {
+        for file in files.iter().filter(|f| path_pattern.is_match(f)) {
+            // A file removed since the listing has nothing to check. Any other
+            // read error fails the step, so an unreadable file is never taken
+            // as lacking the content.
+            let text = match std::fs::read(dir.join(file)) {
+                Ok(text) => text,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => {
+                    return Err(error).with_context(|| {
+                        format!(
+                            "Failed to read {} to check its content",
+                            dir.join(file).display()
+                        )
+                    });
+                }
+            };
+            let text = String::from_utf8_lossy(&text);
+            if let Some(line) = text.lines().find(|l| text_pattern.is_match(l)) {
+                problems.push(format!(
+                    "{file} has /{text_pattern}/: {}",
+                    one_line(line, 200)
+                ));
+            }
         }
     }
     for pattern in lacks_dirs {
@@ -144,12 +172,60 @@ pub(super) fn assert_files(
 pub(super) async fn assert_log(instance: &Instance, step: &LogStep) -> Result<String> {
     let started = Instant::now();
     loop {
-        let result = check_log(&instance.spiced.log_path(), step);
+        let result = if let Some(which) = step.executors {
+            check_executor_logs(instance, step, which)
+        } else {
+            check_log(&instance.spiced.log_path(), step)
+        };
         if let Some(outcome) = settled(step.timing, started, result) {
             return outcome;
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
+}
+
+/// `assert-log: { executors }`: the started cluster executors' logs (those
+/// that exist) must satisfy the step, each of them, any one, or the one named.
+fn check_executor_logs(instance: &Instance, step: &LogStep, which: ExecutorLogs) -> Result<String> {
+    if let ExecutorLogs::One(n) = which {
+        let executor = instance.executors.get(n).with_context(|| {
+            format!(
+                "no executor {n}; this instance has {}",
+                instance.executors.len()
+            )
+        })?;
+        return check_log(&executor.log_path(), step).map(|shown| format!("executor {n}: {shown}"));
+    }
+    let logs: Vec<std::path::PathBuf> = instance
+        .executors
+        .iter()
+        .map(Spiced::log_path)
+        .filter(|p| p.exists())
+        .collect();
+    ensure!(
+        !logs.is_empty(),
+        "`assert-log: {{ executors }}` needs a cluster executor that has started, and this instance has none"
+    );
+    let mut shown = Vec::new();
+    let mut problems = Vec::new();
+    for log in &logs {
+        match check_log(log, step) {
+            Ok(s) => shown.push(s),
+            Err(e) if which == ExecutorLogs::Any => problems.push(format!("{e:#}")),
+            Err(e) => return Err(e),
+        }
+    }
+    ensure!(
+        !shown.is_empty(),
+        "no executor log satisfies the step: {}",
+        problems.join("; ")
+    );
+    Ok(format!(
+        "{} of {} executor logs: {}",
+        shown.len(),
+        logs.len(),
+        shown.join("; ")
+    ))
 }
 
 pub(super) fn check_log(path: &std::path::Path, step: &LogStep) -> Result<String> {
@@ -438,7 +514,52 @@ pub(super) async fn assert_status(instance: &mut Instance, step: &StatusStep) ->
 mod tests {
     use std::collections::BTreeMap;
 
-    use super::metric_value;
+    use super::{assert_files, metric_value};
+
+    /// A `lacks-content` file that exists but can't be read fails the step,
+    /// rather than passing as if it lacked the content.
+    #[cfg(unix)]
+    #[test]
+    fn lacks_content_fails_on_an_unreadable_matching_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "spicescript-lacks-content-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock after epoch")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(dir.join("leases")).expect("create test dir");
+        let lease = dir.join("leases").join("writer.json");
+        std::fs::write(&lease, r#"{"holder":"scheduler"}"#).expect("write lease");
+        let lacks_content = [(
+            regex::Regex::new(r"writer\.json$").expect("path regex"),
+            regex::Regex::new("scheduler").expect("text regex"),
+        )];
+
+        // Readable: the forbidden content is reported.
+        let readable = assert_files(&dir, &[], &[], &[], &lacks_content, None)
+            .expect_err("a readable lease holding the content fails the step");
+        assert!(
+            format!("{readable:#}").contains("leases/writer.json has /scheduler/"),
+            "{readable:#}"
+        );
+
+        // Unreadable: the step still fails, naming the file it couldn't read.
+        std::fs::set_permissions(&lease, std::fs::Permissions::from_mode(0o000))
+            .expect("make the lease unreadable");
+        let unreadable = assert_files(&dir, &[], &[], &[], &lacks_content, None);
+        std::fs::set_permissions(&lease, std::fs::Permissions::from_mode(0o600))
+            .expect("restore permissions");
+        std::fs::remove_dir_all(&dir).expect("remove test dir");
+        let error = unreadable.expect_err("an unreadable matching file fails the step");
+        assert!(
+            format!("{error:#}").contains("writer.json to check its content"),
+            "{error:#}"
+        );
+    }
 
     #[test]
     fn metric_labels_are_read_as_quoted_escaped_values() {

@@ -14,7 +14,7 @@ action.
 | transactions-no-matching.jsonl | transactions-txn-no-matching-0-exhaust | control |
 | transactions-no-create-once.jsonl | transactions-txn-no-create-once-0-exhaust | control |
 | transactions-no-fence-check.jsonl | transactions-txn-no-fence-check-0-exhaust | control |
-| transactions-no-prepared-check.jsonl | transactions-txn-no-prepared-check-1-exhaust | control |
+| transactions-no-prepared-check.jsonl | transactions-txn-no-prepared-check-1-exhaust | witnesses (now `rule-not-required`) |
 | transactions-no-coordinator-wait.jsonl | transactions-txn-no-coordinator-wait-0-exhaust | control |
 | transactions-no-intent-check.jsonl | transactions-txn-no-intent-check-1-exhaust | control |
 
@@ -51,6 +51,13 @@ because it removes the records only after every `Prepare` it sent has returned
 
 ## Controls
 
+A takeover (`Fence`) settles what the log holds prepared, as every writer open
+of the code does: it creates an abort if no decision is recorded and applies
+the outcome. So once every participant's lease has moved none holds the
+transaction prepared, and `no-prepared-check` finds no failure: it is
+`rule-not-required`, and `control_prepared_check` replays its witnesses as
+positives. The traces here were regenerated after that change.
+
 `control_*` replays each control's FAIL witnesses for the named property and
 requires every guarantee to hold; where the breaking step is a record, a
 decision or a removal, the prototype refuses it. With the matching safeguard
@@ -62,7 +69,6 @@ removed from the prototype, each reports the broken guarantee instead:
 | `Resolve` matching guard | control_matching | `step 4 Deliver(1, 1): matching: a Resolve landed without its Prepare` |
 | decision create-if-absent (overwrite instead) | control_create_once | `step 10 Decide(1): create-once: the recorded decision changed` |
 | lease check in `remove_if_finished` | control_fence_check | `step 4 Deliver(1, 0): records: participant 1 holds the transaction prepared and its records are gone` |
-| prepared check in `remove_if_finished` | control_prepared_check | `step 5 Forget(1): records: participant 0 holds the transaction prepared and its records are gone` |
 | intent check in `confirmed_outcome` | control_intent_check | `step 15 Report: report: the coordinator reports true where the decision is false` |
 
 ## Mem-tier provider replay
@@ -139,6 +145,62 @@ The control files retain historical FAIL schedules. The revised model includes
 the PK cache and reserve-ahead handout semantics; their historical labels do not
 assert a row failure under the revised model. Temporary engine mutations must
 still be detected by the same full catalog/row comparisons and then reverted.
+
+## Partition-log replays
+
+`tests/object_native_partition_logs_replay/` replays the `partition-logs*`
+runs through several object-native catalogs over one location, each with its
+requests through its own `FaultStore`. Each submodule's doc comment gives the
+mapping from model actions to real operations, what is collapsed and what is
+not replayed.
+
+| File | Run | Replay |
+|---|---|---|
+| partition-logs-registrations.jsonl, -2, -dataset-takeover, -stale-owner-registers | positives (stale-owner-registers: stronger property) | `registrations::registrations`, compared with the model |
+| partition-logs-registrations-accepted-without-suffix.jsonl | control (code before 4fa5e01974) | `registrations::registrations_accepted_without_suffix`, guarantees only |
+| partition-logs-registrations-{no-registration-guard,rebase-without-applying,no-rebase,no-conflict-check,any-lost-race-registration-only}.jsonl | controls | `registrations::registrations_controls`, guarantees only |
+| partition-logs-creation.jsonl | positive | `creation::creation` |
+| partition-logs-creation-{head-before-registration,no-headless-completion}.jsonl | controls | `creation::creation_controls` |
+| partition-logs-takeover-txn-current{,-coordinator-crash}.jsonl | current-defect (code before d91652224b) | `takeover_txn::takeover_txn_current_defect_traces_make_progress` (and the ignored `..._take_over_by_opening`) |
+| partition-logs-takeover-txn-holder-aborts-at-takeover{,-coordinator-crash}.jsonl, partition-logs-takeover-txn-holder-resolves{,-coordinator-crash}.jsonl | positives | `takeover_txn::takeover_txn_fix_and_holder_resolves_witnesses` |
+| partition-logs.jsonl | positive witnesses | `takeover_txn::partition_logs_transaction_witnesses` |
+| partition-logs-walk.jsonl | 20 walks (seed 42, 40 steps) | `takeover_txn::partition_logs_walks` |
+| partition-logs-reader-{ignores-intents,without-closure}.jsonl | controls | `takeover_txn::partition_logs_reader_controls` |
+
+Generated serially from the repository root, each output file deleted first
+(`TRACE_JSON` appends), with one model thread so the minimized witnesses are
+the same from run to run:
+
+```sh
+cargo build --release -p cayenne-metastore-model
+export MODEL_THREADS=1 T=crates/cayenne/tests/traces M=target/release/cayenne-metastore-model
+for r in partition-logs-registrations partition-logs-registrations-2 partition-logs-registrations-dataset-takeover \
+         partition-logs-creation partition-logs; do
+  TRACE_JSON=$T/$r.jsonl $M run $r
+done
+for r in partition-logs-registrations-no-registration-guard partition-logs-registrations-rebase-without-applying \
+         partition-logs-registrations-no-rebase partition-logs-registrations-no-conflict-check \
+         partition-logs-registrations-any-lost-race-registration-only partition-logs-registrations-accepted-without-suffix \
+         partition-logs-registrations-stale-owner-registers \
+         partition-logs-creation-head-before-registration partition-logs-creation-no-headless-completion \
+         partition-logs-takeover-txn-current partition-logs-takeover-txn-current-coordinator-crash \
+         partition-logs-takeover-txn-holder-resolves partition-logs-takeover-txn-holder-resolves-coordinator-crash \
+         partition-logs-takeover-txn-holder-aborts-at-takeover partition-logs-takeover-txn-holder-aborts-at-takeover-coordinator-crash \
+         partition-logs-reader-ignores-intents partition-logs-reader-without-closure; do
+  EXHAUST=1 TRACE_JSON=$T/$r.jsonl $M run $r
+done
+WALK=42:20:40 TRACE_JSON=$T/partition-logs-walk.jsonl $M run partition-logs
+```
+
+Not replayed: `partition-logs-refresh-markers*`, whose actions drive the
+runtime's refresher and checkpointer (`runtime-table`) rather than the
+catalog; `partition-logs-exhaust`, whose graph is the bound-2 version of
+`partition-logs` and whose transaction schedules the bound-1 witnesses and
+walks already cover; and the `partition-logs` controls `no-generation-check`,
+`position-separate-commit`, `one-lease` and `txn-without-intent`, which break
+the ingest writers' protocol (covered per log by `object_store_occ`'s
+replays) or write across partitions without an intent, which the code never
+does.
 
 ## Schema-change replay
 

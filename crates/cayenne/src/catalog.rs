@@ -64,6 +64,10 @@ pub enum CatalogError {
         table_name: String,
     },
 
+    /// The requested dataset storage shape differs from its durable entry.
+    #[snafu(display("{message}"), visibility(pub(crate)))]
+    LogShapeMismatch { message: String },
+
     /// Invalid operation
     #[snafu(display("Invalid operation: {message} {source}"))]
     InvalidOperation {
@@ -382,6 +386,15 @@ struct GateState {
     valid_until_ns: std::sync::atomic::AtomicU64,
     /// Whether writes are allowed, for whoever waits for a change of writer.
     changes: tokio::sync::watch::Sender<bool>,
+    /// Another instance may take the log over at once, without waiting for
+    /// this gate to close: a partition the scheduler assigns elsewhere is
+    /// taken over by the instance it is assigned to. Writes allowed then do
+    /// not show the state is current, so a read confirms the head first.
+    taken_over_at_once: std::sync::atomic::AtomicBool,
+    /// Rises just before the log's state is replaced whole (read again from
+    /// the head, or taken over), so a read that spans the replacement sees
+    /// it moved.
+    replaced: std::sync::atomic::AtomicU64,
 }
 
 impl DataWriteGate {
@@ -393,6 +406,8 @@ impl DataWriteGate {
                 generation: std::sync::atomic::AtomicU64::new(0),
                 valid_until_ns: std::sync::atomic::AtomicU64::new(u64::MAX),
                 changes: tokio::sync::watch::Sender::new(allowed),
+                taken_over_at_once: std::sync::atomic::AtomicBool::new(false),
+                replaced: std::sync::atomic::AtomicU64::new(0),
             }),
             bound: None,
         }
@@ -454,6 +469,42 @@ impl DataWriteGate {
                     .valid_until_ns
                     .load(std::sync::atomic::Ordering::Acquire)
             })
+    }
+
+    /// Mark the log as one another instance may take over at once, without
+    /// waiting for this gate to close (see [`Self::confirms_reads`]).
+    pub(crate) fn mark_taken_over_at_once(&self) {
+        self.state
+            .taken_over_at_once
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Whether a read confirms the log's head even while writes are allowed:
+    /// another instance may have taken the log over at once and committed
+    /// before this instance's gate closes, so allowed writes do not show its
+    /// state is current.
+    #[must_use]
+    pub fn confirms_reads(&self) -> bool {
+        self.state
+            .taken_over_at_once
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Note that the log's state is about to be replaced whole. Called before
+    /// the replacement is visible, so a read that sees the new state also sees
+    /// the count moved.
+    pub(crate) fn note_state_replaced(&self) {
+        self.state
+            .replaced
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+
+    /// How many times the log's state was replaced whole.
+    #[must_use]
+    pub(crate) fn state_replacements(&self) -> u64 {
+        self.state
+            .replaced
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Refuse writes from `deadline` on, in [`crate::boot_clock::now_ns`]
@@ -584,6 +635,117 @@ enum CommitScope {
 tokio::task_local! {
     static DEFERRED_COMMITS: CommitScope;
     static AFTER_COMMIT: Arc<AfterCommit>;
+    static PARTITION_SCAN: PartitionScan;
+}
+
+/// What one attempt to plan a partitioned scan ([`plan_partitions_at_one_state`])
+/// holds and learned.
+#[derive(Default)]
+pub(crate) struct PartitionScanState {
+    /// The shared logs the attempt followed, by folder, each with what the
+    /// attempt holds for that log until it ends.
+    followed: std::collections::HashMap<String, Box<dyn std::any::Any + Send>>,
+    /// The write lock of a partition the attempt could not read without
+    /// waiting for it.
+    busy: Option<Arc<tokio::sync::Mutex<()>>>,
+}
+
+pub(crate) type PartitionScan = Arc<parking_lot::Mutex<PartitionScanState>>;
+
+/// How long, inside [`plan_partitions_at_one_state`], a partition waits for its
+/// write lock before the attempt ends to wait for it without the fence. Other
+/// scans' reloads hold the lock for far less; a write waiting for the fence
+/// holds it until the attempt ends.
+pub(crate) const PARTITION_SCAN_LOCK_PATIENCE: std::time::Duration =
+    std::time::Duration::from_secs(1);
+
+/// Run one attempt to plan a scan of a partitioned table's partitions, which
+/// the table runs holding its publication fence: `Ok(output)`, or `Err` with
+/// what to wait for, without the fence, before the next attempt.
+///
+/// The partitions of a dataset with one shared log are that log's tables, and
+/// a replica's scan of each follows the log first. Inside this scope a replica
+/// plans the dataset's partitions one attempt at a time, and follows the log
+/// once per attempt, at its first read of the snapshot number
+/// ([`MetadataCatalog::partition_snapshot`]): each partition's follow in the
+/// attempt serves the state that follow reached, which no other query's
+/// follow replaces before the attempt ends.
+///
+/// A partition that serves another instance's commits, or whose writes are
+/// suspended, reads them under its write lock. A write across partitions
+/// holds those locks while it waits for the publication fence, so inside this
+/// scope a partition waits for its lock only briefly
+/// ([`PARTITION_SCAN_LOCK_PATIENCE`]): then the attempt ends, and the returned
+/// wait takes the lock once the write releases it.
+///
+/// # Errors
+///
+/// The wait for a partition's write lock, when the attempt ended for it.
+pub async fn plan_partitions_at_one_state<F>(
+    attempt: F,
+) -> Result<F::Output, futures::future::BoxFuture<'static, ()>>
+where
+    F: std::future::Future,
+{
+    /// Releases what the attempt holds when it ends or is dropped, even while
+    /// a follow it started and abandoned still holds the scope.
+    struct Release(PartitionScan);
+    impl Drop for Release {
+        fn drop(&mut self) {
+            self.0.lock().followed.clear();
+        }
+    }
+    let scan = PartitionScan::default();
+    let release = Release(Arc::clone(&scan));
+    let output = PARTITION_SCAN.scope(Arc::clone(&scan), attempt).await;
+    drop(release);
+    let busy = scan.lock().busy.take();
+    match busy {
+        Some(lock) => Err(Box::pin(async move {
+            drop(lock.lock().await);
+        })),
+        None => Ok(output),
+    }
+}
+
+/// The current task's [`plan_partitions_at_one_state`] scope, if any.
+pub(crate) fn partition_scan() -> Option<PartitionScan> {
+    PARTITION_SCAN.try_with(Arc::clone).ok()
+}
+
+/// Whether the current task's [`plan_partitions_at_one_state`] scope followed
+/// the shared log in `folder`.
+pub(crate) fn scan_followed(folder: &str) -> bool {
+    !folder.is_empty()
+        && PARTITION_SCAN
+            .try_with(|scan| scan.lock().followed.contains_key(folder))
+            .unwrap_or(false)
+}
+
+/// Record in `scan` that a partition must wait for `lock`, so its attempt ends.
+pub(crate) fn note_busy_partition(scan: &PartitionScan, lock: Arc<tokio::sync::Mutex<()>>) {
+    scan.lock().busy = Some(lock);
+}
+
+/// Record that `folder`'s shared log was followed in `scan`, with what the
+/// attempt holds for it.
+pub(crate) fn note_followed(
+    scan: &PartitionScan,
+    folder: String,
+    held: Box<dyn std::any::Any + Send>,
+) {
+    scan.lock().followed.insert(folder, held);
+}
+
+/// Run `work` inside `scan`, as a task spawned from inside it does.
+pub(crate) async fn in_partition_scan<F>(scan: Option<PartitionScan>, work: F) -> F::Output
+where
+    F: std::future::Future,
+{
+    match scan {
+        Some(scan) => PARTITION_SCAN.scope(scan, work).await,
+        None => work.await,
+    }
 }
 
 /// One step a write inside [`with_same_record_commits`] left for the scope's
@@ -796,6 +958,29 @@ async fn same_record_scope<F: std::future::Future>(
     (output, after.take())
 }
 
+/// `work`, run in the commit scope ([`with_deferred_commits`],
+/// [`with_same_record_commits`]) of the task that calls this, for a write that
+/// finishes on a task of its own: a task-local scope does not follow a spawned
+/// task, so without this the spawned part would commit on its own.
+pub fn in_current_commit_scope<F>(work: F) -> impl std::future::Future<Output = F::Output>
+where
+    F: std::future::Future,
+{
+    let scope = DEFERRED_COMMITS.try_with(|scope| *scope).ok();
+    let after = AFTER_COMMIT.try_with(Arc::clone).ok();
+    async move {
+        match (scope, after) {
+            (Some(scope), Some(after)) => {
+                DEFERRED_COMMITS
+                    .scope(scope, AFTER_COMMIT.scope(after, work))
+                    .await
+            }
+            (Some(scope), None) => DEFERRED_COMMITS.scope(scope, work).await,
+            (None, _) => work.await,
+        }
+    }
+}
+
 /// Whether the current task is inside [`with_deferred_commits`] or
 /// [`with_same_record_commits`].
 #[must_use]
@@ -874,12 +1059,13 @@ pub trait MetadataCatalog: Send + Sync {
     /// stay pending. No default, as for [`Self::commit_pending`].
     async fn commit_pending_for(&self, table_id: &str) -> CatalogResult<()>;
 
-    /// Whether this catalog commits a dataset's source position in the same
-    /// record as the data it covers. When it does, a CDC write stages its
-    /// position with its changes, and a checkpoint records the position before
-    /// [`Self::commit_pending_for`], so the source is acknowledged only once both
-    /// are durable together. Otherwise the source's own checkpoint store saves
-    /// the position after the data commits. No default, as for
+    /// Whether this catalog durably orders a dataset's source position with
+    /// the data it covers. A CDC write stages its position after its changes,
+    /// and a checkpoint records the position before [`Self::commit_pending_for`].
+    /// A shared log commits both in one record; separate partition logs commit
+    /// the covered data before accepting the parent position. The source is
+    /// acknowledged only once both are durable. Otherwise the source's own
+    /// checkpoint store saves the position after the data commits. No default, as for
     /// [`Self::commit_pending`].
     fn commits_source_positions(&self) -> bool;
 
@@ -926,6 +1112,16 @@ pub trait MetadataCatalog: Send + Sync {
         table_id: &str,
         served_revision: u64,
     ) -> CatalogResult<FollowedCommits>;
+
+    /// The snapshot the partitions of partitioned table `table_id` are read
+    /// at, when each partition is read on its own and a write may change
+    /// several at once: a scan that reads the same number before and after it
+    /// plans the partitions read them all at one snapshot, and plans them
+    /// again otherwise. `None` when the partitions are read together.
+    ///
+    /// No default: a wrapper must forward it, or a scan of a partitioned
+    /// table can show a write in some of its partitions and not the others.
+    async fn partition_snapshot(&self, table_id: &str) -> CatalogResult<Option<u64>>;
 
     /// Whether this instance may write `table_id`'s data to its location: open
     /// while it writes the table, closed while another instance does. Every

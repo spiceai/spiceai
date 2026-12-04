@@ -603,6 +603,18 @@
       "group": "clickhouse"
     }
   ],
+  "cluster-object-native-executor-kill": [
+    {
+      "run": "cluster-object-native-executor-kill[refresh=append]",
+      "who": "object-native",
+      "key": "query: SELECT count(*) - count(DISTINCT id) AS dup, CASE WHEN count(*) > 2000 THEN 1 ELSE 0 END AS some FROM t",
+      "kind": "error",
+      "signature": "still failing after <n> attempts over <duration>: Spice rejected the query: Query execution failed. Cannot query t: no ready executor serves <n> of its <n> partitions; retry the query: Cannot query t: no ready executor serves <n> of its <n> partitions; retry the query",
+      "pattern": "no ready executor serves (\\d+|<n>) of its (\\d+|<n>) partitions",
+      "group": "cayenne",
+      "may-pass": true
+    }
+  ],
   "debezium-offset-recovery": [
     {
       "run": "debezium-offset-recovery",

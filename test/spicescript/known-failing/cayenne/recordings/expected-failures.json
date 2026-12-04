@@ -17,21 +17,13 @@
       "group": "cayenne"
     }
   ],
-  "cayenne-partition-key-move": [
+  "cayenne-keyless-transaction-restart": [
     {
-      "run": "cayenne-partition-key-move",
-      "who": "cdc",
-      "key": "query: SELECT id, region, v FROM ev ORDER BY id, region",
+      "run": "cayenne-keyless-transaction-restart",
+      "who": "sqlite",
+      "key": "query: SELECT id, body FROM notes ORDER BY id #2",
       "kind": "wrong-answer",
-      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: RowCountMismatch { expected: 3, actual: 4 }",
-      "group": "cayenne"
-    },
-    {
-      "run": "cayenne-partition-key-move",
-      "who": "write",
-      "key": "query: SELECT id, region, v FROM ev ORDER BY id, region",
-      "kind": "wrong-answer",
-      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: RowCountMismatch { expected: 3, actual: 4 }",
+      "signature": "still failing after <n> attempts over <duration>: answer differs from the expected one: RowCountMismatch { expected: 2, actual: 1 }",
       "group": "cayenne"
     }
   ],

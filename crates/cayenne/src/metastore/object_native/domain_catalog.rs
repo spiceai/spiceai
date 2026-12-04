@@ -40,6 +40,111 @@ use async_trait::async_trait;
 use cayenne_metastore_actions::{Action, Kind, ObjRef, proto};
 use std::collections::HashMap;
 
+/// One table's overwrite, as [`MetadataCatalog::commit_overwrite`] takes it.
+pub struct OverwriteCommit<'a> {
+    /// The table whose snapshot the overwrite replaces.
+    pub table_id: &'a str,
+    /// The snapshot that becomes the table's current one.
+    pub new_snapshot_id: &'a str,
+    /// The overwrite's rows, when they are kept in the metastore.
+    pub inlined: Option<&'a InlinedData>,
+    /// Deletion vectors over the new snapshot's files.
+    pub delete_files: &'a [DeleteFile],
+    /// The new snapshot's files, when the commit records them.
+    pub files: Option<&'a [SnapshotFile]>,
+}
+
+/// The actions that replace `overwrite.table_id`'s rows with the new snapshot.
+pub(super) fn overwrite_actions(overwrite: &OverwriteCommit<'_>) -> CatalogResult<Vec<Action>> {
+    let OverwriteCommit {
+        table_id,
+        new_snapshot_id,
+        inlined,
+        delete_files,
+        files,
+    } = *overwrite;
+    validate_uuid("table_id", table_id)?;
+    validate_uuid("new_snapshot_id", new_snapshot_id)?;
+    let manifest = files
+        .map(|files| snapshot_manifest_action(table_id, new_snapshot_id, files, false))
+        .transpose()?;
+    let mut batch = actions::overwrite_clear(table_id, new_snapshot_id);
+    // After the flip, so the record checks the new snapshot's files against
+    // the files it retires.
+    batch.extend(manifest);
+    if let Some(data) = inlined {
+        batch.push(actions::add_inlined(
+            table_id,
+            data,
+            &data.inlined_id,
+            data.sequence_number,
+        ));
+    }
+    batch.push(actions::add_delete_files(table_id, delete_files));
+    Ok(batch)
+}
+
+impl Domain {
+    /// Commit every overwrite in `overwrites`, tables of this log, in one
+    /// record, as one change: built in full before the state is taken, and
+    /// committed under one hold of it, so no change another task makes on this
+    /// log can commit some of the overwrites without the others.
+    pub(super) async fn commit_overwrites(
+        &self,
+        overwrites: &[OverwriteCommit<'_>],
+    ) -> CatalogResult<()> {
+        let mut batch = Vec::new();
+        for overwrite in overwrites {
+            batch.extend(overwrite_actions(overwrite)?);
+        }
+        if batch.is_empty() {
+            return Ok(());
+        }
+        self.inner.take().await.commit(batch).await
+    }
+
+    /// [`Self::commit_overwrites`], with the removal of every bookkeeping value
+    /// kept for `dataset` (`<store>/<dataset>`: its load checkpoint, append
+    /// cursor and source positions) in the same record, committed now even
+    /// inside a deferred scope. A reader of the log sees the old rows with the
+    /// state that describes them, or the new rows with none of it, and never
+    /// one without the other.
+    pub(super) async fn commit_overwrites_clearing_positions(
+        &self,
+        dataset: &str,
+        overwrites: &[OverwriteCommit<'_>],
+    ) -> CatalogResult<()> {
+        let mut batch = Vec::new();
+        for overwrite in overwrites {
+            batch.extend(overwrite_actions(overwrite)?);
+        }
+        let mut inner = self.inner.take().await;
+        // Read under the same hold as the commit, so no value recorded between
+        // the read and the commit survives it.
+        batch.extend(
+            inner
+                .reader
+                .state
+                .positions
+                .keys()
+                .filter(|(source, _)| {
+                    source
+                        .split_once('/')
+                        .is_some_and(|(_, named)| named == dataset)
+                })
+                .map(|(source, partition)| super::position(source, partition, None)),
+        );
+        if batch.is_empty() {
+            return Ok(());
+        }
+        inner.commit(batch).await?;
+        match overwrites.first() {
+            Some(overwrite) => inner.flush_table(overwrite.table_id).await,
+            None => inner.flush().await,
+        }
+    }
+}
+
 #[async_trait]
 impl MetadataCatalog for Domain {
     fn as_any(&self) -> &dyn std::any::Any {
@@ -108,6 +213,10 @@ impl MetadataCatalog for Domain {
     }
     fn data_write_gate(&self, _table_id: &str) -> crate::catalog::DataWriteGate {
         self.data_writes.clone()
+    }
+    async fn partition_snapshot(&self, _table_id: &str) -> CatalogResult<Option<u64>> {
+        // One log holds every partition of its tables, read together.
+        Ok(None)
     }
     async fn follow_commits(
         &self,
@@ -643,76 +752,31 @@ impl MetadataCatalog for Domain {
         files: Option<&[SnapshotFile]>,
         table_statistics: Option<&TableStatistics>,
     ) -> CatalogResult<()> {
-        validate_uuid("table_id", table_id)?;
-        validate_uuid("new_snapshot_id", new_snapshot_id)?;
+        // Validates both ids first, as every overwrite does.
+        let mut batch = overwrite_actions(&OverwriteCommit {
+            table_id,
+            new_snapshot_id,
+            inlined,
+            delete_files,
+            files,
+        })?;
         if table_statistics.is_some_and(|stats| stats.table_id != table_id) {
             return Err(invalid(format!(
                 "Overwrite statistics must belong to table '{table_id}'"
             )));
         }
-        let manifest = files
-            .map(|files| snapshot_manifest_action(table_id, new_snapshot_id, files, false))
-            .transpose()?;
         // Stored before taking the log's state, so the commit does not wait
         // for the uploads.
         let statistics = match table_statistics {
             Some(stats) => Some(self.store_table_stats_blobs(stats).await?),
             None => None,
         };
-        let mut inner = self.inner.take().await;
-        let mut batch = actions::overwrite_clear(table_id, new_snapshot_id);
-        // After the flip, so the record checks the new snapshot's files against
-        // the files it retires.
-        batch.extend(manifest);
-        if let Some(data) = inlined {
-            batch.push(actions::add_inlined(
-                table_id,
-                data,
-                &data.inlined_id,
-                data.sequence_number,
-            ));
-        }
-        batch.push(actions::add_delete_files(table_id, delete_files));
         // After the clear, which removes the replaced rows' record.
         batch.extend(statistics);
-        inner.commit(batch).await
+        self.inner.take().await.commit(batch).await
     }
     async fn add_partition(&self, partition: PartitionMetadata) -> CatalogResult<String> {
-        if partition.partition_columns.is_empty()
-            || partition.partition_values.is_empty()
-            || partition.partition_columns.len() != partition.partition_values.len()
-        {
-            return Err(CatalogError::InvalidPartitionMetadata {
-                message: "partition columns and values must be nonempty and have equal lengths"
-                    .to_string(),
-            });
-        }
-        let generated_id = uuid::Uuid::now_v7().to_string();
-        let mut inner = self.inner.take().await;
-        if let Some((id, _)) = inner
-            .table(&partition.table_id)?
-            .partitions
-            .iter()
-            .find(|(_, p)| {
-                p.columns == partition.partition_columns && p.values == partition.partition_values
-            })
-        {
-            return Ok(id.clone());
-        }
-        let id = generated_id;
-        inner
-            .commit(vec![Action::new(Kind::AddPartition(proto::AddPartition {
-                table_id: partition.table_id,
-                partition_id: id.clone(),
-                columns: partition.partition_columns,
-                values: partition.partition_values,
-                path: partition.path,
-                path_is_relative: partition.path_is_relative,
-                record_count: partition.record_count,
-                size: partition.file_size_bytes,
-            }))])
-            .await?;
-        Ok(id)
+        self.add_partition_with_folder(partition, None, None).await
     }
     async fn upsert_table_statistics(&self, stats: &TableStatistics) -> CatalogResult<()> {
         let action = self.store_table_stats_blobs(stats).await?;
@@ -1695,5 +1759,118 @@ impl Domain {
             }
         })?;
         Ok(table_stats_action(stats, blob, ndv))
+    }
+}
+
+impl Domain {
+    /// Register `partition`, with its own log at `log_folder` in the
+    /// partition-log shape, under the writer lease generation
+    /// `writer_generation` of the partition's own unit. The instance that
+    /// writes the dataset's log commits it as any other change; an executor
+    /// that writes only the partition, under a writer lease, appends it to
+    /// the dataset's log itself ([`super::Inner::register_partition`]).
+    pub(super) async fn add_partition_with_folder(
+        &self,
+        partition: PartitionMetadata,
+        log_folder: Option<String>,
+        writer_generation: Option<u64>,
+    ) -> CatalogResult<String> {
+        if partition.partition_columns.is_empty()
+            || partition.partition_values.is_empty()
+            || partition.partition_columns.len() != partition.partition_values.len()
+        {
+            return Err(CatalogError::InvalidPartitionMetadata {
+                message: "partition columns and values must be nonempty and have equal lengths"
+                    .to_string(),
+            });
+        }
+        let generated_id = log_folder
+            .as_deref()
+            .and_then(|folder| folder.rsplit('/').next())
+            .map_or_else(|| uuid::Uuid::now_v7().to_string(), ToString::to_string);
+        let mut inner = self.inner.take().await;
+        let label =
+            super::partition_label(&partition.partition_columns, &partition.partition_values);
+        // Under a writer lease (this log has a unit), an instance that does
+        // not write the dataset's log registers the partitions it writes.
+        let by_partition_writer =
+            log_folder.is_some() && self.unit.is_some() && inner.writer().is_err();
+        if by_partition_writer {
+            // Newer registrations by other executors, before deciding whether
+            // this one is already registered.
+            let served = inner.revision;
+            inner.follow(served).await?;
+        }
+        let existing = inner
+            .table(&partition.table_id)?
+            .partitions
+            .iter()
+            .find(|(_, p)| {
+                p.columns == partition.partition_columns && p.values == partition.partition_values
+            })
+            .map(|(id, _)| id.clone());
+        let id = existing.unwrap_or(generated_id);
+        // Recorded relative to the location, as a table's data path is, so a copy
+        // of the location opened at another URL finds its partitions' data.
+        let (path, path_is_relative) = if partition.path_is_relative {
+            (partition.path, true)
+        } else {
+            super::super::state_reader::stored_path(inner.reader.anchor.as_deref(), &partition.path)
+        };
+        let registration = proto::AddPartition {
+            log_folder,
+            table_id: partition.table_id,
+            partition_id: id.clone(),
+            columns: partition.partition_columns,
+            values: partition.partition_values,
+            path,
+            path_is_relative,
+            record_count: partition.record_count,
+            size: partition.file_size_bytes,
+            writer_generation,
+        };
+        if by_partition_writer {
+            if writer_generation.is_none() {
+                let registered = inner
+                    .table(&registration.table_id)?
+                    .partitions
+                    .contains_key(&id);
+                if registered {
+                    return Ok(id);
+                }
+                return Err(CatalogError::InvalidOperationNoSource {
+                    message: super::partition_not_held_message(&inner.dataset, &label),
+                });
+            }
+            inner.register_partition(registration, &label).await?;
+            return Ok(id);
+        }
+        if inner
+            .table(&registration.table_id)?
+            .partitions
+            .contains_key(&id)
+        {
+            // Registered already: done, unless this instance claims the
+            // partition at a generation the registration has passed.
+            if writer_generation.is_none() {
+                return Ok(id);
+            }
+            inner
+                .reader
+                .state
+                .check_registration(&registration)
+                .map_err(|error| CatalogError::InvalidOperationNoSource {
+                    message: super::partition_registration_refused_message(
+                        &inner.dataset,
+                        &label,
+                        &error.to_string(),
+                    ),
+                })?;
+            return Ok(id);
+        }
+        inner
+            .commit(vec![Action::new(Kind::AddPartition(registration))])
+            .await?;
+        Ok(id)
     }
 }

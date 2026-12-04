@@ -98,6 +98,9 @@ pub struct ObjectStore {
     container: Container,
     /// The proxy `spiced` reaches the store through, with `latency:`.
     proxy: Option<Container>,
+    /// Whether that proxy is a toxiproxy (`latency:` a duration), whose API
+    /// `proxy-disable` and `proxy-enable` use.
+    toxiproxy: bool,
     /// Where part files are written before they are uploaded.
     staging: PathBuf,
     /// The secret key of [`USER`], this store's own (see [`store_secret`]).
@@ -119,6 +122,7 @@ impl ObjectStore {
             return Ok(Self {
                 container,
                 proxy: None,
+                toxiproxy: false,
                 staging,
                 secret,
             });
@@ -171,6 +175,7 @@ impl ObjectStore {
         Ok(Self {
             container,
             proxy: Some(proxy),
+            toxiproxy: matches!(latency, Latency::Fixed(_)),
             staging,
             secret,
         })
@@ -795,9 +800,9 @@ impl Source for ObjectStore {
                     .with_context(|| format!("Failed to delete '{prefix}'"))?;
                 }
                 ObjectCommand::Proxy { enabled } => {
-                    if self.proxy.is_none() {
+                    if !self.toxiproxy {
                         bail!(
-                            "`proxy-disable` and `proxy-enable` need a store with `latency:`, which puts a proxy in front of it"
+                            "`proxy-disable` and `proxy-enable` need a store with a fixed `latency:` duration, which puts a toxiproxy in front of it; `latency: s3-standard` puts an Envoy there, which they do not control"
                         );
                     }
                     let api = self.container.host_port(TOXIPROXY_API).context(

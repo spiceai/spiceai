@@ -4,8 +4,9 @@ description: >
   refresh_cron refreshes a Cayenne acceleration on its schedule: a full
   refresh, an append and an accelerated view each follow the source with no
   manual refresh. With the spicepod watched, edits take effect without a
-  restart: a slower cron made faster, a dataset added and one removed, and a
-  view's SQL changed. A dataset and a view added by an edit with the removed
+  restart: a slower cron made faster, a changes dataset reloaded in place
+  that keeps the primary key inferred from its source, a dataset added and
+  one removed, and a view's SQL changed. A dataset and a view added by an edit with the removed
   `postgres` or `sqlite` acceleration engine each fail to load with the removal
   error, while the dataset added beside them loads.
 
@@ -40,6 +41,12 @@ spicepod:
     - from: postgres:public.t
       name: removed_later
       params: ${sources.src.params}
+    # Keyed by the primary key the source table declares, which a reload
+    # must keep.
+    - from: postgres:public.t
+      name: cdc_memory
+      params: ${sources.src.params}
+      acceleration: { enabled: true, engine: cayenne, mode: memory, refresh_mode: changes }
   views:
     - name: v
       sql: SELECT id, v FROM full_cron WHERE id <= 10
@@ -89,6 +96,21 @@ steps:
   - query: SELECT id, v FROM slow_cron
     oracle-sql: SELECT id, v FROM t
     eventually: 60s
+  # A changes dataset reloaded in place keeps applying changes, keyed by the
+  # primary key inferred from its source.
+  - query: SELECT id, v FROM cdc_memory
+    oracle-sql: SELECT id, v FROM t
+    eventually: 30s
+  - edit-spicepod:
+      datasets:
+        cdc_memory: { acceleration: { refresh_check_interval: 1h } }
+  - assert-log: { contains: 'Accelerated Dataset cdc_memory updating' }
+    eventually: 30s
+  - source-exec: { src: "UPDATE t SET v = 'after reload' WHERE id <= 3; DELETE FROM t WHERE id = 50" }
+  - query: SELECT id, v FROM cdc_memory
+    oracle-sql: SELECT id, v FROM t
+    eventually: 30s
+  - assert-log: { lacks: 'Changes stream error for cdc_memory' }
   - edit-spicepod:
       spicepod:
         datasets:

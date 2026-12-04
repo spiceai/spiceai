@@ -28,8 +28,6 @@ use arrow::record_batch::RecordBatch;
 
 use cayenne::metadata::CreateTableOptions;
 
-use cayenne::CayenneTableProvider;
-
 use datafusion::datasource::TableProvider;
 
 use datafusion::execution::config::SessionConfig;
@@ -39,8 +37,8 @@ use datafusion::prelude::*;
 use std::sync::Arc;
 
 // Generate test variants for each backend
-test_with_backends!(test_cayenne_partition_pruning_impl);
-test_with_backends!(test_cayenne_scan_uses_target_partitions_impl);
+test_on_data_store!(test_cayenne_partition_pruning_impl);
+test_on_data_store!(test_cayenne_scan_uses_target_partitions_impl);
 
 /// Sanitize file paths in explain plans for deterministic snapshots.
 /// Replaces temp directory paths with a placeholder.
@@ -82,7 +80,6 @@ async fn test_cayenne_partition_pruning_impl(
     fixture: common::TestFixture,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let catalog = &fixture.catalog;
-    let data_path = &fixture.data_path;
     let backend_name = fixture.backend_type.name();
 
     println!("✓ Catalog initialized with {backend_name} backend");
@@ -100,18 +97,16 @@ async fn test_cayenne_partition_pruning_impl(
         schema: Arc::clone(&schema),
         primary_key: vec![],
         on_conflict: None,
-        base_path: data_path.to_string_lossy().to_string(),
+        base_path: fixture.data_store.base_path("partitioned_table"),
         partition_column: Some("region".to_string()),
         vortex_config: cayenne::metadata::VortexConfig::default(),
     };
 
     let ctx = SessionContext::new();
-    let table = CayenneTableProvider::create_table(
-        Arc::<common::FixtureCatalog>::clone(catalog),
-        table_options,
-        ctx.runtime_env(),
-    )
-    .await?;
+    let table = fixture
+        .data_store
+        .create(Arc::clone(catalog), ctx.runtime_env(), table_options)
+        .await?;
     println!("✓ Partitioned table created with partition_by: region");
 
     // Register with DataFusion context
@@ -366,6 +361,7 @@ async fn test_cayenne_partition_pruning_impl(
     assert_eq!(count_array.value(0), 6, "Full scan should return 6 rows");
     println!("✓ Full table scan returned correct count");
 
+    common::assert_no_partition_logs(catalog.as_ref()).await?;
     Ok(())
 }
 
@@ -373,7 +369,6 @@ async fn test_cayenne_scan_uses_target_partitions_impl(
     fixture: common::TestFixture,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let catalog = &fixture.catalog;
-    let data_path = &fixture.data_path;
 
     let schema = Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int64, false),
@@ -386,19 +381,17 @@ async fn test_cayenne_scan_uses_target_partitions_impl(
         schema: Arc::clone(&schema),
         primary_key: vec![],
         on_conflict: None,
-        base_path: data_path.to_string_lossy().to_string(),
+        base_path: fixture.data_store.base_path("target_partitioned_table"),
         partition_column: Some("bucket".to_string()),
         vortex_config: cayenne::metadata::VortexConfig::default(),
     };
 
     let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(4));
     let table = Arc::new(
-        CayenneTableProvider::create_table(
-            Arc::<common::FixtureCatalog>::clone(catalog),
-            table_options,
-            ctx.runtime_env(),
-        )
-        .await?,
+        fixture
+            .data_store
+            .create(Arc::clone(catalog), ctx.runtime_env(), table_options)
+            .await?,
     );
     let registered_table = Arc::clone(&table) as Arc<dyn TableProvider>;
     ctx.register_table("target_partitioned_table", registered_table)?;
@@ -433,11 +426,12 @@ async fn test_cayenne_scan_uses_target_partitions_impl(
     let total_rows: usize = results.iter().map(RecordBatch::num_rows).sum();
     assert_eq!(total_rows, 8, "Expected all rows from full scan");
 
+    common::assert_no_partition_logs(catalog.as_ref()).await?;
     Ok(())
 }
 
 // Generate test variants for bucket partitioning
-test_with_backends!(test_cayenne_bucket_partitioning_impl);
+test_on_data_store!(test_cayenne_bucket_partitioning_impl);
 
 /// Test that validates bucket partitioning with `partition_by: bucket(3, id)` in Cayenne.
 /// This test verifies that:
@@ -448,7 +442,6 @@ async fn test_cayenne_bucket_partitioning_impl(
     fixture: common::TestFixture,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let catalog = &fixture.catalog;
-    let data_path = &fixture.data_path;
     let backend_name = fixture.backend_type.name();
 
     println!("✓ Catalog initialized with {backend_name} backend");
@@ -469,18 +462,16 @@ async fn test_cayenne_bucket_partitioning_impl(
         schema: Arc::clone(&schema),
         primary_key: vec![],
         on_conflict: None,
-        base_path: data_path.to_string_lossy().to_string(),
+        base_path: fixture.data_store.base_path("bucket_table"),
         partition_column: Some("id".to_string()), // In practice, runtime would use bucket(3, id)
         vortex_config: cayenne::metadata::VortexConfig::default(),
     };
 
     let ctx = SessionContext::new();
-    let table = CayenneTableProvider::create_table(
-        Arc::<common::FixtureCatalog>::clone(catalog),
-        table_options,
-        ctx.runtime_env(),
-    )
-    .await?;
+    let table = fixture
+        .data_store
+        .create(Arc::clone(catalog), ctx.runtime_env(), table_options)
+        .await?;
     println!("✓ Table created with partition column: id");
 
     // Register with DataFusion context
@@ -678,5 +669,6 @@ async fn test_cayenne_bucket_partitioning_impl(
     assert_eq!(ids, vec![4, 5, 6], "Should return rows with id=4,5,6");
     println!("✓ Query correctly applied combined filters");
 
+    common::assert_no_partition_logs(catalog.as_ref()).await?;
     Ok(())
 }

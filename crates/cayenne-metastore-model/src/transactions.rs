@@ -558,6 +558,29 @@ impl Model for Protocol {
             }
             Fence(i) => {
                 next.ds[i].lease += 1;
+                // The new writer's open settles the transaction its log holds
+                // prepared: an abort created if absent, then its `Resolve` from
+                // the outcome read back while the records exist (the code's
+                // `resolve_decided_transactions` at every writer open).
+                if reference(&next.ds[i].log).pending {
+                    if next.recorded == 0 {
+                        next.deciders |= 2;
+                        next.recorded = 2;
+                        if next.decision == 0 {
+                            next.decision = 2;
+                        }
+                        if !next.records {
+                            next.removed |= 4;
+                        }
+                    }
+                    if next.records {
+                        let r = record(3, next.recorded, Self::head(&next.ds[i]).identity());
+                        if !next.ds[i].storage.append(r, "") {
+                            return None;
+                        }
+                        next.ds[i].log.push(r);
+                    }
+                }
             }
             Deadline => next.deadline = true,
             Decide(o) => {

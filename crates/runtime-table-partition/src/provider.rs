@@ -47,15 +47,15 @@ use datafusion::{
     },
     prelude::Expr,
 };
-use pruning::prune_partition;
+pub use pruning::prune_partition;
 use snafu::prelude::*;
 use tokio::sync::RwLock;
 use util::format_datafusion_error;
 
 use crate::{
     Partition,
-    creator::PartitionCreator,
     creator::filename::encode_composite_key,
+    creator::{PartitionCreator, PlannedAttempt},
     expression::{PartitionedBy, validate_scalar_compatibility},
     insert::{DefaultInsertStrategy, InsertStrategy, PartitionContext},
 };
@@ -103,9 +103,141 @@ pub struct PartitionTableProvider {
     /// order its input does, so two such writes running at once could each hold
     /// a partition the other is waiting for.
     write_coordinator: Arc<tokio::sync::Mutex<()>>,
+    /// Protects a scan's child-view capture from cross-partition publication.
+    publication_fence: Arc<RwLock<()>>,
 }
 
 impl PartitionTableProvider {
+    /// The scans of every partition `partition_filters` keeps, planned between
+    /// two equal reads of the creator's snapshot ([`PartitionCreator::read_snapshot`]):
+    /// planned again, up to [`Self::SNAPSHOT_ATTEMPTS`] times, while it moves.
+    async fn plan_partitions_at_one_snapshot(
+        &self,
+        state: &dyn Session,
+        projection: Option<&Vec<usize>>,
+        partition_filters: &[Expr],
+        data_filters: &[Expr],
+        limit: Option<usize>,
+    ) -> Result<Vec<Arc<dyn ExecutionPlan>>, DataFusionError> {
+        let snapshot_error =
+            |error: super::creator::Error| DataFusionError::External(Box::new(error));
+        // Counts attempts the snapshot moved during; an attempt that ended to
+        // wait for a write does not count, as each such wait ends only once
+        // that write releases what the attempt waited for.
+        let mut moved = 0;
+        let mut waits = 0;
+        while moved < Self::SNAPSHOT_ATTEMPTS && waits < Self::WRITE_WAITS {
+            let partitions_changed = std::sync::atomic::AtomicBool::new(false);
+            let planned = {
+                // Staging may itself read this table. Only publication
+                // excludes the capture of a scan's child views, so input scans
+                // do not wait on their own writer. The catalog token also
+                // detects remote commits.
+                let _publication = self.publication_fence.read().await;
+                let attempt = async {
+                    let before = self.creator.read_snapshot().await.map_err(snapshot_error)?;
+                    let served: Vec<Vec<datafusion::scalar::ScalarValue>> = self
+                        .partitions
+                        .read()
+                        .await
+                        .values()
+                        .map(|partition| partition.partition_values.clone())
+                        .collect();
+                    if self
+                        .creator
+                        .partitions_changed(&served)
+                        .await
+                        .map_err(snapshot_error)?
+                    {
+                        partitions_changed.store(true, std::sync::atomic::Ordering::Release);
+                        return Ok(PlannedAttempt::Moved);
+                    }
+                    let plans = self
+                        .plan_partitions(state, projection, partition_filters, data_filters, limit)
+                        .await?;
+                    let settled = before.is_none()
+                        || self.creator.read_snapshot().await.map_err(snapshot_error)? == before;
+                    Ok(if settled {
+                        PlannedAttempt::Planned(plans)
+                    } else {
+                        PlannedAttempt::Moved
+                    })
+                };
+                self.creator.plan_attempt(Box::pin(attempt)).await?
+            };
+            match planned {
+                PlannedAttempt::Planned(plans) => return Ok(plans),
+                PlannedAttempt::Moved => moved += 1,
+                PlannedAttempt::Wait(wait) => {
+                    waits += 1;
+                    wait.await;
+                }
+            }
+            // Listed again outside the publication fence: a write that holds
+            // the write coordinator may be waiting for that fence.
+            if partitions_changed.load(std::sync::atomic::Ordering::Acquire) {
+                self.reload_partitions()
+                    .await
+                    .map_err(|error| DataFusionError::External(Box::new(error)))?;
+            }
+        }
+        Err(snapshot_error(
+            self.creator.snapshot_unsettled(moved.max(1) + waits),
+        ))
+    }
+
+    /// How many times a scan plans its partitions while their snapshot moves.
+    const SNAPSHOT_ATTEMPTS: usize = 16;
+
+    /// How many times a scan ends an attempt to wait for a write to a
+    /// partition before it fails.
+    const WRITE_WAITS: usize = 64;
+
+    /// The scans of every partition `partition_filters` keeps.
+    async fn plan_partitions(
+        &self,
+        state: &dyn Session,
+        projection: Option<&Vec<usize>>,
+        partition_filters: &[Expr],
+        data_filters: &[Expr],
+        limit: Option<usize>,
+    ) -> Result<Vec<Arc<dyn ExecutionPlan>>, DataFusionError> {
+        let partitions = self.partitions.read().await;
+        let mut plans = Vec::with_capacity(partitions.len());
+        for partition in partitions.values() {
+            // Check if this partition should be pruned based on ANY partition expression
+            let mut should_prune = false;
+            for (idx, partition_expr) in self.partition_by.iter().enumerate() {
+                // Get the partition value for this expression
+                let partition_value = partition.partition_values.get(idx).ok_or_else(|| {
+                    DataFusionError::Internal(format!("Partition missing value at index {idx}"))
+                })?;
+
+                if prune_partition(
+                    partition_filters,
+                    &partition_expr.expression,
+                    partition_value,
+                    &self.schema,
+                )? {
+                    should_prune = true;
+                    break;
+                }
+            }
+
+            if should_prune {
+                continue;
+            }
+
+            let plan = partition
+                .table_provider
+                .scan(state, projection, data_filters, limit)
+                .await?;
+            plans.push(plan);
+        }
+
+        Ok(plans)
+    }
+
     /// Checks if a filter expression contains or references any of the partition expressions.
     /// This is used to identify filters that can be used for partition pruning.
     fn filter_contains_any_partition_expr(
@@ -225,6 +357,7 @@ impl PartitionTableProvider {
             schema,
             insert_strategy: Arc::new(DefaultInsertStrategy),
             write_coordinator: Arc::new(tokio::sync::Mutex::new(())),
+            publication_fence: Arc::new(RwLock::new(())),
         })
     }
 
@@ -254,6 +387,23 @@ impl PartitionTableProvider {
             .values()
             .map(|p| Arc::clone(&p.table_provider))
             .collect()
+    }
+
+    /// Replace the served partitions after the engine has changed its held assignments.
+    ///
+    /// # Errors
+    /// Returns an error if an assigned partition cannot be opened.
+    pub async fn reload_partitions(&self) -> Result<(), Error> {
+        let _write = self.write_coordinator.lock().await;
+        let replacement = Self::new(
+            Arc::clone(&self.creator),
+            self.partition_by.clone(),
+            Arc::clone(&self.schema),
+        )
+        .await?;
+        let partitions = replacement.partitions.read().await.clone();
+        *self.partitions.write().await = partitions;
+        Ok(())
     }
 
     /// Collects all partition column references from all partition expressions.
@@ -431,39 +581,15 @@ impl TableProvider for PartitionTableProvider {
             .map(|(filter, _)| filter.clone())
             .collect();
 
-        let partitions = self.partitions.read().await;
-        let mut plans = Vec::with_capacity(partitions.len());
-        for partition in partitions.values() {
-            // Check if this partition should be pruned based on ANY partition expression
-            let mut should_prune = false;
-            for (idx, partition_expr) in self.partition_by.iter().enumerate() {
-                // Get the partition value for this expression
-                let partition_value = partition.partition_values.get(idx).ok_or_else(|| {
-                    DataFusionError::Internal(format!("Partition missing value at index {idx}"))
-                })?;
-
-                if prune_partition(
-                    &partition_filters,
-                    &partition_expr.expression,
-                    partition_value,
-                    &self.schema,
-                )? {
-                    should_prune = true;
-                    break;
-                }
-            }
-
-            if should_prune {
-                continue;
-            }
-
-            let plan = partition
-                .table_provider
-                .scan(state, projection, &data_filters, limit)
-                .await?;
-            plans.push(plan);
-        }
-
+        let plans = self
+            .plan_partitions_at_one_snapshot(
+                state,
+                projection,
+                &partition_filters,
+                &data_filters,
+                limit,
+            )
+            .await?;
         let plan = match plans {
             plans if plans.is_empty() => {
                 let projected_schema = project_schema(&self.schema, projection)?;
@@ -533,6 +659,7 @@ impl TableProvider for PartitionTableProvider {
         insert_op: InsertOp,
     ) -> Result<Arc<dyn ExecutionPlan>, DataFusionError> {
         let ctx = PartitionContext {
+            publication_fence: Arc::clone(&self.publication_fence),
             creator: Arc::clone(&self.creator),
             partition_by: self.partition_by.clone(),
             partitions: Arc::clone(&self.partitions),
@@ -550,6 +677,9 @@ impl TableProvider for PartitionTableProvider {
         assignments: Vec<(String, Expr)>,
         filters: Vec<Expr>,
     ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
+        self.creator
+            .validate_mutation(&filters, &assignments)
+            .await?;
         let session_state = state
             .as_any()
             .downcast_ref::<SessionState>()
@@ -559,6 +689,26 @@ impl TableProvider for PartitionTableProvider {
                 )
             })?
             .clone();
+
+        if let Some(plan) = self
+            .creator
+            .plan_update(
+                &session_state,
+                &assignments,
+                &filters,
+                PartitionContext {
+                    publication_fence: Arc::clone(&self.publication_fence),
+                    creator: Arc::clone(&self.creator),
+                    partition_by: self.partition_by.clone(),
+                    partitions: Arc::clone(&self.partitions),
+                    schema: Arc::clone(&self.schema),
+                },
+                &self.write_coordinator,
+            )
+            .await?
+        {
+            return Ok(plan);
+        }
 
         let partitions = self.partitions.read().await;
         let partition_list: Vec<_> = partitions.values().cloned().collect();
@@ -580,6 +730,7 @@ impl TableProvider for PartitionTableProvider {
         state: &dyn Session,
         filters: Vec<Expr>,
     ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
+        self.creator.validate_mutation(&filters, &[]).await?;
         let session_state = state
             .as_any()
             .downcast_ref::<SessionState>()
@@ -1035,6 +1186,28 @@ mod tests {
 
     #[async_trait]
     impl PartitionCreator for MockCreator {
+        async fn plan_update(
+            &self,
+            _state: &datafusion::execution::SessionState,
+            _assignments: &[(String, datafusion::prelude::Expr)],
+            _filters: &[datafusion::prelude::Expr],
+            _context: crate::insert::PartitionContext,
+            _coordinator: &std::sync::Arc<tokio::sync::Mutex<()>>,
+        ) -> Result<
+            Option<std::sync::Arc<dyn datafusion::physical_plan::ExecutionPlan>>,
+            datafusion::error::DataFusionError,
+        > {
+            Ok(None)
+        }
+
+        async fn validate_mutation(
+            &self,
+            _filters: &[datafusion::prelude::Expr],
+            _assignments: &[(String, datafusion::prelude::Expr)],
+        ) -> Result<(), datafusion::error::DataFusionError> {
+            Ok(())
+        }
+
         async fn create_partition(
             &self,
             _partition_values: Vec<ScalarValue>,

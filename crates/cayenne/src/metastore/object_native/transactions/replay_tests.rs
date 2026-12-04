@@ -222,7 +222,7 @@ impl Replay {
                 config(),
                 false,
                 None,
-                "",
+                &format!("p{i}"),
                 None,
             )
             .await
@@ -339,7 +339,12 @@ impl Replay {
             1 => {
                 let reservation = handle.inner.reserve().await;
                 let footprint = handle
-                    .prepare(TXN, &[publication(&table, "txn", sequence)])
+                    .prepare(
+                        TXN,
+                        &super::super::TransactionChanges::Publications(vec![publication(
+                            &table, "txn", sequence,
+                        )]),
+                    )
                     .await;
                 drop(reservation);
                 self.participants[i].footprint = Some(footprint?);
@@ -474,7 +479,7 @@ impl Replay {
                     config(),
                     false,
                     None,
-                    "",
+                    &format!("p{i}"),
                     None,
                 )
                 .await
@@ -748,11 +753,13 @@ async fn control_coordinator_wait() {
 
 #[tokio::test]
 async fn control_prepared_check() {
-    negative(
-        include_str!("../../../../tests/traces/transactions-no-prepared-check.jsonl"),
-        "a prepared participant keeps its transaction's records",
-        true,
-    )
+    // Not a control since a takeover settles what its log holds prepared: once
+    // every participant's lease moved, none holds the transaction prepared, so
+    // the prepared check guards nothing the model reaches and its run holds.
+    // Its witnesses replay as positives.
+    positive(include_str!(
+        "../../../../tests/traces/transactions-no-prepared-check.jsonl"
+    ))
     .await;
 }
 

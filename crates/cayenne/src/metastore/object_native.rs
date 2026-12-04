@@ -14,7 +14,7 @@ limitations under the License.
 */
 
 //! SQL-free catalog backed by conditional-write head logs: one for the name
-//! registry and one per dataset.
+//! registry, one per dataset, and optionally one per partition.
 
 use super::state_reader::DatasetStateReader;
 use crate::catalog::{CatalogError, CatalogResult};
@@ -27,11 +27,18 @@ use std::sync::Arc;
 mod catalog;
 mod domain;
 mod domain_catalog;
+#[doc(hidden)]
+pub mod grouping_bench;
+#[cfg(test)]
+mod grouping_tests;
 mod publish;
 mod registry;
 mod slot;
 mod transactions;
 mod unit;
+mod views;
+pub use cayenne_metastore_actions::proto::LogShape;
+pub use domain_catalog::OverwriteCommit;
 pub use registry::{ObjectNativeCatalog, TableDeletionHolds, dataset_log_at, new_dataset_folder};
 pub use unit::WriteUnits;
 
@@ -64,6 +71,8 @@ struct Domain {
     unit: Option<Arc<unit::UnitLease>>,
     /// The dataset this log holds; empty for the name registry.
     name: Arc<str>,
+    /// The partition a partition log holds, as [`partition_label`] names it.
+    partition: Option<Arc<str>>,
     /// The instance that writes the log, by the identity its unit's lease
     /// names, as this instance last read the lease: its own while it writes
     /// the log. `None` until the lease has been read, while it names no
@@ -177,6 +186,22 @@ struct Inner {
     /// Deletes the log's objects below its floor, off the commit path: at
     /// most one collection runs at a time, started after a checkpoint.
     collector: Arc<tokio::sync::Mutex<Collector>>,
+    /// On a replica, the transactions across logs whose decision committed and
+    /// whose prepared actions this log serves before its own `Resolve` is
+    /// followed; that `Resolve` then changes nothing.
+    served_ahead: std::collections::BTreeSet<String>,
+    /// What following this replica changed in the transactions across logs it
+    /// shows, since the catalog last took it ([`Inner::take_shown`]).
+    shown: Shown,
+}
+
+/// The transactions across logs a replica's follow started to show.
+#[derive(Default)]
+struct Shown {
+    /// A committing `Resolve` was followed for a transaction not served ahead.
+    resolved: bool,
+    /// The state was read again from the head, so any transaction may show now.
+    reread: bool,
 }
 
 /// Buffered changes for a set of tables. Actions on different tables commute,
@@ -196,6 +221,10 @@ pub struct NativeCatalogConfig {
     pub log: HeadLogConfig,
     /// Whether this catalog writes its logs or follows another instance's.
     pub access: Access,
+    /// Whether leases may balance between instances instead of following cluster assignments.
+    pub balance_writers: bool,
+    /// Open partition logs for data reads; schedulers inspect only dataset entries.
+    pub load_partition_logs: bool,
     /// Sealed batches listed in the head before the catalog checkpoints at the
     /// newest one.
     pub checkpoint_after_batches: usize,
@@ -239,6 +268,8 @@ impl Default for NativeCatalogConfig {
         Self {
             log: HeadLogConfig::default(),
             access: Access::Writer,
+            balance_writers: true,
+            load_partition_logs: true,
             // Small for the prototype, so short CDC runs checkpoint.
             checkpoint_after_batches: 1,
             attempt_horizon: object_store_occ::headlog::DEFAULT_ATTEMPT_HORIZON,
@@ -403,6 +434,113 @@ pub(crate) fn took_over_message(dataset: &str, location: &str) -> String {
     )
 }
 
+/// How a partition is named in what Spice reports: each partition column with
+/// its value, `region='us'`, or `(region='us', day='2024-01-01')` for several.
+pub(crate) fn partition_label(columns: &[String], values: &[String]) -> String {
+    let pairs: Vec<String> = columns
+        .iter()
+        .zip(values)
+        .map(|(column, value)| format!("{column}='{value}'"))
+        .collect();
+    match pairs.as_slice() {
+        [one] => one.clone(),
+        _ => format!("({})", pairs.join(", ")),
+    }
+}
+
+/// *Took over writing* (#16245), for one partition of a dataset written by
+/// several executors, one partition each.
+pub(crate) fn partition_took_over_message(
+    dataset: &str,
+    partition: &str,
+    location: &str,
+) -> String {
+    format!(
+        "{} partition {partition} is now written by this executor, resuming its source from the last commit at '{location}'.",
+        subject(dataset)
+    )
+}
+
+/// *Handed over writing* (#16245), for one partition: another executor, named
+/// when its lease does, was assigned the partition and took it over.
+pub(crate) fn partition_handed_over_message(
+    dataset: &str,
+    partition: &str,
+    holder: Option<&str>,
+) -> String {
+    let writer = holder.map_or_else(
+        || "another executor".to_string(),
+        |holder| format!("executor '{holder}'"),
+    );
+    format!(
+        "{} partition {partition} is now written by {writer}; this executor stops writing it.",
+        subject(dataset)
+    )
+}
+
+/// Logged when this executor hands a partition back because it is no longer
+/// assigned to it, or because it shuts down.
+pub(crate) fn partition_handed_back_message(dataset: &str, partition: &str) -> String {
+    format!(
+        "{} partition {partition} is no longer written by this executor, which saved its accepted changes first; the executor it is assigned to takes it over.",
+        subject(dataset)
+    )
+}
+
+/// The refusal to create a partition's log or table on an instance it is not
+/// assigned to.
+pub(crate) fn partition_not_held_message(dataset: &str, partition: &str) -> String {
+    format!(
+        "{} partition {partition} is not assigned to this executor, so this executor does not write it; the executor it is assigned to creates and writes it.",
+        subject(dataset)
+    )
+}
+
+/// The refusal of a partition's registration by the guard on its writer
+/// generation or its log folder: another executor took the partition over and
+/// registered it since, or it is registered with another log.
+pub(crate) fn partition_registration_refused_message(
+    dataset: &str,
+    partition: &str,
+    cause: &str,
+) -> String {
+    format!(
+        "{} partition {partition} was not registered, so this executor does not write it: another executor was assigned the partition and registered it since, or it is registered with another log. Cause: {cause}",
+        subject(dataset)
+    )
+}
+
+/// The error of a write that adds a partition whose registration kept losing
+/// its race to other changes of the dataset's log.
+pub(crate) fn partition_registration_exhausted_message(
+    dataset: &str,
+    partition: &str,
+    attempts: usize,
+    cause: &str,
+) -> String {
+    format!(
+        "{} partition {partition} could not be registered in the dataset's log after {attempts} attempts, so the write that adds it fails; retry the write. Cause: {cause}",
+        subject(dataset)
+    )
+}
+
+/// The error a dataset gets when the table name one of its partitions takes
+/// is already another dataset's in the same location.
+pub(crate) fn partition_name_taken_message(dataset: &str, child: &str) -> String {
+    format!(
+        "{} cannot load, because the table name '{child}' of one of its partitions is already used by another dataset in the same state location, so its partitions would not be found. Drop the dataset '{child}', then restart Spice.",
+        subject(dataset)
+    )
+}
+
+/// A dataset's partition history cannot be loaded, independently of other datasets.
+fn partition_read_failed_message(dataset: &str, cause: &str) -> String {
+    format!(
+        "{} failed to read its partition data, so this dataset cannot load; other datasets in this state location remain available. Check access to the dataset's storage and restore any missing or damaged files, then restart Spice. See: https://spiceai.org/docs/components/data-accelerators/cayenne. Cause: {cause}",
+        subject(dataset)
+    )
+}
+
 /// Logged when a dataset's copy was last served by an app of another name. A
 /// renamed app keeps its copies: only the definition decides which copy it serves.
 pub(crate) fn app_changed_message(
@@ -481,6 +619,61 @@ mod replica_schema_message_tests {
 }
 
 #[cfg(test)]
+mod partition_message_tests {
+    use super::{
+        partition_handed_back_message, partition_handed_over_message, partition_label,
+        partition_name_taken_message, partition_not_held_message,
+        partition_registration_exhausted_message, partition_registration_refused_message,
+        partition_took_over_message,
+    };
+
+    #[test]
+    fn each_partition_message_names_the_dataset_and_the_partition() {
+        let one = partition_label(&["region".into()], &["us".into()]);
+        assert_eq!(one, "region='us'");
+        assert_eq!(
+            partition_label(
+                &["region".into(), "day".into()],
+                &["us".into(), "2024-01-01".into()]
+            ),
+            "(region='us', day='2024-01-01')"
+        );
+        assert_eq!(
+            partition_took_over_message("orders", &one, "s3://bucket/state"),
+            "Dataset 'orders' (cayenne) partition region='us' is now written by this executor, resuming its source from the last commit at 's3://bucket/state'."
+        );
+        assert_eq!(
+            partition_handed_over_message("orders", &one, Some("executor-2")),
+            "Dataset 'orders' (cayenne) partition region='us' is now written by executor 'executor-2'; this executor stops writing it."
+        );
+        assert_eq!(
+            partition_handed_over_message("orders", &one, None),
+            "Dataset 'orders' (cayenne) partition region='us' is now written by another executor; this executor stops writing it."
+        );
+        assert_eq!(
+            partition_handed_back_message("orders", &one),
+            "Dataset 'orders' (cayenne) partition region='us' is no longer written by this executor, which saved its accepted changes first; the executor it is assigned to takes it over."
+        );
+        assert_eq!(
+            partition_not_held_message("orders", &one),
+            "Dataset 'orders' (cayenne) partition region='us' is not assigned to this executor, so this executor does not write it; the executor it is assigned to creates and writes it."
+        );
+        assert_eq!(
+            partition_registration_refused_message("orders", &one, "guard failed"),
+            "Dataset 'orders' (cayenne) partition region='us' was not registered, so this executor does not write it: another executor was assigned the partition and registered it since, or it is registered with another log. Cause: guard failed"
+        );
+        assert_eq!(
+            partition_registration_exhausted_message("orders", &one, 32, "connection reset"),
+            "Dataset 'orders' (cayenne) partition region='us' could not be registered in the dataset's log after 32 attempts, so the write that adds it fails; retry the write. Cause: connection reset"
+        );
+        assert_eq!(
+            partition_name_taken_message("orders", "orders_p6561737"),
+            "Dataset 'orders' (cayenne) cannot load, because the table name 'orders_p6561737' of one of its partitions is already used by another dataset in the same state location, so its partitions would not be found. Drop the dataset 'orders_p6561737', then restart Spice."
+        );
+    }
+}
+
+#[cfg(test)]
 mod commit_outcome_message_tests {
     use super::{
         fenced_message, handed_over_message, refused_change_message, took_over_message,
@@ -525,4 +718,38 @@ mod commit_outcome_message_tests {
             "The outcome of this change to dataset 'orders' (cayenne) is unknown: Spice could not confirm whether it was saved, so check whether its rows are visible before retrying it. The dataset accepts no change until it has read its state back, which it retries in the background. Cause: connection reset"
         );
     }
+}
+
+/// Explain why a dataset cannot be opened using the requested storage shape.
+fn log_shape_mismatch_message(dataset: &str, stored: proto::LogShape) -> String {
+    match stored {
+        proto::LogShape::Partition => format!(
+            "Dataset '{dataset}' (cayenne) was written by a Spice cluster, which keeps one log per partition, so a single Spice instance cannot open it. Run it in the cluster, or start it once with `acceleration.mode: file_create` to reload it from its source."
+        ),
+        proto::LogShape::Dataset => format!(
+            "Dataset '{dataset}' (cayenne) was written by a single Spice instance, which keeps every partition in one log, so a cluster's executors cannot each write their partitions. Run it outside the cluster, or start it once with `acceleration.mode: file_create` to reload it from its source."
+        ),
+    }
+}
+
+#[cfg(test)]
+mod shape_message_tests {
+    use super::*;
+    #[test]
+    fn object_native_shape_messages() {
+        assert_eq!(
+            log_shape_mismatch_message("orders", proto::LogShape::Partition),
+            "Dataset 'orders' (cayenne) was written by a Spice cluster, which keeps one log per partition, so a single Spice instance cannot open it. Run it in the cluster, or start it once with `acceleration.mode: file_create` to reload it from its source."
+        );
+        assert_eq!(
+            log_shape_mismatch_message("orders", proto::LogShape::Dataset),
+            "Dataset 'orders' (cayenne) was written by a single Spice instance, which keeps every partition in one log, so a cluster's executors cannot each write their partitions. Run it outside the cluster, or start it once with `acceleration.mode: file_create` to reload it from its source."
+        );
+    }
+}
+
+/// A participant's changes, built while its transaction reservation is held.
+pub(super) enum TransactionChanges<'a> {
+    Publications(Vec<crate::catalog::CatalogPublication<'a>>),
+    Overwrites(Vec<&'a OverwriteCommit<'a>>),
 }

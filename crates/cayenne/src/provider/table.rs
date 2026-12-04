@@ -4261,6 +4261,7 @@ pub(crate) enum RewriteScope {
 /// ```
 #[derive(Clone)]
 pub struct CayenneTableProviderBuilder {
+    log_shape: crate::metastore::object_native::LogShape,
     catalog: Arc<dyn MetadataCatalog>,
     runtime_env: Arc<RuntimeEnv>,
     retention_filters: Vec<Expr>,
@@ -4512,6 +4513,7 @@ impl CayenneTableProviderBuilder {
     #[must_use]
     pub fn new(catalog: Arc<dyn MetadataCatalog>, runtime_env: Arc<RuntimeEnv>) -> Self {
         Self {
+            log_shape: crate::metastore::object_native::LogShape::Dataset,
             catalog,
             runtime_env,
             retention_filters: Vec::new(),
@@ -4530,6 +4532,13 @@ impl CayenneTableProviderBuilder {
             snapshot_dir_pins: None,
             partitioned_table_conflict_detection: None,
         }
+    }
+
+    /// Select the dataset's durable log shape. Child tables use their registered log.
+    #[must_use]
+    pub fn with_log_shape(mut self, shape: crate::metastore::object_native::LogShape) -> Self {
+        self.log_shape = shape;
+        self
     }
 
     /// Open or create a partition of a partitioned table whose metastore row records
@@ -4742,7 +4751,17 @@ impl CayenneTableProviderBuilder {
         // every table again); an error reading it counts as a new table, which
         // only skips the orphan sweep at open.
         let existed = self.catalog.get_table(&table_name).await.is_ok();
-        let _table_id = self.catalog.create_table(options).await?;
+        let _table_id = if let Some(native) =
+            self.catalog
+                .as_any()
+                .downcast_ref::<crate::metastore::object_native::ObjectNativeCatalog>()
+        {
+            native
+                .create_table_with_log_shape(options, self.log_shape)
+                .await?
+        } else {
+            self.catalog.create_table(options).await?
+        };
         let options = CayenneTableProviderOpenOptions {
             retention_filters: self.retention_filters,
             time_retention_filter_builder: self.time_retention_filter_builder,
@@ -7247,7 +7266,14 @@ impl CayenneTableProvider {
         &self.context
     }
 
-    /// Returns the name of this table.
+    /// Whether this instance may write the table now, as each of its writes
+    /// checks before it commits.
+    #[must_use]
+    pub fn write_gate(&self) -> crate::catalog::DataWriteGate {
+        self.table_writes.clone()
+    }
+
+    /// The table's name.
     #[must_use]
     pub fn table_name(&self) -> &str {
         &self.table_metadata.table_name
@@ -12874,9 +12900,13 @@ impl CayenneTableProvider {
         // Load protected snapshots from catalog.
         // Protected snapshots are those with sequence > max_delete_sequence.
         // They contain data written after deletions and should skip deletion filtering.
-        let protected_snapshots =
-            Self::load_protected_snapshots(Arc::clone(&catalog), &table_id, &pk_deletion_strategy)
-                .await?;
+        let protected_snapshots = Self::load_protected_snapshots(
+            Arc::clone(&catalog),
+            &table_id,
+            &pk_deletion_strategy,
+            table_metadata.primary_key.is_empty(),
+        )
+        .await?;
         // One read for both inline tables: the corpus row count seeds the
         // memtable counters, the tombstone bytes seed the reclamation budget so
         // garbage inherited from a prior process is reclaimed on this table's
@@ -17939,6 +17969,22 @@ impl CayenneTableProvider {
             )?
             .counting(self.superseded_rows.clone()),
         ))
+    }
+
+    /// This provider, writing as a table that keeps the last version of each
+    /// primary key, with conflict detection on: a staged write of rows
+    /// supersedes the stored rows of their keys. A key `UPDATE` stages through
+    /// it, whatever the table's own `on_conflict`, since its new keys have been
+    /// checked against every stored key it does not replace.
+    #[must_use]
+    pub(crate) fn upserting_by_key(mut self) -> Self {
+        self.table_metadata.on_conflict = Some(OnConflict::Upsert(
+            datafusion_table_providers::util::column_reference::ColumnReference::new(
+                self.table_metadata.primary_key.clone(),
+            ),
+        ));
+        self.table_metadata.vortex_config.pk_conflict_detection = PkConflictDetection::Auto;
+        self
     }
 
     /// This provider, counting into `rows` the rows its writes receive but do
@@ -37167,6 +37213,30 @@ impl CayenneTableProvider {
         !self.table_writes.allows() && self.data_in_object_native_location()
     }
 
+    /// On the instance that writes this table, confirm it still does before a
+    /// scan serves its own state, when another instance may take the dataset
+    /// over at once (a partition the scheduler assigned elsewhere, see
+    /// [`crate::catalog::DataWriteGate::confirms_reads`]): one conditional read
+    /// of the head. A head another instance took over closes this table's
+    /// writes, so the scan then serves what committed, as a replica does.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the head cannot be read; the query then fails
+    /// rather than answer from a state it could not confirm.
+    async fn confirm_still_writer(&self) -> datafusion_common::Result<()> {
+        if !self.table_writes.confirms_reads()
+            || !self.table_writes.allows()
+            || !self.data_in_object_native_location()
+        {
+            return Ok(());
+        }
+        self.follow_head_within_deadline(self.loaded_revision.load(Ordering::Acquire))
+            .await
+            .map(|_| ())
+            .map_err(|error| DataFusionError::External(Box::new(error)))
+    }
+
     /// How long a replica's scan view serves queries before a query confirms
     /// the head again. Zero by default: every query serves at least each commit
     /// acknowledged before it started, waiting for the first view whose head
@@ -37251,8 +37321,10 @@ impl CayenneTableProvider {
         };
         let catalog = Arc::clone(&self.catalog);
         let table_id = self.table_metadata.table_id.clone();
-        let follow =
-            task::spawn(async move { catalog.follow_commits(&table_id, served_revision).await });
+        let scan = crate::catalog::partition_scan();
+        let follow = task::spawn(crate::catalog::in_partition_scan(scan, async move {
+            catalog.follow_commits(&table_id, served_revision).await
+        }));
         let deadline = crate::metastore_layout::HEAD_CONFIRM_DEADLINE;
         match tokio::time::timeout(deadline, follow).await {
             Err(_) => Err(unreachable(format!(
@@ -37359,6 +37431,7 @@ impl CayenneTableProvider {
             Arc::clone(&self.catalog),
             &self.table_metadata.table_id,
             &self.pk_deletion_strategy,
+            self.table_metadata.primary_key.is_empty(),
         )
         .await
         .map_err(|e| Error::Internal {
@@ -37742,6 +37815,7 @@ impl CayenneTableProvider {
             Arc::clone(&self.catalog),
             &self.table_metadata.table_id,
             &fresh_strategy,
+            self.table_metadata.primary_key.is_empty(),
         )
         .await
         .map_err(|source| Error::Catalog { source })?;
@@ -40774,7 +40848,27 @@ impl CayenneTableProvider {
         // A reload takes `write_lock`, which a rewrite holds while it waits
         // for build admission: take it first, in the same order.
         let reload_guard = if confirm_head {
-            let guard = self.write_lock.lock().await;
+            // Planning a partitioned scan, which holds the table's publication
+            // fence: a write across partitions holding this lock may wait for
+            // that fence, so past a short wait, which other scans' reloads
+            // stay within, the attempt ends and waits for the lock without it.
+            let guard = if let Some(scan) = crate::catalog::partition_scan() {
+                let Ok(guard) = tokio::time::timeout(
+                    crate::catalog::PARTITION_SCAN_LOCK_PATIENCE,
+                    self.write_lock.lock(),
+                )
+                .await
+                else {
+                    crate::catalog::note_busy_partition(&scan, Arc::clone(&self.write_lock));
+                    return Err(DataFusionError::Execution(format!(
+                        "partition '{}' is being written; its scan is planned again once the write finishes",
+                        self.table_metadata.table_name
+                    )));
+                };
+                guard
+            } else {
+                self.write_lock.lock().await
+            };
             // A confirmation that found the location unreachable after this
             // query arrived answers this query too: its read went unanswered
             // across the query's arrival, so queries queued behind it fail
@@ -46133,10 +46227,23 @@ impl CayenneTableProvider {
         catalog: Arc<dyn MetadataCatalog>,
         table_id: &str,
         strategy: &PkDeletionStrategyWithCache,
+        keyless: bool,
     ) -> CatalogResult<HashMap<String, i64>> {
         // Only PK-based strategies support sequence-ordered snapshot protection.
-        // Position-based deletion vectors are per-file and don't need protected snapshots.
-        if strategy.is_position_based() {
+        // Position-based deletion vectors are per-file and don't need protected
+        // snapshots. A table without a primary key in the object-native metastore
+        // is the exception: there a protected snapshot is a file group, and the
+        // current snapshot is the files in no group, so such a table has one
+        // wherever a staged write committed its files as a snapshot of their own
+        // (a transaction's write, or a write across a partitioned table's
+        // partitions). Those files are the table's rows, and a reopen that skipped
+        // them would drop rows its last process served.
+        let keyless_object_native = keyless
+            && catalog
+                .as_any()
+                .downcast_ref::<crate::metastore::object_native::ObjectNativeCatalog>()
+                .is_some();
+        if strategy.is_position_based() && !keyless_object_native {
             return Ok(HashMap::new());
         }
 
@@ -49558,16 +49665,21 @@ impl CayenneTableProvider {
         // or once every file has been verified this process.
         self.verify_data_file_integrity().await?;
 
+        self.confirm_still_writer().await?;
         let current = state.config().get_extension::<CurrentScanView>().is_some();
         let follows = self.serves_from_writer();
         let reuse = if follows {
             // No write of this instance invalidates a replica's view: it is
             // reused for the replica's lag, and "as it is now" confirms the head.
-            ScanViewReuse::WithinLag(if current {
-                Duration::ZERO
-            } else {
-                self.replica_view_lag()
-            })
+            ScanViewReuse::WithinLag(
+                if current
+                    || matches!(self.scan_view_reuse, ScanViewReuse::WithinLag(lag) if lag.is_zero())
+                {
+                    Duration::ZERO
+                } else {
+                    self.replica_view_lag()
+                },
+            )
         } else if current {
             ScanViewReuse::UntilInvalidated
         } else {
@@ -50461,38 +50573,11 @@ impl TableProvider for CayenneTableProvider {
         assignments: Vec<(String, Expr)>,
         filters: Vec<Expr>,
     ) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
-        let schema = self.schema();
-        let table_source = Arc::new(datafusion::datasource::DefaultTableSource::new(Arc::new(
-            self.clone_for_write(),
-        )));
-        let mut plan =
-            datafusion_expr::LogicalPlanBuilder::scan("__update_source", table_source, None)?
-                .build()?;
-
-        let scan = plan.clone();
-        let combined_filter = filters.clone().into_iter().reduce(Expr::and);
-        if let Some(combined) = combined_filter.clone() {
-            plan = datafusion_expr::LogicalPlanBuilder::from(plan)
-                .filter(combined)?
-                .build()?;
-        }
-
-        let assignment_by_col: HashMap<&str, &Expr> = assignments
-            .iter()
-            .map(|(name, expr)| (name.as_str(), expr))
-            .collect();
-        let mut proj_exprs = Vec::with_capacity(schema.fields().len());
-        for field in schema.fields() {
-            let col_name = field.name();
-            if let Some(expr) = assignment_by_col.get(col_name.as_str()) {
-                proj_exprs.push((*expr).clone().alias(col_name));
-            } else {
-                proj_exprs.push(datafusion_expr::col(col_name));
-            }
-        }
-        plan = datafusion_expr::LogicalPlanBuilder::from(plan)
-            .project(proj_exprs)?
-            .build()?;
+        let UpdatePlans {
+            scan,
+            updated: plan,
+            filter: combined_filter,
+        } = update_plans(self, &assignments, &filters)?;
 
         // Transaction: `UpdateExec` runs delete + insert, and its delete leg
         // publishes deletion vectors immediately — that breaks atomicity (a
@@ -50587,6 +50672,54 @@ impl TableProvider for CayenneTableProvider {
             data_components::update::PreparableUpdateExec::wrap(exec),
         ))
     }
+}
+
+/// The logical plans of an `UPDATE` of `table`.
+pub(crate) struct UpdatePlans {
+    /// The whole table.
+    pub(crate) scan: LogicalPlan,
+    /// The rows `filter` selects, with the assignments applied, in the table's
+    /// column order.
+    pub(crate) updated: LogicalPlan,
+    /// The statement's filters, combined; `None` selects every row.
+    pub(crate) filter: Option<Expr>,
+}
+
+/// The plans for an `UPDATE` of `table` that sets `assignments` on the rows
+/// matching every one of `filters`.
+pub(crate) fn update_plans(
+    table: &CayenneTableProvider,
+    assignments: &[(String, Expr)],
+    filters: &[Expr],
+) -> datafusion_common::Result<UpdatePlans> {
+    let schema = table.schema();
+    let table_source = Arc::new(datafusion::datasource::DefaultTableSource::new(Arc::new(
+        table.clone_for_write(),
+    )));
+    let scan = datafusion_expr::LogicalPlanBuilder::scan("__update_source", table_source, None)?
+        .build()?;
+    let filter = filters.iter().cloned().reduce(Expr::and);
+    let mut updated = datafusion_expr::LogicalPlanBuilder::from(scan.clone());
+    if let Some(combined) = filter.clone() {
+        updated = updated.filter(combined)?;
+    }
+    let assignment_by_col: HashMap<&str, &Expr> = assignments
+        .iter()
+        .map(|(name, expr)| (name.as_str(), expr))
+        .collect();
+    let projection = schema.fields().iter().map(|field| {
+        let name = field.name();
+        match assignment_by_col.get(name.as_str()) {
+            Some(expr) => (*expr).clone().alias(name),
+            None => datafusion_expr::col(name),
+        }
+    });
+    let updated = updated.project(projection)?.build()?;
+    Ok(UpdatePlans {
+        scan,
+        updated,
+        filter,
+    })
 }
 
 /// The transaction active for `table_id` on this session's request context, iff

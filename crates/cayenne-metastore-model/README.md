@@ -9,8 +9,10 @@ placements preserving warm-subset and cold-file witnesses. Live-row counts are
 checked independently of value selection and count identical physical rows.
 No model check runs through `cargo test`; it runs the Explorer render test and
 the mem-tier trace replays.
-The `seq-order-two-writers-*` runs are the concurrent-ingest scenarios of
-Milestone 3.
+The `seq-order-two-writers-*` runs check shared-table concurrent ingest.
+For several writers on one dataset, `partition-logs*` checks the chosen design,
+one log per partition, and `partition-writers*` keeps the rejected alternative,
+every partition on one shared head, which is safe but does not scale.
 
 ```sh
 nice -n 10 cargo run --release -p cayenne-metastore-model -- list
@@ -107,7 +109,7 @@ properties.
 |---|---|---|
 | Object store | The head (floor, batch index, inline window) with arrows to the batch objects it indexes and the checkpoint root; staged roots, observed cuts and unreferenced or collected batches; a running query's or reader's captured head and the batches it still needs | `window`, `floors`, `commits`, `transactions`, `concurrent`, the byte window of `lifecycle-composed` |
 | Table layout | The dataset head (sequence highs, delete vectors, key page, prepared operations) with arrows to each file by tier, the files each delete vector hides, and stored objects the head does not reference (or references but are missing); in-flight maintenance plans, checkpoints and queries | `dataset-lifecycle`, `remote-maintenance`, `cold-promotion`, `lifecycle-composed`; `mem-tier` draws its durable catalog, memory tier and restart result the same way |
-| Trace timeline | One lane per actor (instances, writers, the lease object, heads, GC, replication, readers) and one row per step, with the current state in boxes above | `standby`, `intent-roll-forward` (with each intent in A pointing at the record that applies it in B), `reads`, `retention`, `replicas`, `source-positions`, `seq-order`, `read-programs`, `mem-tier`; `object-names` draws head references pointing at named objects, and `data-files` draws the head's live and retired files pointing at the stored files (orphans, deletes in flight, and missing files in red) above a timeline of writers, the store, readers and the sweep |
+| Trace timeline | One lane per actor (instances, writers, the lease object, heads, GC, replication, readers) and one row per step, with the current state in boxes above | `partition-logs`, `partition-writers`, `standby`, `intent-roll-forward` (with each intent in A pointing at the record that applies it in B), `reads`, `retention`, `replicas`, `source-positions`, `seq-order`, `read-programs`, `mem-tier`; `object-names` draws head references pointing at named objects, and `data-files` draws the head's live and retired files pointing at the stored files (orphans, deletes in flight, and missing files in red) above a timeline of writers, the store, readers and the sweep |
 
 Colors: white is committed (referenced by the authoritative head), dashed yellow
 is written but not referenced or in flight, grey is collected or superseded, red
@@ -173,6 +175,12 @@ transaction and byte-storage compositions use the same variable-size `Store`.
 
 | Run prefix | Protocol components and checked properties | Bounds |
 |---|---|---|
+| `partition-logs*` | One log per partition: two partition logs, each with its own lease generation in its head, a takeover of P by a head commit on P's log, ingest records carrying data and the (source, partition) position together, unknown-CAS resolution from the log, crash/recovery from the partition's own log, one cross-partition write by intent, `Prepare`, create-if-absent decision and `Resolve` (coordinator crash, deadline abort by any process, record removal), and a replica that reads each partition head separately and resolves and closes over the transaction; I2/I9/I10, stale-generation refusal, multiplicity, one outcome, committed reads, cross-partition atomicity for resolving readers, Q unaffected by P's takeover, eventual source completion and mandatory witnesses | `partition-logs` (quick): 1 source change per partition, with the replica; `partition-logs-exhaust`: 2 per partition, without the replica; controls: 1 per partition, with the replica. 3 instances (owners of P and Q, 1 replacement for P), 1 takeover, 1 instance crash, 1 unknown CAS (committed or absent), 1 cross-partition transaction, 1 coordinator crash, 1 replica read; 540-second watchdog |
+| `partition-logs-registrations*` | Partition writers without the dataset log's lease register partitions on it by exact-base append at the observed lease (`headlog::append`) after the registration guard on the state they read; the dataset-log holder rebases over registration-only winners, reads its log back on a conflicting one, steps down on anything else, resolves a lost response from the log (applying the suffix after an accepted record), checkpoints and reopens; no registration lost across checkpoint and reopen, every checkpoint and the holder's state match the log, acknowledged holder records apply at replay, parent-table sequence order, holder never fenced by a registration, no stale owner told registered | 1 holder record (`-2`: 2), P's writer at g1, 1 takeover of P or Q at g2, 1 holder crash, 1 lost response, 1 checkpoint; `-dataset-takeover` and `-any-lost-race-registration-only` add a dataset-lease takeover and one record of the new holder |
+| `partition-logs-creation*` | Registration of a partition, then create-if-absent of its log head, then acknowledged data; crash between any two, completion by the instance holding the partition at restart or takeover; no unregistered partition log with acknowledged data, and every registered partition eventually accepts writes | 1 partition, 1 writer at g1, 1 takeover at g2, 1 crash |
+| `partition-logs-takeover-txn*` | One cross-partition transaction (intent, `Prepare`s through the coordinator's writer, create-if-absent decision, `Resolve`s), P taken over at any point, the coordinator's crash with Q's reassignment or a restart and catalog-open recovery, the deadline, a resolving replica; the current code's resolution after takeover and the candidate fixes; one outcome, all-or-none resolving reads, no aborted or undecided read, no committed transaction lost, records kept while prepared, and every partition eventually accepts writes again | 1 transaction, 2 partitions, 1 takeover of P, 1 coordinator crash and 1 takeover of Q or 1 restart (`-coordinator-crash`), 1 deadline, 1 replica read, 1 holder scan (`-holder-reads`) |
+| `partition-logs-refresh-markers*` | A full refresh capturing the assignment, per-partition row commits, a checkpoint writing one completion marker per held partition's log one at a time, one assignment change, one crash and restart reading the markers; no marker without rows, a restart read as loaded serves every held partition's rows, and every held partition is eventually loaded and marked | 3 partitions (2 held, 1 moving in), 1 assignment change, 4 refresh runs, 1 crash |
+| `partition-writers*` | Rejected alternative (one head shared by every partition). One exact-base dataset head, two independently leased partition children and a parent, per-table allocators/high-water marks, unchanged disjoint retries, atomic (source, partition) positions, unknown-CAS head resolution, crash/recovery, unit takeover, replica prefix reads and remote guarded file-set compaction; I2/I9/I10, replay, multiplicity and mandatory progress/witnesses | `partition-writers` (quick): 1 event/partition; `partition-writers-exhaust`: 2 events/partition; controls: 1 event/partition. 3 instances (2 initial writers, 1 replacement for P), 1 takeover, 1 crash/restart, 1 unknown CAS (committed or absent), 1 maintainer/plan/publication on P, 1 replica; 540-second watchdog |
 | `remote-maintenance*` | Milestone 2: one ingest writer, remote file-set maintenance plans, guarded CAS retries without sequence shifting, warm subsets, warm-to-cold promotion, cold rewrites, coverage and PK checkpoints; optional Prepare cap; I4/I6/I8/I9 and multiplicity | 2 tables/keys, 2 drawn operations (minimal: 1), 3 accepted records (Prepare: 4), 1 or 2 maintainers; 2 plans/node, at most 2 commits with one maintainer or 1/node with two; one lease turnover/node; directed clear-retry uses 4 records |
 | `read-transaction-*` | BEGIN, two explicit statements over the BEGIN snapshot plus own overlay, one publication with union footprints, whole-transaction validation/re-plan, independent transaction-program replay; I9 and multiplicity | Fixed necessity pairs; widened pairs of 28 programs per dependent writer against 15 two-table blind programs, 2 writers plus blind, exhaustive 1/2 selected transactions or blind records, 3 attempts; 3 selections sampled |
 | `position-delete*` | Position deletes racing one compaction with changed output positions; either winner order, retained row mapping, exact target visibility and multiplicity; proven prior deletion completes as a no-op | 1 input/output file, 3 row identities, 2 output permutations, 1 position delete; optional prior deletion, every committed version |
@@ -1368,3 +1376,260 @@ The mem-tier family uses DFS, including controls, so a control with no failure c
 exhaust without retaining a breadth-first frontier. All safety predicates remain
 unchanged. These are bounded symbolic protocol checks, not additional engine
 reproductions.
+
+
+## Partition writers on one dataset head
+
+`partition-writers` and `partition-writers-exhaust` exhaust the bounded graph;
+`quick` includes the former. Each child owns one key and an independent allocator.
+The initial P table has high-water 2 and a live row at sequence 2; Q starts empty
+at high-water 0, and the parent is empty at 0. This deliberately unequal starting
+point distinguishes the per-table rule from a dataset-wide comparison. Source
+`cdc` alternates deletes/upserts on P and upserts/deletes on Q. Buffering reserves
+a delete sequence and, for an upsert, a higher insert sequence. A source event is
+one buffered record; the larger bound covers two records per partition.
+Buffering is additionally disabled after `2 * bound + 2` successful data
+publications, counting duplicate applies in controls; already buffered records
+can still finish.
+
+Each writer holds `leases/writer-<partition>.json`. One successful reassignment
+of P to the replacement is a head commit, raising P's generation in dataset state.
+The old handle can still issue requests: apply validates the record's generation
+against that state. Q keeps its generation and singleton head-lease value.
+Lease acquisition and its successful head publication are abstracted as one step;
+lease clocks and failed takeover CAS attempts are outside this graph. Every data
+and maintenance publication uses its exact observed log length as the head version.
+The log is retained; it is also the evidence resolving an unknown CAS result.
+Crash drops local buffers and pending responses. Restart and reassignment recover
+the allocator and `(cdc, partition)` cursor from committed records. Source events
+are absolute-value mutations, not relative operations or cross-partition key moves.
+
+A CAS loser reads all intervening records, checks whether they touched its table
+or raised its unit generation, and either retries the identical record (including
+sequences), discards it to re-plan, or stops the fenced handle. A retry does not
+shift sequences across disjoint tables. The parent has its own high-water but no
+writes in this composition. Takeover is only on P; symmetry of partition takeover,
+multiple sources, parent/child atomic writes, multi-event buffers, source handoff,
+object delivery, checkpoints and GC are outside the graph.
+
+One remote maintainer holds a lease over P's captured file set. It captures live
+inputs and visible output rows at the committed cutoff, revalidates inputs live
+and the file-set generation after a lost race, and uses exact-base CAS. Output
+rows inherit input sequences; tail rows and newer deletes survive. One plan and
+no maintenance turnover bound this composition; overlapping maintainers and their
+turnovers are covered separately by `remote-maintenance*`.
+
+The replica follows one committed record at a time and serves its adopted prefix.
+The source oracle interprets source positions without sequences or physical files;
+visibility preserves physical multiplicity. All positive `sometimes` properties
+are required, including both unknown outcomes, Q committing after P takeover with
+at most one retry, and (at bound 2) the replacement committing P's second event
+after the old owner committed its first. The eventual source-completion property
+checks terminal progress in this finite graph; it is not an unbounded fairness or
+wall-clock guarantee. Controls with a named failure use the shared checker's
+stop-after-discovery policy; the rule-not-required control exhausts its graph.
+
+| Control | Mutation | Required failure / classification |
+|---|---|---|
+| `partition-writers-no-unit-generation` | Apply ignores the dataset state's unit generation, retaining lease-object reassignment | `no stale-unit-generation commit accepted` (`rule-required`) |
+| `partition-writers-retry-without-reading-winner` | Rebase the same record onto the new head without inspecting intervening records | none: `rule-not-required` within this graph; apply still checks unit generation and per-table sequence order, disjoint partition writes commute, and the one compaction preserves tail writes |
+| `partition-writers-dataset-seq-rule` | Compare a child's new sequence against every table's high-water | `all partitions can finish their source prefix` (`rule-required`); Q's correctly allocated record is refused and its independent allocator cannot advance by retrying |
+| `partition-writers-takeover-raises-head-lease` | Raise the singleton head lease on P takeover instead of P's unit generation | `all partitions can finish their source prefix` (`rule-required`); Q is fenced and the Q-after-takeover witness is unreachable |
+| `partition-writers-position-separate-commit` | Publish data first and its source position in a separate record | `I10 each partition applies each source change once` (`rule-required`); crash/restart between the records redelivers already committed data |
+
+The retry control does **not** establish that winner inspection can be removed
+from general OCC: this graph retains apply-time fencing and sequence validation,
+has no read-dependent writes, and maintenance never changes logical values.
+These runs check the design abstraction, not the engine implementation.
+
+## Partition logs: one log per partition
+
+Several writers on one dataset (cluster mode, executors each owning source
+partitions) commit to one log per partition; a single instance keeps one dataset
+log and commits every partition in one record. `partition-logs` and
+`partition-logs-exhaust` exhaust their bounded graphs, and `quick` includes the
+former (about 65 million unique states, 2.5 minutes at 4 threads). Partition P
+(instance 0) and Q (instance 1) each have a log whose head carries that
+partition's lease generation; instance 2 takes P over once, by a head commit on
+P's log that raises P's generation (acquiring the lease object and that commit
+are one step, as in `partition-writers`), recovers P's committed source position
+from P's log and resumes after it. The parent dataset log holds the dataset entry
+and the partition registry; neither changes here, so it is not modeled.
+
+Each ingest record carries the partition key's delete sequence, an upsert's
+insert sequence and the `(source, partition)` position, and is published by
+exact-base CAS on its partition log. The log refuses a record whose generation is
+below its head's; the writer does not judge its own generation, so the log's
+check is the whole rule. A writer that loses a race reads the winners: if one
+drew sequences it re-plans from the new head, otherwise it retries the identical
+record. A lost response is resolved by finding the identical record in the log.
+Crash drops the writer's buffer; restart recovers from its partition's log. The
+source oracle is one key per partition: odd positions upsert an absolute value,
+even ones delete it.
+
+The cross-partition transaction writes one row in each partition, on a key no
+ingest record writes, so the reservation never binds here (it is checked by
+`transactions-txn*` and `dataset-prepare-*`). The coordinator writes the intent
+naming each log's generation, `Prepare`s on each log (refused when the log's
+generation moved past the intent's), creates the decision (commit only if both
+`Prepare`s were accepted) and removes the intent and then the decision once both
+logs hold a `Resolve`. Any process writes a `Resolve` from the decision. The
+coordinator may crash once before removal; after that, the deadline may pass and
+any process may create an abort. A head read and the CAS of a `Prepare` are one
+step, and the late-abort-after-removal case is not reachable here (it is covered
+by `transactions-txn*`).
+
+The replica reads each partition log's head separately, at any point; a lagging
+replica serves a prefix an earlier head read returns, so separate reads cover
+replica lag. It then resolves an unresolved `Prepare` it read by reading the
+decision and then the intent: a commit read while the intent still exists shows
+the row; an absent or abort decision hides it; an intent that is gone means the
+records were removed after every `Resolve`, so it reads those logs again.
+Finally it **closes over the transaction**: when the row shows in one partition
+and its prefix of the other partition holds no `Prepare`, it reads that
+partition's head again, which must hold the `Prepare` because a commit decision
+follows every accepted `Prepare`. The checked guarantee is exactly this: once a
+reader has resolved and closed, a committed cross-partition transaction is
+visible in both partitions or in neither. A reader still reads each partition at
+its own head; there is no single commit across partitions, and ingest rows of
+different partitions are not read at one point in time.
+
+All positive `sometimes` properties are required in the safe runs (the replica's
+only where it is composed, and the replacement resuming P's committed position
+only at 2 changes per partition). The progress witness is `Q commits after P
+takeover with zero lost races`; the `always` property `a takeover of P never
+blocks Q` fails as soon as a Q writer is fenced or loses a race to a takeover
+record.
+
+| Control | Mutation | Required failure (all `rule-required`) |
+|---|---|---|
+| `partition-logs-no-generation-check` | A partition log accepts a record whatever its generation | `no stale-generation commit accepted on any partition log`; the old owner of P commits after the takeover (`I10` fails as well) |
+| `partition-logs-position-separate-commit` | Data and its source position in two records | `I10 each partition applies each source change once`: a crash between them redelivers committed data |
+| `partition-logs-txn-without-intent` | The cross-partition write is two independent commits, with no intent or decision | `cross-partition transaction atomic for resolving readers`: a reader between the two commits sees the row in one partition |
+| `partition-logs-reader-ignores-intents` | The reader shows only resolved rows and never reads the decision | `cross-partition transaction atomic for resolving readers`: one partition resolved, the other still prepared |
+| `partition-logs-reader-without-closure` | The reader resolves `Prepare`s but does not read a partition again | `cross-partition transaction atomic for resolving readers`: a head read before the `Prepare` landed hides the row while the other partition shows it |
+| `partition-logs-one-lease` | One lease for every partition log: P's takeover raises the generation in each log's head | `a takeover of P never blocks Q`: Q's owner loses its race to the takeover record and is then refused (`all partitions can finish their source prefix` fails too) |
+
+### Behaviour the implementation added
+
+These runs check behaviour the code added after the family was written
+(registration by partition writers, the accepted-but-overtaken fix, partition
+creation, F1 and refresh markers). Each is its own small state machine behind a
+`partition-logs-*` mode, sharing the family's run handling. All exhaust their
+graphs in under a second (largest: 215,164 unique states).
+
+**Registrations by partition writers** (`partition-logs-registrations*`). P's
+writer (instance 1, g1) registers P, the replacement (instance 2, g2) takes P or
+Q over and registers it; the dataset-log holder (instance 0) also writes Q at
+g1, so its first record registers Q. Every writer derives a partition's log
+folder from its values, so the folder guard has nothing to refuse here. The
+holder's record that loses its base is classified as the head log does: `Fenced`
+when the head's lease moved, otherwise `Rejected`; and the head log refuses to
+prepare a record on a head whose lease is not the writer's.
+
+| Control | Mutation | Required failure |
+|---|---|---|
+| `partition-logs-registrations-no-registration-guard` | No `writer_generation` guard, at apply or in the registrant's check | `no stale owner told its registration holds`: P's old writer reads P registered at g2 and is told registered (`rule-required`). No stale record lands, so `no registration accepted below the partition's registered generation` still holds: exact-base appends after a fresh read never put a lower generation after a higher one |
+| `partition-logs-registrations-rebase-without-applying` | The holder commits its record again on top of the winners without applying them | `no registration lost: a reopened holder holds every accepted registration`: its checkpoint omits P (`rule-required`) |
+| `partition-logs-registrations-no-rebase` | Any lost race steps the holder down (the code before 4901120858) | `the dataset holder is never fenced by a registration` (`rule-required`) |
+| `partition-logs-registrations-no-conflict-check` | The holder rebases over a registration of the partition its own record registers | `every acknowledged holder record applies at replay`: replay refuses its `AddPartition Q g1` after `Q g2` (`rule-required`) |
+| `partition-logs-registrations-any-lost-race-registration-only` | Every winner treated as a registration, with a dataset-lease takeover in the graph | Holds (`rule-not-required`): the head log fences on the lease before the rebase is reached, so the registration-only check guards no other record in this graph |
+| `partition-logs-registrations-accepted-without-suffix` | An accepted record whose head moved on installs the head without applying the suffix (the code before 4fa5e01974) | `no registration lost: a reopened holder holds every accepted registration` (`rule-required`) |
+| `partition-logs-registrations-stale-owner-registers` | Checks that a registration is appended only while its writer holds the partition's lease | Fails (`stronger-property`): the guard sees only registered generations, so P's old writer still registers P between the takeover and the new writer's registration; harmless, since the folder is the same |
+
+The accepted-but-overtaken trace (`Plan`, `Publish(true)`, a registration,
+`ResolveUnknown`, `Checkpoint`, `Crash`, `Reopen`) maps onto the fault store the
+regression test `an_accepted_overtaken_write_preserves_registrations_through_checkpoint`
+uses (hold, deliver and drop a head write's response, `register`, checkpoint by
+further writes, reopen), and is `replayed`: on the code the holder keeps the
+overtaking registration in its state, its checkpoint and its reopen.
+
+The registration, creation, F1 and `partition-logs` runs are `replayed`
+(`crates/cayenne/tests/object_native_partition_logs_replay/`, traces and
+regeneration commands in `crates/cayenne/tests/traces/README.md`). The replay
+found where the code and these models differ: a partition writer the code never
+gave a lease (it takes a partition's lease at its first registration, only
+while assigned) is told the partition is registered by another writer where the
+model's stale owner is refused or appends; after an accepted record overtaken by
+a dataset takeover the code applies the suffix and is fenced at its next commit
+where the model reads its log back; on a coordinator's restart the code's open
+recovery runs before the restart retakes its logs, so the takeovers decide, and
+the transaction's records stay until a later open; and a takeover that is a
+partition log's first open (`open_with_unit`) does not run the F1 resolution, so
+the transaction stays prepared there (reproduced; the replay lane is ignored).
+The refresh-marker runs are not replayed.
+
+**Partition creation** (`partition-logs-creation*`). Registration commits
+before the partition's head is created, and an instance that opens a registered
+partition with no head while holding its lease creates it.
+
+| Control | Mutation | Required failure (all `rule-required`) |
+|---|---|---|
+| `partition-logs-creation-head-before-registration` | Create the head and commit data, then register | `no unregistered partition log with acknowledged data` |
+| `partition-logs-creation-no-headless-completion` | A restart or takeover leaves a registered partition with no head as it is | `every registered partition eventually accepts writes` |
+
+**F1: a prepared transaction after a participant's takeover**
+(`partition-logs-takeover-txn*`). The coordinator (instance 0) holds P and Q;
+instance 1 takes P over at any point; with `-coordinator-crash` the coordinator
+may crash once, after which instance 2 may take Q over, or the coordinator
+restarts, takes over the logs still assigned to it and runs the catalog open's
+recovery. The current code: the coordinator decides with no lease check, its
+`Resolve` on a log taken over is refused (its writer is fenced), a new holder's
+takeover resolves only an already-decided transaction, and the catalog open
+aborts an undecided one only once every participant is past the intent's
+lease, resolving only the logs it writes. (i) `holder-resolves`: a live holder
+of a participant log resolves from the decision at any later point, and creates
+an abort after the intent's deadline when none exists. (ii)
+`decision-checks-leases`: the coordinator reads each participant's head lease
+before deciding and commits only while all are at the intent's leases. (ii-b)
+`resolve-checks-leases`: the decision records the leases and a committing
+`Resolve` is refused at another lease. `-safety` runs leave out the progress
+property, so a design whose progress fails still gets an exhaustive safety
+result.
+
+| Design | Safety | Progress | With the coordinator's crash |
+|---|---|---|---|
+| Current code | holds: `partition-logs-takeover-txn-current-safety` | fails: `partition-logs-takeover-txn-current` (`current-defect`): P's new holder took P before the decision, so P stays prepared | safety holds: `partition-logs-takeover-txn-current-coordinator-crash-safety`; progress fails: `partition-logs-takeover-txn-current-coordinator-crash` (the open aborts, resolves only Q) |
+| (ii) alone | holds: `partition-logs-takeover-txn-decision-checks-leases-safety` | fails: `partition-logs-takeover-txn-decision-checks-leases` (`rule-required`: (i) is needed) | safety holds: `partition-logs-takeover-txn-decision-checks-leases-coordinator-crash-safety`; progress fails: `partition-logs-takeover-txn-decision-checks-leases-coordinator-crash` |
+| (i) alone | holds | holds: `partition-logs-takeover-txn-holder-resolves` | holds: `partition-logs-takeover-txn-holder-resolves-coordinator-crash` |
+| (i) + (ii) | holds | holds: `partition-logs-takeover-txn-holder-resolves-decision-checks-leases` | holds: `partition-logs-takeover-txn-holder-resolves-decision-checks-leases-coordinator-crash` |
+| (i) + (ii-b) | holds: `partition-logs-takeover-txn-holder-resolves-resolve-checks-leases-safety` | fails: `partition-logs-takeover-txn-holder-resolves-resolve-checks-leases` (`rule-required`: a `Resolve` must carry no lease guard) | not run |
+| Shipped fix: abort at takeover | holds | holds: `partition-logs-takeover-txn-holder-aborts-at-takeover` | holds: `partition-logs-takeover-txn-holder-aborts-at-takeover-coordinator-crash` |
+
+The shipped fix (d91652224b) is neither (i) nor (ii): a new holder's takeover
+(`take_over_at`, then `resolve_decided_transactions` with `taken_over`) records
+an abort create-if-absent for a transaction its log holds prepared with no
+decision, at once rather than at the intent's deadline, and applies the one
+outcome it reads back while the intent exists. A coordinator's later commit
+decision then finds the abort and reports it; the catalog open on the
+coordinator's restart is unchanged. Both runs require the witness `a takeover
+aborts an undecided transaction and every partition finishes`.
+
+The decision object alone gives one outcome, so (ii) adds no safety; it does not
+let P's new holder abort early either, since the coordinator's lease read and its
+decision are separate steps. A resolving reader sees the transaction in every
+partition or none in every design. A holder, though, serves its own log's state
+without resolving (`follow_resolving` returns the writer's state), and
+`partition-logs-takeover-txn-holder-reads` and
+`partition-logs-takeover-txn-holder-reads-without-takeover` (`current-defect`)
+find a scan that reads P after its `Resolve` and Q before its own, with no
+takeover at all: a model finding against the code, not reproduced on the
+engine.
+
+**Refresh markers** (`partition-logs-refresh-markers*`).
+
+| Control | Mutation | Required failure (all `rule-required`) |
+|---|---|---|
+| `partition-logs-refresh-markers-no-generation-check` | Checkpoint after an assignment change, with no generation check or lock (the code before 81b5c8ef3b) | `no partition is marked loaded without its rows`: the newly assigned partition is marked |
+| `partition-logs-refresh-markers-no-read-lock` | Generation checked when the checkpoint begins, but the assignment may change while markers are written | `no partition is marked loaded without its rows` |
+| `partition-logs-refresh-markers-partial-as-loaded` | A restart reads the dataset as loaded when any held partition has a marker | `a restart read as loaded serves every held partition's rows` |
+
+**Why not one shared head.** `partition-writers*` checks every partition
+committing to one dataset head, with a lease and generation per partition in the
+dataset state. It is safe in its bound, but a prototype measurement rejected it:
+with 16 writers committing every second against a store with 20 ms conditional
+writes, a shared head gave commit P99.9 of 4.6-6.3 s and about 6.9 store
+requests per commit, against 100-244 ms and 1.03 requests with a head per writer;
+the shared head caps total throughput at one writer's rate, and with this crate's
+backoff writers starved from 8 writers up. These runs check the design
+abstraction, not the engine implementation.

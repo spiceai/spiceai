@@ -632,8 +632,10 @@ pub trait InsertStrategy: Send + Sync + std::fmt::Debug {
 }
 
 /// Context information for custom insertion handlers
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct PartitionContext {
+    /// Held across the publication of a multi-partition commit and its caches.
+    pub publication_fence: Arc<RwLock<()>>,
     pub creator: Arc<dyn PartitionCreator>,
     /// The partition expressions. For hierarchical partitions (e.g., year/month),
     /// this contains multiple expressions in order.

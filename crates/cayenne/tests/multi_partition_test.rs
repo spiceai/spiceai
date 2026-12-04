@@ -34,7 +34,6 @@ use crate::common;
 use arrow::array::{Int64Array, StringArray};
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
-use cayenne::CayenneTableProvider;
 use cayenne::metadata::{CreateTableOptions, PartitionMetadata};
 use datafusion::prelude::*;
 use std::sync::Arc;
@@ -43,7 +42,7 @@ use std::sync::Arc;
 // Two-Level Partitioning Tests (year/month)
 // =============================================================================
 
-test_with_backends!(test_two_level_partition_basic_impl);
+test_on_data_store!(test_two_level_partition_basic_impl);
 
 /// Test basic two-level partitioning with year and month columns.
 ///
@@ -55,7 +54,6 @@ async fn test_two_level_partition_basic_impl(
     fixture: common::TestFixture,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let catalog = &fixture.catalog;
-    let data_path = &fixture.data_path;
     let backend_name = fixture.backend_type.name();
 
     println!("🧪 Testing two-level partitioning (year/month) with {backend_name}");
@@ -73,7 +71,7 @@ async fn test_two_level_partition_basic_impl(
         schema: Arc::clone(&schema),
         primary_key: vec![],
         on_conflict: None,
-        base_path: data_path.to_string_lossy().to_string(),
+        base_path: fixture.data_store.base_path("two_level_partitioned"),
         // Note: For multi-partition, we use the first partition column here
         // The actual multi-partition support comes from the runtime accelerator
         partition_column: Some("year".to_string()),
@@ -81,12 +79,10 @@ async fn test_two_level_partition_basic_impl(
     };
 
     let ctx = SessionContext::new();
-    let table = CayenneTableProvider::create_table(
-        Arc::<common::FixtureCatalog>::clone(catalog),
-        table_options,
-        ctx.runtime_env(),
-    )
-    .await?;
+    let table = fixture
+        .data_store
+        .create(Arc::clone(catalog), ctx.runtime_env(), table_options)
+        .await?;
 
     ctx.register_table("two_level_partitioned", Arc::new(table))?;
 
@@ -134,6 +130,7 @@ async fn test_two_level_partition_basic_impl(
     println!("✓ Year+month filter returned {total_rows} rows");
 
     println!("\n✅ Two-level partition basic test passed with {backend_name}!");
+    common::assert_no_partition_logs(catalog.as_ref()).await?;
     Ok(())
 }
 
@@ -141,7 +138,7 @@ async fn test_two_level_partition_basic_impl(
 // Three-Level Partitioning Tests (year/month/day)
 // =============================================================================
 
-test_with_backends!(test_three_level_partition_basic_impl);
+test_on_data_store!(test_three_level_partition_basic_impl);
 
 /// Test three-level partitioning with year, month, and day columns.
 ///
@@ -153,7 +150,6 @@ async fn test_three_level_partition_basic_impl(
     fixture: common::TestFixture,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let catalog = &fixture.catalog;
-    let data_path = &fixture.data_path;
     let backend_name = fixture.backend_type.name();
 
     println!("🧪 Testing three-level partitioning (year/month/day) with {backend_name}");
@@ -172,18 +168,16 @@ async fn test_three_level_partition_basic_impl(
         schema: Arc::clone(&schema),
         primary_key: vec![],
         on_conflict: None,
-        base_path: data_path.to_string_lossy().to_string(),
+        base_path: fixture.data_store.base_path("three_level_partitioned"),
         partition_column: Some("year".to_string()),
         vortex_config: cayenne::metadata::VortexConfig::default(),
     };
 
     let ctx = SessionContext::new();
-    let table = CayenneTableProvider::create_table(
-        Arc::<common::FixtureCatalog>::clone(catalog),
-        table_options,
-        ctx.runtime_env(),
-    )
-    .await?;
+    let table = fixture
+        .data_store
+        .create(Arc::clone(catalog), ctx.runtime_env(), table_options)
+        .await?;
 
     ctx.register_table("three_level_partitioned", Arc::new(table))?;
 
@@ -253,6 +247,7 @@ async fn test_three_level_partition_basic_impl(
     println!("✓ Range filter (month >= 6) returned {total_rows} rows");
 
     println!("\n✅ Three-level partition basic test passed with {backend_name}!");
+    common::assert_no_partition_logs(catalog.as_ref()).await?;
     Ok(())
 }
 
@@ -260,7 +255,7 @@ async fn test_three_level_partition_basic_impl(
 // Mixed Type Partitioning Tests (string + integer)
 // =============================================================================
 
-test_with_backends!(test_mixed_type_partition_impl);
+test_on_data_store!(test_mixed_type_partition_impl);
 
 /// Test partitioning with mixed column types (string region + integer year).
 ///
@@ -272,7 +267,6 @@ async fn test_mixed_type_partition_impl(
     fixture: common::TestFixture,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let catalog = &fixture.catalog;
-    let data_path = &fixture.data_path;
     let backend_name = fixture.backend_type.name();
 
     println!(
@@ -292,18 +286,16 @@ async fn test_mixed_type_partition_impl(
         schema: Arc::clone(&schema),
         primary_key: vec![],
         on_conflict: None,
-        base_path: data_path.to_string_lossy().to_string(),
+        base_path: fixture.data_store.base_path("mixed_type_partitioned"),
         partition_column: Some("region".to_string()),
         vortex_config: cayenne::metadata::VortexConfig::default(),
     };
 
     let ctx = SessionContext::new();
-    let table = CayenneTableProvider::create_table(
-        Arc::<common::FixtureCatalog>::clone(catalog),
-        table_options,
-        ctx.runtime_env(),
-    )
-    .await?;
+    let table = fixture
+        .data_store
+        .create(Arc::clone(catalog), ctx.runtime_env(), table_options)
+        .await?;
     println!("✓ Created table with mixed-type partitioning (region=string, year=int)");
 
     ctx.register_table("mixed_type_partitioned", Arc::new(table))?;
@@ -365,6 +357,7 @@ async fn test_mixed_type_partition_impl(
     println!("✓ Aggregation by year across regions returned {total_rows} rows");
 
     println!("\n✅ Mixed-type partition test passed with {backend_name}!");
+    common::assert_no_partition_logs(catalog.as_ref()).await?;
     Ok(())
 }
 
@@ -372,7 +365,7 @@ async fn test_mixed_type_partition_impl(
 // Partition Metadata Tests
 // =============================================================================
 
-test_with_backends!(test_composite_partition_metadata_impl);
+test_on_data_store!(test_composite_partition_metadata_impl);
 
 /// Test that composite partition metadata is correctly stored and retrieved.
 ///
@@ -401,18 +394,16 @@ async fn test_composite_partition_metadata_impl(
         schema: Arc::clone(&schema),
         primary_key: vec![],
         on_conflict: None,
-        base_path: data_path.to_string_lossy().to_string(),
+        base_path: fixture.data_store.base_path("metadata_test"),
         partition_column: Some("year".to_string()),
         vortex_config: cayenne::metadata::VortexConfig::default(),
     };
 
     let ctx = SessionContext::new();
-    let table = CayenneTableProvider::create_table(
-        Arc::<common::FixtureCatalog>::clone(catalog),
-        table_options,
-        ctx.runtime_env(),
-    )
-    .await?;
+    let table = fixture
+        .data_store
+        .create(Arc::clone(catalog), ctx.runtime_env(), table_options)
+        .await?;
 
     ctx.register_table("metadata_test", Arc::new(table))?;
 
@@ -470,6 +461,7 @@ async fn test_composite_partition_metadata_impl(
     println!("✓ Single partition backward compatibility verified");
 
     println!("\n✅ Composite partition metadata test passed with {backend_name}!");
+    common::assert_no_partition_logs(catalog.as_ref()).await?;
     Ok(())
 }
 
@@ -477,7 +469,7 @@ async fn test_composite_partition_metadata_impl(
 // Partition Data Isolation Tests
 // =============================================================================
 
-test_with_backends!(test_partition_data_isolation_impl);
+test_on_data_store!(test_partition_data_isolation_impl);
 
 /// Test that data in different partitions is properly isolated.
 ///
@@ -489,7 +481,6 @@ async fn test_partition_data_isolation_impl(
     fixture: common::TestFixture,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let catalog = &fixture.catalog;
-    let data_path = &fixture.data_path;
     let backend_name = fixture.backend_type.name();
 
     println!("🧪 Testing partition data isolation with {backend_name}");
@@ -506,18 +497,16 @@ async fn test_partition_data_isolation_impl(
         schema: Arc::clone(&schema),
         primary_key: vec![],
         on_conflict: None,
-        base_path: data_path.to_string_lossy().to_string(),
+        base_path: fixture.data_store.base_path("isolation_test"),
         partition_column: Some("region".to_string()),
         vortex_config: cayenne::metadata::VortexConfig::default(),
     };
 
     let ctx = SessionContext::new();
-    let table = CayenneTableProvider::create_table(
-        Arc::<common::FixtureCatalog>::clone(catalog),
-        table_options,
-        ctx.runtime_env(),
-    )
-    .await?;
+    let table = fixture
+        .data_store
+        .create(Arc::clone(catalog), ctx.runtime_env(), table_options)
+        .await?;
 
     ctx.register_table("isolation_test", Arc::new(table))?;
 
@@ -595,6 +584,7 @@ async fn test_partition_data_isolation_impl(
     println!("✓ Partition isolation verified: partition_a={count_a}, partition_b={count_b}");
 
     println!("\n✅ Partition data isolation test passed with {backend_name}!");
+    common::assert_no_partition_logs(catalog.as_ref()).await?;
     Ok(())
 }
 
@@ -602,7 +592,7 @@ async fn test_partition_data_isolation_impl(
 // Insert and Query Stress Tests
 // =============================================================================
 
-test_with_backends!(test_multi_partition_stress_impl);
+test_on_data_store!(test_multi_partition_stress_impl);
 
 /// Stress test with many partitions and data.
 ///
@@ -614,7 +604,6 @@ async fn test_multi_partition_stress_impl(
     fixture: common::TestFixture,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let catalog = &fixture.catalog;
-    let data_path = &fixture.data_path;
     let backend_name = fixture.backend_type.name();
 
     println!("🧪 Testing multi-partition stress with {backend_name}");
@@ -631,18 +620,16 @@ async fn test_multi_partition_stress_impl(
         schema: Arc::clone(&schema),
         primary_key: vec![],
         on_conflict: None,
-        base_path: data_path.to_string_lossy().to_string(),
+        base_path: fixture.data_store.base_path("stress_test"),
         partition_column: Some("partition_key".to_string()),
         vortex_config: cayenne::metadata::VortexConfig::default(),
     };
 
     let ctx = SessionContext::new();
-    let table = CayenneTableProvider::create_table(
-        Arc::<common::FixtureCatalog>::clone(catalog),
-        table_options,
-        ctx.runtime_env(),
-    )
-    .await?;
+    let table = fixture
+        .data_store
+        .create(Arc::clone(catalog), ctx.runtime_env(), table_options)
+        .await?;
 
     ctx.register_table("stress_test", Arc::new(table))?;
 
@@ -721,6 +708,7 @@ async fn test_multi_partition_stress_impl(
     println!("✓ Range query across partitions verified: {count} rows");
 
     println!("\n✅ Multi-partition stress test passed with {backend_name}!");
+    common::assert_no_partition_logs(catalog.as_ref()).await?;
     Ok(())
 }
 
@@ -728,7 +716,7 @@ async fn test_multi_partition_stress_impl(
 // Partition Value Edge Cases
 // =============================================================================
 
-test_with_backends!(test_partition_value_edge_cases_impl);
+test_on_data_store!(test_partition_value_edge_cases_impl);
 
 /// Test edge cases in partition values.
 ///
@@ -740,7 +728,6 @@ async fn test_partition_value_edge_cases_impl(
     fixture: common::TestFixture,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let catalog = &fixture.catalog;
-    let data_path = &fixture.data_path;
     let backend_name = fixture.backend_type.name();
 
     println!("🧪 Testing partition value edge cases with {backend_name}");
@@ -757,18 +744,16 @@ async fn test_partition_value_edge_cases_impl(
         schema: Arc::clone(&schema),
         primary_key: vec![],
         on_conflict: None,
-        base_path: data_path.to_string_lossy().to_string(),
+        base_path: fixture.data_store.base_path("edge_cases"),
         partition_column: Some("category".to_string()),
         vortex_config: cayenne::metadata::VortexConfig::default(),
     };
 
     let ctx = SessionContext::new();
-    let table = CayenneTableProvider::create_table(
-        Arc::<common::FixtureCatalog>::clone(catalog),
-        table_options,
-        ctx.runtime_env(),
-    )
-    .await?;
+    let table = fixture
+        .data_store
+        .create(Arc::clone(catalog), ctx.runtime_env(), table_options)
+        .await?;
 
     ctx.register_table("edge_cases", Arc::new(table))?;
 
@@ -817,6 +802,7 @@ async fn test_partition_value_edge_cases_impl(
     println!("✓ Total row count verified: {total_rows}");
 
     println!("\n✅ Partition value edge cases test passed with {backend_name}!");
+    common::assert_no_partition_logs(catalog.as_ref()).await?;
     Ok(())
 }
 
@@ -824,7 +810,7 @@ async fn test_partition_value_edge_cases_impl(
 // Aggregation Across Partitions
 // =============================================================================
 
-test_with_backends!(test_aggregation_across_partitions_impl);
+test_on_data_store!(test_aggregation_across_partitions_impl);
 
 /// Test aggregations that span multiple partitions.
 ///
@@ -836,7 +822,6 @@ async fn test_aggregation_across_partitions_impl(
     fixture: common::TestFixture,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let catalog = &fixture.catalog;
-    let data_path = &fixture.data_path;
     let backend_name = fixture.backend_type.name();
 
     println!("🧪 Testing aggregations across partitions with {backend_name}");
@@ -854,18 +839,16 @@ async fn test_aggregation_across_partitions_impl(
         schema: Arc::clone(&schema),
         primary_key: vec![],
         on_conflict: None,
-        base_path: data_path.to_string_lossy().to_string(),
+        base_path: fixture.data_store.base_path("sales_data"),
         partition_column: Some("region".to_string()),
         vortex_config: cayenne::metadata::VortexConfig::default(),
     };
 
     let ctx = SessionContext::new();
-    let table = CayenneTableProvider::create_table(
-        Arc::<common::FixtureCatalog>::clone(catalog),
-        table_options,
-        ctx.runtime_env(),
-    )
-    .await?;
+    let table = fixture
+        .data_store
+        .create(Arc::clone(catalog), ctx.runtime_env(), table_options)
+        .await?;
 
     ctx.register_table("sales_data", Arc::new(table))?;
 
@@ -999,5 +982,6 @@ async fn test_aggregation_across_partitions_impl(
     println!("✓ North region total: {north_total}");
 
     println!("\n✅ Aggregation across partitions test passed with {backend_name}!");
+    common::assert_no_partition_logs(catalog.as_ref()).await?;
     Ok(())
 }

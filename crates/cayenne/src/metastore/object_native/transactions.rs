@@ -104,6 +104,39 @@ pub(super) async fn read_decision(
         .transpose()
 }
 
+/// What a reader found of a transaction it holds prepared.
+pub(super) enum Seen {
+    /// Its decision commits, read while its intent exists.
+    Commit,
+    /// Its decision aborts.
+    Abort,
+    /// No decision is recorded yet: it has not committed.
+    Undecided,
+    /// Its records are gone, so every participant resolved it.
+    Gone,
+}
+
+/// The outcome a reader holding `txn` prepared serves: its decision, then its
+/// intent. The intent is removed only once every participant resolved, and
+/// before the decision, so a decision read before an intent that is still
+/// there is the transaction's one outcome, and an intent still there after no
+/// decision was read means none was recorded then.
+pub(super) async fn read_outcome(
+    store: &Arc<dyn ObjectStore>,
+    transactions: &Path,
+    txn: &str,
+) -> CatalogResult<Seen> {
+    let decision = read_decision(store, transactions, txn).await?;
+    if !intent_exists(store, transactions, txn).await? {
+        return Ok(Seen::Gone);
+    }
+    Ok(match decision {
+        Some(true) => Seen::Commit,
+        Some(false) => Seen::Abort,
+        None => Seen::Undecided,
+    })
+}
+
 /// Record `commit` as the outcome of `txn` under `transactions` unless one is
 /// recorded, and return the recorded outcome. Exactly one outcome is recorded
 /// while the transaction's records exist.
@@ -212,6 +245,17 @@ async fn try_decide(
     }
 }
 
+/// Record an abort of `txn` unless a decision is recorded, for a process that
+/// took over a log holding it prepared and undecided, and return its outcome
+/// ([`confirmed_outcome`]): `None` when its records are gone.
+pub(super) async fn abort_unless_decided(
+    store: &Arc<dyn ObjectStore>,
+    transactions: &Path,
+    txn: &str,
+) -> CatalogResult<Option<bool>> {
+    try_decide(store, transactions, txn, false).await
+}
+
 /// What a coordinator learned of its transaction's decision.
 enum Decided {
     /// The transaction's decision.
@@ -280,19 +324,174 @@ async fn decide_by(
     }
 }
 
-/// Resolve every prepared participant of `txn` on its `commit` outcome. The
-/// caller holds each participant's reservation.
+/// Resolve every prepared participant of `txn` on its `commit` outcome, in
+/// participant order: `None` for a participant whose `Prepare` did not land.
+/// The caller holds each participant's reservation.
 async fn resolve_participants(
     txn: &str,
     participants: &[(HeldReservation, Option<Vec<String>>)],
     commit: bool,
-) -> Vec<CatalogResult<()>> {
-    futures::future::join_all(participants.iter().filter_map(|(held, footprint)| {
-        footprint
-            .clone()
-            .map(|footprint| held.0.resolve(txn, footprint, commit))
+) -> Vec<Option<CatalogResult<()>>> {
+    futures::future::join_all(participants.iter().map(|(held, footprint)| async move {
+        match footprint {
+            Some(footprint) => Some(held.0.resolve(txn, footprint.clone(), commit).await),
+            None => None,
+        }
     }))
     .await
+}
+
+/// Each participant's log and the lease its coordinator prepared under, as the
+/// intent records them, in participant order.
+type ParticipantLogs = Vec<(Path, u64)>;
+
+fn outcome_word(commit: bool) -> &'static str {
+    if commit { "committed" } else { "aborted" }
+}
+
+/// A coordinator recorded `txn`'s outcome and could not apply it to a dataset
+/// it still writes.
+fn unapplied_outcome_message(txn: &str, commit: bool, error: &str) -> String {
+    format!(
+        "Cayenne object-native metastore recorded the outcome of transaction {txn} across datasets ({}) but could not apply it, so its datasets stop updating until spiced restarts, which applies it: {error}",
+        outcome_word(commit)
+    )
+}
+
+/// A coordinator recorded `txn`'s outcome while another instance took over
+/// writing one of its datasets, which applies the outcome there itself.
+fn taken_over_outcome_message(txn: &str, commit: bool) -> String {
+    format!(
+        "Cayenne object-native metastore recorded the outcome of transaction {txn} across datasets ({}), and another instance took over writing one of its datasets before this one applied it there; that instance applies the outcome when it takes the dataset over, so no restart is needed",
+        outcome_word(commit)
+    )
+}
+
+/// Where a participant whose `Resolve` did not land stands, read from storage.
+enum Unresolved {
+    /// Another instance took its log over (its head lease is past the one the
+    /// coordinator prepared under), so the coordinator's `Resolve` can never
+    /// land there; the new writer applies the outcome when it takes the log
+    /// over. `settled` once it no longer holds the transaction prepared.
+    TakenOver { settled: bool },
+    /// Still written at the coordinator's lease, or unreadable: the outcome is
+    /// not applied there.
+    Unapplied,
+}
+
+async fn unresolved_state(
+    store: &Arc<dyn ObjectStore>,
+    log: &Path,
+    lease: u64,
+    txn: &str,
+) -> Unresolved {
+    match participant_state(store, log.clone(), txn).await {
+        Ok((head_lease, holds)) if head_lease > lease => Unresolved::TakenOver { settled: !holds },
+        _ => Unresolved::Unapplied,
+    }
+}
+
+/// Report what resolving `txn` did and remove its records when nothing can
+/// read them again. A participant taken over by another instance is settled by
+/// that instance, which reads the outcome from the records when it takes the
+/// log over: they go once every such participant no longer holds the
+/// transaction prepared, at once or in the background, and otherwise at the
+/// next catalog open ([`remove_if_finished`]). A participant left unapplied
+/// keeps them for that recovery. With `forget` false (a `Prepare` whose
+/// outcome is unknown may still land) they are kept in every case.
+async fn after_resolve(
+    store: &Arc<dyn ObjectStore>,
+    transactions: &Path,
+    txn: &str,
+    commit: bool,
+    resolved: Vec<Option<CatalogResult<()>>>,
+    logs: &[(Path, u64)],
+    forget: bool,
+) -> Result<(), ()> {
+    let mut unapplied = None;
+    let mut taken_over = false;
+    let mut unsettled = Vec::new();
+    for (result, (log, lease)) in resolved.into_iter().zip(logs) {
+        let Some(Err(error)) = result else {
+            continue;
+        };
+        match unresolved_state(store, log, *lease, txn).await {
+            Unresolved::TakenOver { settled } => {
+                taken_over = true;
+                if !settled {
+                    unsettled.push(log.clone());
+                }
+            }
+            Unresolved::Unapplied => {
+                unapplied.get_or_insert(error);
+            }
+        }
+    }
+    if let Some(error) = unapplied {
+        // The decision is durable, so the outcome stands; this process stops
+        // changing the dataset until a reopen applies it.
+        tracing::error!(
+            "{}",
+            unapplied_outcome_message(txn, commit, &error.to_string())
+        );
+        return Err(());
+    }
+    if taken_over {
+        tracing::info!("{}", taken_over_outcome_message(txn, commit));
+    }
+    if !forget {
+        return Ok(());
+    }
+    if unsettled.is_empty() {
+        forget_logged(store, transactions, txn).await;
+    } else {
+        tokio::spawn(forget_once_settled(
+            Arc::clone(store),
+            transactions.clone(),
+            txn.to_string(),
+            unsettled,
+        ));
+    }
+    Ok(())
+}
+
+/// How often, and how many times, a coordinator checks that the instances
+/// that took its transaction's participants over have applied its outcome,
+/// before it leaves the records to the next catalog open.
+const SETTLE_POLL: std::time::Duration = std::time::Duration::from_millis(200);
+const SETTLE_ATTEMPTS: u32 = 50;
+
+async fn forget_once_settled(
+    store: Arc<dyn ObjectStore>,
+    transactions: Path,
+    txn: String,
+    logs: Vec<Path>,
+) {
+    for _ in 0..SETTLE_ATTEMPTS {
+        let mut settled = true;
+        for log in &logs {
+            settled &= matches!(
+                participant_state(&store, log.clone(), &txn).await,
+                Ok((_, false))
+            );
+        }
+        if settled {
+            forget_logged(&store, &transactions, &txn).await;
+            return;
+        }
+        tokio::time::sleep(SETTLE_POLL).await;
+    }
+    tracing::debug!(
+        "Cayenne object-native metastore left the records of transaction {txn}, which another instance has not applied yet, for the next open to remove"
+    );
+}
+
+async fn forget_logged(store: &Arc<dyn ObjectStore>, transactions: &Path, txn: &str) {
+    if let Err(error) = forget_records(store, transactions, txn).await {
+        tracing::debug!(
+            "Cayenne object-native metastore left the records of resolved transaction {txn} for the next open to remove: {error}"
+        );
+    }
 }
 
 /// Finish `txn` once storage answers, for a coordinator that returned before
@@ -305,6 +504,7 @@ async fn finish_in_background(
     transactions: Path,
     txn: String,
     participants: Vec<(HeldReservation, Option<Vec<String>>)>,
+    logs: ParticipantLogs,
 ) {
     let mut attempt: u32 = 0;
     let commit = loop {
@@ -322,20 +522,13 @@ async fn finish_in_background(
     };
     let resolved = resolve_participants(&txn, &participants, commit).await;
     drop(participants);
-    if let Some(error) = resolved.into_iter().find_map(Result::err) {
-        tracing::error!(
-            "Cayenne object-native metastore recorded the outcome of transaction {txn} across datasets ({}) but could not apply it, so its datasets stop updating until spiced restarts, which applies it: {error}",
-            if commit { "committed" } else { "aborted" }
-        );
-        return;
-    }
-    tracing::info!(
-        "Cayenne object-native metastore recorded the outcome of transaction {txn} across datasets after its coordinator returned: {}",
-        if commit { "committed" } else { "aborted" }
-    );
-    if let Err(error) = forget_records(&store, &transactions, &txn).await {
-        tracing::debug!(
-            "Cayenne object-native metastore left the records of resolved transaction {txn} for the next open to remove: {error}"
+    if after_resolve(&store, &transactions, &txn, commit, resolved, &logs, true)
+        .await
+        .is_ok()
+    {
+        tracing::info!(
+            "Cayenne object-native metastore recorded the outcome of transaction {txn} across datasets after its coordinator returned: {}",
+            outcome_word(commit)
         );
     }
 }
@@ -443,7 +636,7 @@ impl ObjectNativeCatalog {
     /// wait on each other.
     pub(super) async fn commit_across(
         &self,
-        mut groups: Vec<(Arc<Domain>, Vec<crate::catalog::CatalogPublication<'_>>)>,
+        mut groups: Vec<(Arc<Domain>, super::TransactionChanges<'_>)>,
     ) -> CatalogResult<()> {
         groups.sort_by(|(a, _), (b, _)| a.folder.cmp(&b.folder));
         let mut reservations = Vec::with_capacity(groups.len());
@@ -452,12 +645,28 @@ impl ObjectNativeCatalog {
         }
         let txn = uuid::Uuid::now_v7().to_string();
         let deadline = tokio::time::Instant::now() + self.config.transaction_deadline;
+        // The lease each log's writer writes it under now, which its `Prepare`
+        // carries: a log taken over after it was opened is at a newer lease
+        // than it was opened at, and another process's recovery takes a
+        // participant whose head is past the intent's lease as taken over from
+        // this coordinator. A log this process does not write keeps the lease
+        // it was opened at; its `Prepare` is refused.
+        let mut leases = Vec::with_capacity(groups.len());
+        for (domain, _) in &groups {
+            leases.push(
+                domain
+                    .reserved_writer_generation()
+                    .await
+                    .unwrap_or(domain.opened.lease),
+            );
+        }
         let intent = proto::Intent {
             participants: groups
                 .iter()
-                .map(|(domain, _)| proto::Participant {
+                .zip(&leases)
+                .map(|((domain, _), lease)| proto::Participant {
                     folder: domain.folder.clone(),
-                    lease: domain.opened.lease,
+                    lease: *lease,
                 })
                 .collect(),
             deadline_unix_millis: (chrono::Utc::now()
@@ -491,6 +700,11 @@ impl ObjectNativeCatalog {
                 }
             })
             .collect();
+        let logs: ParticipantLogs = groups
+            .iter()
+            .zip(&leases)
+            .map(|((domain, _), lease)| (self.log_of(&domain.folder), *lease))
+            .collect();
         let commit = match decide_by(
             &self.store,
             &self.transactions,
@@ -512,6 +726,7 @@ impl ObjectNativeCatalog {
                     self.transactions.clone(),
                     txn.clone(),
                     participants,
+                    logs,
                 ));
                 // Only the coordinator records a commit, so one it never
                 // tried to record cannot be the outcome.
@@ -530,20 +745,20 @@ impl ObjectNativeCatalog {
         };
         let resolved = resolve_participants(&txn, &participants, commit).await;
         drop(participants);
-        let resolve_error = resolved.into_iter().find_map(Result::err);
-        // Once every participant has resolved it, nothing reads the transaction's
-        // records again. Any other outcome leaves them for recovery.
-        if all_prepared && resolve_error.is_none() {
-            self.forget(&txn).await;
-        }
-        if let Some(error) = resolve_error {
-            // The decision is durable, so the outcome stands; this process
-            // stops changing the dataset until a reopen applies it.
-            tracing::error!(
-                "Cayenne object-native metastore recorded the outcome of transaction {txn} across datasets ({}) but could not apply it, so its datasets stop updating until spiced restarts, which applies it: {error}",
-                if commit { "committed" } else { "aborted" }
-            );
-        }
+        // Once every participant has resolved it, or been taken over by an
+        // instance that resolves it, nothing reads the transaction's records
+        // again. A participant whose `Prepare` did not land keeps them for
+        // recovery: that `Prepare` may still land.
+        let _ = after_resolve(
+            &self.store,
+            &self.transactions,
+            &txn,
+            commit,
+            resolved,
+            &logs,
+            all_prepared,
+        )
+        .await;
         if commit {
             Ok(())
         } else {
@@ -561,17 +776,7 @@ impl ObjectNativeCatalog {
         if folder.is_empty() {
             self.prefix.clone()
         } else {
-            self.datasets.clone().join(folder)
-        }
-    }
-
-    /// Remove a transaction's records once the coordinator has resolved every
-    /// participant. One that fails is removed when a catalog next opens.
-    async fn forget(&self, txn: &str) {
-        if let Err(error) = forget_records(&self.store, &self.transactions, txn).await {
-            tracing::debug!(
-                "Cayenne object-native metastore left the records of resolved transaction {txn} for the next open to remove: {error}"
-            );
+            self.log_prefix(folder)
         }
     }
 
@@ -586,6 +791,9 @@ impl ObjectNativeCatalog {
     /// process took it over. The process's clock, and the time in a folder's
     /// name, may be off from the store's by more than `reclaim_after`.
     pub(super) async fn reclaim(&self) -> CatalogResult<()> {
+        if self.config.access == super::Access::Replica {
+            return Ok(());
+        }
         let store_now = self
             .store
             .head(&self.prefix.clone().join("head"))
@@ -651,6 +859,11 @@ impl ObjectNativeCatalog {
     /// decision, and its records are removed once storage shows no participant
     /// needs them ([`remove_if_finished`]).
     pub(super) async fn recover(&self) -> CatalogResult<()> {
+        // A replica writes nothing: it serves what is prepared from each
+        // transaction's decision instead (see `views`).
+        if self.config.access == super::Access::Replica {
+            return Ok(());
+        }
         let listed = self
             .store
             .list_with_delimiter(Some(&self.transactions))
@@ -667,6 +880,9 @@ impl ObjectNativeCatalog {
         // Records survive while a log holds their transaction prepared, so a
         // prepared transaction without them means its outcome is lost.
         for domain in self.domains() {
+            if domain.writer_generation().await.is_none() {
+                continue;
+            }
             if let Some((txn, _)) = domain
                 .unresolved()
                 .await
@@ -694,7 +910,10 @@ impl ObjectNativeCatalog {
             };
             if let Some(commit) = decision {
                 for domain in self.domains() {
-                    if !prepared.contains(&domain.folder) {
+                    // A log another instance writes is resolved by that instance.
+                    if !prepared.contains(&domain.folder)
+                        || domain.writer_generation().await.is_none()
+                    {
                         continue;
                     }
                     for (_, footprint) in domain
@@ -791,7 +1010,7 @@ impl ObjectNativeCatalog {
     ) {
         let store = Arc::clone(&self.store);
         let data_store = self.data_store();
-        let prefix = self.datasets.clone().join(folder);
+        let prefix = self.log_prefix(folder);
         let grace = self.config.dropped_grace;
         let name = name.to_string();
         let folder = folder.to_string();
@@ -834,6 +1053,67 @@ impl ObjectNativeCatalog {
                 }
             }
         });
+    }
+    /// Whether all tables route to one log. Empty inputs share no commit work.
+    /// Partitioned overwrite callers use this to retain prepared files whenever
+    /// a cross-log attempt fails: its durable decision may already be a commit.
+    #[must_use]
+    pub fn tables_share_log<'a>(&self, tables: impl IntoIterator<Item = &'a str>) -> bool {
+        let mut tables = tables.into_iter();
+        let Some(first) = tables.next() else {
+            return true;
+        };
+        let domain = self.for_table(first);
+        tables.all(|id| Arc::ptr_eq(&domain, &self.for_table(id)))
+    }
+
+    /// Commit `overwrites` atomically: one record when the tables share a log,
+    /// otherwise the intent protocol across their logs.
+    /// # Errors
+    /// Returns an error when an overwrite is invalid or the transaction cannot commit.
+    pub async fn commit_overwrites(
+        &self,
+        overwrites: &[super::OverwriteCommit<'_>],
+    ) -> CatalogResult<()> {
+        let Some(first) = overwrites.first() else {
+            return Ok(());
+        };
+        let domain = self.for_table(first.table_id);
+        if overwrites
+            .iter()
+            .any(|overwrite| !Arc::ptr_eq(&self.for_table(overwrite.table_id), &domain))
+        {
+            let mut groups: Vec<(Arc<Domain>, Vec<&super::OverwriteCommit<'_>>)> = Vec::new();
+            for overwrite in overwrites {
+                let domain = self.for_table(overwrite.table_id);
+                if let Some((_, entries)) = groups
+                    .iter_mut()
+                    .find(|(entry, _)| Arc::ptr_eq(entry, &domain))
+                {
+                    entries.push(overwrite);
+                } else {
+                    groups.push((domain, vec![overwrite]));
+                }
+            }
+            return self
+                .commit_across(
+                    groups
+                        .into_iter()
+                        .map(|(domain, entries)| {
+                            (domain, super::TransactionChanges::Overwrites(entries))
+                        })
+                        .collect(),
+                )
+                .await;
+        }
+        domain.commit_overwrites(overwrites).await
+    }
+    /// Discard every change buffered on the log that holds `table_id` and stop
+    /// it until a background reopen reads back what committed. For a write that
+    /// buffered changes for several tables in a deferred scope and failed before
+    /// recording all of them: none of them may commit.
+    pub async fn abandon_pending(&self, table_id: &str) {
+        self.for_table(table_id).abandon_pending().await;
     }
     /// Whether a transaction across datasets is prepared, and not yet resolved,
     /// with `table_id` in its footprint: its commit would add the files its
@@ -945,5 +1225,24 @@ impl ObjectNativeCatalog {
             .await
             .map_err(invalid)?
             .last_modified)
+    }
+}
+
+#[cfg(test)]
+mod message_tests {
+    #[test]
+    fn an_unapplied_outcome_says_the_datasets_stop_until_a_restart() {
+        assert_eq!(
+            super::unapplied_outcome_message("t1", true, "storage is unavailable"),
+            "Cayenne object-native metastore recorded the outcome of transaction t1 across datasets (committed) but could not apply it, so its datasets stop updating until spiced restarts, which applies it: storage is unavailable"
+        );
+    }
+
+    #[test]
+    fn a_taken_over_outcome_says_the_new_writer_applies_it_with_no_restart() {
+        assert_eq!(
+            super::taken_over_outcome_message("t1", false),
+            "Cayenne object-native metastore recorded the outcome of transaction t1 across datasets (aborted), and another instance took over writing one of its datasets before this one applied it there; that instance applies the outcome when it takes the dataset over, so no restart is needed"
+        );
     }
 }

@@ -337,7 +337,12 @@ impl ProviderChangeSinkBackend {
         }
     }
 
-    async fn append_cdc(
+    /// Upsert `rows` of `batch` through the provider's insert path, under the
+    /// shared write lock.
+    ///
+    /// # Errors
+    /// Returns an error if the insert fails.
+    pub async fn append_cdc(
         &self,
         batch: &CdcBatch,
         rows: &[usize],
@@ -381,7 +386,11 @@ impl ProviderChangeSinkBackend {
         perform_change_write_maintenance(&self.context.table).await
     }
 
-    async fn delete_cdc(
+    /// Delete the rows `rows` of `batch` name, under the shared write lock.
+    ///
+    /// # Errors
+    /// Returns an error if the delete fails or a row has no primary key.
+    pub async fn delete_cdc(
         &self,
         batch: &CdcBatch,
         rows: &[usize],

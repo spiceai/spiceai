@@ -830,3 +830,704 @@ async fn an_object_native_durable_cdc_write_commits_its_position_with_its_data()
         Some(b"lsn 7".to_vec())
     );
 }
+
+/// A CDC batch of `changes` (`(op, id, region)`, `op` one of `c`, `u`, `d`) for
+/// a table of `schema`, keyed by `id`.
+fn partitioned_changes(schema: &SchemaRef, changes: &[(&str, i64, &str)]) -> ChangeBatch {
+    use arrow::{
+        array::{ListArray, StructArray},
+        buffer::OffsetBuffer,
+    };
+    let count = i32::try_from(changes.len()).expect("few changes");
+    let keys = ListArray::try_new(
+        Arc::new(Field::new("item", DataType::Utf8, false)),
+        OffsetBuffer::new((0..=count).collect::<Vec<_>>().into()),
+        Arc::new(StringArray::from(vec!["id"; changes.len()])),
+        None,
+    )
+    .expect("keys");
+    let rows = RecordBatch::try_new(
+        Arc::clone(schema),
+        vec![
+            Arc::new(Int64Array::from(
+                changes.iter().map(|(_, id, _)| *id).collect::<Vec<_>>(),
+            )),
+            Arc::new(StringArray::from(
+                changes
+                    .iter()
+                    .map(|(_, _, region)| *region)
+                    .collect::<Vec<_>>(),
+            )),
+        ],
+    )
+    .expect("rows");
+    let record = RecordBatch::try_new(
+        Arc::new(data_components::cdc::changes_schema(schema)),
+        vec![
+            Arc::new(StringArray::from(
+                changes.iter().map(|(op, _, _)| *op).collect::<Vec<_>>(),
+            )),
+            Arc::new(keys),
+            Arc::new(StructArray::from(rows)),
+        ],
+    )
+    .expect("source changes");
+    ChangeBatch::cdc(CdcBatch::try_new(record).expect("CDC batch"))
+}
+
+/// A table partitioned by `region` in the object-native metastore, on an
+/// in-memory store, with the insert strategy the accelerator gives it.
+struct ObjectNativePartitioned {
+    store: Arc<dyn object_store::ObjectStore>,
+    catalog: Arc<cayenne::metastore::object_native::ObjectNativeCatalog>,
+    parent_id: String,
+    schema: SchemaRef,
+    table: Arc<dyn TableProvider>,
+}
+
+/// [`ObjectNativePartitioned`] named `regions`, of `id` and `region`, keyed by
+/// `id` (upsert).
+async fn object_native_partitioned(ctx: &SessionContext) -> ObjectNativePartitioned {
+    object_native_partitioned_on(
+        ctx,
+        Arc::new(object_store::memory::InMemory::new()),
+        cayenne_metastore_actions::proto::LogShape::Dataset,
+        cayenne::metastore::object_native::NativeCatalogConfig::default(),
+    )
+    .await
+}
+
+async fn object_native_partitioned_on(
+    ctx: &SessionContext,
+    store: Arc<dyn object_store::ObjectStore>,
+    shape: cayenne_metastore_actions::proto::LogShape,
+    config: cayenne::metastore::object_native::NativeCatalogConfig,
+) -> ObjectNativePartitioned {
+    use cayenne::metastore::object_native::{ObjectNativeCatalog, new_dataset_folder};
+    use runtime_table_partition::expression::PartitionedBy;
+
+    let catalog = Arc::new(
+        ObjectNativeCatalog::open_or_create_at_with_config(
+            Arc::clone(&store),
+            object_store::path::Path::from("state/cayenne/v1/catalog"),
+            "s3://bucket/state/cayenne/v1",
+            config,
+        )
+        .await
+        .expect("object-native catalog"),
+    );
+    let data_url = format!(
+        "s3://bucket/{}/{}/data",
+        catalog.datasets_prefix(),
+        new_dataset_folder("regions")
+    );
+    let object_store = cayenne::metadata::ObjectStoreConfig {
+        url: url::Url::parse(&data_url).expect("data url"),
+        store: Arc::clone(&store),
+    };
+    let schema: SchemaRef = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("region", DataType::Utf8, false),
+    ]));
+    let on_conflict = Some(OnConflict::Upsert(ColumnReference::new(vec!["id".into()])));
+    let vortex_config = VortexConfig {
+        cdc_durability: CdcDurability::File,
+        deletion_mode: DeletionMode::Key,
+        compaction_background_interval_ms: 0,
+        ..VortexConfig::default()
+    };
+    let parent_options = CreateTableOptions {
+        table_name: "regions".into(),
+        schema: Arc::clone(&schema),
+        primary_key: vec!["id".into()],
+        on_conflict: on_conflict.clone(),
+        base_path: data_url.clone(),
+        partition_column: None,
+        vortex_config: vortex_config.clone(),
+    };
+    // The provider's create path chooses the dataset-log shape; the
+    // partition-log shape is chosen only through the catalog's internal API.
+    let parent_id = match shape {
+        cayenne_metastore_actions::proto::LogShape::Dataset => CayenneTableProviderBuilder::new(
+            Arc::clone(&catalog) as Arc<dyn MetadataCatalog>,
+            ctx.runtime_env(),
+        )
+        .with_object_store(object_store.clone())
+        .create(parent_options)
+        .await
+        .expect("create the partitioned table")
+        .table_id()
+        .to_string(),
+        cayenne_metastore_actions::proto::LogShape::Partition => catalog
+            .create_table_with_log_shape(parent_options, shape)
+            .await
+            .expect("create the partitioned table in the partition-log shape"),
+    };
+    let partition_by = vec![PartitionedBy {
+        name: "region".into(),
+        expression: col("region"),
+    }];
+    let creator = Arc::new(
+        cayenne::CayennePartitionCreator::new(
+            "regions".into(),
+            std::path::PathBuf::from(&data_url),
+            partition_by.clone(),
+            Arc::clone(&schema),
+            Arc::clone(&catalog) as Arc<dyn MetadataCatalog>,
+            parent_id.clone(),
+            datafusion_table_providers::UnsupportedTypeAction::Error,
+            Vec::new(),
+            None,
+            vortex_config,
+            Some(object_store),
+            vec!["id".into()],
+            on_conflict,
+            ctx.runtime_env(),
+        )
+        .with_direct_partition_writes(),
+    );
+    let partitioned = PartitionTableProvider::new(creator, partition_by, Arc::clone(&schema))
+        .await
+        .expect("partitioned table");
+    let strategy = Arc::new(
+        crate::partitioned_insert_strategy::CayennePartitionedInsertStrategy::new(
+            crate::partitioned_insert_strategy::PartitionCommits::ObjectNative {
+                catalog: Arc::clone(&catalog) as Arc<dyn MetadataCatalog>,
+                table_id: parent_id.clone(),
+            },
+            std::path::PathBuf::from(&data_url),
+            partitioned.write_coordinator(),
+        ),
+    );
+    let table: Arc<dyn TableProvider> = Arc::new(partitioned.with_insert_strategy(strategy));
+    ObjectNativePartitioned {
+        store,
+        catalog,
+        parent_id,
+        schema,
+        table,
+    }
+}
+
+/// With the object-native metastore, a CDC batch into a partitioned table whose
+/// rows land in several partitions commits its last change, across every
+/// partition it reaches, in one record of the dataset's log with the batch's
+/// source position, and the partitions' child tables are on that one log. No
+/// record holds the position without data, and every row is there afterwards.
+#[tokio::test]
+async fn an_object_native_partitioned_cdc_write_commits_its_position_with_its_data() {
+    let ctx = SessionContext::new();
+    let ObjectNativePartitioned {
+        store,
+        catalog,
+        schema,
+        table,
+        ..
+    } = object_native_partitioned(&ctx).await;
+    let backend = CayennePartitionedChangeSinkBackend::try_new(&ChangeSinkContext::new(
+        TableReference::bare("regions"),
+        Arc::clone(&table),
+    ))
+    .expect("partitioned object-native backend");
+    let sink = ChangeSink::new(backend, ctx.clone(), &Handle::current(), 2);
+
+    let (reader, _) = object_store_occ::headlog::Reader::open(
+        Arc::clone(&store),
+        object_native_log(&store, "regions").await,
+    )
+    .await
+    .expect("open head log");
+    let before = reader.state().head.commit;
+
+    // An insert-only batch across three partitions, then a batch that upserts
+    // into two partitions and deletes from a third.
+    let batches = [
+        (
+            vec![
+                ("c", 1, "eu"),
+                ("c", 2, "us"),
+                ("c", 3, "ap"),
+                ("c", 4, "eu"),
+            ],
+            "lsn 7",
+        ),
+        (
+            vec![("u", 1, "us"), ("c", 5, "us"), ("d", 3, "ap")],
+            "lsn 8",
+        ),
+    ];
+    for (changes, lsn) in batches {
+        // Warm just the old partition before moving its key, so independently
+        // aged child scan views cannot conceal a duplicate in the full scan.
+        if lsn == "lsn 8" {
+            ctx.read_table(Arc::clone(&table))
+                .expect("read old partition")
+                .filter(col("region").eq(lit("eu")))
+                .expect("old partition filter")
+                .collect()
+                .await
+                .expect("warm old partition");
+        }
+        let saver = Arc::clone(&catalog);
+        let position: runtime_acceleration::change_sink::PositionWrite = Box::pin(async move {
+            saver
+                .set_sidecar_value(
+                    "spice_sys_applied_lsn/regions",
+                    Some(lsn.as_bytes().to_vec()),
+                )
+                .await
+                .map_err(|error| Box::new(error) as Box<dyn std::error::Error + Send + Sync>)
+        });
+        let receipt = sink
+            .reserve()
+            .await
+            .expect("capacity")
+            .submit_with_position(
+                partitioned_changes(&schema, &changes),
+                WriteOptions {
+                    recovery: Recovery::Durable,
+                    ..WriteOptions::default()
+                },
+                Some(position),
+            )
+            .expect("admit CDC")
+            .wait()
+            .await
+            .expect("CDC receipt");
+        receipt.published().await.expect("CDC publication");
+    }
+
+    let records = object_native_records_after(&store, "regions", before).await;
+    let with_position: Vec<_> = records
+        .iter()
+        .filter(|kinds| kinds.contains(&"AdvanceSourcePosition"))
+        .collect();
+    assert_eq!(with_position.len(), 2, "records: {records:?}");
+    for record in &with_position {
+        assert!(
+            record.iter().any(|kind| *kind != "AdvanceSourcePosition"
+                && *kind != "AdvanceSeq"
+                && *kind != "CreateTable"
+                && *kind != "AddPartition"),
+            "the position must commit with the data it covers, records: {records:?}"
+        );
+    }
+    // The first batch's one change reached three partitions: one record holds
+    // all of them with its position.
+    assert!(
+        with_position[0]
+            .iter()
+            .filter(|kind| **kind != "AdvanceSourcePosition" && **kind != "AdvanceSeq")
+            .count()
+            >= 3,
+        "the first batch's record must hold every partition's write, records: {records:?}"
+    );
+    assert_eq!(
+        catalog
+            .sidecar_value("spice_sys_applied_lsn/regions")
+            .await
+            .expect("read"),
+        Some(b"lsn 8".to_vec())
+    );
+    // The three partitions' child tables are on the dataset's one log.
+    assert!(
+        records
+            .iter()
+            .flatten()
+            .filter(|kind| **kind == "CreateTable")
+            .count()
+            == 3,
+        "records: {records:?}"
+    );
+    let rows = collect(
+        ctx.read_table(Arc::clone(&table))
+            .expect("read")
+            .sort(vec![col("id").sort(true, false)])
+            .expect("sort")
+            .create_physical_plan()
+            .await
+            .expect("plan"),
+        ctx.task_ctx(),
+    )
+    .await
+    .expect("rows");
+    let ids: Vec<i64> = rows
+        .iter()
+        .flat_map(|batch| {
+            batch
+                .column(0)
+                .as_primitive::<arrow::datatypes::Int64Type>()
+                .values()
+                .to_vec()
+        })
+        .collect();
+    assert_eq!(ids, vec![1, 2, 4, 5]);
+}
+
+/// Rows `(id, region)` for a table of `schema`.
+fn region_rows(schema: &SchemaRef, rows: &[(i64, &str)]) -> RecordBatch {
+    RecordBatch::try_new(
+        Arc::clone(schema),
+        vec![
+            Arc::new(Int64Array::from(
+                rows.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            )),
+            Arc::new(StringArray::from(
+                rows.iter().map(|(_, region)| *region).collect::<Vec<_>>(),
+            )),
+        ],
+    )
+    .expect("rows")
+}
+
+/// Write `rows` into `table` with `op` and wait for the write to finish.
+async fn write_regions(
+    ctx: &SessionContext,
+    table: &Arc<dyn TableProvider>,
+    schema: &SchemaRef,
+    rows: &[(i64, &str)],
+    op: InsertOp,
+) {
+    let input = MemorySourceConfig::try_new_exec(
+        &[vec![region_rows(schema, rows)]],
+        Arc::clone(schema),
+        None,
+    )
+    .expect("input");
+    let plan = table
+        .insert_into(&ctx.state(), input, op)
+        .await
+        .expect("insert plan");
+    collect(plan, ctx.task_ctx()).await.expect("write");
+}
+
+/// The ids `table` answers with, in order.
+async fn region_ids(ctx: &SessionContext, table: &Arc<dyn TableProvider>) -> Vec<i64> {
+    let rows = collect(
+        ctx.read_table(Arc::clone(table))
+            .expect("read")
+            .sort(vec![col("id").sort(true, false)])
+            .expect("sort")
+            .create_physical_plan()
+            .await
+            .expect("plan"),
+        ctx.task_ctx(),
+    )
+    .await
+    .expect("rows");
+    rows.iter()
+        .flat_map(|batch| {
+            batch
+                .column(0)
+                .as_primitive::<arrow::datatypes::Int64Type>()
+                .values()
+                .to_vec()
+        })
+        .collect()
+}
+
+/// With the object-native metastore, an overwrite of a partitioned table
+/// commits every partition's overwrite in one record of the dataset's log,
+/// even when another task commits a change to one of the dataset's tables
+/// (here a statistics write, as the background maintenance after a write
+/// makes) while the overwrite is recording its partitions: no record holds
+/// some partitions' overwrite without the others, so a crash never leaves the
+/// partitions at different generations.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_object_native_partitioned_overwrite_commits_every_partition_in_one_record() {
+    let ctx = SessionContext::new();
+    let ObjectNativePartitioned {
+        store,
+        catalog,
+        parent_id,
+        schema,
+        table,
+    } = object_native_partitioned(&ctx).await;
+    write_regions(
+        &ctx,
+        &table,
+        &schema,
+        &[(1, "eu"), (2, "us"), (3, "eu"), (4, "us")],
+        InsertOp::Append,
+    )
+    .await;
+    let partitions = catalog
+        .get_partitions(&parent_id)
+        .await
+        .expect("the partitions");
+    assert_eq!(partitions.len(), 2, "partitions: {partitions:?}");
+    let child = catalog
+        .get_table(&cayenne::partition_naming::partition_child_table_name(
+            "regions",
+            &partitions[0].composite_key(),
+        ))
+        .await
+        .expect("a partition's table");
+
+    let (reader, _) = object_store_occ::headlog::Reader::open(
+        Arc::clone(&store),
+        object_native_log(&store, "regions").await,
+    )
+    .await
+    .expect("open head log");
+    let before = reader.state().head.commit;
+
+    // Between the partitions' overwrites, a task outside the write commits
+    // statistics for one of the partitions.
+    let writer = Arc::clone(&catalog);
+    let (ran_tx, ran_rx) = tokio::sync::oneshot::channel();
+    crate::partitioned_insert_strategy::DURING_PARTITION_OVERWRITE_COMMIT
+        .lock()
+        .push((
+            parent_id.clone(),
+            Box::pin(async move {
+                tokio::spawn(async move {
+                    writer
+                        .upsert_table_statistics(&cayenne::metadata::TableStatistics {
+                            table_id: child.table_id,
+                            statistics_blob: vec![1, 2, 3],
+                            num_rows: 2,
+                            num_rows_exact: true,
+                            ndv_sketches: None,
+                        })
+                        .await
+                        .expect("statistics write");
+                })
+                .await
+                .expect("statistics task");
+                let _ = ran_tx.send(());
+            }),
+        ));
+
+    write_regions(
+        &ctx,
+        &table,
+        &schema,
+        &[(10, "eu"), (11, "us")],
+        InsertOp::Overwrite,
+    )
+    .await;
+    ran_rx
+        .await
+        .expect("the statistics write ran between the partitions' overwrites");
+
+    let records = object_native_records_after(&store, "regions", before).await;
+    let overwrites: Vec<usize> = records
+        .iter()
+        .map(|kinds| {
+            kinds
+                .iter()
+                .filter(|kind| **kind == "SetCurrentSnapshot")
+                .count()
+        })
+        .filter(|count| *count > 0)
+        .collect();
+    assert_eq!(
+        overwrites,
+        vec![2],
+        "both partitions' overwrites must be in one record, records: {records:?}"
+    );
+    assert!(
+        records
+            .iter()
+            .flatten()
+            .any(|kind| *kind == "SetTableStats"),
+        "the statistics write committed, records: {records:?}"
+    );
+    assert_eq!(region_ids(&ctx, &table).await, vec![10, 11]);
+    // The dataset-log shape keeps every partition on the dataset's log.
+    let partition_logs: Vec<String> =
+        futures::TryStreamExt::try_collect::<Vec<_>>(futures::TryStreamExt::map_ok(
+            store.list(Some(&object_store::path::Path::from(
+                "state/cayenne/v1/datasets",
+            ))),
+            |meta| meta.location.to_string(),
+        ))
+        .await
+        .expect("list the location")
+        .into_iter()
+        .filter(|key| key.contains("/partitions/"))
+        .collect();
+    assert_eq!(partition_logs, Vec::<String>::new());
+}
+
+/// A decision reaches storage but cannot be acknowledged. The real overwrite
+/// sink must retain its files so reopening can serve the committed replacement.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_partition_log_overwrite_retains_files_after_an_unknown_decision() {
+    use cayenne::metastore::object_native::{NativeCatalogConfig, ObjectNativeCatalog};
+    use object_store_sim::{
+        Op,
+        fault::{Fault, FaultStore},
+    };
+    let ctx = SessionContext::new();
+    let faults = Arc::new(FaultStore::new(Arc::new(
+        object_store::memory::InMemory::new(),
+    )));
+    let store: Arc<dyn object_store::ObjectStore> =
+        Arc::clone(&faults) as Arc<dyn object_store::ObjectStore>;
+    let setup = tokio::time::timeout(
+        Duration::from_secs(10),
+        object_native_partitioned_on(
+            &ctx,
+            Arc::clone(&store),
+            cayenne_metastore_actions::proto::LogShape::Partition,
+            NativeCatalogConfig {
+                transaction_deadline: std::time::Duration::from_millis(300),
+                ..NativeCatalogConfig::default()
+            },
+        ),
+    )
+    .await
+    .expect("partitioned setup completed");
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        write_regions(
+            &ctx,
+            &setup.table,
+            &setup.schema,
+            &[(1, "eu"), (2, "us")],
+            InsertOp::Append,
+        ),
+    )
+    .await
+    .expect("initial partitioned append completed");
+    let replacement: Vec<_> = (10_000..13_000)
+        .map(|id| (id, if id % 2 == 0 { "eu" } else { "us" }))
+        .collect();
+    faults.arm(
+        Op::Create,
+        |p| p.as_ref().ends_with("/decision"),
+        Fault::DropResponse,
+    );
+    faults.fail_while(Op::Get, |p| p.as_ref().ends_with("/decision"));
+    let input = MemorySourceConfig::try_new_exec(
+        &[vec![region_rows(&setup.schema, &replacement)]],
+        Arc::clone(&setup.schema),
+        None,
+    )
+    .expect("input");
+    let plan = setup
+        .table
+        .insert_into(&ctx.state(), input, InsertOp::Overwrite)
+        .await
+        .expect("overwrite plan");
+    // The coordinator retries its decision until the 300 ms deadline, then
+    // tries to record an abort three times with backoff before it reports the
+    // outcome unknown: about 3 s on this store.
+    let error = tokio::time::timeout(Duration::from_secs(15), collect(plan, ctx.task_ctx()))
+        .await
+        .expect("the unknown decision is reported without entering rollback")
+        .expect_err("decision acknowledgement lost");
+    assert!(error.to_string().contains("is unknown"), "{error}");
+    faults.clear_rules();
+    let catalog = Arc::new(
+        ObjectNativeCatalog::open_or_create_at(
+            Arc::clone(&store),
+            object_store::path::Path::from("state/cayenne/v1/catalog"),
+            "s3://bucket/state/cayenne/v1",
+        )
+        .await
+        .expect("reopen"),
+    );
+    let recovered = tokio::time::timeout(
+        Duration::from_secs(10),
+        recovered_regions_after_parent_sweep(&ctx, &store, catalog, &setup.parent_id),
+    )
+    .await
+    .expect("recovery scan completed");
+    assert_eq!(
+        recovered,
+        replacement
+            .iter()
+            .map(|(id, region)| (*id, (*region).to_string()))
+            .collect::<Vec<_>>()
+    );
+}
+
+async fn recovered_regions_after_parent_sweep(
+    ctx: &SessionContext,
+    store: &Arc<dyn object_store::ObjectStore>,
+    catalog: Arc<cayenne::metastore::object_native::ObjectNativeCatalog>,
+    parent_id: &str,
+) -> Vec<(i64, String)> {
+    let parent_metadata = catalog.get_table("regions").await.expect("parent entry");
+    let parent = CayenneTableProviderBuilder::new(
+        Arc::clone(&catalog) as Arc<dyn MetadataCatalog>,
+        ctx.runtime_env(),
+    )
+    .with_object_store(cayenne::metadata::ObjectStoreConfig {
+        url: url::Url::parse(&parent_metadata.path).expect("parent URL"),
+        store: Arc::clone(store),
+    })
+    .open("regions")
+    .await
+    .expect("parent provider");
+    parent.set_orphan_age_floor(Duration::ZERO);
+    let sweep = parent
+        .sweep_orphan_files_now()
+        .await
+        .expect("parent orphan sweep");
+    assert_eq!(
+        (sweep.skipped, sweep.retired, sweep.retired_index_runs),
+        (None, Vec::<String>::new(), Vec::<String>::new())
+    );
+    let mut recovered = Vec::new();
+    for partition in catalog.get_partitions(parent_id).await.expect("partitions") {
+        let name = cayenne::partition_naming::partition_child_table_name(
+            "regions",
+            &partition.composite_key(),
+        );
+        let metadata = catalog.get_table(&name).await.expect("child entry");
+        let files = catalog
+            .get_snapshot_files(&metadata.table_id, &metadata.current_snapshot_id)
+            .await
+            .expect("committed manifest");
+        // The replacement is file-backed, so the scan below reads the files the
+        // committed decision names, which the failed write must not delete.
+        assert!(!files.is_empty(), "{name}'s replacement is in data files");
+        assert_eq!(
+            catalog
+                .get_inlined_data(&metadata.table_id)
+                .await
+                .expect("inlined rows")
+                .len(),
+            0,
+            "{name} holds no inlined rows"
+        );
+        let table = CayenneTableProviderBuilder::new(
+            Arc::clone(&catalog) as Arc<dyn MetadataCatalog>,
+            ctx.runtime_env(),
+        )
+        .with_object_store(cayenne::metadata::ObjectStoreConfig {
+            url: url::Url::parse(&partition.path).expect("url"),
+            store: Arc::clone(store),
+        })
+        .open(&name)
+        .await
+        .expect("open committed child");
+        let batches = ctx
+            .read_table(Arc::new(table))
+            .expect("scan")
+            .collect()
+            .await
+            .expect("committed files still exist");
+        for batch in batches {
+            let ids = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("id");
+            let regions = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .expect("region");
+            for row in 0..batch.num_rows() {
+                recovered.push((ids.value(row), regions.value(row).to_string()));
+            }
+        }
+    }
+    recovered.sort();
+    recovered
+}

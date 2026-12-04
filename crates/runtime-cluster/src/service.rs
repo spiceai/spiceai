@@ -768,9 +768,13 @@ impl PartitionService {
     /// next call; one whose load failed or whose report was lost, once the
     /// wait has passed.
     ///
+    /// A table whose partitions cannot be encoded, such as a dataset that
+    /// failed to load, is left out; the other tables are still brought in line.
+    ///
     /// # Errors
     ///
-    /// Returns an error if a partition value cannot be encoded.
+    /// Returns the first error encoding a table's partition value, after
+    /// every other table has been brought in line.
     pub async fn resync_executors(
         &self,
         ops: &dyn PartitionOperations,
@@ -783,7 +787,8 @@ impl PartitionService {
         let Some(app) = self.app.read().await.clone() else {
             return Ok(());
         };
-        for (table, _) in partitioned_tables(&app) {
+        let mut first_error = None;
+        'tables: for (table, _) in partitioned_tables(&app) {
             let Some(metadata) = self.partition_store.get_cached_table_metadata(&table) else {
                 continue;
             };
@@ -793,9 +798,16 @@ impl PartitionService {
                     continue;
                 }
                 let bytes =
-                    partition_value_to_bytes(partition.partition_value.clone(), &table, ops)
+                    match partition_value_to_bytes(partition.partition_value.clone(), &table, ops)
                         .await
-                        .context(PartitionValueConversionSnafu)?;
+                        .context(PartitionValueConversionSnafu)
+                    {
+                        Ok(bytes) => bytes,
+                        Err(err) => {
+                            first_error.get_or_insert(err);
+                            continue 'tables;
+                        }
+                    };
                 for executor_id in &partition.assigned_executors {
                     assigned
                         .entry(executor_id.clone())
@@ -866,7 +878,7 @@ impl PartitionService {
                 }
             }
         }
-        Ok(())
+        first_error.map_or(Ok(()), Err)
     }
 }
 
@@ -2313,16 +2325,122 @@ mod tests {
     }
 
     fn partitioned_app(table: &str) -> Arc<App> {
-        let mut dataset = spicepod::component::dataset::Dataset::new("memory:data", table);
-        dataset.acceleration = Some(spicepod::acceleration::Acceleration {
-            enabled: true,
-            partition_by: vec![PartitionedBy {
-                name: "date".to_string(),
-                expression: "date".to_string(),
-            }],
-            ..spicepod::acceleration::Acceleration::default()
-        });
-        Arc::new(app::AppBuilder::new("test").with_dataset(dataset).build())
+        partitioned_app_of(&[table])
+    }
+
+    /// An app whose datasets are `tables`, in that order, each partitioned by `date`.
+    fn partitioned_app_of(tables: &[&str]) -> Arc<App> {
+        let mut builder = app::AppBuilder::new("test");
+        for table in tables {
+            let mut dataset = spicepod::component::dataset::Dataset::new("memory:data", *table);
+            dataset.acceleration = Some(spicepod::acceleration::Acceleration {
+                enabled: true,
+                partition_by: vec![PartitionedBy {
+                    name: "date".to_string(),
+                    expression: "date".to_string(),
+                }],
+                ..spicepod::acceleration::Acceleration::default()
+            });
+            builder = builder.with_dataset(dataset);
+        }
+        Arc::new(builder.build())
+    }
+
+    /// Like [`EmptySourceOps`], except that `unloaded`'s partition expressions
+    /// cannot be resolved, as for a dataset that failed to load.
+    struct UnloadedTableOps {
+        unloaded: TableReference,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::context::PartitionExprResolver for UnloadedTableOps {
+        async fn try_parse_expr(
+            &self,
+            tbl: &TableReference,
+            expr: &str,
+        ) -> std::result::Result<::datafusion_expr::Expr, datafusion::error::DataFusionError>
+        {
+            if *tbl == self.unloaded {
+                return Err(datafusion::error::DataFusionError::Plan(format!(
+                    "Table {tbl} not found when parsing expression"
+                )));
+            }
+            EmptySourceOps.try_parse_expr(tbl, expr).await
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::context::PartitionDiscoverer for UnloadedTableOps {
+        async fn table_partition_values(
+            &self,
+            table: &TableReference,
+            partition_by: &[PartitionedBy],
+        ) -> std::result::Result<Vec<PartitionValue>, Box<dyn std::error::Error + Send + Sync>>
+        {
+            EmptySourceOps
+                .table_partition_values(table, partition_by)
+                .await
+        }
+    }
+
+    /// A table whose partitions cannot be encoded (its dataset failed to load)
+    /// does not keep the other tables' lost assignments from being sent again.
+    #[tokio::test(start_paused = true)]
+    async fn an_unencodable_table_does_not_stop_resending_the_others() {
+        let store = make_store().await;
+        setup_table(
+            &store,
+            "unloaded",
+            vec![assigned_partition("date", "9", "exec1")],
+        )
+        .await;
+        setup_table(&store, "t", vec![assigned_partition("date", "1", "exec1")]).await;
+        let registry = Arc::new(ExecutorRegistry::new(
+            Arc::clone(&store),
+            make_store().await,
+        ));
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        let handles = registry
+            .register("exec1".to_string(), "p1", None, tx)
+            .await
+            .handles;
+        let mut updates = ack_and_forward(rx, handles.pending_acks);
+        // `unloaded` comes first, so it is visited before `t`.
+        let service = PartitionService::new(
+            Arc::clone(&store),
+            Arc::clone(&registry),
+            Arc::new(tokio::sync::RwLock::new(Some(partitioned_app_of(&[
+                "unloaded", "t",
+            ])))),
+        );
+        let tracker = PartitionLoadTracker::new();
+        let table = TableReference::parse_str("t");
+        let ops = UnloadedTableOps {
+            unloaded: TableReference::parse_str("unloaded"),
+        };
+        let error = service
+            .resync_executors(&ops, &tracker)
+            .await
+            .expect_err("the unencodable table is reported");
+        assert!(
+            error.to_string().contains("Table unloaded not found"),
+            "{error}"
+        );
+        let update = updates
+            .try_recv()
+            .expect("the other table's lost assignment is sent");
+        assert_eq!(
+            update.new_partitions.keys().collect::<Vec<_>>(),
+            vec!["t"],
+            "{update:?}"
+        );
+        assert_eq!(
+            update.new_partitions["t"].items,
+            vec![encoded(&table, "1").await.to_vec()]
+        );
+        updates
+            .try_recv()
+            .expect_err("nothing is sent for the unencodable table");
     }
 
     async fn encoded(table: &TableReference, value: &str) -> bytes::Bytes {

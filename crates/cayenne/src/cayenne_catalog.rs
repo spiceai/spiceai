@@ -2641,6 +2641,10 @@ impl MetadataCatalog for CayenneCatalog {
         crate::catalog::DataWriteGate::open()
     }
 
+    async fn partition_snapshot(&self, _table_id: &str) -> CatalogResult<Option<u64>> {
+        // One SQLite metastore holds every partition, read together.
+        Ok(None)
+    }
     async fn follow_commits(
         &self,
         _table_id: &str,

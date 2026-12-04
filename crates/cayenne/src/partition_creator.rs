@@ -21,11 +21,16 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use datafusion::common::DFSchema;
 use datafusion::common::arrow::datatypes::SchemaRef;
+use datafusion::common::{
+    DFSchema,
+    tree_node::{Transformed, TreeNode},
+};
 use datafusion::error::DataFusionError;
 use datafusion::execution::runtime_env::RuntimeEnv;
 use datafusion::logical_expr::TableProviderFilterPushDown;
+use datafusion::logical_expr::{ExprSchemable, simplify::SimplifyContext};
+use datafusion::optimizer::simplify_expressions::ExprSimplifier;
 use datafusion::prelude::Expr;
 use datafusion::scalar::ScalarValue;
 use datafusion_table_providers::UnsupportedTypeAction;
@@ -41,6 +46,8 @@ use crate::{
     CayenneContext, CayenneTableProviderBuilder, MetadataCatalog, PartitionMetadata, ScanViewReuse,
     TimeRetentionFilterBuilder, metadata,
 };
+
+mod update;
 
 /// The partition column labels a Cayenne table records for each of its
 /// partitions: the column name for a plain column expression, otherwise the
@@ -68,6 +75,10 @@ pub fn partition_column_labels(partition_by: &[PartitionedBy]) -> Vec<String> {
 /// accelerator's tables are targets for the accelerated dual-write path
 /// ([`Self::with_direct_partition_writes`]).
 pub struct CayennePartitionCreator {
+    assignment_scoped: bool,
+    recreate_initial: bool,
+    recreated:
+        parking_lot::Mutex<std::collections::HashMap<Vec<String>, Arc<tokio::sync::OnceCell<()>>>>,
     table_name: String,
     base_path: PathBuf,
     partition_by: Vec<PartitionedBy>,
@@ -127,6 +138,33 @@ impl std::fmt::Debug for CayennePartitionCreator {
 }
 
 impl CayennePartitionCreator {
+    /// Whether a primary key can occur in more than one partition.
+    #[must_use]
+    pub fn keys_can_move_partitions(&self) -> bool {
+        Self::partition_column_outside_primary_key(&self.primary_key, &self.partition_by).is_some()
+    }
+
+    /// First partition expression's non-key column, if keys can move partitions.
+    /// Column names compare exactly, as they do when selecting the append sink.
+    #[must_use]
+    pub fn partition_column_outside_primary_key(
+        primary_key: &[String],
+        partition_by: &[PartitionedBy],
+    ) -> Option<String> {
+        if primary_key.is_empty() {
+            return None;
+        }
+        partition_by.iter().find_map(|partition| {
+            partition
+                .expression
+                .column_refs()
+                .into_iter()
+                .filter(|column| !primary_key.contains(&column.name))
+                .map(|column| column.name.clone())
+                .min()
+        })
+    }
+
     /// Create a partition creator that runs no interval compaction and is not a
     /// dual-write target. Both engines that open Cayenne tables opt into a
     /// compaction budget with [`Self::with_background_compaction`]; only the
@@ -152,6 +190,9 @@ impl CayennePartitionCreator {
         let context =
             CayenneContext::new_for_partition_child(&vortex_config, runtime_env, &table_name);
         Self {
+            assignment_scoped: false,
+            recreate_initial: false,
+            recreated: parking_lot::Mutex::new(std::collections::HashMap::new()),
             table_name,
             base_path,
             partition_by,
@@ -171,6 +212,102 @@ impl CayennePartitionCreator {
             scan_view_reuse: ScanViewReuse::UntilInvalidated,
             secondary_indexes: Vec::new(),
         }
+    }
+
+    /// Restrict discovery and creation to this executor's held partition logs.
+    #[must_use]
+    pub fn with_partition_ownership(mut self, enabled: bool) -> Self {
+        self.assignment_scoped = enabled;
+        self
+    }
+
+    /// Recreate only partitions assigned at the first hold, once per creator lifetime.
+    #[must_use]
+    pub fn with_recreate_initial_partitions(mut self, enabled: bool) -> Self {
+        self.recreate_initial = enabled;
+        self
+    }
+
+    async fn recreate_initial_partition(
+        &self,
+        values: &[String],
+        provider: &crate::CayenneTableProvider,
+    ) -> Result<(), creator::Error> {
+        if !self.recreate_initial {
+            return Ok(());
+        }
+        let Some(native) = self
+            .catalog
+            .as_any()
+            .downcast_ref::<crate::metastore::object_native::ObjectNativeCatalog>()
+        else {
+            return Ok(());
+        };
+        if !native.initially_held_partition(&self.table_name, values) {
+            return Ok(());
+        }
+        let once = { Arc::clone(self.recreated.lock().entry(values.to_vec()).or_default()) };
+        // The empty overwrite and the removal of the partition's load state are
+        // one record of its log, so a failure between them cannot leave its
+        // rows gone with a checkpoint that still marks them loaded.
+        once.get_or_try_init(|| async {
+            crate::provider::PreparedOverwrite::recreate_empty(
+                &[provider],
+                native,
+                &provider.metadata().table_name,
+            )
+            .await
+        })
+        .await
+        .boxed()
+        .context(creator::CreatePartitionSnafu)?;
+        Ok(())
+    }
+
+    /// Validate ownership before a write can create files or register a partition.
+    /// # Errors
+    /// Returns a structured catalog error for a partition this executor does not hold.
+    pub fn ensure_partition_held(
+        &self,
+        values: &[ScalarValue],
+    ) -> crate::catalog::CatalogResult<()> {
+        if self.assignment_scoped
+            && let Some(native) =
+                self.catalog
+                    .as_any()
+                    .downcast_ref::<crate::metastore::object_native::ObjectNativeCatalog>()
+        {
+            let values = values
+                .iter()
+                .map(encode_key)
+                .collect::<Result<Vec<_>, _>>()
+                .boxed()
+                .map_err(|source| crate::CatalogError::InvalidOperation {
+                    message: format!(
+                        "Dataset '{}' (cayenne) cannot name the partition of a written row:",
+                        self.table_name
+                    ),
+                    source,
+                })?;
+            native.ensure_partition_held(
+                &self.table_name,
+                &partition_column_labels(&self.partition_by),
+                &values,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// The catalog every partition's child table is opened against.
+    #[must_use]
+    pub fn catalog(&self) -> &Arc<dyn MetadataCatalog> {
+        &self.catalog
+    }
+
+    /// The partitioned (parent) table's id.
+    #[must_use]
+    pub fn table_id(&self) -> &str {
+        &self.table_id
     }
 
     /// Run each partition's background compaction through `semaphore`, so every
@@ -214,7 +351,12 @@ impl CayennePartitionCreator {
         )
         .with_context(Arc::clone(&self.context))
         .with_retention_filters(self.retention_filters.clone())
-        .with_scan_view_reuse(self.scan_view_reuse)
+        .with_scan_view_reuse(if self.keys_can_move_partitions() {
+            // Independently aged child views could show both sides of a key move.
+            ScanViewReuse::WithinLag(std::time::Duration::ZERO)
+        } else {
+            self.scan_view_reuse
+        })
         .with_secondary_indexes(self.secondary_indexes.clone())
         .with_schema_indexes(&self.schema)
         .with_dataset_name(&self.table_name)
@@ -242,7 +384,18 @@ impl CayennePartitionCreator {
         crate::partition_naming::partition_child_table_name(&self.table_name, partition_key)
     }
 
+    /// The data path of the child table holding `partition_values`. A table in
+    /// an object-native location keeps every partition's child under one path,
+    /// `…/data/<parent table id>`, where each child's files are under its own
+    /// table id ([`crate::metastore_layout::partition_children_data_path`]). Any
+    /// other table gives each partition a Hive-style directory.
     fn partition_dir(&self, partition_values: &[ScalarValue]) -> Result<PathBuf, creator::Error> {
+        if let Some(children) = crate::metastore_layout::partition_children_data_path(
+            &self.base_path.to_string_lossy(),
+            &self.table_id,
+        ) {
+            return Ok(PathBuf::from(children));
+        }
         let pairings: Vec<(PartitionedBy, ScalarValue)> = self
             .partition_by
             .iter()
@@ -256,8 +409,182 @@ impl CayennePartitionCreator {
     }
 }
 
+/// The refusal of an UPDATE that sets `partition`, the partition expression whose value
+/// it would change: UPDATE rewrites rows within their partition.
+fn partition_update_refusal(dataset: &str, partition: &str) -> String {
+    format!(
+        "Dataset '{dataset}' (cayenne) cannot run an UPDATE that changes '{partition}', because its rows would move to another partition. Delete the rows, then insert their replacements. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+    )
+}
+
 #[async_trait]
 impl PartitionCreator for CayennePartitionCreator {
+    async fn plan_update(
+        &self,
+        state: &datafusion::execution::SessionState,
+        assignments: &[(String, Expr)],
+        filters: &[Expr],
+        context: runtime_table_partition::insert::PartitionContext,
+        coordinator: &Arc<tokio::sync::Mutex<()>>,
+    ) -> Result<Option<Arc<dyn datafusion::physical_plan::ExecutionPlan>>, DataFusionError> {
+        // An UPDATE that keeps every key runs as one UPDATE per partition.
+        if !assignments
+            .iter()
+            .any(|(name, _)| self.primary_key.contains(name))
+        {
+            return Ok(None);
+        }
+        // A new key is checked against every partition, whatever the filters
+        // select, so this executor must be able to write every partition.
+        self.validate_mutation(&[], &[]).await?;
+        Ok(Some(Arc::new(data_components::delete::DeletionExec::new(
+            Arc::new(update::PartitionedKeyUpdate {
+                dataset: self.table_name.clone(),
+                primary_key: self.primary_key.clone(),
+                state: state.clone(),
+                assignments: assignments.to_vec(),
+                filters: filters.to_vec(),
+                context,
+                coordinator: Arc::clone(coordinator),
+            }),
+        ))))
+    }
+
+    async fn validate_mutation(
+        &self,
+        filters: &[Expr],
+        assignments: &[(String, Expr)],
+    ) -> Result<(), DataFusionError> {
+        let native = self
+            .assignment_scoped
+            .then(|| {
+                self.catalog
+                    .as_any()
+                    .downcast_ref::<crate::metastore::object_native::ObjectNativeCatalog>()
+            })
+            .flatten();
+        // Without ownership to check, only an assignment to a partition column
+        // can move a row, so any other mutation needs no catalog read.
+        if native.is_none()
+            && !self.partition_by.iter().any(|partition| {
+                partition
+                    .expression
+                    .column_refs()
+                    .iter()
+                    .any(|column| assignments.iter().any(|(name, _)| name == &column.name))
+            })
+        {
+            return Ok(());
+        }
+        self.catalog
+            .follow_commits(&self.table_id, 0)
+            .await
+            .map_err(|source| DataFusionError::External(Box::new(source)))?;
+        let partitions = self
+            .catalog
+            .get_partitions(&self.table_id)
+            .await
+            .map_err(|source| DataFusionError::External(Box::new(source)))?;
+        let schema = DFSchema::try_from(Arc::clone(&self.schema))?;
+        let simplifier = ExprSimplifier::new(
+            SimplifyContext::builder()
+                .with_schema(Arc::new(schema.clone()))
+                .build(),
+        );
+        for partition in partitions {
+            let mut excluded = false;
+            for (expression, value) in self.partition_by.iter().zip(&partition.partition_values) {
+                let value = parse_partition_value(&schema, expression, value)
+                    .map_err(|source| DataFusionError::External(Box::new(source)))?;
+                if runtime_table_partition::provider::prune_partition(
+                    filters,
+                    &expression.expression,
+                    &value,
+                    self.schema.as_ref(),
+                )? {
+                    excluded = true;
+                    break;
+                }
+            }
+            if excluded {
+                continue;
+            }
+            if let Some(native) = native {
+                native
+                    .ensure_partition_held(
+                        &self.table_name,
+                        &partition.partition_columns,
+                        &partition.partition_values,
+                    )
+                    .map_err(|source| DataFusionError::External(Box::new(source)))?;
+            }
+            let mut target = partition.partition_values.clone();
+            for (index, partition_expr) in self.partition_by.iter().enumerate() {
+                if !partition_expr
+                    .expression
+                    .column_refs()
+                    .iter()
+                    .any(|column| assignments.iter().any(|(name, _)| name == &column.name))
+                {
+                    continue;
+                }
+                let rewritten = partition_expr
+                    .expression
+                    .clone()
+                    .transform(|expression| {
+                        if let Expr::Column(column) = &expression
+                            && let Some((_, replacement)) =
+                                assignments.iter().find(|(name, _)| name == &column.name)
+                        {
+                            return Ok(Transformed::yes(replacement.clone()));
+                        }
+                        Ok(Transformed::no(expression))
+                    })?
+                    .data;
+                if rewritten == partition_expr.expression {
+                    continue;
+                }
+                let rewritten = simplifier.simplify(rewritten)?;
+                let Expr::Literal(value, _) = rewritten else {
+                    return Err(DataFusionError::External(Box::new(
+                        crate::CatalogError::InvalidOperationNoSource {
+                            message: partition_update_refusal(
+                                &self.table_name,
+                                &partition_expr.expression.to_string(),
+                            ),
+                        },
+                    )));
+                };
+                target[index] =
+                    encode_key(&value.cast_to(&partition_expr.expression.get_type(&schema)?)?)
+                        .map_err(|source| DataFusionError::External(Box::new(source)))?;
+            }
+            if let Some(native) = native {
+                native
+                    .ensure_partition_held(&self.table_name, &partition.partition_columns, &target)
+                    .map_err(|source| DataFusionError::External(Box::new(source)))?;
+            }
+            if let Some(changed) = self
+                .partition_by
+                .iter()
+                .zip(target.iter().zip(&partition.partition_values))
+                .find_map(|(partition_expr, (target, current))| {
+                    (target != current).then_some(partition_expr)
+                })
+            {
+                return Err(DataFusionError::External(Box::new(
+                    crate::CatalogError::InvalidOperationNoSource {
+                        message: partition_update_refusal(
+                            &self.table_name,
+                            &changed.expression.to_string(),
+                        ),
+                    },
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Cayenne owns its partition storage, so a partitioned Cayenne table can be
     /// written to directly — but only the accelerator asks for that, via
     /// [`Self::with_direct_partition_writes`]. A table created through
@@ -288,6 +615,9 @@ impl PartitionCreator for CayennePartitionCreator {
             });
         }
 
+        self.ensure_partition_held(&partition_values)
+            .boxed()
+            .context(creator::CreatePartitionSnafu)?;
         let partition_dir = self.partition_dir(&partition_values)?;
         let partition_path = partition_dir.to_string_lossy().to_string();
 
@@ -299,17 +629,24 @@ impl PartitionCreator for CayennePartitionCreator {
             .context(creator::CreatePartitionSnafu)?;
 
         tracing::debug!("creating Cayenne partition at {partition_path}");
-        tokio::fs::create_dir_all(&partition_dir)
-            .await
-            .boxed()
-            .context(creator::CreatePartitionSnafu)?;
+        // A data path in an object store (a URL, as every object-native location
+        // records it) has no directory to create: its objects are written at
+        // their keys.
+        let local = !crate::is_object_store_path(&partition_path);
+        if local {
+            tokio::fs::create_dir_all(&partition_dir)
+                .await
+                .boxed()
+                .context(creator::CreatePartitionSnafu)?;
+        }
 
         // For local FS, sync the parent (table base_path) after creating a new
         // partition sub-directory so its directory entry is durable before we
         // record the partition in the catalog via add_partition. This follows
         // the same uniform contract as snapshot directories, _partitioned_wal/,
         // deletions/ subdirs, and initial table creation.
-        if self.object_store_config.is_none()
+        if local
+            && self.object_store_config.is_none()
             && let Some(parent) = partition_dir.parent()
         {
             let parent = parent.to_path_buf();
@@ -364,6 +701,8 @@ impl PartitionCreator for CayennePartitionCreator {
             .boxed()
             .context(creator::CreatePartitionSnafu)?;
 
+        self.recreate_initial_partition(&partition_value_strings, &cayenne_table)
+            .await?;
         let table_provider = Arc::new(cayenne_table);
         self.init_partition_provider(&table_provider);
         Ok(Partition {
@@ -386,7 +725,41 @@ impl PartitionCreator for CayennePartitionCreator {
             .context(creator::InferringPartitionsSnafu)?;
         let expected_partition_columns = partition_column_labels(&self.partition_by);
 
+        if self.assignment_scoped
+            && let Some(native) =
+                self.catalog
+                    .as_any()
+                    .downcast_ref::<crate::metastore::object_native::ObjectNativeCatalog>()
+        {
+            for values in native.held_partition_values(&self.table_name) {
+                if partitions
+                    .iter()
+                    .any(|partition| partition.partition_values == values)
+                {
+                    continue;
+                }
+                let values = self
+                    .partition_by
+                    .iter()
+                    .zip(&values)
+                    .map(|(expression, value)| parse_partition_value(&df_schema, expression, value))
+                    .collect::<Result<Vec<_>, _>>()
+                    .boxed()
+                    .context(creator::InferringPartitionsSnafu)?;
+                result.push(self.create_partition(values).await?);
+            }
+        }
+
         for partition_meta in partitions {
+            if self.assignment_scoped
+                && let Some(native) =
+                    self.catalog
+                        .as_any()
+                        .downcast_ref::<crate::metastore::object_native::ObjectNativeCatalog>()
+                && !native.holds_partition(&self.table_name, &partition_meta.partition_values)
+            {
+                continue;
+            }
             if partition_meta.partition_columns != expected_partition_columns {
                 return Err(creator::Error::PartitionByExpressionsChanged);
             }
@@ -436,6 +809,8 @@ impl PartitionCreator for CayennePartitionCreator {
                     source: Box::new(error),
                 })?;
 
+            self.recreate_initial_partition(&partition_meta.partition_values, &cayenne_table)
+                .await?;
             let table_provider = Arc::new(cayenne_table);
             self.init_partition_provider(&table_provider);
             result.push(Partition {
@@ -445,6 +820,99 @@ impl PartitionCreator for CayennePartitionCreator {
         }
 
         Ok(result)
+    }
+
+    /// Partitions of a dataset in an object-native location in the partition-log
+    /// shape each have a log of their own, which a replica follows on its own;
+    /// the catalog numbers the snapshots at which a write across them shows in
+    /// all or none ([`MetadataCatalog::partition_snapshot`]).
+    async fn read_snapshot(&self) -> Result<Option<u64>, creator::Error> {
+        self.catalog
+            .partition_snapshot(&self.table_id)
+            .await
+            .boxed()
+            .context(creator::ReadingSnapshotSnafu)
+    }
+
+    /// Partitions another instance registers reach a replica of a dataset
+    /// with one shared log as it follows the log: compared with the catalog's,
+    /// on such a replica only. An executor that serves its assigned partitions
+    /// lists them again when its assignment changes, and the instance that
+    /// writes a shared log creates each partition it serves.
+    async fn partitions_changed(
+        &self,
+        served: &[Vec<ScalarValue>],
+    ) -> Result<bool, creator::Error> {
+        if self.assignment_scoped {
+            return Ok(false);
+        }
+        let Some(native) = self
+            .catalog
+            .as_any()
+            .downcast_ref::<crate::metastore::object_native::ObjectNativeCatalog>()
+        else {
+            return Ok(false);
+        };
+        if native
+            .writer_watch(&self.table_name)
+            .is_none_or(|writes| *writes.borrow())
+        {
+            return Ok(false);
+        }
+        // Compared as the values each partition is served under, as
+        // `infer_existing_partitions` parses what the catalog records.
+        let df_schema = DFSchema::try_from(Arc::clone(&self.schema))
+            .boxed()
+            .context(creator::InferringPartitionsSnafu)?;
+        let mut registered = std::collections::HashSet::new();
+        for partition in self
+            .catalog
+            .get_partitions(&self.table_id)
+            .await
+            .boxed()
+            .context(creator::InferringPartitionsSnafu)?
+        {
+            let values = self
+                .partition_by
+                .iter()
+                .zip(&partition.partition_values)
+                .map(|(expression, value)| parse_partition_value(&df_schema, expression, value))
+                .collect::<Result<Vec<_>, _>>()
+                .boxed()
+                .context(creator::InferringPartitionsSnafu)?;
+            registered.insert(
+                encode_composite_key(&values)
+                    .boxed()
+                    .context(creator::InferringPartitionsSnafu)?,
+            );
+        }
+        let served = served
+            .iter()
+            .map(|values| encode_composite_key(values))
+            .collect::<Result<std::collections::HashSet<_>, _>>()
+            .boxed()
+            .context(creator::InferringPartitionsSnafu)?;
+        Ok(registered != served)
+    }
+
+    async fn plan_attempt(
+        &self,
+        attempt: futures::future::BoxFuture<'_, creator::PlanAttempt>,
+    ) -> creator::PlanAttempt {
+        match crate::catalog::plan_partitions_at_one_state(attempt).await {
+            Ok(planned) => planned,
+            Err(wait) => Ok(creator::PlannedAttempt::Wait(wait)),
+        }
+    }
+
+    fn snapshot_unsettled(&self, attempts: usize) -> creator::Error {
+        creator::Error::ReadingSnapshot {
+            source: format!(
+                "writes across the partitions of dataset '{}' changed them during each of {attempts} attempts to plan a scan, so the query was not answered rather than show such a write in only some partitions; retry the query",
+                self.table_name
+            )
+            .into(),
+        }
     }
 
     /// This creator reports every filter `Inexact`, so a filter it is asked about
@@ -469,6 +937,14 @@ impl PartitionCreator for CayennePartitionCreator {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn partition_update_message_names_the_dataset_and_fix() {
+        assert_eq!(
+            super::partition_update_refusal("orders", "bucket(4, id)"),
+            "Dataset 'orders' (cayenne) cannot run an UPDATE that changes 'bucket(4, id)', because its rows would move to another partition. Delete the rows, then insert their replacements. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+        );
+    }
+
     use super::*;
 
     use datafusion::execution::context::SessionContext;

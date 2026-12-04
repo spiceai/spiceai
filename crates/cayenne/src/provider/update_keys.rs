@@ -41,6 +41,22 @@ pub(crate) struct UpdateKeyCheck {
 }
 
 impl UpdateKeyCheck {
+    /// The check of an `UPDATE`'s rows against `untouched`: the keys, in
+    /// `primary_key` order, of every row the statement does not update.
+    pub(crate) fn for_untouched(
+        dataset: String,
+        primary_key: Vec<String>,
+        untouched: LogicalPlan,
+        state: SessionState,
+    ) -> Self {
+        Self {
+            dataset,
+            primary_key,
+            untouched,
+            state,
+        }
+    }
+
     /// The check for an `UPDATE` of `scan` that sets the `assigned` columns on the
     /// rows matching `filter`, keyed on `primary_key`; `None` when no assignment
     /// sets a key column, so every updated row keeps its own key.

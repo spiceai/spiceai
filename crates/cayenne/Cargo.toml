@@ -67,7 +67,7 @@ tracing = { workspace = true }
 write-retry = { workspace = true }
 url = { workspace = true }
 util = { path = "../util", features = ["datafusion"] }
-uuid = { workspace = true, features = ["v7"] }
+uuid = { workspace = true, features = ["v7", "v5"] }
 flatbuffers = { workspace = true }
 # `files` exposes `vortex::file::WriteStrategyBuilder` for the delta-encoding
 # write-strategy overrides (provider/delta_encoding.rs). The feature is already
@@ -586,3 +586,11 @@ path = "tests/isolated.rs"
 name = "result_correctness_vs_chdb_test"
 path = "tests/result_correctness_vs_chdb_test.rs"
 required-features = ["result-correctness-chdb"]
+
+[[bench]]
+name = "object_native_grouping"
+harness = false
+
+[[bench]]
+name = "object_native_follow_copy"
+harness = false
