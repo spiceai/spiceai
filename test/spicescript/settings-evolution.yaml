@@ -1,5 +1,5 @@
 name: settings-evolution
-duration: 76s
+duration: 66s
 tags: [long]
 description: >
   Changing a Cayenne acceleration's settings between restarts never changes

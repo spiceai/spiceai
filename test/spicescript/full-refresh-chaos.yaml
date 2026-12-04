@@ -1,5 +1,5 @@
 name: full-refresh-chaos
-duration: 458s
+duration: 330s
 tags: [long]
 description: >
   A Cayenne acceleration refreshed in full never serves a partial table

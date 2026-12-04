@@ -1,5 +1,5 @@
 name: debezium-kafka-memory
-duration: 49s
+duration: 60s
 description: >
   A Cayenne acceleration in memory of a Debezium topic in Kafka (`from:
   debezium:`) starts and answers as PostgreSQL does after the snapshot and
