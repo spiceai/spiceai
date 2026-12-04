@@ -1691,7 +1691,7 @@ mod tests {
     fn scored_provider(
         distance_metric: Option<runtime_search::udtf::DistanceMetric>,
     ) -> VectorSearchUDTFProvider {
-        use arrow::array::{FixedSizeListArray, Int64Array, RecordBatch, StringArray};
+        use arrow::array::{Array as _, FixedSizeListArray, Int64Array, RecordBatch, StringArray};
         use arrow::datatypes::Float32Type;
         use runtime_search::udtf::{EmbeddingColumnConfig, EmbeddingInputMode};
 
