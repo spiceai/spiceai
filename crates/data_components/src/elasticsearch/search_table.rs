@@ -504,7 +504,8 @@ mod knn_num_candidates_tests {
     #[test]
     fn num_candidates_doubles_k_up_to_the_elasticsearch_maximum() {
         assert_eq!(knn_num_candidates(5), 10);
-        assert_eq!(knn_num_candidates(1_251), MAX_KNN_NUM_CANDIDATES);
+        assert_eq!(knn_num_candidates(1_251), 2_502);
+        assert_eq!(knn_num_candidates(5_001), MAX_KNN_NUM_CANDIDATES);
         assert_eq!(knn_num_candidates(10_000), MAX_KNN_NUM_CANDIDATES);
     }
 }

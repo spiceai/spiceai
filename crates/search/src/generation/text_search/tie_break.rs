@@ -23,6 +23,7 @@ limitations under the License.
 //! primary key ascending, the same order `/v1/search` and `rrf` apply after fusion.
 
 use std::cmp::Ordering;
+use std::collections::BinaryHeap;
 
 use tantivy::{
     DocAddress, DocId, Score, Searcher, SegmentOrdinal, SegmentReader, TantivyDocument,
@@ -223,13 +224,27 @@ pub(crate) fn rank_hits(
                 .take_while(|(s, _)| s.total_cmp(&score) == Ordering::Equal)
                 .count();
         if end - start > 1 && !key_fields.is_empty() {
-            let mut keyed = hits[start..end]
-                .iter()
-                .map(|&hit| Ok((primary_key_of(searcher, key_fields, hit.1)?, hit)))
-                .collect::<tantivy::Result<Vec<_>>>()?;
-            keyed.sort_by(|a, b| a.0.cmp(&b.0));
-            for (slot, (_, hit)) in hits[start..end].iter_mut().zip(keyed) {
-                *slot = hit;
+            // Only the run's first `limit - start` documents by primary key are kept, so hold at
+            // most that many keys: a max-heap that drops its largest key once it is full.
+            let keep = (limit - start).min(end - start);
+            let mut smallest: BinaryHeap<(Vec<KeyPart>, DocAddress)> =
+                BinaryHeap::with_capacity(keep + 1);
+            for &(_, address) in &hits[start..end] {
+                smallest.push((primary_key_of(searcher, key_fields, address)?, address));
+                if smallest.len() > keep {
+                    smallest.pop();
+                }
+            }
+            for (slot, (_, address)) in hits[start..start + keep]
+                .iter_mut()
+                .zip(smallest.into_sorted_vec())
+            {
+                *slot = (score, address);
+            }
+            if keep < end - start {
+                // The run fills the result; the documents not kept are past the cutoff.
+                hits.truncate(start + keep);
+                break;
             }
         }
         start = end;
