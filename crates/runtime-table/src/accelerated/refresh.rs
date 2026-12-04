@@ -1329,6 +1329,22 @@ impl Refresher {
         }
     }
 
+    /// The indexes of this dataset a replica keeps in step with the committed
+    /// acceleration ([`spice_table::Index::follows_committed_accelerator`]).
+    fn replica_following_indexes(&self) -> Vec<Arc<dyn spice_table::Index + Send + Sync>> {
+        crate::accelerated::refresh_task::collect_all_indexes(&self.accelerator, &self.federated)
+            .into_iter()
+            .filter(|index| index.follows_committed_accelerator())
+            .collect()
+    }
+
+    /// Whether any index of this dataset needs a replica to replay the
+    /// committed acceleration into it. When none does, the replica has nothing
+    /// to follow beyond what Cayenne's own view refresh already does.
+    pub(crate) fn has_replica_following_indexes(&self) -> bool {
+        !self.replica_following_indexes().is_empty()
+    }
+
     /// Confirm the object-native dataset head and return the catalog revision
     /// this acceleration now holds. `Ok(None)` when the accelerator is not
     /// Cayenne.
@@ -1353,14 +1369,7 @@ impl Refresher {
             return Ok(());
         }
 
-        let indexes: Vec<Arc<dyn spice_table::Index + Send + Sync>> =
-            crate::accelerated::refresh_task::collect_all_indexes(
-                &self.accelerator,
-                &self.federated,
-            )
-            .into_iter()
-            .filter(|index| index.follows_committed_accelerator())
-            .collect();
+        let indexes = self.replica_following_indexes();
         if indexes.is_empty() {
             return Ok(());
         }

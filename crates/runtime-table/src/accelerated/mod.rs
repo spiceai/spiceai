@@ -575,12 +575,19 @@ async fn wait_for_writer_load(
     }
 
     refresher.prepare_replica_indexes();
-    catch_up_replica_indexes(&refresher, &dataset_name).await;
+    if !refresher.has_replica_following_indexes() {
+        // Nothing outside the acceleration to keep in step: Cayenne's own replica
+        // view refresh follows the head, at its idle cadence when no query runs.
+        refresher.set_initial_load_completed(true);
+        runtime_status.update_dataset(&dataset_name, status::ComponentStatus::Ready);
+        return;
+    }
+
+    let mut last_revision = catch_up_replica_indexes(&refresher, &dataset_name).await;
 
     refresher.set_initial_load_completed(true);
     runtime_status.update_dataset(&dataset_name, status::ComponentStatus::Ready);
 
-    let mut last_revision = refresher.follow_committed_revision().await.ok().flatten();
     loop {
         tokio::time::sleep(SHARED_LOAD_POLL).await;
         match refresher.follow_committed_revision().await {
@@ -589,22 +596,25 @@ async fn wait_for_writer_load(
                 Ok(()) => last_revision = next_revision,
                 Err(error) => tracing::warn!("{error}"),
             },
-            Err(error) => {
-                tracing::warn!(
-                    "Failed to follow the committed state of dataset '{dataset_name}', so this replica's search index may lag the table. Retrying. Cause: {error}"
-                );
-                if let Err(error) = refresher.replace_sidecar_indexes_from_accelerator().await {
-                    tracing::warn!("{error}");
-                }
-            }
+            // The head is unreadable, so a replay would scan it and roll back. Keep
+            // `last_revision`: the next follow that sees a changed revision replays.
+            Err(error) => tracing::warn!(
+                "Failed to follow the committed state of dataset '{dataset_name}', so this replica's search index may lag the table. Retrying. Cause: {error}"
+            ),
         }
     }
 }
 
-/// Replay sidecar search indexes from the committed acceleration until a
-/// follow of the dataset head sees the same revision before and after the
-/// replay, so a writer commit mid-replay is not left unindexed.
-async fn catch_up_replica_indexes(refresher: &refresh::Refresher, dataset_name: &TableReference) {
+/// Replay sidecar search indexes from the committed acceleration until one
+/// replay succeeds, returning the revision confirmed before that replay.
+///
+/// The replay reads at least that revision, so a writer commit that lands
+/// during or after it reads as a newer revision on the next follow and is
+/// replayed then. Readiness never waits for the writer to stop committing.
+async fn catch_up_replica_indexes(
+    refresher: &refresh::Refresher,
+    dataset_name: &TableReference,
+) -> Option<u64> {
     loop {
         let before = match refresher.follow_committed_revision().await {
             Ok(revision) => revision,
@@ -617,15 +627,7 @@ async fn catch_up_replica_indexes(refresher: &refresh::Refresher, dataset_name: 
             }
         };
         match refresher.replace_sidecar_indexes_from_accelerator().await {
-            Ok(()) => match refresher.follow_committed_revision().await {
-                Ok(after) if after == before => return,
-                Ok(_) => tracing::debug!(
-                    "Replica search indexes of dataset '{dataset_name}' are catching up to a writer commit that landed during the replay"
-                ),
-                Err(error) => tracing::warn!(
-                    "Failed to follow the committed state of dataset '{dataset_name}', so this replica's search index may lag the table. Retrying. Cause: {error}"
-                ),
-            },
+            Ok(()) => return before,
             Err(error) => tracing::warn!("{error}"),
         }
         tokio::time::sleep(SHARED_LOAD_POLL).await;
