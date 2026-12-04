@@ -73561,11 +73561,10 @@ mod tests {
         }
     }
 
-    /// A keyed append on a local table names its protected snapshot's files,
-    /// with their digests, in the commit that makes the snapshot live, so a crash
-    /// before the post-write rebuild leaves nothing for a later rebuild to hash
-    /// as its baseline after the files may have been damaged: the damage is found
-    /// on the open that follows.
+    /// A plain append on a local table names the files it moved into the
+    /// current snapshot, with their digests, before it is acknowledged, so a
+    /// crash before post-write maintenance leaves no acknowledged file that no
+    /// digest names.
     #[tokio::test]
     async fn a_plain_append_records_its_digests_before_post_write_maintenance() {
         use arrow::datatypes::{DataType, Field, Schema};
@@ -73628,6 +73627,11 @@ mod tests {
         }
     }
 
+    /// A keyed append on a local table names its protected snapshot's files,
+    /// with their digests, in the commit that makes the snapshot live, so a crash
+    /// before the post-write rebuild leaves nothing for a later rebuild to hash
+    /// as its baseline after the files may have been damaged: the damage is found
+    /// on the open that follows.
     #[tokio::test]
     async fn a_keyed_append_commits_its_digests_before_post_write_maintenance() {
         use arrow::datatypes::{DataType, Field, Schema};
