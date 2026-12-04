@@ -88,7 +88,14 @@ steps:
     only: b
     eventually: 60s
   - http: { method: POST, path: /v1/search, headers: { content-type: application/json }, body: '{"datasets": ["docs"], "text": "apple"}' }
-    expect: { status: 200, json: [ { pointer: /results, length: 3 } ] }
+    # Each matching key exactly once, so a stale index cannot pass.
+    expect:
+      status: 200
+      json:
+        - { pointer: /results, length: 3 }
+        - { pointer: /results/*/primary_key/d_id, matches: '^1$', count: 1 }
+        - { pointer: /results/*/primary_key/d_id, matches: '^3$', count: 1 }
+        - { pointer: /results/*/primary_key/d_id, matches: '^4$', count: 1 }
     only: b
     eventually: 60s
 
@@ -110,6 +117,15 @@ steps:
     only: b
     eventually: 60s
   - http: { method: POST, path: /v1/search, headers: { content-type: application/json }, body: '{"datasets": ["docs"], "text": "apple"}' }
-    expect: { status: 200, json: [ { pointer: /results, length: 3 } ] }
+    # The refreshed keys exactly once and the deleted row gone: the stale
+    # keys {1,3,4} have the same length and must not pass.
+    expect:
+      status: 200
+      json:
+        - { pointer: /results, length: 3 }
+        - { pointer: /results/*/primary_key/d_id, matches: '^3$', count: 1 }
+        - { pointer: /results/*/primary_key/d_id, matches: '^4$', count: 1 }
+        - { pointer: /results/*/primary_key/d_id, matches: '^7$', count: 1 }
+        - { pointer: /results/*/primary_key/d_id, matches: '^1$', count: 0 }
     only: b
     eventually: 60s

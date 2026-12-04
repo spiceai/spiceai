@@ -30,6 +30,43 @@ else:
 '
 }
 
+# The `id` primary keys of a /v1/search body, sorted and comma-joined, or
+# `empty` / `non-json` when the body has no results to read.
+json_search_ids() {
+  python3 -c '
+import json,sys
+raw=sys.stdin.read().strip()
+if not raw:
+    print("empty")
+    raise SystemExit(0)
+try:
+    d=json.loads(raw)
+except json.JSONDecodeError:
+    print("non-json")
+    raise SystemExit(0)
+if not (isinstance(d, dict) and isinstance(d.get("results"), list)):
+    print("non-json")
+    raise SystemExit(0)
+try:
+    ids=sorted(int((r.get("primary_key") or {}).get("id", (r.get("data") or {}).get("id"))) for r in d["results"])
+except (TypeError, ValueError, AttributeError):
+    print("unreadable")
+    raise SystemExit(0)
+print(",".join(str(i) for i in ids))
+'
+}
+
+MISMATCHES=0
+
+# Records a mismatch between what a checkpoint saw and what it expected.
+expect_eq() {
+  local label="$1" what="$2" got="$3" want="$4"
+  if [[ "$got" != "$want" ]]; then
+    printf 'MISMATCH | %s | %s: got %s, want %s\n' "$label" "$what" "$got" "$want"
+    MISMATCHES=$((MISMATCHES + 1))
+  fi
+}
+
 sql() {
   local url="$1"
   local q="$2"
@@ -66,11 +103,15 @@ wait_ready() {
   [[ $ready == 1 ]] || { echo "not ready after 120s at $url"; tail -n 80 "$log"; exit 1; }
 }
 
+# Prints what the writer and replica answer, and records a mismatch for each
+# value that differs from the phase's expected row count and `apple` ids.
 checkpoint() {
   local label="$1"
   local writer_url="$2"
   local replica_url="$3"
-  local writer_count writer_ids replica_count replica_ids replica_search replica_http body
+  local want_count="$4"
+  local want_ids="$5"
+  local writer_count writer_ids replica_count replica_ids replica_search replica_search_ids replica_http body
   writer_count="$(sql "$writer_url" "SELECT COUNT(*) AS n FROM d" | json_n)"
   writer_ids="$(sql "$writer_url" "SELECT id FROM text_search(d, 'apple', body) ORDER BY id" | json_ids)"
   replica_count="$(sql "$replica_url" "SELECT COUNT(*) AS n FROM d" | json_n)"
@@ -78,8 +119,15 @@ checkpoint() {
   body="$(search "$replica_url" "apple")"
   replica_http="${body##*$'\n'}"
   replica_search="$(printf '%s' "${body%$'\n'*}" | json_search_len)"
-  printf 'checkpoint | %s | writer count=%s ids=%s | replica count=%s ids=%s | replica /v1/search HTTP %s length=%s\n' \
-    "$label" "$writer_count" "$writer_ids" "$replica_count" "$replica_ids" "$replica_http" "$replica_search"
+  replica_search_ids="$(printf '%s' "${body%$'\n'*}" | json_search_ids)"
+  printf 'checkpoint | %s | writer count=%s ids=%s | replica count=%s ids=%s | replica /v1/search HTTP %s length=%s ids=%s\n' \
+    "$label" "$writer_count" "$writer_ids" "$replica_count" "$replica_ids" "$replica_http" "$replica_search" "$replica_search_ids"
+  expect_eq "$label" "writer count" "$writer_count" "$want_count"
+  expect_eq "$label" "writer text_search ids" "$writer_ids" "$want_ids"
+  expect_eq "$label" "replica count" "$replica_count" "$want_count"
+  expect_eq "$label" "replica text_search ids" "$replica_ids" "$want_ids"
+  expect_eq "$label" "replica /v1/search HTTP" "$replica_http" "200"
+  expect_eq "$label" "replica /v1/search ids" "$replica_search_ids" "$want_ids"
 }
 
 SPICED="$(realpath "${1:?usage: $0 <spiced-binary>}")"
@@ -198,7 +246,7 @@ REPLICA_PID=$!
 wait_ready "http://$REPLICA_HTTP" "$REPLICA_PID" "$WORK_DIR/replica.log"
 
 sleep 5
-checkpoint "+5s" "http://$WRITER_HTTP" "http://$REPLICA_HTTP"
+checkpoint "+5s" "http://$WRITER_HTTP" "http://$REPLICA_HTTP" 6 "1,3,4"
 
 cat > "$WORK_DIR/docs.csv" <<'CSV'
 id,body
@@ -210,8 +258,19 @@ id,body
 7,apple cider
 CSV
 
-curl -sS --max-time 30 -X POST "http://$WRITER_HTTP/v1/datasets/d/acceleration/refresh" \
-  -H 'Content-Type: application/json' -o /dev/null -w 'refresh HTTP %{http_code}\n'
+refresh_http="$(curl -sS --max-time 30 -X POST "http://$WRITER_HTTP/v1/datasets/d/acceleration/refresh" \
+  -H 'Content-Type: application/json' -o /dev/null -w '%{http_code}' || echo "000")"
+echo "refresh HTTP $refresh_http"
+[[ "$refresh_http" == 2* ]] || {
+  printf 'MISMATCH | refresh | HTTP %s, want 2xx\n' "$refresh_http"
+  MISMATCHES=$((MISMATCHES + 1))
+}
 
 sleep 5
-checkpoint "after writer refresh +5s" "http://$WRITER_HTTP" "http://$REPLICA_HTTP"
+checkpoint "after writer refresh +5s" "http://$WRITER_HTTP" "http://$REPLICA_HTTP" 6 "3,4,7"
+
+if (( MISMATCHES > 0 )); then
+  echo "result=fail mismatches=$MISMATCHES"
+  exit 1
+fi
+echo "result=pass"
