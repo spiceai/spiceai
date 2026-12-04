@@ -90,6 +90,15 @@ impl AcceleratedStore for CayenneStore {
         self.0.prepare_scan_view_for_reads().await;
     }
 
+    fn snapshot_needs_in_memory_checkpoint(&self) -> bool {
+        self.0.is_cdc_memory_mode() && !self.0.is_memory_resident_mode()
+    }
+
+    async fn checkpoint_in_memory_changes(&self) -> Result<(), BoxError> {
+        self.0.checkpoint_mem_tier().await?;
+        Ok(())
+    }
+
     async fn hold_file_deletions(&self) -> Box<dyn Any + Send> {
         Box::new(self.0.hold_file_deletions().await)
     }

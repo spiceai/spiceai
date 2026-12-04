@@ -81,6 +81,15 @@ pub trait AcceleratedStore: Send + Sync + std::fmt::Debug {
 
     async fn prepare_scan_view_for_reads(&self);
 
+    /// Whether a snapshot must call [`Self::checkpoint_in_memory_changes`] first: CDC
+    /// changes wait in an in-memory tier until a checkpoint writes them to data files,
+    /// and a snapshot archives only files. False when the table keeps no files.
+    fn snapshot_needs_in_memory_checkpoint(&self) -> bool;
+
+    /// Writes the changes held in memory to data files, so a snapshot taken after it
+    /// includes them.
+    async fn checkpoint_in_memory_changes(&self) -> Result<(), BoxError>;
+
     /// Keeps the table's files from being deleted while the returned guard lives.
     async fn hold_file_deletions(&self) -> Box<dyn Any + Send>;
 
