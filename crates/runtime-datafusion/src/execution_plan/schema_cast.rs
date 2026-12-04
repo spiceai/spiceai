@@ -1819,13 +1819,17 @@ mod tests {
             .collect()
     }
 
+    /// The columns a projection selects (`name`, `alias`), and the answer it
+    /// must give, rendered.
+    type ProjectionCase = (&'static [(&'static str, &'static str)], &'static [&'static str]);
+
     /// A projection of plain columns moves beneath the cast and into the scan,
     /// which then reads only those columns, and the answer is the one the
     /// projection above the cast gives: the same rows, each column cast to its
     /// target type (`value` widened to `Int64`), under the projection's schema.
     #[tokio::test]
     async fn a_column_projection_moves_beneath_the_cast_into_the_scan() {
-        let cases: [(&[(&str, &str)], &[&str]); 2] = [
+        let cases: [ProjectionCase; 2] = [
             (
                 &[("value", "value")],
                 &[
