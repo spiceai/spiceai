@@ -462,6 +462,9 @@ pub struct AcceleratedCatalogProvider {
     /// per table. Settled on the first refresh that builds a table, from where
     /// the tables' acceleration is shared (see [`CatalogSlot`]).
     slot: std::sync::OnceLock<CatalogSlot>,
+    /// A table built by this catalog, through which it declares its tables to
+    /// the accelerator: every table is accelerated the same way.
+    declared_through: std::sync::OnceLock<crate::component::dataset::Dataset>,
     /// The acceleration block written onto every synthesized dataset, before the
     /// per-table `primary_key` is filled in
     /// (`CatalogAcceleration::to_dataset_acceleration`). Its `mode` -- the
@@ -588,6 +591,7 @@ impl AcceleratedCatalogProvider {
             dataset_params,
             unshared_slot_name,
             slot: std::sync::OnceLock::new(),
+            declared_through: std::sync::OnceLock::new(),
             table_acceleration,
             selector: table_selector(catalog),
             schemas: RwLock::new(HashMap::new()),
@@ -1072,22 +1076,25 @@ impl RefreshableCatalogProvider for AcceleratedCatalogProvider {
 
         // Every table reads from the catalog's one slot, so the instances
         // sharing an object-native location write them together: declare the
-        // tables found as one consumer's before any is created, so each opens
-        // under that consumer's writer lease. Planning builds the datasets
-        // without spawning any. A location that cannot be opened fails the
-        // refresh, which is retried.
+        // tables found as that consumer's before any new one is created, so
+        // each opens under the consumer's writer lease. Declared on every
+        // discovery, so a table gone from the source is no longer waited for.
+        // Planning builds the datasets without spawning any. A location that
+        // cannot be opened fails the refresh, which is retried.
         let consumer = runtime_acceleration::acceleration::slot_change_consumer(&slot_name);
-        let first = plans
+        if let Some(first) = plans
             .iter()
             .find_map(|(_, plan)| plan.to_spawn.first())
-            .map(|(_, _, _, dataset)| dataset);
-        if let Some(first) = first {
+            .map(|(_, _, _, dataset)| dataset)
+        {
+            self.declared_through.get_or_init(|| first.clone());
+        }
+        if let Some(through) = self.declared_through.get() {
             let tables: Vec<String> = plans
                 .iter()
-                .flat_map(|(_, plan)| plan.to_spawn.iter())
-                .map(|(_, dataset_name, _, _)| dataset_name.clone())
+                .flat_map(|(_, plan)| plan.tables.values().cloned())
                 .collect();
-            crate::dataaccelerator::spice_sys::declare_change_consumer(first, &consumer, &tables)
+            crate::dataaccelerator::spice_sys::declare_change_consumer(through, &consumer, &tables)
                 .await?;
         }
 

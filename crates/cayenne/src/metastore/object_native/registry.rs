@@ -357,6 +357,21 @@ impl ObjectNativeCatalog {
         let mut routes = Routes::default();
         routes.refresh(&registry, registry.tables().await);
         let entries = registry.positions_under(REGISTRY).await;
+        // Group every persisted log with the consumer it recorded before any
+        // opens: a unit opens writes only once every dataset it expects is
+        // written, so it must expect them all from the first.
+        if let Some(units) = &units {
+            futures::future::try_join_all(entries.iter().map(|(name, folder)| {
+                let datasets = datasets.clone();
+                async move {
+                    let folder = registered_folder(name, folder)?;
+                    units
+                        .adopt_recorded_consumer(name, &datasets.join(folder.as_str()))
+                        .await
+                }
+            }))
+            .await?;
+        }
         let opened = futures::future::try_join_all(entries.into_iter().map(|(name, folder)| {
             let store = Arc::clone(&store);
             let datasets = datasets.clone();
@@ -1157,14 +1172,14 @@ impl ObjectNativeCatalog {
         }
     }
 
-    /// Datasets `datasets` read from the change source consumer `consumer`,
-    /// so one writer lease holds them with every other dataset reading from
-    /// it, and none is written until all are. A catalog declares the tables
-    /// it finds before it opens any of them. A no-op where no lease is held:
+    /// The datasets reading from the change source consumer `consumer` are
+    /// exactly `datasets`, so one writer lease holds them all, and none is
+    /// written until all are. A catalog declares the tables it finds, on every
+    /// discovery, before it opens any new one. A no-op where no lease is held:
     /// this instance then writes every dataset.
     pub fn declare_consumer(&self, consumer: &str, datasets: &[String]) {
         if let Some(units) = &self.units {
-            units.declare_consumer(consumer, datasets);
+            units.set_consumer_members(consumer, datasets);
         }
     }
 

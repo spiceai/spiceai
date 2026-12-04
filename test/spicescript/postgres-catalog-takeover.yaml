@@ -1,5 +1,5 @@
 name: postgres-catalog-takeover
-duration: 126s
+duration: 178s
 description: >
   Two instances run one Spicepod with a PostgreSQL catalog accelerated by
   change capture on the object-native metastore (`runtime.params.cayenne_vnext`),
@@ -9,7 +9,8 @@ description: >
   every table and resumes the slot, and changes made before, during and after
   the takeover are served by both instances, checked against PostgreSQL. The
   first instance then restarts as a replica of the second, and balancing never
-  splits the catalog's tables, which share one slot, between the instances.
+  splits the catalog's tables, which share one slot, between the instances,
+  including after both restart together on the location that holds them.
 
 sources:
   # The source and the oracle. One database for both instances: they share
@@ -188,3 +189,28 @@ steps:
         "Dataset '[^']*orders' \\(cayenne\\) is now written by this instance": 1
         "Dataset '[^']*items' \\(cayenne\\) is now written by this instance": 1
     only: b
+
+  # Both stop, then start together on the location that holds the tables: each
+  # opens the persisted tables before the catalog discovers them, and still
+  # finds them grouped, so balancing moves them together or not at all.
+  - stop: {}
+  - start: {}
+  - query: SELECT * FROM pg.public.orders
+    oracle-sql: SELECT * FROM orders
+    eventually: 60s
+  - sleep: 75s
+  - source-exec:
+      src: |
+        UPDATE items SET name = 'restarted' WHERE id = 3;
+        INSERT INTO items VALUES (23, 'item 23');
+        INSERT INTO orders VALUES (800, 23, 1, 'after both restart');
+    only: a
+  - query: SELECT * FROM pg.public.orders
+    oracle-sql: SELECT * FROM orders
+    eventually: 60s
+  - query: SELECT * FROM pg.public.items
+    oracle-sql: SELECT * FROM items
+    eventually: 60s
+  - source-query: { src: "SELECT count(*), count(*) FILTER (WHERE active) FROM pg_replication_slots WHERE database = current_database()" }
+    expect: { rows: [['1', '1']] }
+    only: a

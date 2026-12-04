@@ -1,5 +1,5 @@
 name: postgres-catalog-separate-locations
-duration: 127s
+duration: 8s
 description: >
   Two instances accelerate the same PostgreSQL catalog by change capture on the
   object-native metastore (`runtime.params.cayenne_vnext`), each with its own

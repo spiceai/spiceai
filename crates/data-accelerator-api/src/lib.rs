@@ -937,12 +937,14 @@ pub trait DataAccelerator: Send + Sync {
     /// so every engine states which it is.
     async fn release_writer_leases(&self);
 
-    /// Declare that datasets `datasets`, all accelerated as `source` is, read
-    /// from one change source consumer named `consumer` (a `PostgreSQL`
-    /// replication slot's, named as for a dataset that names the slot), so the
-    /// instances sharing the acceleration's location write them together:
-    /// one instance writes all of them, and none until all are open. Called
-    /// before any of them is created, by a catalog for the tables it finds.
+    /// Declare that the datasets reading from one change source consumer named
+    /// `consumer` (a `PostgreSQL` replication slot's, named as for a dataset
+    /// that names the slot) are exactly `datasets`, all accelerated as
+    /// `source` is, so the instances sharing the acceleration's location write
+    /// them together: one instance writes all of them, and none until all are
+    /// open. A dataset declared before and absent now is no longer waited
+    /// for. Called by a catalog on every discovery, before any table it found
+    /// is created.
     /// A no-op where this instance alone writes the acceleration. No default,
     /// so every engine states which it is.
     ///

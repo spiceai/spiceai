@@ -110,8 +110,8 @@ pub async fn shared_location_id(
     accelerator.shared_location_id(dataset).await
 }
 
-/// Declare that datasets `datasets`, accelerated as `dataset` is, read from
-/// the change source consumer `consumer`, before any of them is created (see
+/// Declare that the datasets reading from the change source consumer
+/// `consumer`, accelerated as `dataset` is, are exactly `datasets` (see
 /// `DataAccelerator::declare_change_consumer`).
 ///
 /// # Errors
