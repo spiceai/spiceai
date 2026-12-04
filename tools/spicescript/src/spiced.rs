@@ -335,6 +335,11 @@ impl Spiced {
         self.set_api_key(key)
     }
 
+    /// The key every request that names no other presents, if any.
+    pub fn api_key(&self) -> Option<&str> {
+        self.api_key.as_deref()
+    }
+
     /// Presents `key` on every request this client makes from now on.
     pub fn set_api_key(&mut self, key: Option<String>) -> Result<()> {
         let mut headers = reqwest::header::HeaderMap::new();
