@@ -29,7 +29,6 @@ use arrow_flight::{
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use datafusion::common::TableReference;
 use futures::{Stream, TryStreamExt as _};
-use rand::RngExt as _;
 use runtime::{
     Runtime,
     auth::EndpointAuth,
@@ -47,7 +46,7 @@ use tonic::transport::Channel;
 
 use crate::{
     configure_test_datafusion,
-    utils::{register_test_connectors, runtime_ready_check, wait_until_true},
+    utils::{free_ports, register_test_connectors, runtime_ready_check, wait_until_true},
 };
 
 const LOCALHOST: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
@@ -63,12 +62,18 @@ mod statement_substrait_plan;
 mod statement_update;
 mod trace_id;
 
+/// The ports a test app's servers listen on.
+struct ServerPorts {
+    flight: u16,
+    metrics: u16,
+}
+
 async fn start_spice_test_app(
     flight_auth: Option<Arc<dyn FlightBasicAuth + Send + Sync>>,
     rate_limits: Option<RateLimits>,
     test_dataset: Option<Dataset>,
 ) -> Result<(Channel, Arc<DataFusion>), anyhow::Error> {
-    let (channel, df, _metrics_port) =
+    let (channel, df, _ports) =
         start_spice_test_app_with_metrics_port(flight_auth, rate_limits, test_dataset, None)
             .await?;
     Ok((channel, df))
@@ -83,7 +88,7 @@ async fn start_spice_test_app_with_cache(
     flight_auth: Option<Arc<dyn FlightBasicAuth + Send + Sync>>,
     sql_cache: SQLResultsCacheConfig,
 ) -> Result<(Channel, Arc<DataFusion>), anyhow::Error> {
-    let (channel, df, _metrics_port) =
+    let (channel, df, _ports) =
         start_spice_test_app_with_metrics_port(flight_auth, None, None, Some(sql_cache)).await?;
     Ok((channel, df))
 }
@@ -93,11 +98,12 @@ async fn start_spice_test_app_with_metrics_port(
     rate_limits: Option<RateLimits>,
     test_dataset: Option<Dataset>,
     sql_cache: Option<SQLResultsCacheConfig>,
-) -> Result<(Channel, Arc<DataFusion>, u16), anyhow::Error> {
-    let mut rng = rand::rng();
-    let http_port: u16 = rng.random_range(50000..60000);
-    let flight_port: u16 = http_port + 1;
-    let metrics_port: u16 = http_port + 2;
+) -> Result<(Channel, Arc<DataFusion>, ServerPorts), anyhow::Error> {
+    // The operating system picks ports no socket holds, where a random draw from
+    // a fixed range could take a port another test process is serving on. They
+    // are released before the runtime binds them, so a short window remains, and
+    // a bind failure in it is printed rather than dropped.
+    let [http_port, flight_port, metrics_port] = free_ports();
 
     tracing::debug!("Ports: http: {http_port}, flight: {flight_port}, metrics: {metrics_port}");
 
@@ -155,45 +161,49 @@ async fn start_spice_test_app_with_metrics_port(
         auth = auth.with_flight_basic_auth(flight_auth);
     }
 
-    // Start the servers
-    tokio::spawn(async move { Box::pin(rt.start_servers(api_config, None, auth)).await });
+    // Start the servers. A bind failure would otherwise surface only as the
+    // readiness timeout below, so print it; `eprintln!` because the test tracing
+    // subscriber is thread-local.
+    tokio::spawn(async move {
+        if let Err(e) = Box::pin(rt.start_servers(api_config, None, auth)).await {
+            eprintln!("The test app's servers stopped: {e}");
+        }
+    });
 
     // Wait for the servers to start
     tracing::info!("Waiting for servers to start...");
     wait_until_true(Duration::from_secs(10), || async {
-        reqwest::get(format!("http://localhost:{http_port}/health"))
+        reqwest::get(format!("http://{LOCALHOST}:{http_port}/health"))
             .await
             .is_ok()
     })
     .await;
 
-    // HTTP server readiness doesn't essentially mean the flight server is ready
-    // Validate the flight server readiness by sending a handshake request
+    // HTTP readiness does not mean the Flight server is ready, so connect to it
+    // too: at the address it bound rather than `localhost`, which can resolve to
+    // an address this server is not listening on.
+    let endpoint = Channel::from_shared(format!("http://{LOCALHOST}:{flight_port}"))?;
     let start_time = std::time::Instant::now();
     let channel = loop {
-        if start_time.elapsed() > std::time::Duration::from_secs(30) {
-            return Err(anyhow::anyhow!(
-                "Flight server not ready within 30 seconds timeout"
-            ));
-        }
-
-        // Attempt to connect
-        match Channel::from_shared(format!("http://localhost:{flight_port}"))
-            .map_err(anyhow::Error::from)?
-            .connect()
-            .await
-        {
-            Ok(channel) => {
-                break channel;
+        match endpoint.clone().connect().await {
+            Ok(channel) => break channel,
+            Err(e) if start_time.elapsed() > std::time::Duration::from_secs(30) => {
+                return Err(anyhow::anyhow!(
+                    "Flight server on port {flight_port} not ready within 30 seconds timeout: {e:?}"
+                ));
             }
-            Err(_) => {
-                // Wait before next attempt
-                sleep(std::time::Duration::from_millis(100)).await;
-            }
+            Err(_) => sleep(std::time::Duration::from_millis(100)).await,
         }
     };
 
-    Ok((channel, df, metrics_port))
+    Ok((
+        channel,
+        df,
+        ServerPorts {
+            flight: flight_port,
+            metrics: metrics_port,
+        },
+    ))
 }
 
 fn test_record_batch() -> Result<RecordBatch, anyhow::Error> {
