@@ -1346,32 +1346,20 @@ async fn same_size_damage_is_detected_on_reopen(
     // Damage the first data file as the field repro does: XOR 4 KiB a third of
     // the way in, keeping the size.
     let current = &files[0];
-    let stored = fixture
-        .data_store
-        .snapshot_data_files(
-            fixture.catalog.as_ref(),
-            &meta.table_id,
-            &meta.path,
-            std::slice::from_ref(&current.snapshot_id),
-        )
-        .await?;
-    let vortex_file = stored
-        .iter()
-        .find(|file| file.name() == current.file_path)
-        .expect("the recorded data file is stored");
-    let mut bytes = fixture.data_store.read(&vortex_file.path).await?.to_vec();
+    let vortex_file = PathBuf::from(&meta.path)
+        .join(&meta.table_id)
+        .join(&current.snapshot_id)
+        .join(&current.file_path);
+    let mut bytes = std::fs::read(&vortex_file)?;
     let size = bytes.len();
     let start = size / 3;
     let end = (start + 4096).min(size);
     for byte in &mut bytes[start..end] {
         *byte ^= 0xFF;
     }
-    fixture
-        .data_store
-        .write(&vortex_file.path, bytes.into())
-        .await?;
+    std::fs::write(&vortex_file, &bytes)?;
     assert_eq!(
-        fixture.data_store.read(&vortex_file.path).await?.len(),
+        std::fs::read(&vortex_file)?.len(),
         size,
         "the damage keeps the file's size"
     );
@@ -1384,7 +1372,7 @@ async fn same_size_damage_is_detected_on_reopen(
         schema: test_schema(),
         primary_key: vec![],
         on_conflict: None,
-        base_path: fixture.data_store.base_path(table_name),
+        base_path: fixture.data_path.to_string_lossy().to_string(),
         partition_column: None,
         vortex_config: cayenne::metadata::VortexConfig {
             settings_change,
