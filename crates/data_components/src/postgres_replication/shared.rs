@@ -627,6 +627,25 @@ impl AckSlot {
         self.committed.load(Ordering::Acquire)
     }
 
+    /// How far the slot may be acknowledged on this member's behalf: its committed
+    /// floor, but never past the position durably recorded for it once it has one.
+    ///
+    /// The recorded position is where the next writer resumes, on this process's
+    /// restart or on another instance taking the acceleration over. A slot
+    /// acknowledged past it holds no record of the changes in between, so the
+    /// next writer cannot tell an interval with nothing to apply from changes
+    /// acknowledged but never applied, and rebuilds the acceleration from the
+    /// source. A member with no recorded position yet (still loading its initial
+    /// snapshot, or never recorded) has no resume point to protect, and holds the
+    /// slot at its committed floor.
+    fn acknowledgeable(&self) -> u64 {
+        let committed = self.committed();
+        match self.recorded() {
+            0 => committed,
+            recorded => committed.min(recorded),
+        }
+    }
+
     fn delivered(&self) -> u64 {
         self.delivered.load(Ordering::Acquire)
     }
@@ -722,6 +741,8 @@ impl AckSlot {
 struct AckTable {
     members: RwLock<HashMap<MemberKey, Arc<AckSlot>>>,
     shared_flush: AtomicU64,
+    /// The position the slot is acknowledged at; see [`Self::acknowledged_lsn`].
+    acknowledged: AtomicU64,
 }
 
 impl AckTable {
@@ -856,6 +877,8 @@ impl AckTable {
                 // keepalive), never credit past an in-flight envelope. This is
                 // the one memory-ordering subtlety here; any future edit MUST
                 // preserve the order.
+                // Routing may carry this interval forward immediately, but the
+                // acknowledgement waits for `write_one` to save its position.
                 advance_monotonic(&slot.committed, upto);
                 advance_monotonic(&slot.delivered, upto);
             }
@@ -907,6 +930,31 @@ impl AckTable {
     /// Seed the shared flush with the slot's consistent LSN so we never ack 0.
     fn seed(&self, lsn: u64) {
         advance_monotonic(&self.shared_flush, lsn);
+        advance_monotonic(&self.acknowledged, lsn);
+    }
+
+    /// The position to acknowledge to the server as the slot's
+    /// `confirmed_flush_lsn`: the minimum over all members of
+    /// [`AckSlot::acknowledgeable`], advanced monotonically and never past
+    /// [`Self::flush_lsn`].
+    ///
+    /// Separate from [`Self::flush_lsn`], which is how far every member has
+    /// applied: the slot waits until that is also recorded, so whoever resumes it
+    /// next — this process after a crash, or another instance taking over a
+    /// shared acceleration — resumes from the recorded position instead of
+    /// rebuilding the acceleration. An idle member's position is recorded by the
+    /// next pass of the applied-position writer, so the slot trails the applied
+    /// floor by at most one such pass.
+    fn acknowledged_lsn(&self) -> u64 {
+        let applied = self.flush_lsn();
+        let floor = read_lock(&self.members)
+            .values()
+            .map(|slot| slot.acknowledgeable())
+            .min();
+        if let Some(floor) = floor {
+            advance_monotonic(&self.acknowledged, floor.min(applied));
+        }
+        self.acknowledged.load(Ordering::Acquire)
     }
 
     /// Read-time slot-level floor: the minimum `committed` over all members
@@ -2026,6 +2074,12 @@ impl SharedSource {
     /// re-subscription, which re-attaches immediately — only WARN).
     fn detach_member(&self, key: &MemberKey, reason: &str, stalls_slot: bool) {
         let removed = lock(&self.members).remove(key);
+        // A dataset another instance writes now left on purpose: the new
+        // writer resumes the slot at once, so nothing is stalled.
+        let released = removed
+            .as_ref()
+            .is_some_and(|member| crate::cdc::take_released_dataset(&member.dataset_name));
+        let stalls_slot = stalls_slot && !released;
         // The writer sweeps members, so anything this one published but had not yet
         // had written would be dropped on the floor by the removal above. Hand it
         // over rather than writing it here, which would make a second writer.
@@ -2048,7 +2102,12 @@ impl SharedSource {
             // observable, not only logged (#11644). A superseding re-subscription
             // re-attaches (back to 1) via `mark_member_attached` on rejoin.
             member.metrics.mark_member_detached();
-            if stalls_slot {
+            if released {
+                tracing::info!(
+                    "{}",
+                    released_member_message(&member.dataset_name, &self.key.slot_name)
+                );
+            } else if stalls_slot {
                 tracing::error!(
                     dataset = %member.dataset_name,
                     table = %format_member(key),
@@ -2296,6 +2355,14 @@ impl SharedSource {
             self.detach_member(&key, "changes stream receiver dropped", true);
         }
     }
+}
+
+/// Logged when a dataset stops consuming its replication slot because another
+/// Spice instance writes it now ([`crate::cdc::release_dataset`]).
+fn released_member_message(dataset: &str, slot: &str) -> String {
+    format!(
+        "Dataset '{dataset}' stopped consuming PostgreSQL replication slot '{slot}', because another Spice instance writes it now; that instance resumes the slot from the last saved change."
+    )
 }
 
 fn format_member(key: &MemberKey) -> String {
@@ -2701,6 +2768,7 @@ async fn attach_member(
     // join and an in-process rejoin (both reach here); the paired `mark_member_detached`
     // in `detach_member` flips it to 0 when the member leaves (#11644).
     metrics.mark_member_attached();
+    crate::cdc::clear_released_dataset(&dataset_name);
 
     tracing::info!(
         dataset = %dataset_name,
@@ -3238,15 +3306,15 @@ async fn run_applied_lsn_writer(source: Arc<SharedSource>, interval: std::time::
     }
 }
 
-/// Carry each idle member's position forward to what the slot has acknowledged on
-/// its behalf, by publishing it like any other producer.
+/// Publish each idle member's carried-forward position for recording before
+/// the slot may acknowledge it.
 ///
-/// The slot's acknowledgement advances for a member that had nothing to apply, via
-/// [`AckTable::credit_idle`], which routes no envelope and so runs no committer.
-/// Left alone the recorded position and the acknowledgement drift apart for any
-/// quiet table, and the next start reads a position behind the slot's
-/// `confirmed_flush_lsn` — indistinguishable from changes acknowledged but never
-/// applied, so a healthy acceleration is rebuilt on every restart.
+/// [`AckTable::credit_idle`] advances the committed floor of a member that had
+/// nothing to apply, routing no envelope and running no committer. The slot is
+/// acknowledged no further than the member's recorded position
+/// ([`AckSlot::acknowledgeable`]), so it advances past that only once the writer
+/// has saved the position, and a failed save leaves the source retaining the
+/// interval after it.
 ///
 /// Publishing here claims nothing new: crediting requires `delivered == committed`,
 /// so everything routed to the member has been committed (durability-gated), and the
@@ -3591,11 +3659,16 @@ async fn run_pump(source: Arc<SharedSource>, shutdown_drain: crate::cdc::Shutdow
         // from it: a replacement installed after this point is one this connection
         // never saw, and a refusal it reports must not be attributed to it.
         let connection_generation = source.slot_generation.load(Ordering::Acquire);
+        // Start at the acknowledged position, not the applied floor: the client
+        // seeds the slot's acknowledgement from its start position and never
+        // lowers it, so starting at the applied floor would acknowledge the slot
+        // past positions not yet recorded. The commits in between are replayed
+        // and skipped by every member that already applied them.
         let config = client::build_replication_config(
             &params,
             &slot_name,
             &publication_name,
-            source.ack.flush_lsn(),
+            source.ack.acknowledged_lsn(),
         );
         let mut client = match ReplicationClient::connect(config).await {
             Ok(c) => {
@@ -3947,7 +4020,7 @@ async fn run_pump(source: Arc<SharedSource>, shutdown_drain: crate::cdc::Shutdow
                     // member by the single consolidated boundary flush below, not
                     // a separate per-member pass.
                     commit_watermark = Some(client::pg_epoch_to_system_time(commit_time_micros));
-                    client.update_applied_lsn(Lsn(source.ack.flush_lsn()));
+                    client.update_applied_lsn(Lsn(source.ack.acknowledged_lsn()));
                     should_flush = true;
                 }
                 ReplicationEvent::KeepAlive {
@@ -4088,7 +4161,7 @@ async fn run_pump(source: Arc<SharedSource>, shutdown_drain: crate::cdc::Shutdow
                             }
                         }
                     }
-                    client.update_applied_lsn(Lsn(source.ack.flush_lsn()));
+                    client.update_applied_lsn(Lsn(source.ack.acknowledged_lsn()));
                 }
                 ReplicationEvent::Message { .. } => {}
                 ReplicationEvent::StoppedAt { reached } => {
@@ -4128,7 +4201,7 @@ async fn run_pump(source: Arc<SharedSource>, shutdown_drain: crate::cdc::Shutdow
                     input_wait_us: input_us_acc,
                     processing_us: proc_us_acc,
                     server_wal_end: max_wal_end,
-                    confirmed_flush_lsn: source.ack.flush_lsn(),
+                    confirmed_flush_lsn: source.ack.acknowledged_lsn(),
                     commit_watermark,
                 });
                 input_us_acc = 0;
@@ -4762,6 +4835,34 @@ async fn deliver_commit(
 
 #[cfg(test)]
 mod tests {
+    /// A dataset that leaves its slot on purpose says so, naming the dataset,
+    /// the slot and what happens next, and a member that leaves without being
+    /// released still counts as a stall.
+    #[test]
+    fn a_released_member_departs_without_a_stall() {
+        assert_eq!(
+            super::released_member_message("orders", "spice_orders_ab12"),
+            "Dataset 'orders' stopped consuming PostgreSQL replication slot 'spice_orders_ab12', because another Spice instance writes it now; that instance resumes the slot from the last saved change."
+        );
+        let dataset = "released_member_departs_without_a_stall";
+        assert!(
+            !crate::cdc::take_released_dataset(dataset),
+            "nothing released yet"
+        );
+        crate::cdc::release_dataset(dataset);
+        assert!(
+            crate::cdc::take_released_dataset(dataset),
+            "the mark is seen once"
+        );
+        assert!(!crate::cdc::take_released_dataset(dataset), "and consumed");
+        crate::cdc::release_dataset(dataset);
+        crate::cdc::clear_released_dataset(dataset);
+        assert!(
+            !crate::cdc::take_released_dataset(dataset),
+            "rejoining clears a mark, so a later stall is reported"
+        );
+    }
+
     use super::*;
 
     fn key(s: &str) -> MemberKey {
@@ -6335,6 +6436,47 @@ mod tests {
         assert!(ack.is_streaming(&key("a")));
         ack.credit_idle(400);
         assert_eq!(ack.flush_lsn(), 400);
+    }
+
+    /// The slot is acknowledged only as far as every member's position is
+    /// recorded: an idle member credited to the WAL head holds the slot at its
+    /// recorded position until the applied-position writer records the credit,
+    /// so whoever resumes the slot next resumes it from the recorded position
+    /// rather than finding the slot acknowledged past it and rebuilding.
+    #[test]
+    fn acknowledgement_waits_for_the_recorded_position() {
+        let ack = AckTable::default();
+        ack.seed(100);
+        ack.register(&key("a"), false);
+        ack.register(&key("b"), false);
+        ack.promote_ready_members();
+        let a = ack.slot(&key("a")).expect("a registered");
+        let b = ack.slot(&key("b")).expect("b registered");
+        a.seat_recorded(100);
+        b.seat_recorded(100);
+
+        // a applies and records 300; b has nothing to apply and is credited to
+        // the WAL head. Both have applied to 300, but b has recorded only 100.
+        ack.deliver(&key("a"), 300);
+        a.note_recorded(300);
+        ack.commit(&key("a"), 300);
+        ack.credit_idle(300);
+        assert_eq!(ack.flush_lsn(), 300);
+        assert_eq!(ack.acknowledged_lsn(), 100);
+
+        // The writer records b's credit: now the slot may be acknowledged there.
+        b.note_recorded(300);
+        assert_eq!(ack.acknowledged_lsn(), 300);
+
+        // A recorded position ahead of the applied one does not lead the slot.
+        a.note_recorded(500);
+        b.note_recorded(500);
+        assert_eq!(ack.acknowledged_lsn(), 300);
+
+        // A member with no recorded position yet holds the slot at its applied
+        // floor, and the acknowledgement never moves back.
+        ack.register(&key("c"), false);
+        assert_eq!(ack.acknowledged_lsn(), 300);
     }
 
     #[test]
@@ -8466,6 +8608,118 @@ mod tests {
         );
     }
 
+    /// Inject a position-store failure without timing or a live source dependency.
+    struct FallibleLsnStore {
+        stored: ParkingMutex<u64>,
+        attempts: ParkingMutex<Vec<u64>>,
+        fail: AtomicBool,
+    }
+
+    #[async_trait]
+    impl AppliedLsnStore for FallibleLsnStore {
+        async fn load(
+            &self,
+        ) -> std::result::Result<
+            crate::postgres_replication::RecordedPosition,
+            Box<dyn std::error::Error + Send + Sync>,
+        > {
+            Ok(crate::postgres_replication::RecordedPosition::At(
+                AppliedLsn {
+                    lsn: *self.stored.lock(),
+                },
+            ))
+        }
+
+        async fn save(
+            &self,
+            applied: AppliedLsn,
+        ) -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>> {
+            self.attempts.lock().push(applied.lsn);
+            if self.fail.load(Ordering::Acquire) {
+                return Err(std::io::Error::other("injected position save failure").into());
+            }
+            *self.stored.lock() = applied.lsn;
+            Ok(())
+        }
+
+        async fn clear(&self) -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>> {
+            *self.stored.lock() = 0;
+            Ok(())
+        }
+    }
+
+    fn idle_member_with_store(store: Arc<dyn AppliedLsnStore>) -> Arc<SharedSource> {
+        let (source, _probes) = test_source_with_members(1);
+        Arc::get_mut(lock(&source.members).get_mut(&key("t0")).expect("member"))
+            .expect("sole member owner")
+            .applied_lsn_store = store;
+        source.ack.seed(100);
+        source.ack.register(&key("t0"), false);
+        source
+            .ack
+            .slot(&key("t0"))
+            .expect("slot")
+            .seat_recorded(100);
+        source.ack.promote_ready_members();
+        source
+    }
+
+    fn idle_member_with_fallible_store() -> (Arc<SharedSource>, Arc<FallibleLsnStore>) {
+        let store = Arc::new(FallibleLsnStore {
+            stored: ParkingMutex::new(100),
+            attempts: ParkingMutex::new(Vec::new()),
+            fail: AtomicBool::new(true),
+        });
+        let source = idle_member_with_store(Arc::clone(&store) as Arc<dyn AppliedLsnStore>);
+        (source, store)
+    }
+
+    /// Exercise the pump credit and writer pass with a refused store write.
+    /// The injected failure is an in-process state a Spicepod cannot force.
+    #[tokio::test]
+    async fn idle_ack_stays_at_recorded_position_when_save_fails() {
+        let (source, store) = idle_member_with_fallible_store();
+        for (upto, attempts) in [(200, vec![200]), (300, vec![200, 300])] {
+            source.ack.credit_idle(upto);
+            publish_idle_positions(&source);
+            write_published_positions(&source).await;
+            assert_eq!(*store.attempts.lock(), attempts);
+            assert_eq!(*store.stored.lock(), 100);
+            assert_eq!(source.ack.slot(&key("t0")).expect("slot").recorded(), 100);
+            assert_eq!(
+                source.ack.acknowledged_lsn(),
+                100,
+                "idle acknowledgement must wait for the position save"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn idle_ack_advances_after_position_save_succeeds() {
+        let (source, store) = idle_member_with_fallible_store();
+        source.ack.credit_idle(200);
+        publish_idle_positions(&source);
+        write_published_positions(&source).await;
+        assert_eq!(*store.attempts.lock(), vec![200]);
+        assert_eq!(*store.stored.lock(), 100);
+        assert_eq!(
+            source.ack.acknowledged_lsn(),
+            100,
+            "a refused save cannot advance the floor"
+        );
+
+        store.fail.store(false, Ordering::Release);
+        write_published_positions(&source).await;
+        assert_eq!(*store.attempts.lock(), vec![200, 200]);
+        assert_eq!(*store.stored.lock(), 200);
+        assert_eq!(source.ack.slot(&key("t0")).expect("slot").recorded(), 200);
+        assert_eq!(
+            source.ack.acknowledged_lsn(),
+            200,
+            "a successful retry releases the idle floor"
+        );
+    }
+
     /// An [`AppliedLsnStore`] whose first `save` parks until released, so a test can
     /// hold the background writer mid-write while another write runs.
     #[derive(Default)]
@@ -8502,6 +8756,101 @@ mod tests {
         async fn clear(&self) -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>> {
             Ok(())
         }
+    }
+
+    #[tokio::test]
+    async fn idle_ack_only_advances_to_the_position_saved_by_an_in_flight_writer() {
+        let store = Arc::new(GatedLsnStore {
+            stored: ParkingMutex::new(Some(100)),
+            ..GatedLsnStore::default()
+        });
+        let source = idle_member_with_store(Arc::clone(&store) as Arc<dyn AppliedLsnStore>);
+        let slot = source.ack.slot(&key("t0")).expect("slot");
+        source.ack.credit_idle(200);
+        publish_idle_positions(&source);
+        let writer = tokio::spawn({
+            let source = Arc::clone(&source);
+            async move { write_published_positions(&source).await }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), store.entered.notified())
+            .await
+            .expect("writer entered the save");
+        source.ack.credit_idle(300);
+        publish_idle_positions(&source);
+        assert_eq!(slot.pending(), 300);
+        assert_eq!(
+            source.ack.acknowledged_lsn(),
+            100,
+            "the in-flight save has not succeeded"
+        );
+        store.release.notify_one();
+        writer.await.expect("writer completed");
+        assert_eq!(*store.stored.lock(), Some(200));
+        assert_eq!(slot.recorded(), 200);
+        assert_eq!(
+            source.ack.acknowledged_lsn(),
+            200,
+            "only the captured position was saved"
+        );
+        write_published_positions(&source).await;
+        assert_eq!(*store.stored.lock(), Some(300));
+        assert_eq!(slot.recorded(), 300);
+        assert_eq!(source.ack.acknowledged_lsn(), 300);
+    }
+
+    #[tokio::test]
+    async fn idle_ack_uses_a_saved_boundary_when_coverage_catches_up() {
+        let (source, store) = idle_member_with_fallible_store();
+        store.fail.store(false, Ordering::Release);
+        let slot = source.ack.slot(&key("t0")).expect("slot");
+        // A snapshot boundary can be saved before the pump credits its interval.
+        slot.note_pending(200);
+        write_published_positions(&source).await;
+        assert_eq!(slot.recorded(), 200);
+        assert_eq!(*store.stored.lock(), 200);
+        assert_eq!(source.ack.acknowledged_lsn(), 100);
+        source.ack.credit_idle(200);
+        publish_idle_positions(&source);
+        write_published_positions(&source).await;
+        assert_eq!(
+            *store.attempts.lock(),
+            vec![200],
+            "no duplicate save is needed"
+        );
+        assert_eq!(source.ack.acknowledged_lsn(), 200);
+    }
+
+    /// A busy member whose accelerator does not save the position with its data
+    /// commits past the recorded position, and the applied-position writer saves
+    /// it on its next pass: until that save lands, the slot stays at the recorded
+    /// position, so a writer resuming the slot never finds it acknowledged past
+    /// where it resumes.
+    #[tokio::test]
+    async fn busy_ack_waits_for_the_background_position_save() {
+        let (source, store) = idle_member_with_fallible_store();
+        store.fail.store(false, Ordering::Release);
+        source.ack.deliver(&key("t0"), 300);
+        SharedLsnCommitter {
+            slot: source.ack.slot(&key("t0")).expect("slot"),
+            flush_to: 300,
+            dataset: "ds0".to_string(),
+            source_commit_ts_ms: None,
+            watermark_notify: Arc::new(Notify::new()),
+            position: None,
+        }
+        .commit()
+        .await
+        .expect("commit");
+        assert_eq!(source.ack.flush_lsn(), 300, "the member applied to 300");
+        assert_eq!(*store.stored.lock(), 100);
+        assert_eq!(
+            source.ack.acknowledged_lsn(),
+            100,
+            "the slot waits for the position to be saved"
+        );
+        write_published_positions(&source).await;
+        assert_eq!(*store.stored.lock(), 300);
+        assert_eq!(source.ack.acknowledged_lsn(), 300);
     }
 
     /// The pump's final write at shutdown must not be overtaken by a writer pass

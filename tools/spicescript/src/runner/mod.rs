@@ -77,10 +77,13 @@ mod api;
 mod background;
 mod checks;
 mod cluster;
+mod container_host;
 mod generators;
 mod load;
+mod plan;
 mod query;
 mod steps;
+mod timing;
 
 use api::{http_step, refresh, source_query, spice_cli};
 use background::{start_background, stop_background};
@@ -472,10 +475,47 @@ impl std::fmt::Display for QueryFailures {
 
 impl std::error::Error for QueryFailures {}
 
+/// The latency samples of a timed step that passed, for `--results`.
+#[derive(Debug, Clone)]
+pub struct StepTiming {
+    /// The script and matrix combination, as `name[key=value,…]`.
+    pub run: String,
+    /// The instance.
+    pub who: String,
+    pub step: usize,
+    pub what: String,
+    pub samples: Samples,
+}
+
+/// What a timed step measured.
+#[derive(Debug, Clone, Default)]
+pub struct Samples {
+    /// Every latency, in the order taken.
+    pub all: Vec<Duration>,
+    /// A load's latencies again, by query, in the load's query order.
+    pub by_query: Vec<(String, Vec<Duration>)>,
+    /// A load's right answers per second, or a background's successful
+    /// iterations per second.
+    pub per_second: Option<f64>,
+    /// A background paced by `every:`, whose rate is that pace, not capacity.
+    pub paced_every: Option<Duration>,
+}
+
+impl From<Vec<Duration>> for Samples {
+    fn from(all: Vec<Duration>) -> Self {
+        Self {
+            all,
+            ..Self::default()
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Report {
     pub passed: usize,
     pub failures: Vec<Failure>,
+    /// Every timed step's samples, in the order the steps finished.
+    pub timings: Vec<StepTiming>,
     /// How long the script held slots: its run time, without the time it
     /// waited for them.
     pub ran: Duration,
@@ -500,6 +540,17 @@ struct Instance {
     spicepod_yaml: String,
     /// The rendered spicepod, which `patch:` on a start changes.
     spicepod: Value,
+    /// The name and port host-network source containers reach `spiced` at,
+    /// when it is a name, which the spicepod a `spiced` with the HTTP `Host`
+    /// policy is served lets in (see [`container_host`]).
+    container_host: Option<container_host::ContainerHost>,
+    /// The host list the spicepod file on disk carries `container_host`'s
+    /// entry in, because the runner wrote it served; none before the first
+    /// served write and once a `spice` rewrite dropped it.
+    served_entry: Option<container_host::Joined>,
+    /// The binaries this instance runs (its target, and the one it starts on)
+    /// that have the HTTP `Host` policy, when `container_host` is set.
+    host_policy_binaries: Vec<PathBuf>,
     /// Where its bridged executors reach this machine (see
     /// [`crate::spiced::ContainerRun::bridge`]); every rendering of the
     /// spicepod names sources there.
@@ -523,6 +574,9 @@ struct Instance {
     cache_dir: PathBuf,
     /// Work running in the background, by id, until a `stop-background`.
     background: BTreeMap<String, Background>,
+    /// The iteration latencies of each background stopped so far, by id, for
+    /// a `lag` sampler to show beside its lags the writer that stamped them.
+    stopped_background: BTreeMap<String, Vec<Duration>>,
     /// `/metrics` scrapes taken by `mark-metrics`, by id.
     metric_marks: BTreeMap<String, String>,
     /// Files recorded by `mark-files`, by id.
@@ -532,6 +586,8 @@ struct Instance {
     corpus_started: BTreeMap<usize, Instant>,
     /// The application sidecar in front of `spiced` (`sidecar:`).
     sidecar: Option<Sidecar>,
+    /// The latencies the step running now timed, which `record` takes.
+    samples: Option<Samples>,
 }
 
 /// An instance's application sidecar: a `spiced --role sidecar` whose
@@ -570,19 +626,57 @@ struct Background {
     stop: Arc<std::sync::atomic::AtomicBool>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
     stats: Arc<parking_lot::Mutex<BackgroundStats>>,
+    measure: Option<crate::script::Measure>,
+    /// What a `lag` sampler has seen.
+    lag: Option<Arc<background::LagSampler>>,
+    started: Instant,
+    /// `every:`: each loop runs at most once per this long, so its rate is
+    /// set by the script rather than measured.
+    every: Option<Duration>,
 }
 
 #[derive(Default)]
 struct BackgroundStats {
     iterations: u64,
+    /// How long each iteration that succeeded took.
     latencies: Vec<Duration>,
     /// Every failure's time and message, in order.
     errors: Vec<(chrono::DateTime<chrono::Utc>, String)>,
+    /// The `measure` column's value in each answer.
+    measured: Vec<f64>,
 }
 
 impl Instance {
     fn sql(&self, text: &str) -> Result<String> {
         template::substitute_text(text, &self.context)
+    }
+
+    /// The spicepod `spiced` is given when it starts or its spicepod is
+    /// rewritten: the instance's, letting in the name host-network containers
+    /// post to it by. A `spiced` without the HTTP `Host` policy, such as a
+    /// release before it, is given the instance's as it is: it refuses a
+    /// spicepod that sets `runtime.allowed_hosts`.
+    /// Records which host list, if any, the written file carries the entry in,
+    /// so that a `spice` command's rewrite of it forgets only an entry that is
+    /// really there.
+    fn served_spicepod_yaml(&mut self) -> Result<String> {
+        let (yaml, joined) = container_host::served_with_entry(
+            &self.spicepod,
+            &self.spicepod_yaml,
+            self.served_container_host(),
+            self.spiced.extra_args(),
+        )?;
+        let yaml = yaml.into_owned();
+        self.served_entry = joined;
+        Ok(yaml)
+    }
+
+    /// The container host the spicepod is served with: none for a `spiced`
+    /// without the HTTP `Host` policy.
+    fn served_container_host(&self) -> Option<&container_host::ContainerHost> {
+        self.container_host
+            .as_ref()
+            .filter(|_| self.host_policy_binaries.contains(&self.spiced.binary))
     }
 
     /// The `spiced` a step reaches: the one its `on:` names, else the one its
@@ -735,6 +829,7 @@ pub async fn run_script(script: &Script, options: &Options, slots: &Slots) -> Re
         say!("{}", out.trim_end_matches('\n'));
         report.passed += part.passed;
         report.failures.extend(part.failures);
+        report.timings.extend(part.timings);
     }
     report.ran = script_busy.total();
     Ok(report)
@@ -1182,6 +1277,10 @@ async fn create_instances(
         "host.docker.internal".to_string()
     };
     let mut instances = Vec::new();
+    // Whether each binary has the HTTP `Host` policy, read once per binary.
+    let mut host_policy: BTreeMap<PathBuf, bool> = BTreeMap::new();
+    // The `--spiced` target of each instance, in `instances` order.
+    let mut instance_targets: Vec<String> = Vec::new();
     // A shared source's namespace, created by the first instance.
     let mut shared_namespaces: BTreeMap<String, crate::source::Namespace> = BTreeMap::new();
     for target in &options.targets {
@@ -1217,6 +1316,11 @@ async fn create_instances(
                 };
                 let mut entry = created.extra;
                 entry.insert("namespace".into(), json!(namespace));
+                if let Some(container) = src.container()
+                    && let Some(ip) = container.bridge_ip().await?
+                {
+                    entry.insert("container_ip".into(), json!(ip));
+                }
                 let kind = sources.kinds.get(name).map_or("", String::as_str);
                 let (from_prefix, from_suffix, file_based) = table_from(kind, &entry);
                 let mut table_params = created.params.clone();
@@ -1247,11 +1351,19 @@ async fn create_instances(
             } else {
                 loopback_ip
             };
+            let container_host = if script.sources.values().any(|s| s.host_network) {
+                container_host::ContainerHost::named(&host_from_container, http_port)
+            } else {
+                None
+            };
+            // Spice derives replication slot names from this, so instances
+            // sharing a source do not take each other's slots.
+            let instance_id = format!("{run_id}-{index}");
             let context = json!({
                 "sources": source_ctx,
                 "matrix": combo,
                 "variant": { "name": variant_name },
-                "instance": { "name": label, "dir": dir.display().to_string(), "port": crate::docker::free_port_on(node_ip)?,
+                "instance": { "name": label, "id": instance_id, "dir": dir.display().to_string(), "port": crate::docker::free_port_on(node_ip)?,
                     "executor_port": crate::docker::free_port_on(node_ip)?, "http_port": http_port,
                     "flight_port": crate::docker::free_port_on(node_ip)?,
                     "host_from_container": host_from_container },
@@ -1339,15 +1451,28 @@ async fn create_instances(
                     );
                 }
             }
-            // Spice derives replication slot names from this, so instances
-            // sharing a source do not take each other's slots.
-            env.insert("SPICE_INSTANCE_ID".into(), format!("{run_id}-{index}"));
+            env.insert("SPICE_INSTANCE_ID".into(), instance_id.clone());
             let first_binary = options
                 .from_override
                 .as_ref()
                 .or(release_binary)
                 .cloned()
                 .unwrap_or_else(|| target.binary.clone());
+            let mut host_policy_binaries = Vec::new();
+            if container_host.is_some() {
+                for binary in [&first_binary, &target.binary] {
+                    let has = if let Some(has) = host_policy.get(binary) {
+                        *has
+                    } else {
+                        let has = container_host::has_host_policy(binary).await;
+                        host_policy.insert(binary.clone(), has);
+                        has
+                    };
+                    if has && !host_policy_binaries.contains(binary) {
+                        host_policy_binaries.push(binary.clone());
+                    }
+                }
+            }
             let executor_count = script.defaults.cluster.as_ref().map_or(1, |c| c.executors);
             let spare_count = script.defaults.cluster.as_ref().map_or(0, |c| c.spare);
             let cluster_args = if cluster {
@@ -1443,6 +1568,7 @@ async fn create_instances(
                 spiced_args.extend(scheduler.iter().cloned());
             }
             spiced.set_extra_args(spiced_args);
+            instance_targets.push(target.name.clone());
             instances.push(Instance {
                 label,
                 variant: variant_name.clone(),
@@ -1454,6 +1580,9 @@ async fn create_instances(
                 executors,
                 spicepod_yaml,
                 spicepod,
+                container_host,
+                served_entry: None,
+                host_policy_binaries,
                 bridge,
                 namespaces,
                 broken: None,
@@ -1464,14 +1593,61 @@ async fn create_instances(
                 context: context_for_steps,
                 spice_cli: options.spice_cli.clone(),
                 background: BTreeMap::new(),
+                stopped_background: BTreeMap::new(),
                 cache_dir: options.work_dir.join("cache"),
                 corpus_started: BTreeMap::new(),
                 sidecar,
                 key_room: None,
+                samples: None,
             });
         }
     }
+    // Every instance's steps can name every instance's `SPICE_INSTANCE_ID`,
+    // as `${instances.<name>.id}`.
+    let contexts = {
+        let identities: Vec<InstanceIdentity<'_>> = instances
+            .iter()
+            .zip(&instance_targets)
+            .map(|(instance, target)| InstanceIdentity {
+                target,
+                variant: &instance.variant,
+                id: &instance.context["instance"]["id"],
+            })
+            .collect();
+        instances_contexts(&identities)
+    };
+    for (instance, context) in instances.iter_mut().zip(contexts) {
+        instance.context["instances"] = context;
+    }
     Ok(instances)
+}
+
+/// What `${instances.<name>.id}` resolves against for one instance.
+struct InstanceIdentity<'a> {
+    /// The `--spiced` target the instance runs.
+    target: &'a str,
+    variant: &'a str,
+    id: &'a Value,
+}
+
+/// Each instance's `instances` placeholder mapping, in `identities` order:
+/// its own target's instances, by variant name. A script that names another
+/// instance runs one `--spiced` target at a time (see
+/// [`crate::script::Script::shares_state_across_instances`]), so a name never
+/// reaches another target's instance.
+fn instances_contexts(identities: &[InstanceIdentity<'_>]) -> Vec<Value> {
+    identities
+        .iter()
+        .map(|own| {
+            Value::Object(
+                identities
+                    .iter()
+                    .filter(|other| other.target == own.target)
+                    .map(|other| (other.variant.to_string(), json!({ "id": other.id })))
+                    .collect(),
+            )
+        })
+        .collect()
 }
 
 /// The sidecar of the instance whose placeholders are `context`, in a
@@ -1551,7 +1727,7 @@ async fn run_lockstep(
     for step in steps {
         if is_source_step(&step.action) {
             let outcome = run_source_step(&step.action, sources).await;
-            record(report, run_label, "all", step, outcome);
+            record(report, run_label, "all", step, outcome, None);
             continue;
         }
         let shared: &Sources = sources;
@@ -1567,7 +1743,8 @@ async fn run_lockstep(
         .await;
         for (instance, mut outcome) in outcomes {
             note_broken(instance, step, &mut outcome).await;
-            record(report, run_label, &instance.label, step, outcome);
+            let samples = instance.samples.take();
+            record(report, run_label, &instance.label, step, outcome, samples);
         }
     }
 }
@@ -1590,7 +1767,8 @@ async fn run_sequential(
             run_instance_step(script, instance, step, sources).await
         };
         note_broken(instance, step, &mut outcome).await;
-        record(report, run_label, &instance.label, step, outcome);
+        let samples = instance.samples.take();
+        record(report, run_label, &instance.label, step, outcome, samples);
     }
 }
 
@@ -1644,7 +1822,15 @@ async fn run_independent(
                     _ => run_instance_step(script, instance, step, sources).await,
                 };
                 note_broken(instance, step, &mut outcome).await;
-                record(&mut part, run_label, &instance.label, step, outcome);
+                let samples = instance.samples.take();
+                record(
+                    &mut part,
+                    run_label,
+                    &instance.label,
+                    step,
+                    outcome,
+                    samples,
+                );
             }
             stop_processes(instance).await;
             part
@@ -1656,6 +1842,7 @@ async fn run_independent(
         }
         report.passed += part.passed;
         report.failures.extend(part.failures);
+        report.timings.extend(part.timings);
     }
 }
 
@@ -1783,11 +1970,27 @@ fn base_release_feature_gap(log: &str, version: &str, spec: &str) -> Option<Stri
     ))
 }
 
-fn record(report: &mut Report, run_label: &str, who: &str, step: &Step, outcome: Result<String>) {
+fn record(
+    report: &mut Report,
+    run_label: &str,
+    who: &str,
+    step: &Step,
+    outcome: Result<String>,
+    samples: Option<Samples>,
+) {
     let what = describe_step(step);
     match outcome {
         Ok(detail) => {
             report.passed += 1;
+            if let Some(samples) = samples {
+                report.timings.push(StepTiming {
+                    run: run_label.to_string(),
+                    who: who.to_string(),
+                    step: step.index,
+                    what: what.clone(),
+                    samples,
+                });
+            }
             say!("   ok   {who:<20} {:>3} {what}{detail}", step.index);
         }
         Err(e) => {
@@ -1878,9 +2081,15 @@ fn when_matches(when: &Map<String, Value>, combo: &Map<String, Value>) -> bool {
 /// The value of a `--role` in `spiced` arguments, given as `--role <role>` or
 /// `--role=<role>`.
 fn role_arg(args: &[String]) -> Option<&str> {
+    arg_value(args, "--role")
+}
+
+/// The value of the first `flag` in `spiced` arguments, given as
+/// `<flag> <value>` or `<flag>=<value>`.
+fn arg_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
     args.iter()
         .enumerate()
-        .find_map(|(i, arg)| match arg.strip_prefix("--role") {
+        .find_map(|(i, arg)| match arg.strip_prefix(flag) {
             Some("") => args.get(i + 1).map(String::as_str),
             Some(value) => value.strip_prefix('='),
             None => None,
@@ -2004,8 +2213,15 @@ async fn compare_instances(
         };
         let mut mismatches = String::new();
         for (label, answer) in rest {
-            if let Some(diff) =
-                compare::compare_async(label, &q.sql, answer, base, q.expect_empty).await?
+            if let Some(diff) = compare::compare_mode_async(
+                label,
+                &q.sql,
+                answer,
+                base,
+                q.expect_empty,
+                q.comparison,
+            )
+            .await?
             {
                 let _ = writeln!(mismatches, "{label} vs {base_label}: {diff}");
             }
@@ -2163,6 +2379,47 @@ steps: [{ start: {} }]
                 .contains("unknown placeholder '${instance.flight_port}'"),
             "{err}"
         );
+    }
+
+    /// `${instances.<variant>.id}` names that variant's instance on the
+    /// instance's own target, and never another target's.
+    #[test]
+    fn instance_names_resolve_within_the_own_target() {
+        let ids = [
+            json!("rel-a"),
+            json!("rel-b"),
+            json!("dev-a"),
+            json!("dev-b"),
+        ];
+        let identities = [
+            ("release", "a"),
+            ("release", "b"),
+            ("dev", "a"),
+            ("dev", "b"),
+        ]
+        .iter()
+        .zip(&ids)
+        .map(|(&(target, variant), id)| InstanceIdentity {
+            target,
+            variant,
+            id,
+        })
+        .collect::<Vec<_>>();
+        let contexts = instances_contexts(&identities);
+        assert_eq!(
+            contexts[1],
+            json!({ "a": { "id": "rel-a" }, "b": { "id": "rel-b" } })
+        );
+        assert_eq!(
+            contexts[3],
+            json!({ "a": { "id": "dev-a" }, "b": { "id": "dev-b" } })
+        );
+        let render = |at: usize, text: &str| {
+            crate::template::substitute_text(text, &json!({ "instances": contexts[at] }))
+                .expect("placeholder resolves")
+        };
+        assert_eq!(render(1, "${instances.a.id}"), "rel-a");
+        assert_eq!(render(3, "${instances.a.id}"), "dev-a");
     }
 
     #[test]

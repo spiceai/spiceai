@@ -1,0 +1,142 @@
+name: duckdb-connector
+duration: 14s
+description: >
+  DuckDB connector predicates, coercions, aggregates, joins, subqueries,
+  sorts and windows agree with the independent DuckDB CLI over a fixture
+  containing NULLs, duplicate keys, numeric boundaries and non-finite values,
+  federated and accelerated in memory and on disk.
+sources:
+  src: { kind: duckdb }
+variants:
+  federated: federated
+  memory: cayenne-memory
+  file:
+    datasets:
+      '*':
+        acceleration:
+          enabled: true
+          engine: cayenne
+          mode: file
+          params: { cayenne_inline_max_rows: '0' }
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: duckdb-connector
+  datasets:
+    - { from: 'duckdb:diff_items', name: diff_items, params: '${sources.src.params}' }
+    - { from: 'duckdb:diff_regions', name: diff_regions, params: '${sources.src.params}' }
+    - { from: 'duckdb:blobs', name: blobs, params: '${sources.src.params}' }
+    - { from: 'duckdb:vecs', name: vecs, params: '${sources.src.params}' }
+    - { from: 'duckdb:u', name: u, params: '${sources.src.params}' }
+    - { from: 'duckdb:v', name: v, params: '${sources.src.params}' }
+    - { from: 'duckdb:regions', name: regions, params: '${sources.src.params}' }
+    - { from: 'duckdb:json_test', name: json_test, params: '${sources.src.params}' }
+    - { from: 'duckdb:regions', name: local_regions, params: '${sources.src.params}', acceleration: { enabled: true, engine: cayenne, mode: memory } }
+defaults:
+  expect: { oracle: src }
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE diff_items (
+          id INTEGER PRIMARY KEY, grp INTEGER, qty BIGINT, name VARCHAR,
+          price DECIMAL(10, 2), flag BOOLEAN, d DATE, ts TIMESTAMP, score DOUBLE);
+        CREATE TABLE diff_regions (grp INTEGER, region VARCHAR);
+        INSERT INTO diff_items VALUES
+          (1, 1, 10, 'apple', 1.50, true, '2024-01-01', '2024-01-01 00:00:00', 0.5),
+          (2, 1, -5, 'Apple', 2.25, false, '2024-02-29', '2024-02-29 12:30:00.5', -0.0),
+          (3, 2, NULL, 'banana', NULL, NULL, NULL, NULL, NULL),
+          (4, NULL, 0, NULL, 0.00, true, '1999-12-31', '1999-12-31 23:59:59.999999', 0.0),
+          (5, 2, 9223372036854775807, 'a_b', 99999999.99, false, '2024-03-01', '2024-03-01 08:00:00', 'inf'),
+          (6, 3, -9223372036854775808, 'a%b', -0.01, true, '2023-12-31', '2023-12-31 23:59:59', '-inf'),
+          (7, 3, 7, '', 3.33, NULL, '2024-02-01', '2024-02-01 00:00:00.000001', 'nan'),
+          (8, NULL, NULL, ' padded ', -3.33, false, NULL, '2024-06-15 18:45:00', 1e308),
+          (9, 2, 42, 'ümlaut', 10.00, true, '2024-02-15', NULL, -2.5),
+          (10, 4, 3, 'O''Brien', 0.10, NULL, '2000-01-01', '2000-01-01 00:00:00', 3.0),
+          (11, 4, 3, 'aB', 1.50, true, '2024-01-31', '2024-01-31 23:59:59.5', 3.0),
+          (12, 1, 100, 'apple', 2.25, false, '2024-02-29', '2024-02-29 12:30:00', -1e-300),
+          (13, 5, -1, 'zeta', NULL, true, '1970-01-01', '1970-01-01 00:00:00', 100.25),
+          (14, 5, 2147483648, 'Zeta', 7.77, false, '2038-01-19', '2038-01-19 03:14:08', NULL),
+          (15, NULL, 15, 'back\slash', 15.15, NULL, '2024-12-31', '2024-12-31 23:59:59', 7.0),
+          (16, 6, -2147483649, 'a\%b', -99999999.99, false, '2024-07-04', '2024-07-04 12:00:00', -7.0);
+        INSERT INTO diff_regions VALUES
+          (1, 'north'), (2, 'south'), (2, 'south-east'), (3, 'west'),
+          (NULL, 'nowhere'), (7, 'unused');
+        
+        CREATE TABLE blobs (id INTEGER, b BLOB);
+        INSERT INTO blobs VALUES (1, '\xFF'::BLOB), (2, ''::BLOB), (3, NULL),
+          (4, '\x00\x41\xC3\xA9'::BLOB), (5, 'xff'::BLOB), (6, 'x'::BLOB);
+        CREATE TABLE vecs (id INTEGER, emb FLOAT[3], q FLOAT[3]);
+        INSERT INTO vecs VALUES
+          (1, [1.0,2.0,3.0]::FLOAT[3], [4.0,5.0,6.0]::FLOAT[3]),
+          (2, [1e20,0,0]::FLOAT[3], [1e20,0,0]::FLOAT[3]),
+          (3, ['nan'::FLOAT,1,1]::FLOAT[3], [1,1,1]::FLOAT[3]),
+          (4, ['inf'::FLOAT,1,1]::FLOAT[3], [1,1,1]::FLOAT[3]),
+          (5, ['-inf'::FLOAT,1,1]::FLOAT[3], [1,1,1]::FLOAT[3]),
+          (6, [0,0,0]::FLOAT[3], [1,2,3]::FLOAT[3]);
+        CREATE TABLE u (a BIGINT); INSERT INTO u VALUES (1),(2),(3),(4),(5);
+        CREATE TABLE v (a BIGINT); INSERT INTO v VALUES (10),(20),(30);
+        CREATE TABLE regions (region VARCHAR);
+        INSERT INTO regions VALUES ('AMERICA'),('AMERICA AMERICA'),('SOUTH AMERICA'),('EUROPE'),('asia'),(NULL);
+        CREATE TABLE json_test (id INTEGER, data VARCHAR);
+        INSERT INTO json_test VALUES
+          (1, '{"name":"alice","age":30,"score":95.5,"active":true,"tags":["a","b"]}'),
+          (2, '{"name":"bob","age":25,"score":88.2,"active":false,"tags":["c"]}'),
+          (3, '{"name":"charlie","age":35,"score":92.0,"active":true,"tags":[]}');
+  - source-query:
+      src: SELECT count(*) FROM diff_items
+    expect: { rows: [[16]] }
+  - start: {}
+  - query: SELECT data_type FROM information_schema.columns WHERE table_name = 'diff_items' AND column_name = 'score'
+    expect: { rows: [[Float64]] }
+  - query: SELECT count(*) FROM diff_items
+    expect: { rows: [[16]] }
+  - explain: SELECT id FROM diff_items WHERE grp = 2
+    contains: [VirtualExecutionPlan]
+    omits: [FilterExec]
+    only: federated
+  - explain: SELECT id FROM diff_items WHERE grp = 2
+    contains: [Cayenne]
+    omits: [VirtualExecutionPlan]
+    only: [memory, file]
+  - assert-files: { contains: ['(^|/)\.spice/data/diff_items/.*\.vortex$', '(^|/)\.spice/data/diff_regions/.*\.vortex$'] }
+    only: file
+  - corpus: corpus/duckdb-connector.sql
+    sent:
+      - { place: [federated], evaluation: federated, fragment: '', sent: true }
+      - { place: [memory], evaluation: cayenne, fragment: '', sent: true }
+      - { place: [file], evaluation: cayenne, fragment: '', sent: true }
+  - corpus: corpus/duckdb-connector-like.sql
+    sent:
+      - { place: [federated], evaluation: federated, fragment: ' LIKE ', sent: true }
+      - { place: [memory], evaluation: cayenne, fragment: '', sent: true }
+      - { place: [file], evaluation: cayenne, fragment: '', sent: true }
+  - corpus: corpus/duckdb-connector-binary.sql
+  - corpus: corpus/duckdb-connector-json.sql
+  - corpus: corpus/duckdb-connector-regexp.sql
+  # The kernel's non-finite contract (#13787) is NULL. The CLI's raw
+  # array_inner_product returns infinity/NaN, so this uses that explicit
+  # contract rather than treating DuckDB's non-finite answers as the oracle.
+  - query: SELECT id, inner_product(emb, q) AS ip FROM vecs ORDER BY id
+    sent:
+      - { place: [federated], fragment: array_inner_product, sent: true }
+      - { place: [federated], fragment: isfinite, sent: true }
+    expect: { rows: [[1, 32], [2, null], [3, null], [4, null], [5, null], [6, 0]] }
+  - explain: SELECT id, inner_product(emb, q) AS ip FROM vecs
+    contains: [array_inner_product, isfinite, VirtualExecutionPlan]
+    only: federated
+  - corpus: corpus/duckdb-connector-unions.sql
+  # The identities can vary at the random / unspecified cutoff, but every
+  # chosen row is distinct, from the fixture, and the limit is exactly five.
+  - query: SELECT count(*), count(DISTINCT id), min(id) >= 1, max(id) <= 16 FROM (SELECT id FROM diff_items ORDER BY rand() LIMIT 5)
+    expect: { rows: [[5, 5, true, true]] }
+  - query: SELECT count(*), count(DISTINCT id), min(id) >= 1, max(id) <= 16 FROM (SELECT id FROM diff_items ORDER BY NULL LIMIT 5)
+    expect: { rows: [[5, 5, true, true]] }
+  - query: SELECT id FROM blobs WHERE b = $1 ORDER BY id
+    parameters: [{ binary: ff }]
+    expect: { rows: [[1]] }
+  - query: SELECT d.region, a.region FROM regions d JOIN local_regions a ON d.region = a.region WHERE regexp_like(d.region, 'america', 'i') AND regexp_like(a.region, 'america', 'i')
+    oracle-sql: SELECT d.region, a.region FROM regions d JOIN regions a ON d.region = a.region WHERE regexp_matches(d.region, 'america', 'i') AND regexp_matches(a.region, 'america', 'i')
+    only: federated
+  - explain: SELECT d.region, a.region FROM regions d JOIN local_regions a ON d.region = a.region WHERE regexp_like(d.region, 'america', 'i') AND regexp_like(a.region, 'america', 'i')
+    contains: [HashJoinExec, VirtualExecutionPlan, CayenneAccelerationExec, ILIKE]
+    only: federated

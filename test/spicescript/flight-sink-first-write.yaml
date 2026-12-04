@@ -1,0 +1,52 @@
+name: flight-sink-first-write
+duration: 10s
+description: >
+  A Flight DoPut can be the first write to a `sink` dataset that takes writes
+  (`access: read_write`, Cayenne in file mode). A sink has no schema until its
+  first write, so that write registers it with its own schema. Later DoPuts and
+  SQL INSERTs then append to it, and a DoPut of another shape is refused by the
+  schema check.
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: flight-sink-first-write
+  runtime:
+    auth:
+      api-key:
+        enabled: true
+        keys: [writer:rw]
+  datasets:
+    - from: sink:events
+      name: events
+      access: read_write
+      acceleration: { enabled: true, engine: cayenne, mode: file }
+
+defaults:
+  api-key: writer
+
+steps:
+  - start: {}
+
+  # The first write to the sink, before it has a schema.
+  - flight-put:
+      dataset: events
+      columns: [{ id: Int64 }, { name: Utf8 }]
+      rows: [[1, one], [2, two], [3, three]]
+  - query: SELECT id, name FROM events
+    expect: { rows: [['1', one], ['2', two], ['3', three]] }
+
+  # Later writes, over Flight and SQL, append to it.
+  - flight-put: { dataset: events, rows: [[4, four]] }
+  - spice-exec: INSERT INTO events VALUES (5, 'five')
+  - query: SELECT id, name FROM events
+    expect: { rows: [['1', one], ['2', two], ['3', three], ['4', four], ['5', five]] }
+
+  # The first write fixed the schema; a write of another shape is refused.
+  - flight-put:
+      dataset: events
+      columns: [{ other: Int64 }]
+      rows: [[6]]
+    expect-error: Schema validation error
+  - query: SELECT count(*) AS n FROM events
+    expect: { rows: [['5']] }

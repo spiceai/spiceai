@@ -34,8 +34,8 @@ use tower::ServiceExt;
 
 use crate::{Runtime, config::Config};
 
-const READ_ONLY_KEY: &str = "read-only-test-key";
-const READ_WRITE_KEY: &str = "read-write-test-key";
+pub(super) const READ_ONLY_KEY: &str = "read-only-test-key";
+pub(super) const READ_WRITE_KEY: &str = "read-write-test-key";
 const WRITE_REFUSAL: &str = "API key does not allow write access";
 
 /// Every route that needs write access, with whether its handler parses a JSON body.
@@ -75,7 +75,7 @@ const WRONG_CONTENT_TYPE: (&str, &str) = ("text/plain", "not json");
 const EMPTY_OBJECT: (&str, &str) = ("application/json", "{}");
 
 /// The runtime's HTTP routes, with API key authentication when `auth` is set.
-async fn routes(auth: bool) -> Router {
+pub(super) async fn routes(auth: bool) -> Router {
     let rt = Arc::new(
         Runtime::builder()
             .with_app(app::AppBuilder::new("write_access").build())

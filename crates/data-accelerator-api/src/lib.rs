@@ -551,8 +551,16 @@ impl AcceleratorEngineRegistry {
     }
 }
 
-/// Whether this instance writes an acceleration; see [`DataAccelerator::writer_role`].
-pub type WriterRole = tokio::sync::watch::Receiver<bool>;
+/// Which instance writes an acceleration shared with other instances; see
+/// [`DataAccelerator::writer_role`].
+#[derive(Clone, Debug)]
+pub struct WriterRole {
+    /// `true` while this instance writes the acceleration.
+    pub writes: tokio::sync::watch::Receiver<bool>,
+    /// The instance that writes it, by its instance ID (`SPICE_INSTANCE_ID`):
+    /// this instance's own while it writes. `None` while it is not known.
+    pub writer: tokio::sync::watch::Receiver<Option<Arc<str>>>,
+}
 
 /// A `DataAccelerator` knows how to read, write and create new tables.
 #[async_trait]
@@ -726,6 +734,18 @@ pub trait DataAccelerator: Send + Sync {
     ) -> Option<SpicepodWriteProfile> {
         None
     }
+
+    /// Whether the stored table's data lives in a location other instances may serve.
+    /// Recreating such a table must not remove another instance's copy. This asks
+    /// about the stored table, rather than the placement of a newly created table.
+    /// Decorators must forward this method.
+    ///
+    /// # Errors
+    /// Returns an error if the stored table's placement cannot be determined.
+    async fn stored_data_is_shared(
+        &self,
+        source: &dyn AccelerationSource,
+    ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>>;
 
     /// Drops an existing table from the acceleration engine.
     ///
@@ -908,6 +928,14 @@ pub trait DataAccelerator: Send + Sync {
         &self,
         source: &dyn AccelerationSource,
     ) -> Result<Option<String>, Box<dyn std::error::Error + Send + Sync>>;
+
+    /// Hand every acceleration this instance writes for other instances
+    /// sharing its location back to them, each at a commit boundary, so they
+    /// take over at once rather than once a lease lapses; this instance writes
+    /// none of them afterwards. Called first on a graceful shutdown. A no-op
+    /// for an engine whose accelerations no other instance writes. No default,
+    /// so every engine states which it is.
+    async fn release_writer_leases(&self);
 }
 
 /// Factory that re-runs the `create_accelerator_table` registry flow to

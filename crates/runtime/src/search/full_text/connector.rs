@@ -290,7 +290,7 @@ mod tests {
     /// will attach — a tier built with `stream_attached = false` keeps deferring commits and a
     /// failed refresh discards change-stream documents for good.
     #[tokio::test]
-    async fn stream_attached_warm_tier_never_defers_commits_through_compound() {
+    async fn stream_attached_warm_tier_does_not_defer_an_append_window_through_compound() {
         let warm = full_text_tier(true);
         let compound = CompoundSearchIndex::try_new(
             Arc::new(warm.clone()) as Arc<dyn SearchIndex>,

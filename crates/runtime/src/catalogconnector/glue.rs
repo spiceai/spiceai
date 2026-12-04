@@ -25,6 +25,7 @@ use crate::{
             aws::{AuthValidator, RegionValidator},
         },
     },
+    parameters::Parameters,
 };
 use async_trait::async_trait;
 use data_components::RefreshableCatalogProvider as _;
@@ -60,6 +61,10 @@ impl GlueCatalog {
 impl CatalogConnector for GlueCatalog {
     fn as_any(&self) -> &dyn Any {
         self
+    }
+
+    fn parameters(&self) -> Option<&Parameters> {
+        Some(&self.params.parameters)
     }
 
     async fn refreshable_catalog_provider(

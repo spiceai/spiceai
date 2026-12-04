@@ -1011,12 +1011,31 @@ mod tests {
 
     async fn glue_provider(endpoint: &str) -> GlueCatalogProvider {
         use aws_sdk_glue::config::{BehaviorVersion, Credentials, Region, retry::RetryConfig};
+        use aws_smithy_http_client::tls;
+
+        // The Glue API above is plain HTTP, so the client trusts no
+        // certificates. The SDK's default client loads the platform's root
+        // certificates before its first request, even to an `http` endpoint. On
+        // macOS that reads the system keychain, and while the rest of the suite
+        // ran alongside, the read took about 15s and yielded no usable
+        // certificate, which fails a debug assertion in `aws-smithy-http-client`.
+        let tls_context = tls::TlsContext::builder()
+            .with_trust_store(tls::TrustStore::empty())
+            .build()
+            .expect("a TLS context with an empty trust store builds");
+        let http_client = aws_smithy_http_client::Builder::new()
+            .tls_provider(tls::Provider::Rustls(
+                tls::rustls_provider::CryptoMode::AwsLc,
+            ))
+            .tls_context(tls_context)
+            .build_https();
 
         let config = aws_sdk_glue::Config::builder()
             .behavior_version(BehaviorVersion::latest())
             .region(Region::new("us-east-1"))
             .credentials_provider(Credentials::new("test", "test", None, None, "test"))
             .endpoint_url(endpoint)
+            .http_client(http_client)
             .retry_config(RetryConfig::disabled())
             .build();
         let spec = catalog_spec(&[], &[]);

@@ -215,6 +215,9 @@ jobs:
           unzip -o "$RUNNER_TEMP/duckdb.zip" -d "$RUNNER_TEMP/duckdb"
           echo "$RUNNER_TEMP/duckdb" >> "$GITHUB_PATH"
 
+      - name: Install SQLite CLI and ADBC driver
+        uses: $/.github/actions/setup-sqlite-adbc
+
       - name: Authenticate the Hugging Face cache
         uses: $/.github/actions/hf-cache-auth
         with:

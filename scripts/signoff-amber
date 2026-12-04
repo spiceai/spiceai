@@ -1,0 +1,730 @@
+#!/usr/bin/env bash
+# Copyright 2024-2026 The Spice.ai OSS Authors
+#
+# scripts/signoff-amber — run the sign-off checks in your own Amber box, then
+# attest from this machine.
+#
+#   this Mac                                   your Amber box (one, labeled)
+#   ────────                                   ─────────────────────────────
+#   1. check HEAD is pushed
+#   2. find or create the box ───────────────▶ ~/spiceai-signoff  (one checkout,
+#   3. start a detached run  ───────────────▶   target/ stays warm across runs)
+#                                              take the lease (flock), fetch,
+#                                              check out the pushed SHA,
+#                                              scripts/signoff verify --verdict-file
+#   4. follow the run's log  ◀─────────────── ~/.spiceai-signoff/runs/<id>/log
+#   5. copy the verdict back ◀─────────────── .../verdict
+#   6. scripts/signoff attest verdict --via amber   (this Mac's gh login posts
+#      the `signoff` status on the verified SHA and refreshes Attestation)
+#
+# The run is detached, so closing this terminal or losing the stream stops
+# nothing: `scripts/signoff-amber attach` follows it again and attests when it
+# ends. Only one run uses the box's checkout at a time; a second run waits for
+# the lease (or, with --no-wait, refuses).
+#
+# The box holds no GitHub credentials: it clones the public repository, and the
+# status is posted here, by you, naming where the checks ran.
+#
+# Usage:
+#   scripts/signoff-amber [--targeted] [--no-wait] [--detach]
+#                                   Sign off on HEAD (or: make signoff-amber)
+#   scripts/signoff-amber attach [ID]
+#                                   Follow a run (default: the last one), then attest
+#   scripts/signoff-amber stop [ID] Stop a run; posts nothing
+#   scripts/signoff-amber status    The box, who holds the lease, and the last run
+#
+# Environment:
+#   SIGNOFF_AMBER_BOX       Box ID to use. Default: the box labeled
+#                           role=spiceai-signoff, created on first use
+#   SIGNOFF_AMBER_TEMPLATE  Template for a new box (default: the service's
+#                           claude-code-build-* template with the largest size)
+#   SIGNOFF_AMBER_TIMEOUT_MINUTES
+#                           Limit on one run, lease wait included (default: 600)
+#   SIGNOFF_REMOTE          Git remote the branch is pushed to (default: origin)
+#   AMBER_URL, AMBER_PIN, AMBER_ADDRESS, AMBER_KEY_FILE, AMBER_CLI
+#                           The Amber door, as `amber` reads them; ~/.amber/door
+#                           supplies any not set in the environment
+#
+# Requires: git, gh (logged in), jq, and amber-cli (~/.amber/bin/amber-cli).
+
+set -euo pipefail
+
+readonly BOX_LABEL="role=spiceai-signoff"
+readonly BOX_NAME="spiceai-signoff"
+readonly TIMEOUT_MINUTES="${SIGNOFF_AMBER_TIMEOUT_MINUTES:-600}"
+readonly REMOTE="${SIGNOFF_REMOTE:-origin}"
+readonly STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/spiceai-signoff-amber"
+# The run records in the box, relative to the box user's home (the checkout is ~/spiceai-signoff).
+readonly BOX_STATE=".spiceai-signoff"
+# Reconnects in a row that bring no new output before the follow gives up (the
+# run keeps going). A reconnect that brings output resets the count, so a long
+# run is never cut off by it.
+readonly MAX_RECONNECTS=20
+# Amber closes an exec stream that has sent nothing for 120 s, and kills the
+# command with it. The follow writes a newline to stderr this often, which the
+# Mac discards, so a quiet build (one long crate) does not end the stream.
+# SIGNOFF_AMBER_KEEPALIVE_SECONDS is for the tests, which shorten it; it is not
+# a setting anyone needs to tune.
+readonly KEEPALIVE_SECONDS="${SIGNOFF_AMBER_KEEPALIVE_SECONDS:-30}"
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+info() { echo "$*" >&2; }
+fail() { echo "✗ $*" >&2; exit 1; }
+
+# --- the Amber door ----------------------------------------------------------
+
+# Load the door settings the way `amber` does: the environment wins, then
+# ~/.amber/door (NAME=VALUE lines). Parsed, never sourced.
+load_door() {
+  local door="${HOME}/.amber/door" line name value
+  if [[ -f "$door" ]]; then
+    while IFS= read -r line || [[ -n "$line" ]]; do
+      name="${line%%=*}"; value="${line#*=}"
+      case "$name" in
+        AMBER_URL|AMBER_PIN|AMBER_ADDRESS|AMBER_KEY_FILE|AMBER_CLI)
+          [[ -n "${!name:-}" || -z "$value" ]] || export "$name=$value" ;;
+      esac
+    done <"$door"
+  fi
+  [[ -n "${AMBER_URL:-}" ]] \
+    || fail "no Amber door configured — set AMBER_URL (and AMBER_PIN) or create ~/.amber/door; see your Amber invite"
+  export AMBER_KEY_FILE="${AMBER_KEY_FILE:-$HOME/.amber/key}"
+  [[ -f "$AMBER_KEY_FILE" ]] || fail "no Amber key at ${AMBER_KEY_FILE} — run \`amber login --invite\`"
+  AMBER_CLI="${AMBER_CLI:-$HOME/.amber/bin/amber-cli}"
+  [[ -x "$AMBER_CLI" ]] || fail "amber-cli not found at ${AMBER_CLI} — set AMBER_CLI to its full path"
+}
+
+# amber-cli with a JSON answer on stdout. Never `amber` (the folder wrapper):
+# in a folder it creates a box per directory and copies the folder up.
+amber_json() { "$AMBER_CLI" --json "$@"; }
+# amber-cli with the command's own output streamed.
+amber_human() { "$AMBER_CLI" --human "$@"; }
+
+# A short command in the box; its stdout. Fails on a non-zero exit. Values go
+# in as arguments ($1…), never spliced into the script.
+box_sh() {
+  local box="$1" script="$2" answer
+  shift 2
+  answer=$(amber_json box exec "$box" --timeout 120 -- bash -c "$script" _ "$@") || true
+  if [[ "$(jq -r '.ok' <<<"$answer" 2>/dev/null)" != "true" ]]; then
+    fail "amber: $(jq -r '.error.message // "no answer"' <<<"$answer" 2>/dev/null || echo "$answer")"
+  fi
+  local code
+  code=$(jq -r '.data.exit_code' <<<"$answer")
+  [[ "$code" == "0" ]] || fail "in the box, exit ${code}: $(jq -r '.data.stderr' <<<"$answer")"
+  jq -r '.data.stdout' <<<"$answer"
+}
+
+# The box to run in: SIGNOFF_AMBER_BOX, else the one labeled BOX_LABEL, else a
+# new one. Prints its ID. With `lookup`, never creates one: prints nothing when
+# there is no box yet.
+find_box() {
+  local mode="${1:-}" answer box
+  if [[ -n "${SIGNOFF_AMBER_BOX:-}" ]]; then
+    answer=$(amber_json box get "$SIGNOFF_AMBER_BOX") || true
+    [[ "$(jq -r '.ok' <<<"$answer")" == "true" ]] \
+      || fail "SIGNOFF_AMBER_BOX=${SIGNOFF_AMBER_BOX}: $(jq -r '.error.message' <<<"$answer")"
+    echo "$SIGNOFF_AMBER_BOX"
+    return
+  fi
+  answer=$(amber_json box ls --label "$BOX_LABEL") || true
+  [[ "$(jq -r '.ok' <<<"$answer")" == "true" ]] \
+    || fail "could not list Amber boxes: $(jq -r '.error.message' <<<"$answer")"
+  box=$(jq -r '[.data.boxes[]?.id] | first // empty' <<<"$answer")
+  if [[ -n "$box" ]]; then
+    local count
+    count=$(jq -r '[.data.boxes[]?] | length' <<<"$answer")
+    (( count == 1 )) || info "note: ${count} boxes carry ${BOX_LABEL}; using ${box} (set SIGNOFF_AMBER_BOX to choose)"
+    echo "$box"
+    return
+  fi
+  [[ "$mode" != "lookup" ]] || return 0
+  local template="${SIGNOFF_AMBER_TEMPLATE:-}"
+  if [[ -z "$template" ]]; then
+    # The build templates differ by service and are named for their size
+    # (claude-code-build-4, claude-code-build-128); a gate needs the largest.
+    answer=$(amber_json template ls) || true
+    template=$(jq -r '[.data.templates[]?.name // empty | select(test("^claude-code-build-[0-9]+$"))]
+      | sort_by(sub("^claude-code-build-"; "") | tonumber) | last // empty' <<<"$answer")
+    [[ -n "$template" ]] \
+      || fail "no claude-code-build-* template on this Amber service — set SIGNOFF_AMBER_TEMPLATE (list them with: ${AMBER_CLI} template ls)"
+  fi
+  info "No box labeled ${BOX_LABEL} yet — creating one from template ${template}…"
+  answer=$(amber_json box create --template "$template" --name "$BOX_NAME" --label "$BOX_LABEL" \
+    --network public --idempotency-key "spiceai-signoff-box-$(id -un)") || true
+  if [[ "$(jq -r '.ok' <<<"$answer")" != "true" ]]; then
+    fail "could not create the sign-off box: $(jq -r '.error.message' <<<"$answer")
+  Fix: $(jq -r '.error.fix // "see amber-cli help"' <<<"$answer")
+  Or reuse a box you already have: SIGNOFF_AMBER_BOX=<id> (list them with: ${AMBER_CLI} box ls)"
+  fi
+  jq -r '.data.id' <<<"$answer"
+}
+
+# --- the run in the box ------------------------------------------------------
+
+# The script the box runs. Arguments: run id, clone URL, branch, SHA, and
+# "skip" (the default) or "" for --targeted. Writes, under ~/.spiceai-signoff/runs/<id>:
+# pid (first), log, verdict, exit (last).
+runner_script() {
+  cat <<'RUNNER'
+#!/usr/bin/env bash
+set -uo pipefail
+id="$1" url="$2" branch="$3" sha="$4" skip="$5"
+state="$HOME/.spiceai-signoff"
+run_dir="$state/runs/$id"
+checkout="$HOME/spiceai-signoff"
+mkdir -p "$state/runs"
+# Exclusive: two launches must never share a run's pid, log, verdict or exit.
+mkdir "$run_dir" || { echo "✗ run directory ${run_dir} already exists — not starting"; exit 1; }
+echo $$ >"$run_dir/pid"
+
+# Download Debian packages as this user and unpack them under DEST, without
+# root: apt's lists and cache live under $HOME, and dpkg -x only extracts.
+unpack_debs() {
+  local dest="$1" pkg; shift
+  local apt_dir="$HOME/.cache/signoff-apt"
+  local -a apt_opts=(-o "Dir::State::Lists=${apt_dir}/lists" -o "Dir::Cache=${apt_dir}/cache" -o Debug::NoLocking=1)
+  mkdir -p "${apt_dir}/lists/partial" "${apt_dir}/cache/archives/partial" "${apt_dir}/debs/$$" "$dest" || return 1
+  { apt-get -qq "${apt_opts[@]}" update \
+      && (cd "${apt_dir}/debs/$$" && apt-get -qq "${apt_opts[@]}" download "$@"); } >/dev/null 2>&1 || return 1
+  for pkg in "${apt_dir}/debs/$$"/*.deb; do dpkg -x "$pkg" "$dest" || return 1; done
+  rm -rf "${apt_dir:?}/debs/$$"
+}
+
+run() {
+  # The box's environment carries the service's model-gateway settings
+  # (ANTHROPIC_API_KEY, ANTHROPIC_BASE_URL) into every command. Nothing in the
+  # gate should run with a credential it was not given, and a test that keys
+  # live calls off an API key must see the same environment as on a laptop.
+  unset ANTHROPIC_API_KEY ANTHROPIC_BASE_URL
+
+  # Nothing here needs root: some Amber services run commands with "no new
+  # privileges", so sudo cannot work at all.
+  local tool
+  for tool in git flock make cargo python3 curl tar getent apt-get dpkg; do
+    command -v "$tool" >/dev/null || { echo "✗ the box has no ${tool}"; return 1; }
+  done
+
+  # A full gate needs ~84 GiB on this filesystem (OS, toolchain, caches and a
+  # 72 GiB target/ measured on a 126 GiB box); a smaller disk fails hours in,
+  # in the last step. Refuse it now, with no verdict.
+  local disk_gib min_gib="${SIGNOFF_AMBER_MIN_DISK_GIB:-100}"
+  disk_gib=$(( $(df -Pk "$HOME" | awk 'NR==2 {print $2}') / 1048576 ))
+  if (( disk_gib < min_gib )); then
+    echo "✗ the box's disk is ${disk_gib} GiB; a full sign-off needs ${min_gib} GiB or more — use a larger box (SIGNOFF_AMBER_TEMPLATE / SIGNOFF_AMBER_BOX) or make signoff-remote"
+    return 1
+  fi
+
+  # The lease: one run at a time in the shared checkout. flock holds it on fd 9
+  # for as long as this process tree lives, so a run that dies or is stopped
+  # releases it without cleanup.
+  exec 9>>"$state/lease"
+  if ! flock -n 9; then
+    local holder
+    holder=$(cat "$state/lease.holder" 2>/dev/null || echo unknown)
+    [[ "${SIGNOFF_AMBER_NO_WAIT:-}" != "1" ]] || { echo "✗ the box is busy (--no-wait), held by: ${holder}"; return 75; }
+    echo "Waiting for the sign-off lease, held by: ${holder}"
+    flock 9
+  fi
+  printf 'run %s: %s @ %s since %s\n' "$id" "$branch" "${sha:0:12}" "$(date -u +%FT%TZ)" >"$state/lease.holder"
+
+  echo "Box: $(nproc) vCPU, $(free -g | awk '/^Mem:/ {print $2}') GiB memory, $(df -h "$HOME" | awk 'NR==2 {print $4}') free"
+  if [[ ! -d "$checkout/.git" ]]; then
+    echo "Cloning ${url} (first run in this box)…"
+    git clone -q --no-tags "$url" "$checkout" || return 1
+  fi
+  cd "$checkout" || return 1
+  git remote set-url origin "$url"
+  git fetch -q --no-tags origin \
+    "+refs/heads/trunk:refs/remotes/origin/trunk" \
+    "+refs/heads/${branch}:refs/remotes/origin/${branch}" || return 1
+  git cat-file -e "${sha}^{commit}" 2>/dev/null || git fetch -q --no-tags origin "$sha" || {
+    echo "✗ ${sha} is not on ${url} — push it first"; return 1; }
+  # -ffd without -x: ignored files (target/) survive, so the build stays warm.
+  git checkout -q --detach --force "$sha" && git clean -ffdq || return 1
+  echo "Checked out $(git log --oneline -1)"
+
+  # The box has no /dev/fd, which bash process substitution (`<(…)`) needs.
+  # scripts/signoff stopped using it in the same change that added
+  # --verdict-file; an older commit's copy would die partway with a bare
+  # `/dev/fd/63` error, so refuse before verify, with no verdict.
+  # Uses only: a line whose `<(` comes before any `#` (comments may name it).
+  if [[ ! -e /dev/fd/0 ]] && grep -qE '^[^#]*<\(' scripts/signoff; then
+    echo "✗ this commit's scripts/signoff uses process substitution, which needs /dev/fd, and the box has none — merge trunk, then sign off again"
+    return 1
+  fi
+
+  # cargo-nextest, at the version CI installs (.github/actions/setup-nextest).
+  # Provisioned here, before verify starts: a missing tool must end the run with
+  # no verdict, never as a `failure` posted on the commit.
+  export PATH="$HOME/.local/bin:$PATH"
+  local want_nextest
+  want_nextest=$(sed -n 's#.*get\.nexte\.st/\([0-9][0-9.]*\)/linux.*#\1#p' \
+    .github/actions/setup-nextest/action.yml 2>/dev/null | head -n 1)
+  if ! cargo nextest --version 2>/dev/null | grep -q " ${want_nextest:-x}\b"; then
+    [[ -n "$want_nextest" ]] || { echo "✗ could not read the nextest version from .github/actions/setup-nextest/action.yml"; return 1; }
+    echo "Installing cargo-nextest ${want_nextest}…"
+    mkdir -p "$HOME/.local/bin"
+    curl -fLsS "https://get.nexte.st/${want_nextest}/linux" | tar zxf - -C "$HOME/.local/bin" \
+      || { echo "✗ could not install cargo-nextest ${want_nextest}"; return 1; }
+  fi
+  echo "$(cargo nextest --version 2>/dev/null | head -n 1)" | grep -q . \
+    || { echo "✗ cargo-nextest is not runnable"; return 1; }
+
+  # The ODBC connector links libodbc (spiced's integration test binary needs
+  # it), and the box image has none. The packages the Linux CI build installs
+  # (.github/actions/build-release-binaries), unpacked under $HOME instead of
+  # installed, since there is no root: the linker finds them through
+  # LIBRARY_PATH, and the test binaries through LD_LIBRARY_PATH.
+  if ! ldconfig -p 2>/dev/null | grep -q 'libodbc\.so '; then
+    local odbc="$HOME/.local/odbc" odbc_lib
+    odbc_lib="$odbc/usr/lib/$(gcc -print-multiarch 2>/dev/null || echo x86_64-linux-gnu)"
+    if [[ ! -e "$odbc_lib/libodbc.so" || ! -e "$odbc_lib/libltdl.so.7" ]]; then
+      echo "Unpacking unixodbc into ${odbc}…"
+      unpack_debs "$odbc" libodbc2 unixodbc-dev libltdl7 \
+        || { echo "✗ could not download unixodbc (needed to link the ODBC connector)"; return 1; }
+    fi
+    [[ -e "$odbc_lib/libodbc.so" && -e "$odbc_lib/libltdl.so.7" ]] \
+      || { echo "✗ libodbc.so is not in ${odbc_lib} after unpacking"; return 1; }
+    export LIBRARY_PATH="${odbc_lib}${LIBRARY_PATH:+:$LIBRARY_PATH}"
+    export LD_LIBRARY_PATH="${odbc_lib}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+  fi
+
+  # Unit tests reach their local servers as `localhost.` (the fully qualified
+  # name). macOS and systemd-resolved answer it with loopback; in the box the
+  # resolver answers NXDOMAIN and glibc's /etc/hosts lookup does not match the
+  # trailing dot, so those tests fail for the box's reasons, not the branch's.
+  #
+  # /etc/hosts is not writable without root, so the checks run with
+  # nss_wrapper preloaded, reading hosts from a copy that adds `localhost.`;
+  # names not in it still go to the resolver. Not a user namespace: there, a
+  # root-owned file shows as owned by `nobody`, and tests that check ownership
+  # fail for the box's reasons.
+  local -a wrap=()
+  if ! getent ahosts localhost. >/dev/null 2>&1; then
+    local nss="$HOME/.local/nsswrap" nss_lib hosts="$state/hosts"
+    nss_lib=$(find "$nss" -name 'libnss_wrapper.so' 2>/dev/null | head -n 1)
+    if [[ -z "$nss_lib" ]]; then
+      unpack_debs "$nss" libnss-wrapper || { echo "✗ could not download nss_wrapper (needed to resolve localhost.)"; return 1; }
+      nss_lib=$(find "$nss" -name 'libnss_wrapper.so' | head -n 1)
+    fi
+    { cat /etc/hosts; printf '127.0.0.1 localhost.\n::1 localhost.\n'; } >"$hosts" || return 1
+    wrap=(env "LD_PRELOAD=${nss_lib}" "NSS_WRAPPER_HOSTS=${hosts}")
+    "${wrap[@]}" getent ahosts localhost. >/dev/null 2>&1 \
+      || { echo "✗ localhost. does not resolve in the box, even with nss_wrapper"; return 1; }
+  fi
+
+  # As the Remote Sign-off and PR workflows set it. Incremental caches are
+  # most of a gate's target dir (30 of 49 GB measured mid-gate), which the
+  # box's disk cannot hold, and a one-shot gate gains nothing from them.
+  export CARGO_INCREMENTAL=0
+
+  local -a args=(verify)
+  [[ "$skip" != "skip" ]] || args+=(--skip-targeted)
+  local has_verdict_file=0
+  if grep -q -- '--verdict-file' scripts/signoff; then
+    has_verdict_file=1
+    args+=(--verdict-file "$run_dir/verdict")
+  fi
+  local start=$SECONDS rc
+  # The checks inherit fd 9, so the lease stays held for as long as anything
+  # that can touch the checkout is alive: if this shell dies, a second run must
+  # still not check out over a build that is running. A process left behind
+  # holding it shows as the holder in `status`; `scripts/signoff-amber stop`
+  # ends the run and everything it started.
+  "${wrap[@]}" scripts/signoff "${args[@]}"
+  rc=$?
+  if (( ! has_verdict_file )); then
+    # A branch based before `verify --verdict-file` existed: take the verdict
+    # from the exit status. Anything but a clean pass or a signal is a failure,
+    # which is the safe direction to be wrong in.
+    local elapsed=$(( SECONDS - start )) verdict=failure desc="" line
+    if (( rc == 0 )); then
+      # The summary is the script's own ("no Rust changes (lint/test skipped)"
+      # is not "lint+test passed"). No such line, no success.
+      line=$(grep -E "^✓ Verified ${sha:0:12} — .* in [0-9]+s \(no status posted\)$" "$run_dir/log" | tail -n 1)
+      if [[ -n "$line" ]]; then
+        verdict=success
+        desc="${line#*— }"; desc="${desc% in *}"
+        elapsed="${line##* in }"; elapsed="${elapsed%%s *}"
+      else
+        verdict=incomplete
+        echo "✗ verify exited 0 but printed no verdict line for ${sha:0:12} — not attesting"
+      fi
+    elif (( rc >= 128 )); then verdict=incomplete
+    else desc="Sign-off checks failed after ${elapsed}s (triggered by ${SIGNOFF_ACTOR:-unknown})"; fi
+    printf 'sha=%s\nverdict=%s\nelapsed=%s\ndescription=%s\nmessage=\n' \
+      "$sha" "$verdict" "$elapsed" "$desc" >"$run_dir/verdict"
+  fi
+  echo "Box disk after the run: $(df -h "$HOME" | awk 'NR==2 {print $4}') free, target/ $(du -sh target 2>/dev/null | cut -f1)"
+  return "$rc"
+}
+
+# Straight to the file, which is what the Mac follows: no pipe for a leftover
+# daemon to hold open, so `exit` is written as soon as the run returns.
+run >>"$run_dir/log" 2>&1
+rc=$?
+echo "$rc" >"$run_dir/exit"
+exit "$rc"
+RUNNER
+}
+
+# --- local run records ---------------------------------------------------------
+
+record_dir() { echo "${STATE_DIR}/runs/$1"; }
+
+meta() { # meta ID KEY
+  local line
+  while IFS= read -r line; do
+    [[ "$line" == "$2="* ]] && { printf '%s' "${line#"$2="}"; return 0; }
+  done <"$(record_dir "$1")/meta"
+  return 1
+}
+
+# The run `attach`, `stop` and `status` act on when given no id: the newest run
+# started from this worktree, since several worktrees share one box and one
+# record directory. Outside a worktree, or with none from it, the newest run
+# on this machine.
+last_id() {
+  local purpose="${1:-}" root found
+  root=$(git rev-parse --show-toplevel 2>/dev/null || true)
+  if [[ -n "$root" ]]; then
+    # Run ids start with a UTC timestamp, so the last path in sort order is
+    # the newest run.
+    # `|| true`: no match is the ordinary case for a new worktree, and under
+    # pipefail grep's status would end the script here.
+    found=$({ grep -lxF "repo_root=${root}" "${STATE_DIR}"/runs/*/meta 2>/dev/null || true; } | sort | tail -n 1)
+    if [[ -n "$found" ]]; then
+      found="${found%/meta}"
+      echo "${found##*/}"
+      return 0
+    fi
+  fi
+  [[ -f "${STATE_DIR}/last" ]] || fail "no sign-off run recorded on this machine yet"
+  if [[ -n "$root" && "$purpose" == "act" ]]; then
+    # attach posts a verdict and stop ends a run: never on another worktree's
+    # run by default. Name it, and let the caller pass the id.
+    fail "no run started from ${root} — the last run on this machine is $(cat "${STATE_DIR}/last"); pass its id to act on it"
+  fi
+  cat "${STATE_DIR}/last"
+}
+
+# A worktree's newest run can be for a branch it no longer has checked out.
+warn_other_branch() {
+  local branch here
+  branch=$(meta "$1" branch 2>/dev/null || true)
+  here=$(git rev-parse --abbrev-ref HEAD 2>/dev/null || true)
+  [[ -z "$branch" || -z "$here" || "$branch" == "$here" ]] \
+    || info "note: run $1 is for ${branch}; this worktree is now on ${here}"
+}
+
+# --- following a run ---------------------------------------------------------
+
+# Copy the box log to the local record from where the local copy ends, until
+# the runner exits. Reconnects when the stream drops; the run never depends on
+# this. Returns 0 once the runner has written its exit file, 1 when the runner
+# ended without one, 2 when the box stayed unreachable.
+follow() {
+  local id="$1" box run_dir local_log stream_err pid offset attempt=0 waited=0 state
+  local cli sig last_sig quiet
+  box=$(meta "$id" box); run_dir=$(meta "$id" box_run_dir)
+  local_log="$(record_dir "$id")/log"
+  # The keepalives land here; the watchdog below reads its size.
+  stream_err="$(record_dir "$id")/stream.err"
+  touch "$local_log" "$stream_err"
+  while true; do
+    if ! state=$(box_sh "$box" '
+        d="$1"
+        if [ -f "$d/exit" ]; then echo done
+        elif [ -f "$d/pid" ] && kill -0 "$(cat "$d/pid")" 2>/dev/null; then echo "running $(cat "$d/pid")"
+        elif [ -f "$d/pid" ]; then echo gone
+        else echo starting; fi' "$run_dir"); then
+      attempt=$((attempt + 1))
+      (( attempt <= MAX_RECONNECTS )) || { info "Cannot reach box ${box}; the run continues. Follow it again with: scripts/signoff-amber attach ${id}"; return 2; }
+      sleep 10; continue
+    fi
+    offset=$(wc -c <"$local_log" | tr -d ' ')
+    case "$state" in
+      starting)
+        waited=$((waited + 1))
+        (( waited <= 60 )) || { info "✗ the run in ${box} never started (no ${run_dir}/pid after 2 minutes)"; return 1; }
+        sleep 2; continue ;;
+      done|gone)
+        # Catch up on whatever was written after the last follow ended.
+        amber_human box exec "$box" --timeout 600 -- \
+          tail -c "+$((offset + 1))" "${run_dir}/log" >>"$local_log" 2>>"$stream_err" || true
+        [[ "$state" == "done" ]] && return 0
+        info "✗ the run in ${box} ended without finishing (stopped, or the box restarted)"
+        return 1 ;;
+      running*)
+        pid="${state#running }"
+        # tail --pid ends when the runner does; the stream may also drop first.
+        # The keepalive goes to stderr (stream.err), so the log stays a
+        # byte-for-byte copy of the box's.
+        # amber-cli itself, not the amber_human function: `$!` must be the
+        # client, so the watchdog's kill reaches it rather than a subshell.
+        "$AMBER_CLI" --human box exec "$box" --timeout $((TIMEOUT_MINUTES * 60)) -- bash -c '
+            tail -c "+$1" --pid="$2" -F "$3" & t=$!
+            while kill -0 "$t" 2>/dev/null; do sleep "$4"; printf "\n" >&2; done
+            wait "$t"' _ "$((offset + 1))" "$pid" "${run_dir}/log" "$KEEPALIVE_SECONDS" \
+          >>"$local_log" 2>>"$stream_err" 8>&- &
+        cli=$!
+        FOLLOW_CLI=$cli
+        # Watchdog: a live stream brings log bytes or a keepalive at least
+        # every KEEPALIVE_SECONDS. The service can drop a stream without the
+        # client noticing (half-open), so when neither has moved for three
+        # keepalives, end the client and reconnect from the local offset.
+        last_sig="" quiet=0
+        local step=$(( KEEPALIVE_SECONDS < 10 ? KEEPALIVE_SECONDS : 10 ))
+        while kill -0 "$cli" 2>/dev/null; do
+          sleep "$step"
+          sig="$(wc -c <"$local_log" | tr -d ' ')/$(wc -c <"$stream_err" | tr -d ' ')"
+          if [[ "$sig" != "$last_sig" ]]; then
+            last_sig="$sig" quiet=0
+          else
+            quiet=$((quiet + step))
+            if (( quiet >= 3 * KEEPALIVE_SECONDS )); then
+              info "(no output or keepalive from the box for ${quiet}s — reconnecting)"
+              kill "$cli" 2>/dev/null || true
+              break
+            fi
+          fi
+        done
+        wait "$cli" 2>/dev/null || true
+        FOLLOW_CLI=""
+        if (( $(wc -c <"$local_log" | tr -d ' ') > offset )); then
+          attempt=0
+        else
+          attempt=$((attempt + 1))
+        fi
+        if (( attempt > MAX_RECONNECTS )); then
+          info "Lost the stream ${MAX_RECONNECTS} times in a row with no new output; the run continues in the box."
+          info "Follow it again with: scripts/signoff-amber attach ${id}"
+          return 2
+        fi ;;
+    esac
+  done
+}
+
+# Fetch the verdict and post it with the scripts/signoff saved at launch.
+attest() {
+  local id="$1" box run_dir rec repo_root
+  rec=$(record_dir "$id"); box=$(meta "$id" box); run_dir=$(meta "$id" box_run_dir)
+  repo_root=$(meta "$id" repo_root)
+  rm -f "$rec/verdict"
+  amber_json box cp-out "$box" "${run_dir}/verdict" "$rec/verdict" >/dev/null 2>&1 \
+    || fail "the run wrote no verdict — nothing posted. Its log: ${rec}/log"
+  local verdict_sha want_sha
+  verdict_sha=$(sed -n 's/^sha=//p' "$rec/verdict" | head -n 1)
+  want_sha=$(meta "$id" sha)
+  [[ "$verdict_sha" == "$want_sha" ]] \
+    || fail "the verdict names ${verdict_sha:-no commit}, but run ${id} was for ${want_sha} — nothing posted"
+  info ""
+  info "Log saved to ${rec}/log"
+  # From the repository the run was started in, so gh resolves the same repo
+  # even if this shell has moved.
+  (cd "$repo_root" && SIGNOFF_ACTOR="$(meta "$id" actor)" \
+    bash "$rec/signoff" attest "$rec/verdict" --via amber --note "run ${id}")
+}
+
+# --- commands ----------------------------------------------------------------
+
+cmd_run() {
+  # The targeted pre-lint and unit tests are off by default, as on the Remote
+  # Sign-off workflow. The full gate checks everything they check; they only
+  # surface a failure in the changed crates sooner, at the price of building
+  # those crates a second time under their own feature set, which in a shared
+  # box also costs disk (+0.8 GiB measured). --targeted turns them back on.
+  local skip=skip detach=0
+  export SIGNOFF_AMBER_NO_WAIT=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --targeted) skip=""; shift ;;
+      --no-wait) SIGNOFF_AMBER_NO_WAIT=1; shift ;;
+      --detach) detach=1; shift ;;
+      -h|--help) sed -n '2,49p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+      *) fail "unknown option: $1 (see: scripts/signoff-amber --help)" ;;
+    esac
+  done
+
+  command -v jq >/dev/null || fail "jq not found — install it (brew install jq)"
+  command -v gh >/dev/null || fail "GitHub CLI (gh) not found — the status is posted from this machine"
+  gh auth status >/dev/null 2>&1 || fail "not logged in to GitHub — run 'gh auth login'"
+  [[ -d "$(git rev-parse --git-dir 2>/dev/null)" ]] || fail "run this in a Git checkout of the repository (JJ is not supported yet)"
+
+  local repo_root branch sha remote_sha url actor
+  repo_root=$(git rev-parse --show-toplevel)
+  branch=$(git rev-parse --abbrev-ref HEAD)
+  [[ "$branch" != "HEAD" ]] || fail "not on a named branch — check out the branch you pushed"
+  [[ "$branch" =~ ^[A-Za-z0-9._/-]+$ && "$branch" != -* && "$branch" != *..* ]] \
+    || fail "refusing an unusual branch name: '${branch}'"
+  sha=$(git rev-parse HEAD)
+  remote_sha=$(git ls-remote "$REMOTE" "refs/heads/${branch}" | cut -f1)
+  [[ -n "$remote_sha" ]] || fail "${branch} is not on ${REMOTE} — push it first"
+  [[ "$remote_sha" == "$sha" ]] \
+    || fail "${REMOTE}/${branch} is ${remote_sha:0:12} but HEAD is ${sha:0:12} — push (or pull) first; the box checks out what is pushed"
+  [[ -z "$(git status --porcelain)" ]] \
+    || info "note: uncommitted changes are not signed off — the box checks out ${sha:0:12} as pushed"
+  # As configured, not as this machine rewrites it (insteadOf): the box has
+  # none of this machine's Git configuration.
+  url=$(git config --get "remote.${REMOTE}.url" || true)
+  [[ -n "$url" ]] || fail "remote ${REMOTE} has no URL"
+  # The box has no GitHub credentials, so it clones over anonymous HTTPS.
+  case "$url" in
+    git@github.com:*) url="https://github.com/${url#git@github.com:}" ;;
+    ssh://git@github.com/*) url="https://github.com/${url#ssh://git@github.com/}" ;;
+  esac
+  [[ "$url" == https://github.com/* ]] || fail "unsupported remote URL for the box to clone: ${url}"
+  actor=$(gh api user --jq .login 2>/dev/null || true)
+  [[ "$actor" =~ ^[A-Za-z0-9-]{1,39}$ ]] || fail "could not read your GitHub login (gh api user)"
+
+  load_door
+  local box home id rec runner answer amber_run
+  box=$(find_box)
+  home=$(box_sh "$box" 'mkdir -p "$HOME/.spiceai-signoff" && printf %s "$HOME"')
+  # The random part keeps two launches in the same second, for the same
+  # commit, from sharing a record here or a run directory in the box.
+  id="$(date -u +%Y%m%dT%H%M%SZ)-${sha:0:12}-$(od -An -N3 -tx1 /dev/urandom | tr -d ' \n')"
+  rec=$(record_dir "$id")
+  mkdir -p "${STATE_DIR}/runs"
+  mkdir "$rec" || fail "run record ${rec} already exists — not starting a second run under the same id"
+  # The attestation is posted by this checkout's scripts/signoff as it was at
+  # launch (it has `attest`; the commit under test may predate it), so a branch
+  # switch here during the run changes nothing.
+  cp "${script_dir}/signoff" "$rec/signoff"
+  runner="$rec/runner.sh"
+  runner_script >"$runner"
+  # In the box's state directory, not its shared /tmp: one file per run id.
+  local box_runner="${home}/${BOX_STATE}/runner-${id}.sh"
+  amber_json box cp-in "$box" "$runner" "$box_runner" --mode 755 >/dev/null \
+    || fail "could not copy the runner into box ${box}"
+
+  answer=$(amber_json box exec "$box" --detach --timeout $((TIMEOUT_MINUTES * 60)) \
+    --env "SIGNOFF_ACTOR=${actor}" --env "SIGNOFF_AMBER_NO_WAIT=${SIGNOFF_AMBER_NO_WAIT}" -- \
+    bash "$box_runner" "$id" "$url" "$branch" "$sha" "$skip") || true
+  [[ "$(jq -r '.ok' <<<"$answer")" == "true" ]] \
+    || fail "could not start the run in ${box}: $(jq -r '.error.message' <<<"$answer")"
+  amber_run=$(jq -r '.data.run' <<<"$answer")
+
+  {
+    echo "box=${box}"
+    echo "amber_run=${amber_run}"
+    echo "box_run_dir=${home}/${BOX_STATE}/runs/${id}"
+    echo "branch=${branch}"
+    echo "sha=${sha}"
+    echo "actor=${actor}"
+    echo "repo_root=${repo_root}"
+    echo "started=$(date -u +%FT%TZ)"
+  } >"$rec/meta"
+  echo "$id" >"${STATE_DIR}/last"
+
+  echo "✓ Started sign-off run ${id} for ${branch} @ ${sha:0:12} in box ${box} (${amber_run})"
+  echo "  Follow it, and attest when it ends:  scripts/signoff-amber attach ${id}"
+  echo "  Stop it:                             scripts/signoff-amber stop ${id}"
+  (( detach )) && return 0
+  echo "  (Ctrl-C stops following; the run continues in the box.)"
+  echo
+  cmd_attach "$id"
+}
+
+# One follower per run, by a kernel lock (flock(2)) on the run's follow.flock,
+# held on fd 8 for as long as this process lives: the kernel releases it when
+# the follower exits or dies, so there is no stale lock to take over and no
+# check-then-unlink to race. perl takes it on the shell's own fd; macOS has no
+# flock(1). follow.pid only names the holder in the refusal.
+take_follow_lock() {
+  local lock="$1" id="$2" rc=0
+  exec 8>>"$lock.flock" || fail "could not open the follow lock ${lock}.flock"
+  perl -MFcntl=:flock -e 'open(my $fh, ">&=", 8) or exit 2; flock($fh, LOCK_EX | LOCK_NB) or exit 1' || rc=$?
+  case "$rc" in
+    0) echo $$ >"$lock.pid" ;;
+    1) fail "run ${id} is already being followed (pid $(cat "$lock.pid" 2>/dev/null || echo unknown)) — one follower per run" ;;
+    *) fail "could not take the follow lock ${lock}.flock (perl exited ${rc})" ;;
+  esac
+}
+
+# Give the lock up before this process ends (it would go with it anyway).
+release_follow_lock() {
+  rm -f "$1.pid"
+  exec 8>&-
+}
+
+cmd_attach() {
+  local id="${1:-}"
+  [[ -n "$id" ]] || { id=$(last_id act) && warn_other_branch "$id"; }
+  [[ -f "$(record_dir "$id")/meta" ]] || fail "no run ${id} recorded on this machine"
+  command -v jq >/dev/null || fail "jq not found — install it (brew install jq)"
+  load_door
+  # One follower per run: two would both resume from the same offset and
+  # append the same bytes to the local log.
+  local lock
+  lock="$(record_dir "$id")/follow"
+  take_follow_lock "$lock" "$id"
+  # Show the run as follow() copies it down: the last lines so far, then new ones.
+  local log display
+  log="$(record_dir "$id")/log"
+  touch "$log"
+  tail -n 20 -f "$log" 8>&- &
+  display=$!
+  # Ctrl-C, a closed terminal or a kill ends this machine's stream client and
+  # display, never the run.
+  trap 'kill "$display" ${FOLLOW_CLI:-} 2>/dev/null; wait 2>/dev/null; release_follow_lock "'"$lock"'"; echo; info "Stopped following. The run continues: scripts/signoff-amber attach '"$id"'"; exit 130' INT TERM HUP
+  local rc=0
+  follow "$id" || rc=$?
+  trap - INT TERM HUP
+  sleep 1
+  kill "$display" 2>/dev/null || true
+  release_follow_lock "$lock"
+  # Only a run that finished (wrote its exit file) has a verdict to post. A
+  # stopped, timed-out or never-started run posts nothing, whatever a killed
+  # child may have left in the verdict file.
+  case "$rc" in
+    0) attest "$id" ;;
+    2) exit 2 ;;
+    *) fail "run ${id} did not finish — nothing posted. Its log: $(record_dir "$id")/log" ;;
+  esac
+}
+
+cmd_stop() {
+  local id="${1:-}"
+  [[ -n "$id" ]] || { id=$(last_id act) && warn_other_branch "$id"; }
+  [[ -f "$(record_dir "$id")/meta" ]] || fail "no run ${id} recorded on this machine"
+  load_door
+  amber_human box stop "$(meta "$id" box)" "$(meta "$id" amber_run)"
+  echo "Stopped ${id}. No status was posted."
+}
+
+cmd_status() {
+  command -v jq >/dev/null || fail "jq not found — install it (brew install jq)"
+  load_door
+  local box
+  box=$(find_box lookup)
+  if [[ -z "$box" ]]; then
+    echo "Box: none yet (the first sign-off creates it)"
+    return 0
+  fi
+  echo "Box: ${box}"
+  amber_json box get "$box" | jq -r '.data | "  \(.state), \(.template), \(.vcpus) vCPU, \(.memory_mib) MiB"'
+  echo "Lease: $(box_sh "$box" 'f="$HOME/.spiceai-signoff"; if [ -f "$f/lease" ] && ! flock -n "$f/lease" true; then cat "$f/lease.holder"; else echo free; fi')"
+  if [[ -f "${STATE_DIR}/last" ]]; then
+    local id where="this machine"
+    id=$(last_id)
+    [[ "$(meta "$id" repo_root 2>/dev/null)" != "$(git rev-parse --show-toplevel 2>/dev/null)" ]] || where="this worktree"
+    echo "Last run from ${where}: ${id} ($(meta "$id" branch) @ $(meta "$id" sha | cut -c1-12), started $(meta "$id" started))"
+  fi
+}
+
+main() {
+  case "${1:-}" in
+    attach) shift; cmd_attach "$@" ;;
+    stop)   shift; cmd_stop "$@" ;;
+    status) shift; cmd_status "$@" ;;
+    run)    shift; cmd_run "$@" ;;
+    *)      cmd_run "$@" ;;
+  esac
+}
+
+if [[ "${BASH_SOURCE[0]:-$0}" == "${0}" ]]; then
+  main "$@"
+fi

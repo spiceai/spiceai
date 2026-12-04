@@ -34,7 +34,7 @@ use object_store::memory::InMemory;
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
 use object_store_sim::Op;
-use object_store_sim::fault::{Fault, FaultStore};
+use object_store_sim::fault::{Applied, Fault, FaultStore};
 
 const LOCATION: &str = "s3://bucket/state/cayenne/v1";
 const TABLE: &str = "orders";
@@ -51,6 +51,14 @@ fn schema() -> Arc<Schema> {
 /// `(count, sum(v))` of the rows `ids` with `v = id * 10`.
 fn expected(ids: impl Iterator<Item = i64>) -> (i64, i64) {
     ids.fold((0, 0), |(count, sum), id| (count + 1, sum + id * 10))
+}
+
+/// Whether `request` stored a whole data file: a small one is one PUT, a
+/// larger one a completed multipart upload.
+fn uploaded_data_file(request: &Applied) -> bool {
+    matches!(request.op, Op::Put | Op::MultipartComplete)
+        && request.path.as_ref().ends_with(".vortex")
+        && request.result.is_ok()
 }
 
 /// One process of instance `identity` over the shared objects. Its requests go
@@ -201,6 +209,15 @@ impl Instance {
             .register_table(TABLE, Arc::new(table))
             .map_err(|error| error.to_string())?;
         Ok(())
+    }
+
+    /// The writer this instance's status names for the dataset now.
+    fn named_writer(&self) -> Option<String> {
+        self.catalog
+            .as_any()
+            .downcast_ref::<ObjectNativeCatalog>()
+            .and_then(|catalog| catalog.writer_identity(TABLE))
+            .and_then(|watch| watch.borrow().as_deref().map(str::to_owned))
     }
 
     /// Whether this instance writes the dataset now.
@@ -535,14 +552,19 @@ async fn a_writer_that_cannot_renew_its_lease_deletes_nothing_its_successor_comm
     );
     // Every data file B uploaded is still in the store: B committed each one
     // in an acknowledged insert (none of them was retired since).
-    for request in b.requests.log() {
-        if request.op == Op::MultipartComplete && request.path.as_ref().ends_with(".vortex") {
-            assert!(
-                objects.head(&request.path).await.is_ok(),
-                "B's committed data file {} is gone from the store",
-                request.path
-            );
-        }
+    let b_files: Vec<Path> = b
+        .requests
+        .log()
+        .iter()
+        .filter(|request| uploaded_data_file(request))
+        .map(|request| request.path.clone())
+        .collect();
+    assert_ne!(b_files, Vec::<Path>::new(), "B uploaded data files");
+    for path in b_files {
+        assert!(
+            objects.head(&path).await.is_ok(),
+            "B's committed data file {path} is gone from the store"
+        );
     }
     let deletes: Vec<String> = a
         .requests
@@ -667,6 +689,37 @@ async fn an_instance_refused_its_copy_hands_back_a_lease_it_won_meanwhile() {
     assert_eq!(c.count_and_sum().await, expected(1..=10));
 }
 
+/// The writer an instance's status names stops being this instance once it is
+/// refused its copy and hands the writer lease back: it no longer writes the
+/// dataset, and no later renewal of the declined lease refreshes the name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_instance_refused_its_copy_stops_naming_itself_the_writer() {
+    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let a = Instance::start(&objects, "a", LEASE).await;
+    a.load_defined(Some(defined_at("shop", "db-a")))
+        .await
+        .expect("A creates the copy");
+    assert!(a.writes_dataset(), "A writes the copy it created");
+    assert_eq!(a.named_writer().as_deref(), Some("a"));
+
+    a.load_defined(Some(defined_at("store", "db-b")))
+        .await
+        .expect_err("another definition is refused");
+    assert!(
+        !a.writes_dataset(),
+        "A no longer writes a copy it does not serve"
+    );
+    let deadline = Instant::now() + LEASE * 2;
+    while Instant::now() < deadline {
+        assert_ne!(
+            a.named_writer().as_deref(),
+            Some("a"),
+            "A's status still names it the writer after it handed the lease back"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 /// A copy built with no definition (as by DDL) says nothing about its source,
 /// so a dataset a Spicepod defines is refused it rather than serve its rows:
 /// both the instance that writes it and a replica.
@@ -742,9 +795,11 @@ async fn a_writer_whose_clock_stood_still_deletes_nothing_its_successor_commits(
     b.insert(201, 300).await.expect("B writes again");
     assert_eq!(b.count_and_sum().await, expected(1..=300), "B took over");
 
-    // A resumes: on its own clock its lease's deadline is still ahead.
+    // A resumes: on its own clock its lease's deadline is still ahead, and
+    // the task that suspends its writes at that deadline has not fired.
     let gate = a.catalog.data_write_gate(&table_id);
-    gate.hold_until(Instant::now() + Duration::from_hours(3));
+    gate.hold_until_boot_ns(u64::MAX);
+    gate.set(true);
     assert!(gate.allows(), "A's write gate is open, as its clock says");
 
     let swept = a_table
@@ -760,14 +815,16 @@ async fn a_writer_whose_clock_stood_still_deletes_nothing_its_successor_commits(
     a_table.reclaim_retired_snapshots_now().await;
 
     let mut missing = Vec::new();
+    let mut checked = 0;
     for request in b.requests.log() {
-        if request.op == Op::MultipartComplete
-            && request.path.as_ref().ends_with(".vortex")
-            && objects.head(&request.path).await.is_err()
-        {
-            missing.push(request.path.to_string());
+        if uploaded_data_file(&request) {
+            checked += 1;
+            if objects.head(&request.path).await.is_err() {
+                missing.push(request.path.to_string());
+            }
         }
     }
+    assert_ne!(checked, 0, "B uploaded data files");
     assert_eq!(
         missing,
         Vec::<String>::new(),
@@ -845,9 +902,7 @@ async fn a_writer_taken_over_mid_sweep_with_deletes_in_flight_deletes_nothing_it
         .requests
         .log()
         .into_iter()
-        .find(|request| {
-            request.op == Op::MultipartComplete && request.path.as_ref().ends_with(".vortex")
-        })
+        .find(uploaded_data_file)
         .and_then(|request| {
             request
                 .path
@@ -932,7 +987,7 @@ async fn a_writer_taken_over_mid_sweep_with_deletes_in_flight_deletes_nothing_it
     // refused: A learns it was fenced, even with its lease's deadline ahead on
     // its own clock, and a later orphan sweep of A's retires nothing.
     let gate = a.catalog.data_write_gate(&table_id);
-    gate.hold_until(Instant::now() + Duration::from_hours(3));
+    gate.hold_until_boot_ns(u64::MAX);
     assert!(!gate.allows(), "A learned it no longer writes the dataset");
     let late = a_table.sweep_orphan_files_now().await;
     assert!(
@@ -958,14 +1013,16 @@ async fn a_writer_taken_over_mid_sweep_with_deletes_in_flight_deletes_nothing_it
     );
 
     let mut missing = Vec::new();
+    let mut checked = 0;
     for request in a.requests.log().into_iter().chain(b.requests.log()) {
-        if request.op == Op::MultipartComplete
-            && request.path.as_ref().ends_with(".vortex")
-            && objects.head(&request.path).await.is_err()
-        {
-            missing.push(request.path.to_string());
+        if uploaded_data_file(&request) {
+            checked += 1;
+            if objects.head(&request.path).await.is_err() {
+                missing.push(request.path.to_string());
+            }
         }
     }
+    assert_ne!(checked, 0, "A and B uploaded data files");
     assert_eq!(
         missing,
         Vec::<String>::new(),
@@ -1129,7 +1186,7 @@ async fn a_paused_index_load_deletes_no_run_its_successor_registers() {
     // A's clock stood still; its load resumes.
     a.catalog
         .data_write_gate(&table_id)
-        .hold_until(Instant::now() + Duration::from_hours(3));
+        .hold_until_boot_ns(u64::MAX);
     a.requests.open_reads();
     let reopened = tokio::time::timeout(Duration::from_secs(30), reopening)
         .await
@@ -1695,6 +1752,496 @@ async fn a_rewritten_run_file_is_read_again() {
         1,
         "the rewritten file is read again and retired: {swept:?}"
     );
+}
+
+/// One instance that loads several datasets, for the tests of write units.
+struct Node {
+    store: Arc<dyn ObjectStore>,
+    catalog: Arc<ObjectNativeCatalog>,
+    ctx: SessionContext,
+}
+
+impl Node {
+    async fn start(
+        objects: &Arc<dyn ObjectStore>,
+        identity: &'static str,
+        units: cayenne::metastore::object_native::WriteUnits,
+    ) -> Self {
+        let store = Arc::clone(objects);
+        let catalog = ObjectNativeCatalog::open_or_create_at_with_units(
+            Arc::clone(&store),
+            Path::from(crate::common::LOCATION_CATALOG),
+            LOCATION,
+            NativeCatalogConfig {
+                access: Access::Leased(LeaseSettings {
+                    duration: LEASE,
+                    identity: Some(identity),
+                }),
+                ..NativeCatalogConfig::default()
+            },
+            units,
+        )
+        .await
+        .expect("open the object-native catalog");
+        catalog.init().await.expect("init");
+        Self {
+            store,
+            catalog: Arc::new(catalog),
+            ctx: SessionContext::new(),
+        }
+    }
+
+    fn builder(&self, name: &str) -> CayenneTableProviderBuilder {
+        let url = crate::common::location_data_url(&self.catalog, name);
+        crate::common::table_builder_on_store(
+            Arc::clone(&self.catalog) as Arc<dyn MetadataCatalog>,
+            self.ctx.runtime_env(),
+            ObjectStoreConfig {
+                url: url::Url::parse(&url).expect("data url"),
+                store: Arc::clone(&self.store),
+            },
+        )
+    }
+
+    /// Open dataset `name`, creating it when the location has none.
+    async fn load(&self, name: &str) {
+        let table = if self.catalog.get_table(name).await.is_ok() {
+            self.builder(name).open(name).await.expect("open")
+        } else {
+            let url = crate::common::location_data_url(&self.catalog, name);
+            self.builder(name)
+                .create(CreateTableOptions {
+                    table_name: name.to_string(),
+                    schema: schema(),
+                    primary_key: Vec::new(),
+                    on_conflict: None,
+                    base_path: url,
+                    partition_column: None,
+                    vortex_config: VortexConfig {
+                        inline_max_rows: 0,
+                        inline_max_bytes: 0,
+                        ..VortexConfig::default()
+                    },
+                })
+                .await
+                .expect("create")
+        };
+        let _ = self.ctx.deregister_table(name);
+        self.ctx
+            .register_table(name, Arc::new(table))
+            .expect("register");
+    }
+
+    /// Load dataset `name` as the accelerator does, defined as `definition`:
+    /// create it, or open the copy the location has when it matches.
+    async fn load_defined(
+        &self,
+        name: &str,
+        definition: cayenne::DatasetDefinition,
+    ) -> Result<(), String> {
+        let url = crate::common::location_data_url(&self.catalog, name);
+        let table = self
+            .builder(name)
+            .create(CreateTableOptions {
+                table_name: name.to_string(),
+                schema: schema(),
+                primary_key: Vec::new(),
+                on_conflict: None,
+                base_path: url,
+                partition_column: None,
+                vortex_config: VortexConfig {
+                    inline_max_rows: 0,
+                    inline_max_bytes: 0,
+                    definition: Some(Arc::new(definition)),
+                    ..VortexConfig::default()
+                },
+            })
+            .await
+            .map_err(|error| error.to_string())?;
+        let _ = self.ctx.deregister_table(name);
+        self.ctx
+            .register_table(name, Arc::new(table))
+            .map_err(|error| error.to_string())?;
+        Ok(())
+    }
+
+    fn writes(&self, name: &str) -> bool {
+        self.catalog
+            .writer_watch(name)
+            .is_some_and(|watch| *watch.borrow())
+    }
+
+    async fn insert(&self, name: &str, first: i64, last: i64) -> datafusion::error::Result<()> {
+        self.ctx
+            .sql(&format!(
+                "INSERT INTO {name} SELECT value AS id, value * 10 AS v FROM generate_series({first}, {last})"
+            ))
+            .await?
+            .collect()
+            .await
+            .map(|_| ())
+    }
+
+    async fn count(&self, name: &str) -> i64 {
+        let batches = self
+            .ctx
+            .sql(&format!("SELECT count(*) FROM {name}"))
+            .await
+            .expect("plan")
+            .collect()
+            .await
+            .expect("execute");
+        batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("Int64")
+            .value(0)
+    }
+}
+
+/// Wait up to `limit` for `condition`, then report `what` and the last state.
+async fn wait_for(limit: Duration, what: &str, mut condition: impl FnMut() -> bool) {
+    let deadline = Instant::now() + limit;
+    while !condition() {
+        assert!(Instant::now() < deadline, "{what} within {limit:?}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// The generation in the lease object at `path`, and in the head of the log
+/// at `log`, both read straight from storage.
+async fn lease_and_head_generation(
+    store: &Arc<dyn ObjectStore>,
+    lease: &Path,
+    log: &Path,
+) -> (u64, u64) {
+    let bytes = store
+        .get(lease)
+        .await
+        .expect("lease stored")
+        .bytes()
+        .await
+        .expect("read lease");
+    let record = object_store_occ::lease::LeaseRecord::parse(&bytes).expect("a lease record");
+    let head = object_store_occ::headlog::head_generation(store.as_ref(), log)
+        .await
+        .expect("read head")
+        .expect("a head");
+    (record.generation, head)
+}
+
+/// Two datasets that share a change source's consumer are one write unit:
+/// one instance writes both, and when it stops, another takes both over, at
+/// the generation its lease grants, never one of them alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn datasets_on_one_consumer_are_written_by_one_instance() {
+    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let units = || {
+        cayenne::metastore::object_native::WriteUnits::default()
+            .with_consumer("postgres slot shared", &["orders", "audit"])
+    };
+    let a = Node::start(&objects, "a", units()).await;
+    a.load("orders").await;
+    a.load("audit").await;
+    let b = Node::start(&objects, "b", units()).await;
+    b.load("orders").await;
+    b.load("audit").await;
+    wait_for(LEASE, "A writes both datasets", || {
+        a.writes("orders") && a.writes("audit")
+    })
+    .await;
+    assert!(
+        !b.writes("orders") && !b.writes("audit"),
+        "B writes neither"
+    );
+    // `orders` opened before its unit was complete, so it reopens before
+    // writing, as the runtime reloads a dataset when writing starts.
+    a.load("orders").await;
+    a.load("audit").await;
+    a.insert("orders", 1, 10).await.expect("A writes orders");
+    a.insert("audit", 1, 20).await.expect("A writes audit");
+
+    // One lease for the pair, beside the registry.
+    let leases: Vec<Path> = objects
+        .list(Some(&Path::from("state/cayenne/v1/leases")))
+        .try_collect::<Vec<_>>()
+        .await
+        .expect("list leases")
+        .into_iter()
+        .map(|meta| meta.location)
+        .filter(|path| path.extension() == Some("json"))
+        .collect();
+    assert_eq!(leases.len(), 1, "{leases:?}");
+    let lease = leases[0].clone();
+    for dataset in ["orders", "audit"] {
+        let log = a.catalog.dataset_log(dataset).expect("a log");
+        assert_eq!(
+            lease_and_head_generation(&objects, &lease, &log).await,
+            (1, 1),
+            "{dataset}: the head is taken over at the lease's generation"
+        );
+    }
+
+    // A stops; B takes over both, together, at the next generation.
+    drop(a);
+    wait_for(LEASE * 4, "B writes both datasets", || {
+        b.writes("orders") && b.writes("audit")
+    })
+    .await;
+    for dataset in ["orders", "audit"] {
+        let log = b.catalog.dataset_log(dataset).expect("a log");
+        let (lease_generation, head) = lease_and_head_generation(&objects, &lease, &log).await;
+        assert_eq!(lease_generation, head, "{dataset}");
+        assert!(head >= 2, "{dataset}: the takeover fences A");
+    }
+    b.load("orders").await;
+    b.load("audit").await;
+    assert_eq!((b.count("orders").await, b.count("audit").await), (10, 20));
+    b.insert("orders", 11, 15).await.expect("B writes orders");
+    b.insert("audit", 21, 25).await.expect("B writes audit");
+}
+
+/// An instance refused the copy of one dataset on a shared consumer writes
+/// none of that consumer's datasets, since a consumer is never started for
+/// some of them only, and hands back the consumer's lease and every dataset's
+/// own lease at once, so an instance whose Spicepod matches takes the whole
+/// unit over without waiting for a lease to lapse.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_copy_refused_one_dataset_of_a_consumer_hands_back_the_whole_unit() {
+    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let units = || {
+        cayenne::metastore::object_native::WriteUnits::default()
+            .with_consumer("postgres slot shared", &["orders", "audit"])
+    };
+    let a = Node::start(&objects, "a", units()).await;
+    let b = Node::start(&objects, "b", units()).await;
+    for node in [&a, &b] {
+        for dataset in ["orders", "audit"] {
+            node.load_defined(dataset, defined_at("shop", "db-a"))
+                .await
+                .expect("the copy matches");
+        }
+    }
+    wait_for(LEASE * 2, "A writes both datasets", || {
+        a.writes("orders") && a.writes("audit")
+    })
+    .await;
+    assert!(
+        !b.writes("orders") && !b.writes("audit"),
+        "B writes neither"
+    );
+
+    let error = a
+        .load_defined("audit", defined_at("store", "db-b"))
+        .await
+        .expect_err("another definition is refused");
+    assert!(
+        error.contains("was built from a different definition"),
+        "{error}"
+    );
+    assert!(
+        !a.writes("orders") && !a.writes("audit"),
+        "A stops writing every dataset of the unit"
+    );
+
+    // The consumer's lease and both datasets' own leases are released.
+    let mut released = 0;
+    let leases: Vec<Path> = objects
+        .list(None)
+        .try_collect::<Vec<_>>()
+        .await
+        .expect("list objects")
+        .into_iter()
+        .map(|meta| meta.location)
+        .filter(|path| {
+            path.extension() == Some("json")
+                && (dataset_lease(path) || path.as_ref().starts_with("state/cayenne/v1/leases/"))
+        })
+        .collect();
+    for path in &leases {
+        let bytes = objects
+            .get(path)
+            .await
+            .expect("lease stored")
+            .bytes()
+            .await
+            .expect("read lease");
+        let Some(record) = object_store_occ::lease::LeaseRecord::parse(&bytes) else {
+            continue;
+        };
+        if record.holder_identity != "a" {
+            continue;
+        }
+        assert_eq!(record.lease_duration_ms, 0, "{path} is handed back");
+        released += 1;
+    }
+    assert_eq!(
+        released, 3,
+        "the consumer's lease and two datasets' own: {leases:?}"
+    );
+
+    wait_for(LEASE * 4, "B takes both datasets over", || {
+        b.writes("orders") && b.writes("audit")
+    })
+    .await;
+    let deadline = Instant::now() + LEASE * 2;
+    while Instant::now() < deadline {
+        assert!(
+            !a.writes("orders") && !a.writes("audit"),
+            "A writes a dataset of a unit it declined"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// An explicit drop (`mode: file_create`) replaces the copy of the dataset it
+/// names whatever it was built from, as for a dataset leased on its own, even
+/// while another dataset on the same consumer is refused its copy here: the
+/// drop and the rebuild after it take that dataset's own lease, so no other
+/// instance writes it meanwhile. The consumer still ingests nowhere on this
+/// instance, since the refused dataset keeps the unit from being written whole.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_drop_replaces_a_dataset_while_its_consumer_is_declined() {
+    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let units = || {
+        cayenne::metastore::object_native::WriteUnits::default()
+            .with_consumer("postgres slot shared", &["orders", "audit"])
+    };
+    let a = Node::start(&objects, "a", units()).await;
+    for dataset in ["orders", "audit"] {
+        a.load_defined(dataset, defined_at("shop", "db-a"))
+            .await
+            .expect("A creates the copy");
+    }
+    wait_for(LEASE * 2, "A writes both datasets", || {
+        a.writes("orders") && a.writes("audit")
+    })
+    .await;
+    a.load_defined("audit", defined_at("store", "db-b"))
+        .await
+        .expect_err("another definition is refused");
+
+    let dropped = a
+        .catalog
+        .drop_table("orders")
+        .await
+        .expect("the drop of orders is not refused");
+    assert!(dropped, "orders is dropped");
+    a.load_defined("orders", defined_at("store", "db-b"))
+        .await
+        .expect("orders is rebuilt from its new definition");
+    assert!(
+        !a.writes("orders") && !a.writes("audit"),
+        "the consumer stays unwritten here while audit is refused"
+    );
+
+    // The dataset's own lease is handed back after the drop and the rebuild.
+    for path in objects
+        .list(None)
+        .try_collect::<Vec<_>>()
+        .await
+        .expect("list objects")
+        .into_iter()
+        .map(|meta| meta.location)
+        .filter(dataset_lease)
+    {
+        let bytes = objects
+            .get(&path)
+            .await
+            .expect("lease stored")
+            .bytes()
+            .await
+            .expect("read lease");
+        let record = object_store_occ::lease::LeaseRecord::parse(&bytes).expect("a lease record");
+        assert_eq!(record.lease_duration_ms, 0, "{path} is handed back");
+    }
+}
+
+/// A drop of a dataset another instance writes is still refused while its
+/// consumer is declined here: that instance holds the dataset's own lease.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_drop_is_refused_while_another_instance_writes_the_declined_consumer() {
+    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let units = || {
+        cayenne::metastore::object_native::WriteUnits::default()
+            .with_consumer("postgres slot shared", &["orders", "audit"])
+    };
+    let b = Node::start(&objects, "b", units()).await;
+    for dataset in ["orders", "audit"] {
+        b.load_defined(dataset, defined_at("shop", "db-a"))
+            .await
+            .expect("B creates the copy");
+    }
+    wait_for(LEASE * 2, "B writes both datasets", || {
+        b.writes("orders") && b.writes("audit")
+    })
+    .await;
+    let a = Node::start(&objects, "a", units()).await;
+    a.load_defined("orders", defined_at("shop", "db-a"))
+        .await
+        .expect("orders matches");
+    a.load_defined("audit", defined_at("store", "db-b"))
+        .await
+        .expect_err("another definition is refused");
+    let error = a
+        .catalog
+        .drop_table("orders")
+        .await
+        .expect_err("B writes orders");
+    assert!(
+        error
+            .to_string()
+            .contains("is written by another Spice instance"),
+        "{error}"
+    );
+    assert!(b.writes("orders") && b.writes("audit"), "B writes on");
+    b.load("orders").await;
+    b.insert("orders", 1, 10).await.expect("B writes orders");
+    assert_eq!(b.count("orders").await, 10);
+}
+
+/// An instance that writes fewer datasets than its share asks the instance
+/// writing the most for one, through the location; that instance hands it
+/// over at a commit boundary, and the two settle at one each, with every row
+/// either committed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_joining_instance_is_handed_its_share() {
+    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let none = cayenne::metastore::object_native::WriteUnits::default;
+    let a = Node::start(&objects, "a", none()).await;
+    a.load("orders").await;
+    a.load("audit").await;
+    a.insert("orders", 1, 10).await.expect("A writes orders");
+    a.insert("audit", 1, 20).await.expect("A writes audit");
+    assert!(a.writes("orders") && a.writes("audit"));
+
+    let b = Node::start(&objects, "b", none()).await;
+    b.load("orders").await;
+    b.load("audit").await;
+    // B asks once a lease duration; A answers at its next renewal.
+    wait_for(LEASE * 8, "each instance writes one dataset", || {
+        let a_writes = usize::from(a.writes("orders")) + usize::from(a.writes("audit"));
+        let b_writes = usize::from(b.writes("orders")) + usize::from(b.writes("audit"));
+        a_writes == 1 && b_writes == 1
+    })
+    .await;
+    // Stays there: neither asks again.
+    tokio::time::sleep(LEASE * 3).await;
+    let moved = if b.writes("orders") {
+        "orders"
+    } else {
+        "audit"
+    };
+    assert!(b.writes(moved) && !a.writes(moved), "{moved} stayed with B");
+    // B serves every row A committed, and writes on.
+    b.load(moved).await;
+    let before = b.count(moved).await;
+    assert_eq!(before, if moved == "orders" { 10 } else { 20 });
+    b.insert(moved, 1_000, 1_004)
+        .await
+        .expect("B writes what it was handed");
+    assert_eq!(b.count(moved).await, before + 5);
 }
 
 /// A run file of another format version: `run_file`'s bytes with the version

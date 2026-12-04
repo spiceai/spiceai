@@ -79,6 +79,34 @@ pub fn begin_shutdown() {
     CDC_SHUTDOWN_EPOCH.send_modify(|epoch| *epoch += 1);
 }
 
+/// Datasets that stop consuming their change source on purpose, by name: another
+/// Spice instance writes them now (see [`release_dataset`]).
+static RELEASED_DATASETS: LazyLock<Mutex<std::collections::HashSet<String>>> =
+    LazyLock::new(|| Mutex::new(std::collections::HashSet::new()));
+
+/// Dataset `dataset` stops consuming its change source on purpose, because
+/// another Spice instance writes its acceleration now: the stream the runtime is
+/// about to stop is a departure, not a stalled consumer. Called just before the
+/// stream is stopped; the source consumes the mark when it sees the stream go
+/// ([`take_released_dataset`]), and a dataset that joins its source again
+/// clears it ([`clear_released_dataset`]).
+pub fn release_dataset(dataset: &str) {
+    RELEASED_DATASETS.lock().insert(dataset.to_string());
+}
+
+/// Whether `dataset` was released with [`release_dataset`] since it last
+/// joined its source, consuming the mark.
+#[must_use]
+pub fn take_released_dataset(dataset: &str) -> bool {
+    RELEASED_DATASETS.lock().remove(dataset)
+}
+
+/// `dataset` consumes its change source again: a mark left by
+/// [`release_dataset`] no longer describes it.
+pub fn clear_released_dataset(dataset: &str) {
+    RELEASED_DATASETS.lock().remove(dataset);
+}
+
 /// The current shutdown epoch. Long-running CDC sources capture this at
 /// stream start and stop once it changes.
 #[must_use]
@@ -344,8 +372,14 @@ pub enum StreamError {
     Flight(String),
     /// Error from the Arrow library, such as failure during batch processing or manipulation.
     Arrow(String),
-    /// External error not originating from `ChangesStream` core logic, such as index processing failure.
+    /// External error not originating from `ChangesStream` core logic.
     External(String),
+    /// A change that could not be prepared for the dataset's indexes (its rows could
+    /// not be built, or an index refused them), that its source does not deliver again:
+    /// a change from a source whose later commits move past every earlier change, or any
+    /// rebuild. The change is not applied, so the consumer stops the stream rather than
+    /// read past it.
+    Index(String),
     /// Error surfaced by a data-source connector's change stream: the connector
     /// names itself (`connector`) and attaches its own concrete error as the boxed
     /// `source` cause, keeping this CDC contract connector-agnostic.
@@ -402,6 +436,7 @@ impl std::fmt::Display for StreamError {
             StreamError::Flight(e) => write!(f, "Arrow Flight error: {e}"),
             StreamError::Arrow(e) => write!(f, "Arrow error: {e}"),
             StreamError::External(e) => write!(f, "External error: {e}"),
+            StreamError::Index(e) => write!(f, "Change not applied: {e}"),
             StreamError::Connector { connector, source } => {
                 write!(f, "{connector} error: {source}")
             }
@@ -423,6 +458,15 @@ pub trait CommitChange {
     /// deferral on this returning `true`, or a crash could lose data that the
     /// source can no longer re-stream.
     fn supports_deferral(&self) -> bool {
+        false
+    }
+
+    /// Whether the source delivers this change again, or reports it to the writer that
+    /// sent it, when the committer is dropped without running: each change is
+    /// acknowledged on its own, so a later commit cannot move past it. Defaults to
+    /// `false`: a source with a position (a log sequence number, an offset) commits past
+    /// every earlier change.
+    fn redelivered_when_dropped(&self) -> bool {
         false
     }
 
@@ -828,6 +872,15 @@ pub struct ChangeEnvelope {
 }
 
 impl ChangeEnvelope {
+    /// Whether the source delivers this change again, or reports it to its writer, if
+    /// it is dropped unapplied (see [`CommitChange::redelivered_when_dropped`]). Never for a
+    /// change sent after the source lost its history (a rebuild): the source's record of
+    /// what it applied no longer describes the table, so it must not be read past.
+    #[must_use]
+    pub fn redelivered_when_dropped(&self) -> bool {
+        !self.history_unavailable && self.change_committer.redelivered_when_dropped()
+    }
+
     #[must_use]
     pub fn new(
         change_committer: Box<dyn CommitChange + Send + Sync>,
@@ -2102,6 +2155,41 @@ mod tests {
     use arrow::datatypes::{DataType, Field, Fields, Schema};
     use arrow_array::{Int32Array, StringArray};
     use std::sync::Arc;
+
+    struct Redelivered;
+
+    #[async_trait]
+    impl CommitChange for Redelivered {
+        async fn commit(&self) -> std::result::Result<(), CommitError> {
+            Ok(())
+        }
+
+        fn redelivered_when_dropped(&self) -> bool {
+            true
+        }
+    }
+
+    /// A rebuild is read past by no consumer, even when its source delivers changes again.
+    #[test]
+    fn a_rebuild_is_not_redelivered_when_dropped() {
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let data = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int32Array::from(vec![1]))],
+        )
+        .expect("batch builds");
+        let change = || wrap_data_as_change_batch(&schema, &data).expect("rows wrap");
+        let create = ChangeEnvelope::new(Box::new(Redelivered), change(), false);
+        let rebuild = ChangeEnvelope::from_parts(
+            Box::new(Redelivered),
+            change().with_rebuild_from_this_batch(true),
+            false,
+            true,
+            false,
+        );
+        assert!(create.redelivered_when_dropped());
+        assert!(!rebuild.redelivered_when_dropped());
+    }
 
     fn before_image_test_schema() -> Schema {
         Schema::new(vec![

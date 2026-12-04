@@ -56,8 +56,6 @@ fn accelerator_crates_register_their_engines() {
 
 mod abfs;
 mod acceleration;
-#[cfg(feature = "adbc")]
-mod adbc;
 #[cfg(not(windows))]
 mod append_coalescing;
 mod cache;
@@ -86,13 +84,11 @@ mod datasets_api;
 mod delta_lake;
 mod docker;
 #[cfg(feature = "adbc")]
-mod duckdb;
-#[cfg(feature = "adbc")]
 mod ducklake;
 #[cfg(feature = "dynamodb")]
 pub mod dynamodb;
 mod endpoint_auth;
-#[cfg(any(feature = "postgres", feature = "adbc"))]
+#[cfg(feature = "postgres")]
 mod federation_differential;
 mod file;
 mod flight;
@@ -106,7 +102,6 @@ mod hashicorp_vault;
 mod http;
 mod iceberg;
 mod iceberg_api;
-mod json;
 
 mod cayenne_catalog_tuning;
 mod cdc_cayenne;

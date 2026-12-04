@@ -41,7 +41,6 @@ use data_components::kafka::{
     rdkafka::types::RDKafkaErrorCode,
 };
 use datafusion::common::TableReference;
-#[cfg(test)]
 use datafusion::error::DataFusionError;
 #[cfg(test)]
 use datafusion::execution::{SessionState, context::SessionContext};
@@ -52,7 +51,6 @@ use datafusion::logical_expr::lit;
 #[cfg(test)]
 use datafusion::physical_plan::collect;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
-#[cfg(test)]
 use futures::StreamExt;
 use futures::stream;
 #[cfg(test)]
@@ -1312,9 +1310,24 @@ impl RefreshTask {
             context.dataset_name,
         );
 
+        // The rows reach the indexes here, inside the replace window the overwrite opens on
+        // them, and not on the change stream ahead of it: the window clears each index
+        // first, because the source dropped rows without sending their deletes. The sink
+        // pulls this stream only once the window is open.
+        let indexes = super::indexes_from_federated(&self.federated);
+        let with_index_columns = stream::iter(batches).then(move |batch| {
+            let indexes = indexes.clone();
+            async move {
+                let mut batches = vec![batch];
+                for index in &indexes {
+                    batches = index.compute_index(batches).await?;
+                }
+                Ok::<_, DataFusionError>(stream::iter(batches.into_iter().map(Ok)))
+            }
+        });
         let stream = RecordBatchStreamAdapter::new(
             Arc::clone(&schema),
-            stream::iter(batches.into_iter().map(Ok)),
+            futures::TryStreamExt::try_flatten(with_index_columns),
         );
         let update = StreamingDataUpdate::new(Box::pin(stream), UpdateType::Overwrite);
         if let Err(e) = self
@@ -5655,6 +5668,29 @@ mod tests {
         );
     }
 
+    /// A change the indexes could not take is not applied, so the stream stops before
+    /// a later change commits a source position past it.
+    #[tokio::test]
+    async fn an_index_error_stops_the_changes_stream_before_later_changes() {
+        let task = make_refresh_task(make_mem_table() as Arc<dyn TableProvider>);
+        let log = CommitLog::new();
+        let stream = make_changes_stream(vec![
+            Ok(make_tracked_envelope(1, Arc::clone(&log), false)),
+            Err(CdcStreamError::Index("synthetic index failure".into())),
+            Ok(make_tracked_envelope(2, Arc::clone(&log), false)),
+        ]);
+
+        run_changes_stream(&task, stream, None, Arc::new(AtomicBool::new(false)))
+            .await
+            .expect("the consumer stops without failing the refresh task");
+
+        assert_eq!(
+            log.ids().await,
+            vec![1],
+            "nothing after the change the indexes refused may commit"
+        );
+    }
+
     /// Succeeds for the first `allow` writes, then fails. Used to let a listing
     /// rebuild overwrite land and then fail a later CDC upsert in the same run.
     #[derive(Debug)]
@@ -6929,6 +6965,197 @@ mod tests {
             refresh_duration_samples(&registry, dataset, "full"),
             1,
             "a listing-driven replace is still one full refresh of '{dataset}'"
+        );
+    }
+
+    /// Records the write windows an index sees and the rows each `compute_index` gets,
+    /// in order.
+    #[derive(Debug, Default)]
+    struct LifecycleIndex {
+        events: parking_lot::Mutex<Vec<String>>,
+        fail_compute: bool,
+    }
+
+    #[async_trait]
+    impl spice_table::Index for LifecycleIndex {
+        fn name(&self) -> &'static str {
+            "lifecycle"
+        }
+
+        fn required_columns(&self) -> Vec<String> {
+            vec!["id".to_string()]
+        }
+
+        async fn compute_index(
+            &self,
+            batches: Vec<RecordBatch>,
+        ) -> DataFusionResult<Vec<RecordBatch>> {
+            let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+            self.events.lock().push(format!("compute {rows}"));
+            if self.fail_compute {
+                return Err(DataFusionError::Execution("index write failed".to_string()));
+            }
+            Ok(batches)
+        }
+
+        async fn on_write_start(&self, window: spice_table::WriteWindow) -> DataFusionResult<()> {
+            self.events.lock().push(format!("start {window:?}"));
+            Ok(())
+        }
+
+        async fn on_write_complete(&self) -> DataFusionResult<()> {
+            self.events.lock().push("complete".to_string());
+            Ok(())
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    /// A listing rebuild replaces the table because the source lost the deletes, so the
+    /// indexes must get its rows inside the replace window, after they clear themselves.
+    #[tokio::test]
+    async fn a_listing_rebuild_indexes_its_rows_inside_the_replace_window() {
+        let dataset = "listing_rebuild_indexes";
+        let schema = Arc::new(create_test_data_schema());
+        let index = Arc::new(LifecycleIndex::default());
+        let federated = SpiceTable::over(
+            Arc::new(spice_table::IndexLayer::with_indexes(vec![
+                Arc::clone(&index) as Arc<dyn spice_table::Index + Send + Sync>,
+            ])),
+            Arc::new(
+                MemTable::try_new(Arc::clone(&schema), vec![vec![]]).expect("federated mem table"),
+            ) as Arc<dyn TableProvider>,
+        );
+        let accelerator = Arc::new(
+            MemTable::try_new(
+                Arc::clone(&schema),
+                vec![vec![id_name_batch(&[0], &["old"])]],
+            )
+            .expect("accelerator mem table"),
+        );
+        let task = make_refresh_task_with_source(
+            dataset,
+            federated as Arc<dyn TableProvider>,
+            Arc::clone(&accelerator) as Arc<dyn TableProvider>,
+        );
+
+        let dataset_name = TableReference::bare(dataset);
+        let metric_labels = DatasetMetricLabels::new(&dataset_name);
+        let initial_load_completed = Arc::new(AtomicBool::new(true));
+        let mut pending_finalize = None;
+        let mut pending_commit = None;
+        let write_ctx = SessionContext::new();
+        let write_session_state = write_ctx.state();
+        let refresh = Arc::new(RwLock::new(Refresh {
+            mode: RefreshMode::Changes,
+            ..Refresh::default()
+        }));
+        let mut context = ApplyContext {
+            refresh_sql: None,
+            refresh: &refresh,
+            dataset_name: &dataset_name,
+            metric_labels: &metric_labels,
+            caching: None,
+            refresh_completion: None,
+            initial_load_completed: &initial_load_completed,
+            write_ctx: &write_ctx,
+            write_session_state: &write_session_state,
+            commit_timeout: Duration::from_secs(5),
+            pending_finalize: &mut pending_finalize,
+            pending_commit: &mut pending_commit,
+            deferred_commits: None,
+        };
+        let listing = id_name_batch(&[1, 2], &["kept", "also kept"]);
+        let signal = cdc::ChangeEnvelope::from_parts(
+            Box::new(cdc::NoOpCommitter),
+            cdc::wrap_data_as_change_batch(&schema, &listing)
+                .expect("listing snapshot wraps")
+                .with_rebuild_from_this_batch(true),
+            false,
+            true,
+            false,
+        );
+
+        assert!(
+            task.apply_envelope_run(&mut context, vec![signal]).await,
+            "listing-driven rebuild must succeed"
+        );
+
+        assert_eq!(
+            *index.events.lock(),
+            vec![
+                "start ReplaceAll".to_string(),
+                "compute 2".to_string(),
+                "complete".to_string()
+            ],
+            "the rebuild rows reach the index inside its replace window"
+        );
+    }
+
+    /// A committer whose source delivers a dropped change again, as an S3 notification
+    /// left on its queue is.
+    struct RedeliveredCommitter;
+
+    #[async_trait]
+    impl CommitChange for RedeliveredCommitter {
+        async fn commit(&self) -> Result<(), CommitError> {
+            Ok(())
+        }
+
+        fn redelivered_when_dropped(&self) -> bool {
+            true
+        }
+    }
+
+    /// A failed rebuild stops the stream even when its source delivers it again: the
+    /// source's record of applied changes no longer describes the table.
+    #[tokio::test]
+    async fn a_failed_rebuild_stops_the_stream_even_when_its_source_delivers_it_again() {
+        let schema = Arc::new(create_test_data_schema());
+        let index = Arc::new(LifecycleIndex {
+            fail_compute: true,
+            ..LifecycleIndex::default()
+        });
+        let federated = SpiceTable::over(
+            Arc::new(spice_table::IndexLayer::with_indexes(vec![
+                Arc::clone(&index) as Arc<dyn spice_table::Index + Send + Sync>,
+            ])),
+            make_mem_table() as Arc<dyn TableProvider>,
+        );
+        let task = make_refresh_task_with_source(
+            "redelivered_rebuild",
+            federated as Arc<dyn TableProvider>,
+            make_mem_table() as Arc<dyn TableProvider>,
+        );
+        let log = CommitLog::new();
+        let rebuild = cdc::ChangeEnvelope::from_parts(
+            Box::new(RedeliveredCommitter),
+            cdc::wrap_data_as_change_batch(&schema, &id_name_batch(&[1], &["listed"]))
+                .expect("listing snapshot wraps")
+                .with_rebuild_from_this_batch(true),
+            false,
+            true,
+            false,
+        );
+        let stream = make_changes_stream(vec![
+            Ok(rebuild),
+            Ok(make_tracked_envelope(2, Arc::clone(&log), false)),
+        ]);
+
+        run_changes_stream(&task, stream, None, Arc::new(AtomicBool::new(false)))
+            .await
+            .expect("the consumer stops without failing the refresh task");
+
+        assert_eq!(
+            *index.events.lock(),
+            vec!["start ReplaceAll".to_string(), "compute 1".to_string()],
+            "control: the rebuild reached the index and failed there"
+        );
+        assert!(
+            log.ids().await.is_empty(),
+            "no later change applies onto the table the rebuild did not replace"
         );
     }
 

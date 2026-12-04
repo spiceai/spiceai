@@ -968,6 +968,13 @@ mod tests {
 
     #[async_trait]
     impl DataAccelerator for FlakyInitAccelerator {
+        async fn stored_data_is_shared(
+            &self,
+            source: &dyn data_accelerator_api::AccelerationSource,
+        ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+            self.inner.stored_data_is_shared(source).await
+        }
+
         fn as_any(&self) -> &dyn Any {
             self
         }
@@ -1039,6 +1046,10 @@ mod tests {
             source: &dyn AccelerationSource,
         ) -> std::result::Result<Option<String>, Box<dyn std::error::Error + Send + Sync>> {
             self.inner.shared_location_id(source).await
+        }
+
+        async fn release_writer_leases(&self) {
+            self.inner.release_writer_leases().await;
         }
     }
 
