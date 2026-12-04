@@ -563,11 +563,7 @@ fn projected_column_overlay(
     }
     projection
         .projection_expr()
-        .project_statistics_with_input_schema(
-            overlay.clone(),
-            &input_schema,
-            &projection.schema(),
-        )
+        .project_statistics_with_input_schema(overlay.clone(), &input_schema, &projection.schema())
         .ok()
 }
 
