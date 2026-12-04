@@ -69,9 +69,31 @@ pub enum PreviousSlotDrop {
     Failed { error: String },
 }
 
+/// Drops `$1` when it is a slot this dataset could have used before and nothing
+/// consumes it. `NOT active` in the same statement, so a slot a consumer holds
+/// is never targeted.
+const DROP_INACTIVE_PREVIOUS_SLOT: &str = "SELECT pg_catalog.pg_drop_replication_slot(slot_name) \
+       FROM pg_catalog.pg_replication_slots \
+      WHERE slot_name = $1 AND NOT active \
+        AND slot_type = 'logical' AND plugin = 'pgoutput' \
+        AND database = pg_catalog.current_database()";
+
+/// Whether `$1` is a slot this dataset could have used before, with the same
+/// predicate as [`DROP_INACTIVE_PREVIOUS_SLOT`] apart from `NOT active`.
+const PREVIOUS_SLOT_EXISTS: &str = "SELECT active FROM pg_catalog.pg_replication_slots \
+      WHERE slot_name = $1 \
+        AND slot_type = 'logical' AND plugin = 'pgoutput' \
+        AND database = pg_catalog.current_database()";
+
 /// Drop `slot_name` if it exists and nothing consumes it. Never fails the
 /// caller: a catalog error is [`PreviousSlotDrop::Failed`], so dataset load
 /// continues.
+///
+/// Slot names are unique across the whole server, but only a `pgoutput`
+/// logical slot in the database this connection is on can be the slot this
+/// dataset used before: a same-named physical slot, a slot for another output
+/// plugin, or a slot in another database belongs to something else, so it is
+/// [`PreviousSlotDrop::Absent`] and left alone.
 ///
 /// `pg_drop_replication_slot` needs the `REPLICATION` attribute, which the role
 /// that just ensured the location-scoped slot already has.
@@ -79,26 +101,14 @@ pub async fn drop_previous_slot(
     client: &tokio_postgres::Client,
     slot_name: &str,
 ) -> PreviousSlotDrop {
-    // `NOT active` in the same statement, so a slot a consumer holds is never
-    // targeted. A consumer that attaches between the read and the drop makes
-    // the drop fail, which is reported rather than retried.
+    // A consumer that attaches between the read and the drop makes the drop
+    // fail, which is reported rather than retried.
     let dropped = client
-        .query(
-            "SELECT pg_catalog.pg_drop_replication_slot(slot_name) \
-               FROM pg_catalog.pg_replication_slots \
-              WHERE slot_name = $1 AND NOT active",
-            &[&slot_name],
-        )
+        .query(DROP_INACTIVE_PREVIOUS_SLOT, &[&slot_name])
         .await;
     match dropped {
         Ok(rows) if !rows.is_empty() => PreviousSlotDrop::Dropped,
-        Ok(_) => match client
-            .query_opt(
-                "SELECT active FROM pg_catalog.pg_replication_slots WHERE slot_name = $1",
-                &[&slot_name],
-            )
-            .await
-        {
+        Ok(_) => match client.query_opt(PREVIOUS_SLOT_EXISTS, &[&slot_name]).await {
             Ok(Some(_)) => PreviousSlotDrop::Active,
             Ok(None) => PreviousSlotDrop::Absent,
             Err(e) => PreviousSlotDrop::Failed {

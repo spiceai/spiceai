@@ -440,7 +440,11 @@ Dataset 'orders': dropped replication slot `spice_orders_fa4974_f65e2cb2`, the s
 
 If a consumer still holds the previous slot (for example, an instance of the previous release that has not stopped yet), Spice leaves it in place, logs that at INFO, and drops it the next time the dataset starts while nothing uses it. If the drop fails, Spice logs a WARN with the cause and the `pg_drop_replication_slot` statement, keeps loading the dataset, and tries again at the next start. Dropping needs the `REPLICATION` attribute the CDC role already has.
 
+Spice drops only a `pgoutput` logical slot in the dataset's database. A same-named physical slot, a slot for another output plugin, or a slot in another database is left alone.
+
 Only the instance that runs the dataset's change stream (the writer) drops its previous slot. Replicas do not open the source change stream. If more than one instance replicated this dataset before the upgrade, each left its own previous slot: list the inactive `spice_` slots with the `pg_replication_slots` query above and drop the ones no instance uses.
+
+Spice recognizes the previous slot by the name the previous release generated for this instance, so it finds that slot only when the instance identity is unchanged across the upgrade. If the host name or `SPICE_INSTANCE_ID` changed, the previous slot keeps a name Spice no longer computes: find it with the same query and drop it with `pg_drop_replication_slot`.
 
 **Explicit `pg_replication_slot`:** every copy shares that slot, so nothing is left behind and nothing is dropped. Rolling back after the upgraded copy has acknowledged past the previous copy's position forces a full re-read of the source (`rebuild_cause=acknowledged_past`).
 
