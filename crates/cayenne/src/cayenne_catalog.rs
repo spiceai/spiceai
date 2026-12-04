@@ -4834,6 +4834,43 @@ impl MetadataCatalog for CayenneCatalog {
         .await
     }
 
+    async fn verify_catalog_table_data_files(
+        &self,
+        table_name: &str,
+        verify_digests: bool,
+    ) -> CatalogResult<()> {
+        let table = self.get_table(table_name).await?;
+        if table.path.starts_with("s3://")
+            || table.vortex_config.memory_mode
+            || crate::metastore_layout::is_object_native_data_path(&table.path)
+        {
+            return Ok(());
+        }
+        let Some((damage, leaves_rows_unreadable)) = find_stored_data_file_damage(
+            &table,
+            verify_digests,
+            self.get_all_snapshot_sequences(&table.table_id),
+            |snapshot_id| {
+                let table_id = table.table_id.clone();
+                async move { self.get_snapshot_files(&table_id, &snapshot_id).await }
+            },
+        )
+        .await?
+        else {
+            return Ok(());
+        };
+        if leaves_rows_unreadable {
+            return Err(CatalogError::CatalogTableDataFilesDamaged {
+                table_name: table_name.to_string(),
+                damage,
+            });
+        }
+        tracing::warn!(
+            "Cayenne catalog table '{table_name}': its data files do not match its Cayenne metastore ({damage}), so queries do not return the rows those files held. Restore the table's data files, or drop and recreate the table; a catalog table has no source to reload it from."
+        );
+        Ok(())
+    }
+
     async fn remove_snapshot_files(
         &self,
         table_id: &str,
@@ -6782,30 +6819,12 @@ where
     // by CDC upserts and checkpoints live in their own snapshots), so every
     // live snapshot is checked before deciding: a tolerated mismatch in one
     // must not hide unreadable rows in another.
-    let mut protected: Vec<String> = snapshot_sequences
-        .await?
-        .into_keys()
-        .filter(|snapshot_id| *snapshot_id != table.current_snapshot_id)
-        .collect();
-    protected.sort();
-    let mut damages = Vec::new();
-    for snapshot_id in std::iter::once(table.current_snapshot_id.clone()).chain(protected) {
-        let manifest = snapshot_files(snapshot_id.clone()).await?;
-        if let Some(damage) =
-            inspect_stored_data_files(table, &snapshot_id, manifest, verify_digests).await?
-        {
-            damages.push(damage);
-        }
-    }
-    if damages.is_empty() {
+    let Some((damage, leaves_rows_unreadable)) =
+        find_stored_data_file_damage(table, verify_digests, snapshot_sequences, snapshot_files)
+            .await?
+    else {
         return Ok(());
-    }
-    let leaves_rows_unreadable = damages.iter().any(StoredFileDamage::leaves_rows_unreadable);
-    let damage = damages
-        .iter()
-        .map(ToString::to_string)
-        .collect::<Vec<_>>()
-        .join("; ");
+    };
     let table_name = table.table_name.as_str();
     match settings_change {
         SettingsChangeAction::Rebuild => {
@@ -6839,6 +6858,46 @@ where
             Ok(())
         }
     }
+}
+
+/// The damage found in the data files of `table`'s live snapshots, described,
+/// and whether it leaves rows unreadable; `None` when every file matches its
+/// record. The caller has excluded tables without a folder per snapshot.
+async fn find_stored_data_file_damage<F, Fut>(
+    table: &TableMetadata,
+    verify_digests: bool,
+    snapshot_sequences: impl std::future::Future<Output = CatalogResult<HashMap<String, i64>>> + Send,
+    snapshot_files: F,
+) -> CatalogResult<Option<(String, bool)>>
+where
+    F: Fn(String) -> Fut + Send,
+    Fut: std::future::Future<Output = CatalogResult<Vec<SnapshotFile>>> + Send,
+{
+    let mut protected: Vec<String> = snapshot_sequences
+        .await?
+        .into_keys()
+        .filter(|snapshot_id| *snapshot_id != table.current_snapshot_id)
+        .collect();
+    protected.sort();
+    let mut damages = Vec::new();
+    for snapshot_id in std::iter::once(table.current_snapshot_id.clone()).chain(protected) {
+        let manifest = snapshot_files(snapshot_id.clone()).await?;
+        if let Some(damage) =
+            inspect_stored_data_files(table, &snapshot_id, manifest, verify_digests).await?
+        {
+            damages.push(damage);
+        }
+    }
+    if damages.is_empty() {
+        return Ok(None);
+    }
+    let leaves_rows_unreadable = damages.iter().any(StoredFileDamage::leaves_rows_unreadable);
+    let damage = damages
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("; ");
+    Ok(Some((damage, leaves_rows_unreadable)))
 }
 
 async fn inspect_stored_data_files(

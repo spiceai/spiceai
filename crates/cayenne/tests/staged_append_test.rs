@@ -1332,7 +1332,9 @@ async fn same_size_damage_is_detected_on_reopen(
     let truth: i64 = (0..50_000).sum();
     assert_eq!(sum_ids(ctx.clone()).await?, truth);
 
-    // Every data file the write recorded has a digest.
+    // Every data file the write recorded has a digest. An append's files are
+    // recorded by the post-write maintenance, so it is drained first.
+    table.flush_pending_maintenance().await?;
     let meta = table.metadata();
     let current_snapshot = fixture
         .catalog

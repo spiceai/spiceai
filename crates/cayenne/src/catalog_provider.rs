@@ -33,12 +33,23 @@ use data_components::catalog_filter::TableSelector;
 use datafusion::catalog::{CatalogProvider, SchemaProvider, TableProvider};
 use datafusion::error::Result as DFResult;
 use datafusion::execution::runtime_env::RuntimeEnv;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use snafu::prelude::*;
 
 use crate::catalog::CatalogError;
 use crate::metadata::{CompressionStrategy, DeletionMode, PkConflictDetection, VortexConfig};
 use crate::{CayenneCatalog, CayenneContext, CayenneTableProviderBuilder, MetadataCatalog};
+
+/// Catalog tables whose data files were found damaged, by `(table id, current
+/// snapshot id)`. A catalog refresh and a query naming the table both try to
+/// load it again; checking it once per state, rather than hashing its files on
+/// every attempt, keeps a damaged table from costing a full read each minute.
+/// A table that is dropped and recreated, or that moves to another snapshot,
+/// has another key and is checked again; files restored in place are picked
+/// up by a restart.
+static DAMAGED_CATALOG_TABLES: std::sync::LazyLock<
+    Mutex<std::collections::HashSet<(String, String)>>,
+> = std::sync::LazyLock::new(|| Mutex::new(std::collections::HashSet::new()));
 
 /// Configuration for constructing a [`CayenneCatalogProvider`].
 #[derive(Debug, Clone)]
@@ -530,20 +541,39 @@ impl RefreshableCatalogProvider for CayenneCatalogProvider {
 
         let mut new_schemas: HashMap<String, Arc<dyn SchemaProvider>> = HashMap::new();
         for (ns, full_names) in &grouped {
+            let existing_cayenne_schema = existing_schemas
+                .get(ns)
+                .and_then(|schema| schema.downcast_ref::<CayenneSchemaProvider>());
+            // A table this catalog already loaded keeps its provider (see
+            // `refresh_from`), so it is not opened, and its files are not
+            // checked, again: only tables new to the catalog are loaded.
+            let prefix = format!("{ns}/");
+            let to_load: Vec<String> = full_names
+                .iter()
+                .filter(|full_name| {
+                    existing_cayenne_schema.is_none_or(|schema| {
+                        !schema.table_exist(full_name.strip_prefix(&prefix).unwrap_or(full_name))
+                    })
+                })
+                .cloned()
+                .collect();
             let refreshed_schema = CayenneSchemaProvider::try_new(
                 Arc::clone(&self.catalog),
                 ns,
-                full_names,
+                &to_load,
                 Arc::clone(&self.runtime_env),
                 self.table_selector.clone(),
             )
             .await?;
 
             if let Some(existing_schema) = existing_schemas.get(ns)
-                && let Some(existing_cayenne_schema) =
-                    existing_schema.downcast_ref::<CayenneSchemaProvider>()
+                && let Some(existing_cayenne_schema) = existing_cayenne_schema
             {
-                existing_cayenne_schema.refresh_from(&refreshed_schema);
+                let listed: std::collections::HashSet<&str> = full_names
+                    .iter()
+                    .map(|full_name| full_name.strip_prefix(&prefix).unwrap_or(full_name))
+                    .collect();
+                existing_cayenne_schema.refresh_from(&refreshed_schema, &listed);
                 new_schemas.insert(ns.clone(), Arc::clone(existing_schema));
             } else {
                 new_schemas.insert(ns.clone(), Arc::new(refreshed_schema));
@@ -685,10 +715,17 @@ impl CayenneSchemaProvider {
         *self.tables.write() = tables;
     }
 
-    fn refresh_from(&self, source: &Self) {
+    /// Take the tables `source` loaded, keeping each table this schema already
+    /// holds that the catalog still lists (`listed`, short names).
+    fn refresh_from(&self, source: &Self, listed: &std::collections::HashSet<&str>) {
         let existing_tables = self.tables_snapshot();
         let refreshed_tables = source.tables_snapshot();
-        let mut merged_tables = HashMap::with_capacity(refreshed_tables.len());
+        let mut merged_tables = HashMap::with_capacity(listed.len());
+        for (table_name, existing_provider) in &existing_tables {
+            if listed.contains(table_name.as_str()) {
+                merged_tables.insert(table_name.clone(), Arc::clone(existing_provider));
+            }
+        }
 
         for (table_name, refreshed_provider) in refreshed_tables {
             let provider_to_use = if let Some(existing_provider) = existing_tables.get(&table_name)
@@ -755,19 +792,36 @@ impl CayenneSchemaProvider {
                     &metadata.vortex_config,
                 );
 
+                let state = (
+                    metadata.table_id.clone(),
+                    metadata.current_snapshot_id.clone(),
+                );
+                if DAMAGED_CATALOG_TABLES.lock().contains(&state) {
+                    tracing::debug!(
+                        "Cayenne catalog table '{table_name}' is not loaded: its data files were found damaged"
+                    );
+                    return Ok(None);
+                }
                 // `open` does not go through `create_table`, so the table's stored
                 // data files are checked here, as a dataset's are when it opens:
                 // a file that is missing, resized, or whose bytes no longer match
                 // the digest recorded for it is not served as rows.
                 let opened = match builder.open(table_name).await {
-                    Ok(provider) => catalog
-                        .verify_existing_stored_data_files(
+                    Ok(provider) => match catalog
+                        .verify_catalog_table_data_files(
                             table_name,
                             metadata.vortex_config.verifies_data_file_digests(),
                         )
                         .await
-                        .map(|()| provider)
-                        .map_err(crate::provider::Error::from),
+                    {
+                        Ok(()) => Ok(provider),
+                        Err(error) => {
+                            if matches!(error, CatalogError::CatalogTableDataFilesDamaged { .. }) {
+                                DAMAGED_CATALOG_TABLES.lock().insert(state);
+                            }
+                            Err(crate::provider::Error::from(error))
+                        }
+                    },
                     Err(e) => Err(e),
                 };
                 match opened {

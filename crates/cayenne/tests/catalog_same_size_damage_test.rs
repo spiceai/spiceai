@@ -130,17 +130,11 @@ async fn a_catalog_table_with_a_same_size_damaged_data_file_is_not_loaded() -> T
         .get_table("public/orders")
         .await?;
     // The post-write maintenance records the files in the manifest.
-    let mut files = Vec::new();
-    for _ in 0..200 {
-        files = provider
-            .metadata_catalog()
-            .get_snapshot_files(&metadata.table_id, &metadata.current_snapshot_id)
-            .await?;
-        if !files.is_empty() {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
+    table.flush_pending_maintenance().await?;
+    let files = provider
+        .metadata_catalog()
+        .get_snapshot_files(&metadata.table_id, &metadata.current_snapshot_id)
+        .await?;
     assert!(!files.is_empty(), "the insert records its data files");
     assert!(
         files.iter().all(|file| file.digest.is_some()),
