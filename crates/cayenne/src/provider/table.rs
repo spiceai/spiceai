@@ -62092,7 +62092,7 @@ mod tests {
             "premise: the linked file's bytes are no longer the ones recorded"
         );
         provider
-            .upsert_snapshot_manifest_from_files(
+            .upsert_snapshot_manifest_from_listing(
                 &new_snapshot,
                 ManifestSequenceTag::Uniform {
                     min: sequence,
