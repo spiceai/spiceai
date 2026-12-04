@@ -438,8 +438,10 @@ impl FullTextSearchFieldIndex {
             return Ok(Vec::new());
         }
 
+        // One hit past `limit` shows whether documents tie at the cutoff.
+        let probe = top_docs_limit(limit.saturating_add(1), searcher.num_docs());
         let hits = searcher
-            .search(&q, &TopDocs::with_limit(limit).order_by_score())
+            .search(&q, &TopDocs::with_limit(probe).order_by_score())
             .context(TextSearchSnafu)?;
 
         // `TopDocs` breaks score ties by `DocAddress`, which differs between index builds of the

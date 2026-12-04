@@ -170,12 +170,18 @@ fn primary_key_of(
 /// only among scores from that one pass.
 const CUTOFF_SCORE_MARGIN: f32 = 1e-5;
 
+fn cutoff_margin(cutoff: Score) -> Score {
+    (cutoff.abs() * CUTOFF_SCORE_MARGIN).max(f32::MIN_POSITIVE)
+}
+
 /// Order `hits` by score descending, then primary key ascending, and keep the first `limit`.
 ///
-/// `hits` is the `TopDocs` result for `query` with this `limit`. When it holds `limit` hits,
-/// documents tied with the last one may have been cut by `DocAddress`, so every document scoring
-/// at or just under the last score is collected again and the cutoff is re-drawn by primary key.
-/// Primary keys are read from the stored document only for hits that tie on score.
+/// `hits` is the `TopDocs` result for `query` with `limit + 1` hits. When the extra hit scores
+/// (within [`CUTOFF_SCORE_MARGIN`]) as high as hit `limit`, documents tied at the cutoff may
+/// have been cut by `DocAddress`, so every document scoring at or just under the cutoff is
+/// collected again and the cutoff is re-drawn by primary key. Otherwise the `limit` best
+/// documents are unambiguous and no second pass runs. Primary keys are read from the stored
+/// document only for hits that tie on score.
 pub(crate) fn rank_hits(
     searcher: &Searcher,
     query: &dyn Query,
@@ -183,17 +189,16 @@ pub(crate) fn rank_hits(
     hits: Vec<(Score, DocAddress)>,
     limit: usize,
 ) -> tantivy::Result<Vec<(Score, DocAddress)>> {
-    let mut hits = match hits.last() {
-        Some(&(cutoff, _)) if hits.len() >= limit => {
-            let margin = (cutoff.abs() * CUTOFF_SCORE_MARGIN).max(f32::MIN_POSITIVE);
-            searcher.search(
-                query,
-                &ScoreAtLeast {
-                    min_score: cutoff - margin,
-                },
-            )?
+    let tie_at_cutoff = match (limit.checked_sub(1).and_then(|i| hits.get(i)), hits.get(limit)) {
+        (Some(&(cutoff, _)), Some(&(next, _))) => {
+            let margin = cutoff_margin(cutoff);
+            (next >= cutoff - margin).then_some(cutoff - margin)
         }
-        _ => hits,
+        _ => None,
+    };
+    let mut hits = match tie_at_cutoff {
+        Some(min_score) => searcher.search(query, &ScoreAtLeast { min_score })?,
+        None => hits,
     };
 
     hits.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
