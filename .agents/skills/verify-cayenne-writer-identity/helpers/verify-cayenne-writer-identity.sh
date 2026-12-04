@@ -627,7 +627,17 @@ elif ids == "distinct":
         reasons.append(f"writer refresh count {writer_refresh} < 1")
     if dups_with_line != 0:
         reasons.append(f"distinct ids must not log duplicate-identity a={a_dup} b={b_dup}")
+    # A stable writer needs a lease to be stable: no sample is a missing
+    # observation, not a pass.
+    if not leases:
+        infra.append(f"no dataset lease samples were collected from the {backend} backend")
+    elif len(gens) != 1:
+        reasons.append(f"generation not stable: {sorted(gens)}")
 result = "error" if infra else ("pass" if not reasons else "fail")
+# What trunk's bug looks like: both processes act as the writer, so both
+# refresh, or the lease changes hands (more than one generation or holder
+# process). `--expect fail` accepts only this, not any failed check.
+dual_writer = refreshers == 2 or len(gens) > 1 or len(holders) > 1
 print(f"label={dest.name}")
 print(f"git_head={sha}")
 print(f"binary_version={version}")
@@ -645,6 +655,7 @@ print(f"b_refresh={b_refresh}")
 print(f"dataset_generations={','.join(sorted(gens)) or 'none'}")
 print(f"dataset_holder_processes={len(holders)}")
 print(f"dataset_identities={','.join(sorted(identities)) or 'none'}")
+print(f"dual_writer_signature={'yes' if dual_writer else 'no'}")
 print(f"result={result}")
 if infra:
     print("infrastructure errors:")
@@ -664,6 +675,9 @@ PY
     exit "$EXIT_INFRA"
   fi
   [[ "$got" == "$EXPECT" ]] || die "expected result=${EXPECT}, got result=${got} (${dest}/summary.txt)"
+  if [[ "$EXPECT" == "fail" ]] && ! grep -qx 'dual_writer_signature=yes' "$dest/summary.txt"; then
+    die "result=fail, but not the dual-writer regression: neither both processes refreshing nor more than one writer generation or holder process (${dest}/summary.txt)"
+  fi
 }
 
 cmd_cleanup() {

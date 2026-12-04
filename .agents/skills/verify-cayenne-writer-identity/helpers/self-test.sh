@@ -30,7 +30,7 @@ fake_pair() {
     WORK="$work"
     mkdir -p "$(dirname "$(logfile "$inst")")"
     : > "$(logfile "$inst")"
-    echo "127.0.0.1:1" > "$(httpfile "$inst")"
+    echo "127.0.0.1:$([[ "$inst" == a ]] && echo 1 || echo 2)" > "$(httpfile "$inst")"
   done
 }
 identity_matches() { return 0; }
@@ -44,6 +44,56 @@ for expect in fail pass; do
       --seconds 1 --ids unset --backend file --expect "$expect" ) >/dev/null 2>&1 || rc=$?
   check "missing observations with --expect $expect are an infrastructure error" "$EXIT_INFRA" "$rc"
 done
+
+# A pair whose refresh counts are readable (`$REFRESH_A`, `$REFRESH_B`) and
+# whose state holds the dataset leases given as `generation:process` pairs.
+refresh_count() {
+  case "$1" in
+    *:1) echo "$REFRESH_A" ;;
+    *) echo "$REFRESH_B" ;;
+  esac
+}
+fake_leases() {
+  local work="$1" lease n=0
+  shift
+  for lease in "$@"; do
+    n=$((n + 1))
+    mkdir -p "$work/state/cayenne/datasets/t$n/leases"
+    printf '{"generation":%s,"holder_identity":"h","holder_process":"%s"}\n' \
+      "${lease%%:*}" "${lease##*:}" > "$work/state/cayenne/datasets/t$n/leases/writer.json"
+  done
+}
+poll_rc() {
+  local label="$1" ids="$2" expect="$3" rc=0
+  ( cmd_poll --work "$tmp/$label" --evidence "$tmp/evidence" --label "$label" \
+      --seconds 1 --ids "$ids" --backend file --expect "$expect" ) >/dev/null 2>&1 || rc=$?
+  echo "$rc"
+}
+
+# Distinct ids with sound refresh counts but no dataset lease sample cannot
+# establish a stable writer, so it is an infrastructure error, as for unset ids.
+REFRESH_A=4 REFRESH_B=0
+fake_pair "$tmp/distinct-no-lease"
+check "distinct ids with no lease sample are an infrastructure error" "$EXIT_INFRA" \
+  "$(poll_rc distinct-no-lease distinct pass)"
+fake_pair "$tmp/distinct-one-lease"
+fake_leases "$tmp/distinct-one-lease" 1:p1
+check "distinct ids with a stable writer lease pass" 0 "$(poll_rc distinct-one-lease distinct pass)"
+
+# `--expect fail` is the trunk negative control: it holds only for the
+# dual-writer signature, never for any failed check.
+fake_pair "$tmp/single-writer-fail"
+fake_leases "$tmp/single-writer-fail" 1:p1
+check "--expect fail rejects a single-writer pair that merely lacks the duplicate error" 1 \
+  "$(poll_rc single-writer-fail unset fail)"
+REFRESH_A=4 REFRESH_B=3
+fake_pair "$tmp/dual-writer-fail"
+fake_leases "$tmp/dual-writer-fail" 1:p1
+check "--expect fail accepts both processes refreshing" 0 "$(poll_rc dual-writer-fail unset fail)"
+REFRESH_A=4 REFRESH_B=0
+fake_pair "$tmp/two-generations-fail"
+fake_leases "$tmp/two-generations-fail" 1:p1 2:p2
+check "--expect fail accepts more than one writer generation" 0 "$(poll_rc two-generations-fail unset fail)"
 
 # compare: every file trial passes; the S3 trial's outcome varies.
 resolve_spiced() { echo "$1"; }

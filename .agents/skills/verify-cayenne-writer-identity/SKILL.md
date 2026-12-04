@@ -121,6 +121,10 @@ Expected `--ids distinct`:
 
 Before the fix (`--ids unset` on trunk): both logs repeat the writer line, both refresh, `holder_process` flips, `generation` stays 1, and nothing logs a duplicate identity.
 
+A trial with no dataset lease sample, for either `--ids`, is `result=error` (exit 2), not a pass. `--expect fail` (the trunk negative control) holds only when `summary.txt` records `dual_writer_signature=yes`: both processes refreshing, or more than one writer generation or holder process. A failed check that is not that regression, for example a single writer that lacks the duplicate-identity error, exits 1.
+
+`self-test.sh` runs the judge and `compare` against stubbed instances, with no `spiced`.
+
 Trunk vs branch:
 
 ```bash
