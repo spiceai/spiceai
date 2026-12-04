@@ -112,64 +112,11 @@ pub enum Error {
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
-/// Tokens a model used to rerank, summed over every request one
-/// [`Rerank::rerank`] call made.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct RerankUsage {
-    pub input_tokens: u64,
-    pub output_tokens: u64,
-}
-
-impl RerankUsage {
-    #[must_use]
-    pub fn total_tokens(self) -> u64 {
-        self.input_tokens.saturating_add(self.output_tokens)
-    }
-
-    /// The total of the usages of several model requests. Every request is billed, so a
-    /// request with no reported usage makes the total unknown (`None`), not too low.
-    #[must_use]
-    pub fn sum(usages: impl IntoIterator<Item = Option<Self>>) -> Option<Self> {
-        usages
-            .into_iter()
-            .try_fold(Self::default(), |total, usage| {
-                usage.map(|usage| Self {
-                    input_tokens: total.input_tokens.saturating_add(usage.input_tokens),
-                    output_tokens: total.output_tokens.saturating_add(usage.output_tokens),
-                })
-            })
-    }
-}
-
-/// The result of one [`Rerank::rerank`] call.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct Reranked {
-    /// One score for each document, in the order of the input documents.
-    pub scores: Vec<f32>,
-    /// The tokens the model used. `None` when the reranker does not report tokens,
-    /// for example a local cross-encoder.
-    pub usage: Option<RerankUsage>,
-}
-
-impl Reranked {
-    /// Scores from a reranker that does not report token usage.
-    #[must_use]
-    pub fn unmetered(scores: Vec<f32>) -> Self {
-        Self {
-            scores,
-            usage: None,
-        }
-    }
-}
-
 /// A reranker scores documents against a query. Higher score == more relevant.
 ///
 /// Implementations must return exactly `documents.len()` scores, in the same
-/// order as the input: `rerank(query, &docs).scores[i]` is the score for `docs[i]`.
+/// order as the input: `rerank(query, &docs)[i]` is the score for `docs[i]`.
 /// Any mismatch surfaces as [`Error::MismatchedScoreCount`].
-///
-/// A reranker that wraps another reranker must forward the inner [`Reranked::usage`],
-/// so that the `rerank()` task history records the tokens of the model call.
 ///
 /// Note: `llms::rerank::LlmRerank`, the adapter that drives a chat model as a
 /// reranker, is deliberately lenient with
@@ -178,7 +125,7 @@ impl Reranked {
 /// entries. Native rerankers are expected to score every document.
 #[async_trait]
 pub trait Rerank: Send + Sync + Debug {
-    async fn rerank(&self, query: &str, documents: &[String]) -> Result<Reranked>;
+    async fn rerank(&self, query: &str, documents: &[String]) -> Result<Vec<f32>>;
 
     /// Name of this reranker model (for tracing / error messages).
     fn model_name(&self) -> Option<&str> {
@@ -194,36 +141,5 @@ pub trait Rerank: Send + Sync + Debug {
     async fn health(&self) -> Result<()> {
         let _ = self.rerank("health check", &["ok".to_string()]).await?;
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::RerankUsage;
-
-    const USAGE: RerankUsage = RerankUsage {
-        input_tokens: 10,
-        output_tokens: 2,
-    };
-
-    #[test]
-    fn sum_adds_every_usage() {
-        assert_eq!(
-            RerankUsage::sum([Some(USAGE), Some(USAGE)]),
-            Some(RerankUsage {
-                input_tokens: 20,
-                output_tokens: 4,
-            })
-        );
-    }
-
-    #[test]
-    fn sum_is_unknown_when_a_request_reports_no_usage() {
-        assert_eq!(RerankUsage::sum([Some(USAGE), None]), None);
-    }
-
-    #[test]
-    fn sum_of_no_requests_is_zero() {
-        assert_eq!(RerankUsage::sum([]), Some(RerankUsage::default()));
     }
 }

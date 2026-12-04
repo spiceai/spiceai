@@ -71,7 +71,7 @@ use datafusion_expr::{LogicalPlanBuilder, ScalarFunctionArgs, ScalarUDFImpl};
 use futures::TryStreamExt;
 use llms::chat::Chat;
 use llms::evaluate::{Evaluate, EvaluateModelStore};
-use llms::rerank::{EvaluateRerank, LlmRerank, LlmStrategy, Rerank, Reranked, RerankerModelStore};
+use llms::rerank::{EvaluateRerank, LlmRerank, LlmStrategy, Rerank, RerankerModelStore};
 use model_capabilities::{
     Capability, CapabilityStore, DecisionsBackend, ModelCapabilities, Refusal, require,
 };
@@ -1284,19 +1284,14 @@ impl ExecutionPlan for RerankExec {
                 non_null = non_null_docs.len(),
                 "RerankExec: calling reranker"
             );
-            let rerank_output = if non_null_docs.is_empty() {
-                Reranked::default()
+            let non_null_scores = if non_null_docs.is_empty() {
+                Vec::new()
             } else {
                 reranker
                     .rerank(&query, &non_null_docs)
                     .await
                     .map_err(|e| DataFusionError::External(Box::new(e)))?
             };
-            // Same label names as the `ai_completion` task history of a chat request.
-            if let Some(usage) = rerank_output.usage {
-                tracing::info!(target: "task_history", prompt_tokens = %usage.input_tokens, completion_tokens = %usage.output_tokens, total_tokens = %usage.total_tokens(), "labels");
-            }
-            let non_null_scores = rerank_output.scores;
 
             tracing::debug!(
                 scores = non_null_scores.len(),
@@ -1999,8 +1994,8 @@ mod tests {
             &self,
             _query: &str,
             documents: &[String],
-        ) -> llms::rerank::Result<Reranked> {
-            Ok(Reranked::unmetered(self.scores[..documents.len()].to_vec()))
+        ) -> llms::rerank::Result<Vec<f32>> {
+            Ok(self.scores[..documents.len()].to_vec())
         }
 
         fn model_name(&self) -> Option<&str> {

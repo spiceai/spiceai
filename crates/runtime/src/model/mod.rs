@@ -55,9 +55,6 @@ pub use tool_use_responses::ToolUsingResponses;
 #[derive(Clone)]
 pub struct LlmRuntimeStores {
     completion_llms: Arc<RwLock<LLMChatCompletionsModelStore>>,
-    /// The same chat models with no runtime tools, for callers that send untrusted
-    /// text to the model.
-    completion_llms_without_tools: Arc<RwLock<LLMChatCompletionsModelStore>>,
     responses_llms: Arc<RwLock<LLMResponsesModelStore>>,
     messages_llms: Arc<RwLock<LLMMessagesModelStore>>,
     evaluate_models: Arc<RwLock<EvaluateModelStore>>,
@@ -70,7 +67,6 @@ impl Default for LlmRuntimeStores {
     fn default() -> Self {
         Self {
             completion_llms: Arc::new(RwLock::new(HashMap::new())),
-            completion_llms_without_tools: Arc::new(RwLock::new(HashMap::new())),
             responses_llms: Arc::new(RwLock::new(HashMap::new())),
             messages_llms: Arc::new(RwLock::new(HashMap::new())),
             evaluate_models: Arc::new(RwLock::new(HashMap::new())),
@@ -85,12 +81,6 @@ impl LlmRuntimeStores {
     #[must_use]
     pub fn completion_llms(&self) -> Arc<RwLock<LLMChatCompletionsModelStore>> {
         Arc::clone(&self.completion_llms)
-    }
-
-    /// The chat models of [`Self::completion_llms`], each with no runtime tools.
-    #[must_use]
-    pub fn completion_llms_without_tools(&self) -> Arc<RwLock<LLMChatCompletionsModelStore>> {
-        Arc::clone(&self.completion_llms_without_tools)
     }
 
     #[must_use]

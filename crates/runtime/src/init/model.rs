@@ -320,10 +320,6 @@ impl Runtime {
             // ready reports its limits too. A hosted model's come from its provider's model
             // API, read once per endpoint and kept, so `/v1/models` reads the kept copy.
             let _ = chat.chat.token_limits().await;
-            self.completion_llms_without_tools()
-                .write()
-                .await
-                .insert(m.name.clone(), chat.without_tools());
             let completion_llms = self.completion_llms();
             completion_llms
                 .write()
@@ -378,10 +374,6 @@ impl Runtime {
         let mut llm_map = completion_llms.write().await;
         llm_map.remove(&m.name);
         drop(llm_map);
-        self.completion_llms_without_tools()
-            .write()
-            .await
-            .remove(&m.name);
 
         let responses_llms = self.responses_llms();
         let mut responses_map = responses_llms.write().await;

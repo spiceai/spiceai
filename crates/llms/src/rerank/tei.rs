@@ -38,7 +38,7 @@ use crate::embeddings::candle::util::{
     download_hf_artifacts, link_files_into_tmp_dir, load_tokenization,
 };
 use crate::hf::HubParams;
-use crate::rerank::{Error, LocalModelLoadFailedSnafu, Rerank, Reranked, Result};
+use crate::rerank::{Error, LocalModelLoadFailedSnafu, Rerank, Result};
 
 const DOCS_URL: &str = "https://spiceai.org/docs/features/search/rerank";
 
@@ -196,9 +196,9 @@ impl TeiRerank {
 
 #[async_trait]
 impl Rerank for TeiRerank {
-    async fn rerank(&self, query: &str, documents: &[String]) -> Result<Reranked> {
+    async fn rerank(&self, query: &str, documents: &[String]) -> Result<Vec<f32>> {
         if documents.is_empty() {
-            return Ok(Reranked::default());
+            return Ok(Vec::new());
         }
 
         let truncate = self.truncation.is_some();
@@ -253,7 +253,7 @@ impl Rerank for TeiRerank {
             });
         }
 
-        Ok(Reranked::unmetered(scores))
+        Ok(scores)
     }
 
     fn model_name(&self) -> Option<&str> {

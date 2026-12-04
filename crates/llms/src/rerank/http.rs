@@ -43,7 +43,7 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::fmt::Debug;
 
-use super::{Error, ModelCallFailedSnafu, Rerank, Reranked, Result};
+use super::{Error, ModelCallFailedSnafu, Rerank, Result};
 use crate::provider::create_http_client;
 use snafu::ResultExt;
 
@@ -186,9 +186,9 @@ impl HttpReranker {
 
 #[async_trait]
 impl Rerank for HttpReranker {
-    async fn rerank(&self, query: &str, documents: &[String]) -> Result<Reranked> {
+    async fn rerank(&self, query: &str, documents: &[String]) -> Result<Vec<f32>> {
         if documents.is_empty() {
-            return Ok(Reranked::default());
+            return Ok(Vec::new());
         }
 
         let body = GenericRerankRequest {
@@ -217,10 +217,7 @@ impl Rerank for HttpReranker {
                 response: format!("failed to decode response as Cohere-compatible JSON: {e}"),
             })?;
 
-        Ok(Reranked::unmetered(scores_from_results(
-            &resp.results,
-            documents.len(),
-        )))
+        Ok(scores_from_results(&resp.results, documents.len()))
     }
 
     fn model_name(&self) -> Option<&str> {
