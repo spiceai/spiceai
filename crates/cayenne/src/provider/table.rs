@@ -3357,6 +3357,10 @@ pub struct CayenneTableProvider {
     /// Test-only hook after the first carry, before writers are held off.
     #[cfg(test)]
     pub(crate) test_cold_promotion_post_carry_hook: Arc<ParkingMutex<Option<TestPostCaptureHook>>>,
+    /// Test-only: fail the next read-back of the snapshot pointer after an off-lock
+    /// cold promotion's commit reported an error, so its outcome stays unknown.
+    #[cfg(test)]
+    pub(crate) test_fail_cold_promotion_readback: Arc<AtomicBool>,
     /// Protected snapshot IDs that should skip deletion filtering.
     ///
     /// When data is inserted while pending deletions exist, the new data is written
@@ -3918,6 +3922,12 @@ pub struct CayenneTableProvider {
     /// committed. Its files are kept, and every later write fails until the
     /// table is reopened from the catalog.
     publication_outcome_unknown: Arc<AtomicBool>,
+    /// Set with [`Self::publication_outcome_unknown`] when an off-lock datalake
+    /// promotion could not learn whether its commit landed: the catalog may then
+    /// hold the promoted rows in its cold manifest while this provider still
+    /// serves them from its warm snapshot, so its queries are refused too, on
+    /// every location, until the table is reopened from the catalog.
+    cold_promotion_outcome_unknown: Arc<AtomicBool>,
     /// For a table in the object-native location: the files its writers have put
     /// in snapshot directories and no commit names yet (see
     /// [`super::uncommitted_files`]). Shared by every clone.
@@ -4287,8 +4297,6 @@ struct ColdPromotionCapture {
 /// warm snapshot.
 struct CarriedWarmFile {
     name: String,
-    /// Its footer row count, `None` when the footer does not give an exact one.
-    rows: Option<i64>,
 }
 
 /// The outcome of [`CayenneTableProvider::reconcile_cold_promotion`].
@@ -8032,8 +8040,17 @@ impl CayenneTableProvider {
         ensure_outcome_known(
             &self.publication_outcome_unknown,
             self.table_name(),
-            self.data_in_object_native_location(),
+            self.refuses_queries_until_reload(),
         )
+    }
+
+    /// Whether an unknown publication outcome refuses this table's queries as
+    /// well as its writes: always in the object-native location, and on every
+    /// location after an off-lock datalake promotion whose commit outcome is
+    /// unknown (see [`Self::cold_promotion_outcome_unknown`]).
+    fn refuses_queries_until_reload(&self) -> bool {
+        self.data_in_object_native_location()
+            || self.cold_promotion_outcome_unknown.load(Ordering::Acquire)
     }
 
     #[must_use]
@@ -13133,6 +13150,8 @@ impl CayenneTableProvider {
             test_cold_promotion_post_capture_hook: Arc::new(ParkingMutex::new(None)),
             #[cfg(test)]
             test_cold_promotion_post_carry_hook: Arc::new(ParkingMutex::new(None)),
+            #[cfg(test)]
+            test_fail_cold_promotion_readback: Arc::new(AtomicBool::new(false)),
             table_schema: Arc::new(ArcSwap::from_pointee(LiveSchema::new(Arc::clone(
                 &table_metadata.schema,
             )))),
@@ -13284,6 +13303,7 @@ impl CayenneTableProvider {
             staging_wal_present: Arc::new(AtomicBool::new(force_staging_probe_on_startup)),
             staging_may_have_files: Arc::new(AtomicBool::new(force_staging_probe_on_startup)),
             publication_outcome_unknown: Arc::new(AtomicBool::new(false)),
+            cold_promotion_outcome_unknown: Arc::new(AtomicBool::new(false)),
             uncommitted_files,
             orphan_age_floor_ms: Arc::new(AtomicU64::new(
                 u64::try_from(super::orphan_sweep::ORPHAN_AGE_FLOOR.as_millis())
@@ -15801,6 +15821,8 @@ impl CayenneTableProvider {
             test_cold_promotion_post_carry_hook: Arc::clone(
                 &self.test_cold_promotion_post_carry_hook,
             ),
+            #[cfg(test)]
+            test_fail_cold_promotion_readback: Arc::clone(&self.test_fail_cold_promotion_readback),
             protected_snapshots: Arc::clone(&self.protected_snapshots),
             pruned_delete_sequence: Arc::clone(&self.pruned_delete_sequence),
             reclaim_yield_inputs: Arc::clone(&self.reclaim_yield_inputs),
@@ -15871,6 +15893,7 @@ impl CayenneTableProvider {
             staging_wal_present: Arc::clone(&self.staging_wal_present),
             staging_may_have_files: Arc::clone(&self.staging_may_have_files),
             publication_outcome_unknown: Arc::clone(&self.publication_outcome_unknown),
+            cold_promotion_outcome_unknown: Arc::clone(&self.cold_promotion_outcome_unknown),
             uncommitted_files: Arc::clone(&self.uncommitted_files),
             orphan_age_floor_ms: Arc::clone(&self.orphan_age_floor_ms),
             last_orphan_sweep: Arc::clone(&self.last_orphan_sweep),
@@ -31679,7 +31702,6 @@ impl CayenneTableProvider {
         &self,
         capture: &ColdPromotionCapture,
         new_snapshot_id: &str,
-        state: &dyn Session,
         carried: &mut Vec<CarriedWarmFile>,
     ) -> Result<bool> {
         let listed = self
@@ -31719,47 +31741,10 @@ impl CayenneTableProvider {
                 .await
                 .map_err(|source| Error::Catalog { source })?;
         }
-        let mut linked = Vec::with_capacity(fresh.len());
-        for name in fresh {
-            let rows = self.warm_file_row_count(state, new_snapshot_id, name).await;
-            linked.push(CarriedWarmFile {
-                name: name.to_string(),
-                rows,
-            });
-        }
-        carried.extend(linked);
+        carried.extend(fresh.into_iter().map(|name| CarriedWarmFile {
+            name: name.to_string(),
+        }));
         Ok(true)
-    }
-
-    /// The exact row count of `file_name` in the warm snapshot `snapshot_id`, from its
-    /// footer. `None` when it cannot be read or the footer holds no exact count.
-    async fn warm_file_row_count(
-        &self,
-        state: &dyn Session,
-        snapshot_id: &str,
-        file_name: &str,
-    ) -> Option<i64> {
-        let url = ListingTableUrl::parse(Self::snapshot_dir_url(
-            self.data_root(),
-            &self.table_metadata.table_id,
-            snapshot_id,
-        ))
-        .ok()?;
-        let store = state.runtime_env().object_store(&url).ok()?;
-        let meta = store
-            .head(&url.prefix().clone().join(file_name))
-            .await
-            .ok()?;
-        let file_stats = self
-            .context
-            .file_format()
-            .infer_stats(state, &store, self.table_schema(), &meta)
-            .await
-            .ok()?;
-        file_stats
-            .num_rows
-            .get_value()
-            .and_then(|rows| i64::try_from(*rows).ok())
     }
 
     /// Hold writers off and bring the captured promotion up to date with the table:
@@ -31776,7 +31761,6 @@ impl CayenneTableProvider {
         &self,
         capture: &ColdPromotionCapture,
         new_snapshot_id: &str,
-        state: &dyn Session,
         carried: &mut Vec<CarriedWarmFile>,
     ) -> Result<ColdPromotionReconcile> {
         let deadline = Instant::now() + STAGED_WRITE_DRAIN_TIMEOUT;
@@ -31833,7 +31817,7 @@ impl CayenneTableProvider {
             ));
         }
         if !self
-            .carry_appended_warm_files(capture, new_snapshot_id, state, carried)
+            .carry_appended_warm_files(capture, new_snapshot_id, carried)
             .await?
         {
             return Ok(ColdPromotionReconcile::Changed(
@@ -32172,17 +32156,11 @@ impl CayenneTableProvider {
         // pass links what has landed so far without holding writers off, so the held
         // pass below carries only what lands after it.
         let mut carried_warm_files: Vec<CarriedWarmFile> = Vec::new();
-        let state = ctx.state();
         let _held_guards = if let Some(capture) = capture.as_ref() {
             #[cfg(test)]
             self.run_test_pre_rewrite_commit_hook().await;
             match self
-                .carry_appended_warm_files(
-                    capture,
-                    &new_snapshot_id,
-                    &state,
-                    &mut carried_warm_files,
-                )
+                .carry_appended_warm_files(capture, &new_snapshot_id, &mut carried_warm_files)
                 .await
             {
                 Ok(true) => {}
@@ -32208,12 +32186,7 @@ impl CayenneTableProvider {
                 }
             }
             match self
-                .reconcile_cold_promotion(
-                    capture,
-                    &new_snapshot_id,
-                    &state,
-                    &mut carried_warm_files,
-                )
+                .reconcile_cold_promotion(capture, &new_snapshot_id, &mut carried_warm_files)
                 .await
             {
                 Ok(ColdPromotionReconcile::Ready(guards)) => Some(guards),
@@ -32371,11 +32344,22 @@ impl CayenneTableProvider {
                     // A failed COMMIT response is not evidence of a rollback.
                     // Read the authoritative snapshot pointer before deleting
                     // files that may already be serving as the new warm tier.
-                    match self
+                    let readback = self
                         .catalog
                         .get_table(&self.table_metadata.table_name)
-                        .await
+                        .await;
+                    #[cfg(test)]
+                    let readback = if self
+                        .test_fail_cold_promotion_readback
+                        .swap(false, Ordering::AcqRel)
                     {
+                        Err(CatalogError::InvalidOperationNoSource {
+                            message: "injected cold-promotion read-back failure".to_string(),
+                        })
+                    } else {
+                        readback
+                    };
+                    match readback {
                         Ok(table)
                             if table.table_id == self.table_metadata.table_id
                                 && table.current_snapshot_id == new_snapshot_id => {}
@@ -32389,7 +32373,11 @@ impl CayenneTableProvider {
                             return Err(Error::Catalog { source: error });
                         }
                         _ => {
+                            // The shared flag first: a scan that sees the cold one
+                            // then also sees it, and refuses.
                             self.publication_outcome_unknown
+                                .store(true, Ordering::Release);
+                            self.cold_promotion_outcome_unknown
                                 .store(true, Ordering::Release);
                             drop(fence);
                             return Err(Error::IncompleteWrite {
@@ -32487,51 +32475,54 @@ impl CayenneTableProvider {
         // undercount as exact. An overflowing total reads as unknown like any other
         // unreadable count. (Unreachable for a real table — it needs more live rows
         // than `i64::MAX` — but the exactness claim should not rest on that.)
-        //
-        // A promotion that left appended files in the warm tier counts them too: their
-        // footers were read as they were carried. A protected snapshot the scan did not
-        // read is left uncounted, so it reads as an unknown count.
-        let mut live_rows: Option<i64> = Some(0);
-        let mut counts_known = !kept_unread_protected;
-        for file in cold_files.iter() {
-            live_rows = live_rows.and_then(|sum| sum.checked_add(file.row_count.max(0)));
-            counts_known &= file.row_count > 0;
-        }
-        for file in &carried_warm_files {
-            let rows = file.rows.unwrap_or(0);
-            live_rows = live_rows.and_then(|sum| sum.checked_add(rows.max(0)));
-            counts_known &= rows > 0;
-        }
-        let counts_known = counts_known && live_rows.is_some();
-        let live_rows = live_rows.unwrap_or(0);
-        if !counts_known {
-            tracing::debug!(
-                target: "cayenne::compaction",
-                table = self.table_metadata.table_name.as_str(),
-                manifest_files = cold_files.len(),
-                "Datalake manifest carries an unknown row count; leaving the maintained count inexact"
-            );
-        }
-        if retention.retain_above.is_some() {
-            // Kept tombstones still hide rows the manifest counts, so its sum
-            // over-counts and nothing here knows by how much. The promotion moved
-            // rows without changing which are live, so the record captured before
-            // the commit (which deleted it) still describes the live count; it is
-            // written back held inexact, as `has_pending_deletions()` also holds
-            // the served count while those tombstones remain.
-            self.write_rebaselined_row_count(
-                stats_baseline,
-                RowCountUpdate::Delta {
-                    delta: 0,
-                    exact: false,
-                },
-            )
-            .await;
-        } else if counts_known {
-            self.set_persisted_row_count(stats_baseline, live_rows)
+        if capture.is_some() {
+            // An off-lock promotion moved rows and changed none's liveness: no
+            // tombstone existed to clear, and nothing but appends landed. The record
+            // captured before the commit (which deleted it) still counts every write
+            // whose delta maintenance applied, and the deltas still queued add the
+            // rest, with their column statistics, so it is written back unchanged.
+            // Setting the count to the rows this promotion moved and carried would
+            // count a still-queued delta's rows twice.
+            self.write_rebaselined_row_count(stats_baseline, RowCountUpdate::Unchanged)
                 .await;
         } else {
-            self.taint_persisted_row_count_exactness().await;
+            let mut live_rows: Option<i64> = Some(0);
+            let mut counts_known = true;
+            for file in cold_files.iter() {
+                live_rows = live_rows.and_then(|sum| sum.checked_add(file.row_count.max(0)));
+                counts_known &= file.row_count > 0;
+            }
+            let counts_known = counts_known && live_rows.is_some();
+            let live_rows = live_rows.unwrap_or(0);
+            if !counts_known {
+                tracing::debug!(
+                    target: "cayenne::compaction",
+                    table = self.table_metadata.table_name.as_str(),
+                    manifest_files = cold_files.len(),
+                    "Datalake manifest carries an unknown row count; leaving the maintained count inexact"
+                );
+            }
+            if retention.retain_above.is_some() {
+                // Kept tombstones still hide rows the manifest counts, so its sum
+                // over-counts and nothing here knows by how much. The promotion moved
+                // rows without changing which are live, so the record captured before
+                // the commit (which deleted it) still describes the live count; it is
+                // written back held inexact, as `has_pending_deletions()` also holds
+                // the served count while those tombstones remain.
+                self.write_rebaselined_row_count(
+                    stats_baseline,
+                    RowCountUpdate::Delta {
+                        delta: 0,
+                        exact: false,
+                    },
+                )
+                .await;
+            } else if counts_known {
+                self.set_persisted_row_count(stats_baseline, live_rows)
+                    .await;
+            } else {
+                self.taint_persisted_row_count_exactness().await;
+            }
         }
 
         // The prune drops every other snapshot's manifest rows, which would include
@@ -32674,6 +32665,11 @@ impl CayenneTableProvider {
         let _cold_merge_guard = self.cold_merge_lock.lock().await;
         let _compaction_guard = self.compaction_lock.read().await;
         if !self.maintenance_still_admitted() {
+            return Ok(false);
+        }
+        // It publishes the catalog's manifest as the cold half of this provider's
+        // snapshot, which an unknown earlier outcome may no longer match.
+        if self.ensure_publication_outcome_known().is_err() {
             return Ok(false);
         }
 
@@ -50763,8 +50759,9 @@ impl TableProvider for CayenneTableProvider {
         // A table in the object-native location whose write could not learn
         // whether it committed may hold in memory a view its state no longer
         // has, so it answers no query until it is reloaded rather than return
-        // rows that may be wrong.
-        if self.data_in_object_native_location() {
+        // rows that may be wrong; so does any table after an off-lock datalake
+        // promotion whose outcome is unknown.
+        if self.refuses_queries_until_reload() {
             self.ensure_publication_outcome_known()
                 .map_err(|error| DataFusionError::External(Box::new(error)))?;
         }
@@ -50790,6 +50787,12 @@ impl TableProvider for CayenneTableProvider {
                 .store(scan_view_instant_as_ns(Instant::now()), Ordering::Relaxed);
         }
         let scan_view = self.scan_view_confirming_head(reuse, confirm_head).await?;
+        // A datalake promotion's commit may have become unknown while this capture
+        // waited for the listing fence; the view it captured is not served then.
+        if self.refuses_queries_until_reload() {
+            self.ensure_publication_outcome_known()
+                .map_err(|error| DataFusionError::External(Box::new(error)))?;
+        }
         // A table that serves another instance's writes reads files that
         // instance reclaims on its own schedule, so its scans stop at the
         // retention counted from the latest head read that found the view's

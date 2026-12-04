@@ -514,6 +514,130 @@ async fn committed_cold_promotion_with_failed_response_keeps_its_files() {
     assert_eq!(reopened_rows(&provider, NAME).await, model.rows());
 }
 
+/// A commit whose response failed and whose outcome a read-back could not settle
+/// may have made the catalog point at the new warm snapshot and its cold files,
+/// which hold the rows this provider still serves from its old warm snapshot. Any
+/// cold manifest read from the catalog then pairs with those warm files and returns
+/// the promoted rows twice, so the provider refuses queries, writes and datalake
+/// merges until it is reloaded, and the reloaded table holds every row once.
+#[tokio::test]
+async fn an_unknown_cold_promotion_outcome_refuses_queries_until_reload() {
+    const NAME: &str = "off_lock_outcome_unknown";
+    let ctx = SessionContext::new();
+    let (provider, _temp_dir, catalog) = cold_table(NAME, false, true, &ctx).await;
+    let mut model = Model::default();
+    // Three committed promotions, so the one below adds the fourth datalake
+    // generation and a merge becomes eligible.
+    for generation in 0..3 {
+        load(&provider, &mut model, generation * 50, 50).await;
+        flush(&provider).await;
+        assert!(
+            provider
+                .promote_warm_to_cold()
+                .await
+                .expect("an earlier promotion"),
+            "fixture: promotion {generation} commits"
+        );
+    }
+    load(&provider, &mut model, 150, 50).await;
+
+    catalog.report_next_cold_promotion_commit_as_failed();
+    provider
+        .test_fail_cold_promotion_readback
+        .store(true, Ordering::Release);
+    let error = provider
+        .promote_warm_to_cold()
+        .await
+        .expect_err("an outcome the read-back cannot settle fails the promotion");
+    assert!(
+        matches!(error, Error::IncompleteWrite { .. }),
+        "the promotion reports an incomplete write: {error}"
+    );
+    assert!(
+        !catalog.cold_promotion_commit_failure_pending()
+            && !provider
+                .test_fail_cold_promotion_readback
+                .load(Ordering::Acquire),
+        "fixture: the commit and its read-back both consumed their injected failures"
+    );
+    assert_eq!(
+        cold_manifest_rows(&provider).await,
+        200,
+        "fixture: the catalog committed the promotion's cold files"
+    );
+
+    // A scan whose cached cold manifest is gone reads the catalog's.
+    provider.test_clear_cold_manifest_cache();
+    let refused = provider
+        .scan(&ctx.state(), Some(&vec![0, 1]), &[], None)
+        .await
+        .err()
+        .map(|error| error.to_string());
+    assert!(
+        refused
+            .as_deref()
+            .is_some_and(|message| message.contains("reloaded from its catalog")),
+        "a query is refused until the table is reloaded, got {refused:?}"
+    );
+    assert!(
+        !provider
+            .compact_cold_tier()
+            .await
+            .expect("a refused datalake merge is not an error"),
+        "no datalake merge runs until the table is reloaded"
+    );
+    assert_eq!(
+        reopened_rows(&provider, NAME).await,
+        model.rows(),
+        "the reloaded table holds every row once"
+    );
+}
+
+/// An append that lands while an off-lock promotion encodes queues a live-row delta
+/// for its rows, and the promotion carries those rows and counts them in the exact
+/// count it writes. The queued delta must not add them again once maintenance runs:
+/// the maintained count stays the live count, exact.
+#[tokio::test]
+async fn an_append_carried_by_an_off_lock_promotion_is_counted_once() {
+    const NAME: &str = "off_lock_append_counted_once";
+    let ctx = SessionContext::new();
+    let (provider, _temp_dir, catalog) = cold_table(NAME, false, true, &ctx).await;
+    let mut model = Model::default();
+    load(&provider, &mut model, 0, 100).await;
+    flush(&provider).await;
+    provider
+        .drain_in_flight_maintenance()
+        .await
+        .expect("maintenance drained");
+
+    let parked = park_promotion(&provider).await;
+    let held = provider
+        .hold_post_write_maintenance()
+        .expect("no maintenance pass is scheduled");
+    load(&provider, &mut model, 100, 50).await;
+    assert!(
+        parked.resume().await,
+        "a promotion that met only appends commits"
+    );
+    drop(held);
+    provider
+        .drain_in_flight_maintenance()
+        .await
+        .expect("maintenance drained");
+
+    let stats = catalog
+        .get_table_statistics(provider.table_id())
+        .await
+        .expect("statistics read")
+        .expect("statistics recorded");
+    assert_eq!(
+        (stats.num_rows, stats.num_rows_exact),
+        (i64::try_from(model.0.len()).expect("fits"), true),
+        "the maintained count counts the carried append once, exactly"
+    );
+    assert_eq!(scan_rows(&provider).await, model.rows());
+}
+
 /// Appends that land while a promotion encodes finish while it is paused, and stay in
 /// the warm tier when it commits: the cold files hold exactly the rows it read, every
 /// row stays visible exactly once, a scan planned before the commit still reads the
@@ -596,6 +720,11 @@ async fn appends_during_an_off_lock_promotion_stay_warm(#[case] name: &str, #[ca
         model.rows(),
         "after a reopen the table holds the same rows"
     );
+    // The appends' live-row deltas reach the record when maintenance applies them.
+    provider
+        .drain_in_flight_maintenance()
+        .await
+        .expect("maintenance drained");
     let stats = provider
         .catalog()
         .get_table_statistics(provider.table_id())
