@@ -102,9 +102,9 @@ steps:
       ORDER BY network, isp LIMIT 10
     contains: ['VirtualExecutionPlan name=SparkConnect']
     omits: [SortExec, GlobalLimitExec]
-  # The table's first rows by network. TODO(before merge): no independent copy of this
-  # table was at hand; these rows are the deleted Rust test's snapshot. Check them
-  # against the workspace (a Databricks SQL query) before relying on them.
+  # The table's first rows by network. TODO: no independent copy of this table was
+  # at hand; these rows are the deleted Rust test's snapshot. Check them against the
+  # workspace (a Databricks SQL query) on the first `manual_live` run.
   - query: >
       SELECT * FROM db_demo.default.databricks_demo
       ORDER BY network, isp LIMIT 10

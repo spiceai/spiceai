@@ -32,7 +32,7 @@ steps:
       SELECT count(*) AS n FROM
       (SELECT * FROM hive AS h JOIN iceberg AS i ON h.id = i.id LIMIT 10)
     expect: { rows: [['10']] }
-  # Every column of both tables, decoded. TODO(before merge): the joined rows,
-  # from the tables' definitions.
+  # Every column of both tables, decoded. TODO: expect the joined rows, from the
+  # tables' definitions; until then this records the answer.
   - query: SELECT * FROM hive AS h JOIN iceberg AS i ON h.id = i.id LIMIT 10
     expect: {}

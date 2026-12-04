@@ -81,8 +81,8 @@ steps:
   - query: SELECT r_regionkey, r_name FROM foreign_table
     expect:
       rows: [['0', AFRICA], ['1', AMERICA], ['2', ASIA], ['3', EUROPE], ['4', MIDDLE EAST]]
-  # TODO(before merge): the EXTERNAL table's and the materialized view's
-  # contents, from their definitions in the workspace.
+  # TODO: expect the EXTERNAL table's and the materialized view's counts, from
+  # their definitions in the workspace; until then these record the answer.
   - query: SELECT count(*) AS n FROM external_table
     expect: {}
   - query: SELECT count(*) AS n FROM mv_table
