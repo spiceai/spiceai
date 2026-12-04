@@ -86,7 +86,7 @@ proc test_invalid_api_key {} {
     puts "Command output: $output"
 
     # Check for expected error messages in the output
-    if {[regexp {ERROR.*could not list models.*unauthorized: invalid or missing Spice API key} $output]} {
+    if {[regexp {ERROR.*Failed to get models.*401 Unauthorized} $output]} {
         puts "✓ Error message about invalid API key detected"
     } else {
         puts "✗ Missing error about invalid API key"

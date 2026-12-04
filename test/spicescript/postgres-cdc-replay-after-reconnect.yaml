@@ -1,6 +1,6 @@
 # Regression test for #16625.
 name: postgres-cdc-replay-after-reconnect
-duration: 669s
+duration: 281s
 tags: [long]
 description: >
   Spice re-establishes a PostgreSQL replication connection when it drops, and
@@ -268,4 +268,10 @@ steps:
   - query: SELECT id, n FROM v
     eventually: 30s
   - query: SELECT id, rtrim(substr(t, 1, 12), ' g') AS t, length(t) AS len FROM g WHERE id = 0
+    eventually: 30s
+  # A truncate and its replacement row share a transaction. Only the replacement
+  # has a value to embed; its vector comes from the model defined above.
+  - source-exec: { src: "BEGIN; TRUNCATE g; INSERT INTO g VALUES (42, 'after'); COMMIT" }
+  - query: SELECT id, t, t_embedding[1] AS length, t_embedding[2] AS marker FROM g
+    oracle-sql: SELECT id, t, length(t)::real AS length, 1::real AS marker FROM g
     eventually: 30s

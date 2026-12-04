@@ -1654,6 +1654,20 @@ impl Runtime {
         }
     }
 
+    /// The shared slot [`Self::set_job_executor`] fills, for servers that start before the
+    /// scheduler installs its executor and so must resolve it per request.
+    ///
+    /// `None` when this runtime is not a cluster scheduler.
+    #[must_use]
+    pub(crate) fn job_executor_handle(
+        &self,
+    ) -> Option<Arc<tokio::sync::RwLock<Option<Arc<jobs::JobExecutor>>>>> {
+        match self.distributed.as_ref() {
+            Some(DistributedNode::Scheduler { job_executor, .. }) => Some(Arc::clone(job_executor)),
+            None | Some(DistributedNode::Executor { .. }) => None,
+        }
+    }
+
     /// Sets the job executor for async SQL queries.
     pub async fn set_job_executor(&self, executor: Arc<jobs::JobExecutor>) {
         match self.distributed.as_ref() {

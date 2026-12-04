@@ -59,7 +59,7 @@ use crate::accelerated::{
     write::{CayenneWriteTarget, dual_write::extract_cayenne_write_target},
 };
 use crate::datafusion::DataFusion;
-use crate::egress::collect_reserved;
+use crate::egress::{CollectError, collect_reserved};
 
 /// The result of a committed transaction: the final statement's batches and
 /// cache status, or `None` for a body that produced no result (bare COMMIT).
@@ -82,6 +82,8 @@ pub enum TransactionError {
     Query(QueryError),
     /// A statement's result stream errored while draining.
     Stream(DataFusionError),
+    /// The query memory pool refused to hold the final statement's result.
+    ResultTooLarge(DataFusionError),
     /// An optimistic-concurrency conflict on `table` — retryable at the newest
     /// committed state.
     Conflict { table: String },
@@ -233,15 +235,17 @@ pub async fn run_transaction(
             match collect_reserved(query_res.into_record_batch_stream(), &reservation).await {
                 Ok(batches) => reservation
                     .try_grow(render_bytes(&batches))
-                    .map(|()| last = Some((batches, cache_status))),
-                Err(e) => Err(e),
+                    .map(|()| last = Some((batches, cache_status)))
+                    .map_err(TransactionError::ResultTooLarge),
+                Err(CollectError::Refused(e)) => Err(TransactionError::ResultTooLarge(e)),
+                Err(CollectError::Stream(e)) => Err(TransactionError::Stream(e)),
             }
         } else {
-            query_res.drain().await
+            query_res.drain().await.map_err(TransactionError::Stream)
         };
         if let Err(e) = consume {
             abort_transaction(handle.as_ref()).await;
-            return Err(TransactionError::Stream(e));
+            return Err(e);
         }
     }
 

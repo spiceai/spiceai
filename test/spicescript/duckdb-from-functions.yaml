@@ -1,5 +1,5 @@
 name: duckdb-from-functions
-duration: 3s
+duration: 4s
 description: >
   DuckDB FROM functions read CSV, JSON and Parquet files locally and CSV,
   JSON and Parquet from S3. The source taxi fixture contains vendor IDs 1

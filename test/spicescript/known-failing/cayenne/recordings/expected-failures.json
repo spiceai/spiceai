@@ -553,7 +553,8 @@
       "who": "s3-percent",
       "key": "start: {}",
       "kind": "error",
-      "signature": "spiced not ready: a dataset is in Error: [{\"acceleration_enabled\":true,\"error\":{\"category\":\"dataset\",\"code\":\"dataset.connection\",\"type\":\"connection\"},\"error_message\":\"Failed to refresh dataset from the data connector: Execution error: Failed to create ObjectStoreWrite for 'state%2520dir/cayenne/v1/d",
+      "signature": "spiced not ready: a dataset is in Error: [{\"acceleration_enabled\":true,\"error\":{\"category\":\"dataset\",\"code\":\"dataset.connection\",\"type\":\"connection\"},\"error_message\":\"Failed to refresh dataset from the data connector: Execution error: Failed to shutdown Vortex writer 'state%2520dir/cayenne/v1/datase",
+      "pattern": "No Cayenne dataset's storage contains '",
       "group": "cayenne"
     },
     {
@@ -562,7 +563,7 @@
       "key": "start: {}",
       "kind": "error",
       "signature": "Failed to create ObjectStoreWrite for '",
-      "pattern": "Failed to create ObjectStoreWrite for '",
+      "pattern": "No Cayenne dataset's storage contains '",
       "group": "cayenne"
     },
     {
@@ -570,7 +571,8 @@
       "who": "s3-tilde",
       "key": "start: {}",
       "kind": "error",
-      "signature": "spiced not ready: a dataset is in Error: [{\"acceleration_enabled\":true,\"error\":{\"category\":\"dataset\",\"code\":\"dataset.connection\",\"type\":\"connection\"},\"error_message\":\"Failed to refresh dataset from the data connector: Execution error: Failed to create ObjectStoreWrite for 'state%7Edir/cayenne/v1/dat",
+      "signature": "spiced not ready: a dataset is in Error: [{\"acceleration_enabled\":true,\"error\":{\"category\":\"dataset\",\"code\":\"dataset.connection\",\"type\":\"connection\"},\"error_message\":\"Failed to refresh dataset from the data connector: Execution error: Failed to shutdown Vortex writer 'state%7Edir/cayenne/v1/datasets",
+      "pattern": "No Cayenne dataset's storage contains '",
       "group": "cayenne"
     },
     {
@@ -579,7 +581,7 @@
       "key": "start: {}",
       "kind": "error",
       "signature": "Failed to create ObjectStoreWrite for '",
-      "pattern": "Failed to create ObjectStoreWrite for '",
+      "pattern": "No Cayenne dataset's storage contains '",
       "group": "cayenne"
     }
   ],

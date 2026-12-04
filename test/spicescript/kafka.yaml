@@ -1,5 +1,5 @@
 name: kafka
-duration: 74s
+duration: 71s
 tags: [long]
 description: >
   The Kafka connector against Redpanda: JSON messages on a topic are
