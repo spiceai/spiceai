@@ -408,7 +408,12 @@ impl SnapshotManager {
                 None | Some(RoleKind::Unsupported) => {
                     tracing::info!(
                         "{}",
-                        standby_message(dataset, holder.as_deref(), *lease_duration)
+                        standby_message(
+                            dataset,
+                            holder.as_deref(),
+                            self.writer_lease.lease.holder().identity(),
+                            *lease_duration,
+                        )
                     );
                 }
             },
@@ -427,7 +432,21 @@ fn holder_display(holder: Option<&str>) -> String {
     )
 }
 
-fn standby_message(dataset: &str, holder: Option<&str>, lease_duration: Duration) -> String {
+/// `own_identity` is this instance's identity. A lease under it already exists
+/// at the first look, which proves neither a restart nor a duplicate, so the
+/// message names the wait and when snapshots resume, not a cause.
+fn standby_message(
+    dataset: &str,
+    holder: Option<&str>,
+    own_identity: &str,
+    lease_duration: Duration,
+) -> String {
+    if holder == Some(own_identity) {
+        return format!(
+            "Dataset '{dataset}' is not creating snapshots yet: a snapshot writer lease under this instance's own identity '{own_identity}' already exists. This instance creates snapshots if that lease goes {} without renewal, and waits while it is renewed. See: {SNAPSHOTS_DOCS}",
+            format_duration(lease_duration)
+        );
+    }
     format!(
         "Dataset '{dataset}' is not creating snapshots while {} holds its snapshot writer lease; this instance takes over if that lease goes {} without renewal. See: {SNAPSHOTS_DOCS}",
         holder_display(holder),
@@ -1010,15 +1029,27 @@ mod tests {
     #[test]
     fn standby_message_names_the_dataset_the_holder_and_when_it_takes_over() {
         assert_eq!(
-            standby_message("orders", Some("spice-1"), Duration::from_mins(2)),
+            standby_message("orders", Some("spice-1"), "spice-0", Duration::from_mins(2)),
             format!(
                 "Dataset 'orders' is not creating snapshots while instance 'spice-1' holds its snapshot writer lease; this instance takes over if that lease goes 2m without renewal. See: {SNAPSHOTS_DOCS}"
             )
         );
         assert!(
-            standby_message("orders", None, Duration::from_mins(2))
+            standby_message("orders", None, "spice-0", Duration::from_mins(2))
                 .contains("while another instance holds its snapshot writer lease")
         );
+    }
+
+    #[test]
+    fn standby_message_for_our_own_identity_names_the_wait_and_assumes_no_cause() {
+        let message = standby_message("orders", Some("spice-0"), "spice-0", Duration::from_mins(2));
+        assert_eq!(
+            message,
+            format!(
+                "Dataset 'orders' is not creating snapshots yet: a snapshot writer lease under this instance's own identity 'spice-0' already exists. This instance creates snapshots if that lease goes 2m without renewal, and waits while it is renewed. See: {SNAPSHOTS_DOCS}"
+            )
+        );
+        assert!(!message.contains("restart") && !message.contains("duplicate"));
     }
 
     #[test]

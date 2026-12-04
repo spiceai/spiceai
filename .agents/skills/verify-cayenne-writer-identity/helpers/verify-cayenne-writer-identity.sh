@@ -593,6 +593,18 @@ for line in (dest / "leases.csv").read_text(encoding="utf-8").splitlines()[1:]:
         continue
     leases.append(parts)
 
+# Only these two modes have a judging branch; anything else would skip both
+# and report success.
+if ids not in ("unset", "distinct"):
+    infra.append(f"unsupported --ids {ids!r}, expected 'unset' or 'distinct'")
+
+# Every polling iteration must have observed a valid dataset lease: a failed
+# fetch in a later poll could hide a writer change behind one early row.
+observed = {row[0] for row in leases}
+polls = int(samples)
+if leases and len(observed) < polls:
+    infra.append(f"only {len(observed)} of {polls} polls observed a valid dataset lease")
+
 gens = {row[2] for row in leases}
 holders = {row[4] for row in leases}
 identities = {row[3] for row in leases}
@@ -637,8 +649,11 @@ elif ids == "distinct":
     # observation, not a pass.
     if not leases:
         infra.append(f"no valid dataset lease sample was collected from the {backend} backend ({rejected} without a valid generation, identity and process)")
-    elif len(gens) != 1:
-        reasons.append(f"generation not stable: {sorted(gens)}")
+    else:
+        if len(gens) != 1:
+            reasons.append(f"generation not stable: {sorted(gens)}")
+        if len(holders) != 1:
+            reasons.append(f"holder_process not stable: {sorted(holders)}")
 result = "error" if infra else ("pass" if not reasons else "fail")
 # What trunk's bug looks like: both processes act as the writer, so both
 # refresh, or the lease changes hands (more than one generation or holder

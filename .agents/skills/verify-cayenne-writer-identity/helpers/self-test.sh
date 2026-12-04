@@ -90,6 +90,35 @@ for ids in unset distinct; do
     "$(poll_rc "empty-lease-$ids" "$ids" pass)"
 done
 
+# An unsupported `--ids` value skips both judging branches, so it is an
+# infrastructure error, whatever the observations say.
+REFRESH_A=0 REFRESH_B=0
+fake_pair "$tmp/ids-shared"
+check "an unsupported --ids value is an infrastructure error" "$EXIT_INFRA" \
+  "$(poll_rc ids-shared shared pass)"
+REFRESH_A=4 REFRESH_B=0
+
+# Every polling iteration needs a valid lease observation: one valid row, then
+# polls that find nothing (a failed S3 fetch), is an infrastructure error.
+for ids in unset distinct; do
+  fake_pair "$tmp/later-polls-empty-$ids"
+  fake_leases "$tmp/later-polls-empty-$ids" 1:p1
+  rc=0
+  (
+    sleep() { rm -rf "$tmp/later-polls-empty-$ids/state"; command sleep 1; }
+    cmd_poll --work "$tmp/later-polls-empty-$ids" --evidence "$tmp/evidence" \
+      --label "later-polls-empty-$ids" --seconds 3 --ids "$ids" --backend file --expect pass
+  ) >/dev/null 2>&1 || rc=$?
+  check "later polls with no lease observation are an infrastructure error with --ids $ids" "$EXIT_INFRA" "$rc"
+done
+
+# The distinct-ID writer must keep its lease process too: the same generation
+# held by p1 and then p2 is a lease that changed hands.
+fake_pair "$tmp/distinct-process-change"
+fake_leases "$tmp/distinct-process-change" 1:p1 1:p2
+check "distinct ids fail when the holder process changes within one generation" 1 \
+  "$(poll_rc distinct-process-change distinct pass)"
+
 # `--expect fail` is the trunk negative control: it holds only for the
 # dual-writer signature, never for any failed check.
 fake_pair "$tmp/single-writer-fail"
