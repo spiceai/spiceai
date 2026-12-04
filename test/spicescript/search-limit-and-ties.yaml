@@ -6,9 +6,9 @@ description: >
   stopping at the 1,000 rows text_search and vector_search return without a
   limit, and rows tied on score at a search's limit are chosen by primary key,
   not by the order the index or the table happened to store them in. The
-  12,000 documents are written in descending id order into an Arrow
-  acceleration, which keeps that order, so a search that breaks ties by
-  storage order keeps the highest ids.
+  12,000 documents are written in a scrambled id order (id * 7919 mod 12,000)
+  into an Arrow acceleration, which keeps that order, so a search that breaks
+  ties by storage or scan order keeps ids other than the lowest.
 
 sources:
   src: { kind: postgres }
@@ -54,7 +54,8 @@ steps:
         SELECT i,
                CASE WHEN i % 1000 = 0 THEN 'fox fox stone' ELSE 'fox stone pebble' END,
                CASE WHEN i BETWEEN 2001 AND 2005 THEN 'rare' ELSE 'common' END
-        FROM generate_series(12000, 1, -1) i;
+        FROM generate_series(1, 12000) i
+        ORDER BY (i * 7919) % 12000;
   - start: { ready-timeout: 600s }
 
   # The 12 documents with `fox` twice rank first; the 8 remaining slots go to the lowest ids of
