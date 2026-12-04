@@ -389,7 +389,10 @@ pub trait Index: Debug + Send + Sync + 'static {
     /// A replica never starts this dataset's change stream. Indexes that skip a replacing
     /// window while a stream is attached (so they would not drop the stream's documents) must
     /// clear that attachment here, so a replay of the committed acceleration can wipe and
-    /// rebuild.
+    /// rebuild. Other indexes use it to learn they serve a replica: a compound then writes only
+    /// the tiers that [`Self::follows_committed_accelerator`], leaving a store shared with the
+    /// writer to the writer, and an in-memory vector index reuses the vectors saved in the
+    /// committed rows instead of calling the embedding model again.
     ///
     /// Defaults to a no-op. Called once when the replica table is built, before the first
     /// replay.
