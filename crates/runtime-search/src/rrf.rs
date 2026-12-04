@@ -1135,10 +1135,7 @@ impl ReciprocalRankFusion {
     fn with_rank(df: DataFrame, tie_break: Option<Expr>) -> Result<DataFrame> {
         let mut order = vec![col("_score").sort(false, false)];
         order.extend(tie_break.map(|key| key.sort(true, true)));
-        let rank_expr = row_number()
-            .order_by(order)
-            .build()?
-            .alias("rank");
+        let rank_expr = row_number().order_by(order).build()?.alias("rank");
 
         df.window(vec![rank_expr])
     }

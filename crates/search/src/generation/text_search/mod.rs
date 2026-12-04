@@ -447,8 +447,14 @@ impl FullTextSearchFieldIndex {
         // `TopDocs` breaks score ties by `DocAddress`, which differs between index builds of the
         // same data; re-draw the cutoff by primary key so a search returns the same rows on every
         // start. See `tie_break`.
-        tie_break::rank_hits(searcher, q.as_ref(), &self.primary_key_fields(), hits, limit)
-            .context(TextSearchSnafu)
+        tie_break::rank_hits(
+            searcher,
+            q.as_ref(),
+            &self.primary_key_fields(),
+            hits,
+            limit,
+        )
+        .context(TextSearchSnafu)
     }
 
     /// The index fields that hold the primary key, in primary-key order. Primary-key columns are
@@ -755,8 +761,12 @@ pub(crate) mod tests {
         }
         let reader = index.reader().expect("index reader");
         reader.reload().expect("reload reader");
-        super::FullTextSearchFieldIndex::try_new(reader, "content".to_string(), vec!["id".to_string()])
-            .expect("full-text index")
+        super::FullTextSearchFieldIndex::try_new(
+            reader,
+            "content".to_string(),
+            vec!["id".to_string()],
+        )
+        .expect("full-text index")
     }
 
     fn top_ids(fts: &super::FullTextSearchFieldIndex, limit: usize) -> Vec<i64> {

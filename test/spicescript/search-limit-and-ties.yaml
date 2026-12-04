@@ -5,9 +5,10 @@ description: >
   /v1/search returns every requested result up to its 10,000 limit instead of
   stopping at the 1,000 rows text_search and vector_search return without a
   limit, and rows tied on score at a search's limit are chosen by primary key,
-  not by the order the index happened to store them in. The 1,500 documents
-  are written in descending id order, so an index that breaks ties by storage
-  order keeps the highest ids.
+  not by the order the index or the table happened to store them in. The
+  12,000 documents are written in descending id order into an Arrow
+  acceleration, which keeps that order, so a search that breaks ties by
+  storage order keeps the highest ids.
 
 sources:
   src: { kind: postgres }
@@ -20,32 +21,44 @@ spicepod:
     - from: model2vec:minishlab/potion-base-2M
       name: potion
   datasets:
+    # Hybrid: a full-text and a vector generator, fused by RRF.
     - from: postgres:public.docs
       name: docs
       params: ${sources.src.params}
-      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, primary_key: id }
+      acceleration: { enabled: true, engine: arrow, refresh_mode: full, primary_key: id }
       columns:
         - name: body
           full_text_search: { enabled: true, row_id: [id] }
           embeddings: [{ from: potion, row_id: [id] }]
+    # A single full-text generator, so no second leg can make up a capped first leg.
+    - from: postgres:public.docs
+      name: docs_text
+      params: ${sources.src.params}
+      acceleration: { enabled: true, engine: arrow, refresh_mode: full, primary_key: id }
+      columns:
+        - name: body
+          full_text_search: { enabled: true, row_id: [id] }
 
 defaults:
   cluster-partition-by: { '*': id }
   expect: { oracle: src }
 
 steps:
-  # Every 100th document says `fox` twice; the other 1,485 are identical, so they tie on both
-  # the full-text and the vector score.
+  # Every 1,000th document says `fox` twice; the other 11,988 are identical, so they tie on
+  # both the full-text and the vector score. All 12,000 tie on `stone` (same length, one
+  # occurrence). Documents 2001 to 2005 carry a tag the full-text index does not hold.
   - source-exec:
       src: >-
-        CREATE TABLE docs (id int PRIMARY KEY, body text);
+        CREATE TABLE docs (id int PRIMARY KEY, body text, tag text);
         INSERT INTO docs
-        SELECT i, CASE WHEN i % 100 = 0 THEN 'fox fox stone' ELSE 'fox stone pebble' END
-        FROM generate_series(1500, 1, -1) i;
-  - start: { ready-timeout: 300s }
+        SELECT i,
+               CASE WHEN i % 1000 = 0 THEN 'fox fox stone' ELSE 'fox stone pebble' END,
+               CASE WHEN i BETWEEN 2001 AND 2005 THEN 'rare' ELSE 'common' END
+        FROM generate_series(12000, 1, -1) i;
+  - start: { ready-timeout: 600s }
 
-  # The 15 documents with `fox` twice rank first; the 5 remaining slots go to the lowest ids of
-  # the 1,485 tied documents.
+  # The 12 documents with `fox` twice rank first; the 8 remaining slots go to the lowest ids of
+  # the 11,988 tied documents.
   - query: SELECT id FROM text_search(docs, 'fox', body, 20)
     oracle-sql: >-
       SELECT id FROM docs ORDER BY (body = 'fox fox stone') DESC, id LIMIT 20
@@ -53,15 +66,43 @@ steps:
   - query: SELECT id FROM text_search(docs, 'fox', body) ORDER BY _score DESC, id LIMIT 20
     oracle-sql: >-
       SELECT id FROM docs ORDER BY (body = 'fox fox stone') DESC, id LIMIT 20
-  # Vector search: the identical `pebble` documents tie, and the lowest ids are kept.
+  # A cutoff inside the 12 tied `fox fox` documents.
+  - query: SELECT id FROM text_search(docs, 'fox', body, 5)
+    oracle-sql: SELECT id FROM docs WHERE body = 'fox fox stone' ORDER BY id LIMIT 5
+  # Vector search: the identical `pebble` documents tie, and the lowest ids are kept, not the
+  # first ones the table scan returns.
   - query: SELECT id FROM vector_search(docs, 'pebble', 3)
     oracle-sql: SELECT id FROM docs WHERE body = 'fox stone pebble' ORDER BY id LIMIT 3
 
-  # /v1/search returns `limit` results per dataset for any limit up to 10,000, or every
-  # document when fewer match.
+  # SQL rrf(): the `fox` leg keeps 1000, 2000, ... 10000 and the `stone` leg keeps 1 to 10.
+  # Rank r of each leg ties on fused score, and the join key breaks the tie, so the top 5 are
+  # 1, 1000, 2, 2000, 3. A fusion that kept arrival order could return 3000 instead of 3, and
+  # legs that broke their own ties by storage order would return other ids altogether.
+  - query: >-
+      SELECT id FROM rrf(text_search(docs, 'fox', body, 10), text_search(docs, 'stone', body, 10), limit => 5)
+    oracle-sql: >-
+      SELECT id FROM (VALUES (1), (1000), (2), (2000), (3)) AS t(id)
+
+  # /v1/search returns `limit` results per dataset for any limit up to 10,000.
+  - http: { method: POST, path: /v1/search, headers: { content-type: application/json }, body: '{"datasets": ["docs_text"], "text": "fox", "limit": 1001}' }
+    expect: { status: 200, json: [ { pointer: /results, length: 1001 } ] }
+  - http: { method: POST, path: /v1/search, headers: { content-type: application/json }, body: '{"datasets": ["docs_text"], "text": "fox", "limit": 5000}' }
+    expect: { status: 200, json: [ { pointer: /results, length: 5000 } ] }
+  - http: { method: POST, path: /v1/search, headers: { content-type: application/json }, body: '{"datasets": ["docs_text"], "text": "fox", "limit": 10000}' }
+    expect: { status: 200, json: [ { pointer: /results, length: 10000 } ] }
   - http: { method: POST, path: /v1/search, headers: { content-type: application/json }, body: '{"datasets": ["docs"], "text": "fox", "limit": 1001}' }
     expect: { status: 200, json: [ { pointer: /results, length: 1001 } ] }
-  - http: { method: POST, path: /v1/search, headers: { content-type: application/json }, body: '{"datasets": ["docs"], "text": "fox", "limit": 1200}' }
-    expect: { status: 200, json: [ { pointer: /results, length: 1200 } ] }
+  - http: { method: POST, path: /v1/search, headers: { content-type: application/json }, body: '{"datasets": ["docs"], "text": "fox", "limit": 5000}' }
+    expect: { status: 200, json: [ { pointer: /results, length: 5000 } ] }
   - http: { method: POST, path: /v1/search, headers: { content-type: application/json }, body: '{"datasets": ["docs"], "text": "fox", "limit": 10000}' }
-    expect: { status: 200, json: [ { pointer: /results, length: 1500 } ] }
+    expect: { status: 200, json: [ { pointer: /results, length: 10000 } ] }
+  # Above the maximum, the request is refused instead of truncated.
+  - http: { method: POST, path: /v1/search, headers: { content-type: application/json }, body: '{"datasets": ["docs"], "text": "fox", "limit": 10001}' }
+    expect: { status: 400 }
+
+  # A filter on a column outside the index is applied after the search, so the search must not
+  # stop at the top `limit` candidates: the 5 rare documents rank below thousands of others.
+  - http: { method: POST, path: /v1/search, headers: { content-type: application/json }, body: '{"datasets": ["docs_text"], "text": "fox", "where": "tag = ''rare''", "limit": 5}' }
+    expect: { status: 200, json: [ { pointer: /results, length: 5 } ] }
+  - http: { method: POST, path: /v1/search, headers: { content-type: application/json }, body: '{"datasets": ["docs"], "text": "fox", "where": "tag = ''rare''", "limit": 5}' }
+    expect: { status: 200, json: [ { pointer: /results, length: 5 } ] }

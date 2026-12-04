@@ -459,10 +459,7 @@ async fn reciprocal_rank_fusion_plan(
                 .iter()
                 .map(|pk| col(pk.clone().with_relation(table_name.clone())).sort(true, true)),
         );
-        let window_expr = row_number()
-            .order_by(rank_order)
-            .build()?
-            .alias("rank");
+        let window_expr = row_number().order_by(rank_order).build()?.alias("rank");
 
         let ranked = LogicalPlanBuilder::from(table_provider)
             .window(vec![window_expr])?
@@ -1006,7 +1003,10 @@ mod tests {
                     SEARCH_VALUE_COLUMN_NAME,
                     Arc::new(arrow::array::StringArray::from(ids.to_vec())) as _,
                 ),
-                ("id", Arc::new(arrow::array::StringArray::from(ids.to_vec())) as _),
+                (
+                    "id",
+                    Arc::new(arrow::array::StringArray::from(ids.to_vec())) as _,
+                ),
             ])
             .expect("valid record batch");
             VectorSearchGenerationResult {

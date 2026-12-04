@@ -75,7 +75,8 @@ impl SegmentCollector for ScoreAtLeastSegment {
 
     fn collect(&mut self, doc: DocId, score: Score) {
         if score >= self.min_score {
-            self.hits.push((score, DocAddress::new(self.segment_ord, doc)));
+            self.hits
+                .push((score, DocAddress::new(self.segment_ord, doc)));
         }
     }
 
@@ -195,7 +196,10 @@ pub(crate) fn rank_hits(
     hits: Vec<(Score, DocAddress)>,
     limit: usize,
 ) -> tantivy::Result<Vec<(Score, DocAddress)>> {
-    let tie_at_cutoff = match (limit.checked_sub(1).and_then(|i| hits.get(i)), hits.get(limit)) {
+    let tie_at_cutoff = match (
+        limit.checked_sub(1).and_then(|i| hits.get(i)),
+        hits.get(limit),
+    ) {
         (Some(&(cutoff, _)), Some(&(next, _))) => {
             let margin = cutoff_margin(cutoff);
             (next >= cutoff - margin).then_some(cutoff - margin)
@@ -246,6 +250,9 @@ mod tests {
         assert!(KeyPart::F64(-0.5) < KeyPart::F64(0.25));
         assert!(KeyPart::Str("a".into()) < KeyPart::Str("b".into()));
         assert!(KeyPart::Null < KeyPart::I64(i64::MIN));
-        assert!(vec![KeyPart::I64(1), KeyPart::Str("z".into())] < vec![KeyPart::I64(2), KeyPart::Str("a".into())]);
+        assert!(
+            vec![KeyPart::I64(1), KeyPart::Str("z".into())]
+                < vec![KeyPart::I64(2), KeyPart::Str("a".into())]
+        );
     }
 }
