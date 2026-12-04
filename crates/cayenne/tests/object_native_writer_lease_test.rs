@@ -2624,6 +2624,11 @@ async fn two_live_processes_of_one_identity_log_one_error_naming_the_state_locat
             .with_ansi(false)
             .finish(),
     );
+    // tracing-core's single-dispatcher callsite cache consults the registering
+    // thread's default subscriber. Another test can register the
+    // duplicate-identity event without this subscriber; a second dispatcher
+    // makes its interest depend on all registered subscribers instead.
+    let _callsite_dispatch = tracing::Dispatch::new(tracing_subscriber::fmt().finish());
     let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let open = |process: &'static str| {
         let objects = Arc::clone(&objects);

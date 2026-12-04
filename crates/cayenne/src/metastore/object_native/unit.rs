@@ -2034,12 +2034,26 @@ mod tests {
 
     /// Capture this thread's logs, until the guard drops: a `#[tokio::test]`
     /// runs everything on this thread.
-    fn capture_logs() -> (Captured, tracing::subscriber::DefaultGuard) {
+    fn capture_logs() -> (
+        Captured,
+        (tracing::subscriber::DefaultGuard, tracing::Dispatch),
+    ) {
         let logs = Captured::default();
         let subscriber = tracing_subscriber::fmt()
             .with_writer(logs.clone())
             .with_ansi(false)
             .finish();
-        (logs, tracing::subscriber::set_default(subscriber))
+        // tracing-core's single-dispatcher callsite cache consults the
+        // registering thread's default subscriber. Another test can register the
+        // duplicate-identity event without this subscriber; a second dispatcher
+        // makes its interest depend on all registered subscribers instead.
+        let callsite_dispatch = tracing::Dispatch::new(tracing_subscriber::fmt().finish());
+        (
+            logs,
+            (
+                tracing::subscriber::set_default(subscriber),
+                callsite_dispatch,
+            ),
+        )
     }
 }

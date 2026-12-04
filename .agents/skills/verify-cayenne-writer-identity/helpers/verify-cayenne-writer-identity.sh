@@ -578,12 +578,18 @@ except ValueError:
     infra.append(f"refresh count unavailable or not a number, a={a_refresh!r} b={b_refresh!r}")
 
 leases = []
+rejected = 0
 for line in (dest / "leases.csv").read_text(encoding="utf-8").splitlines()[1:]:
     parts = line.split(",", 5)
     if len(parts) < 6:
         continue
     path = parts[1]
     if "/datasets/" not in path:
+        continue
+    # A record with no valid generation, identity and process (for example
+    # `{}`) names no owner, so it cannot show the writer is stable.
+    if not parts[2].isdigit() or not parts[3].strip() or not parts[4].strip():
+        rejected += 1
         continue
     leases.append(parts)
 
@@ -608,7 +614,7 @@ if ids == "unset":
     if writer_dup > 0:
         reasons.append("the writer logged a duplicate-identity error of itself")
     if not leases:
-        infra.append(f"no dataset lease samples were collected from the {backend} backend")
+        infra.append(f"no valid dataset lease sample was collected from the {backend} backend ({rejected} without a valid generation, identity and process)")
     else:
         if len(gens) != 1:
             reasons.append(f"generation not stable: {sorted(gens)}")
@@ -630,7 +636,7 @@ elif ids == "distinct":
     # A stable writer needs a lease to be stable: no sample is a missing
     # observation, not a pass.
     if not leases:
-        infra.append(f"no dataset lease samples were collected from the {backend} backend")
+        infra.append(f"no valid dataset lease sample was collected from the {backend} backend ({rejected} without a valid generation, identity and process)")
     elif len(gens) != 1:
         reasons.append(f"generation not stable: {sorted(gens)}")
 result = "error" if infra else ("pass" if not reasons else "fail")
@@ -655,6 +661,7 @@ print(f"b_refresh={b_refresh}")
 print(f"dataset_generations={','.join(sorted(gens)) or 'none'}")
 print(f"dataset_holder_processes={len(holders)}")
 print(f"dataset_identities={','.join(sorted(identities)) or 'none'}")
+print(f"rejected_lease_samples={rejected}")
 print(f"dual_writer_signature={'yes' if dual_writer else 'no'}")
 print(f"result={result}")
 if infra:

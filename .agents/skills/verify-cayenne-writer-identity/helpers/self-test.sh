@@ -80,6 +80,16 @@ fake_pair "$tmp/distinct-one-lease"
 fake_leases "$tmp/distinct-one-lease" 1:p1
 check "distinct ids with a stable writer lease pass" 0 "$(poll_rc distinct-one-lease distinct pass)"
 
+# A lease sample with no valid generation, identity and process (here `{}`)
+# proves no ownership: with no valid sample the trial is an infrastructure error.
+for ids in unset distinct; do
+  fake_pair "$tmp/empty-lease-$ids"
+  mkdir -p "$tmp/empty-lease-$ids/state/cayenne/datasets/t/leases"
+  echo '{}' > "$tmp/empty-lease-$ids/state/cayenne/datasets/t/leases/writer.json"
+  check "an empty lease record is an infrastructure error with --ids $ids" "$EXIT_INFRA" \
+    "$(poll_rc "empty-lease-$ids" "$ids" pass)"
+done
+
 # `--expect fail` is the trunk negative control: it holds only for the
 # dual-writer signature, never for any failed check.
 fake_pair "$tmp/single-writer-fail"
