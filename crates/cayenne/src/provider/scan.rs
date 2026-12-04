@@ -26,7 +26,7 @@ use arrow_schema::SchemaRef;
 use datafusion::config::ConfigOptions;
 use datafusion::error::Result;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
-use datafusion_common::{ColumnStatistics, DataFusionError, Statistics, stats::Precision};
+use datafusion_common::{DataFusionError, Statistics, stats::Precision};
 use datafusion_datasource::file_groups::FileGroup;
 use datafusion_datasource::file_scan_config::FileScanConfig;
 use datafusion_datasource::source::DataSourceExec;
@@ -545,35 +545,30 @@ fn restore_absent_column_statistics(mut child: Statistics, overlay: &Statistics)
 }
 
 /// The optimizer column overlay of a scan whose output `projection` takes, from
-/// `overlay`, the overlay of the scan beneath it: a column the projection
-/// selects keeps that column's statistics and any other expression's are
-/// unknown. `None` when `overlay` is not aligned with the projection's input,
-/// which leaves the projected scan without one rather than with misattributed
+/// `overlay`, the overlay of the scan beneath it: the statistics `DataFusion`'s
+/// own projection derives for each expression (a column keeps its own, a cast
+/// that only changes the encoding keeps the values' distinct count, anything
+/// it cannot reason about is unknown), so the scan reports what the projection
+/// above it would have. `None` when `overlay` is not aligned with the
+/// projection's input, or the projection cannot be applied to it, which leaves
+/// the projected scan without an overlay rather than with misattributed
 /// statistics.
 fn projected_column_overlay(
     overlay: &Statistics,
     projection: &ProjectionExec,
 ) -> Option<Statistics> {
-    if overlay.column_statistics.len() != projection.input().schema().fields().len() {
+    let input_schema = projection.input().schema();
+    if overlay.column_statistics.len() != input_schema.fields().len() {
         return None;
     }
-    let column_statistics = projection
-        .expr()
-        .iter()
-        .map(|projected| {
-            projected
-                .expr
-                .downcast_ref::<Column>()
-                .and_then(|column| overlay.column_statistics.get(column.index()))
-                .cloned()
-                .unwrap_or_else(ColumnStatistics::new_unknown)
-        })
-        .collect();
-    Some(Statistics {
-        num_rows: overlay.num_rows,
-        total_byte_size: Precision::Absent,
-        column_statistics,
-    })
+    projection
+        .projection_expr()
+        .project_statistics_with_input_schema(
+            overlay.clone(),
+            &input_schema,
+            &projection.schema(),
+        )
+        .ok()
 }
 
 /// Clamp an NDV (`distinct_count`) to a row count — a column cannot have more
@@ -2714,6 +2709,8 @@ mod tests {
     /// outputs.
     #[test]
     fn a_projection_pushed_into_the_wrapper_projects_its_column_overlay() {
+        use datafusion_common::ColumnStatistics;
+
         let schema = Arc::new(Schema::new(vec![
             Field::new("a", DataType::Int64, false),
             Field::new("b", DataType::Int64, false),
