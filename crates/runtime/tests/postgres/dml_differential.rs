@@ -109,12 +109,18 @@ struct Step {
     none: bool,
     /// Whether Spice refuses the statement today, because its `PostgreSQL`
     /// writer cannot render one of the expressions in it. A refusal is an
-    /// error, not a wrong answer: the table must be left as it was, and the
+    /// error, not a wrong answer: the error must be that one
+    /// ([`UNSUPPORTED_EXPRESSION`]), the table must be left as it was, and the
     /// statement then runs on the table directly so the next step starts from
     /// the oracle's rows. A step marked here that Spice starts to run fails
     /// too, so the mark comes off and the step is compared in full.
     refused: bool,
 }
+
+/// The error of the `datafusion-table-providers` SQL writer for an expression
+/// it cannot render. A `.refused()` step must fail with it, so that a syntax or
+/// connection error cannot pass for a known refusal.
+const UNSUPPORTED_EXPRESSION: &str = "Expression not supported";
 
 const fn changes(sql: &'static str) -> Step {
     Step {
@@ -497,6 +503,11 @@ async fn dml_through_spice_matches_postgres() -> Result<(), anyhow::Error> {
                             if !step.refused {
                                 failures.push(format!(
                                     "{} after {label}\n    failed: {e}",
+                                    subject.name
+                                ));
+                            } else if !e.contains(UNSUPPORTED_EXPRESSION) {
+                                failures.push(format!(
+                                    "{} after {label}\n    failed with an error that is not `{UNSUPPORTED_EXPRESSION}`: {e}",
                                     subject.name
                                 ));
                             }
