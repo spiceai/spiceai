@@ -103,6 +103,12 @@ class CiStorePrefixTest(unittest.TestCase):
         self.assertIn(f"s3://benchmarks/cold_start/untrusted/394089041/{ref}/audit_events_3m/", pod.read_text())
         self.assertIn("s3://benchmarks/cayenne-datalake/123/", pod.read_text())
 
+    def test_an_unreadable_spicepod_stops_the_step_without_writing_it(self):
+        pod = self.dir / "missing.yaml"
+        proc, _, _ = self.prefix("refs/pull/7/merge", str(pod))
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertFalse(pod.exists())
+
     def test_on_trunk_the_spicepod_is_left_alone(self):
         pod = self.dir / "spicepod.yaml"
         pod.write_text(SPICEPOD)
