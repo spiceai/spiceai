@@ -78,8 +78,9 @@ use datafusion::physical_plan::{
 };
 use futures::StreamExt;
 
-use data_components::flightsql::{FlightSqlClient, FlightSqlExec, query_to_stream};
-use data_components::sql_expr::to_sql_preserving_precedence;
+use data_components::flightsql::{
+    EndpointLocationGuard, FlightSqlClient, FlightSqlExec, query_to_stream,
+};
 use flight_client::cookie::CookieStore;
 
 /// Pass-through nodes that may sit between a `HashJoinExec` and the federated
@@ -109,6 +110,7 @@ pub struct BroadcastJoinFlightSqlExec {
     source_tables: String,
     client: FlightSqlClient,
     cookie_store: Arc<CookieStore>,
+    endpoint_locations: EndpointLocationGuard,
     output_schema: SchemaRef,
     trace_parent: Option<String>,
     properties: Arc<PlanProperties>,
@@ -116,13 +118,12 @@ pub struct BroadcastJoinFlightSqlExec {
 }
 
 impl BroadcastJoinFlightSqlExec {
+    /// A join sent over the connection of `scan`, the fact-side scan it replaces.
     fn new(
         sql: String,
         source_tables: String,
-        client: FlightSqlClient,
-        cookie_store: Arc<CookieStore>,
+        scan: &FlightSqlExec,
         output_schema: SchemaRef,
-        trace_parent: Option<String>,
         statistics: Statistics,
     ) -> Self {
         let properties = Arc::new(PlanProperties::new(
@@ -134,10 +135,11 @@ impl BroadcastJoinFlightSqlExec {
         Self {
             sql,
             source_tables,
-            client,
-            cookie_store,
+            client: scan.client().clone(),
+            cookie_store: Arc::clone(scan.cookie_store()),
+            endpoint_locations: scan.endpoint_locations().clone(),
             output_schema,
-            trace_parent,
+            trace_parent: scan.trace_parent().map(str::to_string),
             properties,
             statistics: Arc::new(statistics),
         }
@@ -207,6 +209,7 @@ impl ExecutionPlan for BroadcastJoinFlightSqlExec {
             self.sql.clone(),
             Arc::clone(&self.cookie_store),
             self.source_tables.clone(),
+            self.endpoint_locations.clone(),
         )
         .map(move |res| res.and_then(|batch| coerce_batch(batch, &target_for_map)));
         Ok(Box::pin(RecordBatchStreamAdapter::new(target, stream)))
@@ -301,6 +304,16 @@ fn try_rewrite(
         return Ok(Transformed::no(plan));
     };
 
+    // executor_table() and exact numeric encoding belong to Spice peers.
+    if left
+        .flight_execs
+        .iter()
+        .chain(&right.flight_execs)
+        .any(|scan| !scan.uses_spice_sql())
+    {
+        return Ok(Transformed::no(plan));
+    }
+
     // Pick the smaller side (by stats) as the broadcast dimension; it must be
     // below the threshold. The other side is the partitioned fact.
     let left_rows = side_num_rows(&left);
@@ -361,10 +374,8 @@ fn try_rewrite(
         children.push(Arc::new(BroadcastJoinFlightSqlExec::new(
             sql.clone(),
             source_tables.clone(),
-            fe.client().clone(),
-            Arc::clone(fe.cookie_store()),
+            fe,
             Arc::clone(&output_schema),
-            fe.trace_parent().map(str::to_string),
             statistics.clone(),
         )));
     }
@@ -584,7 +595,7 @@ fn build_join_sql(
         .map(|f| quote_ident(f.name()))
         .collect::<Vec<_>>()
         .join(", ");
-    let dim_where = render_filters(dim_fe.filters())?;
+    let dim_where = render_filters(dim_fe)?;
     let dim_union = addresses
         .iter()
         .map(|addr| {
@@ -666,13 +677,14 @@ fn build_join_sql(
     ))
 }
 
-fn render_filters(filters: &[datafusion::logical_expr::Expr]) -> Option<String> {
+fn render_filters(scan: &FlightSqlExec) -> Option<String> {
+    let filters = scan.filters();
     if filters.is_empty() {
         return Some(String::new());
     }
     let parts = filters
         .iter()
-        .map(|f| to_sql_preserving_precedence(f).map(|s| format!("({s})")))
+        .map(|f| scan.filter_sql(f).map(|s| format!("({s})")))
         .collect::<std::result::Result<Vec<_>, _>>()
         .ok()?;
     Some(format!(" WHERE {}", parts.join(" AND ")))
@@ -758,6 +770,7 @@ mod tests {
                 Arc::new(CookieStore::new()),
             )
             .expect("build FlightSqlExec")
+            .with_spice_sql(true)
             .with_statistics(Statistics::new_unknown(schema).with_num_rows(Precision::Exact(rows))),
         )
     }

@@ -25,11 +25,15 @@ use datafusion::sql::sqlparser::dialect::{GenericDialect, PostgreSqlDialect};
 use datafusion::sql::sqlparser::keywords::Keyword;
 use datafusion::sql::sqlparser::parser::Parser;
 use datafusion::sql::sqlparser::tokenizer::Token;
+use runtime_query_engine::sql_depth_guard::{
+    ensure_data_types_within_depth_limit, ensure_filter_within_depth_limit,
+};
 use schemars::JsonSchema;
 use search::pipeline::valid_keywords;
 use serde::{Deserialize, Serialize};
+use snafu::ResultExt;
 
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, WhereConditionTooDeepSnafu};
 
 #[derive(Debug, Clone, JsonSchema, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -42,8 +46,10 @@ pub struct SearchRequestBaseJson {
     #[serde(default)]
     pub datasets: Option<Vec<String>>,
 
-    /// Number of documents to return for each dataset
+    /// Number of documents to return for each dataset, from 1 to 10000 (default 3). A response can therefore hold up to 10,000 rows for each dataset searched.
     #[serde(default)]
+    #[schemars(range(min = 1, max = 10000))]
+    #[cfg_attr(feature = "openapi", schema(minimum = 1, maximum = 10000))]
     pub limit: Option<usize>,
 
     /// An SQL filter predicate to apply. Format: 'WHERE `where_cond`'.
@@ -93,6 +99,34 @@ pub struct SearchRequest {
     pub keywords: Vec<String>,
 }
 
+/// The most results a search returns for each dataset: `/v1/search`, the `search` tool, and the
+/// `limit` argument of the SQL `text_search` and `vector_search` functions.
+pub const MAX_SEARCH_LIMIT: usize = 10_000;
+
+/// `limit` when it is between 1 and [`MAX_SEARCH_LIMIT`]; otherwise the error `/v1/search` and the
+/// `search` tool return, which states the range, the value received and the fix.
+pub fn check_search_limit(limit: usize) -> std::result::Result<usize, String> {
+    if (1..=MAX_SEARCH_LIMIT).contains(&limit) {
+        Ok(limit)
+    } else {
+        Err(format!(
+            "`limit` must be between 1 and {MAX_SEARCH_LIMIT}, but was {limit}. Request fewer results, or use /v1/sql to read every row. See https://spiceai.org/docs/api/http/search"
+        ))
+    }
+}
+
+/// `limit` when it is between 1 and [`MAX_SEARCH_LIMIT`]; otherwise the planning error of the SQL
+/// `text_search` and `vector_search` functions, with the fix written for SQL.
+pub fn check_sql_search_limit(limit: u64) -> datafusion::error::Result<u64> {
+    if usize::try_from(limit).is_ok_and(|limit| (1..=MAX_SEARCH_LIMIT).contains(&limit)) {
+        Ok(limit)
+    } else {
+        Err(datafusion::error::DataFusionError::Plan(format!(
+            "`limit` must be between 1 and {MAX_SEARCH_LIMIT}, but was {limit}. Request fewer results, or query the table without a search function to read every row. See https://spiceai.org/docs/reference/sql/search"
+        )))
+    }
+}
+
 /// Rejects empty or whitespace-only search text for every consumer of
 /// [`SearchRequestBaseJson`] / [`SearchRequestHTTPJson`] (HTTP `/v1/search` and
 /// the MCP/search tool).
@@ -108,10 +142,11 @@ impl TryFrom<SearchRequestHTTPJson> for SearchRequest {
 
     fn try_from(req: SearchRequestHTTPJson) -> Result<Self, Self::Error> {
         reject_empty_search_text(&req.base.text)?;
+        let limit = check_search_limit(req.base.limit.unwrap_or(default_limit()))?;
         Ok(SearchRequest::new(
             req.base.text,
             req.base.datasets,
-            req.base.limit.unwrap_or(default_limit()),
+            limit,
             req.base
                 .where_cond
                 .map(|r| SearchRequest::parse_where_cond(r).map_err(|e| e.to_string()))
@@ -128,10 +163,11 @@ impl TryFrom<SearchRequestBaseJson> for SearchRequest {
 
     fn try_from(req: SearchRequestBaseJson) -> Result<Self, Self::Error> {
         reject_empty_search_text(&req.text)?;
+        let limit = check_search_limit(req.limit.unwrap_or(default_limit()))?;
         Ok(SearchRequest::new(
             req.text,
             req.datasets,
-            req.limit.unwrap_or(default_limit()),
+            limit,
             req.where_cond
                 .map(|r| SearchRequest::parse_where_cond(r).map_err(|e| e.to_string()))
                 .transpose()?,
@@ -211,6 +247,8 @@ impl SearchRequest {
     }
 
     pub fn parse_where_cond(where_cond: String) -> Result<Expr> {
+        ensure_data_types_within_depth_limit(&where_cond, &PostgreSqlDialect {})
+            .context(WhereConditionTooDeepSnafu)?;
         let parser = Parser::new(&PostgreSqlDialect {});
         let mut parser =
             parser
@@ -235,6 +273,9 @@ impl SearchRequest {
             return Err(Error::InvalidWhereCondition { where_cond });
         }
 
+        // The request's cache key clones and hashes the condition recursively.
+        ensure_filter_within_depth_limit(&expr).context(WhereConditionTooDeepSnafu)?;
+
         Ok(expr)
     }
 
@@ -243,6 +284,10 @@ impl SearchRequest {
             .iter()
             .map(|c| {
                 let select_statement = format!("SELECT {c} FROM testing");
+                ensure_data_types_within_depth_limit(&select_statement, &GenericDialect)
+                    .map_err(|_| Error::InvalidAdditionalColumns {
+                        additional_column: c.clone(),
+                    })?;
                 let parser = Parser::new(&GenericDialect);
                 let mut parser = parser.try_with_sql(&select_statement).map_err(|err| {
                     tracing::trace!("parsing 'additional_columns' for search failed. {err}");
@@ -653,5 +698,49 @@ pub(crate) mod tests {
         };
         let req = SearchRequest::try_from(base).expect("non-empty text must succeed");
         assert_eq!(req.text, " boots ");
+    }
+
+    /// Regression test: a long `where` chain overflowed the stack while the
+    /// request's cache key cloned and hashed it, aborting the process. On a
+    /// 2 MiB thread, the default worker stack, it is now rejected when the
+    /// request is parsed, and a condition at the cap still builds a key.
+    #[test]
+    fn deep_where_condition_is_rejected_before_the_cache_key() {
+        use runtime_query_engine::sql_depth_guard::MAX_UNPROTECTED_EXPR_DEPTH;
+
+        let request = |where_cond: String| SearchRequestBaseJson {
+            text: "x".to_string(),
+            datasets: None,
+            limit: None,
+            where_cond: Some(where_cond),
+            additional_columns: vec![],
+        };
+        std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(move || {
+                let deep = vec!["1=1"; 2000].join(" AND ");
+                match SearchRequest::try_from(request(deep)) {
+                    Ok(parsed) => {
+                        let _ = SearchKey::from(&parsed);
+                        panic!("a 2000-term where condition was accepted");
+                    }
+                    Err(err) => assert_eq!(
+                        err,
+                        format!(
+                            "Invalid WHERE condition: it is nested more than \
+                             {MAX_UNPROTECTED_EXPR_DEPTH} levels deep. Simplify it (for example, \
+                             replace a long chain of OR conditions with an IN list)."
+                        )
+                    ),
+                }
+
+                let at = vec!["true"; MAX_UNPROTECTED_EXPR_DEPTH].join(" AND ");
+                let parsed = SearchRequest::try_from(request(at))
+                    .expect("a where condition at the cap is accepted");
+                let _ = SearchKey::from(&parsed);
+            })
+            .expect("test thread spawns")
+            .join()
+            .expect("test thread completes");
     }
 }

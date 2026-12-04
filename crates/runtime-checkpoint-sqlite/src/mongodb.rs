@@ -40,7 +40,7 @@ use runtime_checkpoint_api::{
 
 use crate::{downcast_failed, store_error};
 
-const MONGODB_TABLE_NAME: &str = "spice_sys_mongodb";
+pub(crate) const MONGODB_TABLE_NAME: &str = "spice_sys_mongodb";
 
 /// `MongoDB` resume-token store backed by a `SQLite` accelerator.
 pub struct SqliteMongoCheckpointStore {
@@ -122,7 +122,7 @@ impl MongoCheckpointStore for SqliteMongoCheckpointStore {
         conn.conn
             .call(move |conn: &mut rusqlite::Connection| -> std::result::Result<MongoCheckpointMetadata, rusqlite::Error> {
                 let query = format!(
-                    "SELECT resume_token_json, cluster_time_ts, schema_json, strftime('%s', updated_at) FROM {MONGODB_TABLE_NAME} WHERE dataset_name = ?"
+                    "SELECT resume_token_json, cluster_time_ts, schema_json, CAST(strftime('%s', updated_at) AS INTEGER) FROM {MONGODB_TABLE_NAME} WHERE dataset_name = ?"
                 );
                 let mut stmt = conn.prepare(&query)?;
                 let mut rows = stmt.query([dataset_name])?;

@@ -150,6 +150,10 @@ impl Index for ChunkedSearchIndex {
         self.inner.on_write_failed().await
     }
 
+    async fn truncate(&self) -> Result<(), DataFusionError> {
+        self.inner.truncate().await
+    }
+
     async fn on_write_complete(&self) -> Result<(), DataFusionError> {
         self.replace_window.store(false, Ordering::Release);
         self.inner.on_write_complete().await
@@ -203,6 +207,10 @@ impl Index for ChunkedSearchIndex {
 
     fn write_complete_failure_is_fatal(&self) -> bool {
         self.inner.write_complete_failure_is_fatal()
+    }
+
+    fn requires_rebuild(&self) -> bool {
+        self.inner.requires_rebuild()
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -1238,6 +1246,10 @@ impl Index for ChunkedVectorIndex {
         self.delegate.on_write_failed().await
     }
 
+    async fn truncate(&self) -> Result<(), DataFusionError> {
+        self.delegate.truncate().await
+    }
+
     async fn on_write_complete(&self) -> Result<(), DataFusionError> {
         self.delegate.on_write_complete().await
     }
@@ -1277,6 +1289,10 @@ impl Index for ChunkedVectorIndex {
 
     fn write_complete_failure_is_fatal(&self) -> bool {
         self.inner.write_complete_failure_is_fatal()
+    }
+
+    fn requires_rebuild(&self) -> bool {
+        self.inner.requires_rebuild()
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -1345,9 +1361,8 @@ impl Chunker for DelimChunker {
 #[cfg(test)]
 #[expect(
     clippy::cast_precision_loss,
-    clippy::float_cmp,
     reason = "test data uses small integer values encoded in f32 to verify ordering; \
-              precision and exact equality are both fine in this synthetic setup"
+              precision loss is fine in this synthetic setup"
 )]
 mod tests {
     use super::*;
@@ -1369,7 +1384,10 @@ mod tests {
 
     #[test]
     fn group_rows_by_chunk_budget_empty() {
-        assert!(group_rows_by_chunk_budget(&[], 100).is_empty());
+        assert_eq!(
+            group_rows_by_chunk_budget(&[], 100),
+            [] as [(usize, usize); 0]
+        );
     }
 
     #[test]
@@ -1559,6 +1577,8 @@ mod tests {
         group_remainder_unsupported: bool,
         /// Member batches handed to [`Index::delete_group_remainder`].
         remainders: std::sync::Mutex<Vec<RecordBatch>>,
+        /// How many times [`Index::truncate`] was called.
+        truncates: AtomicUsize,
     }
 
     impl RecordingInner {
@@ -1579,6 +1599,7 @@ mod tests {
                 listings: AtomicUsize::new(0),
                 group_remainder_unsupported: false,
                 remainders: std::sync::Mutex::new(Vec::new()),
+                truncates: AtomicUsize::new(0),
             }
         }
 
@@ -1663,6 +1684,10 @@ mod tests {
         }
         async fn delete_by_keys(&self, keys: RecordBatch) -> DataFusionResult<()> {
             self.deleted.lock().expect("mutex").push(keys);
+            Ok(())
+        }
+        async fn truncate(&self) -> DataFusionResult<()> {
+            self.truncates.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
         fn deletes_by_partial_key(&self) -> bool {
@@ -1878,6 +1903,26 @@ mod tests {
             chunker(),
         );
         assert!(fatal.write_complete_failure_is_fatal());
+    }
+
+    /// A CDC truncate reaches the index a chunked wrapper holds, so its entries go too.
+    #[tokio::test]
+    async fn chunked_indexes_forward_a_truncate() {
+        let chunker = || Arc::new(DelimChunker { delim: ' ' }) as Arc<dyn Chunker>;
+
+        let inner = Arc::new(RecordingInner::new("content"));
+        ChunkedSearchIndex::new(Arc::clone(&inner) as Arc<dyn SearchIndex>, chunker())
+            .truncate()
+            .await
+            .expect("truncate");
+        assert_eq!(inner.truncates.load(Ordering::SeqCst), 1);
+
+        let inner = Arc::new(RecordingInner::new("content"));
+        ChunkedVectorIndex::new(Arc::clone(&inner) as Arc<dyn VectorIndex>, chunker())
+            .truncate()
+            .await
+            .expect("truncate");
+        assert_eq!(inner.truncates.load(Ordering::SeqCst), 1);
     }
 
     /// The start-fatality flag has to forward on its own, not ride along with the
@@ -2257,7 +2302,7 @@ mod tests {
             matches!(err, DataFusionError::NotImplemented(_)),
             "unexpected error: {err}"
         );
-        assert!(inner.deletes().is_empty());
+        assert_eq!(inner.deletes(), [] as [(Vec<String>, Vec<i64>); 0]);
     }
 
     /// Both chunked wrappers must forward the capability — inheriting the trait default would
@@ -3351,7 +3396,7 @@ mod tests {
             .expect("the write lands even though the eviction cannot");
 
         assert_eq!(out.num_rows(), 2);
-        assert!(inner.deletes().is_empty());
+        assert_eq!(inner.deletes(), [] as [(Vec<String>, Vec<i64>); 0]);
     }
 
     #[tokio::test]

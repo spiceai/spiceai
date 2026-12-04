@@ -33,7 +33,7 @@ use crate::http::v1::{
 use runtime_request_context::{Protocol, RequestContext};
 
 #[cfg(feature = "mcp")]
-use super::mcp_transport::{McpOriginPolicy, McpResponse, McpTransport};
+use super::mcp_transport::{McpOriginPolicy, McpResponse, McpSessions, McpTransport};
 use app::App;
 use axum::{extract::State, routing::patch};
 use http::{
@@ -43,13 +43,11 @@ use http::{
 use opentelemetry::KeyValue;
 #[cfg(feature = "mcp")]
 use rmcp::transport::streamable_http_server::{
-    StreamableHttpService, session::local::LocalSessionManager, tower::StreamableHttpServerConfig,
+    StreamableHttpService, tower::StreamableHttpServerConfig,
 };
 #[cfg(feature = "mcp")]
 use runtime_tools::mcp::server::{McpSchemaSnapshot, RuntimeServer};
 use spicepod::component::runtime::CorsConfig;
-#[cfg(feature = "mcp")]
-use spicepod::component::runtime::McpConfig;
 use std::borrow::Cow;
 use std::sync::Arc;
 #[cfg(feature = "mcp")]
@@ -118,6 +116,9 @@ use tower_http::limit::RequestBodyLimitLayer;
         v1::responses::post,
         v1::messages::post,
         v1::messages::count_tokens,
+        v1::gemini::list_models,
+        v1::gemini::get_model,
+        v1::gemini::post,
         v1::models::get,
         v1::workers::get,
         v1::nsql::get_context,
@@ -181,7 +182,7 @@ pub fn get_api_doc() -> utoipa::openapi::OpenApi {
             .name("Mcp-Session-Id")
             .parameter_in(ParameterIn::Header)
             .description(Some(
-                "Legacy-era only (`2025-11-25` and earlier). Session identifier returned on `initialize` and required on subsequent requests in that session. Ignored for `2026-07-28` requests, which are sessionless.",
+                "Legacy-era only (`2025-11-25` and earlier). Session identifier returned on `initialize` and required on subsequent requests in that session, which must come from the principal that created it. Ignored for `2026-07-28` requests, which are sessionless.",
             ))
             .required(Required::False)
             .build();
@@ -267,7 +268,7 @@ selected via the `Accept` header.",
                     "404",
                     utoipa::openapi::ResponseBuilder::new()
                         .description(
-                            "Unknown method, or unknown/expired `Mcp-Session-Id` on a legacy-era request.",
+                            "Unknown method, or unknown/expired `Mcp-Session-Id` on a legacy-era request. A session that another principal created is unknown to the caller.",
                         )
                         .build(),
                 )
@@ -275,9 +276,9 @@ selected via the `Accept` header.",
                     "403",
                     utoipa::openapi::ResponseBuilder::new()
                         .description(
-                            "Forbidden. The `Host` header value is not in the `runtime.mcp.allowed_hosts` list, \
+                            "Forbidden. The `Host` header names a host the runtime does not answer to (see `runtime.allowed_hosts`), \
 or the `Origin` header is not in `runtime.cors.allowed_origins`. \
-Configure `runtime.mcp.allowed_hosts` or `runtime.cors.allowed_origins`. Host `[\"*\"]` disables the Host check. Origin `[\"*\"]` expands to localhost defaults — it does not accept every Origin. A concrete Origin list 403s a mismatched `Origin`.",
+Configure `runtime.allowed_hosts` or `runtime.cors.allowed_origins`. Host `[\"*\"]` disables the Host check. Origin `[\"*\"]` expands to localhost defaults — it does not accept every Origin. A concrete Origin list 403s a mismatched `Origin`.",
                         )
                         .build(),
                 )
@@ -308,7 +309,7 @@ Configure an API key provider in your Spicepod and retry with credentials.",
                 .description(Some(
                     "Legacy-era only (`2025-11-25` and earlier). Open a long-lived server-to-client SSE stream for an MCP session created via `POST /v1/mcp`. \
 `2026-07-28` clients do not use GET; they POST `subscriptions/listen` instead. \
-The `Mcp-Session-Id` header must identify an existing legacy session.",
+The `Mcp-Session-Id` header must identify an existing legacy session that the caller's principal created.",
                 ))
                 .parameter(session_header.clone())
                 .response(
@@ -320,7 +321,9 @@ The `Mcp-Session-Id` header must identify an existing legacy session.",
                 .response(
                     "404",
                     utoipa::openapi::ResponseBuilder::new()
-                        .description("Unknown or expired `Mcp-Session-Id`.")
+                        .description(
+                            "Unknown or expired `Mcp-Session-Id`, or a session that another principal created.",
+                        )
                         .build(),
                 )
                 .response(
@@ -336,7 +339,7 @@ Configure an API key provider in your Spicepod and retry with credentials.",
                     "403",
                     utoipa::openapi::ResponseBuilder::new()
                         .description(
-                            "Forbidden. The `Host` header value is not in the `runtime.mcp.allowed_hosts` list, \
+                            "Forbidden. The `Host` header names a host the runtime does not answer to (see `runtime.allowed_hosts`), \
 or the `Origin` header is not in `runtime.cors.allowed_origins`. Host `[\"*\"]` disables the Host check. Origin `[\"*\"]` expands to localhost defaults — it does not accept every Origin.",
                         )
                         .build(),
@@ -364,7 +367,9 @@ or the `Origin` header is not in `runtime.cors.allowed_origins`. Host `[\"*\"]` 
                 .response(
                     "404",
                     utoipa::openapi::ResponseBuilder::new()
-                        .description("Unknown or already-terminated `Mcp-Session-Id`.")
+                        .description(
+                            "Unknown or already-terminated `Mcp-Session-Id`, or a session that another principal created.",
+                        )
                         .build(),
                 )
                 .response(
@@ -380,7 +385,7 @@ Configure an API key provider in your Spicepod and retry with credentials.",
                     "403",
                     utoipa::openapi::ResponseBuilder::new()
                         .description(
-                            "Forbidden. The `Host` header value is not in the `runtime.mcp.allowed_hosts` list, \
+                            "Forbidden. The `Host` header names a host the runtime does not answer to (see `runtime.allowed_hosts`), \
 or the `Origin` header is not in `runtime.cors.allowed_origins`. Host `[\"*\"]` disables the Host check. Origin `[\"*\"]` expands to localhost defaults — it does not accept every Origin.",
                         )
                         .build(),
@@ -415,10 +420,15 @@ pub(crate) fn routes(
     auth_layer: Option<AuthLayer>,
     cors_config: &CorsConfig,
     metrics_tls: bool,
-    #[cfg(feature = "mcp")] mcp_config: Option<&McpConfig>,
+    request_origin: Arc<super::host_policy::RequestOriginPolicy>,
 ) -> Router {
     // Routes that need a principal with write access. The check is a route layer so it runs
     // after authentication and before each handler's body extractors.
+    #[expect(
+        deprecated,
+        reason = "`POST /v1/packages/generate` is served until it is removed in v2.6"
+    )]
+    let generate_package = post(v1::packages::generate);
     let write_router = Router::new()
         .route("/v1/sql/active", get(v1::queries::list_active))
         .route(
@@ -441,7 +451,7 @@ pub(crate) fn routes(
             "/v1/datasets/{name}/acceleration/snapshots/current",
             post(v1::snapshots::set_current_snapshot),
         )
-        .route("/v1/packages/generate", post(v1::packages::generate))
+        .route("/v1/packages/generate", generate_package)
         .route("/v1/queries/{query_id}/cancel", post(v1::queries::cancel))
         .route_layer(middleware::from_fn(v1::require_write_access));
 
@@ -527,6 +537,13 @@ pub(crate) fn routes(
                 v1::messages::COUNT_TOKENS_PATH,
                 post(v1::messages::count_tokens),
             )
+            .route(v1::gemini::MODELS_PATH, get(v1::gemini::list_models))
+            .route(
+                v1::gemini::MODEL_PATH,
+                get(v1::gemini::get_model)
+                    .post(v1::gemini::post)
+                    .layer(ModelContextLayer),
+            )
             .route("/v1/embeddings", post(v1::embeddings::post))
             .route(
                 "/v1/decisions",
@@ -541,9 +558,12 @@ pub(crate) fn routes(
             .layer(Extension(search))
             .layer(Extension(Arc::clone(&rt.embeds)))
             .layer(Extension(Arc::clone(&rt.workers)))
-            .layer(Extension(rt.responses_llms()))
             .layer(Extension(v1::messages::MessagesModels {
                 messages: rt.messages_llms(),
+                chat: rt.completion_llms(),
+                capabilities: rt.model_capabilities(),
+            }))
+            .layer(Extension(v1::gemini::GeminiModels {
                 chat: rt.completion_llms(),
                 capabilities: rt.model_capabilities(),
             }));
@@ -584,14 +604,14 @@ pub(crate) fn routes(
         // legacy initialize clients still get sessions via `legacy_session_mode`.
         let runtime_arc = Arc::clone(rt);
         let mcp_cors = mcp_origin_cors(config.as_ref(), cors_config);
-        let mcp_config = mcp_server_config(mcp_config, mcp_cors);
+        let mcp_config = mcp_server_config(mcp_cors);
         // Shared with tool registration. rmcp caches `get_tool`'s Option per
         // name (including None); the snapshot epoch rebuilds this service so
         // a miss during startup cannot disable `Mcp-Param-*` after the tool
         // appears.
         let schema_snapshot = Arc::clone(&runtime_arc.mcp_schemas);
         let tools = Arc::clone(&runtime_arc.tools);
-        let sessions = Arc::new(LocalSessionManager::default());
+        let sessions = Arc::new(McpSessions::default());
         let rebuild = {
             let schema_snapshot = Arc::clone(&schema_snapshot);
             let tools = Arc::clone(&tools);
@@ -657,10 +677,20 @@ pub(crate) fn routes(
     authenticated_router =
         authenticated_router.route_layer(RequestBodyLimitLayer::new(DEFAULT_REQUEST_BODY_LIMIT));
 
+    // Inside authentication and the client certificate gate below, so a request
+    // either of them refuses never initializes a component from its headers.
+    authenticated_router = authenticated_router.route_layer(middleware::from_fn_with_state(
+        Arc::clone(&rt.df),
+        load_request_extensions,
+    ));
+
     // If we have an auth layer, add it to the authenticated router
     if let Some(auth_layer) = auth_layer {
         tracing::info!("Enabled API key authentication on HTTP routes");
         authenticated_router = authenticated_router.route_layer(auth_layer);
+        // In front of authentication: the Gemini routes also take the key in `x-goog-api-key`.
+        authenticated_router = authenticated_router
+            .route_layer(middleware::from_fn(v1::gemini::accept_google_api_key));
     }
 
     // mTLS route gate. Wired onto the authenticated router *before* the
@@ -693,9 +723,25 @@ pub(crate) fn routes(
         .merge(authenticated_router)
         .route_layer(middleware::from_fn(super::mtls::mtls_request_layer))
         .route_layer(middleware::from_fn_with_state(rt.status(), check_shutdown))
+        // Before authentication and every handler, so a request addressed to a host or sent
+        // from an origin the runtime does not accept reaches nothing. Inside the error
+        // envelopes and the request metrics, so its 403 is encoded and counted like any other.
+        .route_layer(middleware::from_fn_with_state(
+            request_origin,
+            super::host_policy::check_request_origin,
+        ))
+        // OTLP/HTTP also needs the 403 above as a `google.rpc.Status`; the instance on the
+        // authenticated router encodes the errors of the layers inside it.
+        .route_layer(middleware::from_fn(v1::otlp::encode_layer_errors))
+        // Every `POST /v1/packages/generate` response carries its deprecation headers, including
+        // the shutdown, mTLS, request-origin, auth, write-access, and body-limit rejections
+        // above, so this wraps them.
+        .route_layer(middleware::from_fn(package_generate_deprecation))
         // The Messages API needs every `/v1/messages` error in its error envelope, including the
         // shutdown, mTLS, auth, and body-limit rejections above, so this wraps them.
         .route_layer(middleware::from_fn(v1::messages::encode_layer_errors))
+        // The same for the Gemini API's routes and its error body.
+        .route_layer(middleware::from_fn(v1::gemini::encode_layer_errors))
         .route_layer(middleware::from_fn_with_state(
             Arc::clone(&rt.df),
             track_metrics,
@@ -721,6 +767,17 @@ pub(crate) fn routes(
     router.layer(middleware::from_fn(allow_mcp_param_cors_headers))
 }
 
+/// Every response to the deprecated `POST /v1/packages/generate`, the refusals of the layers in
+/// front of its handler included, carries its `Deprecation` and `Link` headers.
+async fn package_generate_deprecation(req: Request<Body>, next: Next) -> axum::response::Response {
+    let deprecated = req.uri().path() == "/v1/packages/generate";
+    let mut response = next.run(req).await;
+    if deprecated {
+        v1::packages::add_deprecation_headers(response.headers_mut());
+    }
+    response
+}
+
 async fn track_metrics(
     State(df): State<Arc<DataFusion>>,
     Extension(app): Extension<Arc<RwLock<Option<Arc<App>>>>>,
@@ -729,16 +786,10 @@ async fn track_metrics(
     next: Next,
 ) -> impl IntoResponse {
     let app = app.read().await.as_ref().map(Arc::clone);
-    let mut request_context_builder = RequestContext::builder(Protocol::Http)
-        .with_app_opt(app.clone())
-        .from_headers(&headers);
-
-    if let Some(ext) = DatabricksAuthExtension::from_headers(&app, &Some(Arc::clone(&df)), &headers)
-    {
-        request_context_builder = ext.add_from_headers(request_context_builder, &headers);
-    }
     let request_context = Arc::new(
-        request_context_builder
+        RequestContext::builder(Protocol::Http)
+            .with_app_opt(app)
+            .from_headers(&headers)
             .with_extension(DataFusionContextExtension::new(Arc::clone(&df)))
             .build(),
     );
@@ -751,6 +802,7 @@ async fn track_metrics(
     req.extensions_mut().insert(Arc::clone(&request_context));
 
     let request_dimensions = request_context.to_dimensions();
+    let protocol_dimensions = request_context.to_protocol_dimensions();
 
     // Read before the request is handed on: whether a `/v1/sql` stream can carry
     // its `Server-Timing` total as a trailer depends on the request.
@@ -764,9 +816,9 @@ async fn track_metrics(
     };
     let method = http_method_label(req.method());
 
+    let refused = Arc::clone(&request_context);
     let response = Arc::clone(&request_context)
         .scope(async move {
-            request_context.load_extensions().await;
             // Install a drop guard on the request's cancellation token so
             // that if the response body is dropped before the body completes
             // (for example, the client disconnects while a streaming SQL or
@@ -790,6 +842,10 @@ async fn track_metrics(
         .await;
 
     let latency_ms = start.elapsed().as_secs_f64() * 1000.0;
+    let unauthenticated = response.status() == http::StatusCode::UNAUTHORIZED
+        || refused
+            .extension::<super::host_policy::RequestOriginRefused>()
+            .is_some();
     let status = http_status_label(response.status().as_u16());
 
     let mut labels = vec![
@@ -798,7 +854,15 @@ async fn track_metrics(
         KeyValue::new("status", status),
     ];
 
-    labels.extend(request_dimensions);
+    // This layer wraps the auth layer and the host policy, so it also sees the
+    // requests they rejected. Their client dimensions come from headers a caller
+    // chose without proving who it is, so a `401`, or a `403` from the host
+    // policy, carries only the runtime-defined labels.
+    if unauthenticated {
+        labels.extend_from_slice(protocol_dimensions);
+    } else {
+        labels.extend(request_dimensions);
+    }
 
     metrics::REQUESTS_TOTAL.add(1, &labels);
     metrics::REQUESTS.add(1, &labels);
@@ -857,6 +921,31 @@ async fn track_metrics(
     axum::response::Response::from_parts(parts, body)
 }
 
+/// Adds the request extensions its headers carry, such as the Databricks user
+/// tokens of a `spice-databricks-auth` header, and loads them: a Databricks
+/// token initializes the deferred datasets and catalogs that authenticate with
+/// it.
+///
+/// A route layer inside authentication and the client certificate gate, so it
+/// runs only for a request the runtime has authenticated. The credentials a
+/// header carries must not initialize a component, which every later request
+/// shares, on behalf of a caller the runtime refused.
+async fn load_request_extensions(
+    State(df): State<Arc<DataFusion>>,
+    req: Request<Body>,
+    next: Next,
+) -> axum::response::Response {
+    if let Some(request_context) = req.extensions().get::<Arc<RequestContext>>() {
+        if DatabricksAuthExtension::in_headers(req.headers())
+            && let Some(extension) = DatabricksAuthExtension::from_headers(&Some(df), req.headers())
+        {
+            request_context.insert_extension(extension);
+        }
+        request_context.load_extensions().await;
+    }
+    next.run(req).await
+}
+
 /// CORS config that feeds the MCP Origin allow-list.
 ///
 /// `Config.runtime`, when present, replaces the whole spicepod runtime
@@ -871,42 +960,31 @@ fn mcp_origin_cors<'a>(config: &'a config::Config, app_cors: &'a CorsConfig) -> 
         .map_or(app_cors, |runtime| &runtime.cors)
 }
 
-/// Build the MCP [`StreamableHttpServerConfig`] from `runtime.mcp` and
-/// `runtime.cors`.
+/// Build the MCP [`StreamableHttpServerConfig`] from `runtime.cors`.
 ///
-/// Host (`Host` header):
-/// - If `runtime.mcp` is not set or `runtime.mcp.allowed_hosts` is `None` or empty, rmcp
-///   defaults apply (`localhost`, `127.0.0.1`, `::1`). rmcp treats an empty list as
-///   "allow all", so an empty list must not reach it.
-/// - If `runtime.mcp.allowed_hosts` contains `"*"`, host checking is disabled entirely.
-/// - Otherwise the provided list replaces the defaults entirely.
+/// Host (`Host` header): rmcp checks none. The runtime's host policy
+/// ([`super::host_policy`]) checks `Host` on every route, `/v1/mcp` included,
+/// from `runtime.allowed_hosts`, so `/v1/mcp` and the other routes cannot
+/// disagree.
 ///
 /// Origin (`Origin` header), derived from [`CorsConfig::mcp_allowed_origins`]:
 /// - `"*"` or an empty CORS list expands to localhost defaults so the
 ///   rmcp allow-list is never empty (empty accepts every `Origin`).
 /// - A concrete list is the 2026-07-28 Streamable HTTP origin policy:
-///   a mismatched `Origin` is 403; a missing `Origin` still passes. rmcp
-///   matches a portless entry on any port, so [`McpTransport`] also checks
-///   the port of a concrete entry.
+///   a mismatched `Origin` is 403; a missing `Origin` still passes. The
+///   localhost defaults use rmcp's `:*` any-port suffix. [`McpTransport`]
+///   also checks the port of a concrete entry (portless user entries stay
+///   exact-port; they are not rewritten with `:*`).
 ///
 /// `legacy_session_mode` stays on so `initialize` clients still get
 /// `Mcp-Session-Id` sessions. `2026-07-28` requests are always served
 /// statelessly regardless of this flag.
 #[cfg(feature = "mcp")]
-fn mcp_server_config(
-    mcp_config: Option<&McpConfig>,
-    cors_config: &CorsConfig,
-) -> StreamableHttpServerConfig {
-    let config = StreamableHttpServerConfig::default().with_legacy_session_mode(true);
-    let config = match mcp_config.and_then(|c| c.allowed_hosts.as_deref()) {
-        Some(hosts) if hosts.iter().any(|h| h == "*") => config.disable_allowed_hosts(),
-        Some(hosts) if !hosts.is_empty() => {
-            config.with_allowed_hosts(hosts.iter().map(String::as_str))
-        }
-        Some(_) | None => config,
-    };
-
-    config.with_allowed_origins(cors_config.mcp_allowed_origins())
+fn mcp_server_config(cors_config: &CorsConfig) -> StreamableHttpServerConfig {
+    StreamableHttpServerConfig::default()
+        .with_legacy_session_mode(true)
+        .disable_allowed_hosts()
+        .with_allowed_origins(cors_config.mcp_allowed_origins())
 }
 
 /// Rebuilds [`StreamableHttpService`] when [`McpSchemaSnapshot::epoch`]
@@ -1002,7 +1080,7 @@ impl<T: Clone> EpochReloading<T> {
 #[cfg(feature = "mcp")]
 #[derive(Clone)]
 struct EpochReloadingMcpService {
-    state: Arc<EpochReloading<StreamableHttpService<RuntimeServer, LocalSessionManager>>>,
+    state: Arc<EpochReloading<StreamableHttpService<RuntimeServer, McpSessions>>>,
     transport: McpTransport,
 }
 
@@ -1010,10 +1088,7 @@ struct EpochReloadingMcpService {
 impl EpochReloadingMcpService {
     fn new(
         schemas: &Arc<McpSchemaSnapshot>,
-        rebuild: impl Fn() -> StreamableHttpService<RuntimeServer, LocalSessionManager>
-        + Send
-        + Sync
-        + 'static,
+        rebuild: impl Fn() -> StreamableHttpService<RuntimeServer, McpSessions> + Send + Sync + 'static,
         transport: McpTransport,
     ) -> Self {
         let epoch_schemas = Arc::clone(schemas);
@@ -1027,7 +1102,7 @@ impl EpochReloadingMcpService {
         }
     }
 
-    fn current(&self) -> StreamableHttpService<RuntimeServer, LocalSessionManager> {
+    fn current(&self) -> StreamableHttpService<RuntimeServer, McpSessions> {
         self.state.current()
     }
 }
@@ -1073,9 +1148,6 @@ async fn name_rejected_setting(response: McpResponse) -> McpResponse {
         Err(never) => match never {},
     };
     let message = match &bytes[..] {
-        b"Forbidden: Host header is not allowed" => {
-            "Forbidden: Host header is not allowed. Add the host to `runtime.mcp.allowed_hosts`."
-        }
         b"Forbidden: Origin header is not allowed" => {
             "Forbidden: Origin header is not allowed. Add the origin to `runtime.cors.allowed_origins`."
         }
@@ -1188,13 +1260,17 @@ const CORS_ALLOWED_HEADERS: &[&str] = &[
     "anthropic-version",
     "anthropic-beta",
     "anthropic-dangerous-direct-browser-access",
+    // The Gemini API's headers, which Google's web SDK sends on every call: the key in
+    // `x-goog-api-key`, and `x-goog-api-client`.
+    "x-goog-api-key",
+    "x-goog-api-client",
 ];
 
 /// Closed-set `Access-Control-Allow-Headers` when a requested name is
 /// not a valid [`HeaderValue`]. Must stay aligned with
 /// [`CORS_ALLOWED_HEADERS`].
 const CORS_ALLOWED_HEADERS_VALUE: HeaderValue = HeaderValue::from_static(
-    "accept, content-type, authorization, mcp-protocol-version, mcp-method, mcp-name, mcp-session-id, x-api-key, anthropic-version, anthropic-beta, anthropic-dangerous-direct-browser-access",
+    "accept, content-type, authorization, mcp-protocol-version, mcp-method, mcp-name, mcp-session-id, x-api-key, anthropic-version, anthropic-beta, anthropic-dangerous-direct-browser-access, x-goog-api-key, x-goog-api-client",
 );
 
 fn is_allowed_cors_request_header(name: &str) -> bool {
@@ -1767,17 +1843,19 @@ mod epoch_reload_tests {
 }
 
 /// MCP Streamable HTTP `Origin` policy is derived from `runtime.cors`.
-#[cfg(all(test, feature = "mcp"))]
+#[cfg(test)]
+#[cfg(feature = "mcp")]
 mod mcp_origin_tests {
     use super::{
-        CorsConfig, LocalSessionManager, McpConfig, StreamableHttpServerConfig,
-        StreamableHttpService, mcp_origin_cors, mcp_server_config,
+        CorsConfig, StreamableHttpServerConfig, StreamableHttpService, mcp_origin_cors,
+        mcp_server_config,
     };
     use crate::config::Config;
     use http::StatusCode;
     use rmcp::{
         ServerHandler,
-        model::{ProtocolVersion, ServerCapabilities, ServerInfo},
+        model::{ProtocolVersion, ServerCapabilities, ServerConfig},
+        transport::streamable_http_server::session::local::LocalSessionManager,
     };
     use spicepod::component::runtime::Runtime as SpicepodRuntime;
     use std::sync::Arc;
@@ -1793,8 +1871,8 @@ mod mcp_origin_tests {
     struct OriginCheckServer;
 
     impl ServerHandler for OriginCheckServer {
-        fn get_info(&self) -> ServerInfo {
-            ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
+        fn get_info(&self) -> ServerConfig {
+            ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
                 .with_protocol_version(ProtocolVersion::V_2026_07_28)
         }
     }
@@ -1847,7 +1925,7 @@ mod mcp_origin_tests {
 
     #[test]
     fn mcp_server_config_mirrors_cors_allowed_origins() {
-        let config = mcp_server_config(None, &allowlist_cors());
+        let config = mcp_server_config(&allowlist_cors());
         assert_eq!(
             config.allowed_origins,
             vec!["https://app.example.com".to_string()],
@@ -1858,7 +1936,7 @@ mod mcp_origin_tests {
     #[test]
     fn mcp_server_config_default_wildcard_expands_to_localhost() {
         let rmcp_default = StreamableHttpServerConfig::default();
-        let config = mcp_server_config(None, &CorsConfig::default());
+        let config = mcp_server_config(&CorsConfig::default());
         eprintln!(
             "rmcp_default_allowed_origins_empty={}",
             rmcp_default.allowed_origins.is_empty()
@@ -1876,7 +1954,7 @@ mod mcp_origin_tests {
             config
                 .allowed_origins
                 .iter()
-                .any(|o| o == "http://localhost"),
+                .any(|o| o == "http://localhost:*"),
             "default CORS * must install localhost MCP origins, got {:?}",
             config.allowed_origins
         );
@@ -1888,12 +1966,12 @@ mod mcp_origin_tests {
             enabled: true,
             allowed_origins: vec!["*".to_string()],
         };
-        let config = mcp_server_config(None, &cors);
+        let config = mcp_server_config(&cors);
         assert!(
             config
                 .allowed_origins
                 .iter()
-                .any(|o| o == "http://localhost"),
+                .any(|o| o == "http://localhost:*"),
             "wildcard CORS must install localhost MCP origins, got {:?}",
             config.allowed_origins
         );
@@ -1910,36 +1988,16 @@ mod mcp_origin_tests {
                 enabled: true,
                 allowed_origins: vec!["https://override.example".to_string()],
             },
-            mcp: Some(McpConfig {
-                allowed_hosts: Some(vec!["override-host".to_string()]),
-            }),
             ..SpicepodRuntime::default()
         };
         let config = Config::new().with_spicepod_runtime(override_runtime);
         let cors = mcp_origin_cors(&config, &app_cors);
-        eprintln!(
-            "effective_mcp_hosts={:?} effective_mcp_origins={:?} override_ignored={}",
-            config
-                .runtime
-                .as_ref()
-                .and_then(|runtime| runtime.mcp.as_ref())
-                .and_then(|mcp| mcp.allowed_hosts.as_ref()),
-            cors.allowed_origins,
-            cors.allowed_origins == app_cors.allowed_origins
-        );
         assert_eq!(
             cors.allowed_origins,
             vec!["https://override.example".to_string()],
             "MCP Origin must use Config.runtime.cors, not the app spicepod"
         );
-        let mcp = mcp_server_config(
-            config
-                .runtime
-                .as_ref()
-                .and_then(|runtime| runtime.mcp.as_ref()),
-            cors,
-        );
-        assert_eq!(mcp.allowed_hosts, vec!["override-host".to_string()]);
+        let mcp = mcp_server_config(cors);
         assert_eq!(
             mcp.allowed_origins,
             vec!["https://override.example".to_string()]
@@ -1958,15 +2016,12 @@ mod mcp_origin_tests {
     }
 
     #[test]
-    fn mcp_server_config_still_sets_allowed_hosts() {
-        let mcp = McpConfig {
-            allowed_hosts: Some(vec!["spice-test.local".to_string()]),
-        };
-        let config = mcp_server_config(Some(&mcp), &CorsConfig::default());
-        assert_eq!(
-            config.allowed_hosts,
-            vec!["spice-test.local".to_string()],
-            "Host allow-list must stay independent of the CORS origin policy"
+    fn mcp_server_config_leaves_hosts_to_the_runtime_host_policy() {
+        let config = mcp_server_config(&CorsConfig::default());
+        assert!(
+            config.allowed_hosts.is_empty(),
+            "rmcp must check no Host: the runtime's host policy checks every route, `/v1/mcp` included, got {:?}",
+            config.allowed_hosts
         );
     }
 
@@ -1994,7 +2049,7 @@ mod mcp_origin_tests {
 
     #[tokio::test]
     async fn default_cors_wildcard_rejects_disallowed_origin_post() {
-        let config = mcp_server_config(None, &CorsConfig::default());
+        let config = mcp_server_config(&CorsConfig::default());
         let status = post_mcp_with_origin(config, Some("https://evil.example")).await;
         eprintln!(
             "origin_https_evil_example_accepted={}",
@@ -2009,7 +2064,7 @@ mod mcp_origin_tests {
 
     #[tokio::test]
     async fn default_cors_wildcard_accepts_localhost_origin_post() {
-        let config = mcp_server_config(None, &CorsConfig::default());
+        let config = mcp_server_config(&CorsConfig::default());
         let status = post_mcp_with_origin(config, Some("http://localhost:8090")).await;
         assert_ne!(
             status,
@@ -2019,12 +2074,34 @@ mod mcp_origin_tests {
     }
 
     #[tokio::test]
+    async fn default_cors_wildcard_accepts_localhost_non_default_port_post() {
+        let config = mcp_server_config(&CorsConfig::default());
+        assert!(
+            config
+                .allowed_origins
+                .iter()
+                .any(|origin| origin == "http://localhost:*"),
+            "default MCP origins must carry rmcp's `:*` suffix, got {:?}",
+            config.allowed_origins
+        );
+        let status = post_mcp_with_origin(config, Some("http://localhost:5173")).await;
+        // This helper talks to rmcp's Streamable HTTP service directly. A
+        // sessionless unknown-tool call returns 404, not 200. 403 would mean
+        // the Origin was rejected.
+        assert_eq!(
+            status,
+            StatusCode::NOT_FOUND,
+            "Origin http://localhost:5173 must pass the default CORS * MCP allow-list (rmcp answers this helper with 404, not 403), got {status}"
+        );
+    }
+
+    #[tokio::test]
     async fn empty_cors_list_rejects_disallowed_origin_post() {
         let cors = CorsConfig {
             enabled: true,
             allowed_origins: vec![],
         };
-        let config = mcp_server_config(None, &cors);
+        let config = mcp_server_config(&cors);
         let status = post_mcp_with_origin(config, Some("https://evil.example")).await;
         assert_eq!(
             status,
@@ -2039,7 +2116,7 @@ mod mcp_origin_tests {
             enabled: true,
             allowed_origins: vec![],
         };
-        let config = mcp_server_config(None, &cors);
+        let config = mcp_server_config(&cors);
         let status = post_mcp_with_origin(config, Some("http://localhost:8090")).await;
         assert_ne!(
             status,
@@ -2050,7 +2127,7 @@ mod mcp_origin_tests {
 
     #[tokio::test]
     async fn cors_allowlist_rejects_disallowed_origin_post() {
-        let config = mcp_server_config(None, &allowlist_cors());
+        let config = mcp_server_config(&allowlist_cors());
         let status = post_mcp_with_origin(config, Some("https://evil.example")).await;
         assert_eq!(
             status,
@@ -2061,7 +2138,7 @@ mod mcp_origin_tests {
 
     #[tokio::test]
     async fn cors_allowlist_accepts_matching_origin_post() {
-        let config = mcp_server_config(None, &allowlist_cors());
+        let config = mcp_server_config(&allowlist_cors());
         let status = post_mcp_with_origin(config, Some("https://app.example.com")).await;
         assert_ne!(
             status,
@@ -2072,7 +2149,7 @@ mod mcp_origin_tests {
 
     #[tokio::test]
     async fn cors_allowlist_accepts_missing_origin_post() {
-        let config = mcp_server_config(None, &allowlist_cors());
+        let config = mcp_server_config(&allowlist_cors());
         let status = post_mcp_with_origin(config, None).await;
         assert_ne!(
             status,

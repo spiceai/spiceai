@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-use std::sync::Arc;
+use std::{collections::HashSet, sync::Arc};
 
 use app::{App, AppBuilder};
 use spicepod::component::{
@@ -61,6 +61,7 @@ fn start_time_only_changes(
         task_history,
         auth,
         cors,
+        allowed_hosts,
         flight,
         mcp,
         // Applied on reload: `shutdown_timeout` is read from the current app
@@ -122,6 +123,12 @@ fn start_time_only_changes(
             start_time_auth(auth.as_ref()) != start_time_auth(current.auth.as_ref()),
         ),
         ("runtime.cors", Process, *cors != current.cors),
+        // Read once when the HTTP listener starts.
+        (
+            "runtime.allowed_hosts",
+            Process,
+            *allowed_hosts != current.allowed_hosts,
+        ),
         (
             "runtime.flight",
             ProcessAndRecreatedComponents,
@@ -230,6 +237,15 @@ fn start_time_query(query: Option<&Query>) -> Query {
     query
 }
 
+/// The warning for a reload that changes the `secrets:` stores. The stores are
+/// loaded once, when spiced starts, so every component keeps resolving its
+/// references through the stores it started with.
+fn reload_secrets_warning(current: &App, new: &App) -> Option<&'static str> {
+    (current.secrets != new.secrets).then_some(
+        "`secrets` changed, but secret stores are loaded when spiced starts: the previous stores stay in effect, also for the components this reload recreates. Restart spiced to apply it.",
+    )
+}
+
 fn warn_on_start_time_only_changes(current: &SpicepodRuntime, new: &SpicepodRuntime) {
     for (section, scope) in start_time_only_changes(current, new) {
         match scope {
@@ -269,8 +285,8 @@ impl Runtime {
     }
 
     /// Hot-apply a new [`App`] to the running runtime, reconciling catalogs,
-    /// datasets, views, models, functions, and (without the `models` feature)
-    /// workers against the currently-loaded app.
+    /// embedding models, rerankers, datasets, views, tools, functions, models,
+    /// and (with the `models` feature) workers against the currently-loaded app.
     ///
     /// This is the diff-based reconcile the pods watcher performs when a
     /// spicepod file changes on disk, and the one a Spice Cloud deployment takes
@@ -313,41 +329,91 @@ impl Runtime {
         current_app: Option<&Arc<App>>,
         new_app: Arc<App>,
     ) -> bool {
+        let mut models_to_reload = None;
         if let Some(current_app) = current_app {
             if *current_app == new_app {
                 return false;
             }
 
-            tracing::debug!("Updated pods information: {new_app:?}");
-            tracing::debug!("Previous pods information: {current_app:?}");
-
             // Most of `runtime.*` sizes or builds something that is already
             // running. Say so rather than silently ignoring the edit.
             warn_on_start_time_only_changes(&current_app.runtime, &new_app.runtime);
+            if let Some(warning) = reload_secrets_warning(current_app, &new_app) {
+                tracing::warn!("{warning}");
+            }
+            crate::log_refused_components(&new_app, Some(current_app));
 
             Arc::clone(&self)
                 .apply_catalog_diff(current_app, &new_app)
                 .await;
-            Arc::clone(&self)
+            // Before datasets: a dataset that uses a changed embedding model reloads with it.
+            self.apply_embedding_diff(current_app, &new_app).await;
+            self.apply_reranker_diff(current_app, &new_app).await;
+            let reloaded_datasets = Arc::clone(&self)
                 .apply_dataset_diff(current_app, &new_app)
                 .await;
-            Arc::clone(&self)
-                .apply_view_diff(current_app, &new_app)
-                .await;
-            self.apply_model_diff(current_app, &new_app).await;
+            // Tools and functions first: a model gets its tools when it loads.
+            let changed_tools = self.apply_tool_diff(current_app, &new_app).await;
             crate::datafusion::udf::apply_function_diff(&self, current_app, &new_app).await;
+            let changed_function_tools = changed_function_tools(current_app, &new_app);
+            let loaded_models = self.apply_model_diff(current_app, &new_app).await;
+            // After functions and models: a view that calls one registers with the new one.
+            Arc::clone(&self)
+                .apply_view_diff(current_app, &new_app, &reloaded_datasets)
+                .await;
+            let changed_embeddings =
+                crate::init::embedding::changed_embeddings(current_app, &new_app);
+            models_to_reload = Some((
+                changed_tools,
+                changed_function_tools,
+                changed_embeddings,
+                loaded_models,
+            ));
 
-            if !cfg!(feature = "models") {
+            if cfg!(feature = "models") {
                 Arc::clone(&self)
                     .apply_worker_diff(current_app, &new_app)
                     .await;
             }
         }
 
-        *self.app.write().await = Some(new_app);
+        *self.app.write().await = Some(Arc::clone(&new_app));
+        self.search_primary_keys.update(Arc::clone(&self.app)).await;
+
+        // After the swap: `auto` and `all` resolve against the installed app's `tools:`.
+        if let Some((changed_tools, changed_function_tools, changed_embeddings, loaded_models)) =
+            models_to_reload
+        {
+            self.reload_models_using_tools(
+                &new_app,
+                &changed_tools,
+                &changed_function_tools,
+                &changed_embeddings,
+                &loaded_models,
+            )
+            .await;
+        }
 
         true
     }
+}
+
+/// Names of the functions exposed as tools that `new_app` adds, removes or changes.
+fn changed_function_tools(current_app: &App, new_app: &App) -> HashSet<String> {
+    let enabled_changed =
+        current_app.runtime.functions.enabled != new_app.runtime.functions.enabled;
+    current_app
+        .functions
+        .iter()
+        .chain(&new_app.functions)
+        .filter(|f| f.as_tool)
+        .filter(|f| {
+            enabled_changed
+                || current_app.functions.iter().find(|c| c.name == f.name)
+                    != new_app.functions.iter().find(|n| n.name == f.name)
+        })
+        .map(|f| f.name.clone())
+        .collect()
 }
 
 #[cfg(test)]
@@ -497,6 +563,12 @@ mod tests {
                 Box::new(|rt: &mut SpicepodRuntime| rt.cors.enabled = true),
             ),
             (
+                "runtime.allowed_hosts",
+                Box::new(|rt: &mut SpicepodRuntime| {
+                    rt.allowed_hosts = Some(vec!["spice.internal".to_string()]);
+                }),
+            ),
+            (
                 "runtime.flight",
                 Box::new(|rt: &mut SpicepodRuntime| {
                     rt.flight = Some(Flight {
@@ -634,7 +706,7 @@ mod tests {
 
     #[test]
     fn an_unchanged_runtime_reports_nothing() {
-        assert!(changed_sections(|_| {}).is_empty());
+        assert_eq!(changed_sections(|_| {}), [] as [&str; 0]);
     }
 
     /// Settings that apply on a reload: reporting them would tell the operator
@@ -921,5 +993,38 @@ mod tests {
         });
         let captured = logs.0.lock().clone();
         String::from_utf8_lossy(&captured).into_owned()
+    }
+
+    /// `/v1/search` and `vector_search` read the `row_id` keys of the installed app.
+    #[tokio::test]
+    async fn a_reload_updates_the_search_primary_keys() {
+        let docs: spicepod::component::dataset::Dataset = serde_json::from_value(serde_json::json!({
+            "from": "file:data.csv",
+            "name": "docs",
+            "columns": [{"name": "body", "full_text_search": {"enabled": true, "row_id": "id"}}],
+        }))
+        .expect("a valid dataset");
+        let rt = Arc::new(crate::Runtime::builder().build().await);
+        let docs_ref = datafusion::common::TableReference::parse_str("docs")
+            .resolve(
+                crate::datafusion::SPICE_DEFAULT_CATALOG,
+                crate::datafusion::SPICE_DEFAULT_SCHEMA,
+            )
+            .into();
+
+        assert!(
+            Arc::clone(&rt)
+                .apply_app(Arc::new(
+                    app::AppBuilder::new("search_keys")
+                        .with_dataset(docs)
+                        .build()
+                ))
+                .await
+        );
+
+        assert_eq!(
+            rt.search_primary_keys.get(&docs_ref),
+            Some(vec!["id".to_string()])
+        );
     }
 }

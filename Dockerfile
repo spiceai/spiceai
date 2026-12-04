@@ -1,12 +1,12 @@
-#syntax=docker/dockerfile:1.2
-ARG RUST_VERSION=1.98.1
-FROM rust:${RUST_VERSION}-slim-trixie as build
+#syntax=docker/dockerfile:1.2@sha256:e2a8561e419ab1ba6b2fe6cbdf49fd92b95912df1cf7d313c3e2230a333fdbcc
+# Keep the rust tag on the channel in rust-toolchain.toml.
+FROM rust:1.99.1-slim-trixie@sha256:f6c4a35d21dbb3c89d7a8d056c193e94fc09037f2b58dd858b09c39a47dd02d7 as build
 
 # cache mounts below may already exist and owned by root
 USER root
 
 RUN apt update \
-    && apt install --yes pkg-config libssl-dev build-essential libsqlite3-dev cmake protobuf-compiler unixodbc-dev clang lld libclang-dev \
+    && apt install --yes pkg-config libssl-dev build-essential libsqlite3-dev cmake protobuf-compiler unixodbc-dev clang lld libclang-dev curl \
     && rm -rf /var/lib/{apt,dpkg,cache,log}
 
 COPY . /build
@@ -34,14 +34,31 @@ RUN \
       *) export CFLAGS="-O3 -ffunction-sections -fdata-sections -fPIC" ;; \
     esac && \
     if [ "${CARGO_NO_DEFAULT_FEATURES}" = "true" ]; then \
-      cargo build --profile "${RUST_PROFILE}" --no-default-features ${CARGO_FEATURES:+--features ${CARGO_FEATURES}}; \
+      cargo build --locked --profile "${RUST_PROFILE}" --no-default-features ${CARGO_FEATURES:+--features ${CARGO_FEATURES}}; \
     else \
-      cargo build --profile ${RUST_PROFILE} --features ${CARGO_FEATURES:-default}; \
+      cargo build --locked --profile ${RUST_PROFILE} --features ${CARGO_FEATURES:-default}; \
     fi && \
     cp /build/target/${RUST_PROFILE}/spiced /root/spiced && \
     cp "$(find /build/target -name libpdfium.so -print -quit)" /root/libpdfium.so
 
-FROM debian:trixie-slim as sandbox-setup
+# `duckdb:` and `ducklake:` datasets read through the DuckDB library installed
+# on the host, loaded by name at runtime. Keep DUCKDB_VERSION at the newest
+# release test/duckdb_versions.json lists.
+ARG DUCKDB_VERSION=2.0.1
+ARG DUCKDB_SHA256_AMD64=e25502612fed533a243b61f23a2a574daad030e7e88906222a5f0ab30d06769e
+ARG DUCKDB_SHA256_ARM64=811e8b4d0226f5e531f583aadc798070ffb33b350e3823be563a2ebeb2c68593
+RUN set -eux; \
+    case "${TARGETARCH}" in \
+      amd64|"") duckdb_platform=linux-amd64; duckdb_sha256="${DUCKDB_SHA256_AMD64}" ;; \
+      arm64) duckdb_platform=linux-arm64; duckdb_sha256="${DUCKDB_SHA256_ARM64}" ;; \
+      *) echo "Unsupported TARGETARCH for libduckdb: ${TARGETARCH}" >&2; exit 1 ;; \
+    esac; \
+    curl -fSLo /tmp/libduckdb.tar.gz "https://github.com/duckdb/duckdb/releases/download/v${DUCKDB_VERSION}/duckdb-shared-libs-${duckdb_platform}.tar.gz"; \
+    echo "${duckdb_sha256}  /tmp/libduckdb.tar.gz" | sha256sum -c -; \
+    tar -C /root -xzf /tmp/libduckdb.tar.gz libduckdb.so; \
+    rm -f /tmp/libduckdb.tar.gz
+
+FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 as sandbox-setup
 
 ARG CARGO_FEATURES
 
@@ -89,6 +106,12 @@ RUN ldd /spice_sandbox/usr/local/bin/spiced | grep -o '/[^ ]*' | xargs -I '{}' s
 # Copy PDFium's own shared-library dependencies (they are a subset of spiced's,
 # but sweep explicitly since ldd on spiced does not see the dlopen'd PDFium)
 RUN ldd /spice_sandbox/usr/local/bin/libpdfium.so | grep -o '/[^ ]*' | xargs -I '{}' sh -c 'mkdir -p /spice_sandbox/$(dirname "{}") && cp "{}" "/spice_sandbox{}"'
+
+# Copy libduckdb, loaded by name at runtime for `duckdb:` and `ducklake:`, onto
+# the default library path, with its own shared-library dependencies (ldd on
+# spiced does not see it)
+COPY --from=build /root/libduckdb.so /spice_sandbox/usr/lib/libduckdb.so
+RUN ldd /spice_sandbox/usr/lib/libduckdb.so | grep -o '/[^ ]*' | sed 's/[:)]$//' | grep -v '^/spice_sandbox' | sort -u | xargs -I '{}' sh -c 'mkdir -p /spice_sandbox/$(dirname "{}") && cp "{}" "/spice_sandbox{}"'
 
 # Copy additional required libraries
 RUN find /lib /usr/lib -name 'libpthread.so.0' -exec sh -c 'mkdir -p /spice_sandbox/$(dirname "{}") && cp "{}" "/spice_sandbox{}"' \;

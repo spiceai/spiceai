@@ -48,6 +48,7 @@ use runtime_udfs_api::deny_spice_specific_functions;
 use spark_connect_rs::errors::SparkError;
 use spark_connect_rs::{SparkSession, SparkSessionBuilder, client::ChannelBuilder, functions::col};
 use tokio::sync::{Mutex, RwLock};
+use util::sql_string_literal::{BackslashEscapedStrings, QuoteEscape, refuse_variable_reference};
 use uuid::Uuid;
 
 use std::error::Error;
@@ -577,12 +578,15 @@ fn expr_to_sql(expr: &Expr) -> DataFusionResult<String> {
     // Spark Connect parses pushed-down filters as Spark SQL (see `DataFrame::filter` below), which
     // quotes identifiers with backticks. `DefaultDialect` would emit double-quoted identifiers,
     // which Spark interprets as string literals, breaking case-sensitive or keyword column refs.
-    let dialect = CustomDialectBuilder::new()
-        .with_identifier_quote_style('`')
-        .build();
-    Unparser::new(&dialect)
-        .expr_to_sql(expr)
-        .map(|expr| expr.to_string())
+    let dialect = BackslashEscapedStrings::new(
+        CustomDialectBuilder::new()
+            .with_identifier_quote_style('`')
+            .build(),
+        QuoteEscape::Unicode,
+    );
+    let sql = Unparser::new(&dialect).expr_to_sql(expr)?.to_string();
+    refuse_variable_reference(&sql)?;
+    Ok(sql)
 }
 
 impl DisplayAs for SparkConnectExecutionPlan {
@@ -723,6 +727,33 @@ pub(super) async fn acquire_rate_controller_permit(
 mod tests {
     use super::*;
 
+    #[test]
+    fn pushed_filter_string_literals_read_back_as_their_value() {
+        use util::sql_string_literal::test_support::{
+            UNICODE_QUOTE_LITERALS, assert_string_literals, read_spark,
+        };
+
+        assert_string_literals(
+            |expr| expr_to_sql(expr).expect("unparse"),
+            "`c`",
+            UNICODE_QUOTE_LITERALS,
+            read_spark,
+        );
+    }
+
+    #[test]
+    fn pushed_filters_holding_a_variable_reference_are_refused() {
+        use util::sql_string_literal::test_support::{
+            assert_no_variable_reference_sent, variable_reference_filters,
+        };
+
+        let (refused, literal) = variable_reference_filters();
+        for filter in &refused {
+            assert_no_variable_reference_sent(expr_to_sql(filter));
+        }
+        expr_to_sql(&literal).expect("a string literal that holds ${ is sent");
+    }
+
     const TEST_CONNECTION: &str = "sc://dbc-abcd.cloud.databricks.com:443/;use_ssl=true;user_id=spice.ai;session_id=00000000-0000-0000-0000-000000000001;token=secret-token;x-databricks-cluster-id=cluster-123;user_agent=SpiceAI_OSS/1.0;";
 
     /// A Spice-only UDF over a Spark Connect table must be evaluated locally,
@@ -731,7 +762,7 @@ mod tests {
     /// `SparkConnectTableProvider`'s `SQLExecutor` overrode no
     /// `can_execute_plan`, so the default `true` federated every plan and
     /// Spark answered
-    /// `[UNRESOLVED_ROUTINE] Cannot resolve routine \`spice_only_udf\``. The
+    /// `` [UNRESOLVED_ROUTINE] Cannot resolve routine `spice_only_udf` ``. The
     /// same executor is what the Databricks `spark_connect` mode federates
     /// through, on both the dataset and the `catalogs:` path. Regression test
     /// for #13664.
@@ -1245,6 +1276,14 @@ mod tests {
     /// accessor the same patch added, which
     /// `a_non_tls_connection_string_resolves_to_an_http_endpoint` calls and the
     /// compiler therefore requires.
+    ///
+    /// `with_native_roots` reads the trust store `SSL_CERT_FILE` names when it is
+    /// set (`rustls_native_certs::load_native_certs`), and the platform's
+    /// otherwise. The test points it at a repository fixture: on macOS the
+    /// platform store is read through the system keychain, and while the rest of
+    /// the suite ran alongside, that read took about 14s or returned no
+    /// certificate at all (`NativeCertsNotFound`), which says nothing about
+    /// whether TLS is configured.
     #[tokio::test]
     async fn a_tls_spark_endpoint_is_dialled_with_a_tls_handshake() {
         use tokio::io::AsyncReadExt;
@@ -1254,6 +1293,20 @@ mod tests {
         /// then the two-byte legacy protocol version, `0x03 0x01` for every version
         /// a `ClientHello` may announce (RFC 8446 §5.1).
         const TLS_HANDSHAKE: u8 = 0x16;
+
+        require_process_per_test("This test sets `SSL_CERT_FILE` for its process");
+        // SAFETY: nextest runs this test in a process of its own (checked
+        // above), and nothing has spawned a thread that reads the environment
+        // yet.
+        unsafe {
+            std::env::set_var(
+                "SSL_CERT_FILE",
+                concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../test/tls/spiced_root_cert.pem"
+                ),
+            );
+        }
 
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
@@ -1283,22 +1336,33 @@ mod tests {
         // on the other end speaks TLS, so the handshake never completes and
         // `build` would wait forever.
         let connection = format!("sc://127.0.0.1:{port}/;use_ssl=true;user_id=spice.ai");
-        drop(tokio::spawn(async move {
-            let _ = SparkSessionBuilder::remote(&connection)
+        let session = tokio::spawn(async move {
+            SparkSessionBuilder::remote(&connection)
                 .expect("a connection string with use_ssl=true should parse")
                 .build()
-                .await;
-        }));
+                .await
+                .map(drop)
+        });
 
-        let first = tokio::time::timeout(std::time::Duration::from_secs(10), accepted)
-            .await
-            .expect(
-                "no TLS record header within 10s: either nothing was dialled, because tonic \
-                 refuses an https endpoint it has no TLS configuration for, or the peer opened \
-                 the connection and stopped part-way through the record header",
-            )
-            .expect("the accept task panicked")
-            .expect("the accept task saw no connection");
+        // The outcome decides the wait, not a deadline: the test waits for
+        // whichever comes first, the endpoint's first bytes or `build` ending.
+        // Once `build` dials over TLS it cannot end on its own, because this
+        // listener never completes the handshake; it ends first only when it
+        // did not dial over TLS, as when a plaintext connect succeeds or `tonic`
+        // refuses to configure TLS, and the panic then says what it returned. A
+        // dial that never starts is left to the test runner's timeout. `biased`
+        // checks the bytes first, because the accept task dropping its stream
+        // is what ends a TLS `build`.
+        let first = tokio::select! {
+            biased;
+            accepted = accepted => accepted
+                .expect("the accept task panicked")
+                .expect("the accept task saw no connection"),
+            ended = session => panic!(
+                "build ended before the endpoint received a TLS record header, so the \
+                 endpoint was not dialled over TLS: {ended:?}"
+            ),
+        };
 
         assert!(
             !first.is_empty(),
@@ -1316,6 +1380,16 @@ mod tests {
             first.get(1),
             Some(&0x03),
             "the record announced a protocol version no TLS ClientHello uses: {first:02x?}"
+        );
+    }
+
+    /// Require nextest's process isolation before changing process-global state.
+    fn require_process_per_test(why: &str) {
+        assert!(
+            std::env::var("NEXTEST_EXECUTION_MODE").as_deref() == Ok("process-per-test"),
+            "{why}, so it must run in a process of its own. Run it with \
+             `cargo nextest run -p data_components --lib <test name>`: plain \
+             `cargo test` runs tests on threads of one process"
         );
     }
 

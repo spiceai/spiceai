@@ -17,7 +17,10 @@ limitations under the License.
 use std::{
     any::Any,
     collections::{BTreeSet, HashMap},
-    sync::{Arc, OnceLock},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use crate::maintained_aggregate::{MaintainedAggregateRegistry, PredicateConjuncts};
@@ -64,30 +67,166 @@ use vortex_datafusion::VortexSource;
 /// segment files deleted out from under it by a concurrent compaction. This replaces
 /// the brittle time-based grace, which a query slower than the grace would outlive.
 ///
-/// Correctness rests on the listing-flip invariant: a scan captures its snapshot ids
-/// under `listing_fence.read()`, and a compaction's flip takes `listing_fence.write()`,
+/// Object-native data files instead use retention T; these references do not
+/// hold back their retirement sweep.
+///
+/// Correctness of snapshot-folder cleanup rests on the listing-flip invariant:
+/// a scan captures its snapshot ids under `listing_fence.read()`, and a compaction's flip takes `listing_fence.write()`,
 /// so after the flip no NEW scan can reference the superseded snapshot — its ref-count
 /// only decreases, and cleanup that observes count 0 can delete it safely.
 #[derive(Debug)]
 pub(crate) struct SnapshotScanRef {
-    refs: Arc<Mutex<HashMap<String, usize>>>,
+    refs: Arc<Mutex<SnapshotScanRefs>>,
     snapshot_ids: Vec<String>,
+    /// The latest time, in [`crate::boot_clock::now_ns`] nanoseconds, at which
+    /// the captured files were known to be current (see
+    /// [`Self::files_current_at`]); `0` when never. Only moves forward.
+    current_at_boot_ns: AtomicU64,
+}
+
+/// When a scan of a table that serves another instance's writes must stop
+/// reading: a file named by a view confirmed current at `X` stays in storage
+/// until at least `X + retention`, because the commit that removes it comes
+/// after `X` and the writer keeps a removed file for the data-file retention
+/// after its sweep observes the removal (see
+/// [`crate::metastore_layout::data_file_retention`]). A scan still reading
+/// past the latest such `X` of its guard plus the retention stops with
+/// [`crate::dataset_storage::QueryReadError::OutlivedFiles`] rather than read
+/// a file that may be reclaimed.
+///
+/// Whether a scan is limited is decided when it is planned, and carried by
+/// its plan ([`CayenneAccelerationExec::with_read_deadline`]): a view is
+/// cached across a change of role, and a scan planned while this instance
+/// writes the table is not limited by what an earlier scan of the same view
+/// needed.
+///
+/// Time is read on [`crate::boot_clock::now_ns`], which counts host suspend
+/// as the writer's reclaim does; `Instant` does not on Linux and macOS. A
+/// guard never confirmed current, or a clock that cannot be read, counts as
+/// past the deadline, as the writer's gate refuses writes then.
+#[derive(Debug, Clone)]
+pub(crate) struct ReadDeadline {
+    retention: std::time::Duration,
+    dataset: Arc<str>,
+}
+
+impl ReadDeadline {
+    pub(crate) fn new(retention: std::time::Duration, dataset: Arc<str>) -> Self {
+        Self { retention, dataset }
+    }
+
+    /// Whether a scan whose files were last known current at
+    /// `current_at_boot_ns` (`0`: never) must stop.
+    fn passed(&self, current_at_boot_ns: u64) -> bool {
+        if current_at_boot_ns == 0 {
+            return true;
+        }
+        let Some(now) = crate::boot_clock::now_ns() else {
+            return true;
+        };
+        let retention = u64::try_from(self.retention.as_nanos()).unwrap_or(u64::MAX);
+        now >= current_at_boot_ns.saturating_add(retention)
+    }
+
+    fn error(&self) -> DataFusionError {
+        DataFusionError::External(Box::new(
+            crate::dataset_storage::QueryReadError::OutlivedFiles {
+                dataset: self.dataset.to_string(),
+                retention: self.retention,
+            },
+        ))
+    }
+}
+
+/// A scan's output, stopped with [`ReadDeadline::error`] once its deadline
+/// passes: checked before each read of the input, so no read starts after
+/// it, and applied to an input error that arrives after it, which may be a
+/// file reclaimed under a read that started just before. The deadline is
+/// read from `guard` at each check, so a later confirmation of the same
+/// files extends a scan already running.
+struct ReadDeadlineStream {
+    input: SendableRecordBatchStream,
+    guard: Arc<SnapshotScanRef>,
+    deadline: ReadDeadline,
+    stopped: bool,
+}
+
+impl ReadDeadlineStream {
+    fn passed(&self) -> bool {
+        self.deadline.passed(self.guard.current_at_boot_ns())
+    }
+}
+
+impl futures::Stream for ReadDeadlineStream {
+    type Item = Result<arrow::record_batch::RecordBatch>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        if self.stopped {
+            return std::task::Poll::Ready(None);
+        }
+        if self.passed() {
+            self.stopped = true;
+            return std::task::Poll::Ready(Some(Err(self.deadline.error())));
+        }
+        match self.input.poll_next_unpin(cx) {
+            std::task::Poll::Ready(Some(Err(_))) if self.passed() => {
+                self.stopped = true;
+                std::task::Poll::Ready(Some(Err(self.deadline.error())))
+            }
+            other => other,
+        }
+    }
+}
+
+impl datafusion_execution::RecordBatchStream for ReadDeadlineStream {
+    fn schema(&self) -> SchemaRef {
+        self.input.schema()
+    }
+}
+
+/// Per-snapshot scan refcounts for snapshot-folder cleanup.
+#[derive(Debug, Default)]
+pub(crate) struct SnapshotScanRefs {
+    pub(crate) snapshots: HashMap<String, usize>,
 }
 
 impl SnapshotScanRef {
-    /// Increment the in-flight-scan ref-count for each snapshot id and return a
-    /// guard that decrements them on drop.
-    pub(crate) fn new(
-        refs: Arc<Mutex<HashMap<String, usize>>>,
-        snapshot_ids: Vec<String>,
-    ) -> Arc<Self> {
+    /// Increment the in-flight-scan ref-count for each snapshot id and return
+    /// a guard that releases the references on drop.
+    pub(crate) fn new(refs: Arc<Mutex<SnapshotScanRefs>>, snapshot_ids: Vec<String>) -> Arc<Self> {
         {
             let mut map = refs.lock();
             for id in &snapshot_ids {
-                *map.entry(id.clone()).or_insert(0) += 1;
+                *map.snapshots.entry(id.clone()).or_insert(0) += 1;
             }
         }
-        Arc::new(Self { refs, snapshot_ids })
+        Arc::new(Self {
+            refs,
+            snapshot_ids,
+            current_at_boot_ns: AtomicU64::new(0),
+        })
+    }
+
+    /// Record that the captured files were current at `boot_ns`
+    /// ([`crate::boot_clock::now_ns`]; `None` when the clock could not be
+    /// read, which records nothing): when a read of the dataset head that
+    /// found this guard's view current was sent, or when the instance that
+    /// writes the table captured it. Keeps the latest time recorded: the
+    /// guard is shared by every scan planned from its view, and a later
+    /// confirmation keeps the same files for longer, including for a scan
+    /// already running.
+    pub(crate) fn files_current_at(&self, boot_ns: Option<u64>) {
+        if let Some(boot_ns) = boot_ns {
+            self.current_at_boot_ns
+                .fetch_max(boot_ns.max(1), Ordering::AcqRel);
+        }
+    }
+
+    fn current_at_boot_ns(&self) -> u64 {
+        self.current_at_boot_ns.load(Ordering::Acquire)
     }
 }
 
@@ -95,10 +234,10 @@ impl Drop for SnapshotScanRef {
     fn drop(&mut self) {
         let mut map = self.refs.lock();
         for id in &self.snapshot_ids {
-            if let Some(count) = map.get_mut(id) {
+            if let Some(count) = map.snapshots.get_mut(id) {
                 *count = count.saturating_sub(1);
                 if *count == 0 {
-                    map.remove(id);
+                    map.snapshots.remove(id);
                 }
             }
         }
@@ -126,6 +265,11 @@ pub struct CayenneAccelerationExec {
     /// `with_fetch`, `try_swapping_with_projection`, `reset_state`) or a concurrent
     /// compaction could GC a snapshot mid-execution.
     scan_guard: Option<Arc<SnapshotScanRef>>,
+    /// When this scan stops reading `scan_guard`'s files (see [`ReadDeadline`]):
+    /// set when the scan is planned while its table serves another instance's
+    /// writes, `None` otherwise. Carried through every plan-rewriting method
+    /// with `scan_guard`.
+    read_deadline: Option<ReadDeadline>,
     maintained_aggregates: Option<Arc<MaintainedAggregateRegistry>>,
     maintained_aggregate_epoch: u64,
     /// Column-statistics overlay sourced from the table's maintained optimizer
@@ -153,6 +297,7 @@ impl CayenneAccelerationExec {
             scan_identity: OnceLock::new(),
             decode_concurrency: OnceLock::new(),
             scan_guard: None,
+            read_deadline: None,
             maintained_aggregates: None,
             maintained_aggregate_epoch: 0,
             optimizer_column_overlay: None,
@@ -170,6 +315,7 @@ impl CayenneAccelerationExec {
             scan_identity: OnceLock::new(),
             decode_concurrency: OnceLock::new(),
             scan_guard: Some(guard),
+            read_deadline: None,
             maintained_aggregates: None,
             maintained_aggregate_epoch: 0,
             optimizer_column_overlay: None,
@@ -191,6 +337,7 @@ impl CayenneAccelerationExec {
             scan_identity: OnceLock::new(),
             decode_concurrency: OnceLock::new(),
             scan_guard: None,
+            read_deadline: None,
             maintained_aggregates: Some(maintained_aggregates),
             maintained_aggregate_epoch,
             optimizer_column_overlay: None,
@@ -215,6 +362,7 @@ impl CayenneAccelerationExec {
             scan_identity: OnceLock::new(),
             decode_concurrency: OnceLock::new(),
             scan_guard: Some(guard),
+            read_deadline: None,
             maintained_aggregates: Some(maintained_aggregates),
             maintained_aggregate_epoch,
             optimizer_column_overlay: None,
@@ -244,6 +392,15 @@ impl CayenneAccelerationExec {
     #[must_use]
     pub(crate) fn with_table_name(mut self, table_name: impl Into<Arc<str>>) -> Self {
         self.table_name = Some(table_name.into());
+        self
+    }
+
+    /// Stop this scan at `read_deadline`, counted from when its guard's files
+    /// were last known current (see [`ReadDeadline`]); `None` leaves it
+    /// unlimited.
+    #[must_use]
+    pub(crate) fn with_read_deadline(mut self, read_deadline: Option<ReadDeadline>) -> Self {
+        self.read_deadline = read_deadline;
         self
     }
 
@@ -320,6 +477,7 @@ impl CayenneAccelerationExec {
             scan_identity: OnceLock::new(),
             decode_concurrency: OnceLock::new(),
             scan_guard: self.scan_guard.clone(),
+            read_deadline: self.read_deadline.clone(),
             maintained_aggregates: self.maintained_aggregates.clone(),
             maintained_aggregate_epoch: self.maintained_aggregate_epoch,
             optimizer_column_overlay: self.optimizer_column_overlay.clone(),
@@ -339,7 +497,7 @@ impl CayenneAccelerationExec {
     /// would over-reserve the pool by that factor and refuse queries that fit.
     ///
     /// See [`partition_decode_share`] for how a total that does not divide evenly
-    /// is split.
+    /// is split, and [`output_decode_share`] for when a share may be zero.
     fn decode_fan_out(&self, partition: usize) -> Option<usize> {
         let total = (*self
             .decode_concurrency
@@ -349,7 +507,12 @@ impl CayenneAccelerationExec {
             .output_partitioning()
             .partition_count()
             .max(1);
-        Some(partition_decode_share(total, partitions, partition))
+        Some(output_decode_share(
+            &self.inner,
+            total,
+            partitions,
+            partition,
+        ))
     }
 
     /// Returns a stable identity for the underlying scan source, derived from
@@ -817,14 +980,43 @@ fn plan_decode_concurrency(plan: &Arc<dyn ExecutionPlan>) -> Option<usize> {
 /// divide evenly, which a mixed base+delta plan routinely does, and refusing queries
 /// that fit.
 ///
-/// The floor of one batch is the one deliberate exception. With fewer decodes than
-/// partitions some streams take a zero share, and a stream charging nothing is
-/// unaccounted for the batch it is holding; those partitions charge one batch each,
-/// which is the accounting this scaling started from.
+/// With fewer decodes than partitions some streams take a zero share;
+/// [`output_decode_share`] decides whether that zero stands.
 fn partition_decode_share(total: usize, partitions: usize, partition: usize) -> usize {
     let partitions = partitions.max(1);
     let extra = usize::from(partition < total % partitions);
-    ((total / partitions) + extra).max(1)
+    (total / partitions) + extra
+}
+
+/// The decode share an accounted output stream of `inner` pre-charges.
+///
+/// Under a round-robin `RepartitionExec`, the repartition's input tasks run every
+/// decode and its output streams only receive batches, so a zero share stands: that
+/// stream charges nothing before a poll and only the batch it emits after one.
+/// Flooring it at one would charge one estimated batch per output partition, so a
+/// one-file scan fanned out to 64 partitions would hold 64 initial estimates for one
+/// decode.
+///
+/// Anywhere else an output stream is the inner partition that decodes, and the
+/// shares are spread by index rather than by which partition holds a file, so every
+/// stream charges at least one batch.
+fn output_decode_share(
+    inner: &Arc<dyn ExecutionPlan>,
+    total: usize,
+    partitions: usize,
+    partition: usize,
+) -> usize {
+    let share = partition_decode_share(total, partitions, partition);
+    let receives_round_robin = inner
+        .downcast_ref::<RepartitionExec>()
+        .is_some_and(|repartition| {
+            matches!(repartition.partitioning(), Partitioning::RoundRobinBatch(_))
+        });
+    if receives_round_robin {
+        share
+    } else {
+        share.max(1)
+    }
 }
 
 /// Counts file-backed scan sources (snapshot generations) and the total files
@@ -1261,10 +1453,27 @@ impl ExecutionPlan for CayenneAccelerationExec {
         // per batch; it drops (releasing the ref-count) when the stream is fully
         // consumed or dropped. `None` on the inner per-snapshot wrappers.
         let scan_guard = self.scan_guard.clone();
+        let read_deadline = scan_guard.as_ref().and_then(|guard| {
+            self.read_deadline
+                .clone()
+                .map(|deadline| (Arc::clone(guard), deadline))
+        });
         let mapped = mapped.map(move |item| {
             let _hold = &scan_guard;
             item
         });
+        // A scan of a dataset in the object-native location stops once the
+        // files it reads may be reclaimed (see `ReadDeadline`).
+        let mapped: futures::stream::BoxStream<'static, Result<arrow::record_batch::RecordBatch>> =
+            match read_deadline {
+                Some((guard, deadline)) => Box::pin(ReadDeadlineStream {
+                    input: Box::pin(RecordBatchStreamAdapter::new(Arc::clone(&schema), mapped)),
+                    guard,
+                    deadline,
+                    stopped: false,
+                }),
+                None => mapped.boxed(),
+            };
         // Charge this scan's canonicalized batches against the query pool. Two
         // conditions gate it:
         //
@@ -1506,9 +1715,12 @@ struct MemoryAccountedScanStream<S> {
     /// Concurrent split decodes running beneath this stream, from
     /// [`CayenneAccelerationExec::decode_fan_out`]. The charge is
     /// `estimate * fan_out`, because a Vortex file scan holds that many
-    /// canonicalized batches at once while emitting one. Its source guarantees at
-    /// least 1, so a serial scan charges exactly one batch.
+    /// canonicalized batches at once while emitting one. Zero for a stream with no
+    /// decode share, which charges as one batch except before its first
+    /// ([`Self::charge_before_poll`]).
     fan_out: usize,
+    /// True once this stream has emitted a batch.
+    emitted: bool,
     /// True while the reservation covers an in-progress decode rather than a
     /// batch already handed downstream. Keeps the charge in place across a
     /// `Pending`, which is exactly when Vortex is expanding buffers.
@@ -1682,6 +1894,7 @@ impl<S> MemoryAccountedScanStream<S> {
             reservation,
             estimate: INITIAL_BATCH_ESTIMATE_BYTES,
             fan_out,
+            emitted: false,
             decode_charged: false,
             table_name,
             partition,
@@ -1689,12 +1902,29 @@ impl<S> MemoryAccountedScanStream<S> {
         }
     }
 
-    /// Bytes to hold for `per_batch` across every concurrently decoding split.
+    /// Bytes to hold for `per_batch` across every concurrently decoding split, and
+    /// never less than one batch.
     ///
     /// Saturating: a pathological fan-out must degrade into "charge everything and
     /// let the pool refuse", never wrap into a small charge.
     fn charge_for(&self, per_batch: usize) -> usize {
-        per_batch.saturating_mul(self.fan_out)
+        per_batch.saturating_mul(self.fan_out.max(1))
+    }
+
+    /// Bytes to hold before the next poll.
+    ///
+    /// A stream with no decode share charges nothing before its first batch: it
+    /// starts no decode, and an initial estimate on every such stream is what a
+    /// round-robin fan-out over few decodes would otherwise multiply. After its
+    /// first batch it charges one batch at its running estimate, as a decoding
+    /// stream does, which covers what it can still materialize itself, such as a
+    /// batch a repartition reads back from a spill file.
+    fn charge_before_poll(&self) -> usize {
+        if self.fan_out == 0 && !self.emitted {
+            0
+        } else {
+            self.charge_for(self.estimate)
+        }
     }
 }
 
@@ -1716,7 +1946,7 @@ where
             // The previous batch has been handed downstream; whatever holds it
             // now reserves for itself, so keeping its bytes here would
             // double-count them.
-            let estimate = self.charge_for(self.estimate);
+            let estimate = self.charge_before_poll();
             let mut refused = None;
             if let Some(reservation) = self.reservation.as_mut() {
                 reservation.free();
@@ -1755,6 +1985,7 @@ where
                 // Settle to the measured size, still scaled: the emitted batch is
                 // one of `fan_out` in flight, and the others stay resident while
                 // this one is handed downstream.
+                self.emitted = true;
                 let settled = self.charge_for(actual);
                 let mut refused = None;
                 if let Some(reservation) = self.reservation.as_mut()
@@ -1860,20 +2091,28 @@ mod tests {
                     .map(|partition| partition_decode_share(total, partitions, partition))
                     .collect();
                 let charged: usize = shares.iter().sum();
-                // Below one decode per partition the floor takes over: every stream
-                // still holds a batch, so it charges one rather than nothing.
-                let expected = total.max(partitions);
                 assert_eq!(
-                    charged, expected,
+                    charged, total,
                     "total={total} over {partitions} partitions charged {charged} \
                      (shares {shares:?})"
                 );
-                assert!(
-                    shares.iter().all(|share| *share >= 1),
-                    "every accounted stream must charge at least the batch it holds"
-                );
             }
         }
+    }
+
+    /// Only the outputs of a round-robin repartition, which decode nothing, may take a
+    /// zero share; a stream that is itself a decoding partition charges at least one
+    /// batch however the shares fall by index.
+    #[test]
+    fn only_round_robin_outputs_take_a_zero_decode_share() {
+        let direct = one_partition_plan();
+        let round_robin = round_robin_repartition_if_needed(Arc::clone(&direct), 64)
+            .expect("repartition")
+            .expect("one partition fans out to 64");
+        assert_eq!(output_decode_share(&round_robin, 1, 64, 0), 1);
+        assert_eq!(output_decode_share(&round_robin, 1, 64, 63), 0);
+        assert_eq!(output_decode_share(&direct, 1, 2, 0), 1);
+        assert_eq!(output_decode_share(&direct, 1, 2, 1), 1);
     }
 
     /// The remainder must land on distinct partitions, so no stream is charged two
@@ -1927,6 +2166,58 @@ mod tests {
             err.to_string().contains("Resources exhausted"),
             "expected a pool refusal, got: {err}"
         );
+    }
+
+    /// A stream with no decode share pre-charges nothing before its first batch, so
+    /// the output partitions of a round-robin fan-out over fewer decodes do not each
+    /// hold an initial estimate. From its second poll on it pre-charges one batch,
+    /// because it can still materialize one itself, as a spill read-back does.
+    #[tokio::test]
+    async fn a_stream_with_no_decode_share_pre_charges_only_after_its_first_batch() {
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int64Array::from((0..16_i64).collect::<Vec<_>>()))],
+        )
+        .expect("batch");
+        let batch_bytes = batch.get_array_memory_size();
+        let context = pool_context(INITIAL_BATCH_ESTIMATE_BYTES * 2);
+        let pool = Arc::clone(context.memory_pool());
+
+        // Records what the pool holds each time the stream polls its input, which is
+        // after the pre-charge for that poll.
+        let reserved_at_poll = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut batches = vec![batch.clone(), batch].into_iter();
+        let inner = futures::stream::poll_fn({
+            let pool = Arc::clone(&pool);
+            let reserved_at_poll = Arc::clone(&reserved_at_poll);
+            move |_| {
+                reserved_at_poll.lock().expect("lock").push(pool.reserved());
+                std::task::Poll::Ready(batches.next().map(Ok))
+            }
+        });
+        let mut stream = MemoryAccountedScanStream::new(
+            Box::pin(inner),
+            Arc::clone(&schema),
+            Some(Arc::from("test_table")),
+            63,
+            &context,
+            0,
+        );
+        stream.next().await.expect("first").expect("first batch");
+        assert_eq!(pool.reserved(), batch_bytes, "the emitted batch is charged");
+        stream.next().await.expect("second").expect("second batch");
+        assert!(stream.next().await.is_none());
+        assert_eq!(
+            *reserved_at_poll.lock().expect("lock"),
+            vec![
+                0,
+                INITIAL_BATCH_ESTIMATE_BYTES,
+                INITIAL_BATCH_ESTIMATE_BYTES
+            ],
+            "no charge before the first batch, one estimated batch before each later poll"
+        );
+        assert_eq!(pool.reserved(), 0, "the charge is released at the end");
     }
 
     /// The charge must cover every split a Vortex scan decodes concurrently, not
@@ -2199,7 +2490,10 @@ mod tests {
 
         // `with_guard` marks this the outermost wrapper, so only the file-backed
         // gate can hold the accounting off.
-        let guard = SnapshotScanRef::new(Arc::new(Mutex::new(HashMap::new())), Vec::new());
+        let guard = SnapshotScanRef::new(
+            Arc::new(Mutex::new(SnapshotScanRefs::default())),
+            Vec::new(),
+        );
         let exec = CayenneAccelerationExec::with_guard(one_partition_plan(), guard);
 
         let mut stream = exec

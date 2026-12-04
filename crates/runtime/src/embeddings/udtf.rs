@@ -39,7 +39,6 @@ use datafusion::logical_expr::{ColumnarValue, DocSection, Documentation, Signatu
 use datafusion::{
     catalog::{Session, TableFunctionImpl, TableProvider},
     common::Column,
-    common::TableReference,
     datasource::{DefaultTableSource, TableType},
     error::{DataFusionError, Result as DataFusionResult},
     logical_expr::{Operator, SortExpr, expr::ScalarFunction},
@@ -52,7 +51,7 @@ use datafusion_expr::{
     LogicalPlanBuilder, ScalarFunctionArgs, ScalarUDFImpl, TableProviderFilterPushDown,
     binary_expr, ident,
 };
-#[cfg(any(feature = "s3_vectors", feature = "elasticsearch", feature = "duckdb"))]
+#[cfg(any(feature = "s3_vectors", feature = "elasticsearch"))]
 use futures::FutureExt;
 #[cfg(feature = "models")]
 use runtime_datafusion_udfs::embed::EMBED_UDF_NAME;
@@ -67,7 +66,7 @@ use std::{
 };
 
 use runtime_datafusion_udfs::cosine_distance::COSINE_DISTANCE_UDF_NAME;
-use search::{SEARCH_SCORE_COLUMN_NAME, generation::util::append_fields};
+use search::{SEARCH_SCORE_COLUMN_NAME, generation::util::append_fields, provider::UdtfSource};
 use snafu::ResultExt;
 
 use crate::datafusion::{SPICE_DEFAULT_CATALOG, SPICE_DEFAULT_SCHEMA};
@@ -77,14 +76,14 @@ use runtime_request_context::{AsyncMarker, RequestContext};
 use runtime_search::{
     candidate::vector::ChunkedNonIndexVectorGeneration,
     embeddings::table::EmbeddingTable,
+    search_engine::ExplicitPrimaryKeys,
     udtf::{EmbeddingColumnConfig, table_ref_from_column_expr},
 };
 
-#[cfg(any(feature = "s3_vectors", feature = "elasticsearch", feature = "duckdb"))]
+#[cfg(any(feature = "s3_vectors", feature = "elasticsearch"))]
 use {
-    crate::search::util::find_index_in_table_provider,
-    search::index::SearchIndex,
-    search::provider::{SearchQueryProvider, UdtfSource},
+    crate::search::util::find_index_in_table_provider, search::index::SearchIndex,
+    search::provider::SearchQueryProvider,
 };
 
 #[cfg(feature = "elasticsearch")]
@@ -93,7 +92,7 @@ use crate::accelerated::AcceleratedTable;
 #[cfg(feature = "s3_vectors")]
 use search::index::s3_vectors::S3Vector;
 
-#[cfg(any(feature = "s3_vectors", feature = "elasticsearch", feature = "duckdb"))]
+#[cfg(any(feature = "s3_vectors", feature = "elasticsearch"))]
 use search::index::chunking::ChunkedSearchIndex;
 
 #[cfg(feature = "elasticsearch")]
@@ -171,7 +170,7 @@ static VECTOR_SEARCH_DOCUMENTATION: LazyLock<Documentation> = LazyLock::new(|| D
     related_udfs: Some(vec!["rrf".to_string(), "rerank".to_string()]),
 });
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct VectorSearchTableFunc {
     // This needs to be a weak reference because the DataFusion instance contains the SessionContext which contains this UDTF.
     df: Weak<DataFusion>,
@@ -179,12 +178,12 @@ pub struct VectorSearchTableFunc {
     // store a pointer to use for Hash/Eq since UDTF impls require this trait bound but we cannot feasibly make `DataFusion` implement them.
     df_ptr: u64,
 
-    explicit_pks: HashMap<TableReference, Vec<String>>,
+    explicit_pks: ExplicitPrimaryKeys,
 }
 
 impl PartialEq for VectorSearchTableFunc {
     fn eq(&self, other: &Self) -> bool {
-        self.df_ptr == other.df_ptr && self.explicit_pks == other.explicit_pks
+        self.df_ptr == other.df_ptr && self.explicit_pks.ptr_eq(&other.explicit_pks)
     }
 }
 
@@ -197,6 +196,10 @@ impl std::hash::Hash for VectorSearchTableFunc {
 }
 
 pub fn parse_limit_scalar(scalar: &ScalarValue) -> Result<u64, DataFusionError> {
+    runtime_search::request::check_sql_search_limit(parse_non_negative_limit(scalar)?)
+}
+
+fn parse_non_negative_limit(scalar: &ScalarValue) -> Result<u64, DataFusionError> {
     match scalar {
         ScalarValue::Int64(Some(limit)) => u64::try_from(*limit).map_err(|_| {
             DataFusionError::Plan(format!(
@@ -217,7 +220,7 @@ pub fn parse_limit_scalar(scalar: &ScalarValue) -> Result<u64, DataFusionError> 
 
 impl VectorSearchTableFunc {
     #[must_use]
-    pub fn new(df: Weak<DataFusion>, explicit_pks: HashMap<TableReference, Vec<String>>) -> Self {
+    pub fn new(df: Weak<DataFusion>, explicit_pks: ExplicitPrimaryKeys) -> Self {
         let ptr = df.as_ptr().addr() as u64;
         Self {
             df,
@@ -356,7 +359,7 @@ impl VectorSearchTableFunc {
         })
     }
 
-    #[cfg(any(feature = "s3_vectors", feature = "elasticsearch", feature = "duckdb"))]
+    #[cfg(any(feature = "s3_vectors", feature = "elasticsearch"))]
     fn index_based_vector_table(
         tbl: &Arc<dyn TableProvider>,
         args: &VectorSearchTableFuncArgs,
@@ -379,20 +382,6 @@ impl VectorSearchTableFunc {
             if let Some((es_indexes, _)) = find_index_in_table_provider::<ElasticsearchIndex>(tbl) {
                 vector_indexes.extend(
                     es_indexes
-                        .into_iter()
-                        .map(|c| Arc::new(c.clone()) as Arc<dyn SearchIndex>),
-                );
-            }
-        }
-
-        #[cfg(feature = "duckdb")]
-        {
-            use search::index::duckdb::DuckDBVectorIndex;
-            if let Some((duckdb_indexes, _)) =
-                find_index_in_table_provider::<DuckDBVectorIndex>(tbl)
-            {
-                vector_indexes.extend(
-                    duckdb_indexes
                         .into_iter()
                         .map(|c| Arc::new(c.clone()) as Arc<dyn SearchIndex>),
                 );
@@ -525,6 +514,25 @@ impl VectorSearchTableFunc {
 }
 
 impl TableFunctionImpl for VectorSearchTableFunc {
+    /// Runs the search once for each row of a `LATERAL` input whose query reads its columns,
+    /// as in `FROM q CROSS JOIN LATERAL vector_search(docs, q.term)`. A row with a NULL query
+    /// finds nothing.
+    fn bind_with_input(
+        &self,
+        args: datafusion::catalog::TableFunctionArgs,
+        input: &datafusion::common::DFSchema,
+    ) -> datafusion::common::Result<
+        Option<datafusion::physical_plan::table_function::TableFunctionBinding>,
+    > {
+        runtime_datafusion_udfs::lateral::bind_per_row(
+            VECTOR_SEARCH_UDTF_NAME,
+            Arc::new(self.clone()),
+            &args,
+            input,
+            runtime_datafusion_udfs::lateral::NullRows::Skip,
+        )
+    }
+
     fn call(&self, args: &[Expr]) -> DataFusionResult<Arc<dyn TableProvider>> {
         let args = Self::parse_args(args)?;
         let df = self.df.upgrade().ok_or_else(|| {
@@ -540,22 +548,38 @@ impl TableFunctionImpl for VectorSearchTableFunc {
         };
 
         // For table with a vector engine, use it.
-        #[cfg(any(feature = "s3_vectors", feature = "elasticsearch", feature = "duckdb"))]
+        #[cfg(any(feature = "s3_vectors", feature = "elasticsearch"))]
         if let Some(table_provider) = Self::index_based_vector_table(&table_provider, &args)? {
             return Ok(table_provider);
         }
 
         // If an embedding column is defined, fallback to JIT or.
-        let embedding_table_provider = spice_table::find_layer::<EmbeddingTable>(
+        let Some(embedding_table_provider) = spice_table::find_layer::<EmbeddingTable>(
             table_provider.as_ref(),
             spice_table::LayerWalk::Read,
-        )
-        .ok_or_else(|| {
-            DataFusionError::Plan(format!(
+        ) else {
+            // A sidecar's Spice table is searched by the upstream that holds its
+            // embeddings. One call carries one query.
+            if args.queries.len() <= 1
+                && let Some(delegated) = runtime_search::delegated::delegated_search(
+                    table_provider.as_ref(),
+                    &UdtfSource::VectorSearch {
+                        table: args.tbl.to_string(),
+                        query: args.query.clone(),
+                        column: args.column.clone(),
+                        limit: args.limit,
+                        include_score: args.include_score,
+                        distance_metric: args.distance_metric.map(|m| m.as_str().to_string()),
+                    },
+                )
+            {
+                return Ok(delegated);
+            }
+            return Err(DataFusionError::Plan(format!(
                 "Table '{}' does not have an embedding index.",
-                args.tbl.clone()
-            ))
-        })?;
+                args.tbl
+            )));
+        };
 
         let (col, _) = args.get_column_and_config(&embedding_table_provider.embedded_columns)?;
         // Both chunked-scalar and multi-vector (list-typed) columns use
@@ -585,7 +609,6 @@ impl TableFunctionImpl for VectorSearchTableFunc {
             let pks = self
                 .explicit_pks
                 .get(&args.tbl)
-                .cloned()
                 .or_else(|| get_primary_keys(&table_provider).ok());
 
             let model_name = embedding_table_provider
@@ -712,8 +735,14 @@ impl VectorSearchUDTFProvider {
         col: &str,
         cfg: &EmbeddingColumnConfig,
     ) -> Result<FixedSizeListArray, Box<dyn std::error::Error + Send + Sync>> {
-        let models = self.embedding_models.read().await;
-        let Some(embedding_model) = models.get(&cfg.model_name) else {
+        // Not held while embedding, so a model load or reload does not wait on the provider.
+        let embedding_model = self
+            .embedding_models
+            .read()
+            .await
+            .get(&cfg.model_name)
+            .cloned();
+        let Some(embedding_model) = embedding_model else {
             return Err(Box::from(format!(
                 "Column '{col}' in '{}' requires '{}' embedding model, but is not available.",
                 self.args.tbl, cfg.model_name

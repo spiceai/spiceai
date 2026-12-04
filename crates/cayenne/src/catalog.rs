@@ -17,8 +17,8 @@ limitations under the License.
 //! Trait abstraction for metadata catalog operations.
 //!
 //! This trait defines the interface for managing table metadata
-//! and file references. It can be implemented by different RDBMS backends
-//! (`SQLite`, Turso, etc.).
+//! and file references. `CayenneCatalog` implements it over the `SQLite`
+//! metastore.
 
 use super::metadata::{
     ColdTierFile, CreateTableOptions, DeleteFile, IndexRunRecord, InlinedData, InlinedDataStats,
@@ -35,6 +35,14 @@ use std::sync::Arc;
 #[expect(missing_docs)]
 #[derive(Debug, Snafu)]
 pub enum CatalogError {
+    /// The state location did not answer a read: a transport failure or a
+    /// server error, as opposed to an answer that cannot be applied.
+    #[snafu(display("{message}"))]
+    LocationUnreachable {
+        /// What the store reported.
+        message: String,
+    },
+
     /// Database error
     #[snafu(display("Database error: {message}"))]
     Database {
@@ -202,10 +210,13 @@ pub enum CatalogError {
     #[snafu(display("Failed to get partition data files. {source}"))]
     FailedToGetPartitionDataFiles { source: Box<CatalogError> },
 
+    /// The connection string names a scheme the metastore does not open. Only
+    /// `sqlite://` (or a bare path) is accepted, so a stray scheme fails here
+    /// rather than becoming part of a relative file path.
     #[snafu(display(
-        "Turso backend requested but 'turso' feature is not enabled. Enable with --features turso"
+        "Cayenne metastore connection strings must use 'sqlite://' or a bare path, but found '{scheme}://'"
     ))]
-    TursoNotEnabled,
+    UnsupportedMetastoreScheme { scheme: String },
 
     /// Constraint violation (e.g., unique constraint, foreign key constraint)
     /// Used for handling concurrent insert conflicts.
@@ -237,6 +248,28 @@ pub enum CatalogError {
     ))]
     SettingsChangeRequiresRebuild { table_name: String, changes: String },
 
+    /// The data files of the table's current snapshot do not match the files the
+    /// metastore records for it (a file is missing, has a different size, or the
+    /// snapshot directory is gone), and the caller asked for such a table to be
+    /// rebuilt from the source ([`crate::metadata::SettingsChangeAction::Rebuild`]).
+    /// Worded as the cause clause the caller's message embeds.
+    #[snafu(display(
+        "the existing acceleration of dataset '{table_name}' does not match its Cayenne metastore ({damage})"
+    ))]
+    StoredDataFilesRequireRebuild { table_name: String, damage: String },
+
+    /// The data files of the table's current snapshot do not match the files the
+    /// metastore records for it, and the table cannot be rebuilt from the source
+    /// now, so serving it would answer queries with missing rows or fail them.
+    #[snafu(display(
+        "Failed to load table '{table_name}': its acceleration does not match its Cayenne metastore ({damage}), so it cannot be served. {remedy}"
+    ))]
+    StoredDataFilesDamaged {
+        table_name: String,
+        damage: String,
+        remedy: String,
+    },
+
     #[snafu(display(
         "Failed to load table {table_name}: the datalake location changed from '{stored}' to '{configured}' while published datalake files exist. Revert 'cayenne_datalake_location' to '{stored}', or delete the acceleration and re-register the dataset to publish to the new location."
     ))]
@@ -250,6 +283,18 @@ pub enum CatalogError {
         "Failed to load table '{table_name}': it was created with 'cayenne_pk_conflict_detection: none', so it can hold more than one row per primary key, and the setting is now 'auto'. An existing table keeps the setting it was created with. To rebuild it from the source with one row per primary key, restart once with 'acceleration.mode: file_create', and with 'write_mode: write_through' if the dataset uses 'write_mode: write_back', then set both back. Rows that exist only in the acceleration are not kept."
     ))]
     PkConflictDetectionEnabledOnExistingTable { table_name: String },
+
+    /// The dataset's copy in a shared state location was built from a different
+    /// definition than the one requested (see [`crate::DatasetDefinition`]): opening it
+    /// would serve, and then write, one definition's rows in another's copy.
+    #[snafu(display(
+        "Failed to load dataset '{table_name}' (cayenne): its copy in the state location '{location}' was built from a different definition ({changes}), so this instance neither serves nor writes it rather than mix rows from two definitions in one copy. Revert the change. To replace the copy, restart once with `acceleration.mode: file_create` while no other Spice instance serves the dataset, which rebuilds it from the source for every instance on the location; to keep both copies, give this Spicepod its own `runtime.state.location`. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+    ))]
+    DefinitionChanged {
+        table_name: String,
+        location: String,
+        changes: String,
+    },
 
     /// [`Self::PkConflictDetectionEnabledOnExistingTable`] for a table the caller would
     /// rebuild, but holds until its source can be read
@@ -272,6 +317,27 @@ pub enum CatalogError {
 /// Result type for catalog operations.
 pub type CatalogResult<T> = std::result::Result<T, CatalogError>;
 
+/// The durable deletion state a warm-to-datalake promotion keeps; see
+/// [`MetadataCatalog::commit_overwrite_to_cold`].
+#[derive(Debug, Clone, Copy)]
+pub enum ColdTombstoneKeep<'a> {
+    /// Clear all of it: no tombstone can hide a row of any datalake file.
+    Nothing,
+    /// Keep every key-based delete file and insert record whose sequence is
+    /// above this one, and clear the rest.
+    Above(i64),
+    /// Replace every key-based delete file with `delete_files` — the tombstones
+    /// that may still hide a datalake row, rewritten into files of their own —
+    /// and keep the insert records whose sequence is above
+    /// `insert_records_above`.
+    Rewritten {
+        /// The rewritten key-based delete files to register.
+        delete_files: &'a [DeleteFile],
+        /// Insert records at or below this sequence are cleared.
+        insert_records_above: i64,
+    },
+}
+
 /// Snapshot sequence metadata to commit atomically with a related catalog mutation.
 #[derive(Debug, Clone)]
 pub struct SnapshotSequenceCommit {
@@ -281,26 +347,593 @@ pub struct SnapshotSequenceCommit {
     pub sequence_number: i64,
 }
 
-// Transaction support is currently not exposed at the catalog level.
-// Each catalog implementation can use backend-specific transactions internally
-// to ensure atomicity of operations.
-//
-// Future work: Expose catalog-level transactions when needed.
+/// Whether an instance may write a table's data files; shared by the table and
+/// the metastore log that decides it, so the table sees a change of writer at
+/// once. See [`MetadataCatalog::data_write_gate`].
+///
+/// Under a writer lease the gate closes a twelfth of the lease early on a
+/// clock that counts through host suspend ([`Self::hold_until_boot_ns`]): an
+/// instance that cannot renew its lease sends no data write once another
+/// instance could judge the lease lapsed and
+/// take over, even if it never learns it was replaced.
+///
+/// Each time the instance becomes the writer again the gate's generation
+/// rises. A table binds the generation it opened at ([`Self::for_table`]), so
+/// a table whose state was seeded before another instance wrote the dataset
+/// refuses writes until it is opened again from the committed state: its
+/// sequence numbers and key sets would otherwise be stale.
+#[derive(Clone, Debug)]
+pub struct DataWriteGate {
+    state: std::sync::Arc<GateState>,
+    /// The generation a table's gate was bound at; `None` for the log's own.
+    bound: Option<u64>,
+}
+
+#[derive(Debug)]
+struct GateState {
+    allowed: std::sync::atomic::AtomicBool,
+    /// Writes were refused by [`DataWriteGate::suspend`], not by a change of
+    /// writer: allowing them again keeps the generation.
+    suspended: std::sync::atomic::AtomicBool,
+    generation: std::sync::atomic::AtomicU64,
+    /// Writes are refused from this boot-clock deadline on, a twelfth of the
+    /// lease early; the clock counts through host suspend on Linux and macOS.
+    /// `u64::MAX` means no deadline.
+    valid_until_ns: std::sync::atomic::AtomicU64,
+    /// Whether writes are allowed, for whoever waits for a change of writer.
+    changes: tokio::sync::watch::Sender<bool>,
+}
+
+impl DataWriteGate {
+    fn with(allowed: bool) -> Self {
+        Self {
+            state: std::sync::Arc::new(GateState {
+                allowed: std::sync::atomic::AtomicBool::new(allowed),
+                suspended: std::sync::atomic::AtomicBool::new(false),
+                generation: std::sync::atomic::AtomicU64::new(0),
+                valid_until_ns: std::sync::atomic::AtomicU64::new(u64::MAX),
+                changes: tokio::sync::watch::Sender::new(allowed),
+            }),
+            bound: None,
+        }
+    }
+
+    /// A gate that allows writes: the instance writes the table.
+    #[must_use]
+    pub fn open() -> Self {
+        Self::with(true)
+    }
+
+    /// A gate that refuses writes: another instance writes the table.
+    #[must_use]
+    pub fn closed() -> Self {
+        Self::with(false)
+    }
+
+    /// This gate for a table opening now: it allows writes only while the
+    /// instance stays the writer it is at this generation.
+    #[must_use]
+    pub fn for_table(&self) -> Self {
+        Self {
+            state: std::sync::Arc::clone(&self.state),
+            bound: Some(
+                self.state
+                    .generation
+                    .load(std::sync::atomic::Ordering::Acquire),
+            ),
+        }
+    }
+
+    /// Follow whether this instance writes the table: `true` while it does.
+    /// Changes when another instance takes it over, or this one does.
+    #[must_use]
+    pub fn watch(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.state.changes.subscribe()
+    }
+
+    /// Whether a write may be sent now. Fails closed if the boot clock cannot be read.
+    #[must_use]
+    pub fn allows(&self) -> bool {
+        // The generation is read after `allowed`, which `set` publishes after
+        // raising it, so an allowed read never pairs with an older generation.
+        let allowed = self
+            .state
+            .allowed
+            .load(std::sync::atomic::Ordering::Acquire);
+        allowed
+            && self.bound.is_none_or(|bound| {
+                bound
+                    == self
+                        .state
+                        .generation
+                        .load(std::sync::atomic::Ordering::Acquire)
+            })
+            && crate::boot_clock::now_ns().is_some_and(|now| {
+                now < self
+                    .state
+                    .valid_until_ns
+                    .load(std::sync::atomic::Ordering::Acquire)
+            })
+    }
+
+    /// Refuse writes from `deadline` on, in [`crate::boot_clock::now_ns`]
+    /// nanoseconds, until a later call moves it. A writer lease closes the gate
+    /// a twelfth early to cover clock rate differences, counting host suspend.
+    /// `u64::MAX` means no deadline.
+    pub fn hold_until_boot_ns(&self, deadline: u64) {
+        self.state
+            .valid_until_ns
+            .store(deadline, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Allow or refuse writes from now on. Allowing them again after a refusal
+    /// starts a new generation, unless the refusal was a [`Self::suspend`].
+    pub fn set(&self, allows: bool) {
+        use std::sync::atomic::Ordering;
+        // Every transition runs under the watch's lock, so a suspension that
+        // read the gate open cannot land after a close and turn it resumable.
+        self.state.changes.send_if_modified(|published| {
+            if allows {
+                let suspended = self.state.suspended.swap(false, Ordering::AcqRel);
+                if !self.state.allowed.load(Ordering::Acquire) && !suspended {
+                    self.state.generation.fetch_add(1, Ordering::AcqRel);
+                }
+                self.state.allowed.store(true, Ordering::Release);
+            } else {
+                self.state.suspended.store(false, Ordering::Release);
+                self.state.allowed.store(false, Ordering::Release);
+            }
+            std::mem::replace(published, allows) != allows
+        });
+    }
+
+    /// Refuse writes until [`Self::set`] allows them again, without ending
+    /// the current writer's generation: for a writer whose lease could have
+    /// lapsed but that may yet renew it, which proves no other instance wrote
+    /// meanwhile, so the tables it opened may write on. A refusal that ends
+    /// the writer's generation ([`Self::set`]`(false)`) overrides it, in
+    /// whichever order the two run.
+    pub fn suspend(&self) {
+        use std::sync::atomic::Ordering;
+        self.state.changes.send_if_modified(|published| {
+            if !self.state.allowed.load(Ordering::Acquire) {
+                return false;
+            }
+            #[cfg(test)]
+            gate_tests::run_suspend_hook();
+            self.state.suspended.store(true, Ordering::Release);
+            self.state.allowed.store(false, Ordering::Release);
+            std::mem::replace(published, false)
+        });
+    }
+}
+
+/// The durable effects of one mem-tier seal or checkpoint.
+#[derive(Debug, Default)]
+pub struct MemTierDurableCommit {
+    /// Table receiving the mutation.
+    pub table_id: String,
+    /// Delete-only vectors, without a reinsert stamp.
+    pub pure_delete_files: Vec<DeleteFile>,
+    /// Vectors whose keys are reinserted at `sequence_number`.
+    pub reinsert_delete_files: Vec<DeleteFile>,
+    /// Reinsert keys (used to gate the per-vector reinsert stamp).
+    pub insert_pk_bytes: Vec<Vec<u8>>,
+    /// Reserved shadow/reinsert sequence, above every tombstone sequence.
+    pub sequence_number: i64,
+    /// Protected snapshot registration for a data-bearing checkpoint.
+    pub snapshot_sequence: Option<SnapshotSequenceCommit>,
+    /// Unpublished seal shadow rows, stamped with `sequence_number`.
+    pub inline_data: Vec<InlinedData>,
+    /// Clear the superseded inline corpus AND its deletion markers.
+    pub clear_inlined: bool,
+    /// Keys re-inserted at `sequence_number` that a delete-only vector from an
+    /// earlier commit may still hide, recorded as per-key insert records.
+    pub insert_records: Vec<Vec<u8>>,
+    /// The table's statistics including this commit's rows.
+    pub table_statistics: Option<TableStatistics>,
+    /// Drop the per-file statistics of every snapshot except this one.
+    pub keep_file_statistics_of: Option<String>,
+    /// Manifest rows of the data files this commit's rows landed in, upserted
+    /// with it: a table whose data is in the object-native location scans only
+    /// its manifest, so its files and the clear of the rows they hold commit
+    /// together.
+    pub manifest_files: Vec<SnapshotFile>,
+}
+
+/// One table's durable append publication. A slice is one atomic transaction.
+///
+/// It borrows from the prepared write it publishes: a commit runs once per CDC
+/// batch, and the replaced keys alone are one entry per changed row.
+#[derive(Clone, Debug)]
+pub struct CatalogPublication<'a> {
+    /// Table whose state changes.
+    pub table_id: &'a str,
+    /// Replacement files registered as a protected snapshot.
+    pub snapshot_id: &'a str,
+    /// Visibility sequence of the protected snapshot.
+    pub snapshot_sequence: i64,
+    /// Sequence of replacement primary keys, if present.
+    pub insert_sequence: Option<i64>,
+    /// Durable deletion vectors.
+    pub delete_files: &'a [DeleteFile],
+    /// Primary keys replaced by the publication.
+    pub insert_pk_bytes: &'a [Vec<u8>],
+    /// Inline deletion marker committed with the replacement snapshot.
+    pub inline_tombstone: Option<&'a InlinedDelete>,
+    /// Existing inline deletion markers to activate.
+    pub pending_durable_flips: &'a [String],
+    /// Primary keys requiring federated write-back.
+    pub dirty_pk_bytes: std::borrow::Cow<'a, [Vec<u8>]>,
+    /// The protected snapshot's data files, named in the same commit that makes
+    /// it live. Empty when the writer names them in a commit of its own.
+    pub files: &'a [SnapshotFile],
+}
+
+/// How the metastore changes of the current task commit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CommitScope {
+    /// Buffered until the scope's owner calls [`MetadataCatalog::commit_pending`].
+    Deferred,
+    /// As `Deferred`, and a write path's own acknowledgement point
+    /// ([`commit_at_acknowledgement`]) also waits for the owner, so the whole
+    /// scope, including what the owner adds last, commits as one record.
+    SameRecord,
+}
+
+tokio::task_local! {
+    static DEFERRED_COMMITS: CommitScope;
+    static AFTER_COMMIT: Arc<AfterCommit>;
+}
+
+/// One step a write inside [`with_same_record_commits`] left for the scope's
+/// owner to take once the record holding its changes commits.
+struct LeftForCommit<T> {
+    /// Take the step.
+    run: futures::future::BoxFuture<'static, T>,
+    /// Called instead of `run` when the step is not taken: the record did not
+    /// commit, an earlier delete failed, or the owner dropped the steps.
+    abandon: Box<dyn FnOnce() + Send>,
+}
+
+/// Source of [`AfterCommit::scope`] ids.
+static NEXT_SAME_RECORD_SCOPE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// What a write inside [`with_same_record_commits`] must not do before the
+/// record holding its changes commits:
+///
+/// - make its rows visible to queries: a crash or a failed commit would then
+///   take back rows a query has already read;
+/// - delete objects that recovery would need without that record: the staged
+///   copy of a file, or the staging WAL that lets recovery finish the write.
+///
+/// The owner runs them after its `commit_pending` succeeds; dropped unrun, each
+/// is abandoned, which leaves its objects for recovery and its rows unpublished.
+///
+/// A later write of the same scope that must read what an earlier one changed
+/// reads it from the table's writer view (the catalog's buffered state and the
+/// table's unpublished changes), never from what readers see, so nothing is
+/// published before the record commits.
+pub struct AfterCommit {
+    /// Identifies the scope to the tables it writes, which tell its own
+    /// unpublished changes from those of other scopes.
+    scope: u64,
+    publishes: parking_lot::Mutex<Vec<LeftForCommit<()>>>,
+    deletes: parking_lot::Mutex<Vec<LeftForCommit<Result<(), String>>>>,
+}
+
+impl Default for AfterCommit {
+    fn default() -> Self {
+        Self::in_scope(NEXT_SAME_RECORD_SCOPE.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+    }
+}
+
+impl std::fmt::Debug for AfterCommit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AfterCommit")
+            .field("scope", &self.scope)
+            .field("publishes", &self.publishes.lock().len())
+            .field("deletes", &self.deletes.lock().len())
+            .finish()
+    }
+}
+
+impl AfterCommit {
+    fn in_scope(scope: u64) -> Self {
+        Self {
+            scope,
+            publishes: parking_lot::Mutex::new(Vec::new()),
+            deletes: parking_lot::Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Publish the writes' rows, in the order the writes left them, then send
+    /// the deletes in the order they were left, stopping at the first that
+    /// fails: a later delete may depend on an earlier one (a staging WAL goes
+    /// only after the staged files it describes). Call only once the record
+    /// holding the writes' changes has committed.
+    pub async fn run(self) {
+        let publishes = std::mem::take(&mut *self.publishes.lock());
+        for publish in publishes {
+            publish.run.await;
+        }
+        let mut pending = std::mem::take(&mut *self.deletes.lock()).into_iter();
+        while let Some(delete) = pending.next() {
+            if let Err(error) = delete.run.await {
+                tracing::debug!(
+                    "Cayenne could not delete the staging objects of a committed write; the next write's recovery removes them: {error}"
+                );
+                (delete.abandon)();
+                for rest in pending.by_ref() {
+                    (rest.abandon)();
+                }
+                return;
+            }
+        }
+    }
+
+    /// Append the steps of `other`, to run after these.
+    pub fn extend(&self, other: Self) {
+        let mut publishes = std::mem::take(&mut *other.publishes.lock());
+        self.publishes.lock().append(&mut publishes);
+        let mut deletes = std::mem::take(&mut *other.deletes.lock());
+        self.deletes.lock().append(&mut deletes);
+        // Empty now, so dropping it abandons nothing.
+        drop(other);
+    }
+
+    /// Run `work` as [`with_same_record_commits`] does, as part of this scope:
+    /// a table tells the changes `work` leaves unpublished from other scopes'
+    /// as it tells this scope's own. Use it for a later step of the write
+    /// whose record this scope's changes go into.
+    pub async fn continue_scope<F: std::future::Future>(
+        &self,
+        work: F,
+    ) -> (F::Output, AfterCommit) {
+        same_record_scope(Arc::new(Self::in_scope(self.scope)), work).await
+    }
+
+    fn take(&self) -> Self {
+        Self {
+            scope: self.scope,
+            publishes: parking_lot::Mutex::new(std::mem::take(&mut *self.publishes.lock())),
+            deletes: parking_lot::Mutex::new(std::mem::take(&mut *self.deletes.lock())),
+        }
+    }
+}
+
+impl Drop for AfterCommit {
+    fn drop(&mut self) {
+        for publish in std::mem::take(&mut *self.publishes.lock()) {
+            (publish.abandon)();
+        }
+        for delete in std::mem::take(&mut *self.deletes.lock()) {
+            (delete.abandon)();
+        }
+    }
+}
+
+/// Whether the current task is inside [`with_same_record_commits`], whose owner
+/// sends the object deletes left with [`delete_after_commit`].
+pub(crate) fn deletes_wait_for_commit() -> bool {
+    AFTER_COMMIT.try_with(|_| ()).is_ok()
+}
+
+/// The id of the [`with_same_record_commits`] scope the current task is in.
+pub(crate) fn same_record_scope_id() -> Option<u64> {
+    AFTER_COMMIT.try_with(|after| after.scope).ok()
+}
+
+/// Leave `run` for the owner of the enclosing [`with_same_record_commits`] to
+/// send once its record commits, or return it to send now when the task is in
+/// no such scope. `abandon` is called if the owner never sends it.
+pub(crate) fn delete_after_commit(
+    run: futures::future::BoxFuture<'static, Result<(), String>>,
+    abandon: Box<dyn FnOnce() + Send>,
+) -> Option<futures::future::BoxFuture<'static, Result<(), String>>> {
+    match AFTER_COMMIT.try_with(Arc::clone) {
+        Ok(after) => {
+            after.deletes.lock().push(LeftForCommit { run, abandon });
+            None
+        }
+        Err(_) => Some(run),
+    }
+}
+
+/// Leave `run`, which makes a write's rows visible to queries, for the owner of
+/// the enclosing [`with_same_record_commits`] to run once its record commits,
+/// or return it to run now when the task is in no such scope. `abandon` is
+/// called if the owner never runs it.
+pub(crate) fn publish_after_commit(
+    run: futures::future::BoxFuture<'static, ()>,
+    abandon: Box<dyn FnOnce() + Send>,
+) -> Option<futures::future::BoxFuture<'static, ()>> {
+    match AFTER_COMMIT.try_with(Arc::clone) {
+        Ok(after) => {
+            after.publishes.lock().push(LeftForCommit { run, abandon });
+            None
+        }
+        Err(_) => Some(run),
+    }
+}
+
+/// Whether the current task is inside [`with_same_record_commits`]: its owner,
+/// not the write, commits the write's metastore changes, and the write leaves
+/// its in-memory publish for after that commit ([`publish_after_commit`]).
+pub(crate) fn commit_left_to_scope_owner() -> bool {
+    DEFERRED_COMMITS.try_with(|scope| *scope) == Ok(CommitScope::SameRecord)
+}
+
+/// Run `work` with its metastore changes deferred: a catalog that buffers may
+/// commit them as one record at the next [`MetadataCatalog::commit_pending`],
+/// instead of one commit per change. The caller must call `commit_pending`
+/// before acknowledging anything that depends on them.
+pub async fn with_deferred_commits<F: std::future::Future>(work: F) -> F::Output {
+    DEFERRED_COMMITS.scope(CommitScope::Deferred, work).await
+}
+
+/// [`with_deferred_commits`], where a write path inside `work` that would commit
+/// at its own acknowledgement point leaves that to the caller, so everything
+/// `work` changes commits in the caller's one record. Use it only where the
+/// caller acknowledges nothing until its `commit_pending` returns. What `work`
+/// would do after one of its own commits (publish its rows, delete staging
+/// objects) comes back undone: run it with [`AfterCommit::run`] only after that
+/// `commit_pending` succeeds.
+pub async fn with_same_record_commits<F: std::future::Future>(work: F) -> (F::Output, AfterCommit) {
+    same_record_scope(Arc::new(AfterCommit::default()), work).await
+}
+
+async fn same_record_scope<F: std::future::Future>(
+    after: Arc<AfterCommit>,
+    work: F,
+) -> (F::Output, AfterCommit) {
+    let output = DEFERRED_COMMITS
+        .scope(
+            CommitScope::SameRecord,
+            AFTER_COMMIT.scope(Arc::clone(&after), work),
+        )
+        .await;
+    (output, after.take())
+}
+
+/// Whether the current task is inside [`with_deferred_commits`] or
+/// [`with_same_record_commits`].
+#[must_use]
+pub fn commits_deferred() -> bool {
+    DEFERRED_COMMITS.try_with(|_| ()).is_ok()
+}
+
+/// Commit a write path's metastore changes at its acknowledgement point, unless
+/// the task is inside [`with_same_record_commits`], whose owner commits them.
+///
+/// # Errors
+///
+/// Returns the catalog's error when the commit is not accepted.
+pub async fn commit_at_acknowledgement(catalog: &dyn MetadataCatalog) -> CatalogResult<()> {
+    if DEFERRED_COMMITS.try_with(|scope| *scope) == Ok(CommitScope::SameRecord) {
+        return Ok(());
+    }
+    catalog.commit_pending().await
+}
+
+/// [`commit_at_acknowledgement`] for a write to one table: other tables'
+/// pending changes stay pending, so they still commit with their own
+/// acknowledgement points.
+///
+/// # Errors
+///
+/// Returns the catalog's error when the commit is not accepted.
+pub async fn commit_at_acknowledgement_for(
+    catalog: &dyn MetadataCatalog,
+    table_id: &str,
+) -> CatalogResult<()> {
+    if DEFERRED_COMMITS.try_with(|scope| *scope) == Ok(CommitScope::SameRecord) {
+        return Ok(());
+    }
+    catalog.commit_pending_for(table_id).await
+}
+
+/// What [`MetadataCatalog::follow_commits`] found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FollowedCommits {
+    /// The revision of the committed state, which changes whenever it does.
+    pub revision: u64,
+    /// When the writer prepared the oldest commit after the caller's
+    /// `served_revision`, as Unix milliseconds on the writer's clock; `None`
+    /// when the caller serves every commit read (or this instance alone
+    /// writes the metastore).
+    pub oldest_unserved_ms: Option<u64>,
+}
 
 /// Trait for metadata catalog operations.
 ///
 /// This trait provides the core operations needed to manage a Cayenne catalog,
 /// including table creation and file tracking.
+///
+/// A catalog may defer committing a change only inside [`with_deferred_commits`];
+/// everywhere else, a change is durable when its method returns.
 #[async_trait]
 pub trait MetadataCatalog: Send + Sync {
-    /// Downcast hook so a caller holding `Arc<dyn MetadataCatalog>` can reach
-    /// concrete methods needed for atomic multi-table transaction commit
-    /// (`begin_transaction`, `apply_prepared_on_conflict_in_txn`), mirroring how the
-    /// overwrite path takes a concrete `&CayenneCatalog`.
+    /// Access backend-specific operations through a concrete catalog reference.
     fn as_any(&self) -> &dyn std::any::Any;
+
+    /// Commit every table publication together, or leave all tables unchanged.
+    async fn commit_publications(
+        &self,
+        publications: &[CatalogPublication<'_>],
+    ) -> CatalogResult<()>;
+
+    /// Make every change accepted so far durable, before something that depends
+    /// on it is acknowledged: a source position, a returned write. A catalog that
+    /// makes each change durable as it is accepted returns at once. No default, so
+    /// every implementation (and every wrapper) answers it explicitly.
+    async fn commit_pending(&self) -> CatalogResult<()>;
+
+    /// As [`Self::commit_pending`], for the changes to one table: what a
+    /// single dataset's acknowledgement depends on. Changes to other tables may
+    /// stay pending. No default, as for [`Self::commit_pending`].
+    async fn commit_pending_for(&self, table_id: &str) -> CatalogResult<()>;
+
+    /// Whether this catalog commits a dataset's source position in the same
+    /// record as the data it covers. When it does, a CDC write stages its
+    /// position with its changes, and a checkpoint records the position before
+    /// [`Self::commit_pending_for`], so the source is acknowledged only once both
+    /// are durable together. Otherwise the source's own checkpoint store saves
+    /// the position after the data commits. No default, as for
+    /// [`Self::commit_pending`].
+    fn commits_source_positions(&self) -> bool;
+
+    /// Page undelivered write-back markers by sequence and primary key.
+    async fn list_pending_write_back(
+        &self,
+        table_id: &str,
+        limit: usize,
+        after: Option<&(i64, Vec<u8>)>,
+    ) -> CatalogResult<Vec<(Vec<u8>, i64)>>;
+
+    /// Clear delivered markers only when no newer sequence has replaced them.
+    async fn clear_pending_write_back(
+        &self,
+        table_id: &str,
+        keys: &[(Vec<u8>, i64)],
+    ) -> CatalogResult<()>;
+
+    /// Count undelivered write-back markers.
+    async fn pending_write_back_count(&self, table_id: &str) -> CatalogResult<i64>;
 
     /// Initialize the catalog, creating necessary tables if they don't exist.
     async fn init(&self) -> CatalogResult<()>;
+
+    /// Bring this instance's view of `table_id` up to the commits another
+    /// instance made to it: on a replica of an object-native location, one
+    /// conditional read of the dataset head, and the records after it when it
+    /// moved. Returns the revision of the committed state afterwards, which
+    /// changes whenever that state does: a table reloads what it caches from
+    /// the catalog when the revision differs from the one it last loaded at,
+    /// so a reload that failed, or another table's follow, is caught up by the
+    /// next call. A metastore this instance alone writes is always current and
+    /// returns a constant.
+    ///
+    /// No default: a wrapper must forward it, or its replica never sees new
+    /// commits.
+    ///
+    /// # Errors
+    ///
+    /// [`CatalogError::LocationUnreachable`] when the location did not answer
+    /// the read; any other error when what it answered cannot be applied.
+    async fn follow_commits(
+        &self,
+        table_id: &str,
+        served_revision: u64,
+    ) -> CatalogResult<FollowedCommits>;
+
+    /// Whether this instance may write `table_id`'s data to its location: open
+    /// while it writes the table, closed while another instance does. Every
+    /// data-file write and delete of a table checks it first, so an instance
+    /// that does not write a table leaves no object behind.
+    ///
+    /// No default: a wrapper must forward it, or a replica writes data files.
+    fn data_write_gate(&self, table_id: &str) -> DataWriteGate;
 
     /// List all table names in the catalog.
     async fn list_table_names(&self) -> CatalogResult<Vec<String>>;
@@ -394,13 +1027,24 @@ pub trait MetadataCatalog: Send + Sync {
 
     /// Atomically commit deletion-vector rows and an inline-data rewrite for
     /// one logical delete. A failure leaves both catalog areas unchanged.
+    ///
+    /// `replaced_delete_file_ids` names delete-file rows that `delete_files`
+    /// supersede: a position deletion vector that holds every position deleted
+    /// from its data file replaces the earlier ones for that file. They are
+    /// removed in the same transaction, so no reader sees a file's deletions
+    /// missing or counted from two rows.
     async fn commit_delete_files_with_inlined_rewrite(
         &self,
         delete_files: Vec<DeleteFile>,
         table_id: &str,
         updated_data: Vec<InlinedData>,
         deleted_inlined_ids: Vec<String>,
+        replaced_delete_file_ids: Vec<String>,
     ) -> CatalogResult<()>;
+
+    /// Atomically persist all metadata effects of one mem-tier seal or checkpoint.
+    /// Failure leaves the catalog unchanged; visibility publication remains the caller's job.
+    async fn commit_mem_tier_durable(&self, commit: MemTierDurableCommit) -> CatalogResult<()>;
 
     /// Get all active delete files for a table (across all virtual files).
     async fn get_table_delete_files(&self, table_id: &str) -> CatalogResult<Vec<DeleteFile>>;
@@ -616,11 +1260,17 @@ pub trait MetadataCatalog: Send + Sync {
     /// This records when the snapshot was created relative to deletions.
     /// Used for Iceberg-style sequence ordering: deletions only apply to
     /// snapshots with sequence <= `delete_sequence`.
+    ///
+    /// `files` names the files of a new protected snapshot, which has no
+    /// manifest rows yet, in the same commit that makes it live, so that no
+    /// crash leaves the files of a snapshot that never became live named, where
+    /// no sweep reclaims them. `None` when there is no manifest to record.
     async fn set_snapshot_sequence(
         &self,
         table_id: &str,
         snapshot_id: &str,
         sequence_number: i64,
+        files: Option<&[SnapshotFile]>,
     ) -> CatalogResult<()>;
 
     /// Get the sequence number for a snapshot.
@@ -715,12 +1365,18 @@ pub trait MetadataCatalog: Send + Sync {
     ///
     /// Returns `Ok(false)` if any input snapshot is no longer active (the
     /// caller should discard the rewritten output and retry on a later trigger).
+    ///
+    /// `files` names the files of the merged snapshot, which has no manifest
+    /// rows yet, in the same commit as the swap, so that no crash leaves the
+    /// files of a snapshot that never became live named, where no sweep
+    /// reclaims them. `None` when the caller recorded the manifest already.
     async fn swap_protected_snapshots(
         &self,
         table_id: &str,
         old_snapshot_ids: &[String],
         new_snapshot_id: &str,
         new_sequence_number: i64,
+        files: Option<&[SnapshotFile]>,
     ) -> CatalogResult<bool>;
 
     /// Atomically commit an overwrite: update the snapshot pointer, clear all
@@ -749,12 +1405,23 @@ pub trait MetadataCatalog: Send + Sync {
     ///
     /// `delete_files` are position deletion vectors on the new snapshot, hiding
     /// the copies of keys its incoming data repeated across record batches.
+    ///
+    /// `files` is the new snapshot's complete manifest, possibly empty, recorded
+    /// in the same commit as the flip so that no crash leaves the files of a
+    /// snapshot that never became current named, where no sweep reclaims them.
+    /// `None` when the caller recorded the manifest already.
+    ///
+    /// `table_statistics` describes the new rows and is recorded after the
+    /// clear, in the same commit, so no statistics record of the replaced rows
+    /// can follow the flip; `None` leaves the table with no record.
     async fn commit_overwrite(
         &self,
         table_id: &str,
         new_snapshot_id: &str,
         inlined: Option<&InlinedData>,
         delete_files: &[crate::metadata::DeleteFile],
+        files: Option<&[SnapshotFile]>,
+        table_statistics: Option<&TableStatistics>,
     ) -> CatalogResult<()>;
 
     /// Add a partition to a table.
@@ -803,6 +1470,18 @@ pub trait MetadataCatalog: Send + Sync {
     /// (`cayenne_snapshot_file`) — the complete file set for a snapshot.
     async fn upsert_snapshot_file(&self, file: &SnapshotFile) -> CatalogResult<()>;
 
+    /// Upsert several rows of one snapshot's manifest, in one commit where the
+    /// metastore can make it one. A table whose scans read only the manifest (its
+    /// data is in the object-native location) records each write's files here
+    /// before the write returns. Wrappers must forward this, not inherit the
+    /// row-at-a-time default.
+    async fn upsert_snapshot_files(&self, files: &[SnapshotFile]) -> CatalogResult<()> {
+        for file in files {
+            self.upsert_snapshot_file(file).await?;
+        }
+        Ok(())
+    }
+
     /// Atomically replace the complete manifest for one snapshot. Readers see
     /// either the old complete set or the new complete set, never a partial
     /// prefix if an insert fails.
@@ -830,6 +1509,35 @@ pub trait MetadataCatalog: Send + Sync {
     /// the live set and reconstructs the referenced physical paths.
     async fn get_all_snapshot_files(&self, table_id: &str) -> CatalogResult<Vec<SnapshotFile>>;
 
+    /// The keys of the files of `table_id` that durably left the live set and
+    /// are not yet deleted, or `None` when this catalog keeps no such record (the
+    /// `SQLite` metastore) or cannot answer from committed state alone right now:
+    /// a change to the table is applied here but not yet committed, its log's
+    /// last commit has an unknown outcome, or an unresolved transaction reserves
+    /// it. A key is the file's path relative to the table: `<snapshot>/<file>`
+    /// for a data file, `<snapshot>/deletions/<file>` for a deletion vector,
+    /// beside the table's directory. A sweep deletes only what this returns, so
+    /// it never deletes a file that a commit which may not have landed took out
+    /// of the live set.
+    async fn retired_files(&self, table_id: &str) -> CatalogResult<Option<Vec<String>>>;
+
+    /// Committed live and retired file keys; `None` when state cannot license cleanup.
+    /// Wrappers must forward this read to the same authoritative state as retirement.
+    async fn committed_file_keys(
+        &self,
+        table_id: &str,
+    ) -> CatalogResult<Option<std::collections::BTreeSet<String>>>;
+
+    /// Whether this catalog keeps the durable retirement record that
+    /// [`Self::retired_files`] reads.
+    fn keeps_retirement_record(&self) -> bool;
+
+    /// Forget retired files of `table_id` that are deleted, by key, with their
+    /// manifest rows and file statistics, in one commit. Returns `false` and
+    /// commits nothing when the catalog keeps no retirement record or an
+    /// unresolved transaction reserves the table; a later sweep forgets them.
+    async fn forget_retired_files(&self, table_id: &str, keys: &[String]) -> CatalogResult<bool>;
+
     /// Drop all non-authoritative cached metadata rows for one snapshot that has
     /// left the live set — both its `cayenne_snapshot_file` manifest rows and its
     /// `cayenne_snapshot_file_statistics` stats-cache rows. Coupling the two
@@ -851,6 +1559,24 @@ pub trait MetadataCatalog: Send + Sync {
     /// Clear all manifest rows for a table.
     async fn clear_snapshot_files(&self, table_id: &str) -> CatalogResult<()>;
 
+    /// Drop the manifest rows of `file_names` (snapshot-relative file names) from
+    /// one snapshot's manifest, for files removed from the snapshot in place (for
+    /// example by file-based retention), so the manifest keeps naming only files
+    /// the snapshot still holds.
+    async fn remove_snapshot_files(
+        &self,
+        table_id: &str,
+        snapshot_id: &str,
+        file_names: &[String],
+    ) -> CatalogResult<()>;
+
+    /// Check, when reopening an existing table outside `create_table` (as
+    /// partition children are), that the data files its live snapshots record
+    /// are still on disk, with the non-rebuildable (`KeepStored`) handling:
+    /// a missing snapshot directory or a resized file is an error, and files
+    /// that are only missing are logged at WARN.
+    async fn verify_existing_stored_data_files(&self, table_name: &str) -> CatalogResult<()>;
+
     /// List every cold-tier file for a table (the cold scan's file source).
     /// Read under the scan's listing fence so the cold file set is captured
     /// consistently with the warm snapshot and deletion snapshot.
@@ -862,16 +1588,54 @@ pub trait MetadataCatalog: Send + Sync {
     /// records, inline data, snapshot sequences, per-file/table stats, pk index)
     /// + repoint `current_snapshot_id` to `new_snapshot_id` (a fresh empty warm
     /// snapshot). All-or-nothing, so a crash mid-promotion never leaves rows in
-    /// BOTH tiers (double-count) or NEITHER (loss). The deletion state is cleared
-    /// because the cold files were written with all deletes already applied
-    /// (single-version) — exactly the semantics of `commit_overwrite`, whose new
-    /// content here lives on the cold object store instead of a warm snapshot.
+    /// BOTH tiers (double-count) or NEITHER (loss). `cold_files` is the whole
+    /// new manifest: the files this promotion wrote plus every existing cold
+    /// file it carries forward.
+    ///
+    /// `keep` decides what happens to the deletion state (see
+    /// [`ColdTombstoneKeep`]): the tombstones that still hide superseded rows of
+    /// carried-forward cold files survive, the rest are cleared. Every
+    /// position-based delete file is cleared regardless — those name warm files
+    /// the overwrite clear retires.
     async fn commit_overwrite_to_cold(
         &self,
         table_id: &str,
         new_snapshot_id: &str,
         cold_files: &[ColdTierFile],
+        keep: ColdTombstoneKeep<'_>,
     ) -> CatalogResult<()>;
+
+    /// Atomically replace datalake (cold) files: remove the manifest rows of
+    /// `removed_file_urls` and register `added`, in one transaction.
+    ///
+    /// Conditional, like [`Self::swap_protected_snapshots`]: returns `Ok(false)`
+    /// and changes nothing when any of `removed_file_urls` is no longer in the
+    /// manifest (an overwrite or another swap consumed it), so a merge built from
+    /// a stale manifest can never re-register rows twice or drop rows another
+    /// commit placed. Never touches warm data, delete files, or insert records.
+    async fn swap_cold_tier_files(
+        &self,
+        table_id: &str,
+        removed_file_urls: &[String],
+        added: &[ColdTierFile],
+    ) -> CatalogResult<bool>;
+
+    /// Clear every key-based delete file and insert record at or below
+    /// `cutoff`, in one transaction. Position-based delete files are untouched.
+    ///
+    /// The caller must have established that no tombstone at or below `cutoff`
+    /// can hide a live row anywhere in the table.
+    async fn clear_key_tombstones_at_or_below(
+        &self,
+        table_id: &str,
+        cutoff: i64,
+    ) -> CatalogResult<()>;
+
+    /// Whether this catalog implements [`Self::commit_cold_promotion`]. A
+    /// promotion that would encode without holding writers off asks first, and
+    /// holds them off for the whole promotion (committing with
+    /// [`Self::commit_overwrite_to_cold`]) when the catalog cannot commit it.
+    fn supports_cold_promotion_commit(&self) -> bool;
 
     /// Graduate the warm content a promotion read to the cold tier, while keeping
     /// whatever was written after the promotion captured its input.
@@ -1244,4 +2008,174 @@ pub trait CatalogFactory: Send + Sync {
     ///
     /// Returns an error if the catalog cannot be created.
     fn create(&self, connection_string: &str) -> CatalogResult<Arc<dyn MetadataCatalog>>;
+}
+
+#[cfg(test)]
+mod after_commit_tests {
+    use super::*;
+
+    /// Two publishes left by writes of one scope, the second by a later step
+    /// of the same write ([`AfterCommit::continue_scope`]): what each step saw
+    /// as its scope, and the events once the steps are run after a commit
+    /// (`committed`) or dropped because it failed.
+    async fn left_publishes_then(committed: bool) -> ((Option<u64>, Option<u64>), Vec<String>) {
+        let events = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let leave = |name: &'static str| {
+            let ran = Arc::clone(&events);
+            let abandoned = Arc::clone(&events);
+            let left = publish_after_commit(
+                Box::pin(async move { ran.lock().push(format!("published {name}")) }),
+                Box::new(move || abandoned.lock().push(format!("abandoned {name}"))),
+            );
+            assert!(left.is_none(), "inside a scope the publish is left");
+        };
+        let (first_scope, after) = with_same_record_commits(async {
+            leave("first");
+            events.lock().push("first written".to_string());
+            same_record_scope_id()
+        })
+        .await;
+        let (second_scope, later) = after
+            .continue_scope(async {
+                leave("second");
+                events.lock().push("second written".to_string());
+                same_record_scope_id()
+            })
+            .await;
+        after.extend(later);
+        events.lock().push("record committed or failed".to_string());
+        if committed {
+            after.run().await;
+        } else {
+            drop(after);
+        }
+        let events = events.lock().clone();
+        ((first_scope, second_scope), events)
+    }
+
+    #[tokio::test]
+    async fn a_scope_publishes_its_writes_in_order_only_after_its_record_commits() {
+        let (committed_scopes, committed) = left_publishes_then(true).await;
+        let (failed_scopes, failed) = left_publishes_then(false).await;
+        assert!(committed_scopes.0.is_some(), "a scope has an id");
+        assert_eq!(
+            (
+                committed_scopes.0 == committed_scopes.1,
+                failed_scopes.0 == failed_scopes.1,
+                committed_scopes.0 == failed_scopes.0,
+                same_record_scope_id(),
+            ),
+            (true, true, false, None),
+            "a continued scope keeps its id, another scope has its own, and no task outside one has any"
+        );
+        assert_eq!(
+            (committed, failed),
+            (
+                vec![
+                    "first written".to_string(),
+                    "second written".to_string(),
+                    "record committed or failed".to_string(),
+                    "published first".to_string(),
+                    "published second".to_string(),
+                ],
+                vec![
+                    "first written".to_string(),
+                    "second written".to_string(),
+                    "record committed or failed".to_string(),
+                    "abandoned first".to_string(),
+                    "abandoned second".to_string(),
+                ],
+            ),
+            "(committed, not committed): nothing is published before the record commits"
+        );
+    }
+}
+
+#[cfg(test)]
+mod gate_tests {
+    use super::DataWriteGate;
+    use std::cell::RefCell;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    thread_local! {
+        /// Runs once inside [`DataWriteGate::suspend`], after it has seen the
+        /// gate allow writes, to force an interleaving with another transition.
+        static SUSPEND_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    }
+
+    pub(super) fn run_suspend_hook() {
+        if let Some(hook) = SUSPEND_HOOK.with(|hook| hook.borrow_mut().take()) {
+            hook();
+        }
+    }
+
+    /// A terminal close that lands while a suspension is in flight still ends
+    /// the writer's generation: once the instance writes again, a table bound
+    /// before the close refuses writes, whatever order the two ran in.
+    #[test]
+    fn a_close_racing_a_suspension_still_ends_the_generation() {
+        let gate = DataWriteGate::open();
+        let old_table = gate.for_table();
+        assert!(old_table.allows(), "the table writes before the close");
+
+        let closer = gate.clone();
+        let (closed_tx, closed_rx) = mpsc::channel();
+        let (start_tx, start_rx) = mpsc::channel::<()>();
+        let close = std::thread::spawn(move || {
+            start_rx.recv().expect("the suspension reaches its hook");
+            closer.set(false);
+            // The hook stops listening once it times out.
+            let _ = closed_tx.send(());
+        });
+        SUSPEND_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                start_tx.send(()).expect("the closer waits for the hook");
+                // A gate that serializes its transitions holds the close back
+                // until the suspension is done, so this wait times out; one
+                // that does not lets the close land between the suspension's
+                // read and its store.
+                let _ = closed_rx.recv_timeout(Duration::from_millis(500));
+            }));
+        });
+        gate.suspend();
+        close.join().expect("the close finishes");
+
+        gate.set(true);
+        assert!(gate.allows(), "the instance writes again");
+        assert!(
+            !old_table.allows(),
+            "a table bound before the terminal close must not write again"
+        );
+        assert!(
+            gate.for_table().allows(),
+            "a table opened after the instance writes again may write"
+        );
+    }
+
+    /// A suspension keeps the generation: a renewal that lands resumes the
+    /// tables opened before it.
+    #[test]
+    fn a_suspension_keeps_the_generation() {
+        let gate = DataWriteGate::open();
+        let table = gate.for_table();
+        gate.suspend();
+        assert!(!table.allows(), "a suspended gate refuses writes");
+        assert!(!*gate.watch().borrow(), "a suspension is published");
+        gate.set(true);
+        assert!(table.allows(), "the table writes on after the renewal");
+        assert!(*gate.watch().borrow(), "the resumption is published");
+    }
+
+    /// A suspension of a closed gate is no-op: it does not turn the close into
+    /// a resumable suspension.
+    #[test]
+    fn a_suspension_after_a_close_does_not_resume_the_generation() {
+        let gate = DataWriteGate::open();
+        let table = gate.for_table();
+        gate.set(false);
+        gate.suspend();
+        gate.set(true);
+        assert!(!table.allows(), "the close ended the generation");
+    }
 }

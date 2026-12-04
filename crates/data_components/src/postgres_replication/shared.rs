@@ -627,6 +627,25 @@ impl AckSlot {
         self.committed.load(Ordering::Acquire)
     }
 
+    /// How far the slot may be acknowledged on this member's behalf: its committed
+    /// floor, but never past the position durably recorded for it once it has one.
+    ///
+    /// The recorded position is where the next writer resumes, on this process's
+    /// restart or on another instance taking the acceleration over. A slot
+    /// acknowledged past it holds no record of the changes in between, so the
+    /// next writer cannot tell an interval with nothing to apply from changes
+    /// acknowledged but never applied, and rebuilds the acceleration from the
+    /// source. A member with no recorded position yet (still loading its initial
+    /// snapshot, or never recorded) has no resume point to protect, and holds the
+    /// slot at its committed floor.
+    fn acknowledgeable(&self) -> u64 {
+        let committed = self.committed();
+        match self.recorded() {
+            0 => committed,
+            recorded => committed.min(recorded),
+        }
+    }
+
     fn delivered(&self) -> u64 {
         self.delivered.load(Ordering::Acquire)
     }
@@ -693,10 +712,9 @@ impl AckSlot {
         advance_monotonic(&self.delivered, lsn);
     }
 
-    /// Whether the member has already durably applied this commit — used to
-    /// suppress re-delivery of envelopes during a reconnect replay (the replay
-    /// always starts at the *minimum* floor, so caught-up members would
-    /// otherwise see every commit since the slowest member's position again).
+    /// Whether the member has already durably applied this commit. A reconnect
+    /// replay must not send it again; see [`deliver_commit`], which also skips
+    /// what the member's current mailbox already received.
     fn already_committed(&self, lsn: u64) -> bool {
         self.committed.load(Ordering::Acquire) >= lsn
     }
@@ -723,6 +741,8 @@ impl AckSlot {
 struct AckTable {
     members: RwLock<HashMap<MemberKey, Arc<AckSlot>>>,
     shared_flush: AtomicU64,
+    /// The position the slot is acknowledged at; see [`Self::acknowledged_lsn`].
+    acknowledged: AtomicU64,
 }
 
 impl AckTable {
@@ -857,6 +877,8 @@ impl AckTable {
                 // keepalive), never credit past an in-flight envelope. This is
                 // the one memory-ordering subtlety here; any future edit MUST
                 // preserve the order.
+                // Routing may carry this interval forward immediately, but the
+                // acknowledgement waits for `write_one` to save its position.
                 advance_monotonic(&slot.committed, upto);
                 advance_monotonic(&slot.delivered, upto);
             }
@@ -908,6 +930,31 @@ impl AckTable {
     /// Seed the shared flush with the slot's consistent LSN so we never ack 0.
     fn seed(&self, lsn: u64) {
         advance_monotonic(&self.shared_flush, lsn);
+        advance_monotonic(&self.acknowledged, lsn);
+    }
+
+    /// The position to acknowledge to the server as the slot's
+    /// `confirmed_flush_lsn`: the minimum over all members of
+    /// [`AckSlot::acknowledgeable`], advanced monotonically and never past
+    /// [`Self::flush_lsn`].
+    ///
+    /// Separate from [`Self::flush_lsn`], which is how far every member has
+    /// applied: the slot waits until that is also recorded, so whoever resumes it
+    /// next — this process after a crash, or another instance taking over a
+    /// shared acceleration — resumes from the recorded position instead of
+    /// rebuilding the acceleration. An idle member's position is recorded by the
+    /// next pass of the applied-position writer, so the slot trails the applied
+    /// floor by at most one such pass.
+    fn acknowledged_lsn(&self) -> u64 {
+        let applied = self.flush_lsn();
+        let floor = read_lock(&self.members)
+            .values()
+            .map(|slot| slot.acknowledgeable())
+            .min();
+        if let Some(floor) = floor {
+            advance_monotonic(&self.acknowledged, floor.min(applied));
+        }
+        self.acknowledged.load(Ordering::Acquire)
     }
 
     /// Read-time slot-level floor: the minimum `committed` over all members
@@ -1002,6 +1049,18 @@ struct SharedLsnCommitter {
     /// next start would then resume *past* changes the acceleration never durably
     /// received.
     watermark_notify: Arc<Notify>,
+    /// Writes this commit's position before the source is acknowledged, for an
+    /// accelerator that commits it with the data it covers. `None` in tests.
+    position: Option<PositionRecorder>,
+}
+
+/// A member's applied-position store and the source's write serialization, so a
+/// position recorded by a committer and one written by
+/// [`write_published_positions`] cannot land out of order.
+#[derive(Clone)]
+struct PositionRecorder {
+    store: Arc<dyn AppliedLsnStore>,
+    lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 #[async_trait]
@@ -1055,6 +1114,29 @@ impl CommitChange for SharedLsnCommitter {
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         Some(self)
     }
+
+    fn record_position(
+        &self,
+    ) -> Option<futures::future::BoxFuture<'static, std::result::Result<(), CommitError>>> {
+        let recorder = self.position.clone()?;
+        let slot = Arc::clone(&self.slot);
+        let lsn = self.flush_to;
+        Some(Box::pin(async move {
+            let _serialized = recorder.lock.lock().await;
+            if lsn <= slot.recorded() {
+                return Ok(());
+            }
+            recorder
+                .store
+                .save(AppliedLsn { lsn })
+                .await
+                .map_err(|source| CommitError::UnableToCommitChange { source })?;
+            // The background writer now skips this position and anything older,
+            // so it cannot overwrite it with an earlier one.
+            slot.note_recorded(lsn);
+            Ok(())
+        }))
+    }
 }
 
 /// A shared-slot `PostgreSQL` envelope before it crosses the member stream
@@ -1071,7 +1153,7 @@ fn snapshot_watermark_envelope(
     dataset: String,
     history_unavailable: bool,
 ) -> std::result::Result<ChangeEnvelope, StreamError> {
-    let (_, batch, _, _) = crate::cdc::build_heartbeat_envelope(schema, None, false)
+    let (_, batch, _, _, _) = crate::cdc::build_heartbeat_envelope(schema, None, false)
         .map_err(|e| StreamError::External(e.to_string()))?
         .into_parts()
         .map_err(|e| StreamError::External(e.to_string()))?;
@@ -1088,6 +1170,7 @@ fn snapshot_watermark_envelope(
         // Readiness stays lag-based: an acceleration being loaded is not ready.
         false,
         history_unavailable,
+        false,
     ))
 }
 
@@ -1104,7 +1187,7 @@ fn rebuild_request_envelope(
     member: &Arc<MemberHandle>,
     lsn: u64,
 ) -> std::result::Result<ChangeEnvelope, StreamError> {
-    let (_, batch, _, _) = crate::cdc::build_heartbeat_envelope(&member.schema, None, false)
+    let (_, batch, _, _, _) = crate::cdc::build_heartbeat_envelope(&member.schema, None, false)
         .map_err(|e| StreamError::External(e.to_string()))?
         .into_parts()
         .map_err(|e| StreamError::External(e.to_string()))?;
@@ -1122,6 +1205,7 @@ fn rebuild_request_envelope(
         // The whole point of the envelope: the consumer replaces the acceleration's
         // contents from the source rather than applying anything onto them.
         true,
+        false,
     ))
 }
 
@@ -1203,6 +1287,7 @@ struct PendingPgEnvelope {
     dataset: String,
     /// Cloned from the member; see [`run_applied_lsn_writer`].
     watermark_notify: Arc<Notify>,
+    position: Option<PositionRecorder>,
     is_dataset_ready: bool,
     first_received_at: std::time::Instant,
 }
@@ -1238,6 +1323,7 @@ impl PendingPgEnvelope {
             // Same member (the `slot` pointer check above proves it), so both
             // sides carry the same notify; either may be kept.
             watermark_notify,
+            position,
             is_dataset_ready,
             first_received_at,
         } = other;
@@ -1250,6 +1336,7 @@ impl PendingPgEnvelope {
                 flush_to,
                 dataset,
                 watermark_notify,
+                position,
                 is_dataset_ready,
                 first_received_at,
             });
@@ -1274,6 +1361,7 @@ impl PendingPgEnvelope {
                 dataset: self.dataset,
                 source_commit_ts_ms,
                 watermark_notify: self.watermark_notify,
+                position: self.position,
             }),
             Box::new(self.rows),
             self.is_dataset_ready,
@@ -1395,6 +1483,15 @@ struct MemberMailbox {
     /// operand's — and decremented on `pop` by the item's final `encoded_len`, so
     /// the two always agree.
     buffered_bytes: AtomicUsize,
+    /// Highest commit LSN placed in this mailbox. Its receiver applies what it
+    /// holds in order whether or not the pump reconnects, so a reconnect replay
+    /// must not send those commits again (see [`deliver_commit`]).
+    ///
+    /// It belongs to the mailbox, not to the member's ack slot: a member that
+    /// re-subscribes keeps its slot but gets a new mailbox, and a publish into
+    /// the old one, which the old receiver then discards, must not count as
+    /// held by the new one.
+    handed: AtomicU64,
     max_items: usize,
     limits: CoalescingLimits,
 }
@@ -1424,6 +1521,12 @@ struct MemberMailboxSender {
 }
 
 impl MemberMailboxSender {
+    /// Whether this mailbox has already received this commit's changes, which
+    /// its receiver applies in order.
+    fn holds(&self, lsn: u64) -> bool {
+        self.shared.handed.load(Ordering::Acquire) >= lsn
+    }
+
     fn is_closed(&self) -> bool {
         !self.shared.receiver_alive.load(Ordering::Acquire)
     }
@@ -1472,6 +1575,8 @@ impl MemberMailboxSender {
                         self.shared
                             .buffered_bytes
                             .fetch_add(merged_bytes, Ordering::AcqRel);
+                        // `flush_to` is now the later of the two commits.
+                        advance_monotonic(&self.shared.handed, current.flush_to);
                         return MailboxSendOutcome::Merged;
                     }
                     MergeOutcome::Limited(returned) => {
@@ -1494,6 +1599,7 @@ impl MemberMailboxSender {
 
         let bytes = envelope.rows.encoded_len();
         let wake_receiver = incoming.is_empty();
+        advance_monotonic(&self.shared.handed, envelope.flush_to);
         incoming.push(PendingItem::Changes(envelope));
         self.shared.buffered_items.fetch_add(1, Ordering::AcqRel);
         self.shared
@@ -1664,14 +1770,16 @@ impl MemberMailboxReceiver {
             .fetch_sub(item.buffered_bytes(), Ordering::AcqRel);
         self.shared.capacity_notify.notify_one();
         // Echo suppression, decided here rather than in the shared pump: drop
-        // every chunk of this envelope whose xid this member's own registry
-        // recognizes as one of its own write-back deliveries. `contains` is a
+        // the changes of this envelope whose xid this member's own registry
+        // recognizes as one of its own write-back deliveries, except those to a
+        // key that changed through the stream after the delivery read it
+        // (#16505, see `PgChangeRows::drop_echoed`). `contains` is a
         // lock-free mirror read, so this never blocks; a member with no
         // registry (the overwhelming majority of datasets) skips straight past.
         if let (PendingItem::Changes(pending), Some(filter)) =
             (&mut item, self.echo_filter.as_mut())
         {
-            let scan = pending.rows.drop_echoed(&filter.registry);
+            let scan = pending.rows.drop_echoed(&filter.registry, pending.flush_to);
             // A change from a transaction this dataset did not issue means the
             // accelerator is not the only writer of this table, the one condition
             // durable write-back cannot make safe. Report it once: every later
@@ -1787,6 +1895,7 @@ fn member_mailbox_with_limits(
         sender_closed: AtomicBool::new(false),
         buffered_items: AtomicUsize::new(0),
         buffered_bytes: AtomicUsize::new(0),
+        handed: AtomicU64::new(0),
         max_items: capacity,
         limits,
     });
@@ -1829,7 +1938,7 @@ struct SharedSource {
     /// Serializes [`write_published_positions`] between the writer task and the
     /// pump's final write, so a pass that read an older position cannot land after
     /// a newer one.
-    position_write_lock: tokio::sync::Mutex<()>,
+    position_write_lock: Arc<tokio::sync::Mutex<()>>,
     /// Positions published by members that have since detached, which the writer's
     /// member sweep can no longer reach. See [`OrphanedPosition`].
     orphaned_positions: Mutex<Vec<OrphanedPosition>>,
@@ -1882,7 +1991,7 @@ impl SharedSource {
             restart_requested: AtomicBool::new(false),
             dead: AtomicBool::new(false),
             watermark_notify: Arc::new(Notify::new()),
-            position_write_lock: tokio::sync::Mutex::new(()),
+            position_write_lock: Arc::new(tokio::sync::Mutex::new(())),
             orphaned_positions: Mutex::new(Vec::new()),
             slot_created_fresh: AtomicBool::new(false),
             slot_generation: AtomicU64::new(0),
@@ -1965,6 +2074,12 @@ impl SharedSource {
     /// re-subscription, which re-attaches immediately — only WARN).
     fn detach_member(&self, key: &MemberKey, reason: &str, stalls_slot: bool) {
         let removed = lock(&self.members).remove(key);
+        // A dataset another instance writes now left on purpose: the new
+        // writer resumes the slot at once, so nothing is stalled.
+        let released = removed
+            .as_ref()
+            .is_some_and(|member| crate::cdc::take_released_dataset(&member.dataset_name));
+        let stalls_slot = stalls_slot && !released;
         // The writer sweeps members, so anything this one published but had not yet
         // had written would be dropped on the floor by the removal above. Hand it
         // over rather than writing it here, which would make a second writer.
@@ -1987,7 +2102,12 @@ impl SharedSource {
             // observable, not only logged (#11644). A superseding re-subscription
             // re-attaches (back to 1) via `mark_member_attached` on rejoin.
             member.metrics.mark_member_detached();
-            if stalls_slot {
+            if released {
+                tracing::info!(
+                    "{}",
+                    released_member_message(&member.dataset_name, &self.key.slot_name)
+                );
+            } else if stalls_slot {
                 tracing::error!(
                     dataset = %member.dataset_name,
                     table = %format_member(key),
@@ -2237,6 +2357,14 @@ impl SharedSource {
     }
 }
 
+/// Logged when a dataset stops consuming its replication slot because another
+/// Spice instance writes it now ([`crate::cdc::release_dataset`]).
+fn released_member_message(dataset: &str, slot: &str) -> String {
+    format!(
+        "Dataset '{dataset}' stopped consuming PostgreSQL replication slot '{slot}', because another Spice instance writes it now; that instance resumes the slot from the last saved change."
+    )
+}
+
 fn format_member(key: &MemberKey) -> String {
     format!("{}.{}", key.0, key.1)
 }
@@ -2263,7 +2391,6 @@ fn implicitly_published_release_message(
 ///
 /// Mirrors [`super::start_replication_stream`]'s lazy contract — setup runs on
 /// first poll and setup errors surface through the stream.
-#[must_use]
 pub fn subscribe(input: ReplicationStreamInput) -> ChangesStream {
     Box::pin(
         stream::once(async move { subscribe_inner(input).await }).flat_map(|result| match result {
@@ -2585,7 +2712,12 @@ async fn attach_member(
         &watermark,
         setup.slot_restart_lsn,
         setup.slot.consistent_lsn.max(seated_floor),
-        !params.ephemeral_accelerator && tracks_positions && !load_runs_without_rebuild,
+        super::absence_implies_gap(
+            params.ephemeral_accelerator,
+            tracks_positions,
+            load_runs_without_rebuild,
+            params.acceleration,
+        ),
         contents_implying_gap,
     );
     let rebuild_via_consumer = rebuild_cause.is_some();
@@ -2604,8 +2736,13 @@ async fn attach_member(
     // replay from re-delivering commits the acceleration durably holds (see
     // `AckSlot::seat_recorded` for why re-delivery loses writes on a durable
     // write-back dataset).
+    //
+    // A rebuild whose position is still sound seats it too: the re-read already
+    // holds every change at or below it, and replaying them after the dataset is
+    // ready serves older states of the table (see
+    // `RebuildCause::keeps_recorded_position`).
     if let (Some(slot), super::RecordedPosition::At(resumed)) = (&ack_slot, &watermark)
-        && !rebuild_via_consumer
+        && rebuild_cause.is_none_or(super::RebuildCause::keeps_recorded_position)
     {
         slot.seat_recorded(resumed.lsn);
     }
@@ -2631,6 +2768,7 @@ async fn attach_member(
     // join and an in-process rejoin (both reach here); the paired `mark_member_detached`
     // in `detach_member` flips it to 0 when the member leaves (#11644).
     metrics.mark_member_attached();
+    crate::cdc::clear_released_dataset(&dataset_name);
 
     tracing::info!(
         dataset = %dataset_name,
@@ -3168,15 +3306,15 @@ async fn run_applied_lsn_writer(source: Arc<SharedSource>, interval: std::time::
     }
 }
 
-/// Carry each idle member's position forward to what the slot has acknowledged on
-/// its behalf, by publishing it like any other producer.
+/// Publish each idle member's carried-forward position for recording before
+/// the slot may acknowledge it.
 ///
-/// The slot's acknowledgement advances for a member that had nothing to apply, via
-/// [`AckTable::credit_idle`], which routes no envelope and so runs no committer.
-/// Left alone the recorded position and the acknowledgement drift apart for any
-/// quiet table, and the next start reads a position behind the slot's
-/// `confirmed_flush_lsn` — indistinguishable from changes acknowledged but never
-/// applied, so a healthy acceleration is rebuilt on every restart.
+/// [`AckTable::credit_idle`] advances the committed floor of a member that had
+/// nothing to apply, routing no envelope and running no committer. The slot is
+/// acknowledged no further than the member's recorded position
+/// ([`AckSlot::acknowledgeable`]), so it advances past that only once the writer
+/// has saved the position, and a failed save leaves the source retaining the
+/// interval after it.
 ///
 /// Publishing here claims nothing new: crediting requires `delivered == committed`,
 /// so everything routed to the member has been committed (durability-gated), and the
@@ -3426,9 +3564,11 @@ async fn run_pump(source: Arc<SharedSource>, shutdown_drain: crate::cdc::Shutdow
     // chunk of filtered/unrelated WAL the slot decodes), so emit at most one
     // heartbeat round per `heartbeat_every`. The per-keepalive `credit_idle`
     // ACK is unaffected. Members share the slot's connection params, so the
-    // interval is derived from the source's ready_lag.
+    // interval is derived from the source's ready_lag. Set to `None` on every
+    // successful connect, below, so a heartbeat sent on an earlier connection
+    // never throttles the next one.
     let heartbeat_every = crate::cdc::heartbeat_interval(params.ready_lag);
-    let mut last_heartbeat_at: Option<std::time::Instant> = None;
+    let mut last_heartbeat_at: Option<std::time::Instant>;
     // When the stream dropped (set as the inner loop breaks to reconnect); consumed
     // on the next successful connect to attribute the disconnected duration.
     let mut disconnect_at: Option<std::time::Instant> = None;
@@ -3519,11 +3659,16 @@ async fn run_pump(source: Arc<SharedSource>, shutdown_drain: crate::cdc::Shutdow
         // from it: a replacement installed after this point is one this connection
         // never saw, and a refusal it reports must not be attributed to it.
         let connection_generation = source.slot_generation.load(Ordering::Acquire);
+        // Start at the acknowledged position, not the applied floor: the client
+        // seeds the slot's acknowledgement from its start position and never
+        // lowers it, so starting at the applied floor would acknowledge the slot
+        // past positions not yet recorded. The commits in between are replayed
+        // and skipped by every member that already applied them.
         let config = client::build_replication_config(
             &params,
             &slot_name,
             &publication_name,
-            source.ack.flush_lsn(),
+            source.ack.acknowledged_lsn(),
         );
         let mut client = match ReplicationClient::connect(config).await {
             Ok(c) => {
@@ -3546,6 +3691,12 @@ async fn run_pump(source: Arc<SharedSource>, shutdown_drain: crate::cdc::Shutdow
                 // member), so it covers every snapshot-complete member's gap:
                 // promote them to routable + creditable.
                 source.ack.promote_ready_members();
+                // A just-promoted member is ready on the next keepalive, which the
+                // client asks the server for (#15038); a heartbeat sent on the
+                // previous connection, before the member streamed, must not hold
+                // it back. Readiness follows the snapshot's publication, and the
+                // accelerator does not serve a view captured before that load.
+                last_heartbeat_at = None;
                 c
             }
             Err(e) if resilience::is_transient_pgwire(&e) => {
@@ -3869,7 +4020,7 @@ async fn run_pump(source: Arc<SharedSource>, shutdown_drain: crate::cdc::Shutdow
                     // member by the single consolidated boundary flush below, not
                     // a separate per-member pass.
                     commit_watermark = Some(client::pg_epoch_to_system_time(commit_time_micros));
-                    client.update_applied_lsn(Lsn(source.ack.flush_lsn()));
+                    client.update_applied_lsn(Lsn(source.ack.acknowledged_lsn()));
                     should_flush = true;
                 }
                 ReplicationEvent::KeepAlive {
@@ -4010,7 +4161,7 @@ async fn run_pump(source: Arc<SharedSource>, shutdown_drain: crate::cdc::Shutdow
                             }
                         }
                     }
-                    client.update_applied_lsn(Lsn(source.ack.flush_lsn()));
+                    client.update_applied_lsn(Lsn(source.ack.acknowledged_lsn()));
                 }
                 ReplicationEvent::Message { .. } => {}
                 ReplicationEvent::StoppedAt { reached } => {
@@ -4050,7 +4201,7 @@ async fn run_pump(source: Arc<SharedSource>, shutdown_drain: crate::cdc::Shutdow
                     input_wait_us: input_us_acc,
                     processing_us: proc_us_acc,
                     server_wal_end: max_wal_end,
-                    confirmed_flush_lsn: source.ack.flush_lsn(),
+                    confirmed_flush_lsn: source.ack.acknowledged_lsn(),
                     commit_watermark,
                 });
                 input_us_acc = 0;
@@ -4578,9 +4729,15 @@ async fn deliver_commit(
         if !slot.has(STREAMING) {
             continue;
         }
-        if slot.already_committed(boundary.end_lsn) {
-            // Reconnect replay of a commit this member already durably
-            // applied (replays start at the minimum floor across members).
+        if slot.already_committed(boundary.end_lsn) || member.sender.holds(boundary.end_lsn) {
+            // Reconnect replay of a commit this member already holds: durably
+            // applied, or in its mailbox to be applied in order. Replays start
+            // at the minimum floor across members, and at or below this
+            // member's own `committed`, which trails what it has applied until
+            // a checkpoint. Sending it again would apply an older change after
+            // newer ones; and once a checkpoint moved `committed` past those,
+            // their own resend would be skipped, leaving the older change in
+            // place: a deleted key kept, a row back to an older value (#16625).
             continue;
         }
         let Some(rel) = decoder.relation(relation_id) else {
@@ -4645,6 +4802,10 @@ async fn deliver_commit(
             flush_to: boundary.end_lsn,
             dataset: member.dataset_name.clone(),
             watermark_notify: Arc::clone(&member.watermark_notify),
+            position: Some(PositionRecorder {
+                store: Arc::clone(&member.applied_lsn_store),
+                lock: Arc::clone(&source.position_write_lock),
+            }),
             is_dataset_ready: is_ready,
             first_received_at: std::time::Instant::now(),
         };
@@ -4674,6 +4835,34 @@ async fn deliver_commit(
 
 #[cfg(test)]
 mod tests {
+    /// A dataset that leaves its slot on purpose says so, naming the dataset,
+    /// the slot and what happens next, and a member that leaves without being
+    /// released still counts as a stall.
+    #[test]
+    fn a_released_member_departs_without_a_stall() {
+        assert_eq!(
+            super::released_member_message("orders", "spice_orders_ab12"),
+            "Dataset 'orders' stopped consuming PostgreSQL replication slot 'spice_orders_ab12', because another Spice instance writes it now; that instance resumes the slot from the last saved change."
+        );
+        let dataset = "released_member_departs_without_a_stall";
+        assert!(
+            !crate::cdc::take_released_dataset(dataset),
+            "nothing released yet"
+        );
+        crate::cdc::release_dataset(dataset);
+        assert!(
+            crate::cdc::take_released_dataset(dataset),
+            "the mark is seen once"
+        );
+        assert!(!crate::cdc::take_released_dataset(dataset), "and consumed");
+        crate::cdc::release_dataset(dataset);
+        crate::cdc::clear_released_dataset(dataset);
+        assert!(
+            !crate::cdc::take_released_dataset(dataset),
+            "rejoining clears a mark, so a later stall is reported"
+        );
+    }
+
     use super::*;
 
     fn key(s: &str) -> MemberKey {
@@ -4743,6 +4932,7 @@ mod tests {
             ),
             slot: Arc::clone(slot),
             watermark_notify: Arc::new(Notify::new()),
+            position: None,
             flush_to,
             dataset: "ds".to_string(),
             is_dataset_ready: ready,
@@ -6248,6 +6438,47 @@ mod tests {
         assert_eq!(ack.flush_lsn(), 400);
     }
 
+    /// The slot is acknowledged only as far as every member's position is
+    /// recorded: an idle member credited to the WAL head holds the slot at its
+    /// recorded position until the applied-position writer records the credit,
+    /// so whoever resumes the slot next resumes it from the recorded position
+    /// rather than finding the slot acknowledged past it and rebuilding.
+    #[test]
+    fn acknowledgement_waits_for_the_recorded_position() {
+        let ack = AckTable::default();
+        ack.seed(100);
+        ack.register(&key("a"), false);
+        ack.register(&key("b"), false);
+        ack.promote_ready_members();
+        let a = ack.slot(&key("a")).expect("a registered");
+        let b = ack.slot(&key("b")).expect("b registered");
+        a.seat_recorded(100);
+        b.seat_recorded(100);
+
+        // a applies and records 300; b has nothing to apply and is credited to
+        // the WAL head. Both have applied to 300, but b has recorded only 100.
+        ack.deliver(&key("a"), 300);
+        a.note_recorded(300);
+        ack.commit(&key("a"), 300);
+        ack.credit_idle(300);
+        assert_eq!(ack.flush_lsn(), 300);
+        assert_eq!(ack.acknowledged_lsn(), 100);
+
+        // The writer records b's credit: now the slot may be acknowledged there.
+        b.note_recorded(300);
+        assert_eq!(ack.acknowledged_lsn(), 300);
+
+        // A recorded position ahead of the applied one does not lead the slot.
+        a.note_recorded(500);
+        b.note_recorded(500);
+        assert_eq!(ack.acknowledged_lsn(), 300);
+
+        // A member with no recorded position yet holds the slot at its applied
+        // floor, and the acknowledgement never moves back.
+        ack.register(&key("c"), false);
+        assert_eq!(ack.acknowledged_lsn(), 300);
+    }
+
     #[test]
     fn detach_reports_snapshotting_state() {
         let ack = AckTable::default();
@@ -6384,10 +6615,9 @@ mod tests {
         let (source, _) = test_source_with_members(0);
         source.install_reservations(&shared_setup(100, true, &["t0"]));
         assert!(source.ack.slot(&key("t0")).is_none());
-        assert!(
-            source
-                .take_expired_reservations(std::time::Duration::ZERO)
-                .is_empty()
+        assert_eq!(
+            source.take_expired_reservations(std::time::Duration::ZERO),
+            [] as [(String, String); 0]
         );
     }
 
@@ -6683,6 +6913,7 @@ mod tests {
         let make = |flush_to, source_commit_ts_ms| SharedLsnCommitter {
             slot: Arc::clone(&slot),
             watermark_notify: Arc::clone(&notify),
+            position: None,
             flush_to,
             dataset: "customer".into(),
             source_commit_ts_ms,
@@ -6719,6 +6950,7 @@ mod tests {
         let make = || SharedLsnCommitter {
             slot: Arc::clone(&slot),
             watermark_notify: Arc::clone(&notify),
+            position: None,
             flush_to: 20,
             dataset: "customer".into(),
             source_commit_ts_ms: Some(2),
@@ -6751,6 +6983,7 @@ mod tests {
         let mut first = SharedLsnCommitter {
             slot: Arc::clone(&slot),
             watermark_notify: Arc::clone(&notify),
+            position: None,
             flush_to: u64::MAX - 1,
             dataset: "customer".into(),
             source_commit_ts_ms: Some(5),
@@ -6758,6 +6991,7 @@ mod tests {
         let last = SharedLsnCommitter {
             slot,
             watermark_notify: notify,
+            position: None,
             flush_to: u64::MAX,
             dataset: "customer".into(),
             source_commit_ts_ms: None,
@@ -6777,6 +7011,7 @@ mod tests {
         ack.register(&key("a"), false);
         let committer = SharedLsnCommitter {
             watermark_notify: Arc::new(Notify::new()),
+            position: None,
             slot: ack.slot(&key("a")).expect("slot registered"),
             flush_to: 42,
             dataset: "test".to_string(),
@@ -7334,6 +7569,221 @@ mod tests {
         txn
     }
 
+    /// The rows of every envelope waiting in `receiver`, without blocking.
+    /// Counted in rows rather than envelopes, since the mailbox folds
+    /// consecutive commits into one envelope.
+    fn drain_ready(receiver: &mut MemberMailboxReceiver) -> usize {
+        let mut rows = 0;
+        while let Some(item) = futures::FutureExt::now_or_never(receiver.next()) {
+            rows += item
+                .expect("mailbox still open")
+                .expect("envelope is not an error")
+                .num_rows_hint();
+        }
+        rows
+    }
+
+    /// Re-subscribe `table` (relation `relation_id`) the way a member that
+    /// detached and rejoined does: a new handle and mailbox under the same key,
+    /// on the same ack slot, registered again and routed to by the next
+    /// connection. Returns the new mailbox's receiver.
+    fn resubscribe(
+        source: &Arc<SharedSource>,
+        routes: &mut RouteMap,
+        table: &str,
+        relation_id: RelationId,
+        registry: Option<Arc<XidRegistry>>,
+    ) -> MemberMailboxReceiver {
+        let (sender, mut receiver) = member_mailbox(8);
+        receiver.echo_filter = registry
+            .clone()
+            .map(|registry| EchoFilter::new(registry, table.to_string()));
+        lock(&source.members).insert(
+            key(table),
+            Arc::new(MemberHandle {
+                applied_lsn_store: Arc::new(crate::postgres_replication::NoopAppliedLsnStore),
+                watermark_notify: Arc::new(Notify::new()),
+                dataset_name: table.to_string(),
+                schema: tiny_schema(),
+                primary_keys: vec!["id".into()],
+                generated_columns: vec![],
+                column_type_oids: HashMap::new(),
+                policy: SchemaEvolutionPolicy::Block,
+                sender,
+                metrics: ReplicationMetricsCollector::new(),
+                ready_lag: crate::cdc::DEFAULT_READY_LAG,
+                write_back_registry: registry,
+            }),
+        );
+        source.ack.register(&key(table), false);
+        source.ack.promote_ready_members();
+        routes.insert(
+            relation_id,
+            Route {
+                key: key(table),
+                member: source.member(&key(table)).expect("member present"),
+                slot: source.ack.slot(&key(table)).expect("ack slot present"),
+                working_schema: tiny_schema(),
+            },
+        );
+        receiver
+    }
+
+    /// A reconnect replay must not send a member a commit it already holds.
+    ///
+    /// The member below has applied the insert of a key (LSN 100) and its later
+    /// delete (LSN 300), but checkpointed neither, so the replay that follows a
+    /// reconnect starts below both. If the replay sends the insert again, it is
+    /// applied after the delete; and if the member's checkpoint then acknowledges
+    /// the delete before the replay reaches it, the delete is not sent again, so
+    /// the key stays inserted for good (regression test for #16625). Nothing it
+    /// already holds may be sent again, whatever its checkpoint does meanwhile.
+    #[tokio::test]
+    async fn reconnect_replay_skips_commits_the_member_already_holds() {
+        let (source, decoder, mut routes, mut receivers) = echo_scenario(None);
+        let t0 = source.ack.slot(&key("t0")).expect("t0 ack slot");
+
+        // First delivery: t0's insert, t1's change, t0's delete. t0 applies both
+        // of its own and checkpoints neither.
+        for (relation_id, end_lsn) in [(100, 100), (101, 200), (100, 300)] {
+            deliver_one_commit(
+                &source,
+                &decoder,
+                &routes,
+                txn_with(&[(relation_id, "x")]),
+                end_lsn,
+                None,
+            )
+            .await;
+        }
+        assert_eq!(
+            drain_ready(&mut receivers[0]),
+            2,
+            "t0 applied the rows of 100 and 300"
+        );
+        assert_eq!(drain_ready(&mut receivers[1]), 1, "t1 applied 200");
+        assert_eq!(t0.committed(), 0, "t0 has checkpointed nothing");
+
+        // The pump reconnects at the floor and the source sends the same commits
+        // again. t0's checkpoint acknowledges the delete partway through.
+        deliver_one_commit(
+            &source,
+            &decoder,
+            &routes,
+            txn_with(&[(100, "x")]),
+            100,
+            None,
+        )
+        .await;
+        t0.commit(300);
+        deliver_one_commit(
+            &source,
+            &decoder,
+            &routes,
+            txn_with(&[(101, "x")]),
+            200,
+            None,
+        )
+        .await;
+        deliver_one_commit(
+            &source,
+            &decoder,
+            &routes,
+            txn_with(&[(100, "x")]),
+            300,
+            None,
+        )
+        .await;
+        assert_eq!(
+            drain_ready(&mut receivers[0]),
+            0,
+            "t0 must not receive its insert again after it applied the delete"
+        );
+        assert_eq!(
+            drain_ready(&mut receivers[1]),
+            0,
+            "t1 must not receive its change again"
+        );
+
+        // A commit staged for t0 but never placed in its mailbox (an eager hold a
+        // reconnect discards) is still sent when the replay reaches it.
+        t0.deliver(400);
+        deliver_one_commit(
+            &source,
+            &decoder,
+            &routes,
+            txn_with(&[(100, "x")]),
+            400,
+            None,
+        )
+        .await;
+        assert_eq!(
+            drain_ready(&mut receivers[0]),
+            1,
+            "a commit t0 never received is sent"
+        );
+
+        // After t0 rejoins with a new stream, everything above its checkpoint is
+        // sent again: its old mailbox went with the old stream.
+        let mut rejoined = resubscribe(&source, &mut routes, "t0", 100, None);
+        deliver_one_commit(
+            &source,
+            &decoder,
+            &routes,
+            txn_with(&[(100, "x")]),
+            400,
+            None,
+        )
+        .await;
+        assert_eq!(
+            drain_ready(&mut rejoined),
+            1,
+            "a rejoined member is sent what it held before"
+        );
+    }
+
+    /// What a member's previous stream was handed says nothing about what its
+    /// replacement holds. A member that re-subscribes gets a new mailbox but
+    /// keeps its ack slot, and the pump can still be publishing into the old
+    /// mailbox (which its dropped receiver then discards) after the replacement
+    /// registered. The replay must still send the replacement that commit.
+    #[tokio::test]
+    async fn replacement_member_is_sent_what_its_old_mailbox_received_late() {
+        let (source, decoder, mut routes, mut receivers) = echo_scenario(None);
+        let old_member = source.member(&key("t0")).expect("t0 member");
+        let slot = source.ack.slot(&key("t0")).expect("t0 ack slot");
+
+        // t0 re-subscribes: a new mailbox and handle under the same key, on the
+        // same ack slot.
+        let mut replacement = resubscribe(&source, &mut routes, "t0", 100, None);
+
+        // A publish the pump began before the re-subscribe lands in the old
+        // mailbox afterwards, and goes with it.
+        assert!(
+            old_member
+                .sender
+                .try_publish(pending_change(&slot, 150, 0, false))
+                .is_delivered()
+        );
+        drop(receivers.remove(0));
+
+        // The pump reconnects with the replacement's route and replays commit 150.
+        deliver_one_commit(
+            &source,
+            &decoder,
+            &routes,
+            txn_with(&[(100, "x")]),
+            150,
+            None,
+        )
+        .await;
+        assert_eq!(
+            drain_ready(&mut replacement),
+            1,
+            "the replacement is sent the commit only the old mailbox received"
+        );
+    }
+
     /// A registered xid drops only the arbitrated member's changes; a second
     /// member's changes in the same transaction are delivered intact.
     #[tokio::test]
@@ -7435,6 +7885,309 @@ mod tests {
         assert!(
             !registry.contains(foreign_xid),
             "the foreign transaction was never a registry member"
+        );
+    }
+
+    /// The rows a write-back member's envelope builds to, as the `id` text values.
+    fn built_ids(envelope: &ChangeEnvelope) -> Vec<i32> {
+        use arrow::array::AsArray;
+        let batch = envelope.change_batch().expect("the envelope builds");
+        let data = batch
+            .record
+            .column_by_name("data")
+            .expect("a change batch carries a data column")
+            .as_struct()
+            .clone();
+        let ids = data
+            .column_by_name("id")
+            .expect("the data struct carries id")
+            .as_primitive::<arrow::datatypes::Int32Type>()
+            .clone();
+        (0..ids.len()).map(|row| ids.value(row)).collect()
+    }
+
+    /// #16505: a write at the source reaches the stream *before* the echo of a
+    /// write-back delivery to the same key. Postgres ends with the delivered row
+    /// (its transaction committed last), but the accelerator applied the source's
+    /// write over its own copy, so it no longer holds what the delivery wrote. The
+    /// echo is then the only change that can bring it back in line with the
+    /// source, and dropping it leaves the two holding different rows for good.
+    #[tokio::test]
+    async fn echo_after_a_source_write_to_the_same_key_is_applied() {
+        let delivery_xid = 4242u32;
+        let source_xid = 7777u32;
+        let registry = registry_with_xid(delivery_xid).await;
+        let (source, decoder, routes, mut receivers) = echo_scenario(Some(Arc::clone(&registry)));
+
+        // The direct source write to id 5 commits first ...
+        deliver_one_commit(
+            &source,
+            &decoder,
+            &routes,
+            txn_with(&[(100, "5")]),
+            200,
+            Some(source_xid),
+        )
+        .await;
+        let foreign = receivers[0]
+            .next()
+            .await
+            .expect("t0 envelope")
+            .expect("not an error");
+        assert_eq!(built_ids(&foreign), vec![5], "the source write is applied");
+        foreign.commit().await.expect("commit the source write");
+
+        // ... then the write-back delivery to the same key, carrying the row
+        // Postgres now holds.
+        deliver_one_commit(
+            &source,
+            &decoder,
+            &routes,
+            txn_with(&[(100, "5")]),
+            300,
+            Some(delivery_xid),
+        )
+        .await;
+        let echo = receivers[0]
+            .next()
+            .await
+            .expect("t0 envelope")
+            .expect("not an error");
+        assert_eq!(
+            built_ids(&echo),
+            vec![5],
+            "the delivery's row for the key the source wrote in between must be applied, or the accelerator keeps the source's older write"
+        );
+    }
+
+    /// The other order needs nothing: the echo of a delivery that reached the
+    /// source before any other write to its keys is dropped, and the later
+    /// source write is applied over it.
+    #[tokio::test]
+    async fn echo_before_a_source_write_is_dropped() {
+        let delivery_xid = 4242u32;
+        let source_xid = 7777u32;
+        let registry = registry_with_xid(delivery_xid).await;
+        let (source, decoder, routes, mut receivers) = echo_scenario(Some(Arc::clone(&registry)));
+
+        deliver_one_commit(
+            &source,
+            &decoder,
+            &routes,
+            txn_with(&[(100, "5")]),
+            200,
+            Some(delivery_xid),
+        )
+        .await;
+        let echo = receivers[0]
+            .next()
+            .await
+            .expect("t0 envelope")
+            .expect("not an error");
+        assert_eq!(echo.num_rows_hint(), 0, "the echo is dropped");
+        echo.commit().await.expect("commit the ack");
+
+        deliver_one_commit(
+            &source,
+            &decoder,
+            &routes,
+            txn_with(&[(100, "5")]),
+            300,
+            Some(source_xid),
+        )
+        .await;
+        let foreign = receivers[0]
+            .next()
+            .await
+            .expect("t0 envelope")
+            .expect("not an error");
+        assert_eq!(built_ids(&foreign), vec![5], "the source write is applied");
+    }
+
+    /// A source write to a *different* key does not make the echo of an unrelated
+    /// delivery necessary: only the keys the source wrote are re-applied.
+    #[tokio::test]
+    async fn echo_keeps_only_the_keys_the_source_wrote() {
+        let delivery_xid = 4242u32;
+        let source_xid = 7777u32;
+        let registry = registry_with_xid(delivery_xid).await;
+        let (source, decoder, routes, mut receivers) = echo_scenario(Some(Arc::clone(&registry)));
+
+        deliver_one_commit(
+            &source,
+            &decoder,
+            &routes,
+            txn_with(&[(100, "6")]),
+            200,
+            Some(source_xid),
+        )
+        .await;
+        let foreign = receivers[0]
+            .next()
+            .await
+            .expect("t0 envelope")
+            .expect("not an error");
+        foreign.commit().await.expect("commit the source write");
+
+        deliver_one_commit(
+            &source,
+            &decoder,
+            &routes,
+            txn_with(&[(100, "5"), (100, "6"), (100, "7")]),
+            300,
+            Some(delivery_xid),
+        )
+        .await;
+        let echo = receivers[0]
+            .next()
+            .await
+            .expect("t0 envelope")
+            .expect("not an error");
+        assert_eq!(
+            built_ids(&echo),
+            vec![6],
+            "only the key the source wrote in between is re-applied from the echo"
+        );
+    }
+
+    async fn empty_echo_registry() -> Arc<XidRegistry> {
+        XidRegistry::load(
+            Arc::new(EchoFakeStore::default()),
+            "localhost:5432/db/public.t0".to_string(),
+            "t0".to_string(),
+        )
+        .await
+        .expect("registry loads from an empty store")
+    }
+
+    /// A delivery whose accelerator read was taken after the source write was
+    /// durably applied read the source's row, so its echo carries nothing the
+    /// accelerator lacks and is dropped.
+    #[tokio::test]
+    async fn echo_is_dropped_when_the_read_observed_the_source_write() {
+        let delivery_xid = 4242u32;
+        let registry = empty_echo_registry().await;
+        let (source, decoder, routes, mut receivers) = echo_scenario(Some(Arc::clone(&registry)));
+
+        deliver_one_commit(
+            &source,
+            &decoder,
+            &routes,
+            txn_with(&[(100, "5")]),
+            200,
+            Some(7777),
+        )
+        .await;
+        let foreign = receivers[0]
+            .next()
+            .await
+            .expect("t0 envelope")
+            .expect("not an error");
+        foreign.commit().await.expect("commit the source write");
+        registry.prune_acked(250).await;
+
+        let read = registry.begin_read();
+        assert_eq!(read.fence(), 250, "the read observes the applied position");
+        registry
+            .register_delivery(u64::from(delivery_xid), Some(&read))
+            .await
+            .expect("register the delivery");
+        drop(read);
+
+        deliver_one_commit(
+            &source,
+            &decoder,
+            &routes,
+            txn_with(&[(100, "5")]),
+            300,
+            Some(delivery_xid),
+        )
+        .await;
+        let echo = receivers[0]
+            .next()
+            .await
+            .expect("t0 envelope")
+            .expect("not an error");
+        assert_eq!(echo.num_rows_hint(), 0, "the redundant echo is dropped");
+    }
+
+    /// An echo change that was kept is applied, so it is a change to its key that
+    /// a later delivery's read may not have observed either.
+    #[tokio::test]
+    async fn a_kept_echo_change_is_a_change_for_later_deliveries() {
+        let first = 4242u32;
+        let second = 4343u32;
+        let registry = empty_echo_registry().await;
+        let (source, decoder, routes, mut receivers) = echo_scenario(Some(Arc::clone(&registry)));
+
+        // The first delivery read before the source write to id 5 (fence 0).
+        let first_read = registry.begin_read();
+        deliver_one_commit(
+            &source,
+            &decoder,
+            &routes,
+            txn_with(&[(100, "5")]),
+            200,
+            Some(7777),
+        )
+        .await;
+        receivers[0]
+            .next()
+            .await
+            .expect("t0 envelope")
+            .expect("not an error")
+            .commit()
+            .await
+            .expect("commit the source write");
+        registry
+            .register_delivery(u64::from(first), Some(&first_read))
+            .await
+            .expect("register the first delivery");
+        drop(first_read);
+        deliver_one_commit(
+            &source,
+            &decoder,
+            &routes,
+            txn_with(&[(100, "5")]),
+            300,
+            Some(first),
+        )
+        .await;
+        let first_echo = receivers[0]
+            .next()
+            .await
+            .expect("t0 envelope")
+            .expect("not an error");
+        assert_eq!(built_ids(&first_echo), vec![5], "the first echo is applied");
+        first_echo.commit().await.expect("commit the first echo");
+
+        // The second read is fenced past the source write but before the
+        // first echo was applied.
+        registry.prune_acked(250).await;
+        let second_read = registry.begin_read();
+        registry
+            .register_delivery(u64::from(second), Some(&second_read))
+            .await
+            .expect("register the second delivery");
+        drop(second_read);
+        deliver_one_commit(
+            &source,
+            &decoder,
+            &routes,
+            txn_with(&[(100, "5")]),
+            400,
+            Some(second),
+        )
+        .await;
+        let second_echo = receivers[0]
+            .next()
+            .await
+            .expect("t0 envelope")
+            .expect("not an error");
+        assert_eq!(
+            built_ids(&second_echo),
+            vec![5],
+            "the second echo is applied: its read did not observe the applied first echo"
         );
     }
 
@@ -7632,7 +8385,7 @@ mod tests {
             Some(0),
         );
 
-        let scan = rows.drop_echoed(&registry);
+        let scan = rows.drop_echoed(&registry, 0);
 
         assert!(
             scan.dropped.is_empty(),
@@ -7706,14 +8459,17 @@ mod tests {
         }
     }
 
-    /// Reconnect replay: replaying the same transaction without an intervening
-    /// `prune_acked` (the slot resends everything after `confirmed_flush` on any
-    /// reconnect) drops the echo again — the ordering regression the design guards.
+    /// Reconnect replay: the slot resends everything after `confirmed_flush` on
+    /// any reconnect. A member that still holds the echo's zero-row ack is not
+    /// sent the transaction again at all; one that rejoined (its old mailbox gone
+    /// with its old stream) is, and without an intervening `prune_acked` it drops
+    /// the echo again — the ordering regression the design guards.
     #[tokio::test]
     async fn reconnect_replay_without_prune_drops_echo_again() {
         let xid = 313u32;
         let registry = registry_with_xid(xid).await;
-        let (source, decoder, routes, mut receivers) = echo_scenario(Some(registry));
+        let (source, decoder, mut routes, mut receivers) =
+            echo_scenario(Some(Arc::clone(&registry)));
         let end_lsn = 800u64;
 
         // First delivery: echo dropped, zero-row ack produced. The ack is NOT
@@ -7739,7 +8495,26 @@ mod tests {
             .expect("first ack")
             .expect("not an error");
 
-        // Reconnect replay of the very same transaction, no prune in between.
+        // Reconnect replay of the very same transaction, no prune in between: t0
+        // already holds its ack, so nothing is sent.
+        deliver_one_commit(
+            &source,
+            &decoder,
+            &routes,
+            txn_with(&[(100, "1")]),
+            end_lsn,
+            Some(xid),
+        )
+        .await;
+        assert!(
+            futures::FutureExt::now_or_never(receivers[0].next()).is_none(),
+            "a member that already holds the commit is not sent it again"
+        );
+
+        // After t0 rejoins with a new stream, the replay resends it, still with no
+        // prune in between.
+        let mut rejoined =
+            resubscribe(&source, &mut routes, "t0", 100, Some(Arc::clone(&registry)));
         deliver_one_commit(
             &source,
             &decoder,
@@ -7752,7 +8527,7 @@ mod tests {
 
         // Both passes produced a zero-row ack for t0, never a data envelope: the
         // echo was dropped on the replay just as on the first delivery.
-        let second = receivers[0]
+        let second = rejoined
             .next()
             .await
             .expect("replayed ack")
@@ -7833,6 +8608,118 @@ mod tests {
         );
     }
 
+    /// Inject a position-store failure without timing or a live source dependency.
+    struct FallibleLsnStore {
+        stored: ParkingMutex<u64>,
+        attempts: ParkingMutex<Vec<u64>>,
+        fail: AtomicBool,
+    }
+
+    #[async_trait]
+    impl AppliedLsnStore for FallibleLsnStore {
+        async fn load(
+            &self,
+        ) -> std::result::Result<
+            crate::postgres_replication::RecordedPosition,
+            Box<dyn std::error::Error + Send + Sync>,
+        > {
+            Ok(crate::postgres_replication::RecordedPosition::At(
+                AppliedLsn {
+                    lsn: *self.stored.lock(),
+                },
+            ))
+        }
+
+        async fn save(
+            &self,
+            applied: AppliedLsn,
+        ) -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>> {
+            self.attempts.lock().push(applied.lsn);
+            if self.fail.load(Ordering::Acquire) {
+                return Err(std::io::Error::other("injected position save failure").into());
+            }
+            *self.stored.lock() = applied.lsn;
+            Ok(())
+        }
+
+        async fn clear(&self) -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>> {
+            *self.stored.lock() = 0;
+            Ok(())
+        }
+    }
+
+    fn idle_member_with_store(store: Arc<dyn AppliedLsnStore>) -> Arc<SharedSource> {
+        let (source, _probes) = test_source_with_members(1);
+        Arc::get_mut(lock(&source.members).get_mut(&key("t0")).expect("member"))
+            .expect("sole member owner")
+            .applied_lsn_store = store;
+        source.ack.seed(100);
+        source.ack.register(&key("t0"), false);
+        source
+            .ack
+            .slot(&key("t0"))
+            .expect("slot")
+            .seat_recorded(100);
+        source.ack.promote_ready_members();
+        source
+    }
+
+    fn idle_member_with_fallible_store() -> (Arc<SharedSource>, Arc<FallibleLsnStore>) {
+        let store = Arc::new(FallibleLsnStore {
+            stored: ParkingMutex::new(100),
+            attempts: ParkingMutex::new(Vec::new()),
+            fail: AtomicBool::new(true),
+        });
+        let source = idle_member_with_store(Arc::clone(&store) as Arc<dyn AppliedLsnStore>);
+        (source, store)
+    }
+
+    /// Exercise the pump credit and writer pass with a refused store write.
+    /// The injected failure is an in-process state a Spicepod cannot force.
+    #[tokio::test]
+    async fn idle_ack_stays_at_recorded_position_when_save_fails() {
+        let (source, store) = idle_member_with_fallible_store();
+        for (upto, attempts) in [(200, vec![200]), (300, vec![200, 300])] {
+            source.ack.credit_idle(upto);
+            publish_idle_positions(&source);
+            write_published_positions(&source).await;
+            assert_eq!(*store.attempts.lock(), attempts);
+            assert_eq!(*store.stored.lock(), 100);
+            assert_eq!(source.ack.slot(&key("t0")).expect("slot").recorded(), 100);
+            assert_eq!(
+                source.ack.acknowledged_lsn(),
+                100,
+                "idle acknowledgement must wait for the position save"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn idle_ack_advances_after_position_save_succeeds() {
+        let (source, store) = idle_member_with_fallible_store();
+        source.ack.credit_idle(200);
+        publish_idle_positions(&source);
+        write_published_positions(&source).await;
+        assert_eq!(*store.attempts.lock(), vec![200]);
+        assert_eq!(*store.stored.lock(), 100);
+        assert_eq!(
+            source.ack.acknowledged_lsn(),
+            100,
+            "a refused save cannot advance the floor"
+        );
+
+        store.fail.store(false, Ordering::Release);
+        write_published_positions(&source).await;
+        assert_eq!(*store.attempts.lock(), vec![200, 200]);
+        assert_eq!(*store.stored.lock(), 200);
+        assert_eq!(source.ack.slot(&key("t0")).expect("slot").recorded(), 200);
+        assert_eq!(
+            source.ack.acknowledged_lsn(),
+            200,
+            "a successful retry releases the idle floor"
+        );
+    }
+
     /// An [`AppliedLsnStore`] whose first `save` parks until released, so a test can
     /// hold the background writer mid-write while another write runs.
     #[derive(Default)]
@@ -7869,6 +8756,101 @@ mod tests {
         async fn clear(&self) -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>> {
             Ok(())
         }
+    }
+
+    #[tokio::test]
+    async fn idle_ack_only_advances_to_the_position_saved_by_an_in_flight_writer() {
+        let store = Arc::new(GatedLsnStore {
+            stored: ParkingMutex::new(Some(100)),
+            ..GatedLsnStore::default()
+        });
+        let source = idle_member_with_store(Arc::clone(&store) as Arc<dyn AppliedLsnStore>);
+        let slot = source.ack.slot(&key("t0")).expect("slot");
+        source.ack.credit_idle(200);
+        publish_idle_positions(&source);
+        let writer = tokio::spawn({
+            let source = Arc::clone(&source);
+            async move { write_published_positions(&source).await }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), store.entered.notified())
+            .await
+            .expect("writer entered the save");
+        source.ack.credit_idle(300);
+        publish_idle_positions(&source);
+        assert_eq!(slot.pending(), 300);
+        assert_eq!(
+            source.ack.acknowledged_lsn(),
+            100,
+            "the in-flight save has not succeeded"
+        );
+        store.release.notify_one();
+        writer.await.expect("writer completed");
+        assert_eq!(*store.stored.lock(), Some(200));
+        assert_eq!(slot.recorded(), 200);
+        assert_eq!(
+            source.ack.acknowledged_lsn(),
+            200,
+            "only the captured position was saved"
+        );
+        write_published_positions(&source).await;
+        assert_eq!(*store.stored.lock(), Some(300));
+        assert_eq!(slot.recorded(), 300);
+        assert_eq!(source.ack.acknowledged_lsn(), 300);
+    }
+
+    #[tokio::test]
+    async fn idle_ack_uses_a_saved_boundary_when_coverage_catches_up() {
+        let (source, store) = idle_member_with_fallible_store();
+        store.fail.store(false, Ordering::Release);
+        let slot = source.ack.slot(&key("t0")).expect("slot");
+        // A snapshot boundary can be saved before the pump credits its interval.
+        slot.note_pending(200);
+        write_published_positions(&source).await;
+        assert_eq!(slot.recorded(), 200);
+        assert_eq!(*store.stored.lock(), 200);
+        assert_eq!(source.ack.acknowledged_lsn(), 100);
+        source.ack.credit_idle(200);
+        publish_idle_positions(&source);
+        write_published_positions(&source).await;
+        assert_eq!(
+            *store.attempts.lock(),
+            vec![200],
+            "no duplicate save is needed"
+        );
+        assert_eq!(source.ack.acknowledged_lsn(), 200);
+    }
+
+    /// A busy member whose accelerator does not save the position with its data
+    /// commits past the recorded position, and the applied-position writer saves
+    /// it on its next pass: until that save lands, the slot stays at the recorded
+    /// position, so a writer resuming the slot never finds it acknowledged past
+    /// where it resumes.
+    #[tokio::test]
+    async fn busy_ack_waits_for_the_background_position_save() {
+        let (source, store) = idle_member_with_fallible_store();
+        store.fail.store(false, Ordering::Release);
+        source.ack.deliver(&key("t0"), 300);
+        SharedLsnCommitter {
+            slot: source.ack.slot(&key("t0")).expect("slot"),
+            flush_to: 300,
+            dataset: "ds0".to_string(),
+            source_commit_ts_ms: None,
+            watermark_notify: Arc::new(Notify::new()),
+            position: None,
+        }
+        .commit()
+        .await
+        .expect("commit");
+        assert_eq!(source.ack.flush_lsn(), 300, "the member applied to 300");
+        assert_eq!(*store.stored.lock(), 100);
+        assert_eq!(
+            source.ack.acknowledged_lsn(),
+            100,
+            "the slot waits for the position to be saved"
+        );
+        write_published_positions(&source).await;
+        assert_eq!(*store.stored.lock(), 300);
+        assert_eq!(source.ack.acknowledged_lsn(), 300);
     }
 
     /// The pump's final write at shutdown must not be overtaken by a writer pass

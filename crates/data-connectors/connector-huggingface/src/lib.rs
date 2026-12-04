@@ -18,7 +18,8 @@ limitations under the License.
 //! reads the Parquet, CSV, TSV, JSON and ORC files of a dataset on the Hugging Face Hub.
 //!
 //! Each scan reads one commit of the dataset (see [`table`]), and the files are read through
-//! the Hub's own API, so private and gated datasets work with an `hf_token`.
+//! the Hub's own API, so private and gated datasets work with a token: `hf_token`, `HF_TOKEN`,
+//! or the one `hf auth login` saves (see [`huggingface_hub::settings`]).
 
 use std::any::Any;
 use std::collections::BTreeSet;
@@ -43,6 +44,7 @@ use datafusion::datasource::file_format::{
 };
 use datafusion::error::DataFusionError;
 use datafusion::execution::context::SessionContext;
+use datafusion::execution::memory_pool::MemoryPool;
 use datafusion::execution::runtime_env::RuntimeEnv;
 use futures::{FutureExt, StreamExt, TryStreamExt};
 use object_store::ObjectStore;
@@ -61,6 +63,7 @@ mod tests;
 
 // The Hub client and `hf://` locations live in `huggingface-hub`, the one client every
 // component reads the Hub through; they keep their names here.
+use huggingface_hub::settings::{self, Access, Environment, ParamToken, ProcessEnvironment};
 use huggingface_hub::{client as hub, location};
 
 use hub::{Commit, EntryKind, Hub, HubConfig};
@@ -84,11 +87,9 @@ const INFERABLE_FORMATS: &[&str] = &[
 
 #[derive(Debug, Snafu)]
 enum Error {
-    #[snafu(display(
-        "`hf_endpoint` {endpoint:?} is not a valid endpoint: use an https:// URL such as '{}' (http:// is accepted only for a loopback address). See: {DOCS_URL}",
-        hub::DEFAULT_ENDPOINT
-    ))]
-    InvalidEndpoint { endpoint: String },
+    // The cause names the setting at fault and how to fix it.
+    #[snafu(display("{source}. See: {DOCS_URL}"))]
+    Settings { source: settings::Error },
 
     #[snafu(display("{source}"))]
     Hub { source: hub::Error },
@@ -122,13 +123,11 @@ enum ColumnsError {
 static PARAMETERS: LazyLock<Vec<ParameterSpec>> = LazyLock::new(|| {
     let mut all_parameters = vec![
         ParameterSpec::component("token")
-            .description("A Hugging Face User Access Token, to read private and gated datasets.")
+            .description("A Hugging Face User Access Token, to read private and gated datasets. Defaults to `HF_TOKEN`, then `HUGGING_FACE_HUB_TOKEN`, then the token `hf auth login` saves.")
             .secret(),
-        ParameterSpec::component("endpoint")
-            .description(
-                "The Hugging Face Hub endpoint, to read through a mirror or proxy of the Hub.",
-            )
-            .default(hub::DEFAULT_ENDPOINT),
+        ParameterSpec::component("endpoint").description(
+            "The Hugging Face Hub endpoint, to read through a mirror or proxy of the Hub. Defaults to `HF_ENDPOINT`, then `https://huggingface.co`.",
+        ),
     ];
     all_parameters.extend_from_slice(LISTING_TABLE_PARAMETERS);
     all_parameters
@@ -160,26 +159,25 @@ fn store_for(
     Ok(store)
 }
 
-/// Parses `hf_endpoint`. The token is sent to it, so it must be https unless it is loopback.
-fn parse_endpoint(endpoint: &str) -> Result<Url, Error> {
-    let invalid = || Error::InvalidEndpoint {
-        endpoint: endpoint.to_string(),
+/// The endpoint and the token a dataset with `params` reads the Hub with, resolved in `env` as
+/// every Hugging Face component resolves them. An `hf_token` a secret store loaded because the
+/// Spicepod does not set it is scoped like `HF_TOKEN`, which the environment secret store
+/// reads for it: it never goes to an `hf_endpoint` the Spicepod sets.
+async fn access(params: &Parameters, env: &impl Environment) -> Result<Access, Error> {
+    let endpoint = match params.get("endpoint").expose() {
+        ExposedParamLookup::Present(endpoint) => Some(endpoint),
+        ExposedParamLookup::Absent(_) => None,
     };
-    let url = Url::parse(endpoint).map_err(|_| invalid())?;
-    let loopback = match url.host() {
-        Some(url::Host::Domain(domain)) => domain == "localhost",
-        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
-        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
-        None => false,
-    };
-    let valid = url.has_host()
-        && url.query().is_none()
-        && url.fragment().is_none()
-        && url.username().is_empty()
-        && url.password().is_none()
-        && (url.scheme() == "https" || (url.scheme() == "http" && loopback));
-    ensure!(valid, InvalidEndpointSnafu { endpoint });
-    Ok(url)
+    let token = params.get("token").ok().map(|token| {
+        if params.is_autoloaded("token") {
+            ParamToken::SecretStore(token.clone())
+        } else {
+            ParamToken::Spicepod(token.clone())
+        }
+    });
+    Access::resolve_in(env, token, endpoint)
+        .await
+        .context(SettingsSnafu)
 }
 
 #[derive(Default, Debug, Copy, Clone)]
@@ -208,17 +206,22 @@ impl DataConnectorFactory for HuggingFaceFactory {
         _context: &'a dyn ConnectorContext,
     ) -> Pin<Box<dyn Future<Output = NewDataConnectorResult> + Send + 'a>> {
         Box::pin(async move {
-            let endpoint = match params.parameters.get("endpoint").expose() {
-                ExposedParamLookup::Present(endpoint) => parse_endpoint(endpoint)?,
-                ExposedParamLookup::Absent(_) => parse_endpoint(hub::DEFAULT_ENDPOINT)?,
-            };
-            let token: Option<SecretString> = params.parameters.get("token").ok().cloned();
+            let Access {
+                endpoint,
+                token,
+                token_scope,
+                ..
+            } = access(&params.parameters, &ProcessEnvironment).await?;
             let component = match &params.component {
                 ConnectorComponent::Dataset(dataset) => dataset.name.to_string(),
                 ConnectorComponent::Catalog(catalog) => catalog.name.clone(),
             };
             let store = store_for(
-                HubConfig { endpoint, token },
+                HubConfig {
+                    endpoint,
+                    token,
+                    token_scope,
+                },
                 &component,
                 params.io_runtime.clone(),
             )
@@ -267,7 +270,13 @@ impl HuggingFace {
     }
 
     /// The dataset's table: the files `from` selects, read at the commit each scan resolves.
-    async fn table(&self, dataset: &DatasetSpec) -> DataConnectorResult<Arc<dyn TableProvider>> {
+    /// The table for `dataset`; its schema is inferred under `memory_pool`, the runtime's
+    /// query memory pool.
+    async fn table(
+        &self,
+        dataset: &DatasetSpec,
+        memory_pool: &Arc<dyn MemoryPool>,
+    ) -> DataConnectorResult<Arc<dyn TableProvider>> {
         let location = Self::location(dataset)?;
         // Resolving the revision first checks that the dataset exists and can be read, and
         // pins the schema to one commit.
@@ -315,10 +324,7 @@ impl HuggingFace {
             return Err(DataConnectorError::InvalidConfigurationNoSource {
                 dataconnector: CONNECTOR_NAME.to_string(),
                 connector_component: ConnectorComponent::from(dataset),
-                message: format!(
-                    "`file_format` '{}' is not supported for Hugging Face datasets: use parquet, csv, tsv, json, jsonl or orc. See: {DOCS_URL}",
-                    extension.trim_start_matches('.')
-                ),
+                message: unsupported_file_format_message(&self.params),
             });
         };
         let files = selected_files(self.hub(), dataset, &location, &commit.sha, &extension).await?;
@@ -343,6 +349,7 @@ impl HuggingFace {
                 listing_url.as_ref(),
                 &extension,
                 Arc::clone(&file_format),
+                memory_pool,
             )
             .await?;
 
@@ -354,7 +361,7 @@ impl HuggingFace {
                     store: Arc::clone(&self.store),
                     dataset: dataset.clone(),
                     location: location.clone(),
-                    extension: extension.clone(),
+                    extension: extension.to_string(),
                     options: csv.options().clone(),
                     columns: column_names(template.file_schema()),
                 };
@@ -554,6 +561,26 @@ fn schema_dataset(
     dataset
 }
 
+/// The error for a `file_format` with no table reader here, such as a document format. It
+/// names `file_format` itself, never the listing suffix, which may come from `file_extension`:
+/// a secret-derived value appears only as its `${ store:key }` reference, and a value of
+/// unknown provenance not at all.
+fn unsupported_file_format_message(params: &Parameters) -> String {
+    let format_clause = match params.secret_source("file_format") {
+        Some(source) => format!(" from {source}"),
+        None if params.origins_tracked() => params
+            .get("file_format")
+            .expose()
+            .ok()
+            .map(|format| format!(" '{}'", format.to_ascii_lowercase()))
+            .unwrap_or_default(),
+        None => String::new(),
+    };
+    format!(
+        "`file_format`{format_clause} is not supported for Hugging Face datasets: use parquet, csv, tsv, json, jsonl or orc. See: {DOCS_URL}"
+    )
+}
+
 /// The data files the location selects at `commit`, sorted: the file itself, or the files of
 /// the folder or glob with the listing extension. Empty when it selects none, which schema
 /// inference then reports.
@@ -673,6 +700,36 @@ impl RecordScanner {
     }
 }
 
+/// The first record of a decoded CSV or TSV file. Decoding stops at the record's end or at
+/// [`MAX_HEADER_BYTES`] decoded bytes, whichever comes first.
+async fn first_record(
+    mut decoded: impl futures::Stream<Item = datafusion::error::Result<bytes::Bytes>> + Unpin,
+    mut scanner: RecordScanner,
+) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    let mut complete = false;
+    while let Some(chunk) = decoded.next().await {
+        let chunk = chunk.map_err(|e| e.to_string())?;
+        bytes.extend_from_slice(&chunk);
+        if let Some(end) = scanner.record_end(&bytes) {
+            bytes.truncate(end);
+            complete = true;
+            break;
+        }
+        if bytes.len() as u64 >= MAX_HEADER_BYTES {
+            break;
+        }
+    }
+    if bytes.len() as u64 > MAX_HEADER_BYTES
+        || (!complete && bytes.len() as u64 >= MAX_HEADER_BYTES)
+    {
+        return Err(format!(
+            "its first record is longer than {MAX_HEADER_BYTES} bytes"
+        ));
+    }
+    Ok(bytes)
+}
+
 /// Checks that CSV or TSV files have a dataset's columns, in order. Those formats are read by
 /// column position, so a file whose columns are reordered or renamed would otherwise put its
 /// values under the wrong names.
@@ -745,30 +802,15 @@ impl PositionalCheck {
             .await
             .map_err(|e| e.to_string())?;
         let stream = read.into_stream().map_err(DataFusionError::from).boxed();
-        let mut decoded = FileCompressionType::from(self.options.compression)
+        let decoded = FileCompressionType::from(self.options.compression)
             .convert_stream(stream)
             .map_err(|e| e.to_string())?;
-        let mut scanner = RecordScanner::new(
+        let scanner = RecordScanner::new(
             self.options.quote,
             self.options.escape,
             self.options.terminator,
         );
-        let mut bytes = Vec::new();
-        let mut complete = false;
-        while let Some(chunk) = decoded.next().await {
-            let chunk = chunk.map_err(|e| e.to_string())?;
-            bytes.extend_from_slice(&chunk);
-            if let Some(end) = scanner.record_end(&bytes) {
-                bytes.truncate(end);
-                complete = true;
-                break;
-            }
-        }
-        if !complete && bytes.len() as u64 >= MAX_HEADER_BYTES {
-            return Err(format!(
-                "its first record is longer than {MAX_HEADER_BYTES} bytes"
-            ));
-        }
+        let bytes = first_record(decoded, scanner).await?;
         let mut format = datafusion::arrow::csv::reader::Format::default()
             .with_header(true)
             .with_delimiter(self.options.delimiter)
@@ -823,7 +865,7 @@ fn hub_error(dataset: &DatasetSpec, source: hub::Error) -> DataConnectorError {
     match source {
         hub::Error::RepoNotFound { .. }
         | hub::Error::RevisionNotFound { .. }
-        | hub::Error::InvalidToken
+        | hub::Error::InvalidToken { .. }
         | hub::Error::InvalidEndpoint { .. } => DataConnectorError::InvalidConfigurationNoSource {
             dataconnector,
             connector_component,
@@ -857,10 +899,16 @@ impl DataConnector for HuggingFace {
 
     async fn read_provider(
         &self,
-        _context: &dyn ConnectorContext,
+        context: &dyn ConnectorContext,
         dataset: &DatasetSpec,
     ) -> DataConnectorResult<Arc<dyn TableProvider>> {
-        self.table(dataset).await
+        let memory_pool = Arc::clone(
+            &context
+                .datafusion_session_context()
+                .runtime_env()
+                .memory_pool,
+        );
+        self.table(dataset, &memory_pool).await
     }
 
     async fn metadata_provider(
@@ -1001,20 +1049,20 @@ impl ListingTableConnector for HuggingFaceListing {
                 DataConnectorError::InsufficientPermissions {
                     dataconnector,
                     connector_component,
-                    source,
+                    source: self.params.redact_error_source(source),
                 }
             }
             object_store::Error::NotFound { source, .. } => {
                 DataConnectorError::UnableToGetReadProvider {
                     dataconnector,
                     connector_component,
-                    source,
+                    source: self.params.redact_error_source(source),
                 }
             }
             error => DataConnectorError::UnableToConnectInternal {
                 dataconnector,
                 connector_component,
-                source: error.into(),
+                source: self.params.redact_error_source(error.into()),
             },
         }
     }
@@ -1039,7 +1087,95 @@ data_connector_api::register_data_connector!(
 
 #[cfg(test)]
 mod record_scanner_tests {
-    use super::RecordScanner;
+    use super::{MAX_HEADER_BYTES, RecordScanner, first_record};
+    use datafusion::datasource::file_format::file_compression_type::FileCompressionType;
+    use futures::StreamExt;
+
+    /// A CSV whose first record is `len` bytes before its `\n`.
+    fn csv_with_first_record(len: usize) -> Vec<u8> {
+        let names = ",id,name";
+        let mut text = "n".repeat(len - names.len());
+        text.push_str(names);
+        text.push_str("\nx,1,a\nx,2,b\n");
+        text.into_bytes()
+    }
+
+    /// Gzips `plain`, then reads its first record with `first_record`. Returns the result and
+    /// how many decoded bytes `first_record` pulled.
+    async fn first_record_of_gzip(plain: &[u8]) -> (Result<Vec<u8>, String>, usize) {
+        let owned = bytes::Bytes::copy_from_slice(plain);
+        let mut encoded = FileCompressionType::GZIP
+            .convert_to_compress_stream(futures::stream::once(async move { Ok(owned) }).boxed())
+            .expect("gzip encoder");
+        let mut compressed = Vec::new();
+        while let Some(chunk) = encoded.next().await {
+            compressed.extend_from_slice(&chunk.expect("compress"));
+        }
+        let compressed = bytes::Bytes::from(compressed);
+        let mut pulled = 0;
+        let decoded = FileCompressionType::GZIP
+            .convert_stream(futures::stream::once(async move { Ok(compressed) }).boxed())
+            .expect("gzip decoder")
+            .inspect(|chunk| {
+                if let Ok(chunk) = chunk {
+                    pulled += chunk.len();
+                }
+            });
+        let record = first_record(decoded, RecordScanner::new(b'"', None, None)).await;
+        (record, pulled)
+    }
+
+    /// Reads the first record of `plain` served in `chunk`-byte pieces, as an uncompressed
+    /// body arrives.
+    async fn first_record_of_chunks(plain: &[u8], chunk: usize) -> Result<Vec<u8>, String> {
+        let chunks: Vec<datafusion::error::Result<bytes::Bytes>> = plain
+            .chunks(chunk)
+            .map(|piece| Ok(bytes::Bytes::copy_from_slice(piece)))
+            .collect();
+        first_record(
+            futures::stream::iter(chunks),
+            RecordScanner::new(b'"', None, None),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn the_first_record_must_end_within_the_header_limit() {
+        // `FileCompressionType::convert_stream` yields decoded chunks of at most 4 KiB.
+        const DECODER_CHUNK: usize = 4096;
+        const STRADDLING_CHUNK: usize = 3000;
+        let limit = usize::try_from(MAX_HEADER_BYTES).expect("limit fits usize");
+        let refused = format!("its first record is longer than {limit} bytes");
+
+        let (under, _) = first_record_of_gzip(&csv_with_first_record(limit - 1)).await;
+        assert_eq!(
+            under.expect("a record that ends within the limit").len(),
+            limit
+        );
+
+        let (over, _) = first_record_of_gzip(&csv_with_first_record(limit)).await;
+        assert_eq!(over.expect_err("a record one byte past the limit"), refused);
+
+        let (long, pulled) =
+            first_record_of_gzip(&csv_with_first_record(limit + 4 * DECODER_CHUNK)).await;
+        assert_eq!(long.expect_err("a record past the limit"), refused);
+        assert!(
+            pulled < limit + DECODER_CHUNK,
+            "decoding stops within one chunk past the limit, not at the record's end: {pulled}"
+        );
+
+        // A chunk that straddles the limit holds the record's end on either side of it.
+        assert_ne!(limit % STRADDLING_CHUNK, 0);
+        let within = first_record_of_chunks(&csv_with_first_record(limit - 1), STRADDLING_CHUNK)
+            .await
+            .expect("a record that ends within the limit");
+        assert_eq!(within.len(), limit);
+        let past = first_record_of_chunks(&csv_with_first_record(limit), STRADDLING_CHUNK).await;
+        assert_eq!(
+            past.expect_err("a record that ends one byte past the limit"),
+            refused
+        );
+    }
 
     fn end(bytes: &[u8], escape: Option<u8>, terminator: Option<u8>) -> Option<usize> {
         RecordScanner::new(b'"', escape, terminator).record_end(bytes)

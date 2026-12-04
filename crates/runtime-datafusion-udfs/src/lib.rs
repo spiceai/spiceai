@@ -24,6 +24,7 @@ pub mod alias;
 /// structured error when it is not registered).
 pub static EMBED_UDF_NAME: &str = "embed";
 pub mod assert;
+pub mod async_placement;
 pub mod bucket;
 pub mod cosine_distance;
 pub mod digest_many;
@@ -35,6 +36,7 @@ pub mod json_properties;
 pub mod json_tree;
 pub mod l2_distance;
 pub mod l2_norm;
+pub mod lateral;
 pub mod primitive_json_codec;
 pub mod timeseries;
 pub mod truncate;

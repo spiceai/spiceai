@@ -434,7 +434,7 @@ pub(crate) async fn load_app(args: &CommonArgs) -> anyhow::Result<App> {
     let mut dependencies = Vec::new();
     if let Some(dependencies_root) = &args.spicepod_dependencies {
         for dependency in &spicepod.dependencies {
-            dependencies.push(Spicepod::load(&dependencies_root.join(dependency)).await?);
+            dependencies.push(Spicepod::load(&dependencies_root.join(dependency.from())).await?);
         }
     }
     spicepod.dependencies = vec![];
@@ -446,6 +446,46 @@ pub(crate) async fn load_app(args: &CommonArgs) -> anyhow::Result<App> {
     Ok(app_builder.build())
 }
 
+/// `text` with each `${ env:NAME }` replaced by `lookup(NAME)`. `spiced` reads
+/// `runtime.state.location` as written, so testoperator resolves these there: a
+/// CI spicepod scopes its state to the run with `${ env:GITHUB_RUN_ID }`. Any
+/// other reference, or an unset or empty variable, is an error, never left in place.
+fn resolve_env_references(
+    text: &str,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> anyhow::Result<String> {
+    let mut resolved = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find("${") {
+        resolved.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        let end = after
+            .find('}')
+            .ok_or_else(|| anyhow::anyhow!("unclosed `${{` in '{text}'"))?;
+        let reference = after[..end].trim();
+        let name = reference
+            .strip_prefix("env:")
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "only `${{ env:NAME }}` references are resolved here, not `${{{reference}}}`"
+                )
+            })?;
+        let value = lookup(name)
+            .ok_or_else(|| anyhow::anyhow!("environment variable `{name}` is not set"))?;
+        // An empty value would collapse the run's own prefix into one every run shares.
+        anyhow::ensure!(
+            !value.is_empty(),
+            "environment variable `{name}` is set but empty"
+        );
+        resolved.push_str(&value);
+        rest = &after[end + 1..];
+    }
+    resolved.push_str(rest);
+    Ok(resolved)
+}
+
 pub(crate) async fn get_app_and_start_request(
     args: &CommonArgs,
 ) -> anyhow::Result<(App, StartRequest)> {
@@ -453,7 +493,7 @@ pub(crate) async fn get_app_and_start_request(
     // remains unset and all metric operations are no-ops.
 
     let app = load_app(args).await?;
-    let start_request = start_request_from_app(args, app.clone())?;
+    let start_request = start_request_from_app(args, app.clone()).await?;
 
     Ok((app, start_request))
 }
@@ -462,7 +502,7 @@ pub(crate) async fn get_dataset_app_and_start_request(
     args: &DatasetTestArgs,
 ) -> anyhow::Result<(App, StartRequest)> {
     let app = prepare_dataset_app(args).await?;
-    let start_request = start_request_from_app(&args.common, app.clone())?;
+    let start_request = start_request_from_app(&args.common, app.clone()).await?;
 
     Ok((app, start_request))
 }
@@ -476,7 +516,7 @@ pub(crate) async fn get_htap_app_and_start_request(
     ensure_layout_applies(args)?;
     let mut app = load_app(&args.common).await?;
     apply_layout_option(args, &mut app)?;
-    let start_request = start_request_from_app(&args.common, app.clone())?;
+    let start_request = start_request_from_app(&args.common, app.clone()).await?;
     Ok((app, start_request))
 }
 
@@ -517,8 +557,24 @@ fn apply_layout_option(args: &DatasetTestArgs, app: &mut App) -> anyhow::Result<
     Ok(())
 }
 
-fn start_request_from_app(args: &CommonArgs, app: App) -> anyhow::Result<StartRequest> {
-    let mut start_request = StartRequest::new(args.spiced_path_buf(), from_app(app))?;
+async fn start_request_from_app(args: &CommonArgs, app: App) -> anyhow::Result<StartRequest> {
+    let mut spicepod = from_app(app);
+    // `from_app` writes the newest spicepod version, which releases before 2.0
+    // reject; `spiced` gets the version the spicepod file declares.
+    spicepod.version = Spicepod::load_exact(args.spicepod_path.clone())
+        .await?
+        .version;
+    if let Some(state) = spicepod.runtime.state.as_mut() {
+        state.location = resolve_env_references(&state.location, |name| std::env::var(name).ok())
+            .map_err(|e| {
+            anyhow::anyhow!(
+                "Failed to resolve `runtime.state.location` of '{}': {e}",
+                spicepod.name
+            )
+        })?;
+    }
+    let mut start_request =
+        StartRequest::new(args.spiced_path_buf(), spicepod)?.with_ports(args.spiced_ports());
 
     if let Some(ref data_dir) = args.data_dir {
         start_request = start_request.with_data_dir(data_dir.clone());
@@ -792,6 +848,55 @@ mod tests {
     use super::*;
     use crate::args::dispatch::DispatchTestFile;
 
+    #[test]
+    fn resolves_env_references_and_refuses_anything_else() {
+        let lookup = |name: &str| match name {
+            "RUN" => Some("42".to_string()),
+            "ATTEMPT" => Some("1".to_string()),
+            "EMPTY" => Some(String::new()),
+            _ => None,
+        };
+        assert_eq!(
+            resolve_env_references("s3://b/state/${env:RUN}-${env:ATTEMPT}/", lookup)
+                .expect("resolves"),
+            "s3://b/state/42-1/"
+        );
+        assert_eq!(
+            resolve_env_references("s3://b/state/${env:RUN}/", lookup).expect("resolves"),
+            "s3://b/state/42/"
+        );
+        assert_eq!(
+            resolve_env_references("s3://b/${ env:RUN }/${env: RUN}", lookup).expect("resolves"),
+            "s3://b/42/42"
+        );
+        assert_eq!(
+            resolve_env_references("file:///tmp/state", lookup).expect("no references"),
+            "file:///tmp/state"
+        );
+        for (text, error) in [
+            (
+                "s3://b/${env:MISSING}/",
+                "environment variable `MISSING` is not set",
+            ),
+            (
+                "s3://b/${env:EMPTY}/",
+                "environment variable `EMPTY` is set but empty",
+            ),
+            (
+                "s3://b/${secrets:RUN}/",
+                "only `${ env:NAME }` references are resolved here, not `${secrets:RUN}`",
+            ),
+            (
+                "s3://b/${env:}/",
+                "only `${ env:NAME }` references are resolved here, not `${env:}`",
+            ),
+            ("s3://b/${env:RUN", "unclosed `${` in 's3://b/${env:RUN'"),
+        ] {
+            let err = resolve_env_references(text, lookup).expect_err(text);
+            assert_eq!(err.to_string(), error, "{text}");
+        }
+    }
+
     fn validation_args(query_set: &str) -> DatasetTestArgs {
         validation_args_at_scale(query_set, "100")
     }
@@ -1022,8 +1127,12 @@ mod tests {
     /// - `mssql`, `mssql[catalog]` and `odbc[athena]`: their TPC-H tables hold
     ///   different text columns than the parquet the TPC-H answer files were
     ///   computed from, so no answer file is their oracle.
+    /// - The TPC-H sources that hold `DuckDB` 1.x data — Glue, Spice Cloud,
+    ///   Snowflake and `BigQuery`: `DuckDB` 1.x writes
+    ///   different free-text columns than `dbgen`, so Q2, Q10, Q13 and Q20 cannot
+    ///   match the answer files.
     ///
-    /// - The five `ClickBench` arms whose acceleration holds only part of the
+    /// - The two `ClickBench` arms whose acceleration holds only part of the
     ///   source, because a runner cannot hold all of it: their `refresh_sql` keeps
     ///   a subset, while the `__test_reference.*` clone drops acceleration and
     ///   reads every row, so it answers a different question. A `LIMIT` subset
@@ -1032,16 +1141,19 @@ mod tests {
     /// Every other scale factor 1 TPC-H, TPC-DS and `ClickBench` dispatch must
     /// validate against an oracle.
     const BENCH_DISPATCHES_THAT_SKIP_RESULT_VALIDATION: &[&str] = &[
-        "clickbench/sf1/accelerated/s3[parquet]-arrow.yaml",
-        "clickbench/sf1/accelerated/s3[parquet]-arrow-partitioned.yaml",
-        "clickbench/sf1/accelerated/s3[parquet]-postgres.yaml",
-        "clickbench/sf1/accelerated/s3[parquet]-sqlite[memory].yaml",
-        "clickbench/sf1/accelerated/s3[parquet]-turso[file].yaml",
+        "clickbench/sf1/accelerated/s3[parquet]-cayenne[file]-partitioned.yaml",
+        "clickbench/sf1/accelerated/s3[parquet]-cayenne[memory].yaml",
+        "tpch/sf1/federated/adbc[bigquery].yaml",
+        "tpch/sf1/federated/glue[catalog].yaml",
         "tpch/sf1/federated/glue[csv].yaml",
+        "tpch/sf1/federated/glue[parquet].yaml",
         "tpch/sf1/federated/iceberg[hadoop].yaml",
         "tpch/sf1/federated/mssql.yaml",
         "tpch/sf1/federated/mssql[catalog].yaml",
         "tpch/sf1/federated/odbc[athena].yaml",
+        "tpch/sf1/federated/snowflake[catalog].yaml",
+        "tpch/sf1/federated/spicecloud.yaml",
+        "tpch/sf1/federated/spicecloud[catalog].yaml",
     ];
 
     /// rustc `--test` names this module's tests `commands::tests::<fn>`.
@@ -1095,9 +1207,8 @@ mod tests {
         query_set == "chbench"
             || (spicepod.contains("postgres")
                 && !spicepod.contains("ducklake")
-                && (((query_set.starts_with("tpch") || query_set == "tpcds")
-                    && (scale_factor == "1" || scale_factor == "10"))
-                    || (query_set == "clickbench" && spicepod.contains("s3[parquet]-postgres"))))
+                && (query_set.starts_with("tpch") || query_set == "tpcds")
+                && (scale_factor == "1" || scale_factor == "10"))
     }
 
     /// Every CH-benCH HTAP dispatch config names source versions its source
@@ -1166,7 +1277,7 @@ mod tests {
                         assert_eq!(
                             bench.validate_results,
                             Some(false),
-                            "{dispatch_name} is opted out of result validation because TPC-H Q6 is known-wrong; keep `validate_results: false`"
+                            "{dispatch_name} is opted out of result validation for the reason in its dispatch file; keep `validate_results: false`"
                         );
                         checked += 1;
                     }
@@ -1223,7 +1334,7 @@ mod tests {
                                 scale_factor,
                                 &bench.spicepod_path.to_string_lossy()
                             ),
-                            "{dispatch_name} sets `postgres_version`, but testoperator_run_bench.yml starts its local postgres_tpch service only for a `postgres` spicepod (not DuckLake) on TPC-H or TPC-DS at scale factor 1 or 10, or for ClickBench's s3[parquet]-postgres, so the version would not apply"
+                            "{dispatch_name} sets `postgres_version`, but testoperator_run_bench.yml starts its local postgres_tpch service only for a `postgres` spicepod (not DuckLake) on TPC-H or TPC-DS at scale factor 1 or 10, so the version would not apply"
                         );
                     }
                     // testoperator_run_bench.yml's path: CH-benCH spicepods carry no

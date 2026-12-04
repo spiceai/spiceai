@@ -29,6 +29,8 @@ use serde_json::Value;
 use crate::docker::Container;
 
 pub mod clickhouse;
+pub mod document;
+pub mod duckdb;
 pub mod duckdb_cli;
 pub mod ducklake;
 pub mod files;
@@ -37,8 +39,12 @@ pub mod iceberg;
 pub mod mock_http;
 pub mod mysql;
 pub mod object_store;
+mod partition_proxy;
 pub mod postgres;
+pub mod sqlite;
+pub mod write;
 
+#[derive(Clone, Debug)]
 pub struct Namespace {
     pub params: Value,
     pub extra: serde_json::Map<String, Value>,
@@ -64,6 +70,18 @@ pub struct TextResult {
 pub trait Source: Send + Sync {
     /// The source's container; `None` for a source with no server (files).
     fn container(&self) -> Option<&Container>;
+
+    /// Injects `fault` on the connector path. Returns false for sources
+    /// without one.
+    fn inject_fault(&self, _fault: crate::script::ProxyFault) -> bool {
+        false
+    }
+
+    /// Every container the source runs, for saving their logs. A source
+    /// running more than its one `container` lists the rest too.
+    fn containers(&self) -> Vec<&Container> {
+        self.container().into_iter().collect()
+    }
 
     /// Removes everything the source started. A source running more than its
     /// one `container` removes the rest too.
@@ -96,8 +114,24 @@ pub trait Source: Send + Sync {
         rows: &mut (dyn Iterator<Item = Vec<Option<String>>> + Send),
     ) -> Result<u64>;
 
+    /// Applies full row images, preserving the order returned by the mirror.
+    async fn apply(
+        &self,
+        _namespace: &str,
+        _table: &str,
+        _key: &str,
+        _changes: &[write::RowChange],
+    ) -> Result<()> {
+        anyhow::bail!("this source does not support row-image writes")
+    }
+
     /// The objects (or files) under `prefix` in this namespace.
     async fn list(&self, _namespace: &str, prefix: &str) -> Result<Vec<String>> {
+        anyhow::bail!("this source has no objects to list under '{prefix}'")
+    }
+
+    /// The objects (or files) under `prefix` in this namespace, with their sizes.
+    async fn sizes(&self, _namespace: &str, prefix: &str) -> Result<Vec<(String, u64)>> {
         anyhow::bail!("this source has no objects to list under '{prefix}'")
     }
 
@@ -139,7 +173,20 @@ pub trait Source: Send + Sync {
     }
 }
 
-/// Starts a source of `kind`; `files`, `rustfs`, `iceberg` and `ducklake`
+/// How many containers [`start`] runs for a source of `kind`, which is what it
+/// needs of the kernel key quota a rootless Docker daemon's containers share
+/// (see [`crate::keyquota`]). Kept beside `start` so the two change together.
+pub fn containers(kind: &str) -> u64 {
+    match kind {
+        "files" | "mock-http" | "duckdb" | "sqlite" => 0,
+        "iceberg" => 2,
+        // `ducklake` runs a PostgreSQL catalog; the rest run one container each,
+        // and an unknown kind fails in `start` before it starts any.
+        _ => 1,
+    }
+}
+
+/// Starts a source of `kind`; `files`, `rustfs`, `iceberg`, `duckdb` and `ducklake`
 /// sources keep their directories under `work`.
 pub async fn start(
     name: &str,
@@ -150,18 +197,33 @@ pub async fn start(
     spec: &crate::script::SourceSpec,
 ) -> Result<Box<dyn Source>> {
     let dir = work.join(name);
+    anyhow::ensure!(
+        spec.latency.is_none() || kind == "rustfs",
+        "source '{name}': `latency` is for `rustfs` sources, not '{kind}'"
+    );
+    anyhow::ensure!(
+        !spec.partitionable || kind == "mysql",
+        "source '{name}': `partitionable` is for `mysql` sources, not '{kind}'"
+    );
     let source: Box<dyn Source> = match kind {
+        "kafka" | "mongodb" | "dynamodb" => {
+            Box::new(document::Document::start(name, run_id, kind, version).await?)
+        }
         "docker" => Box::new(generic::Generic::start(name, run_id, spec).await?),
         "postgres" => Box::new(postgres::Postgres::start(name, run_id, version).await?),
-        "mysql" => Box::new(mysql::Mysql::start(name, run_id, version).await?),
+        "mysql" => Box::new(mysql::Mysql::start(name, run_id, version, spec.partitionable).await?),
         "files" => Box::new(files::Files::new(dir)?),
-        "rustfs" => Box::new(object_store::ObjectStore::start(name, run_id, dir).await?),
+        "rustfs" => {
+            Box::new(object_store::ObjectStore::start(name, run_id, dir, spec.latency).await?)
+        }
         "iceberg" => Box::new(iceberg::Iceberg::start(name, run_id, dir).await?),
         "clickhouse" => Box::new(clickhouse::ClickHouse::start(name, run_id, version).await?),
         "mock-http" => Box::new(mock_http::MockHttp::start().await?),
+        "duckdb" => Box::new(duckdb::DuckDb::start(version, dir).await?),
+        "sqlite" => Box::new(sqlite::Sqlite::start(dir).await?),
         "ducklake" => Box::new(ducklake::DuckLake::start(name, run_id, version, dir).await?),
         other => anyhow::bail!(
-            "unknown source kind '{other}'; expected postgres, mysql, clickhouse, files, rustfs, iceberg, ducklake, mock-http or docker"
+            "unknown source kind '{other}'; expected kafka, mongodb, dynamodb, postgres, mysql, clickhouse, files, rustfs, iceberg, duckdb, ducklake, sqlite, mock-http or docker"
         ),
     };
     Ok(source)
@@ -255,7 +317,10 @@ fn take_field(field: &mut String, quoted: &mut bool) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_csv;
+    use std::path::Path;
+
+    use super::{parse_csv, start};
+    use crate::script::Script;
 
     #[test]
     fn csv_keeps_null_apart_from_empty_and_quoted_text_intact() {
@@ -272,6 +337,30 @@ mod tests {
                 vec![s("4"), s("line\nbreak \"quoted\"")],
                 vec![s("5"), s("plain")],
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn partitionable_names_a_non_mysql_source_kind() {
+        let script = Script::parse(
+            "name: p\nsources: { db: { kind: postgres, partitionable: true } }\nspicepod: {}\nsteps: [{ start: {} }]\n",
+        )
+        .expect("source option parses before its resolved kind is checked");
+        let result = start(
+            "db",
+            "test",
+            "postgres",
+            None,
+            Path::new("unused"),
+            &script.sources["db"],
+        )
+        .await;
+        let Err(error) = result else {
+            panic!("postgres must reject `partitionable`");
+        };
+        assert_eq!(
+            error.to_string(),
+            "source 'db': `partitionable` is for `mysql` sources, not 'postgres'"
         );
     }
 }

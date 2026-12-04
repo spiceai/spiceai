@@ -263,6 +263,27 @@ pub struct PartitionMetadata {
     pub file_size_bytes: i64,
 }
 
+/// The composite key string for a partition's ordered values.
+///
+/// Components are length-prefixed so tuple boundaries are unambiguous even for
+/// legacy values containing separators.
+///
+/// A free function rather than only a method, because the key is derived in two
+/// places that do not both hold a [`PartitionMetadata`]: reopening a partition
+/// derives it from the metadata, and resolving a partition's child table
+/// (`crate::metastore::partition_child_table_ids`) derives it from the values
+/// read out of `cayenne_partition`. They must agree, so they share this.
+#[must_use]
+pub fn composite_partition_key(partition_values: &[String]) -> String {
+    let mut composite = String::from("v1:");
+    for value in partition_values {
+        composite.push_str(&value.len().to_string());
+        composite.push(':');
+        composite.push_str(value);
+    }
+    composite
+}
+
 impl PartitionMetadata {
     /// Returns a composite key string for this partition.
     ///
@@ -270,13 +291,7 @@ impl PartitionMetadata {
     /// for legacy values containing separators.
     #[must_use]
     pub fn composite_key(&self) -> String {
-        let mut composite = String::from("v1:");
-        for value in &self.partition_values {
-            composite.push_str(&value.len().to_string());
-            composite.push(':');
-            composite.push_str(value);
-        }
-        composite
+        composite_partition_key(&self.partition_values)
     }
 
     /// Creates a new `PartitionMetadata` for a single partition column (legacy compatibility).
@@ -1099,7 +1114,7 @@ pub struct VortexConfig {
     /// failure) the scan transparently falls back to directory listing, so this
     /// flag never makes a scan miss a live file. The manifest is populated to be
     /// equal to the directory listing by construction (see
-    /// `upsert_snapshot_manifest_from_listing`).
+    /// `upsert_snapshot_manifest_from_files`).
     #[serde(default)]
     pub scan_from_manifest: bool,
     /// Which widening schema differences detected at table open (the requested
@@ -1117,6 +1132,13 @@ pub struct VortexConfig {
     /// — `#[serde(skip)]`, never persisted and never compared.
     #[serde(skip)]
     pub settings_change: SettingsChangeAction,
+    /// The settings that define the dataset's stored rows, as the Spicepod declares
+    /// them. In a shared state location, the copy records the definition it was built
+    /// from, and a table opens only a copy built from the same one. `None` for a
+    /// table no Spicepod defines (DDL, tests): nothing is recorded or compared.
+    /// Runtime-only — `#[serde(skip)]`, never persisted in this configuration.
+    #[serde(skip)]
+    pub definition: Option<std::sync::Arc<crate::definition::DatasetDefinition>>,
     /// Goal-driven adaptive-tuning setpoints (each `None` = unset → the legacy
     /// signal-driven controller for that metric). When any is set, the closed loop
     /// drives that high-level SLO toward target with small incremental steps,
@@ -1603,6 +1625,7 @@ impl Default for VortexConfig {
             scan_from_manifest: false,
             schema_evolution: SchemaEvolutionMode::default(),
             settings_change: SettingsChangeAction::default(),
+            definition: None,
             goal_replication_lag_secs: None,
             goal_freshness_secs: None,
             goal_query_latency_ms: None,
@@ -1806,7 +1829,7 @@ mod tests {
             write_concurrency: Some(8),
             ..VortexConfig::default()
         };
-        assert!(ok.config_warnings(8).is_empty());
+        assert_eq!(ok.config_warnings(8), [] as [String; 0]);
     }
 
     #[test]
@@ -2056,6 +2079,25 @@ pub struct SnapshotFile {
     /// when `integrity_checksums` is enabled. See
     /// [`crate::provider::file_digest`].
     pub digest: Option<String>,
+    /// The file's footer statistics as its writer recorded them; `None` for a
+    /// file written without them, or in the SQLite metastore, which keeps none.
+    /// With them, `row_count` is their `rows`.
+    pub recorded_statistics: Option<RecordedFileStatistics>,
+}
+
+/// A data file's footer statistics as the writer that wrote it computed them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordedFileStatistics {
+    /// The footer's row count.
+    pub rows: i64,
+    /// Serialized as [`SnapshotFileStatistics::statistics_blob`] is, with no
+    /// deletion applied.
+    pub blob: bytes::Bytes,
+    /// [`crate::stats::schema_identity`] of the table schema `blob` is laid out
+    /// as. A scan of any other schema reads the file's footer instead: bounds
+    /// decode by the scan's column types, and a decimal's unscaled bounds would
+    /// decode at another scale.
+    pub schema: u64,
 }
 
 /// One row of the cold-tier object-store manifest (`cayenne_cold_tier_file`).

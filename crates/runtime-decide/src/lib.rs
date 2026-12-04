@@ -23,6 +23,9 @@ limitations under the License.
 //! `ai_if(x, 'c', on_error => 'null')` arrives with as many arguments as
 //! `ai_if(x, 'c', 'jev')`, and the parameter name a named literal carries tells them
 //! apart. Constants are checked while the query is planned, before any model is called.
+//! A required constant, such as `ai_classify`'s `labels`, can also be an uncorrelated
+//! scalar subquery: `DataFusion` computes it once when the query runs, and the function
+//! checks it by the same rules before it calls a model.
 //!
 //! [`DecisionPlacement`] (an optimizer rule) lowers every call to `ai_decide` computed
 //! in a projection below the node that uses it. Typed calls on the same input and
@@ -80,6 +83,24 @@ pub const DECISION_FUNCTION_NAMES: [&str; 5] = [
     AI_SCORE_NAME,
     AI_DECIDE_NAME,
 ];
+
+/// Position of the model selector in a decision function's SQL signature.
+#[must_use]
+pub fn model_parameter_position(name: &str) -> Option<usize> {
+    let kind = [
+        Kind::If,
+        Kind::Probability,
+        Kind::Classify,
+        Kind::Score,
+        Kind::Decide,
+    ]
+    .into_iter()
+    .find(|kind| kind.name() == name)?;
+    kind.layout()
+        .params
+        .iter()
+        .position(|param| *param == "model")
+}
 
 /// The five decision functions over one model store, and the planner rule that goes
 /// with them.

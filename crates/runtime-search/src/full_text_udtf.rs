@@ -28,10 +28,11 @@ limitations under the License.
 //!  - `score` (f32): The similarity score of the row with the request `query`.
 
 use arrow_schema::DataType;
-use datafusion::common::exec_err;
+use datafusion::common::{DFSchema, exec_err};
 use datafusion::logical_expr::{ColumnarValue, DocSection, Documentation, Signature, Volatility};
+use datafusion::physical_plan::table_function::TableFunctionBinding;
 use datafusion::{
-    catalog::{TableFunctionImpl, TableProvider},
+    catalog::{TableFunctionArgs, TableFunctionImpl, TableProvider},
     common::Column,
     error::{DataFusionError, Result as DataFusionResult},
     prelude::Expr,
@@ -40,6 +41,7 @@ use datafusion::{
 use datafusion_expr::{ScalarFunctionArgs, ScalarUDFImpl};
 
 use futures::FutureExt;
+use runtime_datafusion_udfs::lateral::{NullRows, bind_per_row};
 use search::generation::text_search::index::FullTextDatabaseIndex;
 #[cfg(feature = "elasticsearch")]
 use search::index::compound::CompoundSearchIndex;
@@ -138,7 +140,7 @@ fn suggest_column(target: &str, candidates: &[String]) -> Option<String> {
     crate::udtf::closest_column(target, candidates)
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct TextSearchTableFunc<E: TableProviderExplorer> {
     df: Weak<dyn QueryEngine>,
     df_ptr: u64,
@@ -419,7 +421,24 @@ impl<E: TableProviderExplorer> TextSearchTableFunc<E> {
     }
 }
 
-impl<E: TableProviderExplorer + 'static> TableFunctionImpl for TextSearchTableFunc<E> {
+impl<E: TableProviderExplorer + Clone + 'static> TableFunctionImpl for TextSearchTableFunc<E> {
+    /// Runs the search once for each row of a `LATERAL` input whose query reads its columns,
+    /// as in `FROM q CROSS JOIN LATERAL text_search(docs, q.term)`. A row with a NULL query
+    /// finds nothing.
+    fn bind_with_input(
+        &self,
+        args: TableFunctionArgs,
+        input: &DFSchema,
+    ) -> DataFusionResult<Option<TableFunctionBinding>> {
+        bind_per_row(
+            TEXT_SEARCH_UDTF_NAME,
+            Arc::new(self.clone()),
+            &args,
+            input,
+            NullRows::Skip,
+        )
+    }
+
     fn call(&self, args: &[Expr]) -> DataFusionResult<Arc<dyn TableProvider>> {
         let args = Self::parse_args(args)?;
 
@@ -532,14 +551,25 @@ impl<E: TableProviderExplorer + 'static> TableFunctionImpl for TextSearchTableFu
             return Self::call_with_es_indexes(&es_indexes, &args, Arc::clone(&table_provider));
         }
 
-        let fts_indexes = fts_indexes
-            .ok_or_else(|| {
-                DataFusionError::Plan(format!(
-                    "Table '{}' does not have a full text search index.",
-                    args.tbl.clone()
-                ))
-            })?
-            .0;
+        let Some((fts_indexes, _)) = fts_indexes else {
+            // A sidecar's Spice table is searched by the upstream that indexes it.
+            if let Some(delegated) = crate::delegated::delegated_search(
+                table_provider.as_ref(),
+                &UdtfSource::TextSearch {
+                    table: args.tbl.to_string(),
+                    query: args.query.clone(),
+                    column: args.column.clone(),
+                    limit: args.limit,
+                    include_score: args.include_score,
+                },
+            ) {
+                return Ok(delegated);
+            }
+            return Err(DataFusionError::Plan(format!(
+                "Table '{}' does not have a full text search index.",
+                args.tbl
+            )));
+        };
 
         if fts_indexes.is_empty() {
             return Err(DataFusionError::Plan(format!(

@@ -19,7 +19,12 @@ limitations under the License.
 //! and replication slots again.
 
 use secrecy::SecretString;
-use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 
 use anyhow::{Context, Result, bail, ensure};
 use arrow::array::RecordBatch;
@@ -32,11 +37,20 @@ use crate::docker::free_port;
 
 const ERROR_GRACE: Duration = Duration::from_secs(20);
 
+/// How long to wait, once `/v1/ready` has answered 200, for datasets still
+/// reported as loading.
+const SETTLE_AFTER_READY: Duration = Duration::from_secs(30);
+
 pub struct Spiced {
     pub binary: PathBuf,
     pub dir: PathBuf,
     env: BTreeMap<String, String>,
+    /// Variables of the runner's own environment the process does not inherit.
+    env_removed: Vec<String>,
     http: u16,
+    /// Serves HTTP on every interface, not only loopback, for a container
+    /// that cannot reach this machine's loopback.
+    http_on_every_interface: bool,
     flight: u16,
     metrics: u16,
     otel: u16,
@@ -52,11 +66,87 @@ pub struct Spiced {
     tls_ca: Option<PathBuf>,
     /// Arguments passed to `spiced` after the endpoint flags.
     extra_args: Vec<String>,
+    /// The datasets the spicepod of the latest start declares.
+    declared_datasets: Vec<String>,
     /// Flight SQL clients kept by session name, for statements that share one.
     sessions: std::collections::HashMap<
         String,
         arrow_flight::sql::client::FlightSqlServiceClient<tonic::transport::Channel>,
     >,
+    /// Runs `spiced` in a container rather than as a local process.
+    container: Option<ContainerRun>,
+    /// The `binary` last copied into `dir` for a container to run.
+    staged_from: Option<PathBuf>,
+    /// Where the latest start's output begins in `spiced.log`, which keeps the
+    /// output of every start.
+    log_start: u64,
+}
+
+/// A container `spiced` runs in: on the host's network, so it serves on the
+/// same local ports a process would, or, with `bridge`, on Docker's default
+/// bridge network with those ports published; with the binary and `volumes`
+/// mounted and its working directory at the same path as on the host.
+/// Everything else, the temporary directory included, is its own.
+#[derive(Debug, Clone)]
+pub struct ContainerRun {
+    pub image: String,
+    pub name: String,
+    /// `docker run -v` specifications.
+    pub volumes: Vec<String>,
+    /// Whether the daemon runs rootless, so its containers live in a user
+    /// namespace where the daemon's own user is root.
+    pub rootless: bool,
+    /// Runs the container on Docker's default bridge network instead of the
+    /// host's, serving on every interface inside it, and publishes each port
+    /// `spiced` serves where it is reached on loopback and at this address,
+    /// the one its cluster peers reach it at.
+    ///
+    /// A rootless daemon's `host` network is `RootlessKit`'s namespace, not
+    /// this machine's, so nothing here reaches a listener in a host-network
+    /// container: a scheduler running here never hears from its executors.
+    /// A published port is forwarded from this machine's namespace, and a
+    /// bridge container reaches this machine's routable address.
+    pub bridge: Option<std::net::IpAddr>,
+}
+
+/// The ports a container [`ContainerRun::bridge`] publishes, `-p` by `-p`:
+/// each of `ports` at the same number inside, on every interface, which is
+/// loopback and the routable address. A rootless daemon cannot publish one
+/// port on both: it binds each at its own loopback, and the second fails
+/// with "address already in use".
+fn publish_args(ports: &[u16]) -> Vec<String> {
+    ports
+        .iter()
+        .flat_map(|port| ["-p".to_string(), format!("0.0.0.0:{port}:{port}")])
+        .collect()
+}
+
+/// The port of the `--node-bind-address` among `args`, the one a cluster node
+/// serves its peers on, if it has one.
+fn node_bind_port(args: &[String]) -> Option<u16> {
+    args.iter()
+        .position(|a| a == "--node-bind-address")
+        .and_then(|i| args.get(i + 1))
+        .and_then(|address| address.rsplit_once(':'))
+        .and_then(|(_, port)| port.parse().ok())
+}
+
+/// The `docker run --user` a container runs as, so that it may write in, and
+/// leave files the runner owns in, the instance directory owned by `uid:gid`.
+///
+/// A rootful daemon maps container IDs to the host's one for one, so the
+/// directory's own owner is the answer. A rootless daemon maps its own user to
+/// root and every other container ID to a subordinate ID the host never gave
+/// the directory, so a container under the owner's ID cannot create anything
+/// there: `spiced` then fails to take its instance lock with "Permission
+/// denied". Root in that namespace is the daemon's user, the one the runner
+/// shares the directory with.
+fn container_user(rootless: bool, uid: u32, gid: u32) -> String {
+    if rootless {
+        "0:0".to_string()
+    } else {
+        format!("{uid}:{gid}")
+    }
 }
 
 /// Which API key a request presents.
@@ -68,6 +158,27 @@ pub enum Key {
     Given(String),
 }
 
+/// The `--http` address `spiced` listens on.
+fn http_listen(every_interface: bool, port: impl std::fmt::Display) -> String {
+    let host = if every_interface {
+        "0.0.0.0"
+    } else {
+        "127.0.0.1"
+    };
+    format!("{host}:{port}")
+}
+
+/// Whether `command_line` is a `spiced` this tool started serving HTTP on
+/// `port`, on either address [`Spiced::start`] passes.
+pub fn serves_http_on(command_line: &str, port: impl std::fmt::Display + Copy) -> bool {
+    let args: Vec<&str> = command_line.split_whitespace().collect();
+    [false, true].into_iter().any(|every| {
+        let address = http_listen(every, port);
+        args.windows(2)
+            .any(|pair| pair[0] == "--http" && pair[1] == address)
+    })
+}
+
 impl Spiced {
     pub fn new(binary: PathBuf, dir: PathBuf, env: BTreeMap<String, String>) -> Result<Self> {
         std::fs::create_dir_all(&dir)?;
@@ -75,12 +186,15 @@ impl Spiced {
             binary,
             dir,
             env,
+            env_removed: Vec::new(),
             http: free_port()?,
+            http_on_every_interface: false,
             flight: free_port()?,
             metrics: free_port()?,
             otel: free_port()?,
             child: None,
             flight_client: None,
+            declared_datasets: Vec::new(),
             http_client: reqwest::Client::builder()
                 .timeout(Duration::from_secs(60))
                 .build()?,
@@ -91,13 +205,64 @@ impl Spiced {
             tls_ca: None,
             extra_args: Vec::new(),
             sessions: std::collections::HashMap::new(),
+            container: None,
+            staged_from: None,
+            log_start: 0,
         })
+    }
+
+    /// Runs `spiced` in this container on every start.
+    /// The container this instance runs in, if it runs in one.
+    pub fn container_name(&self) -> Option<&str> {
+        self.container.as_ref().map(|run| run.name.as_str())
+    }
+
+    /// Runs `spiced` in `run`'s container. A bridged one publishes its ports
+    /// on every interface, so they are given out again from those free on
+    /// every interface: a loopback probe misses a listener on another address.
+    pub fn set_container(&mut self, run: ContainerRun) -> Result<()> {
+        if run.bridge.is_some() {
+            let every = std::net::Ipv4Addr::UNSPECIFIED.into();
+            self.http = crate::docker::free_port_on(every)?;
+            self.flight = crate::docker::free_port_on(every)?;
+            self.metrics = crate::docker::free_port_on(every)?;
+            self.otel = crate::docker::free_port_on(every)?;
+        }
+        self.container = Some(run);
+        Ok(())
     }
 
     /// Serves HTTP on `port`, one a script was told in advance
     /// (`${instance.http_port}`) so that a container can reach it.
     pub fn set_http_port(&mut self, port: u16) {
         self.http = port;
+    }
+
+    /// Serves HTTP on every interface (`0.0.0.0`) rather than only loopback,
+    /// so a container behind a rootless Docker daemon, which reaches this
+    /// machine only at its routable address, can post to it.
+    pub fn set_http_on_every_interface(&mut self, every: bool) {
+        self.http_on_every_interface = every;
+    }
+
+    /// Serves Flight on `port`, one a script was told in advance
+    /// (`${instance.flight_port}`) so that a sidecar can read from it.
+    pub fn set_flight_port(&mut self, port: u16) {
+        self.flight = port;
+    }
+
+    /// Starts the process without `key` from the runner's environment.
+    pub fn remove_env(&mut self, key: &str) {
+        self.env_removed.push(key.to_string());
+    }
+
+    /// What a client of its own needs to reach this `spiced` over Flight.
+    pub fn flight_target(&self) -> FlightTarget {
+        FlightTarget {
+            endpoint: Arc::from(self.flight_endpoint()),
+            api_key: self.api_key.clone(),
+            tls_ca: self.tls_ca.clone(),
+        }
     }
 
     fn scheme(&self) -> &'static str {
@@ -148,18 +313,13 @@ impl Spiced {
     }
 
     async fn connect_flight(&self, key: Option<&str>) -> Result<FlightClient> {
-        let credentials = match key {
-            Some(key) => Credentials::new("spicescript", SecretString::from(key.to_string())),
-            None => Credentials::anonymous(),
-        };
-        FlightClient::try_new(
-            Arc::from(format!("{}://127.0.0.1:{}", self.scheme(), self.flight)),
-            credentials,
-            None,
-            self.tls_ca.as_deref(),
-        )
+        FlightTarget {
+            endpoint: Arc::from(self.flight_endpoint()),
+            api_key: key.map(str::to_string),
+            tls_ca: self.tls_ca.clone(),
+        }
+        .connect()
         .await
-        .context("Failed to connect to spiced over Flight")
     }
 
     /// The runtime's HTTP endpoint, as the `spice` CLI takes it.
@@ -197,19 +357,46 @@ impl Spiced {
             bail!("spiced is already running");
         }
         std::fs::write(self.dir.join("spicepod.yaml"), spicepod_yaml)?;
+        self.declared_datasets = declared_datasets(spicepod_yaml);
         let log = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(self.log_path())?;
-        let child = Command::new(&self.binary)
-            .current_dir(&self.dir)
+        self.log_start = log.metadata()?.len();
+        let mut command = match self.container.clone() {
+            None => {
+                let mut command = Command::new(&self.binary);
+                for key in &self.env_removed {
+                    command.env_remove(key);
+                }
+                if !self.env_removed.is_empty() {
+                    shadow_dotenv_files(&self.dir)?;
+                }
+                command.current_dir(&self.dir).envs(&self.env);
+                command
+            }
+            Some(run) => {
+                let binary = self.stage_binary()?;
+                self.container_command(&run, &binary)?
+            }
+        };
+        // In a bridge container, loopback is the container's own, so `spiced`
+        // serves on every interface there and its published ports reach it.
+        let bridged = self
+            .container
+            .as_ref()
+            .is_some_and(|run| run.bridge.is_some());
+        let host = if bridged { "0.0.0.0" } else { "127.0.0.1" };
+        let child = command
             .arg("--telemetry-enabled=false")
-            .args(["--http", &format!("127.0.0.1:{}", self.http)])
-            .args(["--flight", &format!("127.0.0.1:{}", self.flight)])
-            .args(["--metrics", &format!("127.0.0.1:{}", self.metrics)])
-            .args(["--open_telemetry", &format!("127.0.0.1:{}", self.otel)])
+            .args([
+                "--http",
+                &http_listen(self.http_on_every_interface || bridged, self.http),
+            ])
+            .args(["--flight", &format!("{host}:{}", self.flight)])
+            .args(["--metrics", &format!("{host}:{}", self.metrics)])
+            .args(["--open_telemetry", &format!("{host}:{}", self.otel)])
             .args(&self.extra_args)
-            .envs(&self.env)
             .stdout(log.try_clone()?)
             .stderr(log)
             .kill_on_drop(true)
@@ -223,9 +410,99 @@ impl Spiced {
             )?;
             crate::cleanup::track_process(pid, self.http);
         }
+        if let Some(run) = &self.container {
+            crate::cleanup::track_container(&run.name, &run.name, None);
+        }
         self.child = Some(child);
         self.flight_client = None;
         Ok(())
+    }
+
+    /// The binary a container runs: a copy of `binary` in this instance's
+    /// directory, made again only when `binary` changes.
+    ///
+    /// A `docker run -v` source is a path on the Docker daemon's filesystem,
+    /// which need not be this process's: under Docker-in-Docker the daemon
+    /// shares only the runner's work volume, and for a source it cannot see
+    /// it mounts an empty directory, so the container fails with
+    /// `exec /usr/local/bin/spiced failed: Permission denied`. The instance
+    /// directory is mounted into the container already, so the daemon sees
+    /// the copy wherever it sees the rest of the run.
+    fn stage_binary(&mut self) -> Result<PathBuf> {
+        let copy = std::path::absolute(self.dir.join("spiced.bin"))?;
+        if self.staged_from.as_ref() != Some(&self.binary) {
+            std::fs::copy(&self.binary, &copy).with_context(|| {
+                format!(
+                    "Failed to copy {} to {} for its container",
+                    self.binary.display(),
+                    copy.display()
+                )
+            })?;
+            self.staged_from = Some(self.binary.clone());
+        }
+        Ok(copy)
+    }
+
+    /// `docker run` for `run`, in the foreground so that its output is the log
+    /// and the signals `stop` sends reach `spiced`.
+    fn container_command(&self, run: &ContainerRun, binary: &Path) -> Result<Command> {
+        use std::os::unix::fs::MetadataExt;
+
+        // A container left behind by an interrupted run would hold the name.
+        let _ = std::process::Command::new("docker")
+            .args(["rm", "-f", &run.name])
+            .output();
+        let dir = std::path::absolute(&self.dir)?;
+        let owner = std::fs::metadata(&dir)?;
+        let mut command = Command::new("docker");
+        command.args(["run", "--rm", "--init"]);
+        if run.bridge.is_some() {
+            let mut ports = vec![self.http, self.flight, self.metrics, self.otel];
+            ports.extend(node_bind_port(&self.extra_args));
+            command.args(publish_args(&ports));
+        } else {
+            command.args(["--network", "host"]);
+        }
+        command
+            .args(["--name", &run.name])
+            .arg("--label")
+            .arg(format!(
+                "{}={}",
+                crate::docker::RUNNER_LABEL,
+                std::process::id()
+            ))
+            // Files it writes in the shared directories stay the runner's.
+            .args([
+                "--user",
+                &container_user(run.rootless, owner.uid(), owner.gid()),
+            ])
+            .arg("-v")
+            .arg(format!("{}:/usr/local/bin/spiced:ro", binary.display()))
+            .arg("-v")
+            .arg(format!("{0}:{0}", dir.display()))
+            .arg("-w")
+            .arg(&dir)
+            .arg("-e")
+            .arg(format!("HOME={}", dir.display()));
+        for volume in &run.volumes {
+            command.args(["-v", volume]);
+        }
+        for (key, value) in &self.env {
+            command.arg("-e").arg(format!("{key}={value}"));
+        }
+        command.arg(&run.image).arg("/usr/local/bin/spiced");
+        Ok(command)
+    }
+
+    /// Stops this instance's container at once, if it runs in one.
+    async fn kill_container(&self) {
+        if let Some(run) = &self.container {
+            let _ = Command::new("docker")
+                .args(["kill", &run.name])
+                .output()
+                .await;
+            crate::cleanup::untrack_container(&run.name);
+        }
     }
 
     /// Waits until a scheduler has at least `count` executors ready to take work
@@ -290,9 +567,8 @@ impl Spiced {
                     self.log_path().display()
                 );
             }
-            if let Ok(r) = self.http_client.get(&url).send().await
-                && r.status().is_success()
-            {
+            if probe_succeeds(&self.http_client, &url, deadline).await {
+                self.wait_loaded_after_ready().await;
                 return self.wait_flight(deadline, timeout).await;
             }
             // A dataset can report `Error` while it retries a transient
@@ -384,9 +660,7 @@ impl Spiced {
             if !self.is_running() {
                 bail!("spiced exited; see {}", self.log_path().display());
             }
-            if let Ok(r) = self.http_client.get(&url).send().await
-                && r.status().is_success()
-            {
+            if probe_succeeds(&self.http_client, &url, deadline).await {
                 return Ok(());
             }
             if tokio::time::Instant::now() > deadline {
@@ -396,10 +670,94 @@ impl Spiced {
         }
     }
 
+    /// Waits for `spiced` to exit on its own with a failure whose log matches
+    /// `pattern`, for a configuration it must refuse to start with. Fails if
+    /// it answers `/health` instead, exits successfully, or is still running
+    /// after `timeout` (it is then killed).
+    pub async fn wait_exit(&mut self, timeout: Duration, pattern: &regex::Regex) -> Result<()> {
+        let url = format!("{}://127.0.0.1:{}/health", self.scheme(), self.http);
+        let deadline = tokio::time::Instant::now() + timeout;
+        let status = loop {
+            let Some(child) = self.child.as_mut() else {
+                bail!("spiced is not running");
+            };
+            if let Some(status) = child.try_wait()? {
+                break status;
+            }
+            if probe_succeeds(&self.bare_client, &url, deadline).await {
+                bail!(
+                    "spiced started and answered /health, but it was expected to exit with an error matching `{pattern}`; see {}",
+                    self.log_path().display()
+                );
+            }
+            if tokio::time::Instant::now() > deadline {
+                self.kill(false).await?;
+                bail!(
+                    "spiced was still running {timeout:?} after it started, but it was expected to exit with an error matching `{pattern}`; see {}",
+                    self.log_path().display()
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        if let Some(pid) = self.child.as_ref().and_then(Child::id) {
+            crate::cleanup::untrack_process(pid);
+        }
+        self.child = None;
+        self.flight_client = None;
+        ensure!(
+            !status.success(),
+            "spiced exited successfully, but it was expected to exit with an error matching `{pattern}`; see {}",
+            self.log_path().display()
+        );
+        // Only this start's output: `spiced.log` also holds every earlier start's.
+        let log = std::fs::read(self.log_path())
+            .with_context(|| format!("Failed to read {}", self.log_path().display()))?;
+        let start = usize::try_from(self.log_start)
+            .unwrap_or(usize::MAX)
+            .min(log.len());
+        let output = String::from_utf8_lossy(&log[start..]);
+        ensure!(
+            pattern.is_match(&output),
+            "spiced exited with {status}, but the output of this start has no line matching `{pattern}`; see {} from byte {start}",
+            self.log_path().display()
+        );
+        Ok(())
+    }
+
     /// Whether `/v1/ready` answers ready.
     pub async fn ready(&self) -> bool {
         let url = format!("{}://127.0.0.1:{}/v1/ready", self.scheme(), self.http);
         matches!(self.http_client.get(url).send().await, Ok(r) if r.status().is_success())
+    }
+
+    /// On loaded CI runners, `/v1/ready` has answered 200 before the
+    /// spicepod's datasets were registered (the runtime's own components were
+    /// ready, and the datasets not yet known), so a query found its table
+    /// missing. So once ready, wait up to [`SETTLE_AFTER_READY`] for every
+    /// declared dataset to be listed and loaded, and say so in the script's
+    /// output: that line is the evidence of readiness reported early.
+    async fn wait_loaded_after_ready(&self) {
+        let loading = not_yet_loaded(
+            &self.dataset_status().await.unwrap_or_default(),
+            &self.declared_datasets,
+        );
+        if loading.is_empty() {
+            return;
+        }
+        crate::runner::emit(&format!(
+            "   /v1/ready answered 200 while datasets were still loading: {}; waiting up to {SETTLE_AFTER_READY:?} for them",
+            loading.join(", ")
+        ));
+        let deadline = tokio::time::Instant::now() + SETTLE_AFTER_READY;
+        while tokio::time::Instant::now() < deadline
+            && !not_yet_loaded(
+                &self.dataset_status().await.unwrap_or_default(),
+                &self.declared_datasets,
+            )
+            .is_empty()
+        {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
     }
 
     async fn dataset_status(&self) -> Result<String> {
@@ -443,13 +801,14 @@ impl Spiced {
         };
         self.child = None;
         self.flight_client = None;
+        self.kill_container().await;
         outcome
     }
 
     /// Kills `spiced` without letting it shut down. With `freeze_first` it is
     /// sent SIGSTOP first, so it is frozen at one point before it dies.
     pub async fn kill(&mut self, freeze_first: bool) -> Result<()> {
-        let Some(child) = self.child.as_mut() else {
+        let Some(mut child) = self.child.take() else {
             bail!("spiced is not running");
         };
         if let Some(pid) = child.id() {
@@ -458,8 +817,8 @@ impl Spiced {
                 nix::sys::signal::kill(Pid::from_raw(pid.cast_signed()), Signal::SIGSTOP)?;
             }
         }
+        self.kill_container().await;
         child.kill().await?;
-        self.child = None;
         self.flight_client = None;
         Ok(())
     }
@@ -480,13 +839,79 @@ impl Spiced {
         Ok(stream.try_collect().await?)
     }
 
+    /// Retains the Flight stream's schema when a query returns no batches.
+    pub async fn query_with_schema(&mut self, sql: &str, key: &Key) -> Result<Vec<RecordBatch>> {
+        let client = match key {
+            Key::Default => self.flight().await?.clone(),
+            Key::None => self.connect_flight(None).await?,
+            Key::Given(key) => self.connect_flight(Some(key)).await?,
+        };
+        answer_with_schema(&client, sql).await
+    }
+
+    /// Runs an unprepared Flight SQL statement and consumes every endpoint.
+    pub async fn query_flightsql(&self, sql: &str, key: &Key) -> Result<Vec<RecordBatch>> {
+        use arrow_flight::sql::client::FlightSqlServiceClient;
+        let channel = flight_client::tls::new_tls_flight_channel(
+            &self.flight_endpoint(),
+            self.tls_ca.as_deref(),
+        )
+        .await?;
+        let mut client = FlightSqlServiceClient::new(channel);
+        let key = match key {
+            Key::Default => self.api_key.as_deref(),
+            Key::None => None,
+            Key::Given(key) => Some(key.as_str()),
+        };
+        if let Some(key) = key {
+            client.handshake("spicescript", key).await?;
+        }
+        let info = client.execute(sql.to_string(), None).await?;
+        Self::read_flightsql(&mut client, info).await
+    }
+
+    async fn read_flightsql(
+        client: &mut arrow_flight::sql::client::FlightSqlServiceClient<tonic::transport::Channel>,
+        info: arrow_flight::FlightInfo,
+    ) -> Result<Vec<RecordBatch>> {
+        let schema = Arc::new(info.clone().try_decode_schema()?);
+        let mut batches = Vec::new();
+        for endpoint in info.endpoint {
+            let ticket = endpoint
+                .ticket
+                .context("Flight SQL endpoint has no ticket")?;
+            let mut stream = client.do_get(ticket).await?;
+            while let Some(batch) = stream.try_next().await? {
+                ensure!(
+                    schema.as_ref() == batch.schema().as_ref(),
+                    "Flight SQL advertised schema {schema:?}, streamed {:?}",
+                    batch.schema()
+                );
+                batches.push(batch);
+            }
+            let streamed = stream
+                .schema()
+                .context("Flight SQL endpoint returned no schema")?;
+            ensure!(
+                schema.as_ref() == streamed.as_ref(),
+                "Flight SQL advertised schema {schema:?}, streamed {streamed:?}"
+            );
+        }
+        if batches.is_empty() {
+            batches.push(RecordBatch::new_empty(schema));
+        }
+        Ok(batches)
+    }
+
     /// Runs a query presenting `key` on a connection of its own.
     /// Writes `rows` (values as text, `null` for NULL) to `dataset` with a
-    /// Flight `DoPut`, each column cast to the dataset's type.
+    /// Flight `DoPut`, each column cast to its type in `columns`, or in the dataset's
+    /// schema when `columns` is `None`.
     pub async fn flight_put(
         &self,
         dataset: &str,
         rows: &[Vec<serde_json::Value>],
+        columns: Option<arrow::datatypes::SchemaRef>,
         key: &Key,
     ) -> Result<()> {
         use arrow::array::{ArrayRef, StringArray};
@@ -496,10 +921,15 @@ impl Spiced {
             Key::Given(k) => Some(k.clone()),
         };
         let mut client = self.connect_flight(key.as_deref()).await?;
-        let schema = client
-            .get_schema(vec![dataset.to_string()])
-            .await
-            .with_context(|| format!("Failed to read the schema of '{dataset}'"))?;
+        let schema = match columns {
+            Some(columns) => columns,
+            None => Arc::new(
+                client
+                    .get_schema(vec![dataset.to_string()])
+                    .await
+                    .with_context(|| format!("Failed to read the schema of '{dataset}'"))?,
+            ),
+        };
         let mut columns: Vec<ArrayRef> = Vec::new();
         for (i, field) in schema.fields().iter().enumerate() {
             let texts: Vec<Option<String>> = rows
@@ -521,7 +951,7 @@ impl Spiced {
                 })?,
             );
         }
-        let batch = RecordBatch::try_new(Arc::new(schema), columns)?;
+        let batch = RecordBatch::try_new(schema, columns)?;
         client.publish(dataset, vec![batch]).await?;
         Ok(())
     }
@@ -529,6 +959,16 @@ impl Spiced {
     /// Runs a statement over Flight SQL `ExecuteUpdate`, returning the count
     /// of rows it reports affected.
     pub async fn flight_update(&self, sql: &str, key: &Key) -> Result<i64> {
+        let mut client = self.flight_sql_client(key).await?;
+        Ok(client.execute_update(sql.to_string(), None).await?)
+    }
+
+    /// A Flight SQL client, connected and (with a key) authenticated, for
+    /// several statements on one connection.
+    pub async fn flight_sql_client(
+        &self,
+        key: &Key,
+    ) -> Result<arrow_flight::sql::client::FlightSqlServiceClient<tonic::transport::Channel>> {
         use arrow_flight::sql::client::FlightSqlServiceClient;
         let channel =
             tonic::transport::Endpoint::from_shared(format!("http://127.0.0.1:{}", self.flight))?
@@ -544,7 +984,7 @@ impl Spiced {
         if let Some(key) = key {
             client.handshake("spicescript", &key).await?;
         }
-        Ok(client.execute_update(sql.to_string(), None).await?)
+        Ok(client)
     }
 
     /// Runs `sql` as a Flight SQL prepared statement with `parameters` bound,
@@ -555,6 +995,7 @@ impl Spiced {
         parameters: &[serde_json::Value],
         session: Option<&str>,
         key: &Key,
+        verify_schema: bool,
     ) -> Result<Vec<RecordBatch>> {
         use arrow::array::{ArrayRef, StringArray};
         use arrow_flight::sql::client::FlightSqlServiceClient;
@@ -599,6 +1040,7 @@ impl Spiced {
                     serde_json::Value::Number(n) if n.is_i64() => arrow::datatypes::DataType::Int64,
                     serde_json::Value::Number(_) => arrow::datatypes::DataType::Float64,
                     serde_json::Value::Bool(_) => arrow::datatypes::DataType::Boolean,
+                    serde_json::Value::Object(_) => arrow::datatypes::DataType::Binary,
                     serde_json::Value::Null => arrow::datatypes::DataType::Null,
                     _ => arrow::datatypes::DataType::Utf8,
                 };
@@ -606,7 +1048,30 @@ impl Spiced {
                     Some(arrow::datatypes::DataType::Null) | None => from_value,
                     Some(declared) => declared,
                 };
-                let column: ArrayRef = if text.is_none() {
+                let column: ArrayRef = if let Some(binary) = value.as_object() {
+                    ensure!(
+                        binary.len() == 1,
+                        "a binary parameter has only a `binary` key"
+                    );
+                    let hex = binary
+                        .get("binary")
+                        .and_then(serde_json::Value::as_str)
+                        .context("a binary parameter is {binary: <hex string>}")?;
+                    let bytes = hex::decode(hex).context("invalid hexadecimal binary parameter")?;
+                    let raw: ArrayRef =
+                        Arc::new(arrow::array::BinaryArray::from(vec![bytes.as_slice()]));
+                    ensure!(
+                        matches!(
+                            target,
+                            arrow::datatypes::DataType::Binary
+                                | arrow::datatypes::DataType::LargeBinary
+                                | arrow::datatypes::DataType::BinaryView
+                        ),
+                        "binary parameter {} has incompatible declared type {target}",
+                        i + 1
+                    );
+                    arrow::compute::cast(&raw, &target)?
+                } else if text.is_none() {
                     arrow::array::new_null_array(&target, 1)
                 } else {
                     let raw: ArrayRef = Arc::new(StringArray::from(vec![text]));
@@ -626,14 +1091,19 @@ impl Spiced {
             statement.set_parameters(batch)?;
         }
         let info = statement.execute().await?;
-        let mut batches = Vec::new();
-        for endpoint in info.endpoint {
-            let Some(ticket) = endpoint.ticket else {
-                continue;
-            };
-            let stream = client.do_get(ticket).await?;
-            batches.extend(stream.try_collect::<Vec<_>>().await?);
-        }
+        let batches = if verify_schema {
+            Self::read_flightsql(&mut client, info).await?
+        } else {
+            let mut batches = Vec::new();
+            for endpoint in info.endpoint {
+                let Some(ticket) = endpoint.ticket else {
+                    continue;
+                };
+                let stream = client.do_get(ticket).await?;
+                batches.extend(stream.try_collect::<Vec<_>>().await?);
+            }
+            batches
+        };
         let _ = statement.close().await;
         Ok(batches)
     }
@@ -736,5 +1206,368 @@ impl Spiced {
             bail!("refresh of '{dataset}' returned {status}: {body}");
         }
         Ok(())
+    }
+}
+
+/// A `spiced`'s Flight endpoint and the credentials its clients present,
+/// for clients that each open a connection of their own (a `load`).
+#[derive(Debug, Clone)]
+pub struct FlightTarget {
+    endpoint: Arc<str>,
+    api_key: Option<String>,
+    tls_ca: Option<PathBuf>,
+}
+
+impl FlightTarget {
+    /// Opens a connection of its own.
+    pub async fn connect(&self) -> Result<FlightClient> {
+        let credentials = match &self.api_key {
+            Some(key) => Credentials::new("spicescript", SecretString::from(key.clone())),
+            None => Credentials::anonymous(),
+        };
+        FlightClient::try_new(
+            Arc::clone(&self.endpoint),
+            credentials,
+            None,
+            self.tls_ca.as_deref(),
+        )
+        .await
+        .context("Failed to connect to spiced over Flight")
+    }
+}
+
+/// The answer to `sql`, keeping the stream's schema in an empty batch when
+/// Flight sends no batch at all.
+pub async fn answer_with_schema(client: &FlightClient, sql: &str) -> Result<Vec<RecordBatch>> {
+    let mut stream = client.query(sql).await?;
+    let mut batches = Vec::new();
+    while let Some(batch) = stream.try_next().await? {
+        batches.push(batch);
+    }
+    if batches.is_empty() {
+        let schema = stream.schema().context("Flight returned no schema")?;
+        batches.push(RecordBatch::new_empty(Arc::clone(schema)));
+    }
+    Ok(batches)
+}
+
+impl Drop for Spiced {
+    /// Dropping the `docker run` process leaves its container running, so a
+    /// container instance dropped without being stopped is removed here,
+    /// unless `--keep`.
+    fn drop(&mut self) {
+        if let Some(run) = &self.container {
+            crate::cleanup::remove_if_tracked(&run.name);
+        }
+    }
+}
+
+/// Writes an empty `.env` and `.env.local` into `dir` unless it has them.
+/// `spiced` reads each name from its working directory or the nearest ancestor
+/// that has it, so a variable kept out of its environment would come back from
+/// a file above the run directory, such as a checkout's `.env`. Variables a
+/// script sets reach it through its environment, as before.
+fn shadow_dotenv_files(dir: &Path) -> Result<()> {
+    for name in [".env", ".env.local"] {
+        let path = dir.join(name);
+        if !path.exists() {
+            std::fs::write(&path, "")
+                .with_context(|| format!("Failed to write {}", path.display()))?;
+        }
+    }
+    Ok(())
+}
+
+/// The names of the datasets a spicepod declares.
+fn declared_datasets(spicepod_yaml: &str) -> Vec<String> {
+    let Ok(spicepod) = yaml::from_str::<serde_json::Value>(spicepod_yaml) else {
+        return Vec::new();
+    };
+    spicepod
+        .get("datasets")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|d| d.get("name").and_then(serde_json::Value::as_str))
+        .map(str::to_string)
+        .collect()
+}
+
+/// The datasets of `declared` that `/v1/datasets?status=true` (its body,
+/// `text`) does not list yet, then those it reports as not loaded:
+/// `Initializing` or `NotLoaded`.
+fn not_yet_loaded(text: &str, declared: &[String]) -> Vec<String> {
+    let list = match serde_json::from_str::<serde_json::Value>(text) {
+        Ok(serde_json::Value::Array(list)) => list,
+        _ => Vec::new(),
+    };
+    let listed: std::collections::BTreeSet<&str> = list
+        .iter()
+        .filter_map(|d| d.get("name").and_then(serde_json::Value::as_str))
+        .collect();
+    let missing = declared
+        .iter()
+        .filter(|name| !listed.contains(name.as_str()))
+        .cloned();
+    let loading = list
+        .iter()
+        .filter(|d| {
+            matches!(
+                d.get("status").and_then(serde_json::Value::as_str),
+                Some("Initializing" | "NotLoaded")
+            )
+        })
+        .filter_map(|d| d.get("name").and_then(serde_json::Value::as_str))
+        .map(str::to_string);
+    missing.chain(loading).collect()
+}
+
+#[cfg(test)]
+mod not_yet_loaded_tests {
+    use super::{declared_datasets, not_yet_loaded};
+
+    #[test]
+    fn names_the_declared_datasets_not_listed_or_loaded_yet() {
+        let declared = declared_datasets(
+            "version: v1\nkind: Spicepod\nname: p\ndatasets:\n  - from: postgres:a\n    name: a\n  - from: postgres:u\n    name: u\n  - { from: 'postgres:b', name: b }\n",
+        );
+        assert_eq!(declared, ["a", "u", "b"]);
+        let text = r#"[
+            {"name": "a", "status": "Ready"},
+            {"name": "b", "status": "Initializing"},
+            {"name": "c", "status": "Error", "error_message": "x"},
+            {"name": "d", "status": "NotLoaded"},
+            {"name": "e", "status": "Refreshing"}
+        ]"#;
+        assert_eq!(not_yet_loaded(text, &declared), ["u", "b", "d"]);
+        // Nothing listed yet: every declared dataset is missing.
+        assert_eq!(not_yet_loaded("[]", &declared), ["a", "u", "b"]);
+        assert_eq!(not_yet_loaded("[]", &[]), [] as [String; 0]);
+        assert_eq!(declared_datasets("not: [yaml"), [] as [String; 0]);
+    }
+}
+
+#[cfg(test)]
+mod container_user_tests {
+    use super::container_user;
+
+    // A non-root owner, so the two answers differ: with a root-owned
+    // directory both would be `0:0` and a lost rootless branch would pass.
+    const UID: u32 = 1001;
+    const GID: u32 = 121;
+
+    #[test]
+    fn rootful_runs_as_the_directory_owner() {
+        assert_eq!(container_user(false, UID, GID), "1001:121");
+    }
+
+    #[test]
+    fn rootless_runs_as_the_daemon_user_not_the_directory_owner() {
+        assert_eq!(container_user(true, UID, GID), "0:0");
+    }
+}
+
+#[cfg(test)]
+mod http_listen_tests {
+    use super::{http_listen, serves_http_on};
+
+    #[test]
+    fn listens_on_loopback_unless_asked_for_every_interface() {
+        assert_eq!(http_listen(false, 29141), "127.0.0.1:29141");
+        assert_eq!(http_listen(true, 29141), "0.0.0.0:29141");
+    }
+
+    #[test]
+    fn recognizes_its_spiced_on_either_address_and_nothing_else() {
+        let loopback =
+            "spiced --telemetry-enabled=false --http 127.0.0.1:29141 --flight 127.0.0.1:29142";
+        let every =
+            "spiced --telemetry-enabled=false --http 0.0.0.0:29141 --flight 127.0.0.1:29142";
+        assert!(serves_http_on(loopback, 29141));
+        assert!(serves_http_on(every, "29141"));
+        // Another port, another host, or the port given to another flag.
+        assert!(!serves_http_on(loopback, 29143));
+        // A port that is only a prefix of the one served.
+        assert!(!serves_http_on(loopback, 2914));
+        assert!(!serves_http_on("spiced --http 10.0.0.5:29141", 29141));
+        assert!(!serves_http_on(
+            "spiced --http 127.0.0.1:1 --flight 127.0.0.1:29142",
+            29142
+        ));
+    }
+}
+
+#[cfg(test)]
+mod bridge_tests {
+    use super::{node_bind_port, publish_args};
+
+    #[test]
+    fn publishes_each_port_once_on_every_interface() {
+        assert_eq!(
+            publish_args(&[29141, 29150]),
+            ["-p", "0.0.0.0:29141:29141", "-p", "0.0.0.0:29150:29150"]
+        );
+    }
+
+    #[test]
+    fn finds_the_node_port_only_after_its_flag() {
+        let args = |a: &[&str]| a.iter().map(ToString::to_string).collect::<Vec<_>>();
+        assert_eq!(
+            node_bind_port(&args(&[
+                "--role",
+                "executor",
+                "--node-bind-address",
+                "0.0.0.0:29160",
+                "--node-mtls-ca-certificate-file",
+                "ca.crt",
+            ])),
+            Some(29160)
+        );
+        // A scheduler address carries a port too, but is not the node's own.
+        assert_eq!(
+            node_bind_port(&args(&["--scheduler-address", "https://127.0.0.1:29170"])),
+            None
+        );
+        assert_eq!(node_bind_port(&args(&["--node-bind-address"])), None);
+    }
+}
+
+/// How long one readiness or health probe may wait for an answer. A listener that accepts the
+/// connection and then stalls would otherwise hold a wait for the client's whole request timeout.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Whether `url` answers with a success status, waiting no later than `deadline` and no longer
+/// than [`PROBE_TIMEOUT`].
+async fn probe_succeeds(
+    client: &reqwest::Client,
+    url: &str,
+    deadline: tokio::time::Instant,
+) -> bool {
+    let until = deadline.min(tokio::time::Instant::now() + PROBE_TIMEOUT);
+    matches!(
+        tokio::time::timeout_at(until, client.get(url).send()).await,
+        Ok(Ok(response)) if response.status().is_success()
+    )
+}
+
+#[cfg(test)]
+mod wait_exit_tests {
+    use super::Spiced;
+    use std::{collections::BTreeMap, os::unix::fs::PermissionsExt, time::Duration};
+
+    /// A stand-in for `spiced` that refuses to start: the first run fails with
+    /// `first refusal`, every later run with `second refusal`.
+    fn refusing_binary(dir: &std::path::Path) -> std::path::PathBuf {
+        let path = dir.join("refusing-spiced");
+        std::fs::write(
+            &path,
+            "#!/bin/sh\nif [ -f started-once ]; then echo 'ERROR spiced: second refusal'; else touch started-once; echo 'ERROR spiced: first refusal'; fi\nexit 1\n",
+        )
+        .expect("write the stand-in binary");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+            .expect("make the stand-in binary executable");
+        path
+    }
+
+    /// Regression test: `exits:` must match the output of the start it checks,
+    /// not an earlier start's, although `spiced.log` keeps every start's.
+    #[tokio::test]
+    async fn exits_matches_only_the_output_of_its_own_start() {
+        let dir = std::env::temp_dir().join(format!(
+            "spicescript-wait-exit-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.as_nanos())
+        ));
+        std::fs::create_dir_all(&dir).expect("create the instance directory");
+        let binary = refusing_binary(&dir);
+        let mut spiced =
+            Spiced::new(binary, dir.clone(), BTreeMap::new()).expect("create the instance");
+        let first = regex::Regex::new("first refusal").expect("valid pattern");
+        let timeout = Duration::from_secs(30);
+
+        spiced.start("version: v1\n").expect("start once");
+        spiced
+            .wait_exit(timeout, &first)
+            .await
+            .expect("the first start refuses with the first pattern");
+
+        spiced.start("version: v1\n").expect("start again");
+        let err = spiced
+            .wait_exit(timeout, &first)
+            .await
+            .expect_err("the second start refused for another reason");
+        assert!(
+            err.to_string()
+                .starts_with("spiced exited with exit status: 1, but the output of this start has no line matching `first refusal`"),
+            "{err:#}"
+        );
+        let log = std::fs::read_to_string(spiced.log_path()).expect("read spiced.log");
+        assert!(
+            log.contains("first refusal") && log.contains("second refusal"),
+            "spiced.log keeps the output of every start: {log}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A stand-in for `spiced` that runs until it is killed. `exec` makes the
+    /// sleeper the process `start` spawned, so killing the instance kills it
+    /// rather than leaving it orphaned.
+    fn sleeping_binary(dir: &std::path::Path) -> std::path::PathBuf {
+        let path = dir.join("sleeping-spiced");
+        std::fs::write(&path, "#!/bin/sh\nexec sleep 60\n").expect("write the stand-in binary");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+            .expect("make the stand-in binary executable");
+        path
+    }
+
+    /// Regression test: a `/health` that accepts the connection and never answers must not
+    /// hold `exits:` past its timeout; the instance is killed when the timeout ends.
+    #[tokio::test]
+    async fn exits_ends_at_its_timeout_when_health_never_answers() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind a listener");
+        let port = listener.local_addr().expect("listener address").port();
+        let holder = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                held.push(stream);
+            }
+        });
+        let dir = std::env::temp_dir().join(format!(
+            "spicescript-wait-exit-stall-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.as_nanos())
+        ));
+        std::fs::create_dir_all(&dir).expect("create the instance directory");
+        let binary = sleeping_binary(&dir);
+        let mut spiced =
+            Spiced::new(binary, dir.clone(), BTreeMap::new()).expect("create the instance");
+        spiced.http = port;
+        spiced.start("version: v1\n").expect("start the stand-in");
+        let pattern = regex::Regex::new("never logged").expect("valid pattern");
+
+        let started = tokio::time::Instant::now();
+        let error = spiced
+            .wait_exit(Duration::from_millis(500), &pattern)
+            .await
+            .expect_err("a stand-in that never exits must fail `exits:`");
+        let waited = started.elapsed();
+
+        holder.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            error.to_string().contains("was still running"),
+            "unexpected error: {error}"
+        );
+        assert!(
+            waited < Duration::from_secs(5),
+            "`exits:` with a 500ms timeout waited {waited:?}"
+        );
     }
 }

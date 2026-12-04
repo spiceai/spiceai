@@ -3,10 +3,19 @@ name: 'CodeQL'
 # Rust CodeQL security scan. GitHub's automatic Code Quality job covers
 # interpreted languages. Compiled Rust needs this autobuild.
 #
-# Pull requests do not run this workflow. `pull_request` would load the file
-# from the PR, so a pull request could replace the scan with a clean SARIF.
-# `pull_request_target` would scan every PR head from the default-branch file.
-# The scan runs on the merge queue and on pushes to trunk and release branches.
+# The scan runs on the merge queue and on pushes to trunk and release branches,
+# never on a pull request. `pull_request` loads this file from the PR, so a
+# pull request could replace the scan with a clean SARIF. `pull_request_target`
+# would scan every PR head from the default-branch file.
+#
+# The `pull_request` trigger exists only so the `CodeQL merge-queue gate` check
+# reports on pull requests. GitHub reads one required-checks list both before
+# queue entry and on the queue commit, so a required context that no
+# pull-request run reports blocks the PR rather than passing it. Every job is
+# skipped on `pull_request`: nothing is checked out, analyzed or published, the
+# run concludes `skipped`, and `codeql-upload.yml`, which acts only on a
+# successful run, does not start. `Rust Lint` and `Build and Test` in pr.yml
+# report the same way.
 #
 # `merge_group` loads this file from the merge commit and checks out that
 # commit (`github.sha`). Do not add paths-ignore on `merge_group`: a skipped
@@ -19,6 +28,20 @@ name: 'CodeQL'
 # `codeql-upload.yml` (`workflow_run`, default branch) is what calls
 # `upload-sarif`.
 #
+# On `merge_group`, the `gate` job fails a batch whose SARIF has results the
+# base branch's latest push analysis does not, at the thresholds code scanning
+# merge protection uses: level `error`, or security severity 7.0 and up. See
+# `.github/scripts/codeql_new_alerts.py`. The job runs the default branch's
+# copy of that script, not the queue commit's, and fails a batch whose copy of
+# this file differs from the base branch's anywhere outside the `analyze` job:
+# the gate job, the triggers and the workflow-level settings decide whether and
+# how the gate runs. Edits inside `analyze`, such as `github/codeql-action`
+# bumps, pass that check. It stops results added by accident
+# or oversight, not a pull request set on defeating it: `merge_group` runs the
+# workflow from the queue commit, so a pull request can delete the gate from
+# its copy of this file, and the analyze job runs the batch's own code, which
+# can rewrite the SARIF. Code-owner review is the control for that.
+#
 # Extraction and query evaluation run in one job. The spiceai-macos runners
 # are persistent (each reuses the CodeQL CLI from its tool cache across
 # jobs), and every one of them runs merge-queue extractions, so no runner in
@@ -26,6 +49,14 @@ name: 'CodeQL'
 # SARIF job there would add a 1 GB database upload and a second wait for a
 # runner without adding isolation.
 on:
+  # Reports the gate's check as skipped; see the header. No `paths` filter: a
+  # pull request whose run never triggers reports nothing, which a required
+  # check reads as missing.
+  pull_request:
+    branches:
+      - trunk
+      - release-*
+      - release/*
   merge_group:
     branches:
       - trunk
@@ -46,17 +77,22 @@ permissions:
   contents: read
 
 jobs:
+  # The gate's workflow check skips this job's body, so keep the key a plain
+  # `analyze:` with the job below it, and use no YAML anchors, aliases or
+  # multi-line flow collections or quoted strings anywhere in this file: the
+  # check cannot find the job's lines in any other layout, and fails closed.
   analyze:
     name: Analyze
+    # Never on a pull request; see the header.
+    if: ${{ github.event_name != 'pull_request' }}
     # Rust extraction and the query suite run on the spiceai-macos pool. The
-    # compiler cache is spiceio, as on the other macOS jobs. MinIO credentials
-    # stay on push: merge_group checks out the queue merge commit, which
-    # contains the queued pull request, and a spiceio miss must not fall
-    # through to those credentials.
+    # compiler cache is spiceio, as on the other macOS jobs, and nothing else:
+    # merge_group checks out the queue merge commit, which contains the queued
+    # pull request, so the job gets no object-store credentials.
     runs-on: spiceai-macos-large
+    environment: ci
     env:
-      HAS_TEST_MINIO_SECRET: ${{ github.event_name == 'push' && secrets.TEST_MINIO_ENDPOINT != '' && secrets.TEST_MINIO_ACCESS_KEY != '' && secrets.TEST_MINIO_SECRET_KEY != '' }}
-      HAS_SPICEIO_SECRET: ${{ secrets.UNAS_SMB_PASS != '' }}
+      HAS_SPICEIO_SECRET: ${{ secrets.SMB_PASSWORD != '' }}
     # Extraction takes 10-18 minutes on most runs and up to 75 on a loaded
     # host. The query suite took 8 minutes with the same 10 threads and
     # 30 GB outside CI, and runs slower on a loaded host. An unbounded job
@@ -86,10 +122,10 @@ jobs:
       - name: Set up spiceio
         if: runner.os == 'macOS' && env.HAS_SPICEIO_SECRET == 'true'
         id: setup-spiceio
-        uses: spiceai/spiceio/.github/actions/setup@dd13a600d4af72fb179563000674f76812208534 # v0.11.0 assets; no gh; strips Authorization on cross-host redirect
+        uses: spiceai/spiceio/.github/actions/setup@6b5eff2b2c10111ba66076dd8fe9abfb87b6a1fc # spiceio#49 merge on trunk (same action tree as orphaned dd13a600); v0.11.0 assets; no gh; strips Authorization on cross-host redirect
         with:
           smb-url: smb://runner@192.168.3.148/ai_platform_dev
-          smb-pass: ${{ secrets.UNAS_SMB_PASS }}
+          smb-pass: ${{ secrets.SMB_PASSWORD }}
           token: ${{ github.token }}
           bucket: sccache
           region: us-west-1
@@ -100,19 +136,14 @@ jobs:
           instance-id: ci-${{ github.run_id }}-${{ github.job }}-${{ strategy.job-index }}
           machine: ${{ runner.name }}
 
-      # spiceio is the macOS cache. MinIO is only passed on push, so a missed
-      # spiceio endpoint on merge_group cannot export those credentials.
       - name: Set up sccache
-        uses: ./.github/actions/setup-sccache
+        uses: $/.github/actions/setup-sccache
         with:
-          minio_endpoint: ${{ env.HAS_TEST_MINIO_SECRET == 'true' && secrets.TEST_MINIO_ENDPOINT || '' }}
           spiceio_endpoint: ${{ steps.setup-spiceio.outputs.endpoint }}
-          minio_access_key: ${{ env.HAS_TEST_MINIO_SECRET == 'true' && secrets.TEST_MINIO_ACCESS_KEY || '' }}
-          minio_secret_key: ${{ env.HAS_TEST_MINIO_SECRET == 'true' && secrets.TEST_MINIO_SECRET_KEY || '' }}
 
       # Initializes the CodeQL tools for scanning.
       - name: Initialize CodeQL
-        uses: github/codeql-action/init@6f2ac81f5cd81fe351a197ba0b00d91d03cd2aee # v4
+        uses: github/codeql-action/init@33d7b85da1a04171e211befe2c739303b9a4c066 # v4.39.3
         with:
           languages: ${{ matrix.language }}
           db-location: ${{ runner.temp }}/codeql_databases
@@ -123,16 +154,16 @@ jobs:
 
       - name: Set up make
         if: runner.os != 'macOS'
-        uses: ./.github/actions/setup-make
+        uses: $/.github/actions/setup-make
 
       - name: Set up cc
         if: runner.os != 'macOS'
-        uses: ./.github/actions/setup-cc
+        uses: $/.github/actions/setup-cc
 
       # Autobuild attempts to build any compiled languages  (C/C++, C#, or Java).
       # If this step fails, then you should remove it and run the build manually (see below)
       - name: Autobuild
-        uses: github/codeql-action/autobuild@6f2ac81f5cd81fe351a197ba0b00d91d03cd2aee # v4
+        uses: github/codeql-action/autobuild@33d7b85da1a04171e211befe2c739303b9a4c066 # v4.39.3
 
       # ℹ️ Command-line programs to run using the OS shell.
       # 📚 https://git.io/JvXDl
@@ -159,14 +190,14 @@ jobs:
       # CODEQL_RAM, sized to the host. A bare `codeql database analyze`
       # defaults to one thread and a heap this database runs out of.
       - name: Perform CodeQL analysis
-        uses: github/codeql-action/analyze@6f2ac81f5cd81fe351a197ba0b00d91d03cd2aee # v4
+        uses: github/codeql-action/analyze@33d7b85da1a04171e211befe2c739303b9a4c066 # v4.39.3
         with:
           upload: never
           upload-database: false
           output: ${{ runner.temp }}/codeql-sarif
 
       - name: Upload SARIF artifact
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: codeql-sarif-${{ matrix.language }}
           path: ${{ runner.temp }}/codeql-sarif
@@ -184,8 +215,98 @@ jobs:
       # above is not one: codeql-upload.yml publishes it.
       - name: Upload spiceio logs
         if: always() && runner.os == 'macOS' && github.event_name != 'merge_group'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: spiceio-codeql-logs
           path: ${{ runner.temp }}/spiceio.log
           if-no-files-found: ignore
+
+  # The merge-queue gate. Its name is the required-check context, so renaming
+  # it leaves the ruleset waiting for a context nothing reports: change the
+  # ruleset in the same change. An edit to this job fails the gate's workflow
+  # check, so it merges with a repository admin bypassing the check.
+  gate:
+    name: CodeQL merge-queue gate
+    needs: analyze
+    # `!cancelled()`, not the default `success()`: with the default, a failed
+    # analysis would skip this job, and a required check reads skipped as
+    # passing. The first step fails it instead. Skipped on `pull_request` and
+    # `push` on purpose; see the header.
+    if: ${{ !cancelled() && github.event_name == 'merge_group' }}
+    # The job checks nothing out and runs none of the batch's code. It reads
+    # the GitHub API and compares two SARIF files.
+    runs-on: spiceai-dev-runners
+    # Uses only the job's own token.
+    environment: secret-free
+    # A handful of API calls and two downloads of about 1 MB.
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - name: Require a successful analysis
+        if: needs.analyze.result != 'success'
+        env:
+          ANALYZE_RESULT: ${{ needs.analyze.result }}
+        run: |
+          echo "::error::The CodeQL analysis of this merge-queue batch ended '${ANALYZE_RESULT}', so there are no results to check and the gate fails closed. Re-run the failed jobs of this workflow run, or requeue the pull request."
+          exit 1
+
+      # The default branch's copy, not the queue commit's: a batch must not be
+      # judged by a script it can edit. No `--location`: the contents API
+      # answers directly, and a redirect would carry the token elsewhere. The
+      # token goes in on stdin, not argv, where the runner's process list
+      # would show it.
+      - name: Download the gate script from the default branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/codeql-gate"
+          script="${RUNNER_TEMP}/codeql-gate/codeql_new_alerts.py"
+          fail() {
+            echo "::error::Could not download .github/scripts/codeql_new_alerts.py from '${DEFAULT_BRANCH}' ($1), so the gate cannot run and fails closed. Re-run this job."
+            exit 1
+          }
+          # curl's exit status decides first: a body cut short still prints
+          # 200, and a cut-off script can be valid Python that exits 0. Then
+          # anything but a 200 with a body fails, since `--fail` lets a 3xx
+          # through. The full ref keeps a tag named like the branch from
+          # being read instead.
+          if ! status="$(printf 'header = "Authorization: Bearer %s"\n' "${GH_TOKEN}" |
+            curl --config - --fail --silent --show-error --retry 3 --write-out '%{http_code}' \
+              -H "Accept: application/vnd.github.raw+json" \
+              -H "X-GitHub-Api-Version: 2022-11-28" \
+              -o "${script}" \
+              "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/contents/.github/scripts/codeql_new_alerts.py?ref=refs/heads/${DEFAULT_BRANCH}")"; then
+            fail "curl failed${status:+ after HTTP ${status}}"
+          fi
+          if [[ "${status}" != 200 || ! -s "${script}" ]]; then
+            fail "HTTP ${status}"
+          fi
+
+      # A pass is the script writing `pass` to the verdict file, not an exit
+      # status of 0: anything else that runs as Python and exits 0, such as a
+      # file the download did not fully deliver, records no verdict.
+      - name: Fail on new CodeQL results at the merge-protection thresholds
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          QUEUE_SHA: ${{ github.event.merge_group.head_sha }}
+          BASE_SHA: ${{ github.event.merge_group.base_sha }}
+          BASE_REF: ${{ github.event.merge_group.base_ref }}
+        run: |
+          set -euo pipefail
+          verdict="${RUNNER_TEMP}/codeql-gate/verdict"
+          rm -f "${verdict}"
+          python3 -I "${RUNNER_TEMP}/codeql-gate/codeql_new_alerts.py" gate \
+            --repository "${GITHUB_REPOSITORY}" \
+            --run-id "${GITHUB_RUN_ID}" \
+            --queue-sha "${QUEUE_SHA}" \
+            --base-sha "${BASE_SHA}" \
+            --base-ref "${BASE_REF}" \
+            --verdict-file "${verdict}"
+          if [[ ! -f "${verdict}" || "$(<"${verdict}")" != pass ]]; then
+            echo "::error::The gate script exited 0 without recording a pass, so the gate fails closed. Re-run this job."
+            exit 1
+          fi

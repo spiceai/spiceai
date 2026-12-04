@@ -38,13 +38,18 @@ use llms::progress::Progress;
 use messages_api::stream::event_type;
 use messages_api::{MessageStream, Messages, MessagesError, MessagesRequest};
 use runtime_request_context::{AsyncMarker, RequestContext};
+use runtime_tools::builtin::list_datasets::catalog_prompt_from_tool;
+use runtime_tools::result::{ResultBudget, with_budget};
 use serde_json::{Map, Value, json};
 use tools::SpiceModelTool;
 use tracing::{Instrument, Span};
 
 use crate::model::messages_tool_history::{mcp_tool_result, mcp_tool_use, tool_result};
 use crate::model::responses_tool_history::ToolOutcome;
-use crate::model::tool_use::encode_tool_name;
+use crate::model::tool_use::{
+    MAX_SPICE_TOOL_CALLS_PER_RESPONSE, encode_tool_name, tool_call_not_run_message,
+    warn_if_over_tool_call_limit,
+};
 
 pub struct ToolUsingMessages {
     inner: Arc<dyn Messages>,
@@ -55,6 +60,8 @@ pub struct ToolUsingMessages {
 /// Spice's tools, by the name the model calls each by.
 struct SpiceTools {
     tools: Vec<Arc<dyn SpiceModelTool>>,
+    /// The budget for one tool result, sized from the model's context window.
+    result_budget: ResultBudget,
 }
 
 impl SpiceTools {
@@ -62,6 +69,35 @@ impl SpiceTools {
         self.tools
             .iter()
             .find(|tool| encode_tool_name(tool.name().as_ref()) == name)
+    }
+
+    /// Adds a system text block naming the datasets the model can query (see
+    /// [`catalog_prompt_from_tool`]) after the request's own `system`, unless the request already
+    /// holds the same block.
+    async fn add_catalog(&self, body: &mut Map<String, Value>) {
+        let Some(list_datasets) = self.tools.iter().find(|t| t.name() == "list_datasets") else {
+            return;
+        };
+        let Some(catalog) = catalog_prompt_from_tool(list_datasets.as_ref()).await else {
+            return;
+        };
+        let block = json!({"type": "text", "text": catalog});
+        let blocks = match body.remove("system") {
+            None | Some(Value::Null) => vec![block],
+            Some(Value::String(text)) if text == catalog => vec![block],
+            Some(Value::String(text)) => vec![json!({"type": "text", "text": text}), block],
+            Some(Value::Array(mut blocks)) => {
+                if !blocks
+                    .iter()
+                    .any(|b| b.get("text").and_then(Value::as_str) == Some(&catalog))
+                {
+                    blocks.push(block);
+                }
+                blocks
+            }
+            Some(other) => vec![other, block],
+        };
+        body.insert("system".to_string(), Value::Array(blocks));
     }
 
     /// Each tool as the Messages API defines a tool.
@@ -144,7 +180,7 @@ impl SpiceTools {
         let Some(tool) = self.find(name) else {
             return ToolOutcome::Failed(format!("The tool '{name}' does not exist."));
         };
-        match tool.call(&arguments).await {
+        match with_budget(self.result_budget, tool.call(&arguments)).await {
             Ok(result) => {
                 tracing::info!(
                     target: "task_history",
@@ -183,8 +219,23 @@ impl ToolUsingMessages {
     ) -> Self {
         Self {
             inner,
-            tools: Arc::new(SpiceTools { tools }),
+            tools: Arc::new(SpiceTools {
+                tools,
+                result_budget: ResultBudget::default(),
+            }),
             recursion_limit,
+        }
+    }
+
+    /// Sizes each tool result for a model with a context window of `context_window` tokens.
+    #[must_use]
+    pub fn with_context_window(self, context_window: Option<u64>) -> Self {
+        Self {
+            tools: Arc::new(SpiceTools {
+                tools: self.tools.tools.clone(),
+                result_budget: ResultBudget::for_context_window(context_window),
+            }),
+            ..self
         }
     }
 }
@@ -291,17 +342,37 @@ fn message(role: &str, content: Vec<Value>) -> Value {
 /// What one round's calls to Spice's tools produced, by call ID, in call order.
 type Outcomes = Vec<(String, ToolOutcome)>;
 
-async fn run_calls(tools: &SpiceTools, calls: &[Value]) -> Outcomes {
+/// Runs a round's calls to Spice's tools, the first [`MAX_SPICE_TOOL_CALLS_PER_RESPONSE`] in the
+/// order the model made them, and answers each later one with [`tool_call_not_run_message`].
+/// `model` is the model the request names, for the warning when the round made more.
+async fn run_calls(tools: &SpiceTools, model: &str, calls: &[Value]) -> Outcomes {
+    warn_if_over_tool_call_limit(model, calls.len());
     let mut outcomes = Vec::with_capacity(calls.len());
-    for call in calls {
+    for (position, call) in calls.iter().enumerate() {
         let id = call
             .get("id")
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string();
-        outcomes.push((id, tools.run(call).await));
+        let outcome = if position < MAX_SPICE_TOOL_CALLS_PER_RESPONSE {
+            tools.run(call).await
+        } else {
+            ToolOutcome::Failed(tool_call_not_run_message(calls.len()))
+        };
+        outcomes.push((id, outcome));
     }
     outcomes
+}
+
+/// How many of a round's `calls` [`run_calls`] runs.
+fn calls_run(calls: &[Value]) -> usize {
+    calls.len().min(MAX_SPICE_TOOL_CALLS_PER_RESPONSE)
+}
+
+fn model_name(body: &Map<String, Value>) -> &str {
+    body.get("model")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
 }
 
 /// Adds a round that called Spice's tools, and their results, to the request for the next
@@ -365,6 +436,7 @@ impl Messages for ToolUsingMessages {
             version,
         } = request;
         let spice = self.tools.offer(&mut body);
+        self.tools.add_catalog(&mut body).await;
         let request_context = RequestContext::current(AsyncMarker::new().await);
 
         let mut earlier: Vec<Value> = Vec::new();
@@ -404,8 +476,8 @@ impl Messages for ToolUsingMessages {
             } else if stop_reason != Some("tool_use") {
                 (not_run(&content, &spice, stop_reason), None)
             } else {
-                let outcomes = run_calls(&self.tools, &calls).await;
-                crate::model::add_tools_used(&request_context, outcomes.len());
+                let outcomes = run_calls(&self.tools, model_name(&body), &calls).await;
+                crate::model::add_tools_used(&request_context, calls_run(&calls));
                 let called_client_tools = content.iter().any(|block| {
                     is_tool_use(block) && !tool_name(block).is_some_and(|name| spice.contains(name))
                 });
@@ -466,6 +538,7 @@ impl Messages for ToolUsingMessages {
             version,
         } = request;
         let spice = self.tools.offer(&mut body);
+        self.tools.add_catalog(&mut body).await;
         let events = self
             .inner
             .create_stream(MessagesRequest {
@@ -536,6 +609,7 @@ impl Messages for ToolUsingMessages {
             version,
         } = request;
         self.tools.offer(&mut body);
+        self.tools.add_catalog(&mut body).await;
         self.inner
             .count_tokens(MessagesRequest {
                 body,
@@ -744,10 +818,10 @@ impl StreamLoop {
                     .push_back(Ok(json!({"type": "content_block_stop", "index": index})));
             }
         } else if !calls.is_empty() {
-            let outcomes = run_calls(&self.tools, &calls)
+            let outcomes = run_calls(&self.tools, model_name(&self.body), &calls)
                 .instrument(self.span.clone())
                 .await;
-            crate::model::add_tools_used(&self.context, outcomes.len());
+            crate::model::add_tools_used(&self.context, calls_run(&calls));
             for (id, outcome) in &outcomes {
                 let index = self.next_index;
                 self.next_index += 1;

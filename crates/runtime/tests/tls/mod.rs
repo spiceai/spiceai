@@ -65,7 +65,7 @@ use std::{
 
 use crate::{
     init_tracing,
-    utils::{test_request_context, wait_until_true},
+    utils::{free_ports, test_request_context, wait_until_true},
 };
 use arrow_flight::{
     FlightDescriptor,
@@ -73,7 +73,6 @@ use arrow_flight::{
     sql::{CommandStatementQuery, ProstMessageExt},
 };
 use prost::Message;
-use rand::RngExt;
 use runtime::{Runtime, auth::EndpointAuth, config::Config};
 use runtime_tls::TlsConfig;
 use tonic::transport::Channel;
@@ -92,10 +91,7 @@ async fn test_tls_endpoints() -> Result<(), anyhow::Error> {
             let span = tracing::info_span!("test_tls_endpoints");
             let _span_guard = span.enter();
 
-            let mut rng = rand::rng();
-            let http_port: u16 = rng.random_range(50000..60000);
-            let flight_port: u16 = http_port + 1;
-            let metrics_port: u16 = http_port + 2;
+            let [http_port, flight_port, metrics_port] = free_ports();
 
             tracing::debug!(
                 "TLS Ports: http: {http_port}, flight: {flight_port}, metrics: {metrics_port}"
@@ -140,16 +136,35 @@ async fn test_tls_endpoints() -> Result<(), anyhow::Error> {
                 .tls_certs_only([root_cert_reqwest])
                 .build()?;
 
-            // Wait for the servers to start
+            let root_cert_tonic = tonic::transport::Certificate::from_pem(&root_cert_bytes);
+            let flight_endpoint = Channel::from_shared(format!("https://127.0.0.1:{flight_port}"))?
+                .tls_config(
+                    tonic::transport::ClientTlsConfig::new().ca_certificate(root_cert_tonic),
+                )
+                .expect("valid tls config");
+
+            // The HTTP, metrics, and Flight listeners bind independently, so wait for all
+            // three before checking any of them.
             tracing::info!("Waiting for servers to start...");
-            wait_until_true(Duration::from_secs(10), || async {
-                http_client
+            let ready = wait_until_true(Duration::from_secs(30), || async {
+                let http_ready = http_client
                     .get(format!("https://127.0.0.1:{http_port}/health"))
                     .send()
                     .await
-                    .is_ok()
+                    .is_ok();
+                let metrics_ready = http_client
+                    .get(format!("https://127.0.0.1:{metrics_port}/health"))
+                    .send()
+                    .await
+                    .is_ok();
+                let flight_ready = flight_endpoint.connect().await.is_ok();
+                http_ready && metrics_ready && flight_ready
             })
             .await;
+            assert!(
+                ready,
+                "HTTP, metrics, and Flight listeners not all ready within 30 seconds"
+            );
 
             // HTTP
             let http_url = format!("https://127.0.0.1:{http_port}/health");
@@ -176,13 +191,7 @@ async fn test_tls_endpoints() -> Result<(), anyhow::Error> {
             tracing::info!("Metrics health check passed");
 
             // FLIGHT (GRPC)
-            let root_cert_tonic = tonic::transport::Certificate::from_pem(&root_cert_bytes);
-            let channel = Channel::from_shared(format!("https://127.0.0.1:{flight_port}"))?
-                .tls_config(
-                    tonic::transport::ClientTlsConfig::new()
-                        .ca_certificate(root_cert_tonic.clone()),
-                )
-                .expect("valid tls config")
+            let channel = flight_endpoint
                 .connect()
                 .await
                 .expect("to connect to flight port");
@@ -229,7 +238,7 @@ async fn test_tls_endpoints() -> Result<(), anyhow::Error> {
 /// - Catalog changes propagate to all cluster nodes
 #[tokio::test]
 async fn test_ballista_cluster_tls_config() -> Result<(), anyhow::Error> {
-    use runtime::config::{ClusterConfig, ClusterRole};
+    use runtime::config::{ClusterConfig, Role};
 
     let _tracing = init_tracing(Some("integration=debug,info"));
     let _ = rustls::crypto::CryptoProvider::install_default(
@@ -249,23 +258,23 @@ async fn test_ballista_cluster_tls_config() -> Result<(), anyhow::Error> {
 
             // Build a cluster config with TLS enabled (scheduler role)
             let scheduler_config = ClusterConfig {
-                role: Some(ClusterRole::Scheduler),
+                role: Some(Role::Scheduler),
                 ..Default::default()
             };
 
             // Verify scheduler config is valid
-            assert_eq!(scheduler_config.role, Some(ClusterRole::Scheduler));
+            assert_eq!(scheduler_config.role, Some(Role::Scheduler));
             tracing::info!("✅ Scheduler cluster config validated");
 
             // Build a cluster config for executor role
             let executor_config = ClusterConfig {
-                role: Some(ClusterRole::Executor),
+                role: Some(Role::Executor),
                 scheduler_address: Some("https://localhost:50051".to_string()),
                 ..Default::default()
             };
 
             // Verify executor config is valid
-            assert_eq!(executor_config.role, Some(ClusterRole::Executor));
+            assert_eq!(executor_config.role, Some(Role::Executor));
             assert_eq!(
                 executor_config.scheduler_address,
                 Some("https://localhost:50051".to_string())

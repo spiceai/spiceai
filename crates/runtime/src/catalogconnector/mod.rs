@@ -35,6 +35,23 @@ use deferred::DeferredCatalogProvider;
 use snafu::prelude::*;
 use tokio::sync::Mutex;
 
+/// Discards cached plans and results when a catalog refresh replaces or removes a table,
+/// so a repeated query plans against the table the catalog lists now.
+#[cfg(any(feature = "databricks", feature = "delta_lake"))]
+pub(crate) fn clear_caches_on_catalog_change(
+    runtime: &Runtime,
+) -> data_components::unity_catalog::provider::CatalogChangeListener {
+    let df = Arc::downgrade(&runtime.df);
+    Arc::new(move || {
+        let df = std::sync::Weak::clone(&df);
+        Box::pin(async move {
+            if let Some(df) = df.upgrade() {
+                df.clear_cached_plans_and_results().await;
+            }
+        })
+    })
+}
+
 /// Render `err` together with every error in its `source()` chain, on one line.
 ///
 /// Database clients routinely keep the useful part of a failure off the outermost
@@ -71,7 +88,7 @@ fn error_with_causes(err: &dyn std::error::Error) -> String {
         }
         cause = current.source();
     }
-    message
+    redact::redact_message_credentials(&message)
 }
 
 #[derive(Debug, Snafu)]
@@ -87,7 +104,8 @@ pub enum Error {
     },
 
     #[snafu(display(
-        "Cannot setup the {connector_component} ({connector}) with an invalid configuration. {message}"
+        "Cannot setup the {connector_component} ({connector}) with an invalid configuration. {}",
+        redact::redact_message_credentials(message)
     ))]
     InvalidConfiguration {
         connector: String,
@@ -97,7 +115,8 @@ pub enum Error {
     },
 
     #[snafu(display(
-        "Cannot setup the {connector_component} ({connector}) with an invalid configuration. {message}"
+        "Cannot setup the {connector_component} ({connector}) with an invalid configuration. {}",
+        redact::redact_message_credentials(message)
     ))]
     InvalidConfigurationNoSource {
         connector: String,
@@ -106,7 +125,8 @@ pub enum Error {
     },
 
     #[snafu(display(
-        "Failed to load the {connector_component} ({connector}). An unknown Catalog Connector Error occurred: {source}"
+        "Failed to load the {connector_component} ({connector}). An unknown Catalog Connector Error occurred: {}",
+        redact::redact_message_credentials(&source.to_string())
     ))]
     InternalWithSource {
         connector: String,
@@ -140,6 +160,62 @@ impl Error {
             Error::InvalidConfiguration { .. } | Error::InvalidConfigurationNoSource { .. }
         )
     }
+
+    /// Replace this catalog's resolved secret values in the error text a user
+    /// can read (status API, logs, task history).
+    #[must_use]
+    pub fn redact_secrets(self, params: &Parameters) -> Self {
+        match self {
+            Self::UnableToGetCatalogProvider {
+                connector,
+                connector_component,
+                source,
+            } => Self::UnableToGetCatalogProvider {
+                connector,
+                connector_component,
+                source: params.redact_error_source(source),
+            },
+            Self::InvalidConfiguration {
+                connector,
+                connector_component,
+                message,
+                source,
+            } => Self::InvalidConfiguration {
+                connector,
+                connector_component,
+                message: params.redact_error_message(&message),
+                source: params.redact_error_source(source),
+            },
+            Self::InvalidConfigurationNoSource {
+                connector,
+                connector_component,
+                message,
+            } => Self::InvalidConfigurationNoSource {
+                connector,
+                connector_component,
+                message: params.redact_error_message(&message),
+            },
+            Self::InternalWithSource {
+                connector,
+                connector_component,
+                source,
+            } => Self::InternalWithSource {
+                connector,
+                connector_component,
+                source: params.redact_error_source(source),
+            },
+            Self::PartitionMetadataRead {
+                schema_name,
+                table_name,
+                source,
+            } => Self::PartitionMetadataRead {
+                schema_name,
+                table_name,
+                source: params.redact_error_source(source),
+            },
+            other => other,
+        }
+    }
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -150,7 +226,7 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 /// the argument count are. A backend that also answers per *call* is the
 /// exception: reach for [`stub_udf_called_with`] there, since the arguments are
 /// then part of the question.
-#[cfg(all(test, any(feature = "duckdb", feature = "snowflake")))]
+#[cfg(all(test, any(feature = "adbc", feature = "snowflake")))]
 pub(crate) fn stub_udf(name: &str, arity: usize) -> datafusion::logical_expr::Expr {
     use datafusion::prelude::col;
 
@@ -161,7 +237,7 @@ pub(crate) fn stub_udf(name: &str, arity: usize) -> datafusion::logical_expr::Ex
 /// [`FunctionSupport`](datafusion_table_providers::util::supported_functions::FunctionSupport)
 /// answers per *call* — where a literal argument is what decides whether the
 /// dialect can render it.
-#[cfg(all(test, any(feature = "duckdb", feature = "snowflake")))]
+#[cfg(all(test, any(feature = "adbc", feature = "snowflake")))]
 pub(crate) fn stub_udf_called_with(
     name: &str,
     args: Vec<datafusion::logical_expr::Expr>,
@@ -183,12 +259,11 @@ pub(crate) fn stub_udf_called_with(
 
 #[cfg(feature = "adbc")]
 pub mod adbc;
-#[cfg(not(windows))]
 pub mod cayenne;
 #[cfg(feature = "databricks")]
 pub mod databricks;
 pub mod deferred;
-#[cfg(feature = "duckdb")]
+#[cfg(feature = "adbc")]
 pub mod ducklake;
 // Only the ADBC catalog connector reads the `query_federation` parameter today,
 // because only its dataset connector offers one. The MySQL, PostgreSQL, DuckLake
@@ -212,6 +287,9 @@ pub mod postgres_accelerated;
 #[cfg(feature = "snowflake")]
 pub mod snowflake;
 pub mod spice_cloud;
+#[cfg(test)]
+#[cfg(feature = "delta_lake")]
+mod storage_location_tests;
 #[cfg(feature = "delta_lake")]
 pub mod unity_catalog;
 
@@ -313,7 +391,7 @@ pub async fn register_all() {
         ),
     );
 
-    #[cfg(feature = "duckdb")]
+    #[cfg(feature = "adbc")]
     registry.insert(
         ducklake::PREFIX.to_string(),
         CatalogConnectorFactory::new(
@@ -373,7 +451,7 @@ pub async fn register_all() {
         ),
     );
 
-    #[cfg(all(not(windows), feature = "spicebench"))]
+    #[cfg(feature = "spicebench")]
     registry.insert(
         cayenne::PREFIX.to_string(),
         CatalogConnectorFactory::new(
@@ -440,6 +518,15 @@ impl CatalogConnectorFactory {
 pub trait CatalogConnector: Send + Sync {
     fn as_any(&self) -> &dyn Any;
 
+    /// Parameters this catalog was built with, so errors that reach the status
+    /// API, logs, or task history can replace resolved secret values with `***`.
+    ///
+    /// Wrappers must forward this; inheriting the default leaves secrets in the
+    /// error text.
+    fn parameters(&self) -> Option<&Parameters> {
+        None
+    }
+
     /// Returns a `DataFusion` `CatalogProvider` which can automatically populate tables from a remote catalog.
     /// The returned provider must implement `RefreshableCatalogProvider` which will be used to refresh the catalog.
     async fn refreshable_catalog_provider(
@@ -451,6 +538,12 @@ pub trait CatalogConnector: Send + Sync {
     /// Returns whether the catalog connector should be initialized on startup or on trigger.
     fn initialization(&self) -> ComponentInitialization {
         ComponentInitialization::default()
+    }
+
+    /// The OAuth client ID whose user tokens, sent with a request, load a catalog that
+    /// initializes on trigger.
+    fn user_token_client_id(&self) -> Option<&str> {
+        None
     }
 }
 
@@ -473,6 +566,13 @@ pub trait PartitionAwareCatalog: Send + Sync {
     ) -> Result<Option<String>>;
 }
 
+fn redact_catalog_error(connector: &dyn CatalogConnector, err: Error) -> Error {
+    match connector.parameters() {
+        Some(params) => err.redact_secrets(params),
+        None => err,
+    }
+}
+
 pub async fn get_catalog_provider(
     connector: Arc<dyn CatalogConnector>,
     runtime: Arc<Runtime>,
@@ -487,13 +587,16 @@ pub async fn get_catalog_provider(
         )));
     }
 
-    let provider = RefreshingCatalogProvider::new(
-        catalog.name.clone(),
-        Arc::clone(&connector)
-            .refreshable_catalog_provider(runtime, catalog)
-            .await?,
-    )
-    .start_refresh(refresh_interval);
+    let provider = match Arc::clone(&connector)
+        .refreshable_catalog_provider(runtime, catalog)
+        .await
+    {
+        Ok(provider) => provider,
+        Err(err) => return Err(redact_catalog_error(connector.as_ref(), err)),
+    };
+
+    let provider = RefreshingCatalogProvider::new(catalog.name.clone(), provider)
+        .start_refresh(refresh_interval);
     Ok(Arc::new(provider))
 }
 
@@ -648,7 +751,7 @@ mod tests {
                 guard.contains_key("databricks"),
                 "databricks should be registered"
             );
-            #[cfg(feature = "duckdb")]
+            #[cfg(feature = "adbc")]
             assert!(
                 guard.contains_key(ducklake::PREFIX),
                 "ducklake should be registered"
@@ -678,14 +781,14 @@ mod tests {
                 guard.contains_key(oracle::PREFIX),
                 "oracle should be registered"
             );
-            #[cfg(all(not(windows), feature = "spicebench"))]
+            #[cfg(feature = "spicebench")]
             assert!(
                 guard.contains_key(cayenne::PREFIX),
                 "cayenne should be registered"
             );
             // Guard against accidental re-registration: by default (without the
             // `spicebench` feature) the Cayenne catalog connector must NOT be registered.
-            #[cfg(all(not(windows), not(feature = "spicebench")))]
+            #[cfg(not(feature = "spicebench"))]
             assert!(
                 !guard.contains_key(cayenne::PREFIX),
                 "cayenne should not be registered without the spicebench feature"

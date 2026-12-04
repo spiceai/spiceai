@@ -1,0 +1,130 @@
+name: acceleration-source-change
+duration: 194s
+description: >
+  Check source changes across a restart, during a live edit, and after removing
+  and re-declaring the dataset. Object-native Cayenne refuses a copy built from
+  a different source at startup and during a live edit. Restarting once with
+  `mode: file_create` rebuilds it from the new source. Known failing:
+  single-instance Cayenne reuses the checkpoint and serves rows loaded from the
+  original source.
+
+sources:
+  src: { kind: postgres }
+
+variants:
+  cayenne: cayenne-file
+  # `cayenne` with the prototype object-native Cayenne metastore.
+  cayenne-object-native: cayenne-file-object-native
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: acceleration-source-change
+  datasets:
+    - from: postgres:public.items_a
+      name: items
+      params: ${sources.src.params}
+
+defaults:
+  spiced-args: [--pods-watcher-enabled]
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE items_a (id integer PRIMARY KEY, name text NOT NULL);
+        INSERT INTO items_a VALUES (1, 'a'), (2, 'b');
+        CREATE TABLE items_b (id integer PRIMARY KEY, name text NOT NULL);
+        INSERT INTO items_b VALUES (20, 'y');
+        CREATE TABLE items_c (id integer PRIMARY KEY, name text NOT NULL);
+        INSERT INTO items_c VALUES (30, 'z');
+  - start: {}
+  - query: SELECT id, name FROM items ORDER BY id
+    eventually: 60s
+    expect: { rows: [['1', 'a'], ['2', 'b']] }
+
+  # The Spicepod points the dataset at another table while Spice is stopped.
+  - restart:
+      patch: { datasets: { items: { from: 'postgres:public.items_b' } } }
+    except: cayenne-object-native
+  - restart:
+      ready: false
+      patch: { datasets: { items: { from: 'postgres:public.items_b' } } }
+    only: cayenne-object-native
+  - assert-status:
+      dataset: items
+      status: Error
+      message-contains: 'was built from a different definition (`from` changed)'
+    eventually: 60s
+    only: cayenne-object-native
+  - query: SELECT count(*) FROM items
+    expect-error: "table 'spice.public.items' not found"
+    only: cayenne-object-native
+  # Once #16252 loads a separate copy for the changed definition, this
+  # scenario can check the new source without the file_create restart.
+  - restart:
+      patch: { datasets: { items: { acceleration: { mode: file_create } } } }
+    only: cayenne-object-native
+  - restart:
+      patch: { datasets: { items: { acceleration: { mode: file } } } }
+    only: cayenne-object-native
+  - explain: SELECT id, name FROM items ORDER BY id
+    contains: CayenneAccelerationExec
+    only: cayenne-object-native
+  - query: SELECT id, name FROM items ORDER BY id
+    eventually: 30s
+    expect: { rows: [['20', 'y']] }
+
+  # The same while Spice runs.
+  - edit-spicepod: { datasets: { items: { from: 'postgres:public.items_c' } } }
+  - query: SELECT id, name FROM items ORDER BY id
+    eventually: 30s
+    expect: { rows: [['30', 'z']] }
+    except: cayenne-object-native
+  - assert-status:
+      dataset: items
+      status: Error
+      message-contains: 'was built from a different definition (`from` changed)'
+    eventually: 30s
+    only: cayenne-object-native
+  - query: SELECT count(*) FROM items
+    expect-error: "table 'spice.public.items' not found"
+    only: cayenne-object-native
+
+  # Restore the matching source so the removal check starts with a queryable table.
+  - edit-spicepod: { datasets: { items: { from: 'postgres:public.items_b' } } }
+    only: cayenne-object-native
+  # Keep this query distinct so the single-instance ledger keys stay stable.
+  - query: SELECT id, name FROM items ORDER BY name
+    eventually: 30s
+    expect: { rows: [['20', 'y']] }
+    only: cayenne-object-native
+
+  # The dataset is removed, then declared again.
+  - edit-spicepod: { spicepod: { datasets: [] } }
+  - query: SELECT id, name FROM items
+    expect-error: items
+    eventually: 30s
+  - edit-spicepod:
+      spicepod:
+        datasets:
+          - from: postgres:public.items_c
+            name: items
+            params: ${sources.src.params}
+            acceleration: { enabled: true, engine: cayenne, mode: file }
+    only: cayenne-object-native
+  - assert-status:
+      dataset: items
+      status: Error
+      message-contains: 'was built from a different definition (`from` changed)'
+    eventually: 30s
+    only: cayenne-object-native
+  - edit-spicepod:
+      spicepod:
+        datasets:
+          - from: postgres:public.items_b
+            name: items
+            params: ${sources.src.params}
+            acceleration: { enabled: true, engine: cayenne, mode: file }
+  - query: SELECT id, name FROM items ORDER BY id
+    eventually: 30s
+    expect: { rows: [['20', 'y']] }

@@ -46,6 +46,7 @@ use serde_json::{Value, json};
 use spicepod::{
     acceleration::{Acceleration, Mode, ZeroResultsAction},
     component::embeddings::Embeddings,
+    component::runtime::{Runtime as SpicepodRuntime, RuntimeState},
     fts::FtsStore,
     param::ParamValue,
     vector::VectorStore,
@@ -77,6 +78,7 @@ mod elasticsearch;
 pub mod megascience;
 #[cfg(feature = "s3_vectors")]
 mod s3_vectors;
+mod sidecar;
 mod tables;
 
 #[derive(Clone, Serialize, Debug, Deserialize)]
@@ -112,24 +114,24 @@ pub struct SearchTestCase {
 #[serde(rename_all = "snake_case")]
 enum AccelerationOptions {
     NoAcceleration,
-    Arrow,
-    DuckDb,
-    DuckDbFile,
+    CayenneMemory,
     Cayenne,
     /// Cayenne acceleration with `on_zero_results: use_source`, so a warm search
     /// tier that returns nothing falls through to the external vector engine index.
     CayenneWithZeroResults,
+    /// Cayenne file mode with `runtime.params.cayenne_vnext: enabled`, so the dataset is on the
+    /// object-native metastore in a local `runtime.state.location`.
+    CayenneVnext,
 }
 
 impl fmt::Display for AccelerationOptions {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let s = match self {
             AccelerationOptions::NoAcceleration => "no_acceleration",
-            AccelerationOptions::Arrow => "arrow",
-            AccelerationOptions::DuckDb => "duckdb",
-            AccelerationOptions::DuckDbFile => "duckdb_file",
+            AccelerationOptions::CayenneMemory => "cayenne_memory",
             AccelerationOptions::Cayenne => "cayenne",
             AccelerationOptions::CayenneWithZeroResults => "cayenne_with_zero_results",
+            AccelerationOptions::CayenneVnext => "cayenne_vnext",
         };
         write!(f, "{s}")
     }
@@ -146,24 +148,17 @@ impl AccelerationOptions {
                 enabled: false,
                 ..Default::default()
             },
-            AccelerationOptions::Arrow => Acceleration {
+            AccelerationOptions::CayenneMemory => Acceleration {
                 enabled: true,
-                engine: Some("arrow".to_string()),
+                engine: Some("cayenne".to_string()),
                 ..Default::default()
             },
-            AccelerationOptions::DuckDb => Acceleration {
+            // Under `cayenne_vnext` the data files go to `runtime.state.location`, which
+            // `runtime` sets per permutation; `cayenne_file_path` would be ignored.
+            AccelerationOptions::CayenneVnext => Acceleration {
                 enabled: true,
-                engine: Some("duckdb".to_string()),
-                ..Default::default()
-            },
-            AccelerationOptions::DuckDbFile => Acceleration {
-                enabled: true,
-                engine: Some("duckdb".to_string()),
+                engine: Some("cayenne".to_string()),
                 mode: Mode::File,
-                params: Some(spicepod::param::Params::from_string_map(HashMap::from([(
-                    "duckdb_file".to_string(),
-                    format!(".spice/data/duckdb_acceleration_{unique_id}.db"),
-                )]))),
                 ..Default::default()
             },
             AccelerationOptions::Cayenne | AccelerationOptions::CayenneWithZeroResults => {
@@ -199,6 +194,29 @@ impl AccelerationOptions {
     }
 }
 
+impl AccelerationOptions {
+    /// The Spicepod runtime config this option needs, if any.
+    ///
+    /// `CayenneVnext` gets its own state location: permutations run in parallel in one process,
+    /// and two runtimes must not share one object-native metastore.
+    fn spicepod_runtime(&self, unique_id: &str) -> Option<SpicepodRuntime> {
+        match self {
+            AccelerationOptions::CayenneVnext => Some(SpicepodRuntime {
+                params: HashMap::from([("cayenne_vnext".to_string(), "enabled".to_string())]),
+                state: Some(RuntimeState {
+                    location: format!(
+                        "file://{}/cayenne_vnext_state_{unique_id}/",
+                        runtime::spice_data_base_path()
+                    ),
+                    params: None,
+                }),
+                ..SpicepodRuntime::default()
+            }),
+            _ => None,
+        }
+    }
+}
+
 /// Name of the environment variable holding the ARN of the long-lived, pre-seeded S3 Vectors index
 /// that [`VectorEngineOptions::S3VectorsFallback`] targets.
 ///
@@ -212,7 +230,6 @@ const S3_VECTORS_FALLBACK_ARN_ENV: &str = "AWS_S3_VECTORS_FALLBACK_INDEX_ARN";
 #[serde(rename_all = "snake_case")]
 enum VectorEngineOptions {
     NoVectorEngine,
-    DuckDb,
     S3Vectors,
     /// S3 Vectors backed by a long-lived, never-deleted index, used to exercise the warm-tier
     /// fallback path: when the warm tier is empty, searches fall through to this persisted index.
@@ -223,7 +240,6 @@ impl fmt::Display for VectorEngineOptions {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let s = match self {
             VectorEngineOptions::NoVectorEngine => "no_vector_engine",
-            VectorEngineOptions::DuckDb => "duckdb",
             VectorEngineOptions::S3Vectors => "s3_vectors",
             VectorEngineOptions::S3VectorsFallback => "s3_vectors_fallback",
         };
@@ -238,11 +254,6 @@ impl VectorEngineOptions {
                 enabled: false,
                 ..Default::default()
             },
-            VectorEngineOptions::DuckDb => VectorStore {
-                enabled: true,
-                engine: Some("duckdb".to_string()),
-                ..Default::default()
-            },
             VectorEngineOptions::S3Vectors | VectorEngineOptions::S3VectorsFallback => {
                 let mut params = HashMap::from([
                     ("s3_vectors_aws_region".to_string(), "us-east-2".to_string()),
@@ -255,6 +266,10 @@ impl VectorEngineOptions {
                         "${ env:AWS_S3_VECTORS_SECRET }".to_string(),
                     ),
                 ]);
+                params.extend(crate::utils::aws_session_token_param(
+                    "s3_vectors_aws_session_token",
+                    "AWS_S3_VECTORS_SESSION_TOKEN",
+                ));
                 match self {
                     // The fallback engine targets a pre-seeded index by ARN. `s3_vectors_arn` is
                     // mutually exclusive with `s3_vectors_bucket`/`s3_vectors_index`, and an
@@ -353,7 +368,6 @@ impl EmbeddingModels {
 async fn test_megascience_permutations(
     #[values(
         VectorEngineOptions::NoVectorEngine,
-        VectorEngineOptions::DuckDb,
         VectorEngineOptions::S3Vectors,
         VectorEngineOptions::S3VectorsFallback
     )]
@@ -362,11 +376,10 @@ async fn test_megascience_permutations(
     text_engine: TextEngineOptions,
     #[values(
         AccelerationOptions::NoAcceleration,
-        AccelerationOptions::Arrow,
-        AccelerationOptions::DuckDb,
-        AccelerationOptions::DuckDbFile,
+        AccelerationOptions::CayenneMemory,
         AccelerationOptions::Cayenne,
-        AccelerationOptions::CayenneWithZeroResults
+        AccelerationOptions::CayenneWithZeroResults,
+        AccelerationOptions::CayenneVnext
     )]
     acceleration_opt: AccelerationOptions,
     #[values(
@@ -415,6 +428,9 @@ async fn test_megascience_permutations(
         acceleration_opt.to_acceleration(&unique_id, table_option.table_to_search_on());
 
     let mut app = AppBuilder::new(slug);
+    if let Some(runtime) = acceleration_opt.spicepod_runtime(&unique_id) {
+        app = app.with_runtime(runtime);
+    }
     let (views, datasets) = table_option.to_tables();
 
     // Prepare vector store for AWS tests if needed.
@@ -423,6 +439,7 @@ async fn test_megascience_permutations(
     // Give the (non-fallback) S3 Vectors engine a unique per-permutation index name so parallel
     // runs don't clobber each other. The fallback engine deliberately keeps the ARN-identified,
     // long-lived index it set in `to_vector_store`, so a prior run's vectors remain to fall back to.
+    // S3 Vectors index names allow lowercase letters, digits, hyphens and dots, not underscores.
     if matches!(vector_engine, VectorEngineOptions::S3Vectors)
         && let Some(params) = vector_store.params.as_mut()
     {
@@ -430,7 +447,7 @@ async fn test_megascience_permutations(
             "s3_vectors_index".to_string(),
             ParamValue::String(format!(
                 "{}-{}-{}-{}",
-                acceleration_opt,
+                acceleration_opt.to_string().replace('_', "-"),
                 table_option.to_string().replace('_', "-"),
                 column_config.to_string().replace('_', "-"),
                 rand::random::<u8>() % 11
@@ -591,24 +608,12 @@ fn validate_combination(
             "Elasticsearch text engine only applies to FTS column configurations".to_string(),
         );
     }
-    if matches!(&vector_engine, VectorEngineOptions::DuckDb)
-        && !matches!(
-            &acceleration_opt,
-            AccelerationOptions::DuckDb | AccelerationOptions::DuckDbFile
-        )
-    {
-        return Err(
-            "DuckDB vector engine requires DuckDB acceleration (duckdb or duckdb_file)".to_string(),
-        );
-    }
     if matches!(&vector_engine, VectorEngineOptions::S3Vectors)
         && !matches!(
             (&table_option, &acceleration_opt),
             (
                 megascience::TableOptions::Dataset,
-                AccelerationOptions::Arrow
-                    | AccelerationOptions::DuckDb
-                    | AccelerationOptions::Cayenne
+                AccelerationOptions::CayenneMemory | AccelerationOptions::Cayenne
             )
         )
     {

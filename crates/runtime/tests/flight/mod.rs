@@ -32,7 +32,6 @@ use futures::{Stream, TryStreamExt as _};
 use rand::RngExt as _;
 use runtime::{
     Runtime,
-    accelerated::refresh::Refresh,
     auth::EndpointAuth,
     component::dataset::acceleration::{Acceleration, Engine},
     config::Config,
@@ -55,9 +54,11 @@ const LOCALHOST: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 
 mod do_get;
 mod do_put;
+mod prepared_statement_handles;
 mod prepared_statements;
 mod query_errors;
 mod server_timing;
+mod sidecar;
 mod statement_substrait_plan;
 mod statement_update;
 mod trace_id;
@@ -260,10 +261,10 @@ async fn register_test_table(
         schema,
         None,
         Acceleration {
-            engine: Engine::Arrow,
+            engine: Engine::Cayenne,
+            mode: runtime_acceleration::acceleration::Mode::Memory,
             ..Acceleration::default()
         },
-        Refresh::default(),
         None,
         Arc::new(RwLock::new(Secrets::default())),
         runtime,
@@ -282,7 +283,15 @@ async fn write_record_batches(
     client: &mut FlightClient,
     batches: impl IntoIterator<Item = RecordBatch>,
 ) -> Result<Vec<PutResult>, FlightError> {
-    let flight_descriptor = FlightDescriptor::new_path(vec!["my_table".to_string()]);
+    write_record_batches_to(client, "my_table", batches).await
+}
+
+async fn write_record_batches_to(
+    client: &mut FlightClient,
+    table: &str,
+    batches: impl IntoIterator<Item = RecordBatch>,
+) -> Result<Vec<PutResult>, FlightError> {
+    let flight_descriptor = FlightDescriptor::new_path(vec![table.to_string()]);
 
     // collecting avoids a lifetime issue with the stream sending between threads
     #[expect(clippy::needless_collect)]

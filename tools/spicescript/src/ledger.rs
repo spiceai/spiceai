@@ -23,6 +23,8 @@ limitations under the License.
 //! lists with another signature has changed, one it does not list is new, a
 //! listed check that no longer fails has been fixed (or no longer ran), and
 //! an entry with no issue group is unassigned: each of these fails the run.
+//! A listed check of a run that failed outside its steps (a source or
+//! instance that did not start) is reported as possibly not run, not as fixed.
 //! Only `--record-failures` writes the ledger, so adding an expected failure
 //! is always a reviewed change to the file.
 
@@ -80,16 +82,26 @@ impl Entry {
         (&self.run, &self.who, &self.key, self.query)
     }
 
-    fn matches(&self, signature: &str) -> bool {
-        match &self.pattern {
-            Some(pattern) => Regex::new(pattern).is_ok_and(|re| re.is_match(signature)),
-            None => self.signature == signature || self.also.iter().any(|s| s == signature),
+    /// Whether a failure's first line, as `normalized` gives it, is this
+    /// entry's. A `pattern` sees the whole line: the part it names can lie
+    /// past the cut a signature makes, as an error in the second of several
+    /// datasets a readiness failure lists does.
+    fn matches(&self, normalized: &str) -> bool {
+        if let Some(pattern) = &self.pattern {
+            return Regex::new(pattern).is_ok_and(|re| re.is_match(normalized));
         }
+        let signature = truncated(normalized);
+        self.signature == signature || self.also.contains(&signature)
     }
 }
 
 fn failure_id(f: &Failure) -> (&str, &str, &str, Option<u64>) {
     (&f.run, &f.who, &f.key, f.query)
+}
+
+/// Whether two failures are of the same check, the one a ledger entry names.
+pub fn same_check(a: &Failure, b: &Failure) -> bool {
+    failure_id(a) == failure_id(b)
 }
 
 /// What a script's failures mean against its ledger entries.
@@ -101,6 +113,10 @@ pub struct Verdict {
     pub new: Vec<Failure>,
     /// Entries whose check did not fail.
     pub gone: Vec<Entry>,
+    /// Entries whose check did not fail in a run, or an instance of one, that
+    /// failed outside its steps: they may never have run, which says nothing
+    /// about whether their bugs are fixed.
+    pub not_run: Vec<Entry>,
     pub unassigned: Vec<Entry>,
     /// A script in `known-failing/` that failed nothing and expects nothing.
     pub passes_in_known_failing: Option<String>,
@@ -135,6 +151,20 @@ impl Verdict {
                 entry.key,
                 entry.query.map(|q| format!(" query {q}")).unwrap_or_default(),
                 entry.group
+            ));
+        }
+        let mut not_run: BTreeMap<&str, usize> = BTreeMap::new();
+        for entry in &self.not_run {
+            *not_run.entry(&entry.run).or_default() += 1;
+        }
+        for (run, n) in not_run {
+            let failures = if n == 1 {
+                "expected failure"
+            } else {
+                "expected failures"
+            };
+            out.push(format!(
+                "{run}\n{n} {failures} did not show, but the run failed outside its steps (reported above), so their checks may not have run. Fix that failure; do not re-record the ledger from this run."
             ));
         }
         if let Some(script) = &self.passes_in_known_failing {
@@ -207,7 +237,7 @@ impl Ledger {
             match entries.iter().position(|e| e.id() == failure_id(failure)) {
                 Some(i) => {
                     matched[i] = true;
-                    if entries[i].matches(&signature(&failure.message)) {
+                    if entries[i].matches(&normalized(&failure.message)) {
                         verdict.expected += 1;
                     } else {
                         verdict.changed.push((failure.clone(), entries[i].clone()));
@@ -217,16 +247,33 @@ impl Ledger {
             }
         }
         let none_failed = failures.is_empty();
-        if none_failed && !entries.is_empty() && entries.iter().all(|e| e.may_pass) {
+        // Entries for runs and variants `--matrix` or `--variant` left out
+        // were not checked, so their passing says nothing.
+        let ran = |e: &Entry| !script.left_out.covers(&e.run, &e.who);
+        let checked = entries.iter().filter(|e| ran(e)).count();
+        if none_failed && checked > 0 && entries.iter().filter(|e| ran(e)).all(|e| e.may_pass) {
             verdict.notes.push(format!(
-                "{}: none of its {} expected failures failed this run; if this repeats, its bug may be fixed",
+                "{}: none of its {checked} expected failures failed this run; if this repeats, its bug may be fixed",
                 script.name,
-                entries.len()
             ));
         }
+        // A run, or one instance of it, that failed outside its steps: starting
+        // a source or an instance, or waiting for slots.
+        let stopped: Vec<(&str, &str)> = failures
+            .iter()
+            .filter(|f| f.is_outside_steps())
+            .map(|f| (f.run.as_str(), f.who.as_str()))
+            .collect();
         for (entry, matched) in entries.iter().zip(matched) {
-            if !matched && !entry.may_pass {
-                verdict.gone.push(entry.clone());
+            if !matched && !entry.may_pass && ran(entry) {
+                let stopped = stopped
+                    .iter()
+                    .any(|&(run, who)| run == entry.run && (who.is_empty() || who == entry.who));
+                if stopped {
+                    verdict.not_run.push(entry.clone());
+                } else {
+                    verdict.gone.push(entry.clone());
+                }
             }
             if entry.group.is_empty() || entry.group == UNASSIGNED {
                 verdict.unassigned.push(entry.clone());
@@ -239,8 +286,9 @@ impl Ledger {
     }
 
     /// Replaces a script's entries with its current failures, keeping the
-    /// group and `may-pass` of an entry that is still there, and a `may-pass`
-    /// entry that passed this time.
+    /// group and `may-pass` of an entry that is still there, a `may-pass`
+    /// entry that passed this time, and the entries of runs and variants
+    /// `--matrix` or `--variant` left out.
     pub fn record(&mut self, script: &Script, failures: &[Failure]) {
         let old = self.entries(script).to_vec();
         let group_of_dir = known_failing_group(&script.dir);
@@ -264,7 +312,7 @@ impl Ledger {
                 let (signature, also) = match previous {
                     Some(e) if e.varies => {
                         let mut also = e.also.clone();
-                        if !e.matches(&now) {
+                        if !e.matches(&normalized(&f.message)) {
                             also.push(now);
                         }
                         (e.signature.clone(), also)
@@ -288,10 +336,10 @@ impl Ledger {
                 }
             })
             .collect();
-        entries.extend(
-            old.into_iter()
-                .filter(|e| e.may_pass && !failures.iter().any(|f| failure_id(f) == e.id())),
-        );
+        entries.extend(old.into_iter().filter(|e| {
+            (e.may_pass || script.left_out.covers(&e.run, &e.who))
+                && !failures.iter().any(|f| failure_id(f) == e.id())
+        }));
         let file = self.files.entry(script.dir.clone()).or_default();
         if entries.is_empty() {
             file.remove(&script.file_stem);
@@ -404,24 +452,47 @@ pub fn kind(message: &str) -> String {
 }
 
 /// A failure's first line with what differs from run to run replaced: ports,
-/// paths, durations, attempt and iteration counts, timestamps, ids, file
-/// part numbers, instance namespaces and container names. JSON in the message
+/// paths, durations, attempt, iteration and unserved-partition counts,
+/// timestamps, ids, file part numbers, instance namespaces and container
+/// names. JSON in the message
 /// (a dataset status list, a schema's metadata) is written with sorted keys,
 /// since its key order varies from run to run. Unstructured detail after the
 /// failure itself is dropped: a row dump (` --- `) and a memory report. Error
 /// text and row counts stay, so a different failure has a different
 /// signature.
 pub fn signature(message: &str) -> String {
+    truncated(&normalized(message))
+}
+
+/// A signature's length: enough to tell failures apart, short enough to
+/// read in the ledger.
+const SIGNATURE_CHARS: usize = 300;
+
+fn truncated(normalized: &str) -> String {
+    normalized.chars().take(SIGNATURE_CHARS).collect()
+}
+
+/// A failure's first line normalized as [`signature`] does, uncut.
+fn normalized(message: &str) -> String {
     const DETAIL: &[&str] = &[" --- ", " with top memory consumers"];
     static RULES: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
         [
-            (r"(127\.0\.0\.1|localhost|\[::1\]):\d+", "$1:<port>"),
-            (r"(/Users|/private|/tmp|/var|/home|/opt)/\S+", "<path>"),
-            (r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z?", "<time>"),
+            // A UUID first: its tail (`abcd-7000-8000-123456789012`) has the
+            // shape of an instance name.
             (
                 r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
                 "<id>",
             ),
+            // The `SPICE_INSTANCE_ID` the runner gives each process:
+            // `<script>-<combination>[-repetition-<r>]-<pid>-<index>`, plus
+            // `-<name>` for an executor or sidecar. The pid varies per run.
+            (
+                r"\b[a-z][a-z0-9_]*-\d+(?:-repetition-\d+)?-\d+-\d+(?:-(?:executor(?:-\d+)?|sidecar))?\b",
+                "<instance>",
+            ),
+            (r"(127\.0\.0\.1|localhost|\[::1\]):\d+", "$1:<port>"),
+            (r"(/Users|/private|/tmp|/var|/home|/opt)/\S+", "<path>"),
+            (r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z?", "<time>"),
             (r"spicescript-[a-z0-9_-]+", "<container>"),
             (r"\bi\d+[_-][a-z0-9_-]+", "<namespace>"),
             (r"\b\d+ attempts", "<n> attempts"),
@@ -429,6 +500,10 @@ pub fn signature(message: &str) -> String {
             (r"PageType \d+", "PageType <n>"),
             (r"([A-Za-z])\[\d+\]", "$1[<n>]"),
             (r"\d+ of \d+ iterations", "<n> of <m> iterations"),
+            // How many partitions a lost executor held is placement. Both
+            // counts become `<n>`, the form hand-written ledger patterns
+            // accept (`(\d+|<n>) of its (\d+|<n>) partitions`).
+            (r"\b\d+ of its \d+ partitions", "<n> of its <n> partitions"),
             (r"part-\d+", "part-<n>"),
             (r"\b\d+(\.\d+)?\s?(ns|µs|us|ms|s|m|h)\b", "<duration>"),
         ]
@@ -485,7 +560,7 @@ pub fn signature(message: &str) -> String {
     for (re, to) in RULES.iter() {
         text = re.replace_all(&text, *to).into_owned();
     }
-    text.chars().take(300).collect()
+    text
 }
 
 /// `text` with each JSON object or array in it rewritten with sorted keys.
@@ -543,12 +618,61 @@ mod tests {
     use super::*;
 
     #[test]
+    fn signature_drops_the_instance_name_spicescript_generates() {
+        // `SPICE_INSTANCE_ID` is `<script>-<combination>[-repetition-<r>]-<pid>-<index>`,
+        // and an executor's adds `-<name>`; the pid changes every run.
+        assert_eq!(
+            signature(
+                r#"spiced not ready: a dataset is in Error: [{"name":"orders","status":"Ready","writer":"mysql_cdc_parity-0-494-4"}]"#
+            ),
+            r#"spiced not ready: a dataset is in Error: [{"name":"orders","status":"Ready","writer":"<instance>"}]"#
+        );
+        assert_eq!(
+            signature("held by mysql_cdc_parity-2-repetition-3-81234-0-executor-1, not by x"),
+            "held by <instance>, not by x"
+        );
+        assert_eq!(
+            signature("held by feed_chaos-1-555-2-executor and feed_chaos-1-555-2-sidecar"),
+            "held by <instance> and <instance>"
+        );
+        // A date or a plain hyphenated word is not an instance name.
+        assert_eq!(
+            signature("on 2026-11-29 in run-1-2"),
+            "on 2026-11-29 in run-1-2"
+        );
+    }
+
+    #[test]
+    fn signature_replaces_a_uuid_whose_tail_looks_like_an_instance_name() {
+        // The tail of a UUID (`abcd-7000-8000-123456789012`) has the shape of
+        // an instance name; the whole UUID is still one id.
+        assert_eq!(
+            signature("object 019b0001-abcd-7000-8000-123456789012 missing"),
+            "object <id> missing"
+        );
+    }
+
+    #[test]
     fn signature_keeps_the_failure_and_drops_what_varies() {
         assert_eq!(
             signature(
                 "still failing after 61 attempts over 30s: Spice rejected the query: tcp connect error 127.0.0.1:61234 in /Users/x/work/a.log at 2026-10-19T05:05:42.001Z\nmore"
             ),
             "still failing after <n> attempts over <duration>: Spice rejected the query: tcp connect error 127.0.0.1:<port> in <path> at <time>"
+        );
+        assert_eq!(
+            signature(
+                "Cannot query t: no ready executor serves 2 of its 5 partitions; retry the query"
+            ),
+            signature(
+                "Cannot query t: no ready executor serves 3 of its 5 partitions; retry the query"
+            ),
+        );
+        assert_eq!(
+            signature(
+                "Cannot query t: no ready executor serves 2 of its 5 partitions; retry the query"
+            ),
+            "Cannot query t: no ready executor serves <n> of its <n> partitions; retry the query"
         );
         assert_eq!(
             signature(
@@ -739,6 +863,19 @@ mod tests {
     }
 
     #[test]
+    fn a_pattern_written_for_raw_partition_counts_accepts_the_normalized_ones() {
+        let script = script_in("t/known-failing/g");
+        let mut lost = entry("a", false);
+        lost.pattern = Some(
+            r"Cannot query t: (its partitions have not been discovered yet|no ready executor serves (\d+|<n>) of its (\d+|<n>) partitions)".into(),
+        );
+        let ledger = ledger(&script, vec![lost]);
+        let mut run = failure("a");
+        run.message = "Spice rejected the query: Query execution failed. Cannot query t: no ready executor serves 3 of its 5 partitions; retry the query".into();
+        assert_eq!(ledger.judge(&script, &[run]).expected, 1);
+    }
+
+    #[test]
     fn a_pattern_accepts_varying_details_around_its_core_and_nothing_else() {
         let script = script_in("t/known-failing/g");
         let mut torn = entry("a", false);
@@ -758,17 +895,104 @@ mod tests {
     }
 
     #[test]
+    fn a_pattern_matches_past_where_a_signature_is_cut() {
+        let script = script_in("t/known-failing/g");
+        let mut conflict = entry("a", false);
+        conflict.pattern =
+            Some("spiced not ready: a dataset is in Error: .*Database schema conflict".into());
+        let ledger = ledger(&script, vec![conflict]);
+        // The readiness failure lists every dataset; with a healthy one first,
+        // the erroring one's message starts past the signature's 300 characters.
+        let mut start = failure("a");
+        start.message = r#"spiced not ready: a dataset is in Error: [{"from":"mysql:orders","name":"orders","replication_enabled":false,"acceleration_enabled":true,"status":"Refreshing","properties":{"search":"unsupported","vector_search":"unsupported"}},{"from":"mysql:customers","name":"customers","replication_enabled":false,"acceleration_enabled":true,"status":"Error","error":{"category":"dataset","type":"validation","code":"dataset.validation"},"error_message":"External error: Invalid operation: Failed to commit inline mutation transaction Database error: Failed to commit transaction: Database schema conflict","properties":{"vector_search":"unsupported","search":"unsupported"}}]; see /tmp/w/spiced.log"#.into();
+        assert!(
+            !signature(&start.message).contains("Database schema conflict"),
+            "the test needs the core past the cut"
+        );
+        let verdict = ledger.judge(&script, &[start]);
+        assert_eq!((verdict.expected, verdict.changed.len()), (1, 0));
+    }
+
+    #[test]
+    fn entries_of_what_a_selection_left_out_are_neither_gone_nor_dropped() {
+        let mut script = script_in("x");
+        script.left_out.variants.insert("other".into());
+        let mut skipped = entry("other", false);
+        skipped.key = "assert-status: b".into();
+        let mut ledger = ledger(&script, vec![entry("a", false), skipped.clone()]);
+        // The selected variant's expected failure fails; the other's never ran.
+        let verdict = ledger.judge(&script, &[failure("a")]);
+        assert_eq!(verdict.expected, 1);
+        assert!(verdict.gone.is_empty(), "{:?}", verdict.gone);
+        // Recording keeps the entry the run could not have seen.
+        ledger.record(&script, &[failure("a")]);
+        assert_eq!(
+            ledger.entries(&script),
+            [entry("a", false), skipped.clone()]
+        );
+        // Without the selection, the same run reports it gone.
+        let verdict = ledger.judge(&script_in("x"), &[failure("a")]);
+        assert_eq!(verdict.gone, [skipped]);
+    }
+
+    #[test]
     fn a_known_failing_script_that_fails_nothing_is_reported() {
         let script = script_in("t/known-failing/g");
         let verdict = ledger(&script, Vec::new()).judge(&script, &[]);
         assert_eq!(verdict.passes_in_known_failing.as_deref(), Some("s"));
         let passing = script_in("t");
-        assert!(
-            ledger(&passing, Vec::new())
-                .judge(&passing, &[])
-                .problems()
-                .is_empty()
+        assert_eq!(
+            ledger(&passing, Vec::new()).judge(&passing, &[]).problems(),
+            [] as [String; 0]
         );
+    }
+
+    #[test]
+    fn a_run_that_stopped_at_setup_does_not_report_its_entries_fixed() {
+        let script = script_in("t/known-failing/g");
+        let ledger = ledger(&script, vec![entry("a", false), entry("b", false)]);
+        let setup = Failure {
+            step: 0,
+            key: "setup".into(),
+            what: "setup".into(),
+            message: "Failed to start source 'src' (postgres): Failed to connect to Docker".into(),
+            ..failure("")
+        };
+        let verdict = ledger.judge(&script, &[setup]);
+        let problems = verdict.problems();
+        assert!(
+            !problems.iter().any(|p| p.contains("no longer fails")),
+            "entries that never ran are not fixed: {problems:?}"
+        );
+        assert_eq!(
+            problems.len(),
+            2,
+            "the setup failure and one line for the run: {problems:?}"
+        );
+        assert!(problems[1].contains("2 expected failures"), "{problems:?}");
+
+        // One instance that never got its slots stops only that instance's checks.
+        let instance = Failure {
+            step: 0,
+            key: "setup".into(),
+            what: "setup".into(),
+            message: "slots closed".into(),
+            ..failure("a")
+        };
+        let verdict = ledger.judge(&script, &[instance]);
+        assert_eq!(
+            verdict
+                .gone
+                .iter()
+                .map(|e| e.who.as_str())
+                .collect::<Vec<_>>(),
+            vec!["b"],
+            "the other instance ran, so its passing check is still fixed"
+        );
+
+        // A failing step is not a stop: the checks after it ran.
+        let verdict = ledger.judge(&script, &[failure("a")]);
+        assert_eq!(verdict.gone.len(), 1);
     }
 
     #[test]

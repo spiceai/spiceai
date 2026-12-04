@@ -2,7 +2,6 @@
 default-members = ["bin/spiced"]
 exclude = [
     "crates/data-connectors/connector-nfs",
-    "tools/turso-072-fixture-gen",
 ]
 members = [
     "bin/spice/",
@@ -11,8 +10,14 @@ members = [
     "crates/ansi_colors",
     "crates/app",
     "crates/arrow_tools",
+    "crates/aws-identity",
+    "crates/aws-kms-signer",
+    "crates/azure-credential",
+    "crates/azure-key-vault-signer",
     "crates/aws-sdk-credential-bridge",
     "crates/backoff",
+    "crates/chrono",
+    "crates/chrono-tz",
     "crates/chunking",
     "crates/cloud-connect-crypto",
     "crates/cpu-budget",
@@ -29,16 +34,23 @@ members = [
     "crates/dataformat-orc",
     "crates/document_parse",
     "crates/dotenv",
+    "crates/duckdb-oracle",
     "crates/duration-parse",
+    "crates/http-body-limit",
+    "crates/http-egress",
+    "crates/http-retry",
     "crates/dynamodb-streams",
     "crates/event_stream",
     "crates/flight_client",
     "crates/repl",
     "crates/result-compare",
+    "crates/redact",
     "crates/google-genai",
     "crates/hash-index",
     "crates/huggingface-hub",
     "crates/key-index",
+    "crates/llama-cpp",
+    "crates/llms-llamacpp",
     "crates/llms",
     "crates/chat-api",
     "crates/embed-api",
@@ -47,25 +59,29 @@ members = [
     "crates/evaluate-chat",
     "crates/messages-api",
     "crates/messages-chat",
+    "crates/responses-chat",
+    "crates/gemini-api",
+    "crates/gemini-chat",
     "crates/model-capabilities",
     "crates/ns_lookup",
     "crates/object_store_occ",
+    "crates/object_store_sim",
     "crates/object_store_spawn",
     "crates/otel-arrow",
     "crates/podswatcher",
     "crates/cayenne",
+    "crates/cayenne-metastore-actions",
+    "crates/cayenne-metastore-model",
     "crates/runtime-object-store",
     "crates/runtime-otel-push",
     "crates/runtime-state-location",
     "crates/package",
     "crates/runtime",
     "crates/runtime-component",
+    "crates/runtime-config",
     "crates/runtime-api-types",
     "crates/runtime-checkpoint-api",
-    "crates/runtime-checkpoint-duckdb",
     "crates/runtime-checkpoint-sqlite",
-    "crates/runtime-checkpoint-postgres",
-    "crates/runtime-checkpoint-turso",
     "crates/runtime-auth",
     "crates/runtime-metrics",
     "crates/runtime-async",
@@ -81,6 +97,7 @@ members = [
     "crates/runtime-tools",
     "crates/runtime-datafusion-index",
     "crates/spice-table",
+    "crates/spiced-args",
     "crates/runtime-datafusion-udfs",
     "crates/runtime-decide",
     "crates/runtime-proto",
@@ -100,6 +117,7 @@ members = [
     "crates/s3-event-notifications",
     "crates/s3_vectors",
     "crates/s3_vectors_metadata_filter",
+    "crates/range-rescale",
     "crates/search",
     "crates/sharded-cache",
     "crates/tantivy_datafusion_filter",
@@ -110,7 +128,7 @@ members = [
     "crates/telemetry",
     "crates/test-framework",
     "crates/token_provider",
-    "crates/turso-shared",
+    "crates/write-retry",
     "crates/vortex",
     "crates/tools",
     "crates/util",
@@ -152,8 +170,8 @@ homepage = "https://spice.ai"
 license-file = "LICENSE"
 publish = false
 repository = "https://github.com/spiceai/spiceai"
-rust-version = "1.98.1"
-version = "2.4.0-unstable"
+rust-version = "1.99.1"
+version = "2.5.0-unstable"
 
 # Clippy lint levels for the workspace. Each member crate opts in with
 # `[lints]\nworkspace = true` so scoped `cargo clippy -p <crate>` and rust-analyzer
@@ -166,11 +184,13 @@ version = "2.4.0-unstable"
 # `tokio_unstable` is enabled via `RUSTFLAGS="--cfg tokio_unstable"` to expose the
 # per-worker tokio RuntimeMetrics (busy/park/steal). `cayenne_loom` is enabled the
 # same way (`RUSTFLAGS="--cfg cayenne_loom"`) to swap std atomics for loom's
-# model-checked ones in cayenne's `StructuralVersion` seqlock model tests. Declare
-# both so the otherwise-unknown cfg names don't trip the `unexpected_cfgs` lint on
-# builds without the flag. Declared workspace-wide (via each crate's
+# model-checked ones in cayenne's `StructuralVersion` seqlock model tests. The Verus
+# verifier sets `verus_keep_ghost` when it keeps proof code, so `range-rescale`
+# imports its vstd lemmas only then. Declare all three so the otherwise-unknown cfg
+# names don't trip the `unexpected_cfgs` lint on builds without the flag. Declared
+# workspace-wide (via each crate's
 # `lints.workspace = true`) rather than per-crate.
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(tokio_unstable)', 'cfg(cayenne_loom)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(tokio_unstable)', 'cfg(cayenne_loom)', 'cfg(verus_keep_ghost)'] }
 
 [workspace.lints.clippy]
 # Deny the pedantic group with a lower priority so the specific opt-outs below win.
@@ -195,25 +215,25 @@ large_futures = "allow"
 too_many_lines = "allow"
 
 [workspace.dependencies]
-adbc_core = "0.24"
-adbc_driver_manager = "0.24"
-adbc_ffi = "0.24"
+adbc_core = "0.25"
+adbc_driver_manager = "0.25"
+adbc_ffi = "0.25"
 ahash = "0.8.12"
 anyhow = "1.0.103"
 async-channel = "1.9"
 arc-swap = "1.7"
-arrow = { version = "59.3.0", features = ["prettyprint"] }
-arrow-array = "59.3.0"
-arrow-buffer = "59.3.0"
-arrow-cast = "59.3.0"
-arrow-csv = "59.3.0"
-arrow-flight = "59.3.0"
-arrow-ipc = "59.3.0"
-arrow-json = "59.3.0"
+arrow = { version = "59.3.2", features = ["prettyprint"] }
+arrow-array = "59.3.2"
+arrow-buffer = "59.3.2"
+arrow-cast = "59.3.2"
+arrow-csv = "59.3.2"
+arrow-flight = "59.3.2"
+arrow-ipc = "59.3.2"
+arrow-json = "59.3.2"
 arrow-odbc = "25.3" # 25.2+ accepts arrow ">=29, <60", so it resolves to the workspace Arrow 59
-arrow-row = "59.3.0"
-arrow-schema = "59.3.0"
-async-openai = { git = "https://github.com/spiceai/async-openai", rev = "307eaf407cbf71afa967f3008250ba96c79626b7", features = [
+arrow-row = "59.3.2"
+arrow-schema = "59.3.2"
+async-openai = { git = "https://github.com/spiceai/async-openai", rev = "e92cdef14c1e1c027f4e18cdbd5a957148462889", features = [
     "byot",
     "embedding",
     "chat-completion",
@@ -230,11 +250,10 @@ aws-runtime = "1.7.1"
 # connector → rustls 0.21) and `default-https-client` (modern rustls-aws-lc → rustls 0.23).
 # Drop `rustls` (keep `default-https-client`) so only the modern rustls 0.23 connector is built.
 aws-sdk-bedrockruntime = { version = "1.132.0", default-features = false, features = ["default-https-client", "rt-tokio"] }
-aws-sdk-cognitoidentity = { version = "1.101.0", default-features = false, features = ["default-https-client", "rt-tokio"] }
-aws-sdk-cognitoidentityprovider = { version = "1.118.0", default-features = false, features = ["default-https-client", "rt-tokio"] }
 aws-sdk-dynamodb = { version = "1.115.0", default-features = false, features = ["default-https-client", "rt-tokio"] }
 aws-sdk-ec2 = { version = "1.113.0", default-features = false, features = ["default-https-client", "rt-tokio"] }
 aws-sdk-dynamodbstreams = { version = "1.101.0", default-features = false, features = ["default-https-client", "rt-tokio"] }
+aws-sdk-kms = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio"] }
 aws-sdk-glue = { version = "1.149.0", default-features = false, features = ["default-https-client", "rt-tokio"] }
 aws-sdk-s3 = { version = "1.134.0", default-features = false, features = ["sigv4a", "http-1x", "default-https-client", "rt-tokio"] }
 aws-sdk-sqs = { version = "1.102.0", default-features = false, features = ["default-https-client", "rt-tokio"] }
@@ -242,14 +261,15 @@ aws-sdk-s3vectors = { version = "1.26.0", default-features = false, features = [
 aws-sdk-secretsmanager = { version = "1.106.0", default-features = false, features = ["default-https-client", "rt-tokio"] }
 aws-sdk-sts = { version = "1.105.0", default-features = false, features = ["sigv4a", "default-https-client", "rt-tokio"] }
 aws-smithy-async = "1.2.14"
+aws-smithy-http-client = { version = "1.5.0", features = ["rustls-aws-lc"] }
 aws-smithy-runtime = "1.11.1"
 aws-smithy-runtime-api = "1.11.6"
 aws-smithy-types = "1.4.5"
 axum = { version = "0.8", features = ["macros"] }
 backoff = { path = "crates/backoff" }
-ballista-core = { git = "https://github.com/spiceai/datafusion-ballista.git", rev = "432924cd9644117729c7e010efc60a8cec8f0119" } # branch: spiceai-55
-ballista-executor = { git = "https://github.com/spiceai/datafusion-ballista.git", rev = "432924cd9644117729c7e010efc60a8cec8f0119" }
-ballista-scheduler = { git = "https://github.com/spiceai/datafusion-ballista.git", rev = "432924cd9644117729c7e010efc60a8cec8f0119" }
+ballista-core = { git = "https://github.com/spiceai/datafusion-ballista.git", rev = "dcae2414f0dec863c4e6364d78e9c28ca00a7f2c" } # branch: spiceai-55
+ballista-executor = { git = "https://github.com/spiceai/datafusion-ballista.git", rev = "dcae2414f0dec863c4e6364d78e9c28ca00a7f2c" }
+ballista-scheduler = { git = "https://github.com/spiceai/datafusion-ballista.git", rev = "dcae2414f0dec863c4e6364d78e9c28ca00a7f2c" }
 base64 = "0.22.1"
 bb8 = "0.9"
 bb8-postgres = "0.9"
@@ -257,17 +277,17 @@ bigdecimal = "0.4.7"
 blake3 = "1.5"
 byte-unit = "5.1.4"
 bytes = "1.10.0"
-candle = { git = "https://github.com/spiceai/candle.git", rev = "3af9fcd7c5feaad2ea30218a3872cd7c446d9dfb", package = "candle-core" } # branch: spiceai (spiceai/candle#18: huggingface/candle 66a8cf18, the rev mistral.rs v0.9.4 pins, + i-quant)
-candle-core = { git = "https://github.com/spiceai/candle.git", rev = "3af9fcd7c5feaad2ea30218a3872cd7c446d9dfb" } # branch: spiceai (spiceai/candle#18: huggingface/candle 66a8cf18, the rev mistral.rs v0.9.4 pins, + i-quant)
-candle-kernels = { git = "https://github.com/spiceai/candle.git", rev = "3af9fcd7c5feaad2ea30218a3872cd7c446d9dfb", package = "candle-kernels" } # branch: spiceai (spiceai/candle#18: huggingface/candle 66a8cf18, the rev mistral.rs v0.9.4 pins, + i-quant)
-candle-metal-kernels = { git = "https://github.com/spiceai/candle.git", rev = "3af9fcd7c5feaad2ea30218a3872cd7c446d9dfb", package = "candle-metal-kernels" } # branch: spiceai (spiceai/candle#18: huggingface/candle 66a8cf18, the rev mistral.rs v0.9.4 pins, + i-quant)
-candle-nn = { git = "https://github.com/spiceai/candle.git", rev = "3af9fcd7c5feaad2ea30218a3872cd7c446d9dfb", package = "candle-nn" } # branch: spiceai (spiceai/candle#18: huggingface/candle 66a8cf18, the rev mistral.rs v0.9.4 pins, + i-quant)
-candle-transformers = { git = "https://github.com/spiceai/candle.git", rev = "3af9fcd7c5feaad2ea30218a3872cd7c446d9dfb", package = "candle-transformers" } # branch: spiceai (spiceai/candle#18: huggingface/candle 66a8cf18, the rev mistral.rs v0.9.4 pins, + i-quant)
+candle = { git = "https://github.com/spiceai/candle.git", rev = "829b57522e601ea169b04e2d4a375c3abe3ed58c", package = "candle-core" } # branch: spiceai (spiceai/candle#18: huggingface/candle 66a8cf18, the rev mistral.rs v0.9.4 pins, + i-quant; spiceai/candle#19: zip 9.1)
+candle-core = { git = "https://github.com/spiceai/candle.git", rev = "829b57522e601ea169b04e2d4a375c3abe3ed58c" } # branch: spiceai (spiceai/candle#18: huggingface/candle 66a8cf18, the rev mistral.rs v0.9.4 pins, + i-quant; spiceai/candle#19: zip 9.1)
+candle-kernels = { git = "https://github.com/spiceai/candle.git", rev = "829b57522e601ea169b04e2d4a375c3abe3ed58c", package = "candle-kernels" } # branch: spiceai (spiceai/candle#18: huggingface/candle 66a8cf18, the rev mistral.rs v0.9.4 pins, + i-quant; spiceai/candle#19: zip 9.1)
+candle-metal-kernels = { git = "https://github.com/spiceai/candle.git", rev = "829b57522e601ea169b04e2d4a375c3abe3ed58c", package = "candle-metal-kernels" } # branch: spiceai (spiceai/candle#18: huggingface/candle 66a8cf18, the rev mistral.rs v0.9.4 pins, + i-quant; spiceai/candle#19: zip 9.1)
+candle-nn = { git = "https://github.com/spiceai/candle.git", rev = "829b57522e601ea169b04e2d4a375c3abe3ed58c", package = "candle-nn" } # branch: spiceai (spiceai/candle#18: huggingface/candle 66a8cf18, the rev mistral.rs v0.9.4 pins, + i-quant; spiceai/candle#19: zip 9.1)
+candle-transformers = { git = "https://github.com/spiceai/candle.git", rev = "829b57522e601ea169b04e2d4a375c3abe3ed58c", package = "candle-transformers" } # branch: spiceai (spiceai/candle#18: huggingface/candle 66a8cf18, the rev mistral.rs v0.9.4 pins, + i-quant; spiceai/candle#19: zip 9.1)
 charset = "0.1.5"
 # AEAD for the at-rest delivered-secrets cache. Already in the tree via `hpke`,
 # which uses the same primitive for the sealed-secret wire format.
 chacha20poly1305 = "0.11"
-chrono = "0.4.44"
+chrono = { path = "crates/chrono" }
 clap = { version = "4.5.60", features = ["derive", "env"] }
 crash-handler = "0.8"
 ctor = "1.0.13"
@@ -275,29 +295,30 @@ clickhouse-rs = { git = "https://github.com/spiceai/clickhouse-rs.git", rev = "d
     "tokio_io",
     "tls",
 ] } # branch: async-await
-datafusion = "55.2.0"
-datafusion-catalog = "55.2.0"
-datafusion-common = "55.2.0"
-datafusion-common-runtime = "55.2.0"
-datafusion-datasource = "55.2.0"
-datafusion-execution = "55.2.0"
-datafusion-expr = "55.2.0"
-datafusion-federation = { git = "https://github.com/spiceai/datafusion-federation.git", rev = "109661cc833e7f8919e1b3c65011ed9db0883312", features = ["sql"] } # branch: spiceai-55
-datafusion-functions = "55.2.0"
-datafusion-functions-aggregate = "55.2.0"
-datafusion-functions-aggregate-common = "55.2.0"
-datafusion-functions-nested = "55.2.0"
+datafusion = "55.3.0"
+datafusion-catalog = "55.3.0"
+datafusion-common = "55.3.0"
+datafusion-common-runtime = "55.3.0"
+datafusion-datasource = "55.3.0"
+datafusion-datasource-csv = "55.3.0"
+datafusion-execution = "55.3.0"
+datafusion-expr = "55.3.0"
+datafusion-federation = { git = "https://github.com/spiceai/datafusion-federation.git", rev = "1f12127b9d6a30f47d2aa448c0bc6c43f33328fe", features = ["sql"] } # branch: spiceai-55
+datafusion-functions = "55.3.0"
+datafusion-functions-aggregate = "55.3.0"
+datafusion-functions-aggregate-common = "55.3.0"
+datafusion-functions-nested = "55.3.0"
 datafusion-functions-json = "0.55.6"
-datafusion-physical-expr = "55.2.0"
-datafusion-physical-expr-adapter = "55.2.0"
-datafusion-physical-expr-common = "55.2.0"
-datafusion-physical-plan = "55.2.0"
-datafusion-proto = { version = "55.2.0", features = ["json"] }
-datafusion-proto-common = "55.2.0"
-datafusion-pruning = "55.2.0"
-datafusion-spark = "55.2.0"
-datafusion-substrait = "55.2.0"
-datafusion-table-providers = { git = "https://github.com/spiceai/datafusion-table-providers.git", rev = "c5bcad1acdce0a4e3c8e9d488901f55fcf89bd3a" } # branch: spiceai-55
+datafusion-physical-expr = "55.3.0"
+datafusion-physical-expr-adapter = "55.3.0"
+datafusion-physical-expr-common = "55.3.0"
+datafusion-physical-plan = "55.3.0"
+datafusion-proto = { version = "55.3.0", features = ["json"] }
+datafusion-proto-common = "55.3.0"
+datafusion-pruning = "55.3.0"
+datafusion-spark = "55.3.0"
+datafusion-substrait = "55.3.0"
+datafusion-table-providers = { git = "https://github.com/spiceai/datafusion-table-providers.git", rev = "d16a4c825c011b1e4bb96f997a2f1cf27e8faa64" } # branch: spiceai-55
 delta_kernel = { version = "0.27.1", features = ["arrow-59", "internal-api"] }
 delta_kernel_default_engine = { version = "0.27.1", default-features = false, features = [
     "arrow-59",
@@ -306,7 +327,6 @@ delta_kernel_default_engine = { version = "0.27.1", default-features = false, fe
 derive_builder = "0.20.2"
 dotenv = { path = "crates/dotenv" }
 duration-parse = { path = "crates/duration-parse" }
-duckdb = "1.4.4" # the crate version that matches DuckDB v1.4.4
 dyn-hash = "1.0.0"
 encoding_rs = "0.8.34"
 fs4 = "0.13.1"
@@ -323,7 +343,6 @@ graph-rs-sdk = { git = "https://github.com/spiceai/graph-rs-sdk", rev = "25bc483
 graphql-parser = "0.4.0"
 hashbrown = "0.17.1"
 hex = "0.4.3"
-hf-hub = { version = "0.4", features = ["tokio"] }
 http = "1.3.1"
 httpdate = "1.0"
 humantime = "2.1.0"
@@ -347,7 +366,7 @@ loom = "0.7"
 mailparse = "0.16.1"
 moka = { version = "0.12", features = ["future"] }
 mongodb = { version = "3.5.2", features = ["openssl-tls"] }
-mysql_async = { version = "0.36.2", features = ["native-tls-tls", "chrono", "binlog"] }
+mysql_async = { version = "0.37.1", features = ["native-tls-tls", "chrono", "binlog"] }
 nix = "0.30"
 num_cpus = "1.16"
 object_store = { version = "0.13.1", features = [
@@ -360,7 +379,7 @@ odbc-api = { version = "29" } # arrow-odbc 25.3 requires odbc-api >=27, <30
 opendal = { version = "0.58", default-features = false, features = ["services-s3", "services-fs", "services-gcs", "services-memory"] }
 # orc-rust 0.9.0 is the first release on Arrow ^59.0, matching the workspace Arrow 59 pin.
 # Do not use datafusion-orc; the FileFormat lives in crates/dataformat-orc.
-orc-rust = { version = "0.9.0", default-features = false, features = ["async"] }
+orc-rust = { git = "https://github.com/spiceai/orc-rust.git", rev = "d9632e7ae973456c81c660c04e5f55cc86489bcb", default-features = false, features = ["async"] } # orc-rust 0.9.0 + bounded metadata decompression + bounded type tree
 opentelemetry = { version = "0.32", default-features = false, features = [
     "logs",
     "metrics",
@@ -389,7 +408,7 @@ opentelemetry_sdk = { version = "0.32", default-features = false, features = [
     "experimental_metrics_custom_reader",
 ] }
 parking_lot = "0.12"
-parquet = "59.3.0"
+parquet = "59.3.2"
 paste = "1.0.15"
 pem = "3.0.4"
 percent-encoding = "2.3.1"
@@ -415,21 +434,22 @@ regex = "1.12.3"
 regex-syntax = "0.8.10"
 reqwest = { version = "0.13", features = ["json", "query", "rustls", "gzip", "brotli", "zstd", "deflate"] }
 reqsign-core = "3.0.0"
-rmcp = { version = "3.3.0", default-features = false }
+rmcp = { version = "3.10.0", default-features = false }
 rayon = "1.11.0"
-roaring = "0.11"
+roaring = "0.11.5"
 rusqlite = { version = "0.40", features = ["bundled-decimal", "chrono"] }
 rust_decimal = "1.42"
 rustls = "0.23"
 # Minimum versions for the transitive certificate-verification crates and their
 # trust data; `spiced` declares them to apply the floors.
 rustls-webpki = { version = "0.103.16", default-features = false }
-webpki-root-certs = "1.0.10"
-webpki-roots = "1.0.10"
+webpki-root-certs = "1.0.11"
+webpki-roots = "1.0.11"
 schemars = "1.2.1"
 scylla = "1.4.1"
 secrecy = "0.10.3"
 serde = { version = "1.0.228", features = ["derive"] }
+serde_bytes = "0.11"
 serde_json = "1"
 serde_path_to_error = "0.1.20"
 sha2 = "0.10.8"
@@ -442,17 +462,18 @@ spice-cloud-client = { path = "crates/spice-cloud-client" }
 snowflake-api = { git = "https://github.com/spiceai/snowflake-rs.git", rev = "f5557381f79f1535014e0dc0555c53ac8de1cafc" } # branch: spiceai-59
 sqlparser = "0.62.0"
 ssh2 = { version = "0.9.5" }
-suppaftp = { version = "6.3.0", features = ["async"] }
+stateright = "=0.31.0"
+suppaftp = { version = "12.2.1", features = ["tokio"] }
 syn = { version = "2", features = ["full", "extra-traits"] }
 sysinfo = "0.38.4"
 system-adapter-protocol = { git = "https://github.com/spiceai/spicebench.git", rev = "8a90555dcb14e2bbbde8263d225f2c4e7ee547fc", features = ["client", "server"] }
 tantivy = "0.26.0"
 tempfile = "3"
-tiberius = { git = "https://github.com/spiceai/tiberius", rev = "9ae93c65222b51b0579945ffce5cba053cb23cca", default-features = false, features = [
+tiberius = { git = "https://github.com/spiceai/tiberius", rev = "bee2c7f12a2d47c788e81f166d730f885c29c311", default-features = false, features = [
     "tds73",
     "rustls",
     "chrono",
-] } # spiceai branch
+] } # branch: refs/pull/3/head (spiceai/tiberius#3; on spiceai as squash 7db4348e on top of 19e3046c, which this pin leaves out)
 tokenizers = "0.21.2"
 tokio = { version = "1", features = [
     "io-std",
@@ -493,20 +514,19 @@ tracing = "0.1.43"
 tracing-futures = { version = "0.2.5", features = ["futures-03"] }
 tracing-opentelemetry = "0.33"
 tracing-subscriber = { version = "0.3.22", features = ["env-filter"] }
-turso = { version = "0.8.2", default-features = false }
-turso-shared = { path = "crates/turso-shared" }
+write-retry = { path = "crates/write-retry" }
 twox-hash = "2.1.2"
 url = { version = "2.5", features = ["serde"] }
 util = { path = "crates/util", default-features = false }
-utoipa = { version = "5" }
+utoipa = { version = "6" }
 uuid = "1"
 # Specification and proof vocabulary for every crate that opts into
 # `[package.metadata.verus]`. A normal `cargo build` erases the specifications,
 # so it carries no runtime cost. Pinned to the Verus release CI runs: the
 # verifier and `vstd` ship together, so this moves with `VERUS_VSTD_VERSION` in
 # `.github/workflows/verus_verify.yml`.
-vstd = "=0.0.0-2026-09-20-0158"
-wasmtime = { version = "47.0.3", default-features = false, features = ["cranelift", "runtime", "std"] }
+vstd = "=0.0.0-2026-11-01-0251"
+wasmtime = { version = "48.0.9", default-features = false, features = ["cranelift", "runtime", "std"] }
 wat = "1.248.0"
 
 flatbuffers = "25.2.10"
@@ -514,17 +534,17 @@ flatbuffers = "25.2.10"
 # Vortex tagged releases publish version 0.1.0 in their Cargo.toml, not the actual release version,
 # so we specify git deps here directly. The [patch.crates-io] entries below exist to override
 # transitive vortex dependencies pulled in by other patched crates.
-vortex = { git = "https://github.com/spiceai/vortex.git", rev = "806e48da24401eab673ef88ea93863cf8b1035e7" } # branch: spiceai-55 (vortex 0.86.1)
-vortex-array = { git = "https://github.com/spiceai/vortex.git", rev = "806e48da24401eab673ef88ea93863cf8b1035e7" } # branch: spiceai-55 (vortex 0.86.1)
-vortex-btrblocks = { git = "https://github.com/spiceai/vortex.git", rev = "806e48da24401eab673ef88ea93863cf8b1035e7" } # branch: spiceai-55 (vortex 0.86.1)
+vortex = { git = "https://github.com/spiceai/vortex.git", rev = "e9959de8e0e8c39f04f4dcd9adb68b2438bfc697" } # branch: spiceai-55 (vortex 0.93.0)
+vortex-array = { git = "https://github.com/spiceai/vortex.git", rev = "e9959de8e0e8c39f04f4dcd9adb68b2438bfc697" } # branch: spiceai-55 (vortex 0.93.0)
+vortex-btrblocks = { git = "https://github.com/spiceai/vortex.git", rev = "e9959de8e0e8c39f04f4dcd9adb68b2438bfc697" } # branch: spiceai-55 (vortex 0.93.0)
 vortex-datafusion = { path = "crates/vortex" }
-vortex-io = { git = "https://github.com/spiceai/vortex.git", rev = "806e48da24401eab673ef88ea93863cf8b1035e7", features = ["tokio"] } # branch: spiceai-55 (vortex 0.86.1)
-vortex-scan = { git = "https://github.com/spiceai/vortex.git", rev = "806e48da24401eab673ef88ea93863cf8b1035e7" } # branch: spiceai-55 (vortex 0.86.1)
-vortex-session = { git = "https://github.com/spiceai/vortex.git", rev = "806e48da24401eab673ef88ea93863cf8b1035e7" } # branch: spiceai-55 (vortex 0.86.1)
-vortex-utils = { git = "https://github.com/spiceai/vortex.git", rev = "806e48da24401eab673ef88ea93863cf8b1035e7" } # branch: spiceai-55 (vortex 0.86.1)
+vortex-io = { git = "https://github.com/spiceai/vortex.git", rev = "e9959de8e0e8c39f04f4dcd9adb68b2438bfc697", features = ["tokio"] } # branch: spiceai-55 (vortex 0.93.0)
+vortex-scan = { git = "https://github.com/spiceai/vortex.git", rev = "e9959de8e0e8c39f04f4dcd9adb68b2438bfc697" } # branch: spiceai-55 (vortex 0.93.0)
+vortex-session = { git = "https://github.com/spiceai/vortex.git", rev = "e9959de8e0e8c39f04f4dcd9adb68b2438bfc697" } # branch: spiceai-55 (vortex 0.93.0)
+vortex-utils = { git = "https://github.com/spiceai/vortex.git", rev = "e9959de8e0e8c39f04f4dcd9adb68b2438bfc697" } # branch: spiceai-55 (vortex 0.93.0)
 
 x509-certificate = "0.25.0"
-spiceai = { git = "https://github.com/spiceai/spice-rs.git", rev = "4429f3956972c4c329ee406ac60b15ad6ae4a777" } # branch: trunk (arrow 59.3)
+spiceai = { git = "https://github.com/spiceai/spice-rs.git", rev = "f53c2c1c96791bea14c37cee93cae38626d9cfbc" } # branch: trunk (arrow 59.3)
 
 [profile.release-lto]
 inherits = "release"
@@ -577,48 +597,48 @@ inherits = "dev"
 lto = "off"
 
 [patch.crates-io]
-# The ADBC Rust binding serializes `AdbcStatementCancel` behind the statement
-# call it exists to interrupt, so a cancel cannot reach a running query. Spice
-# needs it to, or an abandoned query holds its pooled connection until the
-# remote query finishes on its own.
-adbc_core = { git = "https://github.com/spiceai/arrow-adbc.git", rev = "6e4119ac2007c6647702a1817505d6849b07e0e0" } # branch: spiceai-24 (ADBC 24)
-adbc_driver_manager = { git = "https://github.com/spiceai/arrow-adbc.git", rev = "6e4119ac2007c6647702a1817505d6849b07e0e0" }
-adbc_ffi = { git = "https://github.com/spiceai/arrow-adbc.git", rev = "6e4119ac2007c6647702a1817505d6849b07e0e0" }
-datafusion = { git = "https://github.com/spiceai/datafusion.git", rev = "51790d4017ee62656341c55c30425ed17897add8" } # branch: spiceai-55 (DataFusion 55.2.0-rc1, spiceai/datafusion#261)
-datafusion-catalog = { git = "https://github.com/spiceai/datafusion.git", rev = "51790d4017ee62656341c55c30425ed17897add8" }
-datafusion-catalog-listing = { git = "https://github.com/spiceai/datafusion.git", rev = "51790d4017ee62656341c55c30425ed17897add8" }
-datafusion-common = { git = "https://github.com/spiceai/datafusion.git", rev = "51790d4017ee62656341c55c30425ed17897add8" }
-datafusion-common-runtime = { git = "https://github.com/spiceai/datafusion.git", rev = "51790d4017ee62656341c55c30425ed17897add8" }
-datafusion-datasource = { git = "https://github.com/spiceai/datafusion.git", rev = "51790d4017ee62656341c55c30425ed17897add8" }
-datafusion-datasource-arrow = { git = "https://github.com/spiceai/datafusion.git", rev = "51790d4017ee62656341c55c30425ed17897add8" }
-datafusion-datasource-csv = { git = "https://github.com/spiceai/datafusion.git", rev = "51790d4017ee62656341c55c30425ed17897add8" }
-datafusion-datasource-json = { git = "https://github.com/spiceai/datafusion.git", rev = "51790d4017ee62656341c55c30425ed17897add8" }
-datafusion-datasource-parquet = { git = "https://github.com/spiceai/datafusion.git", rev = "51790d4017ee62656341c55c30425ed17897add8" }
-datafusion-doc = { git = "https://github.com/spiceai/datafusion.git", rev = "51790d4017ee62656341c55c30425ed17897add8" }
-datafusion-execution = { git = "https://github.com/spiceai/datafusion.git", rev = "51790d4017ee62656341c55c30425ed17897add8" }
-datafusion-expr = { git = "https://github.com/spiceai/datafusion.git", rev = "51790d4017ee62656341c55c30425ed17897add8" }
-datafusion-expr-common = { git = "https://github.com/spiceai/datafusion.git", rev = "51790d4017ee62656341c55c30425ed17897add8" }
-datafusion-functions = { git = "https://github.com/spiceai/datafusion.git", rev = "51790d4017ee62656341c55c30425ed17897add8" }
-datafusion-functions-aggregate = { git = "https://github.com/spiceai/datafusion.git", rev = "51790d4017ee62656341c55c30425ed17897add8" }
-datafusion-functions-aggregate-common = { git = "https://github.com/spiceai/datafusion.git", rev = "51790d4017ee62656341c55c30425ed17897add8" }
-datafusion-functions-nested = { git = "https://github.com/spiceai/datafusion.git", rev = "51790d4017ee62656341c55c30425ed17897add8" }
-datafusion-functions-table = { git = "https://github.com/spiceai/datafusion.git", rev = "51790d4017ee62656341c55c30425ed17897add8" }
-datafusion-functions-window = { git = "https://github.com/spiceai/datafusion.git", rev = "51790d4017ee62656341c55c30425ed17897add8" }
-datafusion-functions-window-common = { git = "https://github.com/spiceai/datafusion.git", rev = "51790d4017ee62656341c55c30425ed17897add8" }
-datafusion-macros = { git = "https://github.com/spiceai/datafusion.git", rev = "51790d4017ee62656341c55c30425ed17897add8" }
-datafusion-optimizer = { git = "https://github.com/spiceai/datafusion.git", rev = "51790d4017ee62656341c55c30425ed17897add8" }
-datafusion-physical-expr = { git = "https://github.com/spiceai/datafusion.git", rev = "51790d4017ee62656341c55c30425ed17897add8" }
-datafusion-physical-expr-adapter = { git = "https://github.com/spiceai/datafusion.git", rev = "51790d4017ee62656341c55c30425ed17897add8" }
-datafusion-physical-expr-common = { git = "https://github.com/spiceai/datafusion.git", rev = "51790d4017ee62656341c55c30425ed17897add8" }
-datafusion-physical-optimizer = { git = "https://github.com/spiceai/datafusion.git", rev = "51790d4017ee62656341c55c30425ed17897add8" }
-datafusion-physical-plan = { git = "https://github.com/spiceai/datafusion.git", rev = "51790d4017ee62656341c55c30425ed17897add8" }
-datafusion-proto = { git = "https://github.com/spiceai/datafusion.git", rev = "51790d4017ee62656341c55c30425ed17897add8" }
-datafusion-proto-common = { git = "https://github.com/spiceai/datafusion.git", rev = "51790d4017ee62656341c55c30425ed17897add8" }
-datafusion-pruning = { git = "https://github.com/spiceai/datafusion.git", rev = "51790d4017ee62656341c55c30425ed17897add8" }
-datafusion-session = { git = "https://github.com/spiceai/datafusion.git", rev = "51790d4017ee62656341c55c30425ed17897add8" }
-datafusion-spark = { git = "https://github.com/spiceai/datafusion.git", rev = "51790d4017ee62656341c55c30425ed17897add8" }
-datafusion-sql = { git = "https://github.com/spiceai/datafusion.git", rev = "51790d4017ee62656341c55c30425ed17897add8" }
-datafusion-substrait = { git = "https://github.com/spiceai/datafusion.git", rev = "51790d4017ee62656341c55c30425ed17897add8" }
+# Spice's ADBC fork narrows the crates' arrow requirement to the one arrow major
+# this workspace builds against (upstream accepts several), so they cannot
+# resolve onto a second arrow and split `Schema` across the ADBC boundary. See
+# docs/dev/fork_patches.md.
+adbc_core = { git = "https://github.com/spiceai/arrow-adbc.git", rev = "7caad4ccc7050b0721778a426eef38f0f151fef9" } # branch: spiceai-25 (ADBC 25)
+adbc_driver_manager = { git = "https://github.com/spiceai/arrow-adbc.git", rev = "7caad4ccc7050b0721778a426eef38f0f151fef9" }
+adbc_ffi = { git = "https://github.com/spiceai/arrow-adbc.git", rev = "7caad4ccc7050b0721778a426eef38f0f151fef9" }
+datafusion = { git = "https://github.com/spiceai/datafusion.git", rev = "a9f2433f828979f8b877d60e10b6da10bcda9609" } # branch: spiceai-55 (DataFusion 55.3.0, SQL semantics fixes for #15538, spiceai/datafusion#275, spiceai/datafusion#277, spiceai/datafusion#280, spiceai/datafusion#281, spiceai/datafusion#282, spiceai/datafusion#276, spiceai/datafusion#285, spiceai/datafusion#283, spiceai/datafusion#287, spiceai/datafusion#286, spiceai/datafusion#288, spiceai/datafusion#274, spiceai/datafusion#295, spiceai/datafusion#296, spiceai/datafusion#300, spiceai/datafusion#301, spiceai/datafusion#297, spiceai/datafusion#303, spiceai/datafusion#308, spiceai/datafusion#309, spiceai/datafusion#310, spiceai/datafusion#311, spiceai/datafusion#312, spiceai/datafusion#306, spiceai/datafusion#313, spiceai/datafusion#315, spiceai/datafusion#318, spiceai/datafusion#320)
+datafusion-catalog = { git = "https://github.com/spiceai/datafusion.git", rev = "a9f2433f828979f8b877d60e10b6da10bcda9609" }
+datafusion-catalog-listing = { git = "https://github.com/spiceai/datafusion.git", rev = "a9f2433f828979f8b877d60e10b6da10bcda9609" }
+datafusion-common = { git = "https://github.com/spiceai/datafusion.git", rev = "a9f2433f828979f8b877d60e10b6da10bcda9609" }
+datafusion-common-runtime = { git = "https://github.com/spiceai/datafusion.git", rev = "a9f2433f828979f8b877d60e10b6da10bcda9609" }
+datafusion-datasource = { git = "https://github.com/spiceai/datafusion.git", rev = "a9f2433f828979f8b877d60e10b6da10bcda9609" }
+datafusion-datasource-arrow = { git = "https://github.com/spiceai/datafusion.git", rev = "a9f2433f828979f8b877d60e10b6da10bcda9609" }
+datafusion-datasource-csv = { git = "https://github.com/spiceai/datafusion.git", rev = "a9f2433f828979f8b877d60e10b6da10bcda9609" }
+datafusion-datasource-json = { git = "https://github.com/spiceai/datafusion.git", rev = "a9f2433f828979f8b877d60e10b6da10bcda9609" }
+datafusion-datasource-parquet = { git = "https://github.com/spiceai/datafusion.git", rev = "a9f2433f828979f8b877d60e10b6da10bcda9609" }
+datafusion-doc = { git = "https://github.com/spiceai/datafusion.git", rev = "a9f2433f828979f8b877d60e10b6da10bcda9609" }
+datafusion-execution = { git = "https://github.com/spiceai/datafusion.git", rev = "a9f2433f828979f8b877d60e10b6da10bcda9609" }
+datafusion-expr = { git = "https://github.com/spiceai/datafusion.git", rev = "a9f2433f828979f8b877d60e10b6da10bcda9609" }
+datafusion-expr-common = { git = "https://github.com/spiceai/datafusion.git", rev = "a9f2433f828979f8b877d60e10b6da10bcda9609" }
+datafusion-functions = { git = "https://github.com/spiceai/datafusion.git", rev = "a9f2433f828979f8b877d60e10b6da10bcda9609" }
+datafusion-functions-aggregate = { git = "https://github.com/spiceai/datafusion.git", rev = "a9f2433f828979f8b877d60e10b6da10bcda9609" }
+datafusion-functions-aggregate-common = { git = "https://github.com/spiceai/datafusion.git", rev = "a9f2433f828979f8b877d60e10b6da10bcda9609" }
+datafusion-functions-nested = { git = "https://github.com/spiceai/datafusion.git", rev = "a9f2433f828979f8b877d60e10b6da10bcda9609" }
+datafusion-functions-table = { git = "https://github.com/spiceai/datafusion.git", rev = "a9f2433f828979f8b877d60e10b6da10bcda9609" }
+datafusion-functions-window = { git = "https://github.com/spiceai/datafusion.git", rev = "a9f2433f828979f8b877d60e10b6da10bcda9609" }
+datafusion-functions-window-common = { git = "https://github.com/spiceai/datafusion.git", rev = "a9f2433f828979f8b877d60e10b6da10bcda9609" }
+datafusion-macros = { git = "https://github.com/spiceai/datafusion.git", rev = "a9f2433f828979f8b877d60e10b6da10bcda9609" }
+datafusion-optimizer = { git = "https://github.com/spiceai/datafusion.git", rev = "a9f2433f828979f8b877d60e10b6da10bcda9609" }
+datafusion-physical-expr = { git = "https://github.com/spiceai/datafusion.git", rev = "a9f2433f828979f8b877d60e10b6da10bcda9609" }
+datafusion-physical-expr-adapter = { git = "https://github.com/spiceai/datafusion.git", rev = "a9f2433f828979f8b877d60e10b6da10bcda9609" }
+datafusion-physical-expr-common = { git = "https://github.com/spiceai/datafusion.git", rev = "a9f2433f828979f8b877d60e10b6da10bcda9609" }
+datafusion-physical-optimizer = { git = "https://github.com/spiceai/datafusion.git", rev = "a9f2433f828979f8b877d60e10b6da10bcda9609" }
+datafusion-physical-plan = { git = "https://github.com/spiceai/datafusion.git", rev = "a9f2433f828979f8b877d60e10b6da10bcda9609" }
+datafusion-proto = { git = "https://github.com/spiceai/datafusion.git", rev = "a9f2433f828979f8b877d60e10b6da10bcda9609" }
+datafusion-proto-common = { git = "https://github.com/spiceai/datafusion.git", rev = "a9f2433f828979f8b877d60e10b6da10bcda9609" }
+datafusion-pruning = { git = "https://github.com/spiceai/datafusion.git", rev = "a9f2433f828979f8b877d60e10b6da10bcda9609" }
+datafusion-session = { git = "https://github.com/spiceai/datafusion.git", rev = "a9f2433f828979f8b877d60e10b6da10bcda9609" }
+datafusion-spark = { git = "https://github.com/spiceai/datafusion.git", rev = "a9f2433f828979f8b877d60e10b6da10bcda9609" }
+datafusion-sql = { git = "https://github.com/spiceai/datafusion.git", rev = "a9f2433f828979f8b877d60e10b6da10bcda9609" }
+datafusion-substrait = { git = "https://github.com/spiceai/datafusion.git", rev = "a9f2433f828979f8b877d60e10b6da10bcda9609" }
 
 # Local vendored fork of `mysql-common-derive` (path: vendor/mysql-common-derive)
 # that drops the unmaintained `proc-macro-error2` dependency (RUSTSEC-2026-0173).
@@ -627,17 +647,52 @@ datafusion-substrait = { git = "https://github.com/spiceai/datafusion.git", rev 
 # and derive output. See vendor/mysql-common-derive/README.md.
 mysql-common-derive = { path = "vendor/mysql-common-derive" }
 
+# Local vendored fork of `tantivy-query-grammar` 0.26.0 (path: vendor/tantivy-query-grammar)
+# whose strict query parser returns a parse error, instead of panicking, on a `*` it reads as an
+# exists query with no field (`a *(b)`, `- *`): quickwit-oss/tantivy#3031. A full-text search
+# with such a query failed with a 500. See vendor/tantivy-query-grammar/README.md.
+tantivy-query-grammar = { path = "vendor/tantivy-query-grammar" }
+
+# Local vendored fork of `sqlparser` 0.62.0 (path: vendor/sqlparser) with
+# apache/datafusion-sqlparser-rs#2436 backported: the right operand of
+# `IS [NOT] DISTINCT FROM` swallowed a following `AND`/`OR`, so
+# `a IS DISTINCT FROM b OR c` parsed as `a IS DISTINCT FROM (b OR c)` and
+# returned wrong rows. It also writes every quote character in a quoted
+# identifier and in a string literal twice and a space between two minus
+# signs, and bounds the depth of the expression and set-operation trees it
+# builds, which upstream does not. See vendor/sqlparser/README.md before
+# dropping it.
+sqlparser = { path = "vendor/sqlparser" }
+
+# Local vendored fork of `apache-avro` 0.21.0 (path: vendor/apache-avro) that
+# bounds the memory an Avro array or map may claim from its declared item count:
+# upstream reserves the count a block header declares before decoding any item,
+# so a few bytes of input allocated gigabytes. Used by CDC Avro ingest and by
+# Iceberg manifest reads. See vendor/apache-avro/README.md before dropping it.
+apache-avro = { path = "vendor/apache-avro" }
+
 # Dependencies on crates.io `backoff` 0.4 resolve to the workspace crate.
 backoff = { path = "crates/backoff" }
+
+# Dependencies on crates.io `chrono` 0.4 resolve to the workspace crate, which
+# holds the part of chrono 0.4.45 the build uses. See crates/chrono/README.md.
+chrono = { path = "crates/chrono" }
+
+# Dependencies on crates.io `chrono-tz` 0.10 resolve to the workspace crate, which
+# carries a current IANA tz database (crates/chrono-tz/README.md). tera asks for
+# 0.9: `compat/0.9` re-exports the workspace crate under that version, so every
+# time zone conversion in the build reads the same tables.
+chrono-tz = { path = "crates/chrono-tz" }
+chrono-tz-0_9 = { package = "chrono-tz", path = "crates/chrono-tz/compat/0.9" }
 
 
 # Redirect candle-core / kernels / nn / transformers to the spiceai fork;
 # this matches the git rev pinned in [workspace.dependencies] above.
-candle-core = { git = "https://github.com/spiceai/candle.git", rev = "3af9fcd7c5feaad2ea30218a3872cd7c446d9dfb" } # spiceai
-candle-kernels = { git = "https://github.com/spiceai/candle.git", rev = "3af9fcd7c5feaad2ea30218a3872cd7c446d9dfb" } # spiceai
-candle-metal-kernels = { git = "https://github.com/spiceai/candle.git", rev = "3af9fcd7c5feaad2ea30218a3872cd7c446d9dfb" } # spiceai
-candle-nn = { git = "https://github.com/spiceai/candle.git", rev = "3af9fcd7c5feaad2ea30218a3872cd7c446d9dfb" } # spiceai
-candle-transformers = { git = "https://github.com/spiceai/candle.git", rev = "3af9fcd7c5feaad2ea30218a3872cd7c446d9dfb" } # spiceai
+candle-core = { git = "https://github.com/spiceai/candle.git", rev = "829b57522e601ea169b04e2d4a375c3abe3ed58c" } # spiceai
+candle-kernels = { git = "https://github.com/spiceai/candle.git", rev = "829b57522e601ea169b04e2d4a375c3abe3ed58c" } # spiceai
+candle-metal-kernels = { git = "https://github.com/spiceai/candle.git", rev = "829b57522e601ea169b04e2d4a375c3abe3ed58c" } # spiceai
+candle-nn = { git = "https://github.com/spiceai/candle.git", rev = "829b57522e601ea169b04e2d4a375c3abe3ed58c" } # spiceai
+candle-transformers = { git = "https://github.com/spiceai/candle.git", rev = "829b57522e601ea169b04e2d4a375c3abe3ed58c" } # spiceai
 # candle-index-select-cu is crates.io-sourced by text-embeddings-inference;
 # point it at the spiceai fork, which builds against candle 0.11.
 candle-index-select-cu = { git = "https://github.com/spiceai/candle-index-select-cu.git", rev = "75fc0b689b33a327907d36dd479f7d242640ca71" } # spiceai (candle 0.11)
@@ -645,42 +700,46 @@ candle-index-select-cu = { git = "https://github.com/spiceai/candle-index-select
 delta_kernel = { git = "https://github.com/spiceai/delta-kernel-rs.git", rev = "16ac28606464d742b6837de4a51f41011c3f6dc0" } # branch: spiceai-0.27 (Delta Kernel 0.27.1)
 delta_kernel_default_engine = { git = "https://github.com/spiceai/delta-kernel-rs.git", rev = "16ac28606464d742b6837de4a51f41011c3f6dc0" } # branch: spiceai-0.27 (Delta Kernel 0.27.1)
 
-duckdb = { git = "https://github.com/spiceai/duckdb-rs.git", rev = "504debbf8269a76aef74daa2247b6296c2fe2290" } # branch: spiceai-1.4.4 (DuckDB v1.4.4, arrow 59; must match the rev datafusion-table-providers pins, or cargo resolves two copies of duckdb)
 rusqlite = { git = "https://github.com/spiceai/rusqlite.git", rev = "e39c9c46dea1f0983cd8d87dabb69b41c9efe1fd" } # master @ tip (PR #2 merged: rusqlite 0.40.1 + bundled-decimal)
 tokio-rusqlite = { git = "https://github.com/spiceai/tokio-rusqlite.git", rev = "b10df82e3bbc4f4700562a14a3a00714cbc2f0c7" }
 
-iceberg = { git = "https://github.com/spiceai/iceberg-rust.git", rev = "a6b07b8b9625e552c502c3a7229fd4bb7725bd2e" } # branch: spiceai-0.11.0-df-55
-iceberg-catalog-glue = { git = "https://github.com/spiceai/iceberg-rust.git", rev = "a6b07b8b9625e552c502c3a7229fd4bb7725bd2e" } # branch: spiceai-0.11.0-df-55
-iceberg-catalog-rest = { git = "https://github.com/spiceai/iceberg-rust.git", rev = "a6b07b8b9625e552c502c3a7229fd4bb7725bd2e" } # branch: spiceai-0.11.0-df-55
-iceberg-datafusion = { git = "https://github.com/spiceai/iceberg-rust.git", rev = "a6b07b8b9625e552c502c3a7229fd4bb7725bd2e" } # branch: spiceai-0.11.0-df-55
-iceberg-storage-opendal = { git = "https://github.com/spiceai/iceberg-rust.git", rev = "a6b07b8b9625e552c502c3a7229fd4bb7725bd2e" } # branch: spiceai-0.11.0-df-55
-iceberg_test_utils = { git = "https://github.com/spiceai/iceberg-rust.git", rev = "a6b07b8b9625e552c502c3a7229fd4bb7725bd2e" } # branch: spiceai-0.11.0-df-55
+iceberg = { git = "https://github.com/spiceai/iceberg-rust.git", rev = "9aaad84db93327729964c647345a91da0d1d5943" } # branch: spiceai-0.11.0-df-55
+iceberg-catalog-glue = { git = "https://github.com/spiceai/iceberg-rust.git", rev = "9aaad84db93327729964c647345a91da0d1d5943" } # branch: spiceai-0.11.0-df-55
+iceberg-catalog-rest = { git = "https://github.com/spiceai/iceberg-rust.git", rev = "9aaad84db93327729964c647345a91da0d1d5943" } # branch: spiceai-0.11.0-df-55
+iceberg-datafusion = { git = "https://github.com/spiceai/iceberg-rust.git", rev = "9aaad84db93327729964c647345a91da0d1d5943" } # branch: spiceai-0.11.0-df-55
+iceberg-storage-opendal = { git = "https://github.com/spiceai/iceberg-rust.git", rev = "9aaad84db93327729964c647345a91da0d1d5943" } # branch: spiceai-0.11.0-df-55
+iceberg_test_utils = { git = "https://github.com/spiceai/iceberg-rust.git", rev = "9aaad84db93327729964c647345a91da0d1d5943" } # branch: spiceai-0.11.0-df-55
 
 # candle-* crates are already redirected to the spiceai/candle fork via the
 # [patch.crates-io] block higher up in this file. Keeping those here would be
 # a duplicate-key error.
 
-# arrow-rs 59.3 with spice patches (spiceai-59-patches)
-arrow = { git = "https://github.com/spiceai/arrow-rs.git", rev = "045a425f71507d1150bfeeeb5834e43429cb5011" }        # branch: spiceai-59 (arrow 59.3.0)
-arrow-arith = { git = "https://github.com/spiceai/arrow-rs.git", rev = "045a425f71507d1150bfeeeb5834e43429cb5011" }  # branch: spiceai-59 (arrow 59.3.0)
-arrow-array = { git = "https://github.com/spiceai/arrow-rs.git", rev = "045a425f71507d1150bfeeeb5834e43429cb5011" }  # branch: spiceai-59 (arrow 59.3.0)
-arrow-buffer = { git = "https://github.com/spiceai/arrow-rs.git", rev = "045a425f71507d1150bfeeeb5834e43429cb5011" } # branch: spiceai-59 (arrow 59.3.0)
-arrow-cast = { git = "https://github.com/spiceai/arrow-rs.git", rev = "045a425f71507d1150bfeeeb5834e43429cb5011" }   # branch: spiceai-59 (arrow 59.3.0)
-arrow-csv = { git = "https://github.com/spiceai/arrow-rs.git", rev = "045a425f71507d1150bfeeeb5834e43429cb5011" }    # branch: spiceai-59 (arrow 59.3.0)
-arrow-data = { git = "https://github.com/spiceai/arrow-rs.git", rev = "045a425f71507d1150bfeeeb5834e43429cb5011" }   # branch: spiceai-59 (arrow 59.3.0)
-arrow-flight = { git = "https://github.com/spiceai/arrow-rs.git", rev = "045a425f71507d1150bfeeeb5834e43429cb5011" } # branch: spiceai-59 (arrow 59.3.0)
-arrow-ipc = { git = "https://github.com/spiceai/arrow-rs.git", rev = "045a425f71507d1150bfeeeb5834e43429cb5011" }    # branch: spiceai-59 (arrow 59.3.0)
-arrow-json = { git = "https://github.com/spiceai/arrow-rs.git", rev = "045a425f71507d1150bfeeeb5834e43429cb5011" }   # branch: spiceai-59 (arrow 59.3.0)
-arrow-ord = { git = "https://github.com/spiceai/arrow-rs.git", rev = "045a425f71507d1150bfeeeb5834e43429cb5011" }    # branch: spiceai-59 (arrow 59.3.0)
-arrow-row = { git = "https://github.com/spiceai/arrow-rs.git", rev = "045a425f71507d1150bfeeeb5834e43429cb5011" }    # branch: spiceai-59 (arrow 59.3.0)
-arrow-schema = { git = "https://github.com/spiceai/arrow-rs.git", rev = "045a425f71507d1150bfeeeb5834e43429cb5011" } # branch: spiceai-59 (arrow 59.3.0)
-arrow-select = { git = "https://github.com/spiceai/arrow-rs.git", rev = "045a425f71507d1150bfeeeb5834e43429cb5011" } # branch: spiceai-59 (arrow 59.3.0)
-arrow-string = { git = "https://github.com/spiceai/arrow-rs.git", rev = "045a425f71507d1150bfeeeb5834e43429cb5011" } # branch: spiceai-59 (arrow 59.3.0)
-parquet = { git = "https://github.com/spiceai/arrow-rs.git", rev = "045a425f71507d1150bfeeeb5834e43429cb5011" }      # branch: spiceai-59 (arrow 59.3.0)
+# arrow-rs 59.3.2 with spice patches (spiceai-59.3.2)
+arrow = { git = "https://github.com/spiceai/arrow-rs.git", rev = "ca5de5e072ffd9e85a7281244bb92aa48506db32" }        # branch: spiceai-59.3.2 (arrow 59.3.2 + spice patches)
+arrow-arith = { git = "https://github.com/spiceai/arrow-rs.git", rev = "ca5de5e072ffd9e85a7281244bb92aa48506db32" }  # branch: spiceai-59.3.2 (arrow 59.3.2 + spice patches)
+arrow-array = { git = "https://github.com/spiceai/arrow-rs.git", rev = "ca5de5e072ffd9e85a7281244bb92aa48506db32" }  # branch: spiceai-59.3.2 (arrow 59.3.2 + spice patches)
+arrow-buffer = { git = "https://github.com/spiceai/arrow-rs.git", rev = "ca5de5e072ffd9e85a7281244bb92aa48506db32" } # branch: spiceai-59.3.2 (arrow 59.3.2 + spice patches)
+arrow-cast = { git = "https://github.com/spiceai/arrow-rs.git", rev = "ca5de5e072ffd9e85a7281244bb92aa48506db32" }   # branch: spiceai-59.3.2 (arrow 59.3.2 + spice patches)
+arrow-csv = { git = "https://github.com/spiceai/arrow-rs.git", rev = "ca5de5e072ffd9e85a7281244bb92aa48506db32" }    # branch: spiceai-59.3.2 (arrow 59.3.2 + spice patches)
+arrow-data = { git = "https://github.com/spiceai/arrow-rs.git", rev = "ca5de5e072ffd9e85a7281244bb92aa48506db32" }   # branch: spiceai-59.3.2 (arrow 59.3.2 + spice patches)
+arrow-flight = { git = "https://github.com/spiceai/arrow-rs.git", rev = "ca5de5e072ffd9e85a7281244bb92aa48506db32" } # branch: spiceai-59.3.2 (arrow 59.3.2 + spice patches)
+arrow-ipc = { git = "https://github.com/spiceai/arrow-rs.git", rev = "ca5de5e072ffd9e85a7281244bb92aa48506db32" }    # branch: spiceai-59.3.2 (arrow 59.3.2 + spice patches)
+arrow-json = { git = "https://github.com/spiceai/arrow-rs.git", rev = "ca5de5e072ffd9e85a7281244bb92aa48506db32" }   # branch: spiceai-59.3.2 (arrow 59.3.2 + spice patches)
+arrow-ord = { git = "https://github.com/spiceai/arrow-rs.git", rev = "ca5de5e072ffd9e85a7281244bb92aa48506db32" }    # branch: spiceai-59.3.2 (arrow 59.3.2 + spice patches)
+arrow-row = { git = "https://github.com/spiceai/arrow-rs.git", rev = "ca5de5e072ffd9e85a7281244bb92aa48506db32" }    # branch: spiceai-59.3.2 (arrow 59.3.2 + spice patches)
+arrow-schema = { git = "https://github.com/spiceai/arrow-rs.git", rev = "ca5de5e072ffd9e85a7281244bb92aa48506db32" } # branch: spiceai-59.3.2 (arrow 59.3.2 + spice patches)
+arrow-select = { git = "https://github.com/spiceai/arrow-rs.git", rev = "ca5de5e072ffd9e85a7281244bb92aa48506db32" } # branch: spiceai-59.3.2 (arrow 59.3.2 + spice patches)
+arrow-string = { git = "https://github.com/spiceai/arrow-rs.git", rev = "ca5de5e072ffd9e85a7281244bb92aa48506db32" } # branch: spiceai-59.3.2 (arrow 59.3.2 + spice patches)
+parquet = { git = "https://github.com/spiceai/arrow-rs.git", rev = "ca5de5e072ffd9e85a7281244bb92aa48506db32" }      # branch: spiceai-59.3.2 (arrow 59.3.2 + spice patches)
 
-vortex = { git = "https://github.com/spiceai/vortex.git", rev = "806e48da24401eab673ef88ea93863cf8b1035e7" } # branch: spiceai-55 (vortex 0.86.1)
-vortex-array = { git = "https://github.com/spiceai/vortex.git", rev = "806e48da24401eab673ef88ea93863cf8b1035e7" } # branch: spiceai-55 (vortex 0.86.1)
+vortex = { git = "https://github.com/spiceai/vortex.git", rev = "e9959de8e0e8c39f04f4dcd9adb68b2438bfc697" } # branch: spiceai-55 (vortex 0.93.0)
+vortex-array = { git = "https://github.com/spiceai/vortex.git", rev = "e9959de8e0e8c39f04f4dcd9adb68b2438bfc697" } # branch: spiceai-55 (vortex 0.93.0)
 vortex-datafusion = { path = "crates/vortex" }
-vortex-scan = { git = "https://github.com/spiceai/vortex.git", rev = "806e48da24401eab673ef88ea93863cf8b1035e7" } # branch: spiceai-55 (vortex 0.86.1)
-vortex-session = { git = "https://github.com/spiceai/vortex.git", rev = "806e48da24401eab673ef88ea93863cf8b1035e7" } # branch: spiceai-55 (vortex 0.86.1)
-vortex-utils = { git = "https://github.com/spiceai/vortex.git", rev = "806e48da24401eab673ef88ea93863cf8b1035e7" } # branch: spiceai-55 (vortex 0.86.1)
+vortex-scan = { git = "https://github.com/spiceai/vortex.git", rev = "e9959de8e0e8c39f04f4dcd9adb68b2438bfc697" } # branch: spiceai-55 (vortex 0.93.0)
+vortex-session = { git = "https://github.com/spiceai/vortex.git", rev = "e9959de8e0e8c39f04f4dcd9adb68b2438bfc697" } # branch: spiceai-55 (vortex 0.93.0)
+vortex-utils = { git = "https://github.com/spiceai/vortex.git", rev = "e9959de8e0e8c39f04f4dcd9adb68b2438bfc697" } # branch: spiceai-55 (vortex 0.93.0)
+
+# `ttf-parser` is unmaintained (RUSTSEC-2026-0192). The workspace vendors it under
+# `crates/vendor/ttf-parser` for `lopdf` and `pdf-extract`; this patch routes the
+# crates.io consumers (`pdf-inspector` and its `lopdf` 0.42) to the same vendored copy.
+ttf-parser = { path = "crates/vendor/ttf-parser" }

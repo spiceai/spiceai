@@ -22,7 +22,7 @@ limitations under the License.
 //! and compares the table with an in-memory model of the operation history.
 
 use super::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use arrow::array::TimestampNanosecondArray;
@@ -584,8 +584,11 @@ async fn appends_during_an_off_lock_promotion_stay_warm(#[case] name: &str, #[ca
         i64::try_from(promoted.len()).expect("fits"),
         "the cold files hold exactly the rows the promotion read, not the appends"
     );
+    // An append that lands while a promotion holds `compaction_lock` publishes a
+    // protected snapshot rather than a file of the current one; the commit keeps
+    // the protected snapshots it did not read.
     assert!(
-        warm_files(&provider).await >= 1 || inline,
+        warm_files(&provider).await + provider.protected_snapshot_ids().len() >= 1 || inline,
         "the appends stay in the warm tier"
     );
     assert_eq!(
@@ -704,10 +707,17 @@ async fn a_delete_or_upsert_during_an_off_lock_promotion_discards_it(
         model.rows(),
         "the delete or upsert holds after the table moved to the cold files"
     );
+    // A promotion carries every cold file forward unchanged, so the first
+    // promotion's copy of a cold key the write deleted or replaced stays in its
+    // file, hidden by a kept tombstone; a warm key's old copy was never promoted.
+    let superseded = match op {
+        Op::Delete(id) | Op::Upsert(id) if id < 100 => 1,
+        _ => 0,
+    };
     assert_eq!(
         cold_manifest_rows(&provider).await,
-        i64::try_from(model.0.len()).expect("fits"),
-        "the cold files hold exactly the live rows"
+        i64::try_from(model.0.len() + superseded).expect("fits"),
+        "the cold files hold the live rows and the cold copy the write superseded"
     );
     assert_eq!(reopened_rows(&provider, name).await, model.rows());
 }
@@ -716,13 +726,15 @@ async fn a_delete_or_upsert_during_an_off_lock_promotion_discards_it(
 /// random mix of appends, upserts of keys the table holds (promoted or not) and deletes
 /// of them, resumes, and compares the table with the model — before the commit, after
 /// it, in a scan planned before it, and after a reopen. A promotion commits exactly
-/// when only appends landed.
+/// when only appends landed. Once a write has left a tombstone that hides a cold
+/// copy, every later promotion holds writers off, and its round lands no write while
+/// it is parked.
 #[rstest::rstest]
 #[case::files(false)]
 #[case::inline(true)]
 #[tokio::test]
 async fn random_writes_during_an_off_lock_promotion_match_the_model(#[case] inline: bool) {
-    for seed in 1..=6_u64 {
+    for seed in 1..=12_u64 {
         let ctx = SessionContext::new();
         let name = format!("off_lock_random_{}_{seed}", u8::from(inline));
         let (provider, _temp_dir, _catalog) = cold_table(&name, inline, false, &ctx).await;
@@ -731,6 +743,24 @@ async fn random_writes_during_an_off_lock_promotion_match_the_model(#[case] inli
         let mut next_id = 0_i64;
         let mut tag = 0_i64;
         let mut cold_before;
+        // Every row version a promotion wrote stays in the cold files: a promotion
+        // carries each cold file forward unchanged, so a copy a later delete or
+        // upsert superseded stays in it, hidden by a kept tombstone. A promotion
+        // reads only the warm tier, the live keys whose current copy is not cold.
+        let mut cold_keys: BTreeSet<i64> = BTreeSet::new();
+        let mut cold_rows = 0_i64;
+        // A promotion encodes without holding writers off only while the table
+        // holds no tombstone. A delete or upsert of a key whose copy is cold leaves
+        // one the promotion keeps, to hide that copy, and nothing in this test
+        // merges the datalake to drop it, so every later promotion holds writers off
+        // for its whole run and no write lands while it is parked.
+        let mut kept_tombstone = false;
+        let mut promoted = |read: &Model, cold_keys: &mut BTreeSet<i64>| {
+            let written = read.0.keys().filter(|id| !cold_keys.contains(id)).count();
+            cold_rows += i64::try_from(written).expect("fits");
+            cold_keys.extend(read.0.keys().copied());
+            cold_rows
+        };
 
         for round in 0..4 {
             let context = format!("seed {seed}, round {round}, inline {inline}");
@@ -741,9 +771,11 @@ async fn random_writes_during_an_off_lock_promotion_match_the_model(#[case] inli
             let at_capture = model.clone();
             cold_before = cold_manifest_urls(&provider).await;
 
+            let releases_writers = !kept_tombstone;
             let parked = park_promotion(&provider).await;
             let mut ops = Vec::new();
-            for _ in 0..rng.below(5) {
+            let writes = if releases_writers { rng.below(5) } else { 0 };
+            for _ in 0..writes {
                 let held: Vec<i64> = model.0.keys().copied().collect();
                 let op = match rng.below(4) {
                     0 => {
@@ -757,6 +789,9 @@ async fn random_writes_during_an_off_lock_promotion_match_the_model(#[case] inli
                 };
                 tag += 1;
                 op.apply(&provider, &mut model, tag).await;
+                if let Op::Upsert(id) | Op::Delete(id) = op {
+                    kept_tombstone |= cold_keys.remove(&id);
+                }
                 ops.push(op);
             }
             // Only appends: the writes this promotion must carry rather than lose.
@@ -791,8 +826,8 @@ async fn random_writes_during_an_off_lock_promotion_match_the_model(#[case] inli
             if committed {
                 assert_eq!(
                     cold_manifest_rows(&provider).await,
-                    i64::try_from(at_capture.0.len()).expect("fits"),
-                    "{context}: the cold files hold exactly the rows read at the capture"
+                    promoted(&at_capture, &mut cold_keys),
+                    "{context}: the cold files hold the rows read at the capture beside every earlier promotion's"
                 );
             } else {
                 assert_eq!(
@@ -814,8 +849,8 @@ async fn random_writes_during_an_off_lock_promotion_match_the_model(#[case] inli
                 );
                 assert_eq!(
                     cold_manifest_rows(&provider).await,
-                    i64::try_from(model.0.len()).expect("fits"),
-                    "{context}: the retry moves every live row to the cold files"
+                    promoted(&model, &mut cold_keys),
+                    "{context}: the retry moves every live row to the cold files beside every earlier promotion's"
                 );
             }
             assert_eq!(

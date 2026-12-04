@@ -49,7 +49,7 @@ use futures::TryStreamExt;
 use runtime::Runtime;
 use runtime::cluster::ExecutorRegistry;
 use runtime::cluster::ResolvedClusterConfig;
-use runtime::config::{ClusterConfig, ClusterRole, Config};
+use runtime::config::{ClusterConfig, Config, Role};
 use runtime::datafusion::query::QueryBuilder;
 use runtime::{Result as RuntimeResult, auth::EndpointAuth};
 use rustls::crypto::{CryptoProvider, aws_lc_rs};
@@ -87,14 +87,14 @@ fn allocate_ports(n: usize) -> Vec<u16> {
 
 /// The three ports each cluster node needs.
 #[derive(Debug, Clone, Copy)]
-struct NodePorts {
+pub(crate) struct NodePorts {
     http: u16,
     flight: u16,
     cluster: u16,
 }
 
 impl NodePorts {
-    fn allocate() -> Self {
+    pub(crate) fn allocate() -> Self {
         let ports = allocate_ports(3);
         Self {
             http: ports[0],
@@ -103,19 +103,19 @@ impl NodePorts {
         }
     }
 
-    fn http_addr(self) -> SocketAddr {
+    pub(crate) fn http_addr(self) -> SocketAddr {
         SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, self.http))
     }
 
-    fn flight_addr(self) -> SocketAddr {
+    pub(crate) fn flight_addr(self) -> SocketAddr {
         SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, self.flight))
     }
 
-    fn cluster_addr(self) -> SocketAddr {
+    pub(crate) fn cluster_addr(self) -> SocketAddr {
         SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, self.cluster))
     }
 
-    fn cluster_advertise(self) -> String {
+    pub(crate) fn cluster_advertise(self) -> String {
         format!("127.0.0.1:{}", self.cluster)
     }
 }
@@ -160,6 +160,27 @@ impl ClusterHarness {
     /// Start building a harness.
     pub fn builder() -> ClusterHarnessBuilder {
         ClusterHarnessBuilder::new()
+    }
+
+    /// The `host:port` the scheduler serves its internal cluster port at, as
+    /// another node connects to it.
+    #[must_use]
+    pub fn scheduler_cluster_address(&self) -> &str {
+        &self.scheduler_cluster_addr
+    }
+
+    /// The cluster PKI the harness issues node certificates from, so a test can
+    /// mint one node's identity and connect as it. `None` on a `without_mtls`
+    /// harness.
+    #[must_use]
+    pub fn cluster_pki(&self) -> Option<&test_framework::pki::PkiConfig> {
+        self.pki.as_ref()
+    }
+
+    /// The scheduler's executor registry, which records who is registered.
+    #[must_use]
+    pub fn scheduler_executor_registry(&self) -> Option<&Arc<ExecutorRegistry>> {
+        self.executor_registry.as_ref()
     }
 
     /// Block until exactly `n` executors have registered with the scheduler,
@@ -251,6 +272,19 @@ impl ClusterHarness {
         Ok(executors)
     }
 
+    /// The `host:port` the scheduler reaches each executor's Flight service at,
+    /// sorted.
+    #[must_use]
+    pub fn executor_flight_endpoints(&self) -> Vec<String> {
+        let mut endpoints = self
+            .executor_registry
+            .as_ref()
+            .map(|registry| registry.ready_executor_addresses_sync())
+            .unwrap_or_default();
+        endpoints.sort();
+        endpoints
+    }
+
     /// Run a SQL query through the scheduler and collect all result batches.
     pub async fn query(&self, sql: &str) -> Result<Vec<RecordBatch>, anyhow::Error> {
         QueryBuilder::new(sql, self.scheduler.datafusion())
@@ -295,6 +329,35 @@ impl ClusterHarness {
     /// This is used to test late-join scenarios (e.g. DDL replay on join).
     /// The executor is added to `self.executors` and its server handle to `self.handles`.
     pub async fn add_executor(&mut self, app: Option<App>) -> Result<(), anyhow::Error> {
+        self.add_executor_on(app, None, NODE_ADVERTISE_ADDRESS)
+            .await
+    }
+
+    /// Start and register a new executor configured with `cluster_port` as its
+    /// cluster port, which may already be taken.
+    pub async fn add_executor_with_cluster_port(
+        &mut self,
+        cluster_port: u16,
+    ) -> Result<(), anyhow::Error> {
+        self.add_executor_on(None, Some(cluster_port), NODE_ADVERTISE_ADDRESS)
+            .await
+    }
+
+    /// Start a new executor that advertises `advertise_address` as its
+    /// `--node-advertise-address`, which its certificate may not name.
+    pub async fn add_executor_advertising(
+        &mut self,
+        advertise_address: &str,
+    ) -> Result<(), anyhow::Error> {
+        self.add_executor_on(None, None, advertise_address).await
+    }
+
+    async fn add_executor_on(
+        &mut self,
+        app: Option<App>,
+        cluster_port: Option<u16>,
+        advertise_address: &str,
+    ) -> Result<(), anyhow::Error> {
         let i = self.next_executor_index;
         self.next_executor_index += 1;
         let label = format!("executor{i}");
@@ -306,6 +369,8 @@ impl ClusterHarness {
             executor_app,
             self.pki.as_ref(),
             &self.scheduler_cluster_addr,
+            cluster_port,
+            advertise_address,
         )
         .await?;
 
@@ -336,6 +401,7 @@ pub struct ClusterHarnessBuilder {
     scheduler_app: Option<App>,
     executor_apps: Vec<Option<App>>,
     allow_insecure_connections: bool,
+    scheduler_advertise_address: String,
 }
 
 impl ClusterHarnessBuilder {
@@ -344,7 +410,15 @@ impl ClusterHarnessBuilder {
             scheduler_app: None,
             executor_apps: Vec::new(),
             allow_insecure_connections: false,
+            scheduler_advertise_address: NODE_ADVERTISE_ADDRESS.to_string(),
         }
+    }
+
+    /// Have the scheduler advertise `address` as its `--node-advertise-address`,
+    /// which its certificate may not name.
+    pub fn scheduler_advertise_address(mut self, address: &str) -> Self {
+        self.scheduler_advertise_address = address.to_string();
+        self
     }
 
     /// Set the scheduler's `App` (datasets, runtime config, etc.).
@@ -408,9 +482,9 @@ impl ClusterHarnessBuilder {
             http_bind_address: scheduler_ports.http_addr(),
             flight_bind_address: scheduler_ports.flight_addr(),
             cluster: ClusterConfig {
-                role: Some(ClusterRole::Scheduler),
+                role: Some(Role::Scheduler),
                 node_bind_address: scheduler_ports.cluster_addr(),
-                node_advertise_address: Some("127.0.0.1".to_string()),
+                node_advertise_address: Some(self.scheduler_advertise_address.clone()),
                 ..node_tls_config(pki.as_ref(), "scheduler")?
             },
             ..Default::default()
@@ -432,14 +506,16 @@ impl ClusterHarnessBuilder {
         let mut handles: Vec<JoinHandle<RuntimeResult<()>>> = Vec::new();
 
         let cloned = Arc::clone(&scheduler_rt);
-        handles.push(tokio::spawn(async move {
+        let mut scheduler_handle = tokio::spawn(async move {
             Box::pin(cloned.start_servers(scheduler_config, None, EndpointAuth::no_auth())).await
-        }));
+        });
 
         tokio::select! {
             () = tokio::time::sleep(Duration::from_mins(1)) => {
+                scheduler_handle.abort();
                 return Err(anyhow::Error::msg("Timed out waiting for scheduler to start"));
             }
+            result = &mut scheduler_handle => return Err(scheduler_stopped(result)),
             () = Arc::clone(&scheduler_rt).load_components() => {}
         }
 
@@ -452,12 +528,14 @@ impl ClusterHarnessBuilder {
         // `wait_for_row_count` (or `is_ready` after the executor harness
         // has loaded its data).
 
-        // Wait for the scheduler's cluster port to be reachable.
-        wait_for_tcp(
-            &format!("127.0.0.1:{}", scheduler_ports.cluster),
-            Duration::from_secs(30),
-        )
-        .await;
+        // Wait for the scheduler's cluster port to be reachable, unless the
+        // scheduler stops first (it refuses to start on a misconfiguration).
+        let scheduler_cluster_port = format!("127.0.0.1:{}", scheduler_ports.cluster);
+        tokio::select! {
+            result = &mut scheduler_handle => return Err(scheduler_stopped(result)),
+            () = wait_for_tcp(&scheduler_cluster_port, Duration::from_secs(30)) => {}
+        }
+        handles.push(scheduler_handle);
 
         let scheduler_cluster_addr = scheduler_ports.cluster_advertise();
 
@@ -470,8 +548,15 @@ impl ClusterHarnessBuilder {
             let executor_app =
                 maybe_app.unwrap_or_else(|| AppBuilder::new(format!("test_{label}")).build());
 
-            let (executor_rt, executor_handle) =
-                start_executor(&label, executor_app, pki.as_ref(), &scheduler_cluster_addr).await?;
+            let (executor_rt, executor_handle) = start_executor(
+                &label,
+                executor_app,
+                pki.as_ref(),
+                &scheduler_cluster_addr,
+                None,
+                NODE_ADVERTISE_ADDRESS,
+            )
+            .await?;
 
             executor_rts.push(executor_rt);
             handles.push(executor_handle);
@@ -509,6 +594,19 @@ impl ClusterHarnessBuilder {
 // Helpers
 // ---------------------------------------------------------------------------
 
+/// Why the scheduler's server task ended while the harness was starting it.
+fn scheduler_stopped(result: Result<RuntimeResult<()>, tokio::task::JoinError>) -> anyhow::Error {
+    anyhow::Error::msg(match result {
+        Ok(Ok(())) => "scheduler server thread finished unexpectedly".to_string(),
+        Ok(Err(e)) => format!("scheduler server failed to start: {e}"),
+        Err(e) => format!("scheduler server thread panicked: {e}"),
+    })
+}
+
+/// The address nodes advertise unless a test chooses another; every
+/// harness-issued certificate names it.
+const NODE_ADVERTISE_ADDRESS: &str = "127.0.0.1";
+
 fn node_tls_config(
     pki: Option<&test_framework::pki::PkiConfig>,
     label: &str,
@@ -537,18 +635,23 @@ async fn start_executor(
     app: App,
     pki: Option<&test_framework::pki::PkiConfig>,
     scheduler_cluster_addr: &str,
+    cluster_port: Option<u16>,
+    advertise_address: &str,
 ) -> Result<(Arc<Runtime>, JoinHandle<RuntimeResult<()>>), anyhow::Error> {
-    let executor_ports = NodePorts::allocate();
+    let mut executor_ports = NodePorts::allocate();
+    if let Some(cluster_port) = cluster_port {
+        executor_ports.cluster = cluster_port;
+    }
 
     tracing::warn!("{label}: Ports: {executor_ports:?}. Scheduler: {scheduler_cluster_addr}");
     let executor_config = Config {
         http_bind_address: executor_ports.http_addr(),
         flight_bind_address: executor_ports.flight_addr(),
         cluster: ClusterConfig {
-            role: Some(ClusterRole::Executor),
+            role: Some(Role::Executor),
             node_bind_address: executor_ports.cluster_addr(),
             scheduler_address: Some(scheduler_cluster_addr.to_string()),
-            node_advertise_address: Some("127.0.0.1".to_string()),
+            node_advertise_address: Some(advertise_address.to_string()),
             ..node_tls_config(pki, label)?
         },
         ..Default::default()
