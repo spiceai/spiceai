@@ -772,6 +772,37 @@ impl CayenneCatalog {
         })
     }
 
+    /// Delete the rows of `table_id` whose `inlined_id` is one of `inlined_ids`
+    /// in the inline table `delete_sql` names, inside `txn`, with `delete_sql`
+    /// binding the table id as `?1` and one id as `?2`. One prepared statement
+    /// runs for every id ([`MetastoreTransaction::execute_many`]) rather than a
+    /// statement per id: a transaction holds the metastore's write lock while
+    /// its statements are sent one at a time, and an inline flush removes every
+    /// entry it captured, typically dozens.
+    async fn delete_inlined_ids_in_txn(
+        txn: &dyn MetastoreTransaction,
+        delete_sql: &str,
+        table_id: &str,
+        inlined_ids: &[String],
+    ) -> CatalogResult<()> {
+        if inlined_ids.is_empty() {
+            return Ok(());
+        }
+        txn.execute_many(
+            delete_sql,
+            inlined_ids
+                .iter()
+                .map(|inlined_id| {
+                    vec![
+                        MetastoreValue::Text(table_id.to_string()),
+                        MetastoreValue::Text(inlined_id.clone()),
+                    ]
+                })
+                .collect(),
+        )
+        .await
+    }
+
     /// The statements of one [`MetadataCatalog::commit_inlined_mutation`]
     /// attempt: rewrite `updated_data`, delete `deleted_inlined_ids`, and insert
     /// `data` stamped with `assigned_sequence`.
@@ -804,20 +835,17 @@ impl CayenneCatalog {
             })?;
         }
 
-        for inlined_id in deleted_inlined_ids {
-            txn.execute(ExecuteParams {
-                sql: "DELETE FROM cayenne_inlined_data WHERE table_id = ?1 AND inlined_id = ?2",
-                params: vec![
-                    MetastoreValue::Text(table_id.to_string()),
-                    MetastoreValue::Text(inlined_id.clone()),
-                ],
-            })
-            .await
-            .map_err(|e| CatalogError::InvalidOperation {
-                message: "Failed to execute inline mutation transaction".to_string(),
-                source: Box::new(e),
-            })?;
-        }
+        Self::delete_inlined_ids_in_txn(
+            txn,
+            DELETE_INLINED_DATA_BY_ID_SQL,
+            table_id,
+            deleted_inlined_ids,
+        )
+        .await
+        .map_err(|e| CatalogError::InvalidOperation {
+            message: "Failed to execute inline mutation transaction".to_string(),
+            source: Box::new(e),
+        })?;
 
         for data_entry in data {
             // Lever B2: stamp the caller-allocated sequence directly, replacing
@@ -3250,16 +3278,13 @@ impl MetadataCatalog for CayenneCatalog {
             })
             .await?;
         }
-        for inlined_id in &deleted_inlined_ids {
-            txn.execute(ExecuteParams {
-                sql: "DELETE FROM cayenne_inlined_data WHERE table_id = ?1 AND inlined_id = ?2",
-                params: vec![
-                    MetastoreValue::Text(table_id.to_string()),
-                    MetastoreValue::Text(inlined_id.clone()),
-                ],
-            })
-            .await?;
-        }
+        Self::delete_inlined_ids_in_txn(
+            txn.as_ref(),
+            DELETE_INLINED_DATA_BY_ID_SQL,
+            table_id,
+            &deleted_inlined_ids,
+        )
+        .await?;
         txn.commit().await
     }
 
@@ -3327,16 +3352,13 @@ impl MetadataCatalog for CayenneCatalog {
                         commit.sequence_number,
                     )
                     .await?;
-                    for inlined_id in &commit.removed_inlined_delete_ids {
-                        tx.execute(ExecuteParams {
-                            sql: "DELETE FROM cayenne_inlined_delete WHERE table_id = ?1 AND inlined_id = ?2",
-                            params: vec![
-                                MetastoreValue::Text(table_id.clone()),
-                                MetastoreValue::Text(inlined_id.clone()),
-                            ],
-                        })
-                        .await?;
-                    }
+                    Self::delete_inlined_ids_in_txn(
+                        tx.as_ref(),
+                        DELETE_INLINED_DELETE_BY_ID_SQL,
+                        table_id,
+                        &commit.removed_inlined_delete_ids,
+                    )
+                    .await?;
                     for chunk in commit.pure_delete_files.chunks(32_000 / 10) {
                         let (sql, params) = Self::build_insert_delete_files_chunk_sql(chunk);
                         tx.execute(ExecuteParams { sql: &sql, params }).await?;
@@ -6433,6 +6455,14 @@ fn insert_record_table_id_blob_literal(table_id: &str) -> String {
 /// The one statement that inserts a `cayenne_snapshot_file` manifest row, bound by
 /// [`snapshot_file_params`]. Every manifest write path shares it so the column list
 /// and parameter order cannot drift between them.
+/// Deletes one inline entry of a table: `?1` the table id, `?2` the entry's id.
+const DELETE_INLINED_DATA_BY_ID_SQL: &str =
+    "DELETE FROM cayenne_inlined_data WHERE table_id = ?1 AND inlined_id = ?2";
+
+/// Deletes one inline tombstone of a table: `?1` the table id, `?2` its id.
+const DELETE_INLINED_DELETE_BY_ID_SQL: &str =
+    "DELETE FROM cayenne_inlined_delete WHERE table_id = ?1 AND inlined_id = ?2";
+
 const SNAPSHOT_FILE_INSERT_SQL: &str = "INSERT INTO cayenne_snapshot_file \
      (table_id, snapshot_id, file_path, row_count, file_size_bytes, min_sequence, max_sequence, digest) \
      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)";
@@ -11558,6 +11588,82 @@ mod tests {
                 .expect("Failed to get inlined deletes after clear")
                 .is_empty()
         );
+
+        let db_path = test_db.strip_prefix("sqlite://").unwrap_or(&test_db);
+        let _ = std::fs::remove_file(db_path);
+        let _ = std::fs::remove_file(format!("{db_path}-shm"));
+        let _ = std::fs::remove_file(format!("{db_path}-wal"));
+    }
+
+    /// An inline flush removes every entry it captured in one mutation. Remove
+    /// more entries than one batched call carries (1,024) and check the rows
+    /// left are exactly the ones not named, so the batch's chunk boundary
+    /// neither skips an id nor removes a neighbour.
+    #[tokio::test]
+    async fn test_inline_mutation_deletes_exactly_the_named_entries_across_statement_chunks() {
+        const ENTRIES: usize = 2_000;
+        const REMOVED: usize = 1_500;
+        let (_table_root, base_path) = test_table_root();
+        let test_db = format!(
+            "sqlite://./.test_inline_mutation_chunks_{}.db",
+            uuid::Uuid::now_v7()
+        );
+        let catalog = CayenneCatalog::new(&test_db).expect("Failed to create catalog");
+        catalog.init().await.expect("Failed to initialize catalog");
+        let schema = Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+            "id",
+            arrow_schema::DataType::Int64,
+            false,
+        )]));
+        let table_id = catalog
+            .create_table(CreateTableOptions {
+                table_name: "inline_mutation_chunks".to_string(),
+                schema,
+                primary_key: vec![],
+                on_conflict: None,
+                base_path: base_path.clone(),
+                partition_column: None,
+                vortex_config: crate::metadata::VortexConfig::default(),
+            })
+            .await
+            .expect("Failed to create table");
+        let entry_id = |i: usize| format!("entry-{i:05}");
+        let entries = (0..ENTRIES)
+            .map(|i| InlinedData {
+                inlined_id: entry_id(i),
+                table_id: table_id.clone(),
+                partition_key: None,
+                data_ipc: vec![1, 2, 3],
+                record_count: 1,
+                sequence_number: 0,
+                created_at: String::new(),
+            })
+            .collect();
+        catalog
+            .commit_inlined_mutation(&table_id, Vec::new(), Vec::new(), entries, 1)
+            .await
+            .expect("Failed to add the inline entries");
+
+        catalog
+            .commit_inlined_mutation(
+                &table_id,
+                Vec::new(),
+                (0..REMOVED).map(entry_id).collect(),
+                Vec::new(),
+                2,
+            )
+            .await
+            .expect("Failed to remove the inline entries");
+
+        let mut left: Vec<String> = catalog
+            .get_inlined_data(&table_id)
+            .await
+            .expect("Failed to read the inline entries")
+            .into_iter()
+            .map(|entry| entry.inlined_id)
+            .collect();
+        left.sort_unstable();
+        assert_eq!(left, (REMOVED..ENTRIES).map(entry_id).collect::<Vec<_>>());
 
         let db_path = test_db.strip_prefix("sqlite://").unwrap_or(&test_db);
         let _ = std::fs::remove_file(db_path);
