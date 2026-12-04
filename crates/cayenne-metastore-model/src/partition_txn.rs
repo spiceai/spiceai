@@ -1013,12 +1013,11 @@ impl Model for Protocol {
                 | Action::CoordinatorCrash
                 | Action::CoordinatorRestart
                 | Action::RecoverAtOpen => (0, None),
-                Action::OtherOpen => (3, None),
                 Action::Takeover(p)
                 | Action::ResolveAtTakeover(p)
                 | Action::HolderResolve(p)
                 | Action::HolderAbort(p) => (if p == P { 1 } else { 2 }, Some(4 + p)),
-                Action::Deadline => (3, None),
+                Action::OtherOpen | Action::Deadline => (3, None),
                 Action::ReadHead(p) | Action::Close(p) => (6, Some(4 + p)),
                 Action::ReadDecision | Action::ReadIntent | Action::Serve | Action::HolderScan => {
                     (6, None)
