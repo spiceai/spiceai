@@ -1636,8 +1636,9 @@ impl CayenneCatalog {
         if table.path.starts_with("s3://") || memory_mode {
             return Ok(());
         }
-        let Some((damage, leaves_rows_unreadable)) =
-            self.find_stored_data_file_damage(table, verify_digests).await?
+        let Some((damage, leaves_rows_unreadable)) = self
+            .find_stored_data_file_damage(table, verify_digests)
+            .await?
         else {
             return Ok(());
         };
@@ -4477,8 +4478,9 @@ impl MetadataCatalog for CayenneCatalog {
         if table.path.starts_with("s3://") || table.vortex_config.memory_mode {
             return Ok(());
         }
-        let Some((damage, leaves_rows_unreadable)) =
-            self.find_stored_data_file_damage(&table, verify_digests).await?
+        let Some((damage, leaves_rows_unreadable)) = self
+            .find_stored_data_file_damage(&table, verify_digests)
+            .await?
         else {
             return Ok(());
         };
