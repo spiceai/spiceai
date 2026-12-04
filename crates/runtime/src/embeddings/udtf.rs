@@ -219,6 +219,21 @@ fn parse_non_negative_limit(scalar: &ScalarValue) -> Result<u64, DataFusionError
 }
 
 impl VectorSearchTableFunc {
+    /// The columns that order rows tied on `_score`: the table's primary key, else the configured
+    /// `row_id` (`explicit_pks`). This is the order `/v1/search` uses for the same table, so a
+    /// tie at a generator's cutoff and at the response's cutoff is broken by the same key.
+    fn tie_break_keys(
+        &self,
+        tbl: &TableReference,
+        table_provider: &Arc<dyn TableProvider>,
+    ) -> Vec<String> {
+        get_primary_keys(table_provider)
+            .ok()
+            .filter(|keys| !keys.is_empty())
+            .or_else(|| self.explicit_pks.get(tbl))
+            .unwrap_or_default()
+    }
+
     #[must_use]
     pub fn new(df: Weak<DataFusion>, explicit_pks: ExplicitPrimaryKeys) -> Self {
         let ptr = df.as_ptr().addr() as u64;
@@ -615,7 +630,7 @@ impl TableFunctionImpl for VectorSearchTableFunc {
                 .get_embedding_model_used_by(&col)
                 .unwrap_or_default();
             let pks_vec = pks.unwrap_or_default();
-            let tie_break_columns = pks_vec.clone();
+            let tie_break_columns = self.tie_break_keys(&args.tbl, &table_provider);
 
             let table = if is_multi_vector {
                 if args.queries.len() > 1 {
@@ -675,13 +690,7 @@ impl TableFunctionImpl for VectorSearchTableFunc {
             }));
         }
 
-        // A configured primary key (`explicit_pks`, e.g. a `row_id` column) takes precedence over
-        // the table's own constraint, matching the chunked path above.
-        let primary_keys = self
-            .explicit_pks
-            .get(&args.tbl)
-            .or_else(|| get_primary_keys(&table_provider).ok())
-            .unwrap_or_default();
+        let primary_keys = self.tie_break_keys(&args.tbl, &table_provider);
         Ok(Arc::new(VectorSearchUDTFProvider {
             args,
             underlying: Arc::clone(&table_provider),
@@ -728,8 +737,8 @@ impl ScalarUDFImpl for VectorSearchTableFunc {
 pub struct VectorSearchUDTFProvider {
     args: VectorSearchTableFuncArgs,
     underlying: Arc<dyn TableProvider>,
-    /// Columns that order rows tied on `_score`: the configured primary key, else the table's
-    /// primary-key constraint. Empty when the table has neither.
+    /// Columns that order rows tied on `_score`: the table's primary key, else the configured
+    /// `row_id`. Empty when the table has neither.
     primary_keys: Vec<String>,
     embedded_columns: HashMap<String, EmbeddingColumnConfig>,
     embedding_models: Arc<RwLock<EmbeddingModelStore>>,

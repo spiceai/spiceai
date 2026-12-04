@@ -43,6 +43,15 @@ spicepod:
             - from: potion
               row_id: [id]
               chunking: { enabled: true, target_chunk_size: 64 }
+    # A primary key (`id`) that differs from the embeddings' `row_id` (`rid`, which runs the
+    # other way): ties are broken by the primary key, in SQL and in /v1/search alike.
+    - from: postgres:public.docs
+      name: docs_keyed
+      params: ${sources.src.params}
+      acceleration: { enabled: true, engine: cayenne, refresh_mode: full, primary_key: id }
+      columns:
+        - name: body
+          embeddings: [{ from: potion, row_id: [rid] }]
     # A single full-text generator, so no second leg can make up a capped first leg.
     - from: postgres:public.docs
       name: docs_text
@@ -62,11 +71,12 @@ steps:
   # occurrence). Documents 2001 to 2005 carry a tag the full-text index does not hold.
   - source-exec:
       src: >-
-        CREATE TABLE docs (id int PRIMARY KEY, body text, tag text);
+        CREATE TABLE docs (id int PRIMARY KEY, body text, tag text, rid int);
         INSERT INTO docs
         SELECT i,
                CASE WHEN i % 1000 = 0 THEN 'fox fox stone' ELSE 'fox stone pebble' END,
-               CASE WHEN i BETWEEN 2001 AND 2005 THEN 'rare' ELSE 'common' END
+               CASE WHEN i BETWEEN 2001 AND 2005 THEN 'rare' ELSE 'common' END,
+               12001 - i
         FROM generate_series(1, 12000) i
         ORDER BY (i * 7919) % 12000;
   - start: { ready-timeout: 600s }
@@ -87,6 +97,17 @@ steps:
   # first ones the table scan returns.
   - query: SELECT id FROM vector_search(docs, 'pebble', 3)
     oracle-sql: SELECT id FROM docs WHERE body = 'fox stone pebble' ORDER BY id LIMIT 3
+  # The primary key, not the `row_id`, breaks the tie.
+  - query: SELECT id FROM vector_search(docs_keyed, 'pebble', 3)
+    oracle-sql: SELECT id FROM docs WHERE body = 'fox stone pebble' ORDER BY id LIMIT 3
+  - http: { method: POST, path: /v1/search, headers: { content-type: application/json }, body: '{"datasets": ["docs_keyed"], "text": "pebble", "limit": 3}' }
+    expect:
+      status: 200
+      json:
+        - { pointer: /results, length: 3 }
+        - { pointer: /results/0/primary_key/id, equals: 1 }
+        - { pointer: /results/1/primary_key/id, equals: 2 }
+        - { pointer: /results/2/primary_key/id, equals: 3 }
   # The same cutoff on the chunked path.
   - query: SELECT id FROM vector_search(docs_chunked, 'pebble', 3)
     oracle-sql: SELECT id FROM docs WHERE body = 'fox stone pebble' ORDER BY id LIMIT 3
