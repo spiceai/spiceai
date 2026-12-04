@@ -20,6 +20,11 @@ EOF
 
 die() { echo "error: $*" >&2; exit 1; }
 
+# Exit codes beyond a plain failure: a trial whose observations are missing
+# proves nothing either way, and a backend that cannot start is not a trial.
+EXIT_INFRA=2
+EXIT_BACKEND_UNAVAILABLE=3
+
 require_cmd() {
   command -v "$1" >/dev/null 2>&1 || die "missing command: $1"
 }
@@ -203,7 +208,7 @@ minio_endpointfile() { echo "$(minio_dir)/endpoint"; }
 start_minio() {
   command -v docker >/dev/null 2>&1 || {
     echo "minio: docker is not available" >&2
-    return 1
+    return "$EXIT_BACKEND_UNAVAILABLE"
   }
   mkdir -p "$(minio_dir)"
   local cid
@@ -211,11 +216,17 @@ start_minio() {
     -p 127.0.0.1::9000 \
     -e MINIO_ROOT_USER=minioadmin \
     -e MINIO_ROOT_PASSWORD=minioadmin \
-    minio/minio:latest server /data --console-address :9001)" || die "docker run minio failed"
+    minio/minio:latest server /data --console-address :9001)" || {
+    echo "minio: docker run minio failed" >&2
+    return "$EXIT_BACKEND_UNAVAILABLE"
+  }
   echo "$cid" > "$(minio_pidfile)"
   local hostport
   hostport="$(docker port "$cid" 9000/tcp | head -1 | awk -F: '{print $NF}')"
-  [[ -n "$hostport" ]] || die "minio published no port"
+  [[ -n "$hostport" ]] || {
+    echo "minio: published no port" >&2
+    return "$EXIT_BACKEND_UNAVAILABLE"
+  }
   local endpoint="http://127.0.0.1:${hostport}"
   printf '%s\n' "$endpoint" > "$(minio_endpointfile)"
   local deadline=$((SECONDS + 30))
@@ -312,7 +323,9 @@ cmd_seed() {
       write_spicepod "    location: file://${state}/"
       ;;
     s3)
-      start_minio || return 1
+      local minio_rc=0
+      start_minio || minio_rc=$?
+      (( minio_rc == 0 )) || return "$minio_rc"
       local endpoint
       endpoint="$(cat "$(minio_endpointfile)")"
       write_spicepod "    location: s3://verify-bucket/state/
@@ -555,12 +568,14 @@ samples = os.environ["JUDGE_SAMPLES"]
 stagger = os.environ["JUDGE_STAGGER"]
 backend = os.environ["JUDGE_BACKEND"]
 reasons = []
+# A missing observation is not evidence of either outcome: it makes the trial
+# an infrastructure error whatever --expect says.
+infra = []
 try:
     a_refresh_i, b_refresh_i = int(a_refresh), int(b_refresh)
 except ValueError:
-    # An unavailable observation is not zero refreshes.
     a_refresh_i, b_refresh_i = -1, -1
-    reasons.append(f"refresh count unavailable or not a number, a={a_refresh!r} b={b_refresh!r}")
+    infra.append(f"refresh count unavailable or not a number, a={a_refresh!r} b={b_refresh!r}")
 
 leases = []
 for line in (dest / "leases.csv").read_text(encoding="utf-8").splitlines()[1:]:
@@ -593,7 +608,7 @@ if ids == "unset":
     if writer_dup > 0:
         reasons.append("the writer logged a duplicate-identity error of itself")
     if not leases:
-        reasons.append(f"no dataset lease samples were collected from the {backend} backend")
+        infra.append(f"no dataset lease samples were collected from the {backend} backend")
     else:
         if len(gens) != 1:
             reasons.append(f"generation not stable: {sorted(gens)}")
@@ -612,7 +627,7 @@ elif ids == "distinct":
         reasons.append(f"writer refresh count {writer_refresh} < 1")
     if dups_with_line != 0:
         reasons.append(f"distinct ids must not log duplicate-identity a={a_dup} b={b_dup}")
-result = "pass" if not reasons else "fail"
+result = "error" if infra else ("pass" if not reasons else "fail")
 print(f"label={dest.name}")
 print(f"git_head={sha}")
 print(f"binary_version={version}")
@@ -631,15 +646,23 @@ print(f"dataset_generations={','.join(sorted(gens)) or 'none'}")
 print(f"dataset_holder_processes={len(holders)}")
 print(f"dataset_identities={','.join(sorted(identities)) or 'none'}")
 print(f"result={result}")
+if infra:
+    print("infrastructure errors:")
+    for r in infra:
+        print(f"  - {r}")
 if reasons:
     print("reasons:")
     for r in reasons:
         print(f"  - {r}")
-(dest / "judge.txt").write_text("\n".join([result] + reasons) + "\n", encoding="utf-8")
+(dest / "judge.txt").write_text("\n".join([result] + infra + reasons) + "\n", encoding="utf-8")
 PY
   cat "$dest/summary.txt"
   local got
   got="$(awk -F= '/^result=/{print $2}' "$dest/summary.txt")"
+  if [[ "$got" == "error" ]]; then
+    echo "error: observations missing, the trial proves nothing (${dest}/summary.txt)" >&2
+    exit "$EXIT_INFRA"
+  fi
   [[ "$got" == "$EXPECT" ]] || die "expected result=${EXPECT}, got result=${got} (${dest}/summary.txt)"
 }
 
@@ -678,11 +701,13 @@ cmd_run() {
   EVIDENCE="$(cd "$EVIDENCE" && pwd)"
   CLEANUP_WORK="$(mktemp -d "/tmp/spice-cayenne-writer-identity-${LABEL}-XXXX")"
   trap cleanup_side EXIT
-  if ! cmd_seed --work "$CLEANUP_WORK" --backend "$BACKEND"; then
+  local seed_rc=0
+  cmd_seed --work "$CLEANUP_WORK" --backend "$BACKEND" || seed_rc=$?
+  if (( seed_rc != 0 )); then
     cleanup_side
     CLEANUP_WORK=""
     trap - EXIT
-    return 1
+    return "$seed_rc"
   fi
   cmd_launch_pair --spiced "$SPICED" --work "$CLEANUP_WORK" --ids "$IDS" --stagger "$STAGGER_N"
   cmd_doctor --work "$CLEANUP_WORK" --spiced "$SPICED"
@@ -722,11 +747,16 @@ cmd_compare() {
   ( run_one "$BRANCH_SPICED" branch-unset-stagger40 unset file 40 pass ) || failed=1
   ( run_one "$BRANCH_SPICED" branch-distinct distinct file 8 pass ) || failed=1
   # Each trial in a subshell: a `die` or its EXIT cleanup trap stays local to it.
-  if ( run_one "$BRANCH_SPICED" branch-unset-s3 unset s3 8 pass ); then
-    echo "s3 trial: pass"
-  else
-    echo "s3 trial: not run or fail — see $EVIDENCE/branch-unset-s3 if present"
-  fi
+  local s3_rc=0
+  ( run_one "$BRANCH_SPICED" branch-unset-s3 unset s3 8 pass ) || s3_rc=$?
+  case "$s3_rc" in
+    0) echo "s3 trial: pass" ;;
+    "$EXIT_BACKEND_UNAVAILABLE") echo "s3 trial: not run — the S3 backend (docker/MinIO) is unavailable" ;;
+    *)
+      echo "s3 trial: fail (exit ${s3_rc}) — see $EVIDENCE/branch-unset-s3"
+      failed=1
+      ;;
+  esac
   echo "wrote evidence under $EVIDENCE"
   return "$failed"
 }
@@ -747,4 +777,7 @@ main() {
   esac
 }
 
-main "$@"
+# Sourced (by the helper's self-test), only the functions are defined.
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  main "$@"
+fi

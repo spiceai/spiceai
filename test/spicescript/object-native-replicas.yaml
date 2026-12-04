@@ -235,12 +235,15 @@ steps:
   - query: SELECT count(*) AS n, sum(o_total) AS total FROM orders
     eventually: 60s
     only: b
-  # B must not take writing while A is alive. spicescript gives each instance
-  # its own `SPICE_INSTANCE_ID`, so this covers distinct identities only; two
-  # live processes sharing one identity are covered by the Cayenne test
-  # `two_live_processes_of_one_identity_do_not_both_write`.
+  # B must not take writing `orders` while A is alive. spicescript gives each
+  # instance its own `SPICE_INSTANCE_ID`, so this covers distinct identities
+  # only; two live processes sharing one identity are covered by the Cayenne
+  # test `two_live_processes_of_one_identity_do_not_both_write`. Only
+  # `orders` is checked: the balancing below hands B four other units from
+  # live A, and those handoffs log the same phrase, so a balancing round that
+  # overlaps this step must not fail it. B never takes `orders` (see below).
   - assert-log:
-      lacks: ["is now written by this instance"]
+      lacks: ["Dataset 'orders' .*is now written by this instance"]
     only: b
   - source-query: { src: "SELECT count(*) AS slots FROM pg_replication_slots WHERE database = current_database()" }
     expect: { rows: [['8']] }
