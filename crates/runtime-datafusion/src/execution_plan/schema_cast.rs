@@ -310,9 +310,9 @@ impl SchemaCastScanExec {
 }
 
 /// Whether any name occurs more than once.
-fn repeats_a_name<'a>(names: impl Iterator<Item = &'a str>) -> bool {
+fn repeats_a_name<'a>(mut names: impl Iterator<Item = &'a str>) -> bool {
     let mut seen = std::collections::HashSet::new();
-    names.into_iter().any(|name| !seen.insert(name))
+    names.any(|name| !seen.insert(name))
 }
 
 impl DisplayAs for SchemaCastScanExec {
@@ -1860,7 +1860,8 @@ mod tests {
                 .downcast_ref::<SchemaCastScanExec>()
                 .unwrap_or_else(|| panic!("the cast must be the root:\n{rendered}"));
             assert_eq!(swapped.schema(), plan.schema(), "{rendered}");
-            let [scan] = cast.children()[..] else {
+            let children = cast.children();
+            let [scan] = children.as_slice() else {
                 panic!("the cast has one input:\n{rendered}");
             };
             assert!(
@@ -1921,8 +1922,15 @@ mod tests {
                 ("_hidden", "_hidden"),
             ],
         );
+        // The target keeps `_hidden`, so the three columns selected narrow it.
+        let mut target_fields: Vec<Field> = cast_target()
+            .fields()
+            .iter()
+            .map(|field| field.as_ref().clone())
+            .collect();
+        target_fields.push(Field::new("_hidden", DataType::Int64, true));
         let plan = projected(
-            cast_over(reordered, cast_target()),
+            cast_over(reordered, Arc::new(Schema::new(target_fields))),
             &[("tag", "label"), ("value", "a"), ("value", "b")],
         );
         let swapped = pushed(Arc::clone(&plan));

@@ -18,11 +18,14 @@ limitations under the License.
 //! the runtime's schema cast, so a filtered scan decodes only the columns the
 //! query outputs while the filter pushed into the scan keeps selecting rows.
 //!
-//! The runtime reads an accelerated table through `SchemaCastScanExec`
-//! (`AcceleratedTable::scan` wraps the accelerator's plan in it; `EnsureSchema`
-//! here does the same). Every statement filters on columns it does not output: a
-//! `LIKE` on a string, a string equality, a timestamp range, `IS NULL`. Each
-//! answer is compared, rows and order, with the same SQL over a plain
+//! The runtime reads an accelerated table through `SchemaCastScanExec`:
+//! `AcceleratedTable` passes the query's projection and filters to the
+//! accelerator's scan and wraps the plan in a cast to the projected schema.
+//! [`AcceleratedScan`] here does the same.
+//!
+//! Every statement filters on columns it does not output: a `LIKE` on a
+//! string, a string equality, a timestamp range, `IS NULL`. Each answer is
+//! compared, rows and order, with the same SQL over a plain
 //! `DataFusion` `MemTable` holding the same rows: an oracle that shares neither
 //! the Vortex scan nor the cast. The statements run with in-memory (unflushed)
 //! rows absent and then present, over a table with a secondary index (whose scan
@@ -51,7 +54,9 @@ use common::lookup_index::{TableSpec, open_table, until_covered};
 use common::{BackendType, TestFixture};
 use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::datasource::source::DataSourceExec;
-use datafusion::datasource::{MemTable, TableProvider};
+use datafusion::catalog::Session;
+use datafusion::datasource::{MemTable, TableProvider, TableType};
+use datafusion::logical_expr::{Expr, TableProviderFilterPushDown};
 use datafusion::execution::runtime_env::RuntimeEnv;
 use datafusion::execution::session_state::SessionStateBuilder;
 use datafusion::physical_plan::ExecutionPlan;
@@ -59,7 +64,7 @@ use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::prelude::{SessionConfig, SessionContext};
 use datafusion_datasource::file::FileSource;
 use datafusion_datasource::file_scan_config::FileScanConfig;
-use runtime_datafusion::execution_plan::schema_cast::{EnsureSchema, SchemaCastScanExec};
+use runtime_datafusion::execution_plan::schema_cast::SchemaCastScanExec;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -173,6 +178,51 @@ fn keys() -> TestResult<MemTable> {
         vec![Arc::new(Int64Array::from(vec![2, 5]))],
     )?;
     Ok(MemTable::try_new(schema, vec![vec![batch]])?)
+}
+
+/// A Cayenne table read the way `AcceleratedTable` reads its accelerator: the
+/// query's projection and filters go to the Cayenne scan, whose filter pushdown
+/// answers for the table, and the plan is cast to the projected table schema.
+#[derive(Debug)]
+struct AcceleratedScan {
+    accelerator: Arc<CayenneTableProvider>,
+}
+
+#[async_trait::async_trait]
+impl TableProvider for AcceleratedScan {
+    fn schema(&self) -> SchemaRef {
+        self.accelerator.schema()
+    }
+
+    fn table_type(&self) -> TableType {
+        TableType::Base
+    }
+
+    fn supports_filters_pushdown(
+        &self,
+        filters: &[&Expr],
+    ) -> datafusion::common::Result<Vec<TableProviderFilterPushDown>> {
+        self.accelerator.supports_filters_pushdown(filters)
+    }
+
+    async fn scan(
+        &self,
+        state: &dyn Session,
+        projection: Option<&Vec<usize>>,
+        filters: &[Expr],
+        limit: Option<usize>,
+    ) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
+        let plan = self
+            .accelerator
+            .scan(state, projection, filters, limit)
+            .await?;
+        let schema = self.schema();
+        let target = match projection {
+            Some(indices) => Arc::new(schema.project(indices)?),
+            None => schema,
+        };
+        Ok(Arc::new(SchemaCastScanExec::new(plan, target)))
+    }
 }
 
 /// A session as the runtime builds one for Cayenne's file aggregates.
@@ -313,9 +363,9 @@ impl Fixture {
         let ctx = session();
         ctx.register_table(
             "logs",
-            Arc::new(EnsureSchema::new(
-                Arc::clone(&table) as Arc<dyn TableProvider>
-            )),
+            Arc::new(AcceleratedScan {
+                accelerator: Arc::clone(&table),
+            }),
         )?;
         ctx.register_table("keys", Arc::new(keys()?))?;
         Ok(Self {
