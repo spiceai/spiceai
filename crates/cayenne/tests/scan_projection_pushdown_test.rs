@@ -296,7 +296,8 @@ impl ScanShape {
                 self.vortex_predicates.push(
                     source
                         .filter()
-                        .map(|predicate| predicate.to_string())
+                        .as_ref()
+                        .map(ToString::to_string)
                         .unwrap_or_default(),
                 );
             } else if scan
@@ -537,13 +538,13 @@ async fn files_then_unflushed_rows(name: &str, indexes: &[&[&str]]) -> TestResul
         .await;
     }
 
-    table.check_plans("files only", false).await?;
     table.check_answers("files only").await?;
+    table.check_plans("files only", false).await?;
 
     let end = FILE_INSERTS * FILE_ROWS;
     table.insert(rows(end..end + INLINE_ROWS)?).await?;
-    table.check_plans("files and unflushed rows", true).await?;
     table.check_answers("files and unflushed rows").await?;
+    table.check_plans("files and unflushed rows", true).await?;
 
     table.check_caches_answered(name);
     Ok(())
