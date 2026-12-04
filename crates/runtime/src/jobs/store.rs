@@ -130,7 +130,11 @@ impl JobStore {
     /// A takeover write can land and still report an error, or be retried after it landed and
     /// report a conflict. The job is then read back: when it is queued under this node, which
     /// `observed` does not name, the takeover is this store's.
-    pub async fn take_over_pending_job(&self, observed: &JobState) -> Result<Option<JobState>> {
+    pub async fn take_over_pending_job(
+        &self,
+        observed: &JobState,
+        submission_order: Option<u64>,
+    ) -> Result<Option<JobState>> {
         let node = self.node_id.clone();
         let taken_here = |state: &JobState| {
             state.status == JobStatus::Pending
@@ -145,6 +149,9 @@ impl JobStore {
                     return Ok(false);
                 }
                 state.scheduler_node = Some(node.clone());
+                if submission_order.is_some() {
+                    state.submission_order = submission_order;
+                }
                 Ok(true)
             })
             .await
@@ -217,22 +224,25 @@ impl JobStore {
         read_only: bool,
         owner: String,
     ) -> Result<JobState> {
-        self.create_job_with_id(Self::generate_job_id(), request, read_only, owner)
+        self.create_job_with_id(Self::generate_job_id(), request, read_only, owner, None)
             .await
     }
 
-    /// Creates a new pending job under `job_id` and stores it.
+    /// Creates a new pending job under `job_id` and stores it, with the
+    /// `submission_order` the accepting scheduler admitted it in.
     pub async fn create_job_with_id(
         &self,
         job_id: String,
         request: SubmitQueryRequest,
         read_only: bool,
         owner: String,
+        submission_order: Option<u64>,
     ) -> Result<JobState> {
         let mut state = JobState::new_pending(job_id, request.sql, request.parameters)
             .with_owner(owner)
             .with_timeout_seconds(request.timeout_seconds)
-            .with_maximum_size(request.maximum_size);
+            .with_maximum_size(request.maximum_size)
+            .with_submission_order(submission_order);
         state.read_only = read_only;
         // The scheduler that accepted the job holds it until it starts, so the recovery sweep
         // can tell a queued job whose scheduler stopped.
@@ -1093,8 +1103,8 @@ mod tests {
         let second = JobStore::new(Arc::clone(&store), "test", "node-2");
 
         let (a, b) = tokio::join!(
-            first.take_over_pending_job(&job),
-            second.take_over_pending_job(&job)
+            first.take_over_pending_job(&job, None),
+            second.take_over_pending_job(&job, None)
         );
         let (a, b) = (a.expect("first take-over"), b.expect("second take-over"));
         assert_eq!(
@@ -1114,7 +1124,7 @@ mod tests {
         );
         assert!(
             loser
-                .take_over_pending_job(&job)
+                .take_over_pending_job(&job, None)
                 .await
                 .expect("a later take-over")
                 .is_none(),
@@ -1146,7 +1156,8 @@ mod tests {
                 "node-1",
             );
             let observed = job.clone();
-            let attempt = tokio::spawn(async move { loser.take_over_pending_job(&observed).await });
+            let attempt =
+                tokio::spawn(async move { loser.take_over_pending_job(&observed, None).await });
             let held = tokio::time::timeout(Duration::from_secs(10), async {
                 loop {
                     if let Some(id) = faults.held_ids().first().copied() {
@@ -1161,7 +1172,7 @@ mod tests {
             let winner = JobStore::new(Arc::clone(&inner), "test", "node-2");
             assert!(
                 winner
-                    .take_over_pending_job(&job)
+                    .take_over_pending_job(&job, None)
                     .await
                     .expect("the winner's take-over")
                     .is_some()
