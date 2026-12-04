@@ -19,7 +19,6 @@ use datafusion::{
     common::TableReference,
     datasource::DefaultTableSource,
     error::DataFusionError,
-    logical_expr::TableProviderFilterPushDown,
     sql::sqlparser::{
         ast::{Expr as SqlExpr, Value, ValueWithSpan},
         dialect::GenericDialect,
@@ -109,32 +108,14 @@ pub const FILTERED_CANDIDATE_POOL_LIMIT: usize = 10_000;
 
 /// The limit handed to a generator. A filter the generator cannot apply in its own scan is
 /// evaluated above it, so a generator capped at `candidate_limit` could return only rows the
-/// filter then drops. With such a filter ([`has_residual_filter`]), the generator is asked for up
-/// to [`FILTERED_CANDIDATE_POOL_LIMIT`] rows, and `candidate_limit` is applied after the filter.
+/// filter then drops. With a filter, the generator is asked for up to
+/// [`FILTERED_CANDIDATE_POOL_LIMIT`] rows, and `candidate_limit` is applied after the filter.
 fn generator_limit(candidate_limit: usize, has_filter: bool) -> usize {
     if has_filter {
         candidate_limit.max(FILTERED_CANDIDATE_POOL_LIMIT)
     } else {
         candidate_limit
     }
-}
-
-/// Whether any of `filters` is left, wholly or partly, for DataFusion to apply above the
-/// generator's scan, after the generator's own `limit`. A filter the generator applies exactly
-/// (for example one pushed into a vector scan before its limit) does not count. A classification
-/// error counts as residual.
-fn has_residual_filter(candidates: &dyn TableProvider, filters: &[Expr]) -> bool {
-    if filters.is_empty() {
-        return false;
-    }
-    let filters: Vec<&Expr> = filters.iter().collect();
-    !candidates
-        .supports_filters_pushdown(&filters)
-        .is_ok_and(|pushdown| {
-            pushdown
-                .iter()
-                .all(|p| *p == TableProviderFilterPushDown::Exact)
-        })
 }
 
 fn candidate_pool_limit<A: CandidateAggregation>(
@@ -204,14 +185,15 @@ impl<A: CandidateAggregation> SearchPipeline<A> {
                 let mut columns = columns.clone();
                 columns.push(ident(g.value_projection_name()).alias(SEARCH_VALUE_COLUMN_NAME));
 
-                let mut candidates = g
-                    .search(query.clone(), Some(candidate_limit))
+                // `Exact` filter pushdown does not mean a generator filters before its own
+                // limit (the full-text `SearchQueryProvider` joins and filters base-table columns
+                // after it), so any filter widens the pool.
+                let candidates = g
+                    .search(
+                        query.clone(),
+                        Some(generator_limit(candidate_limit, !filters.is_empty())),
+                    )
                     .context(SearchRequestConstructionSnafu)?;
-                if has_residual_filter(candidates.as_ref(), &filters) {
-                    candidates = g
-                        .search(query.clone(), Some(generator_limit(candidate_limit, true)))
-                        .context(SearchRequestConstructionSnafu)?;
-                }
 
                 let lp = construct_logical_plan(
                     candidates,
@@ -444,18 +426,6 @@ pub(crate) mod tests {
         assert_eq!(generator_limit(5, false), 5);
         assert_eq!(generator_limit(5, true), FILTERED_CANDIDATE_POOL_LIMIT);
         assert_eq!(generator_limit(40_000, true), 40_000);
-    }
-
-    /// A provider that applies no filter itself leaves every filter residual; no filter, none.
-    #[test]
-    fn filters_a_provider_does_not_apply_are_residual() {
-        let schema = Arc::new(arrow::datatypes::Schema::new(vec![
-            arrow::datatypes::Field::new("id", arrow::datatypes::DataType::Int64, false),
-        ]));
-        let table = datafusion::datasource::MemTable::try_new(schema, vec![vec![]])
-            .expect("valid MemTable");
-        assert!(!has_residual_filter(&table, &[]));
-        assert!(has_residual_filter(&table, &[col("id").eq(lit(1_i64))]));
     }
 
     #[test]
