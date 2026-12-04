@@ -1051,6 +1051,7 @@ impl ObjectNativeCatalog {
     /// opened yet: datasets another instance created since this one opened.
     async fn open_new_dataset_logs(&self) -> CatalogResult<()> {
         let _opening = self.opening_logs.lock().await;
+        let mut pending = Vec::new();
         for (name, folder) in self.registry.positions_under(REGISTRY).await {
             if self.routes.read().datasets.contains_key(&name) {
                 continue;
@@ -1063,6 +1064,16 @@ impl ObjectNativeCatalog {
                 Err(object_store::Error::NotFound { .. }) => continue,
                 Err(error) => return Err(store_error(error)),
             }
+            pending.push((name, folder, prefix));
+        }
+        // As in `assemble`: every new log joins the group it recorded before
+        // any opens, so a group's unit expects all of them from the first.
+        if let Some(units) = &self.units {
+            for (name, _, prefix) in &pending {
+                units.adopt_recorded_consumer(name, prefix).await?;
+            }
+        }
+        for (name, folder, prefix) in pending {
             let mut domain = Domain::open_with_config(
                 Arc::clone(&self.store),
                 prefix,

@@ -147,6 +147,9 @@ pub(super) struct Units {
     /// Grows as catalogs declare the tables they find; never shrinks, since a
     /// dataset's unit must not change while it is open.
     groups: parking_lot::RwLock<WriteUnits>,
+    /// The datasets the Spicepod groups with a consumer, which a catalog's
+    /// declaration never releases.
+    configured: BTreeSet<String>,
     by_key: Mutex<HashMap<String, Weak<UnitLease>>>,
     /// Set by a graceful shutdown: no unit is acquired or renewed again.
     closing: AtomicBool,
@@ -171,6 +174,7 @@ impl Units {
             leases,
             settings,
             identity,
+            configured: groups.consumers.keys().cloned().collect(),
             groups: parking_lot::RwLock::new(groups),
             by_key: Mutex::new(HashMap::new()),
             closing: AtomicBool::new(false),
@@ -203,7 +207,8 @@ impl Units {
                 !dataset.is_empty(),
             ),
         };
-        drop(groups);
+        // `groups` stays held until the unit is registered, so a declaration
+        // changing its members either precedes `expected` or finds the unit.
         let mut by_key = self.by_key.lock();
         if let Some(unit) = by_key.get(&key).and_then(Weak::upgrade) {
             return unit;
@@ -233,6 +238,8 @@ impl Units {
         });
         by_key.retain(|_, unit| unit.strong_count() > 0);
         by_key.insert(key, Arc::downgrade(&unit));
+        drop(by_key);
+        drop(groups);
         unit
     }
 
@@ -312,8 +319,8 @@ impl Units {
     /// writes open only once every one of them is written. A dataset already
     /// in another consumer's group stays there.
     pub(super) fn declare_consumer(&self, consumer: &str, datasets: &[String]) {
+        let mut groups = self.groups.write();
         let members = {
-            let mut groups = self.groups.write();
             let shared: Arc<str> = groups
                 .consumers
                 .values()
@@ -328,27 +335,24 @@ impl Units {
             }
             groups.members_of(consumer)
         };
-        let unit = self
-            .by_key
-            .lock()
-            .get(&consumer_key(consumer))
-            .and_then(Weak::upgrade);
-        if let Some(unit) = unit {
-            unit.expected.lock().extend(members);
-        }
+        self.set_expected(consumer, members, &groups);
     }
 
     /// The datasets reading from the consumer `consumer` are now exactly
     /// `datasets`: each is grouped with it unless already in another
     /// consumer's group, and a dataset no longer among them is released from
-    /// it, so its writes stop waiting for one that will not open. A released
-    /// dataset already open stays written with the others.
+    /// it, so its writes stop waiting for one that will not open. A dataset
+    /// the Spicepod groups with it stays. A released dataset already open
+    /// stays written with the others.
     pub(super) fn set_consumer_members(&self, consumer: &str, datasets: &[String]) {
+        let mut groups = self.groups.write();
         let members = {
-            let mut groups = self.groups.write();
-            groups
-                .consumers
-                .retain(|dataset, of| of.as_ref() != consumer || datasets.contains(dataset));
+            let configured = &self.configured;
+            groups.consumers.retain(|dataset, of| {
+                of.as_ref() != consumer
+                    || datasets.contains(dataset)
+                    || configured.contains(dataset)
+            });
             let shared: Arc<str> = groups
                 .consumers
                 .values()
@@ -363,6 +367,19 @@ impl Units {
             }
             groups.members_of(consumer)
         };
+        self.set_expected(consumer, members, &groups);
+    }
+
+    /// The live unit of the consumer `consumer` now expects `members`. Takes
+    /// `groups` held, so membership and `expected` change together: a
+    /// declaration racing another publishes its `expected` in the same order
+    /// as its membership.
+    fn set_expected(
+        &self,
+        consumer: &str,
+        members: BTreeSet<String>,
+        _groups: &parking_lot::RwLockWriteGuard<'_, WriteUnits>,
+    ) {
         let unit = self
             .by_key
             .lock()
@@ -1813,6 +1830,41 @@ mod tests {
             assert!(
                 a.data_writes.allows(),
                 "the dataset left out no longer holds the others' writes"
+            );
+        }
+
+        /// A declaration that leaves out a dataset the Spicepod groups with
+        /// the consumer keeps waiting for it: only declared datasets are
+        /// released.
+        #[tokio::test]
+        async fn a_declaration_keeps_a_configured_slot_mate() {
+            let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+            let units = units(
+                &store,
+                "w",
+                WriteUnits::default().with_consumer("s", &["configured"]),
+            );
+            units.set_consumer_members("s", &["cat_a".to_string()]);
+            let a = open(&store, &units, "w", "cat_a", true).await;
+            keep(&a).await;
+            assert_eq!(
+                (
+                    a.unit
+                        .as_ref()
+                        .expect("a leased log has a unit")
+                        .expected
+                        .lock()
+                        .clone(),
+                    a.data_writes.allows()
+                ),
+                (
+                    std::collections::BTreeSet::from([
+                        "cat_a".to_string(),
+                        "configured".to_string()
+                    ]),
+                    false
+                ),
+                "the configured slot mate is still waited for"
             );
         }
 
