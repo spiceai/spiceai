@@ -8,7 +8,7 @@ description: >
   same writes are refused (`403` over HTTP, `PERMISSION_DENIED` over Flight)
   with a message that says why and how to get write access, and nothing is
   written, while queries still answer. A loopback request that came through a
-  proxy (`X-Forwarded-For` or `Forwarded`) is read-only too. An OTLP metrics
+  proxy (`X-Forwarded-For`, `Forwarded`, `X-Real-IP` or `Via`) is read-only too. An OTLP metrics
   export over HTTP is a write too: a local collector's is stored, and one sent
   to the `0.0.0.0` listener is refused and stores nothing. Each listener
   says at startup which way it serves such requests. The local operator shares
@@ -55,7 +55,7 @@ steps:
   # Each listener says how it serves requests without credentials.
   - assert-log:
       count:
-        "INFO .*Spice Runtime HTTP on 127\\.0\\.0\\.1:\\d+ serves requests without credentials as the local operator, with full access, because it listens only on loopback and `runtime\\.auth` is not configured\\. A request that came through a proxy \\(it carries `Forwarded` or `X-Forwarded-For`\\) is served read-only\\. Configure `runtime\\.auth` before listening on other addresses\\. See https://spiceai\\.org/docs/api/auth": 1
+        "INFO .*Spice Runtime HTTP on 127\\.0\\.0\\.1:\\d+ serves requests without credentials as the local operator, with full access, because it listens only on loopback and `runtime\\.auth` is not configured\\. A request that came through a proxy \\(it carries `Forwarded`, `X-Forwarded-For`, `X-Real-IP` or `Via`\\) is served read-only\\. Configure `runtime\\.auth` before listening on other addresses\\. See https://spiceai\\.org/docs/api/auth": 1
         "INFO .*Spice Runtime Flight on 127\\.0\\.0\\.1:\\d+ serves requests without credentials as the local operator, with full access": 1
         "WARN .*`runtime\\.auth` is not configured, so any process on this machine can modify dataset 'items' \\(`access: read_write`\\)": 1
       lacks: ["serves requests without credentials read-only"]
@@ -107,6 +107,10 @@ steps:
     expect: { status: 403, body-contains: "INSERT operations are not allowed for a request without credentials" }
   - http: { method: POST, path: /v1/sql, headers: { content-type: text/plain, forwarded: 'for=192.0.2.60;proto=http' }, body: "DELETE FROM items WHERE id = 1" }
     expect: { status: 403, body-contains: "DELETE operations are not allowed for a request without credentials" }
+  - http: { method: POST, path: /v1/sql, headers: { content-type: text/plain, x-real-ip: 192.0.2.60 }, body: "INSERT INTO items VALUES (5, 'real-ip', 50)" }
+    expect: { status: 403, body-contains: "INSERT operations are not allowed for a request without credentials" }
+  - http: { method: POST, path: /v1/sql, headers: { content-type: text/plain, via: 1.1 proxy.example }, body: "INSERT INTO items VALUES (6, 'via', 60)" }
+    expect: { status: 403, body-contains: "INSERT operations are not allowed for a request without credentials" }
 
   # Flight: SQL ExecuteUpdate and DoPut.
   - flight-exec: UPDATE items SET qty = qty + 1 WHERE id = 2

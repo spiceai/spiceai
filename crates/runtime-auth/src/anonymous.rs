@@ -20,8 +20,8 @@ limitations under the License.
 //! A listener bound only to loopback serves it as the local operator ([`LocalPrincipal`], full
 //! access), because only processes on this machine can reach it. Any other listener serves it
 //! read-only: it carries no principal, and every write check refuses a request without one. A
-//! request on a loopback listener that came through a proxy (it carries `Forwarded` or
-//! `X-Forwarded-For`) is a network caller, so it is served read-only too.
+//! request on a loopback listener that came through a proxy (it carries `Forwarded`,
+//! `X-Forwarded-For`, `X-Real-IP` or `Via`) is a network caller, so it is served read-only too.
 
 use std::{
     borrow::Cow,
@@ -136,7 +136,7 @@ impl AnonymousAccess {
     pub fn startup_line(self, listener: &str, bind_address: &SocketAddr) -> String {
         match self {
             Self::LocalOperator => format!(
-                "Spice Runtime {listener} on {bind_address} serves requests without credentials as the local operator, with full access, because it listens only on loopback and `runtime.auth` is not configured. A request that came through a proxy (it carries `Forwarded` or `X-Forwarded-For`) is served read-only. Configure `runtime.auth` before listening on other addresses. See https://spiceai.org/docs/api/auth"
+                "Spice Runtime {listener} on {bind_address} serves requests without credentials as the local operator, with full access, because it listens only on loopback and `runtime.auth` is not configured. A request that came through a proxy (it carries `Forwarded`, `X-Forwarded-For`, `X-Real-IP` or `Via`) is served read-only. Configure `runtime.auth` before listening on other addresses. See https://spiceai.org/docs/api/auth"
             ),
             Self::ReadOnly => {
                 let unspecified = match bind_address.ip() {
@@ -152,11 +152,17 @@ impl AnonymousAccess {
     }
 }
 
-/// Whether a request came through a proxy: it carries `Forwarded` or `X-Forwarded-For`, as a
-/// header or as gRPC metadata.
+/// The headers a proxy adds to name the client or itself. A request that carries any of them,
+/// as a header or as gRPC metadata, came through a proxy.
+const FORWARDING_HEADERS: [&str; 4] = ["forwarded", "x-forwarded-for", "x-real-ip", "via"];
+
+/// Whether a request came through a proxy: it carries `Forwarded`, `X-Forwarded-For`,
+/// `X-Real-IP` or `Via`, as a header or as gRPC metadata.
 #[must_use]
 pub fn is_forwarded(headers: &HeaderMap) -> bool {
-    headers.contains_key(http::header::FORWARDED) || headers.contains_key("x-forwarded-for")
+    FORWARDING_HEADERS
+        .iter()
+        .any(|name| headers.contains_key(*name))
 }
 
 /// The refusal of a route that changes data, for a request without credentials.
@@ -220,6 +226,10 @@ mod tests {
             headers(&[("forwarded", "for=192.0.2.60;proto=http")]),
             headers(&[("x-forwarded-for", "192.0.2.60")]),
             headers(&[("X-Forwarded-For", "")]),
+            headers(&[("x-real-ip", "192.0.2.60")]),
+            headers(&[("X-Real-IP", "")]),
+            headers(&[("via", "1.1 proxy.example")]),
+            headers(&[("Via", "")]),
         ] {
             assert!(
                 AnonymousAccess::LocalOperator
@@ -301,7 +311,7 @@ mod tests {
     fn startup_lines() {
         assert_eq!(
             AnonymousAccess::LocalOperator.startup_line("HTTP", &addr("127.0.0.1:8090")),
-            "Spice Runtime HTTP on 127.0.0.1:8090 serves requests without credentials as the local operator, with full access, because it listens only on loopback and `runtime.auth` is not configured. A request that came through a proxy (it carries `Forwarded` or `X-Forwarded-For`) is served read-only. Configure `runtime.auth` before listening on other addresses. See https://spiceai.org/docs/api/auth"
+            "Spice Runtime HTTP on 127.0.0.1:8090 serves requests without credentials as the local operator, with full access, because it listens only on loopback and `runtime.auth` is not configured. A request that came through a proxy (it carries `Forwarded`, `X-Forwarded-For`, `X-Real-IP` or `Via`) is served read-only. Configure `runtime.auth` before listening on other addresses. See https://spiceai.org/docs/api/auth"
         );
         assert_eq!(
             AnonymousAccess::ReadOnly.startup_line("HTTP", &addr("0.0.0.0:8090")),

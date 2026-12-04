@@ -220,6 +220,8 @@ async fn anonymous_caller_beyond_loopback_is_read_only() {
         for forwarded in [
             ("x-forwarded-for", "192.0.2.60"),
             ("forwarded", "for=192.0.2.60"),
+            ("x-real-ip", "192.0.2.60"),
+            ("via", "1.1 proxy.example"),
         ] {
             answers.push(
                 send_with_headers(&loopback, &method, path, None, &[forwarded], EMPTY_OBJECT).await,
