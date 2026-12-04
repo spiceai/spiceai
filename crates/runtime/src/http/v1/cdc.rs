@@ -89,7 +89,8 @@ pub struct CdcIngestResponse {
     ),
     responses(
         (status = 200, description = "Changes applied", body = CdcIngestResponse),
-        (status = 400, description = "Invalid body or format, or another instance writes the dataset"),
+        (status = 400, description = "Invalid body or format"),
+        (status = 409, description = "Another instance writes the dataset; send the push to it"),
         (status = 404, description = "Dataset not registered for CDC ingest"),
         (status = 403, description = "Write access required"),
         (status = 504, description = "Timed out waiting for capacity or apply"),
@@ -136,7 +137,7 @@ pub(crate) async fn post(
                 .into_response(),
             Err(e @ IngestError::NotRegistered { .. }) => match refused_off_writer(&app, &name).await {
                 Some(message) => {
-                    (StatusCode::BAD_REQUEST, Json(json!({ "message": message }))).into_response()
+                    (StatusCode::CONFLICT, Json(json!({ "message": message }))).into_response()
                 }
                 None => ingest_error_response(&e),
             },

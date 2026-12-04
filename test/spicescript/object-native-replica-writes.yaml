@@ -112,7 +112,7 @@ steps:
       headers: { content-type: application/json }
       body: '[{"before":null,"after":{"id":1,"v":"one"},"op":"c","ts_ms":1,"source":{}}]'
     expect:
-      status: 400
+      status: 409
       body-contains: "Failed to write dataset 'events' (cayenne): instance '${instances.a.id}' writes it, so this instance accepts no change to it and nothing was changed. Send the write to instance '${instances.a.id}'"
     only: b
 
