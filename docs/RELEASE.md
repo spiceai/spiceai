@@ -64,9 +64,9 @@ Create a [Milestone Endgame](https://github.com/spiceai/spiceai/issues/new?assig
 
 ## Post-release version bumps
 
-After a release is published, open PRs so later builds on the release branch (and, for a minor release, on `trunk`) do not still report the version just shipped. This is the same file set used when bumping `release/2.4` from `2.4.3` to `2.4.4-unstable`.
+After a **stable** release is published (not a release candidate), open PRs so later builds on the release branch (and, for a minor release, on `trunk`) do not still report the version just shipped. This is the same file set used when bumping `release/2.4` from `2.4.3` to `2.4.4-unstable`. After a release candidate, leave `release/X.Y` on the next `vX.Y.0-rc.N` version; all RCs for `vX.Y.0` stay on that branch.
 
-- On `release/X.Y`, bump to the next patch `-unstable` version (e.g. after `v2.4.3`, bump to `2.4.4-unstable`). Update all of:
+- After a **stable** release, on `release/X.Y`, bump to the next patch `-unstable` version (e.g. after `v2.4.3`, bump to `2.4.4-unstable`). Update all of:
   - `version.txt`
   - `[workspace.package] version` in `Cargo.toml`
   - `Cargo.lock` (workspace crate versions and any workspace-crate dependency refs)

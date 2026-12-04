@@ -283,7 +283,7 @@ In these steps, `{version}` is the version in `version.txt` on the release branc
 
 ## Post-Release Housekeeping
 
-- [ ] Bump `release/X.Y` to the next patch `-unstable` version (e.g. after `v2.4.3`, bump to `2.4.4-unstable`). Update all of:
+- [ ] After a **stable** release (not a release candidate), bump `release/X.Y` to the next patch `-unstable` version (e.g. after `v2.4.3`, bump to `2.4.4-unstable`). Subsequent `vX.Y.0-rc.N` releases stay on `release/X.Y` without this bump. Update all of:
   - `version.txt`
   - `[workspace.package] version` in `Cargo.toml`
   - `Cargo.lock` (workspace crate versions and any workspace-crate dependency refs)
