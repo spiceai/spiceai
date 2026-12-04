@@ -783,12 +783,18 @@ impl TableProvider for VectorSearchUDTFProvider {
         if matches!(self.args.include_score, Some(false)) {
             return self.underlying.schema();
         }
+        // `_score` is nullable. Every scoring function `scan` can pick
+        // (`cosine_distance`, `array_distance`, `inner_product`) returns NULL when the
+        // distance is undefined (a NaN component, a NULL element), so the plan `scan`
+        // builds reports `_score` as nullable. This schema is what the logical plan,
+        // and so Flight SQL `GetFlightInfo`, advertises; it must match the batches the
+        // scan streams, or clients that check the two (ADBC, arrow-go) reject the result.
         append_fields(
             &self.underlying.schema(),
             vec![Arc::new(Field::new(
                 SEARCH_SCORE_COLUMN_NAME.to_string(),
                 arrow_schema::DataType::Float64,
-                false,
+                true,
             ))],
         )
     }
@@ -1659,5 +1665,139 @@ mod tests {
                 "Named 'column' argument must be a column reference or string, got {named_column:?}."
             ),
         );
+    }
+
+    /// An embedding model that embeds every query as the same vector.
+    #[derive(Debug)]
+    struct FixedEmbed;
+
+    #[async_trait::async_trait]
+    impl llms::embeddings::Embed for FixedEmbed {
+        async fn embed(
+            &self,
+            _input: llms::embeddings::EmbeddingInput,
+        ) -> llms::embeddings::Result<Arc<Vec<Vec<f32>>>> {
+            Ok(Arc::new(vec![vec![1.0, 0.0, 0.0]]))
+        }
+
+        fn size(&self) -> i32 {
+            3
+        }
+    }
+
+    /// A `vector_search` provider over three rows of `content` with a 3-dimension
+    /// embedding. The third row's embedding has a NaN component, which
+    /// `cosine_distance` answers with NULL.
+    fn scored_provider(
+        distance_metric: Option<runtime_search::udtf::DistanceMetric>,
+    ) -> VectorSearchUDTFProvider {
+        use arrow::array::{FixedSizeListArray, Int64Array, RecordBatch, StringArray};
+        use arrow::datatypes::Float32Type;
+        use runtime_search::udtf::{EmbeddingColumnConfig, EmbeddingInputMode};
+
+        let embeddings = FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
+            vec![
+                Some(vec![Some(1.0), Some(0.0), Some(0.0)]),
+                Some(vec![Some(0.0), Some(1.0), Some(0.0)]),
+                Some(vec![Some(f32::NAN), Some(0.0), Some(0.0)]),
+            ],
+            3,
+        );
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("content", DataType::Utf8, true),
+            Field::new("content_embedding", embeddings.data_type().clone(), true),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2, 3])),
+                Arc::new(StringArray::from(vec!["a", "b", "c"])),
+                Arc::new(embeddings),
+            ],
+        )
+        .expect("valid batch");
+        let underlying: Arc<dyn TableProvider> =
+            Arc::new(MemTable::try_new(schema, vec![vec![batch]]).expect("valid MemTable"));
+
+        let mut models = EmbeddingModelStore::default();
+        models.insert(
+            "fixed".to_string(),
+            Arc::new(FixedEmbed) as Arc<dyn llms::embeddings::Embed>,
+        );
+        VectorSearchUDTFProvider {
+            args: VectorSearchTableFuncArgs {
+                tbl: TableReference::bare("test_table"),
+                query: "q".to_string(),
+                queries: vec!["q".to_string()],
+                column: None,
+                limit: Some(5),
+                include_score: Some(true),
+                distance_metric,
+            },
+            underlying,
+            embedded_columns: HashMap::from([(
+                "content".to_string(),
+                EmbeddingColumnConfig {
+                    model_name: "fixed".to_string(),
+                    vector_size: 3,
+                    in_base_table: true,
+                    chunker: None,
+                    input_mode: EmbeddingInputMode::Scalar,
+                },
+            )]),
+            embedding_models: Arc::new(RwLock::new(models)),
+        }
+    }
+
+    /// The schema the logical plan reports for a `vector_search` scan (what Flight SQL
+    /// `GetFlightInfo` advertises) must equal the schema of the batches it streams
+    /// (what `DoGet` sends), `_score` nullability included, for every distance metric.
+    /// ADBC and arrow-go reject a result whose two schemas differ.
+    #[tokio::test]
+    async fn score_column_schema_matches_streamed_batches() {
+        use datafusion::logical_expr::ScalarUDF;
+        use datafusion::prelude::SessionContext;
+        use runtime_datafusion_udfs::{
+            cosine_distance::CosineDistance, inner_product::InnerProduct,
+        };
+        use runtime_search::udtf::DistanceMetric;
+
+        for metric in [None, Some(DistanceMetric::L2), Some(DistanceMetric::Dot)] {
+            let ctx = SessionContext::new();
+            ctx.register_udf(ScalarUDF::from(CosineDistance::new()));
+            ctx.register_udf(ScalarUDF::from(InnerProduct::new()));
+            ctx.register_table("vs", Arc::new(scored_provider(metric)))
+                .expect("register provider");
+
+            for sql in [
+                "SELECT id, _score FROM vs",
+                "SELECT * FROM vs",
+                "SELECT id, _score FROM vs WHERE id > 0",
+            ] {
+                let df = ctx.sql(sql).await.expect("plan");
+                let advertised = df.schema().as_arrow().clone();
+                let batches = df.collect().await.expect("execute");
+                let streamed = batches.first().expect("at least one batch").schema();
+                let fields = |s: &Schema| {
+                    s.fields()
+                        .iter()
+                        .map(|f| (f.name().clone(), f.data_type().clone(), f.is_nullable()))
+                        .collect::<Vec<_>>()
+                };
+                assert_eq!(
+                    fields(&advertised),
+                    fields(streamed.as_ref()),
+                    "{metric:?} `{sql}`: the advertised schema must equal the streamed one"
+                );
+                let score = streamed
+                    .index_of(SEARCH_SCORE_COLUMN_NAME)
+                    .expect("`_score` is projected");
+                assert!(
+                    advertised.field(score).is_nullable(),
+                    "{metric:?} `{sql}`: `_score` is NULL when the distance is undefined"
+                );
+            }
+        }
     }
 }
