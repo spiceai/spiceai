@@ -6,9 +6,10 @@ description: >
   stopping at the 1,000 rows text_search and vector_search return without a
   limit, and rows tied on score at a search's limit are chosen by primary key,
   not by the order the index or the table happened to store them in. The
-  12,000 documents are written in a scrambled id order (id * 7919 mod 12,000)
-  into an Arrow acceleration, which keeps that order, so a search that breaks
-  ties by storage or scan order keeps ids other than the lowest.
+  12,000 documents are written in a scrambled id order (id * 7919 mod 12,000),
+  so a search that breaks ties by storage or scan order keeps ids other than
+  the lowest. The accelerations declare no primary key: the tie order comes
+  from each column's `row_id`.
 
 sources:
   src: { kind: postgres }
@@ -25,7 +26,7 @@ spicepod:
     - from: postgres:public.docs
       name: docs
       params: ${sources.src.params}
-      acceleration: { enabled: true, engine: arrow, refresh_mode: full, primary_key: id }
+      acceleration: { enabled: true, engine: cayenne, refresh_mode: full }
       columns:
         - name: body
           full_text_search: { enabled: true, row_id: [id] }
@@ -35,7 +36,7 @@ spicepod:
     - from: postgres:public.docs
       name: docs_chunked
       params: ${sources.src.params}
-      acceleration: { enabled: true, engine: arrow, refresh_mode: full, primary_key: id }
+      acceleration: { enabled: true, engine: cayenne, refresh_mode: full }
       columns:
         - name: body
           embeddings:
@@ -46,7 +47,7 @@ spicepod:
     - from: postgres:public.docs
       name: docs_text
       params: ${sources.src.params}
-      acceleration: { enabled: true, engine: arrow, refresh_mode: full, primary_key: id }
+      acceleration: { enabled: true, engine: cayenne, refresh_mode: full }
       columns:
         - name: body
           full_text_search: { enabled: true, row_id: [id] }
