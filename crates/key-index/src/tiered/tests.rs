@@ -209,6 +209,79 @@ fn the_filter_is_rebuilt_for_new_or_retired_keys_not_repeated_ones() {
     assert_eq!(found, 1);
 }
 
+/// How many candidate rows the index returns for each of `keys`.
+fn candidate_counts(index: &TieredIndex, keys: &[i64]) -> Vec<usize> {
+    let view = index.view();
+    keys.iter()
+        .map(|&key| {
+            let mut found = 0;
+            view.candidates(&encoded(key), |_| found += 1);
+            found
+        })
+        .collect()
+}
+
+/// A run whose keys `prefill` put into the filter before its publication is
+/// found key by key once published, and the publication leaves that filter in
+/// place rather than inserting the keys again.
+#[test]
+fn a_prefilled_publication_finds_every_key() {
+    let index = TieredIndex::new(encoder());
+    let first: Vec<i64> = (0..1_000).collect();
+    index.publish(vec![run_of("a", &first)], &[]);
+    let next: Vec<i64> = (5_000..5_400).collect();
+    let run = run_of("b", &next);
+    let prefilled = index.prefill(std::slice::from_ref(&run));
+    let filter = Arc::as_ptr(&index.layers.load().filter);
+    index.publish_prefilled(vec![run], &[], &prefilled);
+    assert_eq!(
+        Arc::as_ptr(&index.layers.load().filter),
+        filter,
+        "the publication keeps the filter the keys were prefilled into"
+    );
+    assert_eq!(candidate_counts(&index, &next), vec![1; next.len()]);
+    assert_eq!(candidate_counts(&index, &first), vec![1; first.len()]);
+    let live: HashSet<&str> = ["a", "b", "c"].into_iter().collect();
+    let visible: Vec<i64> = (9_000..9_100).collect();
+    let run = run_of("c", &visible);
+    let prefilled = index.prefill(std::slice::from_ref(&run));
+    index.publish_visible_prefilled(vec![run], &live, &prefilled);
+    assert_eq!(candidate_counts(&index, &visible), vec![1; visible.len()]);
+}
+
+/// A filter replaced between `prefill` and the publication (an overfull one
+/// rebuilt over the published runs, which do not hold the new run yet) does not
+/// hold the prefilled keys, so the publication inserts them into the new one:
+/// no key of a published run is ever rejected by the filter.
+#[test]
+fn a_filter_replaced_after_prefill_still_holds_the_published_keys() {
+    let index = TieredIndex::new(encoder());
+    index.publish(vec![run_of("a", &(0..1_000).collect::<Vec<i64>>())], &[]);
+    index.publish(
+        vec![run_of("b", &(1_000..3_500).collect::<Vec<i64>>())],
+        &[],
+    );
+    assert!(
+        index.filter_overfull(),
+        "fixture: 3.5x the keys it was sized for"
+    );
+    let next: Vec<i64> = (20_000..20_300).collect();
+    let run = run_of("c", &next);
+    let prefilled = index.prefill(std::slice::from_ref(&run));
+    let prefilled_into = Arc::as_ptr(&index.layers.load().filter);
+    assert!(
+        index.rebuild_overfull_filter(),
+        "fixture: the filter is rebuilt"
+    );
+    assert_ne!(
+        Arc::as_ptr(&index.layers.load().filter),
+        prefilled_into,
+        "fixture: the rebuild replaced the prefilled filter"
+    );
+    index.publish_prefilled(vec![run], &[], &prefilled);
+    assert_eq!(candidate_counts(&index, &next), vec![1; next.len()]);
+}
+
 /// Merging runs of hashed (string) keys, some keys in several runs, from
 /// single- and multi-file runs with retired files, keeps exactly the live
 /// rows, under each row's word.

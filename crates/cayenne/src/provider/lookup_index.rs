@@ -104,7 +104,7 @@ use datafusion_physical_expr::expressions::{
 use datafusion_physical_expr::utils::split_conjunction;
 use datafusion_physical_expr::{PhysicalExpr, ScalarFunctionExpr};
 use futures::StreamExt;
-use key_index::tiered::{Candidate, IndexRun, IndexView, RunBuilder, TieredIndex};
+use key_index::tiered::{Candidate, IndexRun, IndexView, Prefilled, RunBuilder, TieredIndex};
 use key_index::{KeyEncoder, KeyField};
 use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt};
 use parking_lot::Mutex;
@@ -1815,6 +1815,17 @@ impl LookupIndexState {
         let rows = runs.first().map_or(0, IndexRun::len);
         let files = runs.first().map_or(0, |run| run.files().len());
         let added: usize = runs.iter().map(IndexRun::heap_bytes).sum();
+        // The runs' keys go into each key's filter before `publish_lock` is
+        // taken: a compaction's run covers millions of keys, and inserting them
+        // under the lock held every other write's publication, and every scan
+        // that reconciles under the listing fence, for as long.
+        let prefilled: Vec<Prefilled> = self
+            .shapes
+            .load()
+            .iter()
+            .zip(&runs)
+            .map(|(shape, run)| shape.index.prefill(std::slice::from_ref(run)))
+            .collect();
         {
             let publishing = self.publish_lock.lock();
             if !self.charge(self.run_bytes().saturating_add(added)) {
@@ -1822,10 +1833,12 @@ impl LookupIndexState {
                 self.report_refusal();
                 return false;
             }
-            for (shape, run) in self.shapes.load().iter().zip(runs) {
+            for ((shape, run), prefilled) in self.shapes.load().iter().zip(runs).zip(&prefilled) {
                 match live {
-                    Some(live) => shape.index.publish_visible(vec![run], live),
-                    None => shape.index.publish(vec![run], &[]),
+                    Some(live) => shape
+                        .index
+                        .publish_visible_prefilled(vec![run], live, prefilled),
+                    None => shape.index.publish_prefilled(vec![run], &[], prefilled),
                 }
             }
             // A run over files that already left the set was dropped, as is a

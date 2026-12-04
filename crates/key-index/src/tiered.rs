@@ -1028,7 +1028,8 @@ impl Layers {
     }
 
     /// The filter after publishing `add` into `current`, whose other live runs
-    /// are `kept`. The new runs' words go into the current filter, except that
+    /// are `kept`. The new runs' words go into the current filter (unless
+    /// `prefilled` shows [`TieredIndex::prefill`] put them there), except that
     /// an index with no other run gets a filter sized for the new runs. An
     /// overfull filter is otherwise left for
     /// [`TieredIndex::rebuild_overfull_filter`]: rebuilding it reads every
@@ -1038,9 +1039,14 @@ impl Layers {
         current: &Arc<TableFilter>,
         kept: &[RunEntry],
         add: &[IndexRun],
+        prefilled: Option<&Prefilled>,
     ) -> Arc<TableFilter> {
         if kept.is_empty() {
             return Arc::new(TableFilter::of_runs(add.iter()));
+        }
+        // `TieredIndex::prefill` already put the keys into this very filter.
+        if prefilled.is_some_and(|prefilled| Arc::ptr_eq(&prefilled.filter, current)) {
+            return Arc::clone(current);
         }
         for run in add {
             current.insert_run(run);
@@ -1292,6 +1298,15 @@ impl IndexView {
     }
 }
 
+/// The filter [`TieredIndex::prefill`] inserted a publication's keys into,
+/// handed to [`TieredIndex::publish_prefilled`] or
+/// [`TieredIndex::publish_visible_prefilled`] so they skip inserting the keys
+/// again when that filter is still the one the index uses.
+#[derive(Debug)]
+pub struct Prefilled {
+    filter: Arc<TableFilter>,
+}
+
 /// An index over one key of one table, layered by its storage tiers. See the
 /// module docs.
 #[derive(Debug)]
@@ -1341,10 +1356,44 @@ impl TieredIndex {
         IndexView::candidates_in(&layers, self.encoder.key_word(key), f);
     }
 
+    /// Insert `add`'s keys into the filter readers use now, ahead of a
+    /// publication of `add`, without taking the lock a publication holds. A
+    /// Bloom filter answers only "maybe" for a key it holds, so a key inserted
+    /// early, or one of a run the publication then drops, costs at most a false
+    /// positive. Inserting a large run's keys (a compaction's run covers
+    /// millions) under that lock instead holds every other publication, and
+    /// every reader waiting on whatever its caller holds alongside, for as long.
+    /// Pass the result to [`Self::publish_prefilled`] or
+    /// [`Self::publish_visible_prefilled`]; if the filter has been replaced in
+    /// the meantime they insert the keys into the new one.
+    #[must_use]
+    pub fn prefill(&self, add: &[IndexRun]) -> Prefilled {
+        let filter = Arc::clone(&self.layers.load().filter);
+        let encoding = self.encoder.word_identity();
+        for run in add.iter().filter(|run| run.encoding == encoding) {
+            filter.insert_run(run);
+        }
+        Prefilled { filter }
+    }
+
     /// Make a write visible to the index: add the runs it produced and retire
     /// the files in `retired`, dropping each run once all its files are. One
     /// atomic swap: call it where the write becomes visible.
     pub fn publish(&self, add: Vec<IndexRun>, retired: &[&str]) {
+        self.publish_retiring(add, retired, None);
+    }
+
+    /// [`Self::publish`] of runs whose keys [`Self::prefill`] inserted.
+    pub fn publish_prefilled(&self, add: Vec<IndexRun>, retired: &[&str], prefilled: &Prefilled) {
+        self.publish_retiring(add, retired, Some(prefilled));
+    }
+
+    fn publish_retiring(
+        &self,
+        add: Vec<IndexRun>,
+        retired: &[&str],
+        prefilled: Option<&Prefilled>,
+    ) {
         let retired: HashSet<&str> = retired.iter().copied().collect();
         self.publish_runs(
             add,
@@ -1357,6 +1406,7 @@ impl TieredIndex {
             },
             |_| FileState::Pending(0),
             |_| true,
+            prefilled,
         );
     }
 
@@ -1367,6 +1417,25 @@ impl TieredIndex {
     /// between its write and this call) is retired at once instead of being
     /// covered forever. A run none of whose files is live is dropped.
     pub fn publish_visible(&self, add: Vec<IndexRun>, live: &HashSet<&str>) {
+        self.publish_visible_runs(add, live, None);
+    }
+
+    /// [`Self::publish_visible`] of runs whose keys [`Self::prefill`] inserted.
+    pub fn publish_visible_prefilled(
+        &self,
+        add: Vec<IndexRun>,
+        live: &HashSet<&str>,
+        prefilled: &Prefilled,
+    ) {
+        self.publish_visible_runs(add, live, Some(prefilled));
+    }
+
+    fn publish_visible_runs(
+        &self,
+        add: Vec<IndexRun>,
+        live: &HashSet<&str>,
+        prefilled: Option<&Prefilled>,
+    ) {
         self.publish_runs(
             add,
             |_, state| state,
@@ -1378,6 +1447,7 @@ impl TieredIndex {
                 }
             },
             RunEntry::any_live,
+            prefilled,
         );
     }
 
@@ -1396,6 +1466,7 @@ impl TieredIndex {
         retire: impl Fn(&str, FileState) -> FileState,
         initial: impl Fn(&str) -> FileState,
         admit: impl Fn(&[FileState]) -> bool,
+        prefilled: Option<&Prefilled>,
     ) {
         let _swap = self.swap.lock();
         let current = self.layers.load_full();
@@ -1436,7 +1507,7 @@ impl TieredIndex {
         let (add, states): (Vec<IndexRun>, Vec<Arc<[FileState]>>) = admitted.into_iter().unzip();
         // Into the filter before the runs are visible, so no reader sees a
         // run whose keys the filter rejects.
-        let filter = Layers::filter_after_publish(&current.filter, &runs, &add);
+        let filter = Layers::filter_after_publish(&current.filter, &runs, &add, prefilled);
         runs.reserve(add.len());
         runs.extend(add.into_iter().zip(states).map(|(run, files)| RunEntry {
             run: Arc::new(run),
