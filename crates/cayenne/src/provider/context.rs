@@ -764,6 +764,11 @@ impl CayenneContext {
             .record(rows_removed, tombstones_reclaimed);
     }
 
+    /// The last measured reclaim yield, in rows per thousand tombstones.
+    pub(crate) fn deletion_index_yield_per_thousand(&self) -> u32 {
+        self.deletion_index_yield.rows_per_thousand()
+    }
+
     /// Apply-back-pressure gate for the seq-prefix bake: `true` when the CDC
     /// apply is at or over capacity, so the background bake — whose merge
     /// (re-encode survivors + publish) competes with the apply for the shared

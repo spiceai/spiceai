@@ -37,6 +37,8 @@ use serde_json::json;
 use crate::batching::{self, PROMPTS as TOGETHER_PROMPTS, SERVED_WITHIN};
 use crate::{FILE, MODEL, REVISION, request};
 
+mod all_reduce;
+
 /// Set in rank 1's environment: there `rank_one` lends the GPU instead of returning.
 const RANK_ONE: &str = "SPICE_LLAMACPP_TEST_RANK_ONE";
 
@@ -186,15 +188,7 @@ async fn rank_three_on_a_taken_port() {
 /// its GPU served while llama.cpp's server could not bind, and loads once the port is free.
 #[tokio::test]
 async fn a_rank_whose_port_is_taken_fails_until_it_is_free() {
-    let status = Command::new(std::env::current_exe().expect("the test binary's path"))
-        .args([
-            "--exact",
-            "distributed::rank_three_on_a_taken_port",
-            "--nocapture",
-        ])
-        .env(PORT_TAKEN, "1")
-        .status()
-        .expect("rank 3 runs");
+    let status = run_head("distributed::rank_three_on_a_taken_port", PORT_TAKEN);
     assert!(status.success(), "rank 3's checks failed: {status}");
 }
 
@@ -202,11 +196,7 @@ async fn a_rank_whose_port_is_taken_fails_until_it_is_free() {
 /// kept every model the Spicepod lists after it from loading.
 #[tokio::test]
 async fn a_rank_other_than_0_loads_its_share_and_names_the_head() {
-    let status = Command::new(std::env::current_exe().expect("the test binary's path"))
-        .args(["--exact", "distributed::rank_two_of_three", "--nocapture"])
-        .env(RANK_TWO, "1")
-        .status()
-        .expect("rank 2 runs");
+    let status = run_head("distributed::rank_two_of_three", RANK_TWO);
     assert!(status.success(), "rank 2's checks failed: {status}");
 }
 
@@ -458,8 +448,10 @@ async fn head_of_two_ranks() {
     );
 }
 
-/// Serializes the tests whose head runs in a process of its own: a head serves its own GPU at
-/// port 12345 and reaches rank 1 at 12346, which only one head at a time can use.
+/// Serializes the tests whose processes serve a GPU at the rank ports, 12345 plus a rank, which
+/// only one process at a time can listen on: a head serves its own GPU at 12345 and reaches rank 1
+/// at 12346, rank 2 of three serves at 12347, rank 3 of four at 12348, and `all_reduce`'s ranks
+/// at 12346 and 12347.
 static HEADS: Mutex<()> = Mutex::new(());
 
 /// Runs the test `name` in a process of its own with `env` set, holding [`HEADS`].

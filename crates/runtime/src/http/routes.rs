@@ -33,7 +33,7 @@ use crate::http::v1::{
 use runtime_request_context::{Protocol, RequestContext};
 
 #[cfg(feature = "mcp")]
-use super::mcp_transport::{McpOriginPolicy, McpResponse, McpTransport};
+use super::mcp_transport::{McpOriginPolicy, McpResponse, McpSessions, McpTransport};
 use app::App;
 use axum::{extract::State, routing::patch};
 use http::{
@@ -43,7 +43,7 @@ use http::{
 use opentelemetry::KeyValue;
 #[cfg(feature = "mcp")]
 use rmcp::transport::streamable_http_server::{
-    StreamableHttpService, session::local::LocalSessionManager, tower::StreamableHttpServerConfig,
+    StreamableHttpService, tower::StreamableHttpServerConfig,
 };
 #[cfg(feature = "mcp")]
 use runtime_tools::mcp::server::{McpSchemaSnapshot, RuntimeServer};
@@ -182,7 +182,7 @@ pub fn get_api_doc() -> utoipa::openapi::OpenApi {
             .name("Mcp-Session-Id")
             .parameter_in(ParameterIn::Header)
             .description(Some(
-                "Legacy-era only (`2025-11-25` and earlier). Session identifier returned on `initialize` and required on subsequent requests in that session. Ignored for `2026-07-28` requests, which are sessionless.",
+                "Legacy-era only (`2025-11-25` and earlier). Session identifier returned on `initialize` and required on subsequent requests in that session, which must come from the principal that created it. Ignored for `2026-07-28` requests, which are sessionless.",
             ))
             .required(Required::False)
             .build();
@@ -268,7 +268,7 @@ selected via the `Accept` header.",
                     "404",
                     utoipa::openapi::ResponseBuilder::new()
                         .description(
-                            "Unknown method, or unknown/expired `Mcp-Session-Id` on a legacy-era request.",
+                            "Unknown method, or unknown/expired `Mcp-Session-Id` on a legacy-era request. A session that another principal created is unknown to the caller.",
                         )
                         .build(),
                 )
@@ -309,7 +309,7 @@ Configure an API key provider in your Spicepod and retry with credentials.",
                 .description(Some(
                     "Legacy-era only (`2025-11-25` and earlier). Open a long-lived server-to-client SSE stream for an MCP session created via `POST /v1/mcp`. \
 `2026-07-28` clients do not use GET; they POST `subscriptions/listen` instead. \
-The `Mcp-Session-Id` header must identify an existing legacy session.",
+The `Mcp-Session-Id` header must identify an existing legacy session that the caller's principal created.",
                 ))
                 .parameter(session_header.clone())
                 .response(
@@ -321,7 +321,9 @@ The `Mcp-Session-Id` header must identify an existing legacy session.",
                 .response(
                     "404",
                     utoipa::openapi::ResponseBuilder::new()
-                        .description("Unknown or expired `Mcp-Session-Id`.")
+                        .description(
+                            "Unknown or expired `Mcp-Session-Id`, or a session that another principal created.",
+                        )
                         .build(),
                 )
                 .response(
@@ -365,7 +367,9 @@ or the `Origin` header is not in `runtime.cors.allowed_origins`. Host `[\"*\"]` 
                 .response(
                     "404",
                     utoipa::openapi::ResponseBuilder::new()
-                        .description("Unknown or already-terminated `Mcp-Session-Id`.")
+                        .description(
+                            "Unknown or already-terminated `Mcp-Session-Id`, or a session that another principal created.",
+                        )
                         .build(),
                 )
                 .response(
@@ -595,7 +599,7 @@ pub(crate) fn routes(
         // appears.
         let schema_snapshot = Arc::clone(&runtime_arc.mcp_schemas);
         let tools = Arc::clone(&runtime_arc.tools);
-        let sessions = Arc::new(LocalSessionManager::default());
+        let sessions = Arc::new(McpSessions::default());
         let rebuild = {
             let schema_snapshot = Arc::clone(&schema_snapshot);
             let tools = Arc::clone(&tools);
@@ -1064,7 +1068,7 @@ impl<T: Clone> EpochReloading<T> {
 #[cfg(feature = "mcp")]
 #[derive(Clone)]
 struct EpochReloadingMcpService {
-    state: Arc<EpochReloading<StreamableHttpService<RuntimeServer, LocalSessionManager>>>,
+    state: Arc<EpochReloading<StreamableHttpService<RuntimeServer, McpSessions>>>,
     transport: McpTransport,
 }
 
@@ -1072,10 +1076,7 @@ struct EpochReloadingMcpService {
 impl EpochReloadingMcpService {
     fn new(
         schemas: &Arc<McpSchemaSnapshot>,
-        rebuild: impl Fn() -> StreamableHttpService<RuntimeServer, LocalSessionManager>
-        + Send
-        + Sync
-        + 'static,
+        rebuild: impl Fn() -> StreamableHttpService<RuntimeServer, McpSessions> + Send + Sync + 'static,
         transport: McpTransport,
     ) -> Self {
         let epoch_schemas = Arc::clone(schemas);
@@ -1089,7 +1090,7 @@ impl EpochReloadingMcpService {
         }
     }
 
-    fn current(&self) -> StreamableHttpService<RuntimeServer, LocalSessionManager> {
+    fn current(&self) -> StreamableHttpService<RuntimeServer, McpSessions> {
         self.state.current()
     }
 }
@@ -1834,14 +1835,15 @@ mod epoch_reload_tests {
 #[cfg(feature = "mcp")]
 mod mcp_origin_tests {
     use super::{
-        CorsConfig, LocalSessionManager, StreamableHttpServerConfig, StreamableHttpService,
-        mcp_origin_cors, mcp_server_config,
+        CorsConfig, StreamableHttpServerConfig, StreamableHttpService, mcp_origin_cors,
+        mcp_server_config,
     };
     use crate::config::Config;
     use http::StatusCode;
     use rmcp::{
         ServerHandler,
         model::{ProtocolVersion, ServerCapabilities, ServerConfig},
+        transport::streamable_http_server::session::local::LocalSessionManager,
     };
     use spicepod::component::runtime::Runtime as SpicepodRuntime;
     use std::sync::Arc;

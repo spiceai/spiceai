@@ -3422,7 +3422,9 @@ impl DataFusion {
         self.deferred_catalogs.read().await.contains_key(name)
     }
 
-    async fn ensure_sink_dataset(
+    /// Registers a parked `sink` dataset with `schema`, the schema of its first write. Does
+    /// nothing for any other dataset, or for a sink that is already registered.
+    pub(crate) async fn ensure_sink_dataset(
         &self,
         table_reference: TableReference,
         schema: SchemaRef,
@@ -5303,16 +5305,30 @@ impl DataFusion {
             Some(engine) => engine.writer_role(dataset).await,
             None => None,
         };
-        let replica = writer_role.as_ref().is_some_and(|role| !*role.borrow());
-        if writer_role.is_some() {
+        let replica = writer_role
+            .as_ref()
+            .is_some_and(|role| !*role.writes.borrow());
+        if let Some(role) = &writer_role {
+            self.runtime_status()
+                .set_dataset_writer(&dataset.name, role.writer.clone());
             // The writer records its completed initial load in the location;
             // a replica is ready from then on.
             let initial_load = shared_initial_load_record(dataset).await?;
             accelerated_table_builder.shared(if replica {
                 runtime_table::accelerated::SharedAcceleration::Replica { initial_load }
             } else {
-                runtime_table::accelerated::SharedAcceleration::Writer { initial_load }
+                let reloads = self.writer_role_changes.clone();
+                let name = dataset.name.clone();
+                runtime_table::accelerated::SharedAcceleration::Writer {
+                    initial_load,
+                    writes: role.writes.clone(),
+                    reload: Arc::new(move || {
+                        let _ = reloads.send(name.clone());
+                    }),
+                }
             });
+        } else {
+            accelerated_table_builder.record_not_shared();
         }
         if replica {
             // Never polled: the refresh that would consume it does not start.
@@ -5651,7 +5667,7 @@ impl DataFusion {
             && accelerator
                 .writer_role(dataset)
                 .await
-                .is_some_and(|role| !*role.borrow())
+                .is_some_and(|role| !*role.writes.borrow())
         {
             tracing::debug!(
                 dataset = %dataset.name,
@@ -8581,11 +8597,12 @@ const WRITER_ROLE_RELOAD_RETRY: Duration = Duration::from_secs(15);
 /// be reached, say), it asks again, and a reload that replaces the table ends
 /// it.
 async fn watch_writer_role(
-    mut role: data_accelerator_api::WriterRole,
+    role: data_accelerator_api::WriterRole,
     built_as_writer: bool,
     dataset: TableReference,
     reloads: tokio::sync::mpsc::UnboundedSender<TableReference>,
 ) {
+    let mut role = role.writes;
     loop {
         if *role.borrow_and_update() == built_as_writer {
             if role.changed().await.is_err() {

@@ -320,7 +320,7 @@ jobs:
           PKGS=(-p runtime -p aws-sdk-credential-bridge -p runtime-table-partition -p data_components)
           FEAT="$(echo "${FEATURES}" | tr ',' '\n' | sed 's|^|runtime/|' | paste -sd, -)"
 
-          archive all_targets cargo nextest archive "${PKGS[@]}" \
+          archive all_targets cargo nextest archive --locked "${PKGS[@]}" \
             --test integration --test retention_oom --test integration_aws_sdk \
             --test credential_provider \
             --test partition_table_provider \
