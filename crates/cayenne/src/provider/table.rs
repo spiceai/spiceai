@@ -23991,7 +23991,11 @@ impl CayenneTableProvider {
         // A file written before digests were recorded is in the same state in the
         // new snapshot: it has no digest, and is not hashed here.
         let known_digests: std::collections::HashMap<(String, i64), Option<String>> =
-            if compute_digests && files.iter().any(|(name, _)| !existing.contains_key(name)) {
+            // Only a snapshot with no manifest yet (a compaction's or an
+            // overwrite's output, a new protected snapshot) can hold a linked
+            // file, so a snapshot that has one, as the current snapshot an append
+            // adds to does, never pays for the lookup.
+            if compute_digests && existing.is_empty() && !files.is_empty() {
                 let mut known = std::collections::HashMap::new();
                 for file in self.catalog.get_all_snapshot_files(&table_id).await? {
                     let entry = known

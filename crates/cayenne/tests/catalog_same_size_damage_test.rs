@@ -129,6 +129,8 @@ async fn a_catalog_table_with_a_same_size_damaged_data_file_is_not_loaded() -> T
         .metadata_catalog()
         .get_table("public/orders")
         .await?;
+    // The post-write maintenance records the files in the manifest.
+    table.flush_pending_maintenance().await?;
     let files = provider
         .metadata_catalog()
         .get_snapshot_files(&metadata.table_id, &metadata.current_snapshot_id)

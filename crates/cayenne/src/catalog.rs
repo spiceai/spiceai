@@ -259,6 +259,14 @@ pub enum CatalogError {
         remedy: String,
     },
 
+    /// A table a Cayenne catalog reloads has data files that do not match the
+    /// files the metastore records for it, so serving it would answer queries
+    /// with wrong or missing rows. A catalog table has no source to reload from.
+    #[snafu(display(
+        "Cayenne catalog table '{table_name}' is not loaded: its data files do not match its Cayenne metastore ({damage}). Restore the table's data files, or drop and recreate the table; a catalog table has no source to reload it from."
+    ))]
+    CatalogTableDataFilesDamaged { table_name: String, damage: String },
+
     #[snafu(display(
         "Failed to load table {table_name}: the datalake location changed from '{stored}' to '{configured}' while published datalake files exist. Revert 'cayenne_datalake_location' to '{stored}', or delete the acceleration and re-register the dataset to publish to the new location."
     ))]
@@ -901,6 +909,19 @@ pub trait MetadataCatalog: Send + Sync {
         table_name: &str,
         verify_digests: bool,
     ) -> CatalogResult<()>;
+
+    /// [`Self::verify_existing_stored_data_files`] for a table a Cayenne catalog
+    /// loads, worded for a table that has no source: damage that leaves rows
+    /// unreadable is [`CatalogError::CatalogTableDataFilesDamaged`], and files
+    /// that are only missing are logged at WARN.
+    async fn verify_catalog_table_data_files(
+        &self,
+        table_name: &str,
+        verify_digests: bool,
+    ) -> CatalogResult<()> {
+        self.verify_existing_stored_data_files(table_name, verify_digests)
+            .await
+    }
 
     /// List every cold-tier file for a table (the cold scan's file source).
     /// Read under the scan's listing fence so the cold file set is captured
