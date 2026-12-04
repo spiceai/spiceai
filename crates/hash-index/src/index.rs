@@ -143,7 +143,7 @@ pub fn hash_reader_128(mut reader: impl std::io::Read) -> std::io::Result<u128> 
     loop {
         match reader.read(&mut buffer) {
             Ok(0) => return Ok(hasher.finish_128()),
-            Ok(read) => std::hash::Hasher::write(&mut hasher, &buffer[..read]),
+            Ok(read) => hasher.write(&buffer[..read]),
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
             Err(error) => return Err(error),
         }
