@@ -1234,8 +1234,9 @@ pub async fn start(
     let query_engine: Arc<dyn runtime_query_engine::query_engine::QueryEngine> = rt.datafusion();
     let otel_service = create_metrics_service(query_engine, Some(Arc::downgrade(&rt)));
 
-    // Get job executor if available (cluster mode)
-    let job_executor = rt.job_executor();
+    // Shared job executor slot (cluster scheduler only). The scheduler fills it after this
+    // server starts, so the middleware resolves it per request instead of copying it here.
+    let job_executor = rt.job_executor_handle();
     let flight_write_rate_limit_enabled = rt.flight_write_rate_limit_enabled();
 
     let mut server = server
