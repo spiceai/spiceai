@@ -1128,7 +1128,7 @@
     {
       "run": "object-native-replicas",
       "who": "b",
-      "key": "assert-log: {\"lacks\":\"will have its acceleration rebuilt from the source\"}",
+      "key": "assert-log: {\"lacks\":\"will have its acceleration rebuilt from the source.*rebuild_cause=\\\"acknowledged_past\\\"\"}",
       "kind": "other",
       "signature": "1 log problem in <path>",
       "group": "cayenne",
@@ -1143,7 +1143,7 @@
       "group": "cayenne",
       "may-pass": true,
       "with": {
-        "key": "assert-log: {\"lacks\":\"will have its acceleration rebuilt from the source\"}",
+        "key": "assert-log: {\"lacks\":\"will have its acceleration rebuilt from the source.*rebuild_cause=\\\"acknowledged_past\\\"\"}",
         "capture": "for dataset (\\S+) in",
         "cause-capture": "Dataset '([^']+)' will have its acceleration rebuilt"
       }
@@ -1151,7 +1151,7 @@
     {
       "run": "object-native-replicas",
       "who": "c",
-      "key": "assert-log: {\"lacks\":\"will have its acceleration rebuilt from the source\"}",
+      "key": "assert-log: {\"lacks\":\"will have its acceleration rebuilt from the source.*rebuild_cause=\\\"acknowledged_past\\\"\"}",
       "kind": "other",
       "signature": "1 log problem in <path>",
       "group": "cayenne",
@@ -1166,7 +1166,7 @@
       "group": "cayenne",
       "may-pass": true,
       "with": {
-        "key": "assert-log: {\"lacks\":\"will have its acceleration rebuilt from the source\"}",
+        "key": "assert-log: {\"lacks\":\"will have its acceleration rebuilt from the source.*rebuild_cause=\\\"acknowledged_past\\\"\"}",
         "capture": "for dataset (\\S+) in",
         "cause-capture": "Dataset '([^']+)' will have its acceleration rebuilt"
       }

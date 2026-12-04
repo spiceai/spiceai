@@ -430,11 +430,13 @@ steps:
   # a lost location, and never cost a dataset a rebuild from its source (the
   # slot is never acknowledged past what a writer recorded) or a member stall
   # (a dataset that stops consuming its slot on purpose leaves it cleanly).
-  # The rebuild check is expected to fail until #17086 on whichever of B and C
-  # took over (may-pass for each): it finds the slot acknowledged past the
-  # recorded position and rebuilds, which also reads the source (the check
-  # after these two). No member stalls.
-  - assert-log: { lacks: "will have its acceleration rebuilt from the source" }
+  # No rebuild for any other cause. The `acknowledged_past` rebuild is
+  # expected to fail until #17086 on whichever of B and C took over (may-pass
+  # for each): it finds the slot acknowledged past the recorded position and
+  # rebuilds, which also reads the source (the check after these three). No
+  # member stalls.
+  - assert-log: { lacks: 'will have its acceleration rebuilt from the source.*rebuild_cause="([^a]|a[^c])' }
+  - assert-log: { lacks: 'will have its acceleration rebuilt from the source.*rebuild_cause="acknowledged_past"' }
   - assert-log: { lacks: "shared replication member detached; its last applied LSN" }
   # Moving a dataset reads nothing from its source: the instance taking over
   # resumes from what the location holds. Only A's first load read the nine
