@@ -257,8 +257,8 @@ pub async fn start_executor_flight_server(
         .layer(BasicAuthLayer::new(session_aware_auth))
         .into_inner();
 
-    // Get job executor if available (cluster mode)
-    let job_executor = rt.job_executor();
+    // Shared job executor slot (cluster scheduler only), resolved per request.
+    let job_executor = rt.job_executor_handle();
     let flight_write_rate_limit_enabled = rt.flight_write_rate_limit_enabled();
 
     // Add middleware layers for request context, auth, and rate limiting
