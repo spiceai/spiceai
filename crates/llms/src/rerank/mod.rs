@@ -35,6 +35,11 @@ limitations under the License.
 //! chat store ([`LlmRerank`]), then the evaluation store ([`EvaluateRerank`])
 //! — so users can rerank with any already-registered model without extra config.
 
+use async_openai::types::chat::{
+    ChatCompletionRequestMessage, ChatCompletionRequestUserMessage,
+    ChatCompletionRequestUserMessageContent, ChatCompletionToolChoiceOption,
+    CreateChatCompletionRequest, ToolChoiceOptions,
+};
 use async_trait::async_trait;
 
 // The contract lives in `rerank-api`, below every provider; re-exported so existing
@@ -190,14 +195,33 @@ impl LlmRerank {
         render_template(template, &[("{query}", query), ("{document}", document)])
     }
 
+    /// Uses `chat_request` rather than `run` so the call records request metrics and
+    /// task history. No tools: the documents are untrusted text.
     async fn call_chat(&self, prompt: String) -> Result<String> {
+        let req = CreateChatCompletionRequest {
+            model: self.name.clone(),
+            messages: vec![ChatCompletionRequestMessage::User(
+                ChatCompletionRequestUserMessage {
+                    content: ChatCompletionRequestUserMessageContent::Text(prompt),
+                    name: None,
+                },
+            )],
+            tool_choice: Some(ChatCompletionToolChoiceOption::Mode(
+                ToolChoiceOptions::None,
+            )),
+            ..Default::default()
+        };
         self.chat
-            .run(prompt)
+            .chat_request(req)
             .await
             .map_err(|e| Error::ModelCallFailed {
                 model: self.name.clone(),
                 source: Box::new(e),
             })?
+            .choices
+            .into_iter()
+            .next()
+            .and_then(|choice| choice.message.content)
             .ok_or_else(|| Error::UnparseableResponse {
                 model: self.name.clone(),
                 response: "<empty response>".to_string(),
