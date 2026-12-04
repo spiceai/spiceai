@@ -191,7 +191,11 @@ every source of such a script must be `files`, `mock-http` or `duckdb` (which
 run on the host), and the parser refuses any other. Keep that set small: it is
 the macOS coverage of what differs by platform (file-mode acceleration on its
 filesystem, loading the host's DuckDB library, the CLI, the protocols), not a
-second copy of the suite. Write the list on
+second copy of the suite. `manual` marks a `live/` script that needs a
+resource CI starts only on request because it costs money while it runs (the
+Databricks Spark Connect cluster): the scheduled `spicescript: live` job runs
+`--exclude-tag manual`, and `gh workflow run trunk_tests.yml -f manual_live=true`
+starts the resource and runs those scripts too. Write the list on
 one line with plain names (`tags: [long]`), since CI selects those scripts by
 that line; a block list, a list over several lines, a quoted or escaped name,
 and unknown or duplicate tags are rejected.
