@@ -121,6 +121,7 @@ use datafusion_common::{
     ColumnStatistics, Constraint, Constraints, DFSchema, DataFusionError,
     Result as DataFusionResult, ScalarValue, Statistics, project_schema,
 };
+use datafusion_common_runtime::SpawnedTask;
 use datafusion_datasource::file::FileSource;
 use datafusion_datasource::file_groups::FileGroup;
 use datafusion_datasource::file_scan_config::{
@@ -14299,8 +14300,14 @@ impl CayenneTableProvider {
             let table_name = self.table_metadata.table_name.clone();
             let start = start_time;
 
-            stream.map(move |batch_result| {
-                let batch = batch_result?;
+            // The writer polls this stream as a single coordinated input, so
+            // per-batch work done inline here caps the whole write at one core.
+            // Each batch's cast and column statistics instead run as their own
+            // task, up to `target_partitions` at a time. `buffered` yields the
+            // batches in input order, and the accumulator folds statistics
+            // order-independently, so the written data and its statistics are
+            // the same as a serial pass.
+            let prepare_batch = Arc::new(move |batch: RecordBatch| {
                 // Internal compaction reads can come from the query scan path,
                 // whose output schema may intentionally differ from the stored
                 // write schema (for example Utf8View when
@@ -14350,8 +14357,21 @@ impl CayenneTableProvider {
                     }
                 }
 
-                Ok(batch)
-            })
+                Ok::<_, DataFusionError>(batch)
+            });
+
+            stream
+                .map(move |batch_result| {
+                    let prepare_batch = Arc::clone(&prepare_batch);
+                    async move {
+                        let batch = batch_result?;
+                        SpawnedTask::spawn(async move { prepare_batch(batch) })
+                            .join_unwind()
+                            .await
+                            .map_err(|e| DataFusionError::ExecutionJoin(Box::new(e)))?
+                    }
+                })
+                .buffered(session_state.config().target_partitions().max(1))
         };
 
         let tracked_stream =

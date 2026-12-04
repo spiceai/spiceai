@@ -16,7 +16,15 @@ limitations under the License.
 
 use parking_lot::RwLock;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use sysinfo::{Pid, ProcessesToUpdate, System};
+
+/// The shortest time between two samples taken by
+/// [`ResourceMonitor::check_memory_usage`]. Callers check once per record batch,
+/// which on a fast load is thousands of times a second, and each sample reads
+/// the process's entries under `/proc`. The check only logs threshold warnings,
+/// so sampling a few times a second loses nothing an operator would see.
+const MEMORY_CHECK_INTERVAL: Duration = Duration::from_millis(250);
 
 /// Monitors process resource usage and provides warnings at configurable thresholds.
 ///
@@ -39,6 +47,13 @@ struct ResourceMonitorInner {
     pid: Pid,
     total_memory: u64,
     last_warning_threshold: u8,
+    /// When the last sample was taken; `None` before the first.
+    last_check: Option<Instant>,
+}
+
+/// Whether a check at `now` takes a new sample, given when the last one was taken.
+fn memory_check_due(last_check: Option<Instant>, now: Instant) -> bool {
+    last_check.is_none_or(|last| now.saturating_duration_since(last) >= MEMORY_CHECK_INTERVAL)
 }
 
 /// The effective cgroup memory limit for this process, from
@@ -292,6 +307,7 @@ impl ResourceMonitor {
                 pid,
                 total_memory,
                 last_warning_threshold: 0,
+                last_check: None,
             })),
         }
     }
@@ -301,16 +317,24 @@ impl ResourceMonitor {
     /// Warnings are only logged once per threshold (70%, 80%, 90%, 95%, 99%) to avoid
     /// log spam. The threshold state resets if memory usage drops below the last warning level.
     ///
+    /// Memory is sampled at most once per [`MEMORY_CHECK_INTERVAL`] across all
+    /// callers sharing this monitor; a call inside that interval returns without
+    /// sampling, so it is cheap to call once per record batch.
+    ///
     /// # Arguments
     /// * `context` - A descriptive context string (e.g., dataset name) to include in warning messages
     ///
     /// # Performance
-    /// This method performs blocking I/O operations (process info refresh). When calling from
-    /// async contexts, wrap in `tokio::task::spawn_blocking` to avoid blocking the async runtime.
+    /// A call that samples performs blocking I/O (process info refresh).
     pub fn check_memory_usage(&self, context: &str) {
         const THRESHOLDS: &[u8] = &[70, 80, 90, 95, 99];
 
         let mut inner = self.inner.write();
+        let now = Instant::now();
+        if !memory_check_due(inner.last_check, now) {
+            return;
+        }
+        inner.last_check = Some(now);
 
         let mut system = System::new();
         system.refresh_processes(ProcessesToUpdate::Some(&[inner.pid]), true);
@@ -359,9 +383,32 @@ impl Default for ResourceMonitor {
 #[cfg(test)]
 mod tests {
     use super::{
-        ResidentMemory, available_within, get_available_memory, get_host_memory,
-        parse_proc_status_resident, process_resident_memory,
+        MEMORY_CHECK_INTERVAL, ResidentMemory, available_within, get_available_memory,
+        get_host_memory, memory_check_due, parse_proc_status_resident, process_resident_memory,
     };
+    use std::time::{Duration, Instant};
+
+    /// The first check always samples, a check inside the interval does not, and
+    /// one at or past it samples again. A clock that reads earlier than the last
+    /// sample (an `Instant` from another thread) counts as no time elapsed.
+    #[test]
+    fn memory_check_samples_once_per_interval() {
+        let start = Instant::now();
+        assert!(memory_check_due(None, start));
+        assert!(!memory_check_due(Some(start), start));
+        assert!(!memory_check_due(
+            Some(start),
+            start
+                + MEMORY_CHECK_INTERVAL
+                    .checked_sub(Duration::from_millis(1))
+                    .expect("the interval is longer than 1ms")
+        ));
+        assert!(memory_check_due(Some(start), start + MEMORY_CHECK_INTERVAL));
+        assert!(!memory_check_due(
+            Some(start + Duration::from_millis(1)),
+            start
+        ));
+    }
 
     /// A real `/proc/self/status` excerpt, in the order and units the kernel
     /// writes them.

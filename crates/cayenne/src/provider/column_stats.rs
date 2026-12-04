@@ -298,7 +298,39 @@ impl ColumnStatsAccumulator {
     }
 
     /// Update accumulated stats from a `RecordBatch`.
+    ///
+    /// The per-column scans (min/max/null count and the NDV sketch) run without
+    /// the lock; only folding their results into the accumulated state holds it.
+    /// Writers that share one accumulator across concurrent tasks therefore
+    /// compute batch statistics in parallel. Every fold is order-independent
+    /// (an unordered `StatsSet` merge and a register-wise-max sketch merge), so
+    /// the result does not depend on which batch finishes first.
     pub(crate) fn update(&self, batch: &RecordBatch) {
+        let tracks_ndv: Vec<bool> = {
+            let Ok(state) = self.state.lock() else {
+                tracing::warn!("ColumnStatsAccumulator: mutex poisoned in update(), skipping");
+                return;
+            };
+            state.ndv.iter().map(Option::is_some).collect()
+        };
+
+        // Collected before taking the lock, so the scans above run outside it.
+        let mut batch_columns: Vec<_> = batch
+            .columns()
+            .iter()
+            .zip(&tracks_ndv)
+            .map(|(col, &tracks_ndv)| {
+                let stats =
+                    crate::stats::column_stats_to_stats_set(&Self::compute_column_stats(col));
+                let sketch = tracks_ndv.then(|| {
+                    let mut hll = crate::hll::HyperLogLog::new();
+                    Self::add_column_to_hll(col.as_ref(), &mut hll);
+                    hll
+                });
+                (stats, sketch)
+            })
+            .collect();
+
         let Ok(mut state) = self.state.lock() else {
             tracing::warn!("ColumnStatsAccumulator: mutex poisoned in update(), skipping");
             return;
@@ -315,14 +347,10 @@ impl ColumnStatsAccumulator {
             |current| Some(current.saturating_add(delta)),
         );
 
-        for (i, col) in batch.columns().iter().enumerate() {
+        for (i, (batch_stats, sketch)) in batch_columns.drain(..).enumerate() {
             if i >= state.columns.len() || i >= self.dtypes.len() || i >= state.seeded.len() {
                 continue;
             }
-
-            // Build a StatsSet for this batch's column
-            let batch_stats =
-                crate::stats::column_stats_to_stats_set(&Self::compute_column_stats(col));
 
             // For the first batch, seed directly. `StatsSet::default()` is
             // treated by Vortex as "unknown" — and `merge_unordered(unknown,
@@ -340,8 +368,11 @@ impl ColumnStatsAccumulator {
 
             // Maintain the per-column NDV sketch for NDV-tracked columns
             // (integers, strings, temporal).
-            if let Some(Some(hll)) = state.ndv.get_mut(i) {
-                Self::add_column_to_hll(col.as_ref(), hll);
+            if let (Some(sketch), Some(slot)) = (sketch, state.ndv.get_mut(i)) {
+                match slot {
+                    Some(hll) => hll.merge(&sketch),
+                    None => *slot = Some(sketch),
+                }
             }
         }
     }
@@ -859,6 +890,78 @@ mod tests {
             sketches.estimate(4),
             None,
             "float column must not get an NDV sketch"
+        );
+    }
+
+    /// Writers share one accumulator across concurrent tasks. Folding batches
+    /// from several threads, in an order unrelated to the input, must persist
+    /// the same statistics and NDV sketches as one pass over all the rows.
+    #[test]
+    fn concurrent_updates_match_a_single_pass_over_all_rows() {
+        let schema = Arc::new(arrow_schema::Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("name", DataType::Utf8, true),
+            Field::new("d", DataType::Date32, true),
+            Field::new("amount", DataType::Float64, true),
+        ]));
+        let batches: Vec<RecordBatch> = (0..64i64)
+            .map(|b| {
+                let rows = (b * 97)..(b * 97 + 97);
+                let ids: Int64Array = rows.clone().map(|i| Some(i * 7919 % 10_007)).collect();
+                let names: StringArray = rows
+                    .clone()
+                    .map(|i| (i % 11 != 0).then(|| format!("name-{}", i % 523)))
+                    .collect();
+                let dates: Date32Array = rows
+                    .clone()
+                    .map(|i| (i % 13 != 0).then(|| i32::try_from(i % 365).expect("small")))
+                    .collect();
+                let amounts: Float64Array = rows
+                    .map(|i| {
+                        (i % 17 != 0)
+                            .then_some(f64::from(i32::try_from(i).expect("small row index")) * 0.25)
+                    })
+                    .collect();
+                RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![
+                        Arc::new(ids),
+                        Arc::new(names),
+                        Arc::new(dates),
+                        Arc::new(amounts),
+                    ],
+                )
+                .expect("batch")
+            })
+            .collect();
+
+        let single_pass = ColumnStatsAccumulator::new(&schema).expect("supported schema");
+        single_pass
+            .update(&arrow::compute::concat_batches(&schema, &batches).expect("concat batches"));
+
+        let concurrent = ColumnStatsAccumulator::new(&schema).expect("supported schema");
+        std::thread::scope(|scope| {
+            for worker in 0..8 {
+                let concurrent = &concurrent;
+                let batches = &batches;
+                scope.spawn(move || {
+                    for batch in batches.iter().rev().skip(worker).step_by(8) {
+                        concurrent.update(batch);
+                    }
+                });
+            }
+        });
+
+        assert_eq!(concurrent.row_count(), single_pass.row_count());
+        assert_eq!(
+            concurrent.to_file_statistics_blob_with_row_count(),
+            single_pass.to_file_statistics_blob_with_row_count(),
+            "min/max/null statistics differ from a single pass"
+        );
+        assert_eq!(
+            concurrent.to_ndv_sketches(),
+            single_pass.to_ndv_sketches(),
+            "NDV sketches differ from a single pass"
         );
     }
 
