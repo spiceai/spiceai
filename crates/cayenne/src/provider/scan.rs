@@ -550,7 +550,10 @@ fn restore_absent_column_statistics(mut child: Statistics, overlay: &Statistics)
 /// unknown. `None` when `overlay` is not aligned with the projection's input,
 /// which leaves the projected scan without one rather than with misattributed
 /// statistics.
-fn projected_column_overlay(overlay: &Statistics, projection: &ProjectionExec) -> Option<Statistics> {
+fn projected_column_overlay(
+    overlay: &Statistics,
+    projection: &ProjectionExec,
+) -> Option<Statistics> {
     if overlay.column_statistics.len() != projection.input().schema().fields().len() {
         return None;
     }
@@ -2736,8 +2739,9 @@ mod tests {
             total_byte_size: Precision::Absent,
             column_statistics: vec![ndv(1), ndv(2), ndv(3)],
         });
-        let exec: Arc<dyn ExecutionPlan> =
-            Arc::new(CayenneAccelerationExec::new(scan).with_optimizer_column_overlay(Some(overlay)));
+        let exec: Arc<dyn ExecutionPlan> = Arc::new(
+            CayenneAccelerationExec::new(scan).with_optimizer_column_overlay(Some(overlay)),
+        );
         let projection = ProjectionExec::try_new(
             vec![
                 (col("c", &schema).expect("c column"), "c".to_string()),

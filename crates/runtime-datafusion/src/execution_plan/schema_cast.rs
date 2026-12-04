@@ -264,14 +264,17 @@ impl SchemaCastScanExec {
             return Ok(None);
         }
         let input_schema = self.input.schema();
-        if repeats_a_name(input_schema.fields().iter().map(|field| field.name().as_str()))
-            || repeats_a_name(
-                self.target_schema
-                    .fields()
-                    .iter()
-                    .map(|field| field.name().as_str()),
-            )
-            || repeats_a_name(exprs.iter().map(|expr| expr.alias.as_str()))
+        if repeats_a_name(
+            input_schema
+                .fields()
+                .iter()
+                .map(|field| field.name().as_str()),
+        ) || repeats_a_name(
+            self.target_schema
+                .fields()
+                .iter()
+                .map(|field| field.name().as_str()),
+        ) || repeats_a_name(exprs.iter().map(|expr| expr.alias.as_str()))
         {
             return Ok(None);
         }
@@ -1786,7 +1789,10 @@ mod tests {
     }
 
     /// `input`'s columns `name AS alias`, in order.
-    fn projected(input: Arc<dyn ExecutionPlan>, columns: &[(&str, &str)]) -> Arc<dyn ExecutionPlan> {
+    fn projected(
+        input: Arc<dyn ExecutionPlan>,
+        columns: &[(&str, &str)],
+    ) -> Arc<dyn ExecutionPlan> {
         let schema = input.schema();
         let exprs: Vec<ProjectionExpr> = columns
             .iter()
@@ -1821,7 +1827,10 @@ mod tests {
 
     /// The columns a projection selects (`name`, `alias`), and the answer it
     /// must give, rendered.
-    type ProjectionCase = (&'static [(&'static str, &'static str)], &'static [&'static str]);
+    type ProjectionCase = (
+        &'static [(&'static str, &'static str)],
+        &'static [&'static str],
+    );
 
     /// A projection of plain columns moves beneath the cast and into the scan,
     /// which then reads only those columns, and the answer is the one the
@@ -1872,7 +1881,10 @@ mod tests {
                 scan.is::<DataSourceExec>(),
                 "the scan must take the projection:\n{rendered}"
             );
-            let selected: Vec<String> = columns.iter().map(|(name, _)| (*name).to_string()).collect();
+            let selected: Vec<String> = columns
+                .iter()
+                .map(|(name, _)| (*name).to_string())
+                .collect();
             assert_eq!(
                 field_names(&scan.schema()),
                 selected,
@@ -1972,7 +1984,10 @@ mod tests {
                 Operator::Plus,
                 Arc::new(Literal::new(ScalarValue::Int64(Some(1)))),
             ));
-            Arc::new(ProjectionExec::try_new(vec![(next, "next".to_string())], cast).expect("projection"))
+            Arc::new(
+                ProjectionExec::try_new(vec![(next, "next".to_string())], cast)
+                    .expect("projection"),
+            )
         };
 
         let missing_target = Arc::new(Schema::new(vec![
@@ -1980,7 +1995,10 @@ mod tests {
             Field::new("value", DataType::Int64, false),
             Field::new("missing", DataType::Int64, true),
         ]));
-        let missing = projected(cast_over(storage_scan(), missing_target), &[("missing", "missing")]);
+        let missing = projected(
+            cast_over(storage_scan(), missing_target),
+            &[("missing", "missing")],
+        );
 
         let repeated_schema = Arc::new(Schema::new(vec![
             Field::new("x", DataType::Int64, false),
@@ -2015,13 +2033,19 @@ mod tests {
             .expect("lex ordering");
             Arc::new(SortExec::new(ordering, scan))
         };
-        let declined_beneath = projected(cast_over(sorted_input, cast_target()), &[("value", "value")]);
+        let declined_beneath = projected(
+            cast_over(sorted_input, cast_target()),
+            &[("value", "value")],
+        );
 
         for (case, plan) in [
             ("a computed expression", computed),
             ("a selected column the input lacks", missing),
             ("a name the input repeats", repeated),
-            ("an input that does not take the projection", declined_beneath),
+            (
+                "an input that does not take the projection",
+                declined_beneath,
+            ),
         ] {
             let before = displayable(plan.as_ref()).indent(true).to_string();
             let after = displayable(pushed(plan).as_ref()).indent(true).to_string();
