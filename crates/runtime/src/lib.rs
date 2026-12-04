@@ -351,6 +351,18 @@ pub enum Error {
     ))]
     ViewVectorEngineRemoved { view_name: String },
 
+    /// A dataset reads only acceleration snapshots (`refresh_mode: snapshot` or
+    /// `file_format: snapshot`), which are disabled. Only that dataset fails to load.
+    #[snafu(display(
+        "Failed to load dataset '{}': {}",
+        dataset.escape_debug(),
+        runtime_acceleration::snapshot::disabled::snapshot_only_dataset_message(setting)
+    ))]
+    DatasetReadsOnlySnapshots {
+        dataset: String,
+        setting: &'static str,
+    },
+
     /// A dataset's acceleration sets an engine removed in v2.5. Only that dataset fails to
     /// load: Spice never switches it to Cayenne on its own.
     #[snafu(display(

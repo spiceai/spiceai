@@ -126,6 +126,11 @@ pub enum Error {
     WindowsNativeRuntimeUnsupported,
 
     /// Runtime is not running
+    #[snafu(display(
+        "Acceleration snapshots are disabled. See: https://spiceai.org/docs/features/data-acceleration/snapshots#removal"
+    ))]
+    AccelerationSnapshotsDisabled,
+
     #[snafu(display("The Spice runtime is unavailable at {endpoint}. Is it running?"))]
     RuntimeUnavailable { endpoint: String },
 

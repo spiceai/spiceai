@@ -56,11 +56,6 @@ fn write_routes() -> Vec<(Method, &'static str, bool)> {
             true,
         ),
         (Method::PATCH, "/v1/datasets/missing/acceleration", true),
-        (
-            Method::POST,
-            "/v1/datasets/missing/acceleration/snapshots/current",
-            true,
-        ),
         (Method::POST, "/v1/packages/generate", true),
         (Method::POST, "/v1/queries/missing/cancel", false),
     ]
@@ -223,10 +218,6 @@ async fn read_write_caller_gets_the_unauthenticated_answer() {
         (
             "/v1/packages/generate",
             serde_json::json!({ "error": missing("from") }).to_string(),
-        ),
-        (
-            "/v1/datasets/missing/acceleration/snapshots/current",
-            missing("snapshot_id"),
         ),
     ] {
         let answer = send(
