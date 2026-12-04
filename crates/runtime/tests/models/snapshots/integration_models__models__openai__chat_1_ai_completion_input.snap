@@ -107,9 +107,10 @@ expression: "serde_json::to_string_pretty(&task_input).expect(\"Failed to serial
             },
             "limit": {
               "default": null,
-              "description": "Number of documents to return for each dataset",
+              "description": "Number of documents to return for each dataset, from 1 to 10000 (default 3). A response can therefore hold up to 10,000 rows for each dataset searched.",
               "format": "uint",
-              "minimum": 0,
+              "maximum": 10000,
+              "minimum": 1,
               "type": [
                 "integer",
                 "null"
