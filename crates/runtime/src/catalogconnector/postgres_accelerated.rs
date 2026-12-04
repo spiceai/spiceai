@@ -507,7 +507,7 @@ fn unshared_slot_dropped_message(catalog: &str, slot_name: &str) -> String {
 /// The line logged when the catalog's unshared slot is still read.
 fn unshared_slot_active_message(catalog: &str, slot_name: &str) -> String {
     format!(
-        "Catalog '{catalog}': replication slot `{slot_name}`, the slot its tables read before their slot was named for their state location, is still in use, so it is left in place. It is dropped the next time this catalog starts while nothing uses it."
+        "Catalog '{catalog}': replication slot `{slot_name}`, the slot its tables read before their slot was named for their state location, is still in use, so it is left in place. It is dropped the next time this catalog starts while nothing uses it. See: {DOCS_URL}"
     )
 }
 
@@ -610,8 +610,8 @@ impl AcceleratedCatalogProvider {
     /// Settle the catalog's slot from where its tables' acceleration is
     /// shared. Every table is accelerated the same way, so each reports the
     /// same location, unless one is held in a metastore that is not shared (a
-    /// copy an earlier release kept): the tables then read the unshared slot,
-    /// as they did before, rather than split across two.
+    /// copy kept in a metastore that is not shared): the tables then read the
+    /// unshared slot rather than split across two.
     async fn resolve_slot(
         &self,
         tables: &[&crate::component::dataset::Dataset],
@@ -644,8 +644,9 @@ impl AcceleratedCatalogProvider {
         })
     }
 
-    /// Drop the catalog's unshared slot, which the previous release read, once
-    /// its tables read a slot named for their state location. Only an inactive
+    /// Drop the catalog's unshared slot ([`catalog_slot_name`]) once its tables
+    /// read a slot named for their state location, so the source retains no
+    /// WAL for a slot nothing reads. Only an inactive
     /// slot is dropped, so an instance still reading it keeps it. A rollback
     /// rebuilds the tables from the source, as it does for a dataset
     /// (`previous_slot`).
@@ -1092,7 +1093,11 @@ impl RefreshableCatalogProvider for AcceleratedCatalogProvider {
         {
             self.declared_through.get_or_init(|| first.clone());
         }
-        if let Some(through) = self.declared_through.get() {
+        // Only tables shared through a location are written by one instance
+        // of several; an unshared catalog's tables are all this instance's.
+        if let Some(through) = self.declared_through.get()
+            && self.slot.get().is_some_and(|slot| slot.shared)
+        {
             let tables: Vec<String> = plans
                 .iter()
                 .flat_map(|(_, plan)| plan.tables.values().cloned())
@@ -1727,7 +1732,9 @@ mod tests {
         );
         assert_eq!(
             unshared_slot_active_message("pg", "spice_catalog_pg_3f2a1b"),
-            "Catalog 'pg': replication slot `spice_catalog_pg_3f2a1b`, the slot its tables read before their slot was named for their state location, is still in use, so it is left in place. It is dropped the next time this catalog starts while nothing uses it."
+            format!(
+                "Catalog 'pg': replication slot `spice_catalog_pg_3f2a1b`, the slot its tables read before their slot was named for their state location, is still in use, so it is left in place. It is dropped the next time this catalog starts while nothing uses it. See: {DOCS_URL}"
+            )
         );
     }
 

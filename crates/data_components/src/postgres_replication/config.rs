@@ -1321,7 +1321,7 @@ TXTE85+Or9IUwDI9543jsyCvuQ8=
 
     #[test]
     fn a_shared_catalog_slot_is_named_for_its_location() {
-        // No location: the catalog's own slot, as before.
+        // No location: the slot named for the catalog alone.
         assert_eq!(
             catalog_slot_name_on("pg", None),
             catalog_slot_name("pg")
