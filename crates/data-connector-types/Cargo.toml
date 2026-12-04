@@ -11,8 +11,12 @@ version.workspace = true
 
 [dependencies]
 globset = { workspace = true }
+redact = { path = "../redact" }
 runtime-component = { path = "../runtime-component" }
 snafu.workspace = true
+
+[dev-dependencies]
+datafusion.workspace = true
 
 [lints]
 workspace = true

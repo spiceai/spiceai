@@ -309,6 +309,7 @@ token_provider = "foundation"
 tools = "foundation"
 turso-shared = "foundation"
 util = "foundation"
+redact = "foundation"
 vortex-datafusion = "foundation"
 yaml = "foundation"
 

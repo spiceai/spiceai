@@ -394,6 +394,10 @@ impl CatalogConnector for CayenneCatalogConnector {
         self
     }
 
+    fn parameters(&self) -> Option<&Parameters> {
+        Some(&self.params)
+    }
+
     async fn refreshable_catalog_provider(
         self: Arc<Self>,
         runtime: Arc<Runtime>,

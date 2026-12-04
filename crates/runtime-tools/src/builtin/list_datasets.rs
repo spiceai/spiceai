@@ -17,6 +17,7 @@ use app::App;
 use async_trait::async_trait;
 use datafusion::common::TableReference;
 use itertools::Itertools;
+use spicepod::component::dataset::Dataset;
 use tools::SpiceModelTool;
 
 pub const SPICE_DEFAULT_CATALOG: &str = "spice";
@@ -136,11 +137,20 @@ pub async fn get_table_elements(
             table: TableReference::parse_str(&d.name)
                 .resolve(SPICE_DEFAULT_CATALOG, SPICE_DEFAULT_SCHEMA)
                 .to_string(),
-            can_search_documents: d.has_embeddings(),
+            can_search_documents: is_searchable(d),
             description: d.description.clone(),
             metadata: d.metadata.clone(),
         })
         .collect_vec()
+}
+
+/// A dataset is searchable when `search` can query it: it has embeddings or at
+/// least one column with full-text search enabled.
+fn is_searchable(d: &Dataset) -> bool {
+    d.has_embeddings()
+        || d.columns
+            .iter()
+            .any(|c| c.full_text_search.as_ref().is_some_and(|cfg| cfg.enabled))
 }
 
 pub async fn get_catalog_elements(
@@ -231,5 +241,33 @@ impl ListDatasetElement {
                 .map(|(k, v)| format!("{k}: {v}"))
                 .join(", ")
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use spicepod::semantic::{Column, FullTextSearchConfig};
+
+    fn dataset(columns: Vec<Column>) -> Dataset {
+        let mut d = Dataset::new("s3://bucket/nation/", "nation");
+        d.columns = columns;
+        d
+    }
+
+    #[test]
+    fn full_text_search_columns_make_a_dataset_searchable() {
+        let fts_only = dataset(vec![
+            Column::new("n_comment").with_full_text_search(FullTextSearchConfig::enabled()),
+        ]);
+        assert!(is_searchable(&fts_only));
+
+        let fts_disabled = dataset(vec![
+            Column::new("n_comment").with_full_text_search(FullTextSearchConfig::disabled()),
+        ]);
+        assert!(!is_searchable(&fts_disabled));
+
+        let plain = dataset(vec![Column::new("n_comment")]);
+        assert!(!is_searchable(&plain));
     }
 }

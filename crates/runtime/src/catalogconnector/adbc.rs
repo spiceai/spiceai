@@ -161,6 +161,10 @@ impl CatalogConnector for AdbcCatalog {
         self
     }
 
+    fn parameters(&self) -> Option<&crate::parameters::Parameters> {
+        Some(&self.params.parameters)
+    }
+
     async fn refreshable_catalog_provider(
         self: Arc<Self>,
         _runtime: Arc<Runtime>,
@@ -180,6 +184,7 @@ impl CatalogConnector for AdbcCatalog {
                     connector_component: connector_component.clone(),
                     message: e.to_string(),
                 }
+                .redact_secrets(&self.params.parameters)
             })?;
 
         let (driver_name, pool) = create_pool(&self.params).await.map_err(|e| {
@@ -188,6 +193,7 @@ impl CatalogConnector for AdbcCatalog {
                 connector_component: connector_component.clone(),
                 source: Box::new(e),
             }
+            .redact_secrets(&self.params.parameters)
         })?;
 
         let table_factory =

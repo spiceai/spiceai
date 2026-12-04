@@ -92,8 +92,11 @@ postgres-protocol = { workspace = true, optional = true }
 rand.workspace = true
 rdkafka = { workspace = true, features = ["ssl-vendored"], optional = true }
 regex.workspace = true
+redact = { path = "../redact", optional = true }
 reqwest.workspace = true
 runtime-checkpoint-api = { path = "../runtime-checkpoint-api" }
+runtime-metrics = { path = "../runtime-metrics" }
+runtime-status = { path = "../runtime-status" }
 runtime-rate-control = { path = "../runtime-rate-control" }
 runtime-udfs-api = { path = "../runtime-udfs-api" }
 runtime-request-context = { path = "../runtime-request-context" }
@@ -144,7 +147,7 @@ rdkafka = { workspace = true, features = ["cmake-build"], optional = true }
 
 [features]
 bench = [] # Feature for benchmarking that exposes internal functions
-adbc = ["dep:adbc_core", "dep:adbc_driver_manager", "datafusion-table-providers/adbc-federation"]
+adbc = ["dep:adbc_core", "dep:adbc_driver_manager", "dep:redact", "datafusion-table-providers/adbc-federation"]
 databricks = ["delta_lake", "spark_connect"]
 debezium = ["dep:rdkafka", "dep:apache-avro"]
 default = []
@@ -207,7 +210,7 @@ tokio = { workspace = true, features = ["macros", "net", "rt", "sync"] }
 tokio-stream = { workspace = true, features = ["net"] }
 tracing-subscriber = { workspace = true, features = ["env-filter"] }
 wiremock = "0.6"
-zstd = "0.13.5"
+zstd = "0.13.6"
 
 [[bench]]
 harness = false

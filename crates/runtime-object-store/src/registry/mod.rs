@@ -505,7 +505,7 @@ impl SpiceObjectStoreRegistry {
             }
         }
 
-        Ok(Arc::new(s3_builder.build()?))
+        Ok(crate::builder::wrap_redacted(s3_builder.build()?, params))
     }
 
     /// Builds the store a URL table reads `target` through. Unless `allow_private` is set, it
@@ -600,7 +600,7 @@ impl SpiceObjectStoreRegistry {
             .with_http_connector(connector)
             .with_client_options(client_options);
 
-        Ok(Arc::new(builder.build()?))
+        Ok(crate::builder::wrap_redacted(builder.build()?, &params))
     }
 
     #[cfg(feature = "ftp")]
@@ -1188,6 +1188,18 @@ mod tests {
         assert!(
             err.contains("builder error") || err.to_ascii_lowercase().contains("scheme"),
             "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn s3_store_wraps_errors_for_redaction() {
+        let url = Url::parse("s3://spiceai-demo-datasets/tpch/nation/").expect("valid URL");
+        let store = SpiceObjectStoreRegistry::new(Handle::current())
+            .get_store(&url)
+            .expect("the registry builds an S3 store");
+        assert!(
+            format!("{store:?}").contains("RedactedErrors"),
+            "S3 store must wrap errors so they are redacted: {store:?}"
         );
     }
 

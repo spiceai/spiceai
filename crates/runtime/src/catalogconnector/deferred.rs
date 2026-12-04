@@ -52,9 +52,13 @@ impl DeferredCatalogProvider {
     }
 
     pub async fn get_catalog_provider(&self) -> super::Result<Arc<dyn CatalogProvider>> {
-        Ok(Arc::clone(&self.connector)
+        match Arc::clone(&self.connector)
             .refreshable_catalog_provider(Arc::clone(&self.rt), &self.catalog)
-            .await?)
+            .await
+        {
+            Ok(provider) => Ok(provider),
+            Err(err) => Err(super::redact_catalog_error(self.connector.as_ref(), err)),
+        }
     }
 }
 

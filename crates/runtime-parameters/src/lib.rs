@@ -25,6 +25,12 @@ use tokio::sync::RwLock;
 
 pub type AnyErrorResult<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
+/// Parameter names whose values name a method or location, not a credential,
+/// even when the spec is `.secret()` so they can be autoloaded.
+fn is_non_credential_secret_param(name: &str) -> bool {
+    matches!(name, "auth" | "region" | "endpoint" | "url_style")
+}
+
 const AWS_PREFIXED_FRAGMENT_PARAMS: &[(&str, &str); 6] = &[
     ("aws_access_key_id", "key"),
     ("aws_secret_access_key", "secret"),
@@ -309,6 +315,61 @@ impl Parameters {
             params,
             prefix,
             all_params,
+        }
+    }
+
+    /// Resolved secret values that must not appear in an error: values of
+    /// credential-named parameters (`key`, `secret`, `password`,
+    /// `connection_string`, …) and of `.secret()` specs, each at least
+    /// [`redact::MIN_UNBOUNDED_SECRET_LEN`] characters. Method and location
+    /// parameters (`auth`, `region`, `endpoint`) are never collected —
+    /// replacing `iam_role` or `us-east-1` would mangle the message without
+    /// hiding a credential.
+    ///
+    /// 2.4 does not track `${secrets:}` origins; every matching credential
+    /// param is treated as a secret. That is stricter than trunk, and is the
+    /// conservative backstop for this backport.
+    #[must_use]
+    pub fn resolved_secret_values(&self) -> Vec<String> {
+        redact::collect_secret_values(self.params.iter().filter_map(|(name, value)| {
+            let exposed = ExposeSecret::expose_secret(value);
+            if exposed.len() < redact::MIN_UNBOUNDED_SECRET_LEN
+                || is_non_credential_secret_param(name)
+            {
+                return None;
+            }
+            let spec_is_secret = self
+                .all_params
+                .iter()
+                .any(|spec| spec.name == *name && spec.secret);
+            (redact::is_credential_param_name(name) || spec_is_secret).then_some(exposed)
+        }))
+    }
+
+    /// `message` with this component's resolved secret values, URL credentials,
+    /// and S3 error-body credential fields replaced by `***`. Dataset and
+    /// catalog errors that reach the status API, logs, or task history go
+    /// through this (or [`redact_error_source`]) so secret-derived values are
+    /// never interpolated into the text a user can read.
+    #[must_use]
+    pub fn redact_error_message(&self, message: &str) -> String {
+        redact::redact_error_message(message, &self.resolved_secret_values())
+    }
+
+    /// `source` with its displayed text passed through [`Self::redact_error_message`].
+    /// When the text does not change, the original error is kept so typed
+    /// matching on it still works.
+    #[must_use]
+    pub fn redact_error_source(
+        &self,
+        source: Box<dyn std::error::Error + Send + Sync>,
+    ) -> Box<dyn std::error::Error + Send + Sync> {
+        let text = source.to_string();
+        let redacted = self.redact_error_message(&text);
+        if redacted == text {
+            source
+        } else {
+            redacted.into()
         }
     }
 
@@ -1116,5 +1177,88 @@ mod test {
             params.get("api_key").expose().ok(),
             "the parked store should still have served the autoloaded secret"
         );
+    }
+
+    #[test]
+    fn redact_error_message_scrubs_a_connection_string_parse_echo() {
+        static SPECS: &[ParameterSpec] = &[ParameterSpec::component("connection_string").secret()];
+        const CANARY: &str = "CANARY_CONN_SECRET";
+        let connection_string =
+            format!("Driver={{PostgreSQL}};Server=db.example.com;Uid=user;Pwd={CANARY}");
+        let params = Parameters::new(
+            vec![(
+                "connection_string".to_string(),
+                SecretString::from(connection_string.clone()),
+            )],
+            "odbc",
+            SPECS,
+        );
+        let echoed =
+            format!("invalid connection string `{connection_string}`: keyword not supported");
+        let redacted = params.redact_error_message(&echoed);
+        assert!(
+            !redacted.contains(CANARY),
+            "resolved connection-string secret leaked: {redacted}"
+        );
+        assert!(
+            redacted.contains("***"),
+            "connection string should be replaced with ***: {redacted}"
+        );
+        assert!(redacted.contains("invalid connection string"), "{redacted}");
+    }
+
+    #[test]
+    fn redact_error_message_scrubs_a_gcs_401_service_account_key_echo() {
+        static SPECS: &[ParameterSpec] =
+            &[ParameterSpec::component("service_account_key").secret()];
+        const KEY: &str = concat!(
+            r#"{"type":"service_account","private_key_id":"gcs-repro-key-id-0001","#,
+            r#""private_key":"-----BEGIN PRIVATE KEY-----\nGCSREPROCANARY0001\n-----END PRIVATE KEY-----\n"}"#
+        );
+        let params = Parameters::new(
+            vec![(
+                "service_account_key".to_string(),
+                SecretString::from(KEY.to_string()),
+            )],
+            "gcs",
+            SPECS,
+        );
+        let echoed = format!(
+            "Client error with status 401 Unauthorized: Invalid Credentials invalid jwt {KEY}"
+        );
+        let redacted = params.redact_error_message(&echoed);
+        assert!(
+            !redacted.contains(KEY),
+            "resolved GCS service account key leaked: {redacted}"
+        );
+        assert!(
+            !redacted.contains("GCSREPROCANARY0001"),
+            "GCS private key canary leaked: {redacted}"
+        );
+        assert!(redacted.contains("401 Unauthorized"), "{redacted}");
+    }
+
+    #[test]
+    fn redact_error_message_keeps_auth_method_and_region() {
+        static SPECS: &[ParameterSpec] = &[
+            ParameterSpec::component("auth").secret(),
+            ParameterSpec::component("region").secret(),
+            ParameterSpec::component("key").secret(),
+        ];
+        const KEY: &str = "AKIAMINREPRO0000TEST";
+        let params = Parameters::new(
+            vec![
+                ("auth".to_string(), SecretString::from("iam_role")),
+                ("region".to_string(), SecretString::from("us-east-1")),
+                ("key".to_string(), SecretString::from(KEY)),
+            ],
+            "s3",
+            SPECS,
+        );
+        let message = "IAM role authentication failed in us-east-1 with auth iam_role; key AKIAMINREPRO0000TEST";
+        let redacted = params.redact_error_message(message);
+        assert!(!redacted.contains(KEY), "{redacted}");
+        assert!(redacted.contains("iam_role"), "{redacted}");
+        assert!(redacted.contains("us-east-1"), "{redacted}");
     }
 }
