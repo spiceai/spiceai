@@ -478,6 +478,78 @@ pub fn get_logical_plan_input_tables(plan: &LogicalPlan) -> HashSet<TableReferen
     table_names
 }
 
+/// `input_tables` with each table `plan` reads through a search table function
+/// added, together with its [`crate::search_function_dependency`]: the table set a
+/// results-cache entry for `plan` records.
+///
+/// A `text_search(docs, 'fox')` or `vector_search(docs, 'fox')` call is planned as
+/// a scan of the function's provider named after the call, so
+/// [`get_logical_plan_input_tables`] does not name `docs`. `searched_table` returns
+/// the table a scanned provider searches, or `None` for any other provider: the
+/// search providers are defined in crates this one cannot depend on. Recording
+/// `docs` lets a write to it evict the entry as it evicts a scan of `docs`, and the
+/// dependency lets a refresh of it evict the entry as it evicts the search cache's
+/// results. Subqueries are walked as [`get_logical_plan_input_tables`] walks them.
+#[must_use]
+pub fn with_search_function_dependencies(
+    plan: &LogicalPlan,
+    input_tables: &Arc<HashSet<TableReference>>,
+    searched_table: impl Fn(&dyn datafusion::catalog::TableProvider) -> Option<TableReference>,
+) -> Arc<HashSet<TableReference>> {
+    let mut searched = Vec::new();
+    collect_searched_tables(plan, &searched_table, &mut searched);
+    if searched.is_empty() {
+        return Arc::clone(input_tables);
+    }
+    let mut tables = HashSet::clone(input_tables);
+    for table in searched {
+        tables.insert(crate::search_function_dependency(&table));
+        tables.insert(table);
+    }
+    Arc::new(tables)
+}
+
+/// Collects the tables `plan` reads through a search table function, including
+/// through the plan of a view it scans, which is not inlined until the plan is
+/// analyzed.
+fn collect_searched_tables(
+    plan: &LogicalPlan,
+    searched_table: &impl Fn(&dyn datafusion::catalog::TableProvider) -> Option<TableReference>,
+    searched: &mut Vec<TableReference>,
+) {
+    // The closure is infallible, so the returned Result cannot be an error.
+    let _ = plan.apply_with_subqueries(|node| {
+        if let LogicalPlan::TableScan(scan) = node
+            && let Ok(provider) = datafusion::datasource::source_as_provider(&scan.source)
+        {
+            if let Some(table) = searched_table(provider.as_ref()) {
+                searched.push(table);
+            } else if let Some(view) = provider.get_logical_plan() {
+                collect_searched_tables(&view, searched_table, searched);
+            }
+        }
+        Ok(TreeNodeRecursion::Continue)
+    });
+}
+
+/// `tables` without the [`crate::search_function_dependency`] references, which
+/// name no table: the datasets a query reports.
+#[must_use]
+pub fn without_search_function_dependencies(
+    tables: Arc<HashSet<TableReference>>,
+) -> Arc<HashSet<TableReference>> {
+    if !tables.iter().any(crate::is_search_function_dependency) {
+        return tables;
+    }
+    Arc::new(
+        tables
+            .iter()
+            .filter(|table| !crate::is_search_function_dependency(table))
+            .cloned()
+            .collect(),
+    )
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     /// A nested view arriving over Flight must be cacheable.
@@ -886,6 +958,124 @@ pub(crate) mod tests {
             "a table read only through a subquery expression must still be recorded, \
              otherwise its cache entries can never be invalidated; sql={sql}"
         );
+    }
+
+    /// A stand-in for a search table function's provider: the rows of the table it
+    /// searches, and that table.
+    #[derive(Debug)]
+    struct SearchProvider {
+        table: TableReference,
+        rows: Arc<MemTable>,
+    }
+
+    #[async_trait::async_trait]
+    impl datafusion::catalog::TableProvider for SearchProvider {
+        fn schema(&self) -> arrow::datatypes::SchemaRef {
+            self.rows.schema()
+        }
+
+        fn table_type(&self) -> datafusion::datasource::TableType {
+            datafusion::datasource::TableType::Base
+        }
+
+        async fn scan(
+            &self,
+            state: &dyn datafusion::catalog::Session,
+            projection: Option<&Vec<usize>>,
+            filters: &[datafusion::prelude::Expr],
+            limit: Option<usize>,
+        ) -> datafusion::error::Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
+            self.rows.scan(state, projection, filters, limit).await
+        }
+    }
+
+    /// `text_search(tbl, query)`, planned as a scan of a [`SearchProvider`] for `tbl`.
+    #[derive(Debug)]
+    struct TextSearch;
+
+    impl datafusion::catalog::TableFunctionImpl for TextSearch {
+        fn call(
+            &self,
+            args: &[datafusion::prelude::Expr],
+        ) -> datafusion::error::Result<Arc<dyn datafusion::catalog::TableProvider>> {
+            let Some(datafusion::prelude::Expr::Column(column)) = args.first() else {
+                return datafusion::common::plan_err!("text_search takes a table");
+            };
+            let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+            Ok(Arc::new(SearchProvider {
+                table: TableReference::bare(column.name.as_str()),
+                rows: Arc::new(MemTable::try_new(schema, vec![vec![]])?),
+            }))
+        }
+    }
+
+    async fn plan_with_text_search(sql: &str) -> LogicalPlan {
+        let ctx = create_session_context();
+        ctx.register_udtf("text_search", Arc::new(TextSearch));
+        ctx.sql("CREATE VIEW zulu_docs AS SELECT id FROM text_search(docs, 'zulu')")
+            .await
+            .expect("Should create the view");
+        ctx.state()
+            .create_logical_plan(sql)
+            .await
+            .expect("Should parse SQL to logical plan")
+    }
+
+    fn search_provider_table(
+        provider: &dyn datafusion::catalog::TableProvider,
+    ) -> Option<TableReference> {
+        provider
+            .downcast_ref::<SearchProvider>()
+            .map(|provider| provider.table.clone())
+    }
+
+    /// A search table function's scan is named after the call, so the plan's input
+    /// tables miss the table it searches. The results cache records the table and
+    /// its search-function dependency, wherever the call is, so a write or a
+    /// refresh of the table evicts the result.
+    #[rstest::rstest]
+    #[case::from("SELECT id FROM text_search(docs, 'zulu')")]
+    #[case::join("SELECT s.id FROM text_search(docs, 'zulu') s JOIN customer c ON s.id = c.id")]
+    #[case::subquery_expression(
+        "SELECT * FROM customer WHERE id IN (SELECT id FROM text_search(docs, 'zulu'))"
+    )]
+    #[case::derived_table("SELECT count(*) FROM (SELECT id FROM text_search(docs, 'zulu')) t")]
+    #[case::view("SELECT id FROM zulu_docs")]
+    #[tokio::test]
+    async fn a_search_function_records_the_table_it_searches(#[case] sql: &str) {
+        let plan = plan_with_text_search(sql).await;
+        let input_tables = Arc::new(get_logical_plan_input_tables(&plan));
+        assert!(
+            !input_tables.contains(&TableReference::bare("docs")),
+            "the premise: the plan's input tables do not name the searched table; sql={sql}"
+        );
+
+        let tables = with_search_function_dependencies(&plan, &input_tables, search_provider_table);
+
+        let docs = TableReference::bare("docs");
+        assert!(tables.contains(&docs), "sql={sql}");
+        assert!(
+            tables.contains(&crate::search_function_dependency(&docs)),
+            "sql={sql}"
+        );
+        assert!(tables.is_superset(&input_tables), "sql={sql}");
+        let reported = without_search_function_dependencies(Arc::clone(&tables));
+        let mut expected: HashSet<TableReference> = HashSet::clone(&input_tables);
+        expected.insert(docs);
+        assert_eq!(*reported, expected, "sql={sql}");
+    }
+
+    /// A plan with no search table function keeps its table set, without a copy.
+    #[tokio::test]
+    async fn a_plan_without_a_search_function_keeps_its_tables() {
+        let plan = plan_with_text_search("SELECT * FROM customer").await;
+        let input_tables = Arc::new(get_logical_plan_input_tables(&plan));
+        let tables = with_search_function_dependencies(&plan, &input_tables, search_provider_table);
+        assert!(Arc::ptr_eq(&tables, &input_tables));
+        assert!(Arc::ptr_eq(
+            &without_search_function_dependencies(Arc::clone(&tables)),
+            &tables
+        ));
     }
 
     /// Drains `sql`-less canned batches through the caching wrapper and reports

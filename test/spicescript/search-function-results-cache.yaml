@@ -1,0 +1,91 @@
+name: search-function-results-cache
+duration: 0s
+description: >
+  A refresh evicts the SQL results read through `text_search`, as it evicts
+  `/v1/search` results, while SQL that only scans the dataset keeps its
+  `sql_results.item_ttl`. Right after a refresh adds the word to doc 5, the
+  cached `text_search` query, and one that calls it in a subquery, return a
+  MISS with doc 5, the same as `/v1/search`, and the scan cached before the
+  refresh is still a HIT. `rrf` is never cached.
+
+sources:
+  lake: { kind: files }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: search-function-results-cache
+  runtime:
+    caching:
+      sql_results: { enabled: true, item_ttl: 10m }
+      search_results: { enabled: true, item_ttl: 10m }
+  datasets:
+    - from: 'file://${sources.lake.path}/docs.csv'
+      name: docs
+      params: { file_format: csv }
+      acceleration: { enabled: true, engine: cayenne, mode: file, refresh_mode: full, primary_key: id }
+      columns:
+        - name: body
+          full_text_search: { enabled: true, row_id: [id] }
+
+steps:
+  - source-exec:
+      lake:
+        docs.csv: |
+          id,body
+          1,alpha report number 1
+          2,bravo report number 2
+          3,charlie report number 3
+          4,delta report number 4
+          5,echo report number 5
+          6,foxtrot report number 6
+          7,golf report number 7
+          8,hotel report number 8
+  - start: {}
+  - query: SELECT count(*) AS n FROM docs
+    expect: { rows: [['8']] }
+    eventually: 30s
+
+  - http: { method: POST, path: /v1/search, headers: { content-type: application/json }, body: '{"datasets": ["docs"], "text": "zulu", "keywords": ["zulu"], "limit": 5}' }
+    expect: { status: 200, json: [{ pointer: /results, length: 0 }] }
+  - http: { method: POST, path: /v1/sql, body: "SELECT id FROM text_search(docs, 'zulu') ORDER BY id" }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '[]' }
+  - http: { method: POST, path: /v1/sql, body: "SELECT id FROM text_search(docs, 'zulu') ORDER BY id" }
+    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '[]' }
+  - http: { method: POST, path: /v1/sql, body: "SELECT count(*) AS n FROM docs WHERE id IN (SELECT id FROM text_search(docs, 'zulu'))" }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '"n":0' }
+  - http: { method: POST, path: /v1/sql, body: "SELECT count(*) AS n FROM docs WHERE body LIKE '%zulu%'" }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '"n":0' }
+  - http: { method: POST, path: /v1/sql, body: "SELECT id FROM rrf(text_search(docs, 'zulu'), text_search(docs, 'zulu unique')) ORDER BY id" }
+    expect: { status: 200, lacks-headers: [results-cache-status], body-contains: '[]' }
+
+  - source-exec:
+      lake:
+        docs.csv: |
+          id,body
+          1,alpha report number 1 refreshed
+          2,bravo report number 2 refreshed
+          3,charlie report number 3 refreshed
+          4,delta report number 4 refreshed
+          5,zulu unique token after refresh
+          6,foxtrot report number 6 refreshed
+          7,golf report number 7 refreshed
+          8,hotel report number 8 refreshed
+  - refresh: docs
+  - http: { method: POST, path: /v1/sql, headers: { cache-control: no-cache }, body: "SELECT count(*) AS n FROM docs WHERE body LIKE '%refreshed%'" }
+    expect: { status: 200, body-contains: '"n":7' }
+    eventually: 30s
+
+  - http: { method: POST, path: /v1/search, headers: { content-type: application/json }, body: '{"datasets": ["docs"], "text": "zulu", "keywords": ["zulu"], "limit": 5}' }
+    expect: { status: 200, json: [{ pointer: /results, length: 1 }, { pointer: /results/0/primary_key/id, equals: 5 }] }
+  - http: { method: POST, path: /v1/sql, body: "SELECT id FROM text_search(docs, 'zulu') ORDER BY id" }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '[{"id":5}]' }
+  - http: { method: POST, path: /v1/sql, body: "SELECT id FROM text_search(docs, 'zulu') ORDER BY id" }
+    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '[{"id":5}]' }
+  - http: { method: POST, path: /v1/sql, body: "SELECT count(*) AS n FROM docs WHERE id IN (SELECT id FROM text_search(docs, 'zulu'))" }
+    expect: { status: 200, headers: { results-cache-status: MISS }, body-contains: '"n":1' }
+  # A refresh leaves SQL that only scans the dataset to its `item_ttl`.
+  - http: { method: POST, path: /v1/sql, body: "SELECT count(*) AS n FROM docs WHERE body LIKE '%zulu%'" }
+    expect: { status: 200, headers: { results-cache-status: HIT }, body-contains: '"n":0' }
+  - http: { method: POST, path: /v1/sql, body: "SELECT id FROM rrf(text_search(docs, 'zulu'), text_search(docs, 'zulu unique')) ORDER BY id" }
+    expect: { status: 200, lacks-headers: [results-cache-status], body-contains: '[{"id":5}]' }

@@ -66,9 +66,12 @@ pub use utils::RESPONSE_STATUS_COLUMN;
 pub use utils::batches_boundable;
 pub use utils::batches_cacheable;
 pub use utils::filter_transient_error_responses;
-pub use utils::get_logical_plan_input_tables;
 pub use utils::plan_saw_transient_http_failure;
 pub use utils::to_cached_record_batch_stream;
+pub use utils::{
+    get_logical_plan_input_tables, with_search_function_dependencies,
+    without_search_function_dependencies,
+};
 
 /// Stable [`datafusion::logical_expr::UserDefinedLogicalNodeCore::name`] values for
 /// every Spice logical-plan extension node that performs (or dispatches) a write,
@@ -182,6 +185,38 @@ impl AsTableRefs for LogicalPlan {
 /// (`runtime-datafusion -> search -> datafusion-optimizer-rules -> cache`).
 pub const SPICE_DEFAULT_CATALOG: &str = "spice";
 pub const SPICE_DEFAULT_SCHEMA: &str = "public";
+
+/// Prefix of the catalog in a [`search_function_dependency`] reference.
+const SEARCH_FUNCTION_DEPENDENCY_PREFIX: &str = "spice.search_function:";
+
+/// The reference a SQL result records for a table it reads through a search table
+/// function, such as the `docs` of `text_search(docs, 'fox')`.
+///
+/// A refresh invalidates search results but leaves SQL results to age out on
+/// `item_ttl`. A SQL result read through a search function is a search result, so
+/// [`Caching::invalidate_for_refresh`] evicts the results that record this reference
+/// for the refreshed table, while results that only scan the table keep their TTL.
+/// The reference is fully qualified under a catalog no table has, so it never
+/// matches the table itself.
+#[must_use]
+pub fn search_function_dependency(table: &TableReference) -> TableReference {
+    TableReference::full(
+        format!(
+            "{SEARCH_FUNCTION_DEPENDENCY_PREFIX}{}",
+            table.catalog().unwrap_or(SPICE_DEFAULT_CATALOG)
+        ),
+        table.schema().unwrap_or(SPICE_DEFAULT_SCHEMA),
+        table.table(),
+    )
+}
+
+/// Whether `table` is a [`search_function_dependency`] rather than a table.
+#[must_use]
+pub fn is_search_function_dependency(table: &TableReference) -> bool {
+    table
+        .catalog()
+        .is_some_and(|catalog| catalog.starts_with(SEARCH_FUNCTION_DEPENDENCY_PREFIX))
+}
 
 /// Returns `true` if `target` refers to the same physical table as any reference
 /// in `stored`, after resolving both sides to fully-qualified
@@ -593,9 +628,10 @@ impl Caching {
         first_error([results, self.invalidate_for_refresh(table_ref).await])
     }
 
-    /// Invalidates plans and search results after a refresh.
+    /// Invalidates plans and search results after a refresh, including the SQL
+    /// results read through a search table function over the table.
     ///
-    /// SQL results deliberately age out on `item_ttl` and
+    /// Other SQL results deliberately age out on `item_ttl` and
     /// `stale_while_revalidate_ttl`, so a refresh does not turn every dependent
     /// entry into a miss at the same instant.
     ///
@@ -606,11 +642,21 @@ impl Caching {
             Some(plans_cache) => plans_cache.invalidate_for_table(table_ref.clone()).await,
             None => Ok(()),
         };
+        // SQL results read through a search table function follow the search
+        // cache: see `search_function_dependency`.
+        let search_function_results = match &self.results {
+            Some(results_cache) => {
+                results_cache
+                    .invalidate_search_function_results(&table_ref)
+                    .await
+            }
+            None => Ok(()),
+        };
         let search = match &self.search {
             Some(search_cache) => search_cache.invalidate_for_table(table_ref).await,
             None => Ok(()),
         };
-        first_error([plans, search])
+        first_error([plans, search_function_results, search])
     }
 
     /// Drives housekeeping on every configured cache. SQL results expire stale
@@ -651,7 +697,9 @@ impl Caching {
 /// Records, per table, when that table's contents last changed.
 ///
 /// Client writes (DML and Flight `do_put`), dataset reload and unload stamp
-/// this clock. Accelerated refresh, CDC and retention do not.
+/// this clock. Accelerated refresh, CDC and retention stamp only a table's
+/// [`search_function_dependency`], which only results read through a search
+/// table function record.
 ///
 /// Eviction removes resident entries, but an in-flight query can publish after
 /// eviction completes. Every hit therefore consults the clock: an entry whose
@@ -812,6 +860,10 @@ pub struct QueryResultsCacheProvider {
     /// instance, not a fresh [`get_hash_builder`] call.
     hash_builder: HashBuilder,
     table_changes: TableChangeClock,
+    /// Set before the first result read through a search table function is
+    /// stored: until then no entry records a [`search_function_dependency`], and
+    /// [`Self::invalidate_search_function_results`] skips the walk.
+    stores_search_function_results: std::sync::atomic::AtomicBool,
 }
 
 impl std::fmt::Debug for QueryResultsCacheProvider {
@@ -887,6 +939,7 @@ impl QueryResultsCacheProvider {
             hashing_algorithm: config.hashing_algorithm,
             hash_builder,
             table_changes: TableChangeClock::default(),
+            stores_search_function_results: std::sync::atomic::AtomicBool::new(false),
         };
 
         Ok(cache_provider)
@@ -960,6 +1013,7 @@ impl QueryResultsCacheProvider {
         raw_key: &RawCacheKey,
         result: CachedQueryResult,
     ) -> Result<()> {
+        self.note_stored(&result);
         let res = self.cache.put_raw_key(&raw_key.as_u64(), result).await;
         Ok(res)
     }
@@ -976,6 +1030,7 @@ impl QueryResultsCacheProvider {
         result: CachedQueryResult,
         weight: usize,
     ) -> Result<()> {
+        self.note_stored(&result);
         self.cache
             .put_raw_key_with_weight(&raw_key.as_u64(), result, weight)
             .await;
@@ -1153,6 +1208,50 @@ impl QueryResultsCacheProvider {
     ///
     /// # Errors
     /// Returns an error if cache invalidation fails.
+    /// Evicts the results read through a search table function over `table`, the
+    /// ones that record its [`search_function_dependency`], as a refresh of
+    /// `table` evicts its search results.
+    ///
+    /// The dependency is stamped on the table-change clock first, as
+    /// [`Self::invalidate_for_table`] stamps a table, so a search whose read began
+    /// before the refresh is not served even when it is stored after the walk.
+    /// It is not a table invalidation: `results_cache_table_invalidations` counts
+    /// client writes, reloads and unloads. Until a result read through a search
+    /// function has been stored, no entry can match, so the walk over the whole
+    /// cache, which a refresh did not pay before, is skipped.
+    ///
+    /// # Errors
+    ///
+    /// If the cache invalidation fails.
+    pub async fn invalidate_search_function_results(&self, table: &TableReference) -> Result<()> {
+        let dependency = search_function_dependency(table);
+        self.table_changes
+            .record_change(&dependency, std::time::Instant::now());
+        if !self
+            .stores_search_function_results
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Ok(());
+        }
+        self.cache.invalidate_for_table(dependency).await
+    }
+
+    /// Records, before `result` is stored, whether it was read through a search
+    /// table function (see [`Self::invalidate_search_function_results`]).
+    fn note_stored(&self, result: &CachedQueryResult) {
+        if !self
+            .stores_search_function_results
+            .load(std::sync::atomic::Ordering::Relaxed)
+            && result
+                .input_tables
+                .iter()
+                .any(is_search_function_dependency)
+        {
+            self.stores_search_function_results
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
     pub async fn invalidate_for_table(&self, table_name: TableReference) -> Result<()> {
         // Stamp before evicting: a writer whose read began before this point must
         // be rejected even if it publishes after the eviction has finished.
@@ -1214,6 +1313,7 @@ impl QueryResultsCacheProvider {
         result: CachedQueryResult,
         weight: usize,
     ) -> Result<bool> {
+        self.note_stored(&result);
         let read_started_at = result.read_started_at;
         let stored = self
             .cache
@@ -1754,6 +1854,140 @@ mod tests {
             "refresh evicts dependent plans"
         );
         assert_eq!(search_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// A refresh evicts the SQL results read through a search table function over
+    /// the table, as it does search results, and leaves the results that only scan
+    /// the table to their TTL.
+    #[tokio::test]
+    async fn refresh_evicts_results_read_through_a_search_function_over_the_table() {
+        use arrow::datatypes::{DataType, Field, Schema};
+
+        let results = Arc::new(
+            QueryResultsCacheProvider::try_new(&config_with_stale_window("5m"), Box::new([]))
+                .expect("valid provider"),
+        );
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let searched_at = |table: TableReference, read_started_at: Instant| {
+            let schema = Arc::clone(&schema);
+            async move {
+                result::query::CachedQueryResult::from_batches(
+                    vec![arrow::array::RecordBatch::new_empty(Arc::clone(&schema))],
+                    schema,
+                    Arc::new(HashSet::from([search_function_dependency(&table), table])),
+                    Instant::now(),
+                    read_started_at,
+                    None,
+                )
+                .await
+                .expect("valid cached result")
+            }
+        };
+        let searched = |table: TableReference| searched_at(table, Instant::now());
+        let scanned = RawCacheKey::new(1);
+        let searched_docs = RawCacheKey::new(2);
+        let searched_other = RawCacheKey::new(3);
+        results
+            .put_raw_key(&scanned, cached_result_for("docs", Instant::now()).await)
+            .await
+            .expect("store result");
+        results
+            .put_raw_key(
+                &searched_docs,
+                searched(TableReference::full("spice", "public", "docs")).await,
+            )
+            .await
+            .expect("store result");
+        results
+            .put_raw_key(
+                &searched_other,
+                searched(TableReference::bare("other")).await,
+            )
+            .await
+            .expect("store result");
+
+        let caching = Caching::new().with_results_cache(Arc::clone(&results));
+        let read_before_refresh = Instant::now();
+        caching
+            .invalidate_for_refresh(TableReference::bare("docs"))
+            .await
+            .expect("refresh invalidation");
+
+        assert!(
+            results
+                .get_raw_key(&searched_docs)
+                .await
+                .expect("lookup result")
+                .is_none(),
+            "a refresh of docs evicts a result read through a search function over docs"
+        );
+        assert!(
+            results
+                .get_raw_key(&scanned)
+                .await
+                .expect("lookup result")
+                .is_some(),
+            "a refresh leaves a result that only scans docs to its TTL"
+        );
+        assert!(
+            results
+                .get_raw_key(&searched_other)
+                .await
+                .expect("lookup result")
+                .is_some(),
+            "a refresh of docs leaves a search over another table"
+        );
+        // A search over docs that read before the refresh and is stored after the
+        // walk is not served either.
+        let late = RawCacheKey::new(4);
+        results
+            .put_raw_key(
+                &late,
+                searched_at(TableReference::bare("docs"), read_before_refresh).await,
+            )
+            .await
+            .expect("store result");
+        assert!(
+            results
+                .get_raw_key(&late)
+                .await
+                .expect("lookup result")
+                .is_none(),
+            "a search read before the refresh is not served"
+        );
+        assert!(!is_search_function_dependency(&TableReference::bare(
+            "docs"
+        )));
+        assert!(is_search_function_dependency(&search_function_dependency(
+            &TableReference::bare("docs")
+        )));
+    }
+
+    /// Before any result read through a search function is stored, a refresh
+    /// skips the walk over the results cache but still stamps the dependency, so
+    /// the first such result, read before the refresh and stored after it, is not
+    /// served.
+    #[tokio::test]
+    async fn refresh_before_any_search_function_result_still_rejects_an_older_read() {
+        let results = Arc::new(
+            QueryResultsCacheProvider::try_new(&config_with_stale_window("5m"), Box::new([]))
+                .expect("valid provider"),
+        );
+        let caching = Caching::new().with_results_cache(Arc::clone(&results));
+        let read_started_at = Instant::now();
+        caching
+            .invalidate_for_refresh(TableReference::bare("docs"))
+            .await
+            .expect("refresh invalidation");
+        let docs = TableReference::bare("docs");
+        assert!(results.tables_changed_since(
+            &HashSet::from([search_function_dependency(&docs)]),
+            read_started_at
+        ));
+        assert!(
+            !results.tables_changed_since(&HashSet::from([docs]), read_started_at),
+            "a refresh leaves the table itself unstamped"
+        );
     }
 
     /// Read-start age prevents storing results dead on arrival.
