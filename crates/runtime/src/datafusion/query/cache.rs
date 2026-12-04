@@ -4045,6 +4045,115 @@ body: SELECT CAST(random() * 1000000000000 AS BIGINT) AS v
         }
     }
 
+    /// Registers an in-memory `orders` table: customer 1 has three orders and
+    /// customer 2 has two, so a per-customer count tells the two apart.
+    fn register_orders_by_customer(df: &Arc<DataFusion>, name: &'static str) {
+        let schema = Arc::new(arrow::datatypes::Schema::new(vec![
+            arrow::datatypes::Field::new("customer_id", arrow::datatypes::DataType::Int64, false),
+        ]));
+        let batch = arrow::array::RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int64Array::from(vec![1, 1, 1, 2, 2]))],
+        )
+        .expect("valid batch");
+        let table = datafusion::datasource::MemTable::try_new(schema, vec![vec![batch]])
+            .expect("valid mem table");
+        df.ctx
+            .register_table(TableReference::bare(name), Arc::new(table))
+            .expect("should register table");
+    }
+
+    /// Runs `sql` with `$1` bound to `param` under `request_context` and
+    /// returns the cache status and the first `Int64` value.
+    async fn run_i64_query_with_param(
+        df: &Arc<DataFusion>,
+        request_context: &Arc<RequestContext>,
+        sql: &str,
+        param: i64,
+    ) -> (CacheStatus, i64) {
+        let result = Arc::clone(request_context)
+            .scope(
+                QueryBuilder::new(sql, Arc::clone(df))
+                    .parameters(Some(ParamValues::from(vec![ScalarValue::Int64(Some(
+                        param,
+                    ))])))
+                    .build()
+                    .run(),
+            )
+            .await
+            .expect("query should succeed");
+        let status = result.cache_status;
+        let records = result.collect_batches().await.expect("should collect");
+        let value = records[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("must read i64 array")
+            .value(0);
+        (status, value)
+    }
+
+    /// Regression for v2.4.3: a `Spice-Cache-Key` reused for the same
+    /// parameterized SQL with `$1 = 1` and then `$1 = 2` served customer 1's
+    /// count to customer 2. From v2.4.4 the client key is scoped to the SQL
+    /// text and its bound parameters, so each parameter value is its own MISS
+    /// with its own rows, and an unrelated query under the same key is a MISS
+    /// too.
+    #[tokio::test]
+    async fn test_client_cache_key_with_bound_parameter_returns_each_parameters_rows() {
+        const SQL: &str = "SELECT count(*) FROM key_param_orders WHERE customer_id = $1";
+        for key_type in [
+            spicepod::component::caching::CacheKeyType::Plan,
+            spicepod::component::caching::CacheKeyType::Sql,
+        ] {
+            let df = prepare_runtime(Some(SQLResultsCacheConfig {
+                item_ttl: Some("10m".to_string()),
+                cache_key_type: key_type,
+                ..Default::default()
+            }))
+            .await;
+            register_orders_by_customer(&df, "key_param_orders");
+            let request_context = create_test_request_context(
+                CacheControl::Cache(CacheKeyType::ClientSupplied),
+                Some("ck_cust".to_string()),
+            );
+
+            assert_eq!(
+                run_i64_query_with_param(&df, &request_context, SQL, 1).await,
+                (CacheStatus::CacheMiss, 3),
+                "{key_type:?}: $1 = 1 populates its own entry"
+            );
+            assert_eq!(
+                run_i64_query_with_param(&df, &request_context, SQL, 2).await,
+                (CacheStatus::CacheMiss, 2),
+                "{key_type:?}: $1 = 2 under the same key must not be served $1 = 1's rows"
+            );
+            assert_eq!(
+                run_i64_query_with_param(&df, &request_context, SQL, 1).await,
+                (CacheStatus::CacheHit, 3),
+                "{key_type:?}: $1 = 1's repeat is served its own entry"
+            );
+            assert_eq!(
+                run_i64_query_with_param(&df, &request_context, SQL, 2).await,
+                (CacheStatus::CacheHit, 2),
+                "{key_type:?}: $1 = 2's repeat is served its own entry"
+            );
+
+            let (status, value) = Arc::clone(&request_context)
+                .scope(run_i64_query(
+                    &df,
+                    "SELECT count(*) FROM key_param_orders",
+                    ResultsCacheMode::Default,
+                ))
+                .await;
+            assert_eq!(
+                (status, value),
+                (CacheStatus::CacheMiss, 5),
+                "{key_type:?}: unrelated SQL under the same key is its own MISS"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn test_stale_while_revalidate_complete_lifecycle() {
         // This test validates the complete stale-while-revalidate lifecycle:
