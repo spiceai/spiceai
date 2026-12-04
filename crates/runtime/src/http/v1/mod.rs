@@ -67,7 +67,7 @@ use crate::{
             schema_has_union_columns, single_line, transaction_statements, write_to_json_string,
         },
     },
-    egress::{EgressAccount, collect_reserved},
+    egress::{CollectError, EgressAccount, collect_reserved},
     http::server_timing::ServerTiming,
     status::ComponentStatus,
 };
@@ -424,10 +424,10 @@ async fn transaction_to_http_response(
 fn transaction_error_to_response(error: TransactionError) -> Response {
     match error {
         TransactionError::Rejected(message) => sql_error_response(message, SqlErrorKind::General),
-        TransactionError::Plan(e) => {
+        TransactionError::Plan(e) | TransactionError::Stream(e) => {
             sql_error_response(e.to_string(), SqlErrorKind::of_datafusion_error(&e))
         }
-        TransactionError::Stream(e) => buffered_error_response(&e),
+        TransactionError::ResultTooLarge(e) => too_large_to_buffer_response(&e),
         TransactionError::Query(e) => {
             sql_error_response(e.to_string(), SqlErrorKind::of_query_error(&e))
         }
@@ -585,7 +585,10 @@ where
 {
     match collect_buffered(data_stream, format, memory_pool).await {
         Ok((data, reservation)) => render_reserved(data, reservation, cache_status, format).await,
-        Err(e) => buffered_error_response(&e),
+        Err(CollectError::Refused(e)) => too_large_to_buffer_response(&e),
+        Err(CollectError::Stream(e)) => {
+            sql_error_response(e.to_string(), SqlErrorKind::of_datafusion_error(&e))
+        }
     }
 }
 
@@ -597,14 +600,16 @@ async fn collect_buffered<S, B>(
     data_stream: S,
     format: ResponseMimeType,
     memory_pool: &Arc<dyn MemoryPool>,
-) -> Result<(Vec<RecordBatch>, MemoryReservation), DataFusionError>
+) -> Result<(Vec<RecordBatch>, MemoryReservation), CollectError>
 where
     S: Stream<Item = Result<B, DataFusionError>>,
     B: Borrow<RecordBatch>,
 {
     let reservation = MemoryConsumer::new("http_buffered_response").register(memory_pool);
     let data = collect_reserved(data_stream, &reservation).await?;
-    reservation.try_grow(rendered_bytes(format, &data))?;
+    reservation
+        .try_grow(rendered_bytes(format, &data))
+        .map_err(CollectError::Refused)?;
     Ok((data, reservation))
 }
 
@@ -633,14 +638,12 @@ async fn render_reserved(
     response
 }
 
-fn buffered_error_response(e: &DataFusionError) -> Response {
-    let kind = SqlErrorKind::of_datafusion_error(e);
-    let message = if matches!(kind, SqlErrorKind::ResourcesExhausted) {
-        too_large_to_buffer_message(e)
-    } else {
-        e.to_string()
-    };
-    sql_error_response(message, kind)
+/// The response for a result the query memory pool refused to buffer.
+fn too_large_to_buffer_response(e: &DataFusionError) -> Response {
+    sql_error_response(
+        too_large_to_buffer_message(e),
+        SqlErrorKind::of_datafusion_error(e),
+    )
 }
 
 /// The message for a result the query memory pool refused to buffer.
@@ -1543,6 +1546,48 @@ mod tests {
         assert_eq!(body.as_ref(), br#"[{"value":42}]"#);
     }
 
+    /// A query that runs out of memory while it executes, before any result is
+    /// buffered, reports its own error in every format, alone or in a
+    /// transaction: the response buffer was not what the pool refused.
+    #[tokio::test]
+    async fn a_query_out_of_memory_is_not_reported_as_a_result_too_large_to_buffer() {
+        let join = "SELECT count(*) AS n FROM generate_series(1, 200000) AS a(x) \
+                    JOIN generate_series(1, 200000) AS b(y) ON a.x = b.y";
+        for sql in [join.to_string(), format!("BEGIN; {join}; COMMIT")] {
+            for format in [ResponseMimeType::Plain, ResponseMimeType::Json] {
+                let df = Arc::new(
+                    DataFusionBuilder::new(
+                        RuntimeStatus::new(),
+                        Arc::new(AcceleratorEngineRegistry::new()),
+                        tokio::runtime::Handle::current(),
+                    )
+                    .memory_limit(Some(1 << 20))
+                    .build(),
+                );
+                let response =
+                    sql_to_http_response(df, Arc::from(sql.as_str()), None, format, false).await;
+                let status = response.status();
+                let body = axum::body::to_bytes(response.into_body(), 64 << 10)
+                    .await
+                    .expect("body");
+                let body = String::from_utf8_lossy(&body);
+                assert_eq!(
+                    status,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "{format:?} `{sql}`: {body}"
+                );
+                assert!(
+                    body.contains("Resources exhausted") && body.contains("HashJoin"),
+                    "{format:?} `{sql}`: the error names the operator: `{body}`"
+                );
+                assert!(
+                    !body.contains("too large to buffer"),
+                    "{format:?} `{sql}`: `{body}`"
+                );
+            }
+        }
+    }
+
     /// A transaction's final result is reserved from the query memory pool: a
     /// 600 KB value fits a 1 MiB pool as JSON, but not with its rendered
     /// `text/plain` table, and not as JSON in a 256 KiB pool.
@@ -1579,7 +1624,7 @@ mod tests {
         .await;
         assert!(matches!(
             refused,
-            Err(TransactionError::Stream(
+            Err(TransactionError::ResultTooLarge(
                 DataFusionError::ResourcesExhausted(_)
             ))
         ));

@@ -1007,7 +1007,9 @@ pub(crate) fn transaction_error_to_status(error: query::TransactionError) -> Sta
     use query::TransactionError;
     match error {
         TransactionError::Rejected(message) => Status::invalid_argument(message),
-        TransactionError::Plan(e) | TransactionError::Stream(e) => handle_datafusion_error(&e),
+        TransactionError::Plan(e)
+        | TransactionError::Stream(e)
+        | TransactionError::ResultTooLarge(e) => handle_datafusion_error(&e),
         TransactionError::Query(e) => handle_query_error(e),
         TransactionError::Conflict { table } => Status::aborted(format!(
             "transaction write conflict on '{table}': a participant table changed since the transaction started; retry"
