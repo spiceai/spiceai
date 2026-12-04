@@ -77,6 +77,7 @@ mod api;
 mod background;
 mod checks;
 mod cluster;
+mod container_host;
 mod generators;
 mod load;
 mod plan;
@@ -545,6 +546,17 @@ struct Instance {
     spicepod_yaml: String,
     /// The rendered spicepod, which `patch:` on a start changes.
     spicepod: Value,
+    /// The name and port host-network source containers reach `spiced` at,
+    /// when it is a name, which the spicepod a `spiced` with the HTTP `Host`
+    /// policy is served lets in (see [`container_host`]).
+    container_host: Option<container_host::ContainerHost>,
+    /// The host list the spicepod file on disk carries `container_host`'s
+    /// entry in, because the runner wrote it served; none before the first
+    /// served write and once a `spice` rewrite dropped it.
+    served_entry: Option<container_host::Joined>,
+    /// The binaries this instance runs (its target, and the one it starts on)
+    /// that have the HTTP `Host` policy, when `container_host` is set.
+    host_policy_binaries: Vec<PathBuf>,
     /// Where its bridged executors reach this machine (see
     /// [`crate::spiced::ContainerRun::bridge`]); every rendering of the
     /// spicepod names sources there.
@@ -643,6 +655,34 @@ struct BackgroundStats {
 impl Instance {
     fn sql(&self, text: &str) -> Result<String> {
         template::substitute_text(text, &self.context)
+    }
+
+    /// The spicepod `spiced` is given when it starts or its spicepod is
+    /// rewritten: the instance's, letting in the name host-network containers
+    /// post to it by. A `spiced` without the HTTP `Host` policy, such as a
+    /// release before it, is given the instance's as it is: it refuses a
+    /// spicepod that sets `runtime.allowed_hosts`.
+    /// Records which host list, if any, the written file carries the entry in,
+    /// so that a `spice` command's rewrite of it forgets only an entry that is
+    /// really there.
+    fn served_spicepod_yaml(&mut self) -> Result<String> {
+        let (yaml, joined) = container_host::served_with_entry(
+            &self.spicepod,
+            &self.spicepod_yaml,
+            self.served_container_host(),
+            self.spiced.extra_args(),
+        )?;
+        let yaml = yaml.into_owned();
+        self.served_entry = joined;
+        Ok(yaml)
+    }
+
+    /// The container host the spicepod is served with: none for a `spiced`
+    /// without the HTTP `Host` policy.
+    fn served_container_host(&self) -> Option<&container_host::ContainerHost> {
+        self.container_host
+            .as_ref()
+            .filter(|_| self.host_policy_binaries.contains(&self.spiced.binary))
     }
 
     /// The `spiced` a step reaches: the one its `on:` names, else the one its
@@ -1237,6 +1277,8 @@ async fn create_instances(
         "host.docker.internal".to_string()
     };
     let mut instances = Vec::new();
+    // Whether each binary has the HTTP `Host` policy, read once per binary.
+    let mut host_policy: BTreeMap<PathBuf, bool> = BTreeMap::new();
     // The `--spiced` target of each instance, in `instances` order.
     let mut instance_targets: Vec<String> = Vec::new();
     // A shared source's namespace, created by the first instance.
@@ -1297,6 +1339,15 @@ async fn create_instances(
             // the script's (a CDC sink). `spiced` requires it when this runner binds it beyond
             // loopback; see `wide_listener` below.
             let instance_api_key = format!("spicescript-{run_id}-{index}");
+            // The HTTP port is picked here, on the address `ProbeAddresses` gives it, so the
+            // host list entry a host-network source container is let in by names the port
+            // `spiced` really serves.
+            let http_port = crate::docker::free_port_on(probe.http)?;
+            let container_host = if script.sources.values().any(|s| s.host_network) {
+                container_host::ContainerHost::named(&host_from_container, http_port)
+            } else {
+                None
+            };
             // Spice derives replication slot names from this, so instances
             // sharing a source do not take each other's slots.
             let instance_id = format!("{run_id}-{index}");
@@ -1305,7 +1356,7 @@ async fn create_instances(
                 "matrix": combo,
                 "variant": { "name": variant_name },
                 "instance": { "name": label, "id": instance_id, "dir": dir.display().to_string(), "api_key": instance_api_key, "port": crate::docker::free_port_on(probe.node)?,
-                    "executor_port": crate::docker::free_port_on(probe.node)?, "http_port": crate::docker::free_port_on(probe.http)?,
+                    "executor_port": crate::docker::free_port_on(probe.node)?, "http_port": http_port,
                     "flight_port": crate::docker::free_port_on(probe.flight)?,
                     "host_from_container": host_from_container },
                 "script": { "dir": std::path::absolute(&script.dir)?.display().to_string() },
@@ -1412,6 +1463,21 @@ async fn create_instances(
                 .or(release_binary)
                 .cloned()
                 .unwrap_or_else(|| target.binary.clone());
+            let mut host_policy_binaries = Vec::new();
+            if container_host.is_some() {
+                for binary in [&first_binary, &target.binary] {
+                    let has = if let Some(has) = host_policy.get(binary) {
+                        *has
+                    } else {
+                        let has = container_host::has_host_policy(binary).await;
+                        host_policy.insert(binary.clone(), has);
+                        has
+                    };
+                    if has && !host_policy_binaries.contains(binary) {
+                        host_policy_binaries.push(binary.clone());
+                    }
+                }
+            }
             let executor_count = script.defaults.cluster.as_ref().map_or(1, |c| c.executors);
             let spare_count = script.defaults.cluster.as_ref().map_or(0, |c| c.spare);
             let cluster_args = if cluster {
@@ -1520,6 +1586,9 @@ async fn create_instances(
                 executors,
                 spicepod_yaml,
                 spicepod,
+                container_host,
+                served_entry: None,
+                host_policy_binaries,
                 bridge,
                 namespaces,
                 broken: None,
@@ -2046,9 +2115,15 @@ fn when_matches(when: &Map<String, Value>, combo: &Map<String, Value>) -> bool {
 /// The value of a `--role` in `spiced` arguments, given as `--role <role>` or
 /// `--role=<role>`.
 fn role_arg(args: &[String]) -> Option<&str> {
+    arg_value(args, "--role")
+}
+
+/// The value of the first `flag` in `spiced` arguments, given as
+/// `<flag> <value>` or `<flag>=<value>`.
+fn arg_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
     args.iter()
         .enumerate()
-        .find_map(|(i, arg)| match arg.strip_prefix("--role") {
+        .find_map(|(i, arg)| match arg.strip_prefix(flag) {
             Some("") => args.get(i + 1).map(String::as_str),
             Some(value) => value.strip_prefix('='),
             None => None,

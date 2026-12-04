@@ -322,6 +322,11 @@ impl Spiced {
         self.extra_args = args;
     }
 
+    /// The arguments `spiced` is given on every start.
+    pub fn extra_args(&self) -> &[String] {
+        &self.extra_args
+    }
+
     /// Connects over TLS, trusting `ca`, from now on.
     pub fn set_tls(&mut self, ca: Option<PathBuf>) -> Result<()> {
         self.tls_ca = ca;

@@ -164,6 +164,7 @@ pub(crate) fn describe(err: &TransactionError) -> String {
         TransactionError::Plan(e) => format!("Plan({e})"),
         TransactionError::Query(e) => format!("Query({e})"),
         TransactionError::Stream(e) => format!("Stream({e})"),
+        TransactionError::ResultTooLarge(e) => format!("ResultTooLarge({e})"),
         TransactionError::Conflict { table } => format!("Conflict({table})"),
         TransactionError::Publish(m) => format!("Publish({m})"),
     }
