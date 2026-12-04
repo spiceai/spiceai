@@ -767,9 +767,10 @@ pub(crate) mod tests {
             .into_iter()
             .map(|(_, address)| {
                 let doc: tantivy::TantivyDocument = searcher.doc(address).expect("stored doc");
-                tantivy::schema::OwnedValue::from(doc.get_first(id).expect("stored id"))
-                    .as_i64()
-                    .expect("i64 id")
+                match tantivy::schema::OwnedValue::from(doc.get_first(id).expect("stored id")) {
+                    tantivy::schema::OwnedValue::I64(id) => id,
+                    other => panic!("expected an i64 id, got {other:?}"),
+                }
             })
             .collect()
     }

@@ -994,6 +994,8 @@ mod tests {
     /// search, changed between index builds of the same data).
     #[tokio::test]
     async fn reciprocal_rank_fusion_ranks_tied_candidates_by_primary_key() {
+        use arrow::array::Array;
+
         let candidates = |ids: &[&str]| {
             let batch = RecordBatch::try_from_iter(vec![
                 (

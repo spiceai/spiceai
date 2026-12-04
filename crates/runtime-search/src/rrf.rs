@@ -968,9 +968,10 @@ impl ReciprocalRankFusion {
             .clone()
             .or(Self::infer_join_key(per_table_pks.as_slice()));
 
-        let rank_tie_break = join_key
-            .clone()
-            .unwrap_or_else(|| col(RRF_ROW_ID_COLUMN_NAME));
+        let rank_tie_break = join_key.as_ref().map_or_else(
+            || RRF_ROW_ID_COLUMN_NAME.to_string(),
+            |key| key.qualified_name().1,
+        );
 
         let prepared_dfs: Vec<DataFrame> = search_dfs
             .into_iter()
@@ -1050,7 +1051,12 @@ impl ReciprocalRankFusion {
                 // subqueries carry conflicting pre-existing sort orders.
                 .repartition(Partitioning::RoundRobinBatch(1))?;
 
-                Self::with_rank(df_with_id, rank_tie_break.clone())
+                // A `join_key` naming no column is reported when the results are fused.
+                let tie_break = df_with_id
+                    .schema()
+                    .has_column_with_unqualified_name(&rank_tie_break)
+                    .then(|| ident(&rank_tie_break));
+                Self::with_rank(df_with_id, tie_break)
                     .and_then(|df| df.alias(&format!("search_{i}")))
             })
             .collect::<Result<Vec<_>>>()?;
@@ -1122,13 +1128,14 @@ impl ReciprocalRankFusion {
         a.join_on(b, JoinType::Full, vec![key_a.eq(key_b)])
     }
 
-    // Window and rank a search subquery by its `_score` field.
-    // Rank rows by `_score` descending. Rows tied on score are ranked by `tie_break` ascending
+    // Window and rank a search subquery: by `_score` descending. Rows tied on score are ranked by `tie_break` ascending
     // (the join key), not by the order the search returned them in: a full-text index orders
     // tied rows by where it wrote them, which differs between builds of the same data.
-    fn with_rank(df: DataFrame, tie_break: Expr) -> Result<DataFrame> {
+    fn with_rank(df: DataFrame, tie_break: Option<Expr>) -> Result<DataFrame> {
+        let mut order = vec![col("_score").sort(false, false)];
+        order.extend(tie_break.map(|key| key.sort(true, true)));
         let rank_expr = row_number()
-            .order_by(vec![col("_score").sort(false, false), tie_break.sort(true, true)])
+            .order_by(order)
             .build()?
             .alias("rank");
 
