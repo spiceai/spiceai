@@ -761,7 +761,7 @@ flowchart TB
     MEMTIER -->|"slot ack: periodic SEAL (2 s, durable shadow)<br/>or checkpoint"| FLUSH2["Two-phase off-fence CHECKPOINT → Vortex file"]
 ```
 
-**The inline memtable** is the durable level-0: each small batch is an Arrow-IPC blob stored as a row in `cayenne_inlined_data`, with tombstones in `cayenne_inlined_delete`. An append shares structure rather than re-encoding the corpus, and a read fuses the decoded batches into the scan union. Once cumulative rows/segments/bytes cross `inline_flush_max_*`, a checkpoint drains it into one consolidated Vortex file.
+**The inline memtable** is the durable level-0: each small batch is an Arrow-IPC blob stored as a row in `cayenne_inlined_data`, with tombstones in `cayenne_inlined_delete`. An append shares structure rather than re-encoding the corpus, and a read fuses the decoded batches into the scan union. Once cumulative rows/segments/bytes cross `inline_flush_max_*`, a checkpoint drains it into one consolidated Vortex file. Each inline write schedules the gate's check, which reads the corpus totals from the metastore without the table's write lock; only a pass that finds the gate crossed takes the lock, and it re-reads the totals under it before it flushes, so the appends queued on the lock never wait for a check that finds nothing to do.
 
 The checkpoint (`flush_inline_corpus`) runs in three steps, so neither appends nor scans wait for its encode:
 

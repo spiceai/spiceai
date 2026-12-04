@@ -26551,6 +26551,12 @@ impl CayenneTableProvider {
             tokio::task::yield_now().await;
             let result = async {
                 loop {
+                    // Most passes find the corpus under every cap. Deciding
+                    // that before taking `write_lock` keeps the metastore round
+                    // trip off the appends queued on the lock.
+                    if !table.inline_checkpoint_may_be_due().await? {
+                        return Ok::<_, Error>(InlineFlushOutcome::default());
+                    }
                     let write_guard = table.write_lock_arc().lock_owned().await;
                     let outcome = table
                         .checkpoint_inlined_data_if_memtable_pressure_exceeded(write_guard)
@@ -44059,6 +44065,49 @@ impl CayenneTableProvider {
         self.bump_inlined_structural_epoch();
     }
 
+    /// Whether the in-process row count alone proves the inline corpus under
+    /// every memtable-pressure threshold. The derivation is at the call in
+    /// [`Self::checkpoint_inlined_data_if_memtable_pressure_exceeded`].
+    fn inline_corpus_provably_under_caps(&self) -> bool {
+        let cached_rows = self.inlined_row_count.load(Ordering::Relaxed);
+        let inline_max_bytes_i64 = i64::try_from(self.context.inline_max_bytes())
+            .unwrap_or(i64::MAX)
+            .max(1);
+        let safe_skip_threshold: i64 =
+            (self.context.inline_flush_max_bytes() / inline_max_bytes_i64).max(1);
+        cached_rows < safe_skip_threshold
+    }
+
+    /// Whether a checkpoint pass would flush or reclaim, read without
+    /// `write_lock`. The answer is a hint: a pass that follows a yes re-reads
+    /// the stats under the lock before it acts, and a no is rechecked by the
+    /// pass the next inline write schedules. A due tombstone budget always
+    /// answers yes, because only the locked pass re-syncs that budget, and the
+    /// re-arm after a pass would otherwise schedule the same no forever.
+    async fn inline_checkpoint_may_be_due(&self) -> Result<bool> {
+        // The locked pass defers on these as well, and their release re-arms it.
+        if self.inline_changes_unpublished() {
+            return Ok(false);
+        }
+        if self.inline_tombstone_reclaim_due() {
+            return Ok(true);
+        }
+        if self.inline_corpus_provably_under_caps() {
+            return Ok(false);
+        }
+        let stats = self
+            .catalog
+            .get_inlined_data_stats(&self.table_metadata.table_id)
+            .await?;
+        Ok(inline_memtable_pressure_with_thresholds(
+            stats,
+            self.context.inline_flush_max_rows(),
+            self.context.inline_flush_max_segments(),
+            self.context.inline_flush_max_bytes(),
+        )
+        .is_some())
+    }
+
     /// Flush the inline level-0 memtable when accumulated entries would make reads or
     /// rewrites too expensive.
     ///
@@ -44132,13 +44181,7 @@ impl CayenneTableProvider {
         // `inline_tombstone_reclaim_due` reads one in-process atomic, so the
         // round-trip-free property of this fast path is preserved.
         let reclaim_tombstones = self.inline_tombstone_reclaim_due();
-        let cached_rows = self.inlined_row_count.load(Ordering::Relaxed);
-        let inline_max_bytes_i64 = i64::try_from(self.context.inline_max_bytes())
-            .unwrap_or(i64::MAX)
-            .max(1);
-        let safe_skip_threshold: i64 =
-            (self.context.inline_flush_max_bytes() / inline_max_bytes_i64).max(1);
-        if cached_rows < safe_skip_threshold && !reclaim_tombstones {
+        if !reclaim_tombstones && self.inline_corpus_provably_under_caps() {
             return Ok(InlineFlushOutcome::default());
         }
 
@@ -78476,6 +78519,94 @@ mod tests {
             scan_id_values(&provider).await,
             vec![(2, 60)],
             "once the window closes retention removes exactly the matching row"
+        );
+    }
+
+    /// A checkpoint pass that finds the inline corpus under every cap decides
+    /// so without `write_lock`: it neither waits for the lock nor holds it while
+    /// it reads the corpus stats from the metastore, so it never delays the
+    /// appends that queue on the lock.
+    #[tokio::test]
+    async fn test_inline_checkpoint_without_pressure_skips_the_write_lock() {
+        let ctx = SessionContext::new();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("value", DataType::Int64, false),
+        ]));
+        let temp_dir = tempfile::tempdir().expect("temp dir");
+        let metadata_dir = temp_dir.path().join("metadata");
+        std::fs::create_dir_all(&metadata_dir).expect("metadata dir created");
+        let catalog = Arc::new(
+            CayenneCatalog::new(format!(
+                "sqlite://{}/cayenne.db",
+                metadata_dir.to_str().expect("str path")
+            ))
+            .expect("catalog created"),
+        ) as Arc<dyn MetadataCatalog>;
+        catalog.init().await.expect("catalog initialized");
+        let provider = CayenneTableProviderBuilder::new(Arc::clone(&catalog), ctx.runtime_env())
+            .create(CreateTableOptions {
+                table_name: "pressure_off_lock".to_string(),
+                schema: Arc::clone(&schema),
+                primary_key: vec![],
+                on_conflict: None,
+                base_path: temp_dir
+                    .path()
+                    .join("data")
+                    .to_str()
+                    .expect("str path")
+                    .to_string(),
+                partition_column: None,
+                vortex_config: VortexConfig::default(),
+            })
+            .await
+            .expect("table created");
+
+        insert_batch(
+            &provider,
+            id_value_batch_for_range(Arc::clone(&schema), 0, 100),
+        )
+        .await;
+        provider
+            .drain_in_flight_maintenance()
+            .await
+            .expect("maintenance drained");
+        assert_eq!(
+            provider.cached_inlined_row_count(),
+            100,
+            "precondition: the rows are inline"
+        );
+        assert!(
+            !provider.inline_corpus_provably_under_caps(),
+            "precondition: the pass must read the corpus stats from the metastore"
+        );
+
+        let write_guard = provider.write_lock_arc().lock_owned().await;
+        provider.schedule_inline_checkpoint_if_memtable_pressure_exceeded();
+        assert!(
+            provider.inline_checkpoint_scheduled.load(Ordering::Acquire),
+            "precondition: a checkpoint pass was scheduled"
+        );
+        let finished = tokio::time::timeout(Duration::from_secs(10), async {
+            while provider.inline_checkpoint_scheduled.load(Ordering::Acquire) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        drop(write_guard);
+        assert!(
+            finished.is_ok(),
+            "a pass that finds no pressure must finish while another task holds write_lock"
+        );
+        assert_eq!(
+            provider.cached_inlined_row_count(),
+            100,
+            "the corpus is under every cap, so nothing was flushed"
+        );
+        assert_eq!(
+            collect_id_value_pairs(&ctx, &provider, "pressure_off_lock").await,
+            (0..100).map(|id| (id, id * 10)).collect::<Vec<_>>(),
+            "every row is still readable"
         );
     }
 
