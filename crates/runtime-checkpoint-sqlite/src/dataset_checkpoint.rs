@@ -856,6 +856,119 @@ mod tests {
         );
     }
 
+    /// A dataset that is never refreshed records its schema without a refresh: the
+    /// schema is readable, but no reader may take the row for a completed load.
+    #[tokio::test]
+    async fn record_schema_on_an_absent_checkpoint_records_no_refresh() {
+        let checkpoint = create_in_memory_sqlite_checkpoint().await;
+        let schema =
+            std::sync::Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+
+        checkpoint
+            .record_schema(&schema)
+            .await
+            .expect("record the schema of an absent checkpoint");
+
+        let reader = SqliteDatasetCheckpointer::new(
+            Arc::clone(&checkpoint.pool),
+            checkpoint.dataset_name.clone(),
+        );
+        assert!(
+            !reader.exists().await,
+            "a recorded schema must not read as a completed refresh"
+        );
+        assert_eq!(
+            reader
+                .last_checkpoint_time()
+                .await
+                .expect("read checkpoint time"),
+            None,
+            "a recorded schema must carry no refresh time"
+        );
+        assert_eq!(
+            reader.get_refresh_sql().await.expect("read refresh sql"),
+            None
+        );
+        assert_eq!(
+            reader
+                .get_schema()
+                .await
+                .expect("read schema")
+                .expect("schema present"),
+            schema
+        );
+
+        // A later refresh completes the row as usual.
+        checkpoint
+            .checkpoint(&schema, Some("SELECT 1"))
+            .await
+            .expect("checkpoint after the recorded schema");
+        assert!(reader.exists().await);
+        assert!(
+            reader
+                .last_checkpoint_time()
+                .await
+                .expect("read checkpoint time")
+                .is_some()
+        );
+    }
+
+    /// Recording a schema over a completed checkpoint changes only the schema: the
+    /// refresh time and refresh SQL stay those of the last refresh.
+    #[tokio::test]
+    async fn record_schema_over_a_completed_checkpoint_keeps_its_refresh() {
+        let checkpoint = create_in_memory_sqlite_checkpoint().await;
+        let original =
+            std::sync::Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let widened = std::sync::Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("name", DataType::Utf8, true),
+        ]));
+
+        checkpoint
+            .checkpoint(&original, Some("SELECT 1"))
+            .await
+            .expect("seed checkpoint");
+        backdate_checkpoint_by_seven_days(&checkpoint).await;
+        let before = checkpoint
+            .last_checkpoint_time()
+            .await
+            .expect("read checkpoint time")
+            .expect("checkpoint time present");
+
+        checkpoint
+            .record_schema(&widened)
+            .await
+            .expect("record the widened schema");
+
+        let reader = SqliteDatasetCheckpointer::new(
+            Arc::clone(&checkpoint.pool),
+            checkpoint.dataset_name.clone(),
+        );
+        assert!(reader.exists().await, "the completed refresh must remain");
+        assert_eq!(
+            reader
+                .last_checkpoint_time()
+                .await
+                .expect("read checkpoint time"),
+            Some(before),
+            "recording a schema must leave the refresh time alone"
+        );
+        assert_eq!(
+            reader.get_refresh_sql().await.expect("read refresh sql"),
+            Some("SELECT 1".to_string()),
+            "recording a schema must keep the refresh SQL"
+        );
+        assert_eq!(
+            reader
+                .get_schema()
+                .await
+                .expect("read schema")
+                .expect("schema present"),
+            widened
+        );
+    }
+
     /// Backdates the checkpoint's recorded refresh by seven days, as a dataset
     /// bootstrapping from a legacy snapshot would be.
     async fn backdate_checkpoint_by_seven_days(checkpoint: &SqliteDatasetCheckpointer) {

@@ -1126,7 +1126,7 @@ async fn resolved_path(path: &Path) -> std::io::Result<PathBuf> {
 /// directory.
 fn instance_state_location_refusal(location: &str) -> String {
     format!(
-        "`runtime.state.location` is '{location}', which is this instance's own state directory, where it keeps its `refresh_mode: caching` datasets. Set `runtime.state.location` to another directory, such as the default `.spice/data`. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+        "`runtime.state.location` is '{location}', which is this instance's own state directory, where it keeps its `refresh_mode: caching` datasets. Remove `runtime.state.location` to use the default, or set it to another `file://` directory or an object store URL. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
     )
 }
 
@@ -1314,7 +1314,7 @@ mod tests {
     fn the_instance_state_location_refusal_names_the_location_and_the_fix() {
         assert_eq!(
             instance_state_location_refusal("file:///srv/app/.spice/data/.instance/"),
-            "`runtime.state.location` is 'file:///srv/app/.spice/data/.instance/', which is this instance's own state directory, where it keeps its `refresh_mode: caching` datasets. Set `runtime.state.location` to another directory, such as the default `.spice/data`. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
+            "`runtime.state.location` is 'file:///srv/app/.spice/data/.instance/', which is this instance's own state directory, where it keeps its `refresh_mode: caching` datasets. Remove `runtime.state.location` to use the default, or set it to another `file://` directory or an object store URL. See: https://spiceai.org/docs/components/data-accelerators/cayenne"
         );
     }
 

@@ -190,5 +190,5 @@ steps:
       ready: false
       patch:
         spicepod: { runtime: { params: { cayenne_vnext: enabled }, state: { location: 'file://${instance.dir}/.spice/data/.instance/' } } }
-  - assert-status: { dataset: after_flag, status: Error, message-contains: "/.spice/data/.instance/', which is this instance's own state directory, where it keeps its `refresh_mode: caching` datasets. Set `runtime.state.location` to another directory, such as the default `.spice/data`." }
+  - assert-status: { dataset: after_flag, status: Error, message-contains: "/.spice/data/.instance/', which is this instance's own state directory, where it keeps its `refresh_mode: caching` datasets. Remove `runtime.state.location` to use the default, or set it to another `file://` directory or an object store URL." }
     eventually: 60s
