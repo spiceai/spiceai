@@ -1,0 +1,75 @@
+name: postgres-catalog-separate-locations
+duration: 127s
+description: >
+  Two instances accelerate the same PostgreSQL catalog by change capture on the
+  object-native metastore (`runtime.params.cayenne_vnext`), each with its own
+  state location. They do not share the catalog's tables, so the second must not
+  take the catalog's replication slot, which the first consumes: it waits for
+  the slot, then refuses the catalog and names the conflict, as an instance with
+  no shared location does. The first keeps following the source.
+
+sources:
+  # The source and the oracle, which both instances read.
+  src: { kind: postgres, shared: true }
+  # Each instance's state location is its own prefix of this bucket.
+  lake: { kind: rustfs, shared: true }
+
+variants:
+  a: { spicepod: { runtime: { state: { location: 's3://${sources.lake.bucket}/a/' } } } }
+  b: { spicepod: { runtime: { state: { location: 's3://${sources.lake.bucket}/b/' } } } }
+
+spicepod:
+  version: v1
+  kind: Spicepod
+  name: postgres-catalog-separate-locations
+  runtime:
+    params: { cayenne_vnext: enabled }
+    state:
+      location: s3://${sources.lake.bucket}/unused/
+      params:
+        s3_endpoint: ${sources.lake.endpoint}
+        s3_region: us-east-1
+        s3_auth: key
+        s3_key: ${sources.lake.key}
+        s3_secret: ${sources.lake.secret}
+        allow_http: 'true'
+  catalogs:
+    - from: pg:postgres
+      name: pg
+      params: ${sources.src.params}
+      acceleration: { engine: cayenne, refresh_mode: changes, mode: file }
+
+defaults:
+  run-variants: side-by-side
+  compare-variants: false
+  expect: { oracle: src }
+
+steps:
+  - source-exec:
+      src: |
+        CREATE TABLE orders (id int PRIMARY KEY, qty int);
+        INSERT INTO orders SELECT i, i % 7 FROM generate_series(1, 100) i;
+    only: a
+  - start: {}
+    only: a
+  - query: SELECT * FROM pg.public.orders
+    oracle-sql: SELECT * FROM orders
+    eventually: 60s
+    only: a
+
+  # B's location is not A's: A's consumer of the slot is not B's writer, so B
+  # refuses the catalog once the slot stays in use past its wait.
+  - start: { ready: false }
+    only: b
+  - assert-log: { contains: ["Catalog 'pg': replication slot '[^']*' is already in use by"] }
+    eventually: 120s
+    only: b
+
+  # A still follows the source.
+  - source-exec:
+      src: INSERT INTO orders VALUES (101, 1); DELETE FROM orders WHERE id = 1;
+    only: a
+  - query: SELECT * FROM pg.public.orders
+    oracle-sql: SELECT * FROM orders
+    eventually: 60s
+    only: a

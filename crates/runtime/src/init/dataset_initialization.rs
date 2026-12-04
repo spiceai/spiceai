@@ -1051,6 +1051,27 @@ mod tests {
         async fn release_writer_leases(&self) {
             self.inner.release_writer_leases().await;
         }
+
+        async fn declare_change_consumer(
+            &self,
+            source: &dyn AccelerationSource,
+            consumer: &str,
+            datasets: &[String],
+        ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+            self.inner
+                .declare_change_consumer(source, consumer, datasets)
+                .await
+        }
+
+        async fn change_consumer_held_elsewhere(
+            &self,
+            source: &dyn AccelerationSource,
+            consumer: &str,
+        ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+            self.inner
+                .change_consumer_held_elsewhere(source, consumer)
+                .await
+        }
     }
 
     /// Serves `other_schema`, and fails accelerator setup until `fail_setup` is used up

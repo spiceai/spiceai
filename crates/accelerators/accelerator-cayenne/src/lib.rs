@@ -4057,6 +4057,44 @@ const PARAMETERS: &[ParameterSpec] = &concat_arrays::<
     ],
 );
 
+impl CayenneAccelerator {
+    /// The object-native catalog `source`'s acceleration is shared through,
+    /// opened if it is not yet: `None` when this instance alone writes the
+    /// acceleration (not a file mode, a caching population, or another
+    /// metastore).
+    async fn shared_native_catalog(
+        &self,
+        source: &dyn AccelerationSource,
+    ) -> Result<
+        Option<Arc<cayenne::metastore::object_native::ObjectNativeCatalog>>,
+        Box<dyn std::error::Error + Send + Sync>,
+    > {
+        // Only a file-mode acceleration placed in the object-native metastore is
+        // shared through the state location. A caching population is this
+        // instance's own.
+        if !source.is_file_accelerated() || metastore::caches_locally(source) {
+            return Ok(None);
+        }
+        let metadata_dir = Self::resolve_metadata_dir(source.acceleration());
+        if self.metastore_type_for(source, &metadata_dir).await?
+            != metastore::Metastore::ObjectNative
+        {
+            return Ok(None);
+        }
+        let opened = self
+            .get_or_create_catalog(&metadata_dir, metastore::Metastore::ObjectNative, source)
+            .await?;
+        let Some(native) = opened.native() else {
+            return Err(format!(
+                "Cayenne object-native catalog for dataset '{}' did not open",
+                source.name()
+            )
+            .into());
+        };
+        Ok(Some(Arc::clone(native)))
+    }
+}
+
 #[async_trait]
 impl DataAccelerator for CayenneAccelerator {
     async fn stored_data_is_shared(
@@ -4104,29 +4142,33 @@ impl DataAccelerator for CayenneAccelerator {
         &self,
         source: &dyn AccelerationSource,
     ) -> Result<Option<String>, Box<dyn std::error::Error + Send + Sync>> {
-        // Only a file-mode acceleration placed in the object-native metastore is
-        // shared through the state location. A caching population is this
-        // instance's own.
-        if !source.is_file_accelerated() || metastore::caches_locally(source) {
-            return Ok(None);
+        match self.shared_native_catalog(source).await? {
+            Some(native) => Ok(Some(native.location_id().await?)),
+            None => Ok(None),
         }
-        let metadata_dir = Self::resolve_metadata_dir(source.acceleration());
-        if self.metastore_type_for(source, &metadata_dir).await?
-            != metastore::Metastore::ObjectNative
-        {
-            return Ok(None);
+    }
+
+    async fn declare_change_consumer(
+        &self,
+        source: &dyn AccelerationSource,
+        consumer: &str,
+        datasets: &[String],
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        if let Some(native) = self.shared_native_catalog(source).await? {
+            native.declare_consumer(consumer, datasets);
         }
-        let opened = self
-            .get_or_create_catalog(&metadata_dir, metastore::Metastore::ObjectNative, source)
-            .await?;
-        let Some(native) = opened.native() else {
-            return Err(format!(
-                "Cayenne object-native catalog for dataset '{}' did not open",
-                source.name()
-            )
-            .into());
-        };
-        Ok(Some(native.location_id().await?))
+        Ok(())
+    }
+
+    async fn change_consumer_held_elsewhere(
+        &self,
+        source: &dyn AccelerationSource,
+        consumer: &str,
+    ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+        match self.shared_native_catalog(source).await? {
+            Some(native) => Ok(native.consumer_held_elsewhere(consumer).await?),
+            None => Ok(false),
+        }
     }
 
     async fn change_sink(

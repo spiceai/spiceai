@@ -110,6 +110,47 @@ pub async fn shared_location_id(
     accelerator.shared_location_id(dataset).await
 }
 
+/// Declare that datasets `datasets`, accelerated as `dataset` is, read from
+/// the change source consumer `consumer`, before any of them is created (see
+/// `DataAccelerator::declare_change_consumer`).
+///
+/// # Errors
+///
+/// Returns an error when the accelerator cannot open the location.
+pub async fn declare_change_consumer(
+    dataset: &crate::component::dataset::Dataset,
+    consumer: &str,
+    datasets: &[String],
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let registry = dataset.runtime.accelerator_engine_registry();
+    let Some(accelerator) = accelerator_for(dataset, &registry).await else {
+        return Ok(());
+    };
+    accelerator
+        .declare_change_consumer(dataset, consumer, datasets)
+        .await
+}
+
+/// Whether another instance sharing `dataset`'s location writes the datasets
+/// reading from the change source consumer `consumer` (see
+/// `DataAccelerator::change_consumer_held_elsewhere`).
+///
+/// # Errors
+///
+/// Returns an error when the accelerator cannot read the location.
+pub async fn change_consumer_held_elsewhere(
+    dataset: &crate::component::dataset::Dataset,
+    consumer: &str,
+) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+    let registry = dataset.runtime.accelerator_engine_registry();
+    let Some(accelerator) = accelerator_for(dataset, &registry).await else {
+        return Ok(false);
+    };
+    accelerator
+        .change_consumer_held_elsewhere(dataset, consumer)
+        .await
+}
+
 /// The dataset's sidecar, resolved from the runtime handle it carries.
 async fn dataset_sidecar(
     dataset: &crate::component::dataset::Dataset,

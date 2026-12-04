@@ -1157,6 +1157,30 @@ impl ObjectNativeCatalog {
         }
     }
 
+    /// Datasets `datasets` read from the change source consumer `consumer`,
+    /// so one writer lease holds them with every other dataset reading from
+    /// it, and none is written until all are. A catalog declares the tables
+    /// it finds before it opens any of them. A no-op where no lease is held:
+    /// this instance then writes every dataset.
+    pub fn declare_consumer(&self, consumer: &str, datasets: &[String]) {
+        if let Some(units) = &self.units {
+            units.declare_consumer(consumer, datasets);
+        }
+    }
+
+    /// Whether another instance on the location holds the writer lease of
+    /// the change source consumer `consumer`. `false` where no lease is held.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the lease cannot be read.
+    pub async fn consumer_held_elsewhere(&self, consumer: &str) -> CatalogResult<bool> {
+        match &self.units {
+            Some(units) => units.consumer_held_elsewhere(consumer).await,
+            None => Ok(false),
+        }
+    }
+
     /// Follow which instance writes dataset `name`, by the identity its write
     /// unit's lease names: this instance's own while it writes the dataset.
     /// `None` for a dataset that is not open, or whose log has no writer

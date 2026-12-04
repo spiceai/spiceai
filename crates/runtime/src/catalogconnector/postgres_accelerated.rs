@@ -82,9 +82,7 @@ use data_components::postgres::provider::{
     ensure_replication_slot_capacity, list_schemas, list_tables, list_views, replica_identity,
     replication_slot_status, wal_sender_timeout_ms,
 };
-use data_components::postgres_replication::config::{
-    catalog_dataset_name_prefix, catalog_slot_name, escape_name_component,
-};
+use data_components::postgres_replication::config::catalog_slot_name;
 use datafusion::catalog::{CatalogProvider, SchemaProvider};
 use datafusion::common::TableReference;
 use datafusion::common::utils::quote_identifier;
@@ -118,6 +116,43 @@ const REPLICATION_SLOT_PARAM: &str = "pg_replication_slot";
 /// warning/error and omits it.
 const DOCS_URL: &str = "https://spiceai.org/docs/components/data-connectors/postgres";
 
+/// Escapes one `PostgreSQL` identifier into a component of a synthesized dataset
+/// name, so the joined result is always a valid SQL identifier word and no two
+/// distinct `(catalog, schema, table)` triples can encode to the same string.
+///
+/// The encoding keeps ordinary names readable — `orders` escapes to itself:
+///
+///   * `_`                          -> `_u`
+///   * any other non-`[A-Za-z0-9]`  -> `_x{byte:02x}` (per UTF-8 byte)
+///   * everything else              -> verbatim
+///
+/// Every `_` an encoded component contains is therefore followed by `u` or `x`,
+/// so **`__` can never occur inside one**. Joining components with `__` (see
+/// [`synthesized_dataset_name`]) is what makes the whole name injective: the
+/// first `__` is always the first separator, so the split — and hence the
+/// original triple — is uniquely recoverable.
+///
+/// Escaping `_` as `__` and separating with a single `_` would *not* be
+/// injective, even though a lone `_` never appears inside a component: the
+/// separator is the same character as the doubled one, so boundaries shift.
+/// `("x", "_y")` and `("x_", "y")` both encode to `x___y`. Two source tables
+/// would then share one dataset name, one component-status key, and one data
+/// directory — see the regression test.
+fn escape_name_component(s: &str) -> String {
+    use std::fmt::Write;
+    s.bytes()
+        .fold(String::with_capacity(s.len()), |mut out, b| {
+            match b {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' => out.push(char::from(b)),
+                b'_' => out.push_str("_u"),
+                other => {
+                    let _ = write!(out, "_x{other:02x}");
+                }
+            }
+            out
+        })
+}
+
 /// A sanitized, collision-safe internal name for the per-table dataset
 /// synthesized for `catalog_name.schema_name.table_name`.
 ///
@@ -140,8 +175,8 @@ fn synthesized_dataset_name(catalog_name: &str, schema_name: &str, table_name: &
     // (see `escape_name_component`) -- that, not the escaping alone, is what
     // makes the name injective.
     format!(
-        "{}{}__{}",
-        catalog_dataset_name_prefix(catalog_name),
+        "__catalog_accel_{}__{}__{}",
+        escape_name_component(catalog_name),
         escape_name_component(schema_name),
         escape_name_component(table_name)
     )
@@ -522,16 +557,16 @@ impl AcceleratedCatalogProvider {
     /// "nothing spawned yet" so a periodic refresh never trips over *our own*
     /// active slot.
     ///
-    /// When the catalog's acceleration is `shared` through a state location
-    /// (the object-native metastore), every instance on that location
-    /// accelerates the catalog on the same slot by design, and only the one
-    /// holding the tables' writer leases consumes it. An active slot then
-    /// means another instance on the location is writing, and this one
-    /// serves the tables as a replica and takes the slot over if that
-    /// instance stops.
+    /// Instances sharing an object-native state location accelerate the
+    /// catalog on the same slot by design, and only the one holding the
+    /// writer lease of the tables' `consumer` consumes it. So an active slot
+    /// is accepted when another instance on this location holds that lease,
+    /// as read through `table`: this one then serves the tables as a replica
+    /// and takes the slot over if that instance stops. Any other consumer,
+    /// such as an instance on another location, is still refused.
     async fn ensure_catalog_slot_available(
         &self,
-        shared: bool,
+        table: Option<(&crate::component::dataset::Dataset, &str)>,
     ) -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>> {
         // Size the wait from the server's wal_sender_timeout: that is how long
         // PostgreSQL keeps a crashed consumer's slot marked active before its
@@ -589,9 +624,18 @@ impl AcceleratedCatalogProvider {
                     return Ok(());
                 }
                 // Present but inactive: reused, not created -- no capacity consumed.
-                // Active on a shared location: held by the instance that writes.
-                Some(status) if !status.active || shared => return Ok(()),
+                Some(status) if !status.active => return Ok(()),
                 Some(status) => {
+                    // Active, and consumed by the instance on this location
+                    // that writes the tables.
+                    if let Some((table, consumer)) = table
+                        && crate::dataaccelerator::spice_sys::change_consumer_held_elsewhere(
+                            table, consumer,
+                        )
+                        .await?
+                    {
+                        return Ok(());
+                    }
                     let active_consumer = status.active_pid.map_or_else(
                         || "an unknown backend".to_string(),
                         |pid| format!("PID {pid}"),
@@ -888,27 +932,36 @@ impl RefreshableCatalogProvider for AcceleratedCatalogProvider {
             plans.push((schema_name.clone(), plan));
         }
 
+        // Every table reads from the catalog's one slot, so the instances
+        // sharing an object-native location write them together: declare the
+        // tables found as one consumer's before any is created, so each opens
+        // under that consumer's writer lease. Planning builds the datasets
+        // without spawning any. A location that cannot be opened fails the
+        // refresh, which is retried.
+        let consumer = runtime_acceleration::acceleration::slot_change_consumer(&self.slot_name);
+        let first = plans
+            .iter()
+            .find_map(|(_, plan)| plan.to_spawn.first())
+            .map(|(_, _, _, dataset)| dataset);
+        if let Some(first) = first {
+            let tables: Vec<String> = plans
+                .iter()
+                .flat_map(|(_, plan)| plan.to_spawn.iter())
+                .map(|(_, dataset_name, _, _)| dataset_name.clone())
+                .collect();
+            crate::dataaccelerator::spice_sys::declare_change_consumer(first, &consumer, &tables)
+                .await?;
+        }
+
         // Before this catalog owns its shared slot, fail loudly if another live
         // consumer already holds it (its deterministic name means a second Spice
         // instance would otherwise silently compete for the single-consumer
         // slot). Guarded to the pre-ownership window -- once we've spawned our own
         // datasets, the slot is active because *we* hold it, so a periodic refresh
-        // must not re-run this check and trip over ourselves. Planning builds the
-        // datasets without spawning any, so the check can ask whether their
-        // acceleration is shared.
+        // must not re-run this check and trip over ourselves.
         if self.spawned.read().is_empty() {
-            // A location that cannot be read now (it may be down at startup)
-            // fails each table's load, which retries until it returns; it must
-            // not fail the catalog first, so only the wait is skipped.
-            let shared = match plans.iter().find_map(|(_, plan)| plan.to_spawn.first()) {
-                Some((_, _, _, dataset)) => {
-                    crate::dataaccelerator::spice_sys::shared_location_id(dataset)
-                        .await
-                        .map_or(true, |id| id.is_some())
-                }
-                None => false,
-            };
-            self.ensure_catalog_slot_available(shared).await?;
+            self.ensure_catalog_slot_available(first.map(|dataset| (dataset, consumer.as_str())))
+                .await?;
         }
 
         // Fail loudly when nothing is eligible: an empty result is a

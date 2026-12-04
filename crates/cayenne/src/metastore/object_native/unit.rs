@@ -62,15 +62,12 @@ use std::time::Instant;
 
 /// Which datasets share a change source's consumer, so one writer holds them
 /// together: each dataset name, to its consumer's identity. Derived from the
-/// Spicepod, so every instance running it computes the same groups.
+/// Spicepod, so every instance running it computes the same groups, and from
+/// the tables a catalog finds, which it declares before any of them opens
+/// ([`super::ObjectNativeCatalog::declare_consumer`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WriteUnits {
     consumers: BTreeMap<String, Arc<str>>,
-    /// Consumers whose datasets are known only by how their names start: the
-    /// tables a catalog accelerates, found once it loads.
-    prefixes: BTreeMap<String, Arc<str>>,
-    /// Datasets the Spicepod declares, which no prefix names.
-    declared: BTreeSet<String>,
 }
 
 impl WriteUnits {
@@ -91,29 +88,8 @@ impl WriteUnits {
         self.consumers.insert(dataset.into(), consumer.into());
     }
 
-    /// Every dataset whose name starts with `prefix` reads from the consumer
-    /// `consumer`. Prefixes must not overlap: a dataset matching two would
-    /// join the first.
-    pub fn insert_prefix(&mut self, prefix: impl Into<String>, consumer: impl Into<Arc<str>>) {
-        self.prefixes.insert(prefix.into(), consumer.into());
-    }
-
-    /// Dataset `dataset` is declared by name, so no prefix names it.
-    pub fn declare(&mut self, dataset: impl Into<String>) {
-        self.declared.insert(dataset.into());
-    }
-
     fn consumer_of(&self, dataset: &str) -> Option<&Arc<str>> {
-        if let Some(consumer) = self.consumers.get(dataset) {
-            return Some(consumer);
-        }
-        if self.declared.contains(dataset) {
-            return None;
-        }
-        self.prefixes
-            .iter()
-            .find(|(prefix, _)| dataset.starts_with(prefix.as_str()))
-            .map(|(_, consumer)| consumer)
+        self.consumers.get(dataset)
     }
 
     fn members_of(&self, consumer: &str) -> BTreeSet<String> {
@@ -154,7 +130,9 @@ pub(super) struct Units {
     leases: Path,
     settings: LeaseSettings,
     identity: Arc<str>,
-    groups: WriteUnits,
+    /// Grows as catalogs declare the tables they find; never shrinks, since a
+    /// dataset's unit must not change while it is open.
+    groups: parking_lot::RwLock<WriteUnits>,
     by_key: Mutex<HashMap<String, Weak<UnitLease>>>,
     /// Set by a graceful shutdown: no unit is acquired or renewed again.
     closing: AtomicBool,
@@ -179,7 +157,7 @@ impl Units {
             leases,
             settings,
             identity,
-            groups,
+            groups: parking_lot::RwLock::new(groups),
             by_key: Mutex::new(HashMap::new()),
             closing: AtomicBool::new(false),
             requested: Mutex::new(None),
@@ -190,14 +168,15 @@ impl Units {
     /// consumer's, when it shares one, or else its own. The registry (`""`)
     /// is a unit of its own that is never balanced.
     pub(super) fn unit_for(self: &Arc<Self>, dataset: &str, prefix: &Path) -> Arc<UnitLease> {
-        let shared = self.groups.consumer_of(dataset).is_some();
-        let (key, path, expected, label, balanced) = match self.groups.consumer_of(dataset) {
+        let groups = self.groups.read();
+        let shared = groups.consumer_of(dataset).is_some();
+        let (key, path, expected, label, balanced) = match groups.consumer_of(dataset) {
             Some(consumer) => {
                 let file = consumer_file(consumer);
                 (
-                    format!("consumer:{consumer}"),
+                    consumer_key(consumer),
                     self.leases.clone().join(format!("{file}.json")),
-                    self.groups.members_of(consumer),
+                    groups.members_of(consumer),
                     Arc::<str>::from(consumer.as_ref()),
                     true,
                 )
@@ -210,14 +189,11 @@ impl Units {
                 !dataset.is_empty(),
             ),
         };
+        drop(groups);
         let mut by_key = self.by_key.lock();
         if let Some(unit) = by_key.get(&key).and_then(Weak::upgrade) {
-            // A dataset named by a prefix joins as it opens.
-            unit.expected.lock().insert(dataset.to_string());
             return unit;
         }
-        let mut expected = expected;
-        expected.insert(dataset.to_string());
         let holder = Holder::new(Arc::clone(&self.identity), uuid::Uuid::now_v7().to_string());
         let request = request_path(&path);
         let unit = Arc::new(UnitLease {
@@ -244,6 +220,60 @@ impl Units {
         by_key.retain(|_, unit| unit.strong_count() > 0);
         by_key.insert(key, Arc::downgrade(&unit));
         unit
+    }
+
+    /// Datasets `datasets` read from the consumer `consumer` too, and are
+    /// written with the datasets already reading from it. Called before any
+    /// of them opens, so each opens under the consumer's unit; the consumer's
+    /// writes open only once every one of them is written. A dataset already
+    /// in another consumer's group stays there.
+    pub(super) fn declare_consumer(&self, consumer: &str, datasets: &[String]) {
+        let members = {
+            let mut groups = self.groups.write();
+            let shared: Arc<str> = groups
+                .consumers
+                .values()
+                .find(|of| of.as_ref() == consumer)
+                .cloned()
+                .unwrap_or_else(|| Arc::from(consumer));
+            for dataset in datasets {
+                groups
+                    .consumers
+                    .entry(dataset.clone())
+                    .or_insert_with(|| Arc::clone(&shared));
+            }
+            groups.members_of(consumer)
+        };
+        let unit = self
+            .by_key
+            .lock()
+            .get(&consumer_key(consumer))
+            .and_then(Weak::upgrade);
+        if let Some(unit) = unit {
+            unit.expected.lock().extend(members);
+        }
+    }
+
+    /// Whether another instance holds the lease of the consumer `consumer`'s
+    /// unit, as an instance starting now would find it: a lease another
+    /// instance wrote, and has not released or handed to this one, is held,
+    /// since a starting instance stands by for it for a lease's duration
+    /// before taking it over.
+    pub(super) async fn consumer_held_elsewhere(&self, consumer: &str) -> CatalogResult<bool> {
+        let path = self
+            .leases
+            .clone()
+            .join(format!("{}.json", consumer_file(consumer)));
+        let holder = Holder::new(Arc::clone(&self.identity), uuid::Uuid::now_v7().to_string());
+        Lease::new(holder, self.settings.duration)
+            .held_elsewhere(self.store.as_ref(), &path)
+            .await
+            .map(|elsewhere| elsewhere.is_some())
+            .map_err(|error| {
+                invalid(format!(
+                    "Could not read the writer lease of the change source consumer '{consumer}': {error}"
+                ))
+            })
     }
 
     fn live_units(&self) -> Vec<Arc<UnitLease>> {
@@ -369,6 +399,11 @@ impl Units {
 }
 
 /// A file name for a consumer's lease: readable, and unique to the consumer.
+/// The key of a consumer's unit among this instance's units.
+fn consumer_key(consumer: &str) -> String {
+    format!("consumer:{consumer}")
+}
+
 fn consumer_file(consumer: &str) -> String {
     let slug: String = consumer
         .chars()
@@ -1566,29 +1601,55 @@ mod tests {
             let _ = (holder_units, asker_units);
         }
 
-        /// Datasets named by a prefix (a catalog's tables) share one unit, and
-        /// move to another instance together, never one of them alone.
+        /// Datasets declared on a consumer after the instance opened (a
+        /// catalog's tables) share one unit: none is written until all are,
+        /// and they move to another instance together, never one alone.
         #[tokio::test]
-        async fn datasets_named_by_a_prefix_share_one_unit_and_move_together() {
+        async fn declared_datasets_share_one_unit_and_move_together() {
             let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-            let mut groups = WriteUnits::default();
-            groups.insert_prefix("cat__", "s");
-            let holder_units = units(&store, "w", groups.clone());
-            let asker_units = units(&store, "r", groups);
-            let held_a = open(&store, &holder_units, "w", "cat__a", true).await;
-            let held_b = open(&store, &holder_units, "w", "cat__b", true).await;
+            let holder_units = units(&store, "w", WriteUnits::default());
+            let asker_units = units(&store, "r", WriteUnits::default());
+            let tables = ["cat_a".to_string(), "cat_b".to_string()];
+            holder_units.declare_consumer("s", &tables);
+            asker_units.declare_consumer("s", &tables);
+            let held_a = open(&store, &holder_units, "w", "cat_a", true).await;
             let unit = held_a.unit.as_ref().expect("a leased log has a unit");
+            assert_eq!(
+                (unit.expected.lock().clone(), held_a.data_writes.allows()),
+                (std::collections::BTreeSet::from(tables.clone()), false),
+                "a declared dataset that has not opened keeps the others' writes closed"
+            );
+            let held_b = open(&store, &holder_units, "w", "cat_b", true).await;
             assert!(
                 Arc::ptr_eq(unit, held_b.unit.as_ref().expect("a leased log has a unit")),
-                "the datasets a prefix names are written under one lease"
+                "the declared datasets are written under one lease"
+            );
+            keep(&held_a).await;
+            assert_eq!(
+                (held_a.data_writes.allows(), held_b.data_writes.allows()),
+                (true, true),
+                "once every declared dataset is open, all are written"
             );
             assert_eq!(
-                unit.expected.lock().clone(),
-                std::collections::BTreeSet::from(["cat__a".to_string(), "cat__b".to_string()]),
-                "each dataset a prefix names joins its unit as it opens"
+                (
+                    asker_units
+                        .consumer_held_elsewhere("s")
+                        .await
+                        .expect("read"),
+                    holder_units
+                        .consumer_held_elsewhere("s")
+                        .await
+                        .expect("read"),
+                    asker_units
+                        .consumer_held_elsewhere("other")
+                        .await
+                        .expect("read"),
+                ),
+                (true, false, false),
+                "only another instance's lease is held elsewhere"
             );
-            let asker_a = open(&store, &asker_units, "r", "cat__a", false).await;
-            let asker_b = open(&store, &asker_units, "r", "cat__b", false).await;
+            let asker_a = open(&store, &asker_units, "r", "cat_a", false).await;
+            let asker_b = open(&store, &asker_units, "r", "cat_b", false).await;
             store
                 .put(
                     &request_path(&unit.path),
@@ -1611,22 +1672,6 @@ mod tests {
                 "the datasets did not move to the instance that asked, together"
             );
             let _ = (holder_units, asker_units);
-        }
-
-        /// A dataset the Spicepod declares is never named by a prefix, whatever
-        /// its name.
-        #[test]
-        fn a_declared_dataset_is_never_named_by_a_prefix() {
-            let mut groups = WriteUnits::default();
-            groups.insert_prefix("cat__", "s");
-            groups.declare("cat__declared");
-            assert_eq!(
-                (
-                    groups.consumer_of("cat__table").map(AsRef::as_ref),
-                    groups.consumer_of("cat__declared").map(AsRef::as_ref),
-                ),
-                (Some("s"), None)
-            );
         }
 
         /// Two instances that disagree on whether a dataset shares a consumer

@@ -936,6 +936,40 @@ pub trait DataAccelerator: Send + Sync {
     /// for an engine whose accelerations no other instance writes. No default,
     /// so every engine states which it is.
     async fn release_writer_leases(&self);
+
+    /// Declare that datasets `datasets`, all accelerated as `source` is, read
+    /// from one change source consumer named `consumer` (a `PostgreSQL`
+    /// replication slot's, named as for a dataset that names the slot), so the
+    /// instances sharing the acceleration's location write them together:
+    /// one instance writes all of them, and none until all are open. Called
+    /// before any of them is created, by a catalog for the tables it finds.
+    /// A no-op where this instance alone writes the acceleration. No default,
+    /// so every engine states which it is.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the location cannot be opened.
+    async fn declare_change_consumer(
+        &self,
+        source: &dyn AccelerationSource,
+        consumer: &str,
+        datasets: &[String],
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>>;
+
+    /// Whether another instance sharing `source`'s location writes the
+    /// datasets reading from the change source consumer `consumer`, so a
+    /// consumer active at the source is that instance's. `false` where this
+    /// instance alone writes the acceleration. No default, so every engine
+    /// states which it is.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the location cannot be read.
+    async fn change_consumer_held_elsewhere(
+        &self,
+        source: &dyn AccelerationSource,
+        consumer: &str,
+    ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>>;
 }
 
 /// Factory that re-runs the `create_accelerator_table` registry flow to
