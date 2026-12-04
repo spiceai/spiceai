@@ -51,7 +51,8 @@ Then `debezium-offset-recovery.yaml` and `feed-chaos.yaml --matrix src=postgres`
 Read back, per instance, from `<work-dir>/<instance>/`:
 
 - the served `spicepod.yaml`: rootful has `host.docker.internal:<port>` under `runtime.allowed_hosts`; rootless has `runtime.auth.api-key.keys: [spicescript-…:rw]`.
-- `spiced.log`: the listener line. Rootful: `HTTP on 127.0.0.1:<port> serves requests without credentials as the local operator`. Rootless: `HTTP on 0.0.0.0:<port>` with API-key auth, and no `serves requests without credentials read-only` warning.
+- `spiced.log`: the listener line. Rootful: `Spice Runtime HTTP on 127.0.0.1:<port> serves requests without credentials as the local operator`. Rootless: `Enabled API key authentication on HTTP routes` then `Spice Runtime HTTP listening on 0.0.0.0:<port>`, and no `serves requests without credentials read-only` warning.
+- Background steps (`no-duplicates` in `debezium-offset-recovery` and `feed-chaos`) must report successful iterations on the rootless daemon too. `background 'no-duplicates' had no successful iteration: all N failed with allowed errors` there means the background client sent no key (401s hidden by the `^[45][0-9][0-9] ` allow-list).
 
 ### Auth on, rootful
 
@@ -65,15 +66,15 @@ runtime:
       keys: ['${instance.api_key}:rw']
 ```
 
-It must pass. Add `allowed_hosts: [spice.example.internal]` beside `auth` and run again: the served spicepod's list must carry `host.docker.internal:<port>` too, and the run must pass (the entry joins a list even with auth on). Finally change the relay's key argument to a wrong value: the CDC checks must fail and `spiced.log` or the relay log must show 401, which proves the key is checked, not ignored.
+It must pass. Add `allowed_hosts: [spice.example.internal]` beside `auth` and run again: the served spicepod's list must carry `host.docker.internal:<port>` too, and the run must pass (the entry joins a list even with auth on). Finally change the relay's key argument to a wrong value: the CDC checks must fail, and Debezium Server's log (`docker logs <dbz container>` with `--keep`) shows `Failed to publish event: Unauthorized`, which proves the key is checked, not ignored.
 
 ### Wide listener, with and without a key
 
-Against a `spiced` started by a rootless run with `--keep`, or any `spiced` listening on `0.0.0.0`:
+`spiced` stops when a run ends (`--keep` keeps only the source containers), so start one yourself on `0.0.0.0` with the spicepod a rootless run served (`<work-dir>/<instance>/spicepod.yaml`, whose `runtime.auth` holds the instance key), and one without `runtime.auth`:
 
 ```bash
-curl -s -o /dev/null -w '%{http_code}\n' -X POST "http://$ROUTABLE_IP:$PORT/v1/sql" -d 'SELECT 1'                       # 401: the runner's key is required
-curl -s -o /dev/null -w '%{http_code}\n' -X POST -H "X-API-Key: $KEY" "http://$ROUTABLE_IP:$PORT/v1/sql" -d 'SELECT 1'  # 200
+curl -s -w ' %{http_code}\n' -X POST "http://$ROUTABLE_IP:$PORT/v1/sql" -d 'SELECT 1'                       # Unauthorized 401: the runner's key is required
+curl -s -w ' %{http_code}\n' -X POST -H "X-API-Key: $KEY" "http://$ROUTABLE_IP:$PORT/v1/sql" -d 'SELECT 1'  # [{"Int64(1)":1}] 200
 ```
 
 `test/spicescript/anonymous-access.yaml` covers the `spiced` side of a wide listener without `runtime.auth` (its `every-interface` variant: read-only, writes refused) and with it.
