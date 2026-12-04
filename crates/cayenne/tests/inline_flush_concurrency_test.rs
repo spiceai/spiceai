@@ -269,6 +269,134 @@ async fn append_and_scan_proceed_while_an_inline_flush_encodes(
     Ok(())
 }
 
+#[test]
+fn appends_and_a_flush_keep_the_inline_cache_without_refills_sqlite() -> Result<(), String> {
+    common::run_with_backend_blocking(
+        common::BackendType::Sqlite,
+        appends_and_a_flush_keep_the_inline_cache_without_refills,
+    )
+}
+
+#[test]
+fn appends_and_a_flush_keep_the_inline_cache_without_refills_object_native() -> Result<(), String> {
+    common::run_with_backend_blocking(
+        common::BackendType::ObjectNative,
+        appends_and_a_flush_keep_the_inline_cache_without_refills,
+    )
+}
+
+/// Once a scan has filled the inline cache of a table without a primary key,
+/// the table's own appends and a flush keep it current: each append's entry
+/// is added after its publish, and the flush's publish drops the entries it
+/// wrote to its file. The scans after every step (each first waiting for the
+/// appends' background stores) read each acknowledged row once without
+/// refilling the cache from the metastore, and the rows read after reopen,
+/// from the metastore alone, are the same.
+async fn appends_and_a_flush_keep_the_inline_cache_without_refills(
+    fixture: common::TestFixture,
+) -> TestResult {
+    let schema = logs_schema();
+    let runtime_env = SessionContext::new().runtime_env();
+    let name = "inline_cache_own_appends";
+    let table = Arc::new(create_logs_table(&fixture, name, Arc::clone(&runtime_env)).await?);
+    let table_id = table.table_id().to_string();
+    let mut hold = table.hold_inline_flush_encode().await;
+
+    common::insert_batch(&table, logs_batch(&schema, 0..1_000)).await?;
+    table.wait_for_inline_cache_stores().await;
+    assert_eq!(
+        scan_rows(Arc::clone(&table)).await?,
+        expected_rows(0..1_000),
+        "the first scan reads the first append's rows"
+    );
+    let filled = table.inline_cache_refills();
+    assert!(
+        filled >= 1,
+        "precondition: the first scan fills the inline cache from the metastore"
+    );
+
+    // Each step, the rows the scan after it must read, and the refills since
+    // the first scan's fill once it has.
+    let mut refills = Vec::new();
+    common::insert_batch(&table, logs_batch(&schema, 1_000..2_000)).await?;
+    table.wait_for_inline_cache_stores().await;
+    assert_eq!(
+        scan_rows(Arc::clone(&table)).await?,
+        expected_rows(0..2_000)
+    );
+    refills.push(("second append", table.inline_cache_refills() - filled));
+
+    // The third append makes a flush due; it holds in its encode with the
+    // three entries as its input.
+    common::insert_batch(&table, logs_batch(&schema, 2_000..3_000)).await?;
+    table.wait_for_inline_cache_stores().await;
+    assert_eq!(
+        scan_rows(Arc::clone(&table)).await?,
+        expected_rows(0..3_000)
+    );
+    refills.push(("third append", table.inline_cache_refills() - filled));
+    tokio::time::timeout(FLUSH_STEP_WITHIN, hold.wait_until_encoding())
+        .await
+        .map_err(|_| "the inline flush never reached its encode step")??;
+
+    common::insert_batch(&table, logs_batch(&schema, 3_000..4_000)).await?;
+    table.wait_for_inline_cache_stores().await;
+    assert_eq!(
+        scan_rows(Arc::clone(&table)).await?,
+        expected_rows(0..4_000)
+    );
+    refills.push((
+        "an append during the flush's encode",
+        table.inline_cache_refills() - filled,
+    ));
+
+    // The flush publishes its file and removes the three entries it captured;
+    // the fourth append's entry stays inline.
+    drop(hold);
+    wait_for_inline_rows(&fixture, &table_id, ROWS_PER_APPEND).await?;
+    assert_eq!(
+        scan_rows(Arc::clone(&table)).await?,
+        expected_rows(0..4_000),
+        "after the flush publishes, every acknowledged row is read once"
+    );
+    refills.push(("the flush's publish", table.inline_cache_refills() - filled));
+
+    common::insert_batch(&table, logs_batch(&schema, 4_000..5_000)).await?;
+    table.wait_for_inline_cache_stores().await;
+    assert_eq!(
+        scan_rows(Arc::clone(&table)).await?,
+        expected_rows(0..5_000)
+    );
+    refills.push((
+        "an append after the flush",
+        table.inline_cache_refills() - filled,
+    ));
+
+    assert_eq!(
+        refills,
+        vec![
+            ("second append", 0),
+            ("third append", 0),
+            ("an append during the flush's encode", 0),
+            ("the flush's publish", 0),
+            ("an append after the flush", 0),
+        ],
+        "refills of the inline cache from the metastore after its first fill, by the step \
+         whose scan needed them"
+    );
+
+    table.drain_in_flight_maintenance().await?;
+    drop(table);
+    let reopened = reopen_logs_table(&fixture, name, runtime_env).await?;
+    assert_eq!(
+        scan_rows(reopened).await?,
+        expected_rows(0..5_000),
+        "after reopen, which reads the inline corpus from the metastore, every acknowledged row \
+         is read once"
+    );
+    Ok(())
+}
+
 /// `SplitMix64`: a seeded generator, so a failing interleaving reruns exactly.
 struct SplitMix(u64);
 
