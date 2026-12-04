@@ -1631,7 +1631,10 @@ async fn drive_write_lifecycle(index: &dyn SearchIndex) {
         .expect("delete succeeds");
     index.truncate().await.expect("truncate succeeds");
     index.on_write_failed().await.expect("rollback succeeds");
-    index.on_write_complete().await.expect("write complete succeeds");
+    index
+        .on_write_complete()
+        .await
+        .expect("write complete succeeds");
 }
 
 fn local_and_shared_tiers(events: &Arc<Mutex<Vec<String>>>) -> (MockIndex, MockIndex) {
@@ -1691,7 +1694,11 @@ async fn the_vector_view_of_a_replica_compound_skips_the_shared_tier() {
     let (mut local, mut shared) = local_and_shared_tiers(&events);
     local.dimension = Some(2);
     shared.dimension = Some(2);
-    let idx = Arc::new(compound(local, shared, CompoundReadMode::FallbackToSecondary));
+    let idx = Arc::new(compound(
+        local,
+        shared,
+        CompoundReadMode::FallbackToSecondary,
+    ));
     let before = Arc::clone(&idx)
         .as_vector_index()
         .expect("both tiers are vector indexes");

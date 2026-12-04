@@ -1355,13 +1355,20 @@ mod tests {
         let embedder = Arc::new(CountingEmbed::default());
         let replica = counting_index(&embedder);
         replica.replica_has_no_stream();
-        let replayed = replica.write(committed.clone()).await.expect("replica replays");
+        let replayed = replica
+            .write(committed.clone())
+            .await
+            .expect("replica replays");
 
         assert_eq!(embedder.0.load(Ordering::SeqCst), 0, "no model call");
         assert_eq!(indexed_ids(&replica), vec![1, 2, 3]);
         assert_eq!(
-            replayed.column_by_name("content_embedding").map(|c| c.to_data()),
-            committed.column_by_name("content_embedding").map(|c| c.to_data()),
+            replayed
+                .column_by_name("content_embedding")
+                .map(|c| c.to_data()),
+            committed
+                .column_by_name("content_embedding")
+                .map(|c| c.to_data()),
             "the replica stores exactly the writer's vectors"
         );
     }

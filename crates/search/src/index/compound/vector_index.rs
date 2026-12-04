@@ -29,9 +29,8 @@ use spice_table::{GroupPruning, Index, WriteWindow};
 use crate::index::{SearchIndex, VectorIndex, primary_key_projection};
 
 use super::{
-    ReplicaMode,
     COMPOUND_WRITE_COMPLETE_FAILURE_IS_FATAL, COMPOUND_WRITE_START_FAILURE_IS_FATAL,
-    CompoundReadMode, Error, compound_delete_by_keys, compound_delete_by_predicate,
+    CompoundReadMode, Error, ReplicaMode, compound_delete_by_keys, compound_delete_by_predicate,
     compound_delete_group_remainder, compound_group_pruning, compound_on_write_complete,
     compound_on_write_start, compound_required_columns, compound_resolve_delete_keys,
     compound_truncate, compound_write, fallback::fallback_on_empty_plan, validate_compatibility,
