@@ -547,7 +547,8 @@ pub async fn run(
         .with_metrics_server_opt(args.metrics, prometheus_registry.clone())
         .with_runtime_config(args.runtime.clone())
         .with_rate_limits(rate_limits)
-        .with_io_runtime(Handle::current());
+        .with_io_runtime(Handle::current())
+        .with_http_api(Arc::new(runtime::SpiceHttpApi));
 
     // Create MetricsReader for cluster mode to enable on-demand OTLP metrics collection
     let metrics_reader = if is_cluster_mode {

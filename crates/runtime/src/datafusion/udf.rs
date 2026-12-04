@@ -464,11 +464,11 @@ pub(crate) fn effective_user_function_volatility(decl: &Function) -> &'static st
 /// readers is wider than the operator who wrote the Spicepod: a read-only API key, a
 /// log pipeline, a model provider. So the URL is reported the way `/v1/datasets`
 /// reports a dataset's `from`, through
-/// [`redact_source_credentials`](crate::http::v1::redact_source_credentials): the
+/// [`redact_source_credentials`](redact::redact_source_credentials): the
 /// userinfo removed and secret query values replaced, everything else as written. The
 /// request still goes to the URL as written.
 pub(crate) fn user_function_display_from(decl: &Function) -> String {
-    crate::http::v1::redact_source_credentials(&decl.from)
+    redact::redact_source_credentials(&decl.from)
 }
 
 fn info_from_decl(decl: &Function) -> UserFunctionInfo {

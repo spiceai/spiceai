@@ -529,7 +529,7 @@ pub enum Error {
 
     #[snafu(display(
         "Acceleration mode `append` requires `time_column` parameter for source {}. Configure `time_column` parameter and try again. For details, visit: https://spiceai.org/docs/reference/spicepod/datasets#time_column",
-        crate::http::v1::redact_source_credentials(from)
+        redact::redact_source_credentials(from)
     ))]
     AppendRequiresTimeColumn { from: String },
 

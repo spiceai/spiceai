@@ -14,6 +14,9 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
+//! An Iceberg REST namespace: the parts of a multi-level namespace, which a request path
+//! joins with the unit separator (`0x1F`).
+
 use serde::{Deserialize, Serialize, ser::SerializeSeq};
 
 #[derive(Debug, Clone, Default)]

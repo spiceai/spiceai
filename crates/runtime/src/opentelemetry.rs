@@ -182,7 +182,7 @@ impl MetricsService for Service {
         &self,
         request: Request<ExportMetricsServiceRequest>,
     ) -> std::result::Result<Response<ExportMetricsServiceResponse>, Status> {
-        crate::http::v1::ensure_otlp_grpc_write_access().await?;
+        crate::auth::write_access::ensure_otlp_grpc_write_access().await?;
         let mut rejected_data_points = 0;
         let mut total_data_points = 0;
         let request = request.into_inner();
@@ -1648,8 +1648,8 @@ pub fn build_metrics_service(
 pub(crate) fn create_metrics_service(
     datafusion: Arc<dyn QueryEngine>,
     runtime: Option<Weak<Runtime>>,
-) -> crate::http::v1::otlp::GrpcService<Service> {
-    crate::http::v1::otlp::GrpcService::new(build_metrics_service(datafusion, runtime), None)
+) -> crate::otlp_receiver::GrpcService<Service> {
+    crate::otlp_receiver::GrpcService::new(build_metrics_service(datafusion, runtime), None)
 }
 
 #[cfg(test)]

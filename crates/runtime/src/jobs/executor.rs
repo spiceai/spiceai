@@ -28,7 +28,7 @@ use runtime_request_context::{AsyncMarker, RequestContext};
 
 use crate::datafusion::DataFusion;
 use crate::datafusion::query::{QueryBuilder, QueryHandle, QueryHandleError};
-use crate::http::v1::queries::SubmitQueryRequest;
+use crate::jobs::SubmitQueryRequest;
 use crate::jobs::state::JobErrorCode;
 
 use super::Result;

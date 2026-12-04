@@ -42,20 +42,7 @@ pub mod workers;
 
 use std::{borrow::Borrow, sync::Arc};
 
-/// The text of an error that a layer in front of a handler answered, for an
-/// API that wraps it in its own error envelope: the `error` string of the
-/// runtime's `{"error": "…"}` body, a JSON `message` field, or the body's text.
-pub(crate) fn layer_error_text(bytes: &[u8]) -> String {
-    if let Ok(value) = serde_json::from_slice::<serde_json::Value>(bytes)
-        && let Some(text) = value
-            .get("error")
-            .and_then(serde_json::Value::as_str)
-            .or_else(|| value.get("message").and_then(serde_json::Value::as_str))
-    {
-        return text.to_string();
-    }
-    String::from_utf8_lossy(bytes).trim().to_string()
-}
+pub(crate) use crate::http_server::layer_error_text;
 
 use crate::{
     component::dataset::Dataset,
@@ -112,7 +99,6 @@ use snafu::ResultExt;
 
 use futures::{Stream, StreamExt};
 
-use runtime_auth::AuthPrincipalRef;
 use runtime_request_context::{AsyncMarker, CacheNamespace, RequestContext};
 
 use crate::datafusion::error::is_partitions_unavailable;
@@ -138,36 +124,7 @@ pub enum Format {
     Csv,
 }
 
-pub(crate) fn principal_has_write_access(principal: &AuthPrincipalRef) -> bool {
-    principal
-        .groups()
-        .iter()
-        .any(|group| *group == "write" || *group == "read_write")
-}
-
-/// Whether the current request may only read: its principal lacks write access,
-/// or it has none and comes to an executor from a cluster node other than the
-/// scheduler.
-pub(crate) async fn current_principal_requires_read_only() -> bool {
-    let context = RequestContext::current(AsyncMarker::new().await);
-    match runtime_auth::AuthRequestContext::auth_principal(context.as_ref()) {
-        Some(principal) => !principal_has_write_access(principal),
-        None => crate::cluster::peer::is_from_peer_executor(&context),
-    }
-}
-
-/// Denies an OTLP gRPC export from a read-only API key. The OTLP gRPC services run on the
-/// Flight server, outside the [`require_write_access`] route layer, so each export handler
-/// calls this before it reads the request. With authentication disabled there is no
-/// principal, and the export is allowed.
-pub(crate) async fn ensure_otlp_grpc_write_access() -> Result<(), tonic::Status> {
-    if current_principal_requires_read_only().await {
-        return Err(tonic::Status::permission_denied(
-            "API key does not allow write access",
-        ));
-    }
-    Ok(())
-}
+pub(crate) use crate::auth::write_access::current_principal_requires_read_only;
 
 /// Route layer for routes that need a principal with write access.
 ///
@@ -910,33 +867,6 @@ where
             account.release(size);
         }
     }
-}
-
-// Runs query and returns the results as a vector of `RecordBatch`.
-pub async fn run_sql(
-    df: Arc<DataFusion>,
-    sql: &str,
-    parameters: Option<ParamValues>,
-) -> Result<(Vec<RecordBatch>, CacheStatus), Box<dyn std::error::Error + Send + Sync>> {
-    run_sql_with_read_only(df, sql, parameters, false).await
-}
-
-// Runs query and returns the results as a vector of `RecordBatch`, enforcing read-only mode when requested.
-pub async fn run_sql_with_read_only(
-    df: Arc<DataFusion>,
-    sql: &str,
-    parameters: Option<ParamValues>,
-    read_only: bool,
-) -> Result<(Vec<RecordBatch>, CacheStatus), Box<dyn std::error::Error + Send + Sync>> {
-    let query_res = QueryBuilder::new(sql, df)
-        .parameters(parameters)
-        .read_only(read_only)
-        .build()
-        .run()
-        .await?;
-
-    let cache_status = query_res.cache_status;
-    Ok((query_res.collect_batches().await?, cache_status))
 }
 
 // Converts a buffered query result to an HTTP response.

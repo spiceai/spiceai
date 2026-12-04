@@ -29,7 +29,7 @@ use runtime_request_context::{AsyncMarker, RequestContext};
 use serde::{self, Deserialize, Serialize};
 
 mod error;
-pub mod namespace;
+pub use crate::catalogconnector::iceberg_namespace as namespace;
 mod passthrough;
 pub mod tables;
 
