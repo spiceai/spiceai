@@ -209,6 +209,12 @@ impl GraphQL {
         }
     }
 
+    /// Reports the rate control a loaded dataset uses in its origin's metrics.
+    fn record_rate_control(&self, shared: &http_rate_control::SharedRateController) {
+        self.metrics.set_config(&shared.config);
+        self.metrics.set_rate_controller(shared.controller.as_ref());
+    }
+
     /// The client for `dataset`, whose response bodies are charged to `memory_pool`.
     async fn get_client(
         &self,
@@ -322,9 +328,6 @@ impl GraphQL {
                 "graphql",
             )
             .await?;
-        self.metrics.set_config(&rate_controller.shared().config);
-        self.metrics
-            .set_rate_controller(rate_controller.shared().controller.as_ref());
 
         let client_result = GraphQLClientBuilder::new(
             endpoint,
@@ -387,10 +390,10 @@ impl DataConnector for GraphQL {
 
         match GraphQLTableProviderBuilder::new(client).build(query).await {
             Ok(provider) => {
+                self.record_rate_control(&rate_controller.commit().await?);
                 if let Some(metric_source) = &self.rate_control_metric_source {
                     let _ = metric_source.claim_owner();
                 }
-                rate_controller.commit().await;
                 Ok(Arc::new(provider))
             }
             Err(e) => {
@@ -549,7 +552,7 @@ mod tests {
             )
             .await
             .expect("GraphQL client should build with rate-control params");
-        reservation.commit().await;
+        graphql.record_rate_control(&reservation.commit().await.expect("the reservation commits"));
 
         assert_eq!(graphql.metrics.max_concurrent_requests(), 4);
         assert_eq!(graphql.metrics.requests_per_second_limit(), 2);
@@ -584,7 +587,7 @@ mod tests {
             )
             .await
             .expect("GraphQL client should build with runtime rate-control defaults");
-        reservation.commit().await;
+        graphql.record_rate_control(&reservation.commit().await.expect("the reservation commits"));
 
         assert_eq!(graphql.metrics.max_concurrent_requests(), 2);
         assert_eq!(graphql.metrics.requests_per_second_limit(), 3);
@@ -680,7 +683,7 @@ mod tests {
             )
             .await
             .expect("the GraphQL client builds");
-        reservation.commit().await;
+        reservation.commit().await.expect("the reservation commits");
         let query =
             graphql::client::GraphQLQuery::try_from(Arc::<str>::from("query { users { id } }"))
                 .expect("the query parses");
