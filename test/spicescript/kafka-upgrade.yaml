@@ -1,5 +1,6 @@
 name: kafka-upgrade
-duration: 161s
+duration: 129s
+tags: [long]
 description: >
   Kafka ingestion resumes across an upgrade in place from each of the last two
   releases: an append acceleration with no primary key gets every message

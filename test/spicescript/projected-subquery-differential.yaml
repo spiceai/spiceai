@@ -1,5 +1,5 @@
 name: projected-subquery-differential
-duration: 87s
+duration: 67s
 tags: [long]
 description: >
   Projected subquery predicates preserve expression names, correlations and

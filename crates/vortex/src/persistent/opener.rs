@@ -672,7 +672,12 @@ impl FileOpener for VortexOpener {
                     // multiplies by `available_parallelism`, which reports the
                     // machine's cores rather than the share a cgroup granted, so
                     // neither the charge nor the cap would mean what it says.
-                    scan_builder = scan_builder.with_absolute_concurrency(concurrency);
+                    //
+                    // Clamped to at least 1: the field is public, so a caller can set
+                    // `Some(0)` without going through `resolve_scan_concurrency`. Vortex
+                    // panics on a zero split concurrency at our pin and, upstream, stalls
+                    // the scan instead (vortex-data/vortex#11834).
+                    scan_builder = scan_builder.with_absolute_concurrency(concurrency.max(1));
                 }
 
                 scan_builder
@@ -1325,6 +1330,39 @@ mod tests {
         let num_rows = data.iter().map(|rb| rb.num_rows()).sum::<usize>();
         assert_eq!((num_batches, num_rows), (0, 0));
 
+        Ok(())
+    }
+
+    /// A scan concurrency of 0 reaches the scan as 1 (vortex-data/vortex#11834).
+    ///
+    /// `VortexOpener::scan_concurrency` is a public `Option<usize>`, so a caller
+    /// can set `Some(0)` directly, bypassing `resolve_scan_concurrency`. Vortex
+    /// rejects or stalls on a zero split concurrency, so the opener must clamp it
+    /// to at least 1. The scan runs on its own task under a timeout, so a panic
+    /// or a stalled scan fails the test rather than hanging it.
+    #[tokio::test]
+    async fn zero_scan_concurrency_is_clamped_to_one() -> anyhow::Result<()> {
+        let object_store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+        let file_path = "zero_concurrency.vortex";
+        let batch = record_batch!(("a", Int32, vec![Some(1), Some(2), Some(3)]))
+            .expect("test record batch should build");
+        let data_size =
+            write_arrow_to_vortex(Arc::clone(&object_store), file_path, batch.clone()).await?;
+
+        let table_schema = TableSchema::from(batch.schema());
+        let mut opener = make_opener(object_store, table_schema, None);
+        opener.scan_concurrency = Some(0);
+        let file = PartitionedFile::new(file_path.to_string(), data_size);
+
+        let scan =
+            tokio::spawn(async move { opener.open(file)?.await?.try_collect::<Vec<_>>().await });
+        let batches = tokio::time::timeout(std::time::Duration::from_secs(30), scan)
+            .await
+            .map_err(|_| anyhow::anyhow!("scan with scan_concurrency = 0 stalled"))?
+            .map_err(|err| anyhow::anyhow!("scan with scan_concurrency = 0 panicked: {err}"))??;
+
+        let num_rows = batches.iter().map(RecordBatch::num_rows).sum::<usize>();
+        assert_eq!(num_rows, 3);
         Ok(())
     }
 

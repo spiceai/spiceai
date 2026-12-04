@@ -1095,6 +1095,27 @@
       "group": "cayenne"
     }
   ],
+  "object-native-cdc-churn": [
+    {
+      "run": "object-native-cdc-churn",
+      "who": "object-native-s3",
+      "key": "assert-objects: {\"contains\":\".arrow\",\"max\":200,\"prefix\":\"state/cayenne/v1/datasets/orders-\",\"source\":\"lake\"}",
+      "kind": "other",
+      "signature": "expected 0 to 200 objects under 'state/cayenne/v1/datasets/orders-' containing '.arrow' in 'lake', found 362: [\"state/cayenne/v1/datasets/orders-<id>/data/<id>/deletions/delete_<id>.arrow\",\"state/cayenne/v1/datasets/orders-<id>/data/<id>/deletions/delete_<id>.arrow\",\"state/cayenne/v1/datasets/orders",
+      "pattern": "^expected 0 to 200 objects under 'state/cayenne/v1/datasets/orders-' containing '\\.arrow' in 'lake', found [2-4][0-9]{2}: \\[\"state/cayenne/v1/datasets/orders-<id>/data/<id>/deletions/delete_<id>\\.arrow\"",
+      "group": "cayenne"
+    },
+    {
+      "run": "object-native-cdc-churn",
+      "who": "object-native-s3",
+      "key": "sample-objects: {\"contains\":\"/data/\",\"every\":\"10s\",\"for\":\"180s\",\"max-objects\":600,\"prefix\":\"state/cayenne/v1/datasets/orders-\",\"source\":\"lake\"}",
+      "kind": "other",
+      "signature": "objects under 'state/cayenne/v1/datasets/orders-' in 'lake' trend upward: the last third peaks at <n>",
+      "pattern": "^objects under 'state/cayenne/v1/datasets/orders-' in 'lake' (trend upward|went over their bound)",
+      "group": "cayenne",
+      "may-pass": true
+    }
+  ],
   "object-native-replicas": [
     {
       "run": "object-native-replicas",
@@ -1210,6 +1231,68 @@
       "kind": "other",
       "signature": "1 log problem in <path>",
       "group": "cayenne"
+    }
+  ],
+  "postgres-catalog-cdc": [
+    {
+      "run": "postgres-catalog-cdc",
+      "who": "file",
+      "key": "query: SELECT * FROM pg_${variant.name}.public.items",
+      "kind": "error",
+      "signature": "Acceleration not ready; loading initial data for __catalog_accel_pg_\\w+__public__\\w+",
+      "pattern": "Acceleration not ready; loading initial data for __catalog_accel_pg_\\w+__public__\\w+",
+      "group": "cdc-postgres",
+      "may-pass": true
+    },
+    {
+      "run": "postgres-catalog-cdc",
+      "who": "file",
+      "key": "query: SELECT * FROM pg_${variant.name}.public.ri_using_index",
+      "kind": "error",
+      "signature": "Acceleration not ready; loading initial data for __catalog_accel_pg_\\w+__public__\\w+",
+      "pattern": "Acceleration not ready; loading initial data for __catalog_accel_pg_\\w+__public__\\w+",
+      "group": "cdc-postgres",
+      "may-pass": true
+    },
+    {
+      "run": "postgres-catalog-cdc",
+      "who": "file",
+      "key": "query: SELECT * FROM pg_${variant.name}.public.ri_full",
+      "kind": "error",
+      "signature": "Acceleration not ready; loading initial data for __catalog_accel_pg_\\w+__public__\\w+",
+      "pattern": "Acceleration not ready; loading initial data for __catalog_accel_pg_\\w+__public__\\w+",
+      "group": "cdc-postgres",
+      "may-pass": true
+    },
+    {
+      "run": "postgres-catalog-cdc",
+      "who": "file_object_native",
+      "key": "query: SELECT * FROM pg_${variant.name}.public.items",
+      "kind": "error",
+      "signature": "Acceleration not ready; loading initial data for __catalog_accel_pg_\\w+__public__\\w+",
+      "pattern": "Acceleration not ready; loading initial data for __catalog_accel_pg_\\w+__public__\\w+",
+      "group": "cdc-postgres",
+      "may-pass": true
+    },
+    {
+      "run": "postgres-catalog-cdc",
+      "who": "file_object_native",
+      "key": "query: SELECT * FROM pg_${variant.name}.public.ri_using_index",
+      "kind": "error",
+      "signature": "Acceleration not ready; loading initial data for __catalog_accel_pg_\\w+__public__\\w+",
+      "pattern": "Acceleration not ready; loading initial data for __catalog_accel_pg_\\w+__public__\\w+",
+      "group": "cdc-postgres",
+      "may-pass": true
+    },
+    {
+      "run": "postgres-catalog-cdc",
+      "who": "file_object_native",
+      "key": "query: SELECT * FROM pg_${variant.name}.public.ri_full",
+      "kind": "error",
+      "signature": "Acceleration not ready; loading initial data for __catalog_accel_pg_\\w+__public__\\w+",
+      "pattern": "Acceleration not ready; loading initial data for __catalog_accel_pg_\\w+__public__\\w+",
+      "group": "cdc-postgres",
+      "may-pass": true
     }
   ],
   "postgres-cdc-atomicity": [
@@ -1434,17 +1517,8 @@
   "postgres-cdc-parity": [
     {
       "run": "postgres-cdc-parity",
-      "who": "object-native-s3",
-      "key": "assert-objects: {\"contains\":\".arrow\",\"max\":200,\"prefix\":\"state/cayenne/v1/datasets/orders-\",\"source\":\"lake\"}",
-      "kind": "other",
-      "signature": "expected 0 to 200 objects under 'state/cayenne/v1/datasets/orders-' containing '.arrow' in 'lake', found 362: [\"state/cayenne/v1/datasets/orders-<id>/data/<id>/deletions/delete_<id>.arrow\",\"state/cayenne/v1/datasets/orders-<id>/data/<id>/deletions/delete_<id>.arrow\",\"state/cayenne/v1/datasets/orders",
-      "pattern": "^expected 0 to 200 objects under 'state/cayenne/v1/datasets/orders-' containing '\\.arrow' in 'lake', found [2-4][0-9]{2}: \\[\"state/cayenne/v1/datasets/orders-<id>/data/<id>/deletions/delete_<id>\\.arrow\"",
-      "group": "cayenne"
-    },
-    {
-      "run": "postgres-cdc-parity",
       "who": "object-native",
-      "key": "query: SELECT * FROM orders #9",
+      "key": "query: SELECT * FROM orders #8",
       "kind": "error",
       "signature": "still failing after <n> attempts over <duration>: Spice rejected the query: Query execution failed. table 'spice.public.orders' not found: table 'spice.public.orders' not found",
       "group": "cayenne"
@@ -1452,7 +1526,7 @@
     {
       "run": "postgres-cdc-parity",
       "who": "object-native-s3",
-      "key": "query: SELECT * FROM orders #9",
+      "key": "query: SELECT * FROM orders #8",
       "kind": "error",
       "signature": "still failing after <n> attempts over <duration>: Spice rejected the query: Query execution failed. table 'spice.public.orders' not found: table 'spice.public.orders' not found",
       "group": "cayenne"
@@ -1460,7 +1534,7 @@
     {
       "run": "postgres-cdc-parity",
       "who": "object-native-s3-latency",
-      "key": "query: SELECT * FROM orders #9",
+      "key": "query: SELECT * FROM orders #8",
       "kind": "error",
       "signature": "still failing after <n> attempts over <duration>: Spice rejected the query: Query execution failed. table 'spice.public.orders' not found: table 'spice.public.orders' not found",
       "group": "cayenne"
@@ -1513,16 +1587,6 @@
       "key": "query: SELECT * FROM customers #8",
       "kind": "error",
       "signature": "still failing after <n> attempts over <duration>: Spice rejected the query: Query execution failed. table 'spice.public.customers' not found: table 'spice.public.customers' not found",
-      "group": "cayenne",
-      "may-pass": true
-    },
-    {
-      "run": "postgres-cdc-parity",
-      "who": "object-native-s3",
-      "key": "sample-objects: {\"contains\":\"/data/\",\"every\":\"10s\",\"for\":\"180s\",\"max-objects\":600,\"prefix\":\"state/cayenne/v1/datasets/orders-\",\"source\":\"lake\"}",
-      "kind": "other",
-      "signature": "objects under 'state/cayenne/v1/datasets/orders-' in 'lake' trend upward: the last third peaks at <n>",
-      "pattern": "^objects under 'state/cayenne/v1/datasets/orders-' in 'lake' (trend upward|went over their bound)",
       "group": "cayenne",
       "may-pass": true
     }
