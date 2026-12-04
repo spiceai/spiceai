@@ -160,6 +160,7 @@ mod result_correctness_vs_sqlite_test;
 mod retention_test;
 mod rustfs_store_conformance_test;
 mod scalar_function_pushdown_test;
+mod scan_projection_pushdown_test;
 mod scan_view_retention_test;
 mod selective_join_pk_probe_test;
 mod shared_metastore_concurrency_test;

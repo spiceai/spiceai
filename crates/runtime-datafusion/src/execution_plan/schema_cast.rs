@@ -35,7 +35,7 @@ use datafusion::physical_plan::filter_pushdown::{
     ChildPushdownResult, FilterDescription, FilterPushdownPhase, FilterPushdownPropagation,
 };
 use datafusion::physical_plan::metrics::MetricsSet;
-use datafusion::physical_plan::projection::ProjectionExec;
+use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
     ChildStats, DisplayAs, DisplayFormatType, Distribution, ExecutionPlan, ExecutionPlanProperties,
@@ -221,6 +221,98 @@ impl SchemaCastScanExec {
             .project(&mapping, Arc::clone(output_schema))
             .with_constraints(Constraints::default())
     }
+
+    /// `projection`, a projection of this exec's output, restated beneath it: a
+    /// projection of the input columns it selects, rooted on this exec's input,
+    /// and the target schema a cast of that projection's output must take for the
+    /// result to equal `projection`'s. `None` where the restatement is not
+    /// provably equal, which leaves the projection above this exec.
+    ///
+    /// [`record_batch::try_cast_to`] derives each output column from the input
+    /// column of the same name: column by column, or by re-labelling the whole
+    /// batch, which it does only when the two schemas pair up position by
+    /// position under the same names. When no name repeats, both pair the same
+    /// columns. A column's cast reads only its own values, its input type, and
+    /// its target field's type and nullability. So the output column a
+    /// projection selects is the same function of one input column whichever
+    /// other columns the batch holds, and casting a projection of the input to
+    /// the projected target equals projecting the cast.
+    ///
+    /// The restatement declines:
+    /// - an expression other than a column: computed over the input it would
+    ///   read the values before their cast;
+    /// - a projection that keeps as many columns as the output: there is nothing
+    ///   to drop;
+    /// - a name repeated in the input, in the target, or among the projection's
+    ///   output names, where which column the cast pairs is ambiguous;
+    /// - a selected column the input does not carry (the cast fills it with
+    ///   NULLs): the restated projection could not produce it, so this exec's
+    ///   output columns would no longer sit at the positions of its input's, and
+    ///   filter and sort pushdown through this exec pair columns by position.
+    ///
+    /// Each selected column keeps its target field under the projection's name
+    /// for it; [`Self::new`] then derives the same nullability from the same
+    /// input column. Columns the projection drops are no longer cast at all, so
+    /// one whose values would fail the cast no longer fails a query that does
+    /// not read it.
+    fn projection_beneath(
+        &self,
+        projection: &ProjectionExec,
+    ) -> Result<Option<(ProjectionExec, SchemaRef)>> {
+        let exprs = projection.expr();
+        if exprs.len() >= self.output_schema.fields().len() {
+            return Ok(None);
+        }
+        let input_schema = self.input.schema();
+        if repeats_a_name(input_schema.fields().iter().map(|field| field.name().as_str()))
+            || repeats_a_name(
+                self.target_schema
+                    .fields()
+                    .iter()
+                    .map(|field| field.name().as_str()),
+            )
+            || repeats_a_name(exprs.iter().map(|expr| expr.alias.as_str()))
+        {
+            return Ok(None);
+        }
+
+        let mut input_exprs = Vec::with_capacity(exprs.len());
+        let mut target_fields = Vec::with_capacity(exprs.len());
+        for projected in exprs {
+            let Some(column) = projected.expr.downcast_ref::<Column>() else {
+                return Ok(None);
+            };
+            // `output_schema` lists the target's fields in the target's order.
+            let Some(target_field) = self.target_schema.fields().get(column.index()) else {
+                return Ok(None);
+            };
+            if target_field.name() != column.name() {
+                return Ok(None);
+            }
+            let Some((input_index, input_field)) = input_schema.column_with_name(column.name())
+            else {
+                return Ok(None);
+            };
+            input_exprs.push(ProjectionExpr::new(
+                Arc::new(Column::new(input_field.name(), input_index)),
+                projected.alias.clone(),
+            ));
+            target_fields.push(target_field.as_ref().clone().with_name(&projected.alias));
+        }
+
+        let input_projection = ProjectionExec::try_new(input_exprs, Arc::clone(&self.input))?;
+        let target_schema = Arc::new(Schema::new_with_metadata(
+            target_fields,
+            projection.schema().metadata().clone(),
+        ));
+        Ok(Some((input_projection, target_schema)))
+    }
+}
+
+/// Whether any name occurs more than once.
+fn repeats_a_name<'a>(names: impl Iterator<Item = &'a str>) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    names.into_iter().any(|name| !seen.insert(name))
 }
 
 impl DisplayAs for SchemaCastScanExec {
@@ -453,11 +545,30 @@ impl ExecutionPlan for SchemaCastScanExec {
         CardinalityEffect::Equal
     }
 
+    /// Moves a projection that only selects columns beneath the cast, so the
+    /// input stops producing, and this exec stops casting, the columns nothing
+    /// above reads: one only a filter pushed into the scan needs, for instance.
+    ///
+    /// The projection moves only when the input takes it in turn (its own
+    /// `try_swapping_with_projection` answers `Some`), so where nothing beneath
+    /// can use it the plan keeps its shape. The swapped plan must produce
+    /// `projection`'s schema exactly, or the projection stays where it is. See
+    /// [`Self::projection_beneath`] for why the two are equal.
     fn try_swapping_with_projection(
         &self,
-        _projection: &ProjectionExec,
+        projection: &ProjectionExec,
     ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
-        Ok(None)
+        let Some((input_projection, target_schema)) = self.projection_beneath(projection)? else {
+            return Ok(None);
+        };
+        let Some(input) = self.input.try_swapping_with_projection(&input_projection)? else {
+            return Ok(None);
+        };
+        let swapped = SchemaCastScanExec::new(input, target_schema);
+        if swapped.schema() != projection.schema() {
+            return Ok(None);
+        }
+        Ok(Some(Arc::new(swapped)))
     }
 
     fn gather_filters_for_pushdown(
@@ -557,7 +668,7 @@ impl TableProvider for EnsureSchema {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow::array::{ArrayRef, Int64Array};
+    use arrow::array::{ArrayRef, Int32Array, Int64Array, StringArray};
     use arrow::compute::SortOptions;
     use arrow::datatypes::{DataType, Field, Schema};
     use arrow::record_batch::RecordBatch;
@@ -565,6 +676,8 @@ mod tests {
     use datafusion::datasource::memory::MemorySourceConfig;
     use datafusion::datasource::source::DataSourceExec;
     use datafusion::logical_expr::TableProviderFilterPushDown;
+    use datafusion::physical_optimizer::PhysicalOptimizerRule;
+    use datafusion::physical_optimizer::projection_pushdown::ProjectionPushdown;
     use datafusion::physical_plan::displayable;
     use datafusion::physical_plan::empty::EmptyExec;
     use datafusion::physical_plan::expressions::col as physical_col;
@@ -1625,6 +1738,460 @@ mod tests {
             };
             Ok(Arc::new(SchemaCastScanExec::new(input, target_schema)))
         }
+    }
+
+    // ── a projection moved beneath the cast ──
+
+    /// The storage columns beneath the cast, as an accelerator's scan returns
+    /// them: in another order than the target, `value` narrower than its target
+    /// type, a NULL in `tag`, and a storage-only `_hidden` the target omits.
+    fn storage_schema() -> SchemaRef {
+        Arc::new(Schema::new(vec![
+            Field::new("tag", DataType::Utf8, true),
+            Field::new("value", DataType::Int32, false),
+            Field::new("id", DataType::Int64, false),
+            Field::new("_hidden", DataType::Int64, true),
+        ]))
+    }
+
+    fn storage_scan_with(schema: &SchemaRef, columns: Vec<ArrayRef>) -> Arc<dyn ExecutionPlan> {
+        let batch = RecordBatch::try_new(Arc::clone(schema), columns).expect("storage batch");
+        MemorySourceConfig::try_new_exec(&[vec![batch]], Arc::clone(schema), None)
+            .expect("memory source")
+    }
+
+    fn storage_scan() -> Arc<dyn ExecutionPlan> {
+        storage_scan_with(
+            &storage_schema(),
+            vec![
+                Arc::new(StringArray::from(vec![Some("a"), None, Some("c")])),
+                Arc::new(Int32Array::from(vec![10, 20, 30])),
+                Arc::new(Int64Array::from(vec![1, 2, 3])),
+                Arc::new(Int64Array::from(vec![Some(100), None, Some(300)])),
+            ],
+        )
+    }
+
+    /// The schema the cast produces from [`storage_schema`].
+    fn cast_target() -> SchemaRef {
+        Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("value", DataType::Int64, false),
+            Field::new("tag", DataType::Utf8, true),
+        ]))
+    }
+
+    fn cast_over(input: Arc<dyn ExecutionPlan>, target: SchemaRef) -> Arc<dyn ExecutionPlan> {
+        Arc::new(SchemaCastScanExec::new(input, target))
+    }
+
+    /// `input`'s columns `name AS alias`, in order.
+    fn projected(input: Arc<dyn ExecutionPlan>, columns: &[(&str, &str)]) -> Arc<dyn ExecutionPlan> {
+        let schema = input.schema();
+        let exprs: Vec<ProjectionExpr> = columns
+            .iter()
+            .map(|(name, alias)| {
+                ProjectionExpr::new(physical_col(name, &schema).expect("column"), *alias)
+            })
+            .collect();
+        Arc::new(ProjectionExec::try_new(exprs, input).expect("projection"))
+    }
+
+    /// `plan` after `DataFusion`'s projection pushdown, the rule that asks each
+    /// node to take the projection above it.
+    fn pushed(plan: Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> {
+        ProjectionPushdown::new()
+            .optimize(plan, &ConfigOptions::default())
+            .expect("projection pushdown")
+    }
+
+    async fn run(plan: Arc<dyn ExecutionPlan>) -> Vec<RecordBatch> {
+        datafusion::physical_plan::collect(plan, Arc::new(TaskContext::default()))
+            .await
+            .expect("plan executes")
+    }
+
+    fn field_names(schema: &SchemaRef) -> Vec<String> {
+        schema
+            .fields()
+            .iter()
+            .map(|field| field.name().clone())
+            .collect()
+    }
+
+    /// A projection of plain columns moves beneath the cast and into the scan,
+    /// which then reads only those columns, and the answer is the one the
+    /// projection above the cast gives: the same rows, each column cast to its
+    /// target type (`value` widened to `Int64`), under the projection's schema.
+    #[tokio::test]
+    async fn a_column_projection_moves_beneath_the_cast_into_the_scan() {
+        let cases: [(&[(&str, &str)], &[&str]); 2] = [
+            (
+                &[("value", "value")],
+                &[
+                    "+-------+",
+                    "| value |",
+                    "+-------+",
+                    "| 10    |",
+                    "| 20    |",
+                    "| 30    |",
+                    "+-------+",
+                ],
+            ),
+            (
+                &[("tag", "tag"), ("id", "id")],
+                &[
+                    "+-----+----+",
+                    "| tag | id |",
+                    "+-----+----+",
+                    "| a   | 1  |",
+                    "|     | 2  |",
+                    "| c   | 3  |",
+                    "+-----+----+",
+                ],
+            ),
+        ];
+        for (columns, expected) in cases {
+            let plan = projected(cast_over(storage_scan(), cast_target()), columns);
+            let swapped = pushed(Arc::clone(&plan));
+            let rendered = displayable(swapped.as_ref()).indent(true).to_string();
+
+            let cast = swapped
+                .downcast_ref::<SchemaCastScanExec>()
+                .unwrap_or_else(|| panic!("the cast must be the root:\n{rendered}"));
+            assert_eq!(swapped.schema(), plan.schema(), "{rendered}");
+            let [scan] = cast.children()[..] else {
+                panic!("the cast has one input:\n{rendered}");
+            };
+            assert!(
+                scan.is::<DataSourceExec>(),
+                "the scan must take the projection:\n{rendered}"
+            );
+            let selected: Vec<String> = columns.iter().map(|(name, _)| (*name).to_string()).collect();
+            assert_eq!(
+                field_names(&scan.schema()),
+                selected,
+                "the scan must read only the selected columns:\n{rendered}"
+            );
+
+            let answer = run(swapped).await;
+            assert_batches_eq!(expected, &answer);
+            assert_eq!(answer[0].schema(), plan.schema());
+            assert_batches_eq!(expected, &run(plan).await);
+        }
+    }
+
+    /// `SELECT count(*)` over a filtered scan projects no column at all. The
+    /// empty projection moves into the scan, and the cast of zero columns still
+    /// reports every row.
+    #[tokio::test]
+    async fn an_empty_projection_moves_beneath_the_cast_and_keeps_the_row_count() {
+        let plan = projected(cast_over(storage_scan(), cast_target()), &[]);
+        let swapped = pushed(Arc::clone(&plan));
+        let rendered = displayable(swapped.as_ref()).indent(true).to_string();
+
+        assert!(
+            swapped.is::<SchemaCastScanExec>(),
+            "the cast must be the root:\n{rendered}"
+        );
+        assert_eq!(swapped.schema(), plan.schema(), "{rendered}");
+        assert!(swapped.schema().fields().is_empty(), "{rendered}");
+        assert!(
+            SearchVisitor::first_concrete_down::<ProjectionExec>(&swapped)
+                .expect("plan search")
+                .is_none(),
+            "the scan must take the empty projection:\n{rendered}"
+        );
+        let rows: usize = run(swapped).await.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(rows, 3, "every row survives a projection of no columns");
+    }
+
+    /// An input that takes a renaming projection (a projection over a projection
+    /// collapses into one) receives the projection's names, so the cast pairs
+    /// each renamed column with its target type; one column selected twice
+    /// under two names is cast twice.
+    #[tokio::test]
+    async fn a_renaming_projection_moves_beneath_the_cast_under_its_names() {
+        let reordered = projected(
+            storage_scan(),
+            &[
+                ("id", "id"),
+                ("tag", "tag"),
+                ("value", "value"),
+                ("_hidden", "_hidden"),
+            ],
+        );
+        let plan = projected(
+            cast_over(reordered, cast_target()),
+            &[("tag", "label"), ("value", "a"), ("value", "b")],
+        );
+        let swapped = pushed(Arc::clone(&plan));
+        let rendered = displayable(swapped.as_ref()).indent(true).to_string();
+
+        assert!(
+            swapped.is::<SchemaCastScanExec>(),
+            "the cast must be the root:\n{rendered}"
+        );
+        assert_eq!(swapped.schema(), plan.schema(), "{rendered}");
+        let expected = [
+            "+-------+----+----+",
+            "| label | a  | b  |",
+            "+-------+----+----+",
+            "| a     | 10 | 10 |",
+            "|       | 20 | 20 |",
+            "| c     | 30 | 30 |",
+            "+-------+----+----+",
+        ];
+        let answer = run(swapped).await;
+        assert_batches_eq!(expected, &answer);
+        assert_eq!(answer[0].schema(), plan.schema());
+        assert_batches_eq!(expected, &run(plan).await);
+    }
+
+    /// Where the restatement is not provably equal, or nothing beneath takes the
+    /// projection, the plan keeps its shape.
+    #[test]
+    fn the_projection_stays_above_the_cast_where_moving_it_is_not_provable() {
+        let computed: Arc<dyn ExecutionPlan> = {
+            let cast = cast_over(storage_scan(), cast_target());
+            let schema = cast.schema();
+            let next: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+                physical_col("id", &schema).expect("col id"),
+                Operator::Plus,
+                Arc::new(Literal::new(ScalarValue::Int64(Some(1)))),
+            ));
+            Arc::new(ProjectionExec::try_new(vec![(next, "next".to_string())], cast).expect("projection"))
+        };
+
+        let missing_target = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("value", DataType::Int64, false),
+            Field::new("missing", DataType::Int64, true),
+        ]));
+        let missing = projected(cast_over(storage_scan(), missing_target), &[("missing", "missing")]);
+
+        let repeated_schema = Arc::new(Schema::new(vec![
+            Field::new("x", DataType::Int64, false),
+            Field::new("x", DataType::Int64, false),
+            Field::new("y", DataType::Int64, false),
+        ]));
+        let repeated_scan = storage_scan_with(
+            &repeated_schema,
+            vec![
+                Arc::new(Int64Array::from(vec![1])),
+                Arc::new(Int64Array::from(vec![2])),
+                Arc::new(Int64Array::from(vec![3])),
+            ],
+        );
+        let repeated = projected(
+            cast_over(
+                repeated_scan,
+                Arc::new(Schema::new(vec![
+                    Field::new("x", DataType::Int64, false),
+                    Field::new("y", DataType::Int64, false),
+                ])),
+            ),
+            &[("y", "y")],
+        );
+
+        let sorted_input: Arc<dyn ExecutionPlan> = {
+            let scan = storage_scan();
+            let ordering = LexOrdering::new(vec![
+                PhysicalSortExpr::new_default(physical_col("id", &scan.schema()).expect("col id"))
+                    .asc(),
+            ])
+            .expect("lex ordering");
+            Arc::new(SortExec::new(ordering, scan))
+        };
+        let declined_beneath = projected(cast_over(sorted_input, cast_target()), &[("value", "value")]);
+
+        for (case, plan) in [
+            ("a computed expression", computed),
+            ("a selected column the input lacks", missing),
+            ("a name the input repeats", repeated),
+            ("an input that does not take the projection", declined_beneath),
+        ] {
+            let before = displayable(plan.as_ref()).indent(true).to_string();
+            let after = displayable(pushed(plan).as_ref()).indent(true).to_string();
+            assert_eq!(after, before, "{case}");
+            assert!(
+                after.starts_with("ProjectionExec"),
+                "{case}: the projection stays above the cast:\n{after}"
+            );
+        }
+    }
+
+    /// `id, value, tag` rows over two partitions, `tag` holding a NULL.
+    fn tagged_schema() -> SchemaRef {
+        Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("value", DataType::Int64, false),
+            Field::new("tag", DataType::Utf8, true),
+        ]))
+    }
+
+    fn tagged_batch(ids: &[i64], values: &[i64], tags: &[Option<&str>]) -> RecordBatch {
+        RecordBatch::try_new(
+            tagged_schema(),
+            vec![
+                Arc::new(Int64Array::from(ids.to_vec())),
+                Arc::new(Int64Array::from(values.to_vec())),
+                Arc::new(StringArray::from(tags.to_vec())),
+            ],
+        )
+        .expect("tagged batch")
+    }
+
+    fn tagged_partitions() -> Vec<Vec<RecordBatch>> {
+        vec![
+            vec![tagged_batch(
+                &[1, 2, 3, 4],
+                &[10, 20, 10, 30],
+                &[Some("a1"), Some("b"), None, Some("ab")],
+            )],
+            vec![tagged_batch(
+                &[5, 6, 7],
+                &[20, 10, 40],
+                &[Some("b"), Some("a2"), Some("bb")],
+            )],
+        ]
+    }
+
+    /// An accelerator scan that takes filters inexactly and unions one memory
+    /// scan per partition, so the physical filter pushdown lands a `FilterExec`
+    /// on each branch beneath the cast and removes the one above it: the shape in
+    /// which only a projection is left above the cast.
+    #[derive(Debug)]
+    struct FilteringUnionScan {
+        partitions: Vec<Vec<RecordBatch>>,
+    }
+
+    #[async_trait]
+    impl TableProvider for FilteringUnionScan {
+        fn schema(&self) -> SchemaRef {
+            tagged_schema()
+        }
+
+        fn table_type(&self) -> TableType {
+            TableType::Base
+        }
+
+        fn supports_filters_pushdown(
+            &self,
+            filters: &[&Expr],
+        ) -> Result<Vec<TableProviderFilterPushDown>> {
+            Ok(vec![TableProviderFilterPushDown::Inexact; filters.len()])
+        }
+
+        async fn scan(
+            &self,
+            _state: &dyn Session,
+            projection: Option<&Vec<usize>>,
+            _filters: &[Expr],
+            _limit: Option<usize>,
+        ) -> Result<Arc<dyn ExecutionPlan>> {
+            let branches = self
+                .partitions
+                .iter()
+                .map(|partition| {
+                    MemorySourceConfig::try_new_exec(
+                        std::slice::from_ref(partition),
+                        self.schema(),
+                        projection.cloned(),
+                    )
+                    .map(|scan| scan as Arc<dyn ExecutionPlan>)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            UnionExec::try_new(branches)
+        }
+    }
+
+    /// Aggregates whose filters read a column the output does not, over a scan
+    /// behind the cast, answer as the same SQL over a plain `MemTable` holding
+    /// the same rows, and the cast carries only the output's columns.
+    #[tokio::test]
+    async fn a_filtered_aggregate_over_the_cast_matches_the_oracle_and_casts_only_its_output() {
+        let mut config = SessionConfig::new();
+        config.options_mut().execution.target_partitions = 4;
+        let ctx = SessionContext::new_with_config(config.clone());
+        ctx.register_table(
+            "t",
+            Arc::new(EnsureSchema::new(Arc::new(FilteringUnionScan {
+                partitions: tagged_partitions(),
+            }))),
+        )
+        .expect("table registered");
+        let oracle = SessionContext::new_with_config(config);
+        oracle
+            .register_table(
+                "t",
+                Arc::new(
+                    datafusion::datasource::MemTable::try_new(tagged_schema(), tagged_partitions())
+                        .expect("oracle table"),
+                ),
+            )
+            .expect("oracle registered");
+
+        for (sql, cast_columns) in [
+            ("SELECT count(*) AS n FROM t WHERE tag LIKE '%b%'", vec![]),
+            (
+                "SELECT count(*) AS n FROM t WHERE tag = 'b' AND id > 1",
+                vec![],
+            ),
+            (
+                "SELECT value, count(*) AS n FROM t WHERE tag LIKE 'a%' GROUP BY value ORDER BY value",
+                vec!["value".to_string()],
+            ),
+            (
+                "SELECT id FROM t WHERE tag IS NULL ORDER BY id",
+                vec!["id".to_string()],
+            ),
+            ("SELECT count(*) AS n FROM t WHERE tag = 'zzz'", vec![]),
+        ] {
+            let expected = collect(&oracle, sql).await.expect("oracle answers");
+            assert!(
+                expected.iter().map(RecordBatch::num_rows).sum::<usize>() > 0,
+                "the oracle's answer to {sql} must not be empty"
+            );
+            let actual = collect(&ctx, sql).await.expect("answers");
+            assert_eq!(
+                datafusion::arrow::util::pretty::pretty_format_batches(&actual)
+                    .expect("format")
+                    .to_string(),
+                datafusion::arrow::util::pretty::pretty_format_batches(&expected)
+                    .expect("format")
+                    .to_string(),
+                "{sql}"
+            );
+
+            let plan = ctx
+                .sql(sql)
+                .await
+                .expect("logical plan")
+                .create_physical_plan()
+                .await
+                .expect("physical plan");
+            let rendered = displayable(plan.as_ref()).indent(true).to_string();
+            let cast = SearchVisitor::first_concrete_down::<SchemaCastScanExec>(&plan)
+                .expect("plan search")
+                .unwrap_or_else(|| panic!("the plan reads through the cast:\n{rendered}"));
+            assert_eq!(
+                field_names(&cast.schema()),
+                cast_columns,
+                "{sql}: the cast must carry only the output's columns:\n{rendered}"
+            );
+            assert!(
+                !has_projection_over_cast(&plan),
+                "{sql}: no projection may be left above the cast:\n{rendered}"
+            );
+        }
+    }
+
+    /// Whether some `ProjectionExec` in `plan` reads a [`SchemaCastScanExec`].
+    fn has_projection_over_cast(plan: &Arc<dyn ExecutionPlan>) -> bool {
+        plan.downcast_ref::<ProjectionExec>()
+            .is_some_and(|projection| projection.input().is::<SchemaCastScanExec>())
+            || plan.children().into_iter().any(has_projection_over_cast)
     }
 
     /// An integer-column filter over a scan that hides storage columns must plan
