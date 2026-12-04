@@ -2,7 +2,7 @@
 # dataset once served correct and current rows while the scheduler reported
 # it Refreshing forever and the runtime never became ready.
 name: cluster-cdc-ready
-duration: 147s
+duration: 145s
 description: >
   On a cluster scheduler with one executor, a Cayenne acceleration kept
   current by PostgreSQL change capture becomes Ready and the runtime ready,
