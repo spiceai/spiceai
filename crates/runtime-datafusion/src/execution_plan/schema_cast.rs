@@ -236,7 +236,10 @@ impl SchemaCastScanExec {
     /// its target field's type and nullability. So the output column a
     /// projection selects is the same function of one input column whichever
     /// other columns the batch holds, and casting a projection of the input to
-    /// the projected target equals projecting the cast.
+    /// the projected target equals projecting the cast. That covers the values;
+    /// the errors are covered by declining wherever a column the projection
+    /// drops could fail its cast (below), so the two plans fail on the same
+    /// batches too.
     ///
     /// The restatement declines:
     /// - an expression other than a column: computed over the input it would
@@ -248,13 +251,18 @@ impl SchemaCastScanExec {
     /// - a selected column the input does not carry (the cast fills it with
     ///   NULLs): the restated projection could not produce it, so this exec's
     ///   output columns would no longer sit at the positions of its input's, and
-    ///   filter and sort pushdown through this exec pair columns by position.
+    ///   filter and sort pushdown through this exec pair columns by position;
+    /// - a dropped column that does not carry over unchanged (see
+    ///   [`Self::output_to_input_columns`]): a retyped column, or one the input
+    ///   lacks. Its cast can fail — a value that does not convert, an overflow,
+    ///   a non-nullable column with no input — and a dropped column is no longer
+    ///   cast, so moving the projection would turn that failure into rows. A
+    ///   column carried over unchanged keeps its type and is passed through or
+    ///   relabelled, which cannot fail.
     ///
     /// Each selected column keeps its target field under the projection's name
     /// for it; [`Self::new`] then derives the same nullability from the same
-    /// input column. Columns the projection drops are no longer cast at all, so
-    /// one whose values would fail the cast no longer fails a query that does
-    /// not read it.
+    /// input column.
     fn projection_beneath(
         &self,
         projection: &ProjectionExec,
@@ -281,6 +289,7 @@ impl SchemaCastScanExec {
 
         let mut input_exprs = Vec::with_capacity(exprs.len());
         let mut target_fields = Vec::with_capacity(exprs.len());
+        let mut selected = vec![false; self.output_schema.fields().len()];
         for projected in exprs {
             let Some(column) = projected.expr.downcast_ref::<Column>() else {
                 return Ok(None);
@@ -292,6 +301,7 @@ impl SchemaCastScanExec {
             if target_field.name() != column.name() {
                 return Ok(None);
             }
+            selected[column.index()] = true;
             let Some((input_index, input_field)) = input_schema.column_with_name(column.name())
             else {
                 return Ok(None);
@@ -301,6 +311,14 @@ impl SchemaCastScanExec {
                 projected.alias.clone(),
             ));
             target_fields.push(target_field.as_ref().clone().with_name(&projected.alias));
+        }
+        let carried = Self::output_to_input_columns(&input_schema, &self.output_schema);
+        if selected
+            .iter()
+            .zip(&carried)
+            .any(|(selected, carried)| !selected && carried.is_none())
+        {
+            return Ok(None);
         }
 
         let input_projection = ProjectionExec::try_new(input_exprs, Arc::clone(&self.input))?;
@@ -1775,11 +1793,21 @@ mod tests {
         )
     }
 
-    /// The schema the cast produces from [`storage_schema`].
+    /// The schema the cast produces from [`storage_schema`], widening `value`.
     fn cast_target() -> SchemaRef {
         Arc::new(Schema::new(vec![
             Field::new("id", DataType::Int64, false),
             Field::new("value", DataType::Int64, false),
+            Field::new("tag", DataType::Utf8, true),
+        ]))
+    }
+
+    /// [`cast_target`] with `value` kept at its stored type, so every column
+    /// carries over unchanged.
+    fn unchanged_target() -> SchemaRef {
+        Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("value", DataType::Int32, false),
             Field::new("tag", DataType::Utf8, true),
         ]))
     }
@@ -1836,6 +1864,7 @@ mod tests {
     /// which then reads only those columns, and the answer is the one the
     /// projection above the cast gives: the same rows, each column cast to its
     /// target type (`value` widened to `Int64`), under the projection's schema.
+    /// The columns each case drops carry over unchanged.
     #[tokio::test]
     async fn a_column_projection_moves_beneath_the_cast_into_the_scan() {
         let cases: [ProjectionCase; 2] = [
@@ -1852,15 +1881,15 @@ mod tests {
                 ],
             ),
             (
-                &[("tag", "tag"), ("id", "id")],
+                &[("tag", "tag"), ("value", "value")],
                 &[
-                    "+-----+----+",
-                    "| tag | id |",
-                    "+-----+----+",
-                    "| a   | 1  |",
-                    "|     | 2  |",
-                    "| c   | 3  |",
-                    "+-----+----+",
+                    "+-----+-------+",
+                    "| tag | value |",
+                    "+-----+-------+",
+                    "| a   | 10    |",
+                    "|     | 20    |",
+                    "| c   | 30    |",
+                    "+-----+-------+",
                 ],
             ),
         ];
@@ -1903,7 +1932,7 @@ mod tests {
     /// reports every row.
     #[tokio::test]
     async fn an_empty_projection_moves_beneath_the_cast_and_keeps_the_row_count() {
-        let plan = projected(cast_over(storage_scan(), cast_target()), &[]);
+        let plan = projected(cast_over(storage_scan(), unchanged_target()), &[]);
         let swapped = pushed(Arc::clone(&plan));
         let rendered = displayable(swapped.as_ref()).indent(true).to_string();
 
@@ -2038,6 +2067,22 @@ mod tests {
             &[("value", "value")],
         );
 
+        // `value` is widened by the cast, so dropping it would skip a cast.
+        let retyped_dropped = projected(
+            cast_over(storage_scan(), cast_target()),
+            &[("tag", "tag"), ("id", "id")],
+        );
+
+        let lacking_target = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("value", DataType::Int32, false),
+            Field::new("missing", DataType::Int64, false),
+        ]));
+        let lacking_dropped = projected(
+            cast_over(storage_scan(), lacking_target),
+            &[("id", "id"), ("value", "value")],
+        );
+
         for (case, plan) in [
             ("a computed expression", computed),
             ("a selected column the input lacks", missing),
@@ -2046,6 +2091,8 @@ mod tests {
                 "an input that does not take the projection",
                 declined_beneath,
             ),
+            ("a dropped column the cast retypes", retyped_dropped),
+            ("a dropped column the input lacks", lacking_dropped),
         ] {
             let before = displayable(plan.as_ref()).indent(true).to_string();
             let after = displayable(pushed(plan).as_ref()).indent(true).to_string();
@@ -2055,6 +2102,52 @@ mod tests {
                 "{case}: the projection stays above the cast:\n{after}"
             );
         }
+    }
+
+    /// A value the cast cannot convert fails the query even where the query
+    /// does not read its column: the projection stays above the cast, which
+    /// casts every column, so the plan with the projection pushed fails with the
+    /// same error as the plan without.
+    #[tokio::test]
+    async fn an_unread_column_that_fails_its_cast_still_fails_the_query() {
+        let stored = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("code", DataType::Utf8, false),
+            Field::new("note", DataType::Utf8, true),
+        ]));
+        let scan = storage_scan_with(
+            &stored,
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2])),
+                Arc::new(StringArray::from(vec!["7", "abc"])),
+                Arc::new(StringArray::from(vec![Some("x"), None])),
+            ],
+        );
+        let target = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("code", DataType::Int64, false),
+            Field::new("note", DataType::Utf8, true),
+        ]));
+        let plan = projected(cast_over(scan, target), &[("id", "id")]);
+        let swapped = pushed(Arc::clone(&plan));
+        let rendered = displayable(swapped.as_ref()).indent(true).to_string();
+        assert_eq!(
+            rendered,
+            displayable(plan.as_ref()).indent(true).to_string(),
+            "the projection must stay above the cast"
+        );
+
+        let context = Arc::new(TaskContext::default());
+        let unpushed = datafusion::physical_plan::collect(plan, Arc::clone(&context))
+            .await
+            .expect_err("the unconvertible `code` fails the cast")
+            .to_string();
+        let pushed_error = datafusion::physical_plan::collect(swapped, context)
+            .await
+            .expect_err("the pushed plan must fail the same way")
+            .to_string();
+        assert!(unpushed.contains("abc"), "{unpushed}");
+        assert_eq!(pushed_error, unpushed);
     }
 
     /// `id, value, tag` rows over two partitions, `tag` holding a NULL.
