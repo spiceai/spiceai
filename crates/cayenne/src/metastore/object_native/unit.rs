@@ -101,9 +101,8 @@ impl WriteUnits {
     }
 }
 
-/// A handoff request, as stored beside a unit's lease.
-/// The change source consumer a dataset's log is written with, recorded beside
-/// its lease so an instance opening the log finds its group before anything
+/// The change source consumer a dataset's log is written with, recorded in
+/// the log's folder so an instance opening it finds its group before anything
 /// declares it (a catalog declares its tables only once it has discovered
 /// them, after the location's persisted logs are open).
 #[derive(serde::Serialize, serde::Deserialize, PartialEq, Eq)]
@@ -113,9 +112,10 @@ struct ConsumerRecord {
 }
 
 fn consumer_record_path(prefix: &Path) -> Path {
-    prefix.clone().join("leases").join("consumer.json")
+    prefix.clone().join("consumer.json")
 }
 
+/// A handoff request, as stored beside a unit's lease.
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "kebab-case")]
 struct HandoffRequest {
@@ -297,7 +297,10 @@ impl Units {
         match self.store.get(&path).await {
             Ok(found) => {
                 let bytes = found.bytes().await.map_err(|e| failed(&e))?;
-                if serde_json::from_slice::<ConsumerRecord>(&bytes).ok().as_ref() == Some(&record)
+                if serde_json::from_slice::<ConsumerRecord>(&bytes)
+                    .ok()
+                    .as_ref()
+                    == Some(&record)
                 {
                     return Ok(());
                 }

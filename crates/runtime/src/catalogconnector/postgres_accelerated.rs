@@ -806,7 +806,10 @@ impl AcceleratedCatalogProvider {
         let dataset_name = synthesized_dataset_name(&self.catalog_name, schema_name, table_name);
 
         let mut params = self.dataset_params.clone();
-        params.insert(REPLICATION_SLOT_PARAM.to_string(), self.slot_name().to_string());
+        params.insert(
+            REPLICATION_SLOT_PARAM.to_string(),
+            self.slot_name().to_string(),
+        );
 
         // Each component is quoted (only when required) via the same
         // DataFusion helper `foreign_key_target` uses, so the joined path

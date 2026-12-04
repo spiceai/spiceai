@@ -1,5 +1,5 @@
 name: postgres-catalog-takeover
-duration: 178s
+duration: 208s
 description: >
   Two instances run one Spicepod with a PostgreSQL catalog accelerated by
   change capture on the object-native metastore (`runtime.params.cayenne_vnext`),
