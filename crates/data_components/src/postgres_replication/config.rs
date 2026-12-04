@@ -513,6 +513,55 @@ const CATALOG_SLOT_PREFIX: &str = "spice_catalog_";
 const CATALOG_SLOT_NAME_PORTION_MAX: usize =
     PG_IDENTIFIER_MAX_BYTES - CATALOG_SLOT_PREFIX.len() - 1 - DATASET_HASH_LEN;
 
+/// Escapes one `PostgreSQL` identifier into a component of a synthesized dataset
+/// name, so the joined result is always a valid SQL identifier word and no two
+/// distinct `(catalog, schema, table)` triples can encode to the same string.
+///
+/// The encoding keeps ordinary names readable — `orders` escapes to itself:
+///
+///   * `_`                          -> `_u`
+///   * any other non-`[A-Za-z0-9]`  -> `_x{byte:02x}` (per UTF-8 byte)
+///   * everything else              -> verbatim
+///
+/// Every `_` an encoded component contains is therefore followed by `u` or `x`,
+/// so **`__` can never occur inside one**. Joining components with `__` (see
+/// [`catalog_dataset_name_prefix`]) is what makes the whole name injective: the
+/// first `__` is always the first separator, so the split — and hence the
+/// original triple — is uniquely recoverable.
+///
+/// Escaping `_` as `__` and separating with a single `_` would *not* be
+/// injective, even though a lone `_` never appears inside a component: the
+/// separator is the same character as the doubled one, so boundaries shift.
+/// `("x", "_y")` and `("x_", "y")` both encode to `x___y`. Two source tables
+/// would then share one dataset name, one component-status key, and one data
+/// directory — see the regression test.
+#[must_use]
+pub fn escape_name_component(s: &str) -> String {
+    use std::fmt::Write;
+    s.bytes()
+        .fold(String::with_capacity(s.len()), |mut out, b| {
+            match b {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' => out.push(char::from(b)),
+                b'_' => out.push_str("_u"),
+                other => {
+                    let _ = write!(out, "_x{other:02x}");
+                }
+            }
+            out
+        })
+}
+
+/// The start of the name of every dataset a `PostgreSQL` catalog accelerates
+/// (catalog-level acceleration): `__catalog_accel_{catalog}__`, followed by the
+/// escaped schema, `__` and the escaped table. The catalog is escaped with
+/// [`escape_name_component`], which never yields `__`, so the first `__` after
+/// `__catalog_accel_` ends the catalog: no other catalog's datasets share the
+/// prefix.
+#[must_use]
+pub fn catalog_dataset_name_prefix(catalog_name: &str) -> String {
+    format!("__catalog_accel_{}__", escape_name_component(catalog_name))
+}
+
 /// Build the shared replication-slot name for a CDC-accelerated catalog:
 /// `spice_catalog_{sanitized_catalog}_{catalog_hash}`.
 ///
@@ -528,7 +577,8 @@ const CATALOG_SLOT_NAME_PORTION_MAX: usize =
 ///     only one consumer per slot, the catalog acceleration path fails loudly at
 ///     startup when the slot is already actively held by another consumer (see
 ///     `AcceleratedCatalogProvider::refresh`), rather than silently competing for
-///     it. No slot identity is persisted by Spice: the name is a pure function of
+///     it, unless the catalog is accelerated in an object-native state location
+///     its instances share, where the one that writes the tables consumes it. No slot identity is persisted by Spice: the name is a pure function of
 ///     the catalog name, and the durable state is the `PostgreSQL` slot itself.
 ///
 /// `catalog_hash` is a short hash of the *full* catalog name so two long names

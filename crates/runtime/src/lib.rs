@@ -2433,6 +2433,8 @@ impl Runtime {
         }
 
         self.status.mark_shutdown();
+        // The catalogs' datasets hold the runtime; nothing reloads them now.
+        self.synthesized_datasets.write().clear();
 
         let shutdown_timeout: Duration = self.read_app().await.and_then(|app| {
             app.runtime.shutdown_timeout().unwrap_or_else(|err| {

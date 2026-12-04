@@ -606,6 +606,14 @@ impl CayenneAccelerator {
                         groups.insert(dataset.name.clone(), consumer);
                     }
                 }
+                // A catalog's tables share the catalog's one slot.
+                for catalog in &app.catalogs {
+                    if let Some((prefix, consumer)) =
+                        runtime_acceleration::acceleration::shared_catalog_change_consumer(catalog)
+                    {
+                        groups.insert_prefix(prefix, consumer);
+                    }
+                }
                 // One client for the location.
                 let (store, prefix) = runtime_state_location::build_unmetered_object_store(
                     Arc::clone(&secrets),

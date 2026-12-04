@@ -8,7 +8,8 @@ description: >
   serves the tables as a replica. When the writer dies, the replica takes over
   every table and resumes the slot, and changes made before, during and after
   the takeover are served by both instances, checked against PostgreSQL. The
-  first instance then restarts as a replica of the second.
+  first instance then restarts as a replica of the second, and balancing never
+  splits the catalog's tables, which share one slot, between the instances.
 
 sources:
   # The source and the oracle. One database for both instances: they share
@@ -163,6 +164,23 @@ steps:
     oracle-sql: >
       SELECT i.name, count(*), sum(o.qty) FROM orders o
       JOIN items i ON o.item_id = i.id GROUP BY i.name
+    eventually: 60s
+  # Instances balance what they write once per lease (30 s), and the
+  # catalog's tables share its one slot: they move together or not at all.
+  # Changes made after two rounds of balancing reach both instances.
+  - sleep: 75s
+  - source-exec:
+      src: |
+        UPDATE items SET name = 'balanced' WHERE id = 2;
+        INSERT INTO items VALUES (22, 'item 22');
+        UPDATE orders SET qty = 0 WHERE id = 3;
+        INSERT INTO orders VALUES (700, 22, 7, 'after balancing');
+    only: b
+  - query: SELECT * FROM pg.public.orders
+    oracle-sql: SELECT * FROM orders
+    eventually: 60s
+  - query: SELECT * FROM pg.public.items
+    oracle-sql: SELECT * FROM items
     eventually: 60s
   # B stays the writer of every table: A, restarted, took none back.
   - assert-log:

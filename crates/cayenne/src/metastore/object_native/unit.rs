@@ -66,6 +66,9 @@ use std::time::Instant;
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WriteUnits {
     consumers: BTreeMap<String, Arc<str>>,
+    /// Consumers whose datasets are known only by how their names start: the
+    /// tables a catalog accelerates, found once it loads.
+    prefixes: BTreeMap<String, Arc<str>>,
 }
 
 impl WriteUnits {
@@ -86,8 +89,20 @@ impl WriteUnits {
         self.consumers.insert(dataset.into(), consumer.into());
     }
 
+    /// Every dataset whose name starts with `prefix` reads from the consumer
+    /// `consumer`. Prefixes must not overlap: a dataset matching two would
+    /// join the first.
+    pub fn insert_prefix(&mut self, prefix: impl Into<String>, consumer: impl Into<Arc<str>>) {
+        self.prefixes.insert(prefix.into(), consumer.into());
+    }
+
     fn consumer_of(&self, dataset: &str) -> Option<&Arc<str>> {
-        self.consumers.get(dataset)
+        self.consumers.get(dataset).or_else(|| {
+            self.prefixes
+                .iter()
+                .find(|(prefix, _)| dataset.starts_with(prefix.as_str()))
+                .map(|(_, consumer)| consumer)
+        })
     }
 
     fn members_of(&self, consumer: &str) -> BTreeSet<String> {
@@ -186,8 +201,12 @@ impl Units {
         };
         let mut by_key = self.by_key.lock();
         if let Some(unit) = by_key.get(&key).and_then(Weak::upgrade) {
+            // A dataset named by a prefix joins as it opens.
+            unit.expected.lock().insert(dataset.to_string());
             return unit;
         }
+        let mut expected = expected;
+        expected.insert(dataset.to_string());
         let holder = Holder::new(Arc::clone(&self.identity), uuid::Uuid::now_v7().to_string());
         let request = request_path(&path);
         let unit = Arc::new(UnitLease {
@@ -197,7 +216,7 @@ impl Units {
             path,
             request,
             label,
-            expected,
+            expected: Mutex::new(expected),
             balanced,
             prefixes: Mutex::new(BTreeSet::new()),
             member_leases: Mutex::new(BTreeMap::new()),
@@ -407,8 +426,9 @@ pub(super) struct UnitLease {
     request: Path,
     /// The dataset of a dataset unit, or the consumer of a shared one.
     label: Arc<str>,
-    /// Every dataset the unit holds, by name.
-    expected: BTreeSet<String>,
+    /// Every dataset the unit holds, by name: those the Spicepod names, and
+    /// each one a prefix names once it opens.
+    expected: Mutex<BTreeSet<String>>,
     /// Counted when spreading units over instances.
     balanced: bool,
     /// The log prefix of every member opened, for the generation's floor.
@@ -454,15 +474,16 @@ enum Found {
 
 impl UnitLease {
     fn subject(&self) -> String {
-        if self.expected.len() == 1
-            && let Some(dataset) = self.expected.first()
+        let expected = self.expected.lock();
+        if expected.len() == 1
+            && let Some(dataset) = expected.first()
         {
             return subject(dataset);
         }
         format!(
             "The change source consumer '{}' of datasets {} (cayenne)",
             self.label,
-            self.expected
+            expected
                 .iter()
                 .map(|dataset| format!("'{dataset}'"))
                 .collect::<Vec<_>>()
@@ -982,7 +1003,8 @@ impl UnitLease {
             return false;
         }
         let members = self.members();
-        for dataset in &self.expected {
+        let expected = self.expected.lock().clone();
+        for dataset in &expected {
             let mut written = false;
             for member in members.iter().filter(|m| m.dataset_name() == dataset) {
                 written |= member.writer_generation().await == Some(generation);
@@ -1529,6 +1551,48 @@ mod tests {
                 ),
                 (None, Some(2)),
                 "the unit was not handed to the instance that asked for it"
+            );
+            let _ = (holder_units, asker_units);
+        }
+
+        /// Datasets named by a prefix (a catalog's tables) share one unit, and
+        /// move to another instance together, never one of them alone.
+        #[tokio::test]
+        async fn datasets_named_by_a_prefix_share_one_unit_and_move_together() {
+            let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+            let mut groups = WriteUnits::default();
+            groups.insert_prefix("cat__", "s");
+            let holder_units = units(&store, "w", groups.clone());
+            let asker_units = units(&store, "r", groups);
+            let held_a = open(&store, &holder_units, "w", "cat__a", true).await;
+            let held_b = open(&store, &holder_units, "w", "cat__b", true).await;
+            let unit = held_a.unit.as_ref().expect("a leased log has a unit");
+            assert!(
+                Arc::ptr_eq(unit, held_b.unit.as_ref().expect("a leased log has a unit")),
+                "the datasets a prefix names are written under one lease"
+            );
+            let asker_a = open(&store, &asker_units, "r", "cat__a", false).await;
+            let asker_b = open(&store, &asker_units, "r", "cat__b", false).await;
+            store
+                .put(
+                    &request_path(&unit.path),
+                    PutPayload::from(
+                        serde_json::to_vec(&HandoffRequest::new("r")).expect("serialize"),
+                    ),
+                )
+                .await
+                .expect("write the handoff request");
+            keep(&held_a).await;
+            keep(&asker_a).await;
+            assert_eq!(
+                (
+                    held_a.writer_generation().await,
+                    held_b.writer_generation().await,
+                    asker_a.writer_generation().await,
+                    asker_b.writer_generation().await,
+                ),
+                (None, None, Some(2), Some(2)),
+                "the datasets did not move to the instance that asked, together"
             );
             let _ = (holder_units, asker_units);
         }

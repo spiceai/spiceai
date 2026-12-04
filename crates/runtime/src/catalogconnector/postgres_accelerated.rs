@@ -82,7 +82,9 @@ use data_components::postgres::provider::{
     ensure_replication_slot_capacity, list_schemas, list_tables, list_views, replica_identity,
     replication_slot_status, wal_sender_timeout_ms,
 };
-use data_components::postgres_replication::config::catalog_slot_name;
+use data_components::postgres_replication::config::{
+    catalog_dataset_name_prefix, catalog_slot_name, escape_name_component,
+};
 use datafusion::catalog::{CatalogProvider, SchemaProvider};
 use datafusion::common::TableReference;
 use datafusion::common::utils::quote_identifier;
@@ -116,43 +118,6 @@ const REPLICATION_SLOT_PARAM: &str = "pg_replication_slot";
 /// warning/error and omits it.
 const DOCS_URL: &str = "https://spiceai.org/docs/components/data-connectors/postgres";
 
-/// Escapes one `PostgreSQL` identifier into a component of a synthesized dataset
-/// name, so the joined result is always a valid SQL identifier word and no two
-/// distinct `(catalog, schema, table)` triples can encode to the same string.
-///
-/// The encoding keeps ordinary names readable — `orders` escapes to itself:
-///
-///   * `_`                          -> `_u`
-///   * any other non-`[A-Za-z0-9]`  -> `_x{byte:02x}` (per UTF-8 byte)
-///   * everything else              -> verbatim
-///
-/// Every `_` an encoded component contains is therefore followed by `u` or `x`,
-/// so **`__` can never occur inside one**. Joining components with `__` (see
-/// [`synthesized_dataset_name`]) is what makes the whole name injective: the
-/// first `__` is always the first separator, so the split — and hence the
-/// original triple — is uniquely recoverable.
-///
-/// Escaping `_` as `__` and separating with a single `_` would *not* be
-/// injective, even though a lone `_` never appears inside a component: the
-/// separator is the same character as the doubled one, so boundaries shift.
-/// `("x", "_y")` and `("x_", "y")` both encode to `x___y`. Two source tables
-/// would then share one dataset name, one component-status key, and one data
-/// directory — see the regression test.
-fn escape_name_component(s: &str) -> String {
-    use std::fmt::Write;
-    s.bytes()
-        .fold(String::with_capacity(s.len()), |mut out, b| {
-            match b {
-                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' => out.push(char::from(b)),
-                b'_' => out.push_str("_u"),
-                other => {
-                    let _ = write!(out, "_x{other:02x}");
-                }
-            }
-            out
-        })
-}
-
 /// A sanitized, collision-safe internal name for the per-table dataset
 /// synthesized for `catalog_name.schema_name.table_name`.
 ///
@@ -175,8 +140,8 @@ fn synthesized_dataset_name(catalog_name: &str, schema_name: &str, table_name: &
     // (see `escape_name_component`) -- that, not the escaping alone, is what
     // makes the name injective.
     format!(
-        "__catalog_accel_{}__{}__{}",
-        escape_name_component(catalog_name),
+        "{}{}__{}",
+        catalog_dataset_name_prefix(catalog_name),
         escape_name_component(schema_name),
         escape_name_component(table_name)
     )

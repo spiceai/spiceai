@@ -228,6 +228,42 @@ pub async fn shared_change_consumer(
     Ok((!slot.is_empty()).then(|| format!("postgres slot {slot}")))
 }
 
+/// The change source consumer every table of a `PostgreSQL` catalog accelerated
+/// in the object-native Cayenne metastore shares, with the start of those
+/// tables' dataset names: `(name prefix, consumer)`.
+///
+/// A catalog accelerates each of its tables as a dataset of its own, all on the
+/// catalog's one replication slot, so they are written by one instance together
+/// as the datasets naming one `pg_replication_slot` are. The tables are found
+/// only once the catalog loads, after the metastore decides its groups, so the
+/// group names them by the prefix their names start with
+/// ([`catalog_dataset_name_prefix`]). The consumer is named as
+/// [`shared_change_consumer`] names a dataset's, so a dataset that names the
+/// catalog's slot joins the same group.
+///
+/// Only a catalog whose tables the object-native metastore holds is named: a
+/// `cayenne` acceleration in a file mode.
+///
+/// [`catalog_dataset_name_prefix`]: data_components::postgres_replication::config::catalog_dataset_name_prefix
+#[must_use]
+pub fn shared_catalog_change_consumer(
+    catalog: &spicepod::component::catalog::Catalog,
+) -> Option<(String, String)> {
+    use data_components::postgres_replication::config::{
+        catalog_dataset_name_prefix, catalog_slot_name,
+    };
+    let acceleration = catalog.acceleration.as_ref()?;
+    if matches!(acceleration.mode, spicepod_acceleration::Mode::Memory)
+        || catalog.from.split(':').next() != Some("pg")
+    {
+        return None;
+    }
+    Some((
+        catalog_dataset_name_prefix(&catalog.name),
+        format!("postgres slot {}", catalog_slot_name(&catalog.name)),
+    ))
+}
+
 /// The PostgreSQL connector parameter that names a shareable replication slot.
 const REPLICATION_SLOT_PARAM: &str = "pg_replication_slot";
 

@@ -37262,7 +37262,9 @@ impl CayenneTableProvider {
             Ok(Err(join_error)) => Err(Error::Catalog {
                 source: CatalogError::TaskJoin { source: join_error },
             }),
-            Ok(Ok(Err(CatalogError::LocationUnreachable { message, .. }))) => Err(unreachable(message)),
+            Ok(Ok(Err(CatalogError::LocationUnreachable { message, .. }))) => {
+                Err(unreachable(message))
+            }
             Ok(Ok(Err(source))) => Err(Error::Catalog { source }),
             Ok(Ok(Ok(followed))) => Ok(followed),
         }
