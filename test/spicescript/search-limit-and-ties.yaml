@@ -30,6 +30,18 @@ spicepod:
         - name: body
           full_text_search: { enabled: true, row_id: [id] }
           embeddings: [{ from: potion, row_id: [id] }]
+    # Chunked embeddings take the chunk-scoring path (`TopKByScoreProvider`) instead of the
+    # scalar one; each body is one chunk.
+    - from: postgres:public.docs
+      name: docs_chunked
+      params: ${sources.src.params}
+      acceleration: { enabled: true, engine: arrow, refresh_mode: full, primary_key: id }
+      columns:
+        - name: body
+          embeddings:
+            - from: potion
+              row_id: [id]
+              chunking: { enabled: true, target_chunk_size: 64 }
     # A single full-text generator, so no second leg can make up a capped first leg.
     - from: postgres:public.docs
       name: docs_text
@@ -74,6 +86,9 @@ steps:
   # first ones the table scan returns.
   - query: SELECT id FROM vector_search(docs, 'pebble', 3)
     oracle-sql: SELECT id FROM docs WHERE body = 'fox stone pebble' ORDER BY id LIMIT 3
+  # The same cutoff on the chunked path.
+  - query: SELECT id FROM vector_search(docs_chunked, 'pebble', 3)
+    oracle-sql: SELECT id FROM docs WHERE body = 'fox stone pebble' ORDER BY id LIMIT 3
 
   # SQL rrf(): the `fox` leg keeps 1000, 2000, ... 10000 and the `stone` leg keeps 1 to 10.
   # Rank r of each leg ties on fused score, and the join key breaks the tie, so the top 5 are
@@ -83,6 +98,21 @@ steps:
       SELECT id FROM rrf(text_search(docs, 'fox', body, 10), text_search(docs, 'stone', body, 10), limit => 5)
     oracle-sql: >-
       SELECT id FROM (VALUES (1), (1000), (2), (2000), (3)) AS t(id)
+  # The order rrf() itself returns, read by position with no outer sort.
+  - http:
+      method: POST
+      path: /v1/sql
+      headers: { content-type: text/plain, accept: application/json }
+      body: SELECT id FROM rrf(text_search(docs, 'fox', body, 10), text_search(docs, 'stone', body, 10), limit => 5)
+    expect:
+      status: 200
+      json:
+        - { pointer: '', length: 5 }
+        - { pointer: /0/id, equals: 1 }
+        - { pointer: /1/id, equals: 1000 }
+        - { pointer: /2/id, equals: 2 }
+        - { pointer: /3/id, equals: 2000 }
+        - { pointer: /4/id, equals: 3 }
 
   # /v1/search returns `limit` results per dataset for any limit up to 10,000.
   - http: { method: POST, path: /v1/search, headers: { content-type: application/json }, body: '{"datasets": ["docs_text"], "text": "fox", "limit": 1001}' }

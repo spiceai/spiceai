@@ -39,14 +39,22 @@ cleanup() {
 }
 trap cleanup EXIT
 
-sql() { # sql <query> -> JSON rows
-  curl -s -m 300 "$BASE/v1/sql" -H 'Accept: application/json' -H 'Content-Type: text/plain' --data-binary "$1"
+die() { echo "FAILED: $*" >&2; exit 1; }
+sql() { # sql <query> -> JSON rows; exits non-zero on an HTTP or SQL error
+  local out code
+  out=$(mktemp)
+  code=$(curl -s -m 300 -o "$out" -w '%{http_code}' "$BASE/v1/sql" -H 'Accept: application/json' -H 'Content-Type: text/plain' --data-binary "$1")
+  if [ "$code" != 200 ]; then echo "sql $code: $1: $(head -c 300 "$out")" >&2; rm -f "$out"; return 1; fi
+  cat "$out"; rm -f "$out"
 }
-ids() { # ids <query> -> comma-separated s_suppkey in the returned order
-  sql "$1" | python3 -c 'import sys,json
-d=sys.stdin.read()
+ids() { # ids <query> -> comma-separated s_suppkey in the returned order; non-zero on error
+  local rows
+  rows=$(sql "$1") || return 1
+  python3 -c 'import sys,json
+d=sys.argv[1]
 try: print(",".join(str(r["s_suppkey"]) for r in json.loads(d)))
-except Exception: print("ERROR "+d[:300].replace("\n"," "))'
+except Exception:
+    sys.stderr.write("unexpected SQL response: "+d[:300]+"\n"); sys.exit(1)' "$rows"
 }
 search() { # search <json body> -> "<http status> <result count> <sorted ids or error>"
   local out code
@@ -106,10 +114,10 @@ YAML
   done
   [ "$ready" = 1 ] || { echo "spiced not ready"; tail -20 "$WORK/spiced.log"; exit 1; }
 
-  n3=$(ids "SELECT s_suppkey FROM text_search(supplier, 'notornis', s_comment, 5) ORDER BY _score DESC, s_suppkey")
-  n3_unordered=$(ids "SELECT s_suppkey FROM text_search(supplier, 'notornis', s_comment, 5)")
-  rrf_count=$(sql "SELECT count(*) AS c FROM rrf(vector_search(supplier, 'furious dolphins', 50), text_search(supplier, 'dolphins', s_comment, 50))")
-  rrf_top=$(ids "SELECT s_suppkey FROM rrf(vector_search(supplier, 'furious dolphins', 50), text_search(supplier, 'dolphins', s_comment, 50), limit => 20)")
+  n3=$(ids "SELECT s_suppkey FROM text_search(supplier, 'notornis', s_comment, 5) ORDER BY _score DESC, s_suppkey") || die text_search
+  n3_unordered=$(ids "SELECT s_suppkey FROM text_search(supplier, 'notornis', s_comment, 5)") || die text_search
+  rrf_count=$(sql "SELECT count(*) AS c FROM rrf(vector_search(supplier, 'furious dolphins', 50), text_search(supplier, 'dolphins', s_comment, 50))") || die rrf count
+  rrf_top=$(ids "SELECT s_suppkey FROM rrf(vector_search(supplier, 'furious dolphins', 50), text_search(supplier, 'dolphins', s_comment, 50), limit => 20)") || die rrf
   http5=$(search '{"datasets":["supplier"],"text":"notornis","limit":5}')
   echo "start=$run text_search_notornis_5=[$n3] in_index_order=[$n3_unordered]"
   echo "start=$run rrf_50x50_count=$rrf_count rrf_top20=[$rrf_top]"
@@ -122,7 +130,8 @@ YAML
     done
     for l in 1001 5000 10000; do
       echo "start=1 v1_search_limit=$l text_only_query='regular' -> $(search "{\"datasets\":[\"supplier\"],\"text\":\"regular\",\"limit\":$l}")"
-      echo "start=1 sql_vector_search_limit=$l -> $(sql "SELECT count(*) AS c FROM vector_search(supplier, 'dolphins', $l)")"
+      vs=$(sql "SELECT count(*) AS c FROM vector_search(supplier, 'dolphins', $l)") || die vector_search
+      echo "start=1 sql_vector_search_limit=$l -> $vs"
     done
   fi
   cleanup
