@@ -6882,7 +6882,9 @@ async fn inspect_stored_data_files(
                         // contents no longer hash to the digest recorded when it
                         // was written decodes into wrong rows, not an error.
                         let path = snapshot_dir.join(&file.file_path);
-                        match crate::provider::file_digest::check_file(stored, &path) {
+                        match crate::provider::file_digest::check_file(stored, || {
+                            std::fs::File::open(&path)
+                        }) {
                             Ok(crate::provider::file_digest::DigestCheck::Mismatch) => {
                                 damage.corrupted.push(file.file_path);
                             }

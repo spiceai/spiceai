@@ -83,19 +83,21 @@ pub(crate) fn compute_reader(reader: impl std::io::Read) -> std::io::Result<Stri
     ))
 }
 
-/// Check the local file at `path` against a previously stored digest string,
-/// streaming its bytes. The file is not read at all when the stored digest is
-/// one this build cannot recompute.
+/// Check a file against a previously stored digest string, streaming the bytes
+/// the reader `open` returns. The file is not opened at all when the stored
+/// digest is one this build cannot recompute.
 ///
 /// # Errors
 ///
 /// Returns any I/O error opening or reading the file reports.
-pub(crate) fn check_file(stored: &str, path: &std::path::Path) -> std::io::Result<DigestCheck> {
+pub(crate) fn check_file<R: std::io::Read>(
+    stored: &str,
+    open: impl FnOnce() -> std::io::Result<R>,
+) -> std::io::Result<DigestCheck> {
     if !is_supported(stored) {
         return Ok(DigestCheck::Unsupported);
     }
-    let file = std::fs::File::open(path)?;
-    Ok(if compute_reader(file)? == stored {
+    Ok(if compute_reader(open()?)? == stored {
         DigestCheck::Match
     } else {
         DigestCheck::Mismatch
@@ -206,7 +208,7 @@ mod tests {
         std::fs::write(&path, &bytes).expect("write");
         let digest = compute(&bytes);
         assert_eq!(
-            check_file(&digest, &path).expect("read"),
+            check_file(&digest, || std::fs::File::open(&path)).expect("read"),
             DigestCheck::Match
         );
 
@@ -216,11 +218,14 @@ mod tests {
         }
         std::fs::write(&path, &bytes).expect("rewrite");
         assert_eq!(
-            check_file(&digest, &path).expect("read"),
+            check_file(&digest, || std::fs::File::open(&path)).expect("read"),
             DigestCheck::Mismatch
         );
         assert_eq!(
-            check_file("sha256:deadbeef", &dir.path().join("absent.vortex")).expect("not read"),
+            check_file("sha256:deadbeef", || std::fs::File::open(
+                dir.path().join("absent.vortex")
+            ))
+            .expect("not read"),
             DigestCheck::Unsupported
         );
     }

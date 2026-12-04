@@ -28428,7 +28428,7 @@ impl CayenneTableProvider {
         } else {
             let path = self.snapshot_dir_path_for(snapshot_id).join(file_name);
             tokio::task::spawn_blocking(move || {
-                super::file_digest::compute_reader(std::fs::File::open(path)?)
+                super::file_digest::compute_reader(Self::open_local_data_file(&path)?)
             })
             .await
             .map_err(std::io::Error::other)
@@ -28458,6 +28458,12 @@ impl CayenneTableProvider {
     /// the snapshot-relative name as returned by
     /// [`Self::list_snapshot_files_with_sizes`]. This is a whole-file read, so
     /// it runs only when `integrity_checksums` is enabled.
+    /// Open a local data file for a read that streams or collects its bytes:
+    /// the one place a local dataset's data-file bytes are read for a digest.
+    fn open_local_data_file(path: &std::path::Path) -> std::io::Result<impl std::io::Read> {
+        std::fs::File::open(path)
+    }
+
     async fn read_data_file_bytes(&self, snapshot_id: &str, file_name: &str) -> Result<Vec<u8>> {
         if self.data_in_store() {
             let Some(prefix) = self.data_files_prefix(snapshot_id)? else {
@@ -28487,7 +28493,14 @@ impl CayenneTableProvider {
             Ok(bytes.to_vec())
         } else {
             let path = self.snapshot_dir_path_for(snapshot_id).join(file_name);
-            Ok(tokio::fs::read(path).await?)
+            let bytes = tokio::task::spawn_blocking(move || {
+                let mut bytes = Vec::new();
+                std::io::Read::read_to_end(&mut Self::open_local_data_file(&path)?, &mut bytes)?;
+                Ok::<_, std::io::Error>(bytes)
+            })
+            .await
+            .map_err(std::io::Error::other)??;
+            Ok(bytes)
         }
     }
 
