@@ -191,14 +191,15 @@ fn sibling(prefix: &Path, name: &str) -> Path {
 }
 
 /// The write units of a catalog at `prefix` opened with `config`: `None`
-/// unless a writer lease decides which instance writes each log.
+/// unless a writer lease decides which instance writes each log. `shown` is
+/// the configured state location the duplicate-identity error names; without
+/// one (a catalog opened by object path alone) it names `prefix`.
 fn units_for(
     store: &Arc<dyn ObjectStore>,
     prefix: &Path,
     config: NativeCatalogConfig,
     groups: super::WriteUnits,
-    anchor: Option<&Arc<str>>,
-    location: Option<&Arc<str>>,
+    shown: Option<&Arc<str>>,
 ) -> Option<Arc<super::unit::Units>> {
     match config.access {
         super::Access::Leased(settings) => Some(super::unit::Units::new(
@@ -206,9 +207,7 @@ fn units_for(
             sibling(prefix, "leases"),
             settings,
             groups,
-            location
-                .or(anchor)
-                .map_or_else(|| Arc::from(prefix.as_ref()), Arc::clone),
+            shown.map_or_else(|| Arc::from(prefix.as_ref()), Arc::clone),
         )),
         super::Access::Writer | super::Access::Replica => None,
     }
@@ -924,17 +923,10 @@ impl ObjectNativeCatalog {
         prefix: Path,
         config: NativeCatalogConfig,
         anchor: Option<Arc<str>>,
-        location: Option<Arc<str>>,
+        shown: Option<Arc<str>>,
         groups: super::WriteUnits,
     ) -> CatalogResult<Self> {
-        let units = units_for(
-            &store,
-            &prefix,
-            config,
-            groups,
-            anchor.as_ref(),
-            location.as_ref(),
-        );
+        let units = units_for(&store, &prefix, config, groups, shown.as_ref());
         let registry = Domain::create_with_config(
             Arc::clone(&store),
             prefix.clone(),
@@ -1029,17 +1021,10 @@ impl ObjectNativeCatalog {
         prefix: Path,
         config: NativeCatalogConfig,
         anchor: Option<Arc<str>>,
-        location: Option<Arc<str>>,
+        shown: Option<Arc<str>>,
         groups: super::WriteUnits,
     ) -> CatalogResult<Self> {
-        let units = units_for(
-            &store,
-            &prefix,
-            config,
-            groups,
-            anchor.as_ref(),
-            location.as_ref(),
-        );
+        let units = units_for(&store, &prefix, config, groups, shown.as_ref());
         let registry = Domain::open_with_config(
             Arc::clone(&store),
             prefix.clone(),
@@ -1305,5 +1290,38 @@ impl ObjectNativeCatalog {
         key.prefix_match(&self.datasets).is_some_and(|mut rest| {
             rest.next().is_some() && rest.next().is_some_and(|part| part.as_ref() == "data")
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{Access, LeaseSettings, NativeCatalogConfig, WriteUnits};
+    use object_store::{ObjectStore, memory::InMemory, path::Path};
+    use std::sync::Arc;
+
+    /// A `file://` state location has no anchor, so the duplicate-identity
+    /// error must name the configured location rather than the object key of
+    /// the registry.
+    #[test]
+    fn the_duplicate_identity_error_names_the_configured_file_location() {
+        let location = "file:///var/lib/spice/state/cayenne/v1";
+        let prefix = Path::from("var/lib/spice/state/cayenne/v1/catalog");
+        assert_eq!(super::location_anchor(location, &prefix), None);
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let config = NativeCatalogConfig {
+            access: Access::Leased(LeaseSettings {
+                duration: std::time::Duration::from_secs(60),
+                identity: Some("w"),
+                process: Some("p"),
+            }),
+            ..NativeCatalogConfig::default()
+        };
+        let shown: Arc<str> = Arc::from("file:///var/lib/spice/state");
+        let units = super::units_for(&store, &prefix, config, WriteUnits::default(), Some(&shown))
+            .expect("a leased catalog has write units");
+        assert_eq!(units.location(), "file:///var/lib/spice/state");
+        let unnamed = super::units_for(&store, &prefix, config, WriteUnits::default(), None)
+            .expect("a leased catalog has write units");
+        assert_eq!(unnamed.location(), prefix.as_ref());
     }
 }

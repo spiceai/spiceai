@@ -147,6 +147,12 @@ pub(super) struct Units {
 }
 
 impl Units {
+    /// The state location the duplicate-identity error names.
+    #[cfg(test)]
+    pub(super) fn location(&self) -> &str {
+        &self.location
+    }
+
     pub(super) fn new(
         store: Arc<dyn ObjectStore>,
         leases: Path,
@@ -1984,8 +1990,9 @@ mod tests {
             let restarted = units_of_process(&store, "x", "p2");
             let standby = open(&store, &restarted, "x", "a", false).await;
             assert!(!standby.data_writes.allows(), "the restart waits");
-            for _ in 0..5 {
+            for tick in 1..=5 {
                 keep(&standby).await;
+                assert_eq!(standby.writer_generation().await, None, "renewal {tick}");
             }
             assert_eq!(
                 duplicate_errors(&logs),
