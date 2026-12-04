@@ -87,8 +87,9 @@ steps:
     oracle-sql: SELECT d_id FROM docs WHERE d_body LIKE '%apple%' ORDER BY d_id
     only: b
     eventually: 60s
-  - http: { method: POST, path: /v1/search, headers: { content-type: application/json }, body: '{"datasets": ["docs"], "text": "apple"}' }
-    # Each matching key exactly once, so a stale index cannot pass.
+  - http: { method: POST, path: /v1/search, headers: { content-type: application/json }, body: '{"datasets": ["docs"], "text": "apple", "limit": 10}' }
+    # More than can match (6 rows), so a stale extra hit is not clipped away;
+    # each matching key exactly once, so a stale index cannot pass.
     expect:
       status: 200
       json:
@@ -116,7 +117,7 @@ steps:
     oracle-sql: SELECT d_id FROM docs WHERE d_body LIKE '%apple%' ORDER BY d_id
     only: b
     eventually: 60s
-  - http: { method: POST, path: /v1/search, headers: { content-type: application/json }, body: '{"datasets": ["docs"], "text": "apple"}' }
+  - http: { method: POST, path: /v1/search, headers: { content-type: application/json }, body: '{"datasets": ["docs"], "text": "apple", "limit": 10}' }
     # The refreshed keys exactly once and the deleted row gone: the stale
     # keys {1,3,4} have the same length and must not pass.
     expect:

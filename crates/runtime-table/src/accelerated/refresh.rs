@@ -1344,14 +1344,12 @@ impl Refresher {
         self.federated.try_table_provider_sync().is_none()
     }
 
-    /// Waits for a deferred source provider to resolve. Returns `true` only when
-    /// the provider was still deferred and resolved to a real one: the one case in
-    /// which indexes layered over the source can appear after the replica's first
-    /// look.
+    /// Waits for a source provider that was deferred at the replica's first look
+    /// to resolve. Returns `true` when it resolved to a real provider, whether
+    /// this call waited for it or another task resolved it first, so the caller
+    /// looks again for indexes layered over the source. `false` when it fell back
+    /// (cancelled during shutdown, or the task panicked).
     pub(crate) async fn resolve_deferred_source(&self) -> bool {
-        if !self.source_pending() {
-            return false;
-        }
         self.federated.try_wait_table_provider().await.is_ok()
     }
 
@@ -1390,6 +1388,12 @@ impl Refresher {
         if indexes.is_empty() {
             return Ok(());
         }
+        // Only replicas replay here. An index that attached since the last look
+        // (over a source that resolved late) is put in replica mode before its
+        // first window, so it never reaches a shared tier or re-embeds.
+        for index in &indexes {
+            index.replica_has_no_stream();
+        }
 
         let _write_guard = self.accelerator_write_mutex.lock().await;
         let start = std::time::Instant::now();
@@ -1408,13 +1412,13 @@ impl Refresher {
             .await
         };
         let result = match &self.cpu_runtime {
-            Some(cpu_runtime) => cpu_runtime
-                .spawn(tracing::Instrument::instrument(
-                    replace,
-                    tracing::Span::current(),
-                ))
-                .await
-                .unwrap_or_else(|e| Err(datafusion::error::DataFusionError::External(Box::new(e)))),
+            // Owned so that aborting the follower (table shutdown) aborts the replay
+            // too, rather than detaching it past the write guard it runs under.
+            Some(cpu_runtime) => tokio_util::task::AbortOnDropHandle::new(cpu_runtime.spawn(
+                tracing::Instrument::instrument(replace, tracing::Span::current()),
+            ))
+            .await
+            .unwrap_or_else(|e| Err(datafusion::error::DataFusionError::External(Box::new(e)))),
             None => replace.await,
         };
 

@@ -1446,6 +1446,51 @@ mod tests {
         assert_eq!(stored_chunk_ids(&inner, 2), vec![0, 1, 2]);
     }
 
+    /// A chunked replica follows a writer refresh the way the replica follower drives it: each
+    /// committed state is replayed in a `ReplaceAll` window through the `Index` lifecycle. The
+    /// second replay drops the row the writer deleted, keeps only the chunks the rewritten row
+    /// still has, adds the inserted row, and never calls the model.
+    #[tokio::test]
+    async fn a_chunked_replica_follows_a_writer_refresh_without_the_model() {
+        let writer = ChunkedSearchIndex::new(
+            chunked_memory_index() as Arc<dyn SearchIndex>,
+            Arc::new(DelimChunker { delim: ' ' }),
+        );
+        let first = writer
+            .write(content_rows(&[(1, "aaa bbb"), (2, "ddd eee fff")]))
+            .await
+            .expect("the writer embeds every chunk");
+        let refreshed = writer
+            .write(content_rows(&[(2, "ddd eee"), (3, "ggg")]))
+            .await
+            .expect("the writer embeds the refreshed rows");
+
+        let embedder = Arc::new(CountingEmbed::default());
+        let inner = counting_chunked_memory_index(&embedder);
+        let replica = ChunkedSearchIndex::new(
+            Arc::clone(&inner) as Arc<dyn SearchIndex>,
+            Arc::new(DelimChunker { delim: ' ' }),
+        );
+        replica.replica_has_no_stream();
+
+        for committed in [first, refreshed] {
+            Index::on_write_start(&replica, WriteWindow::ReplaceAll)
+                .await
+                .expect("the replace window opens");
+            Index::compute_index(&replica, vec![committed])
+                .await
+                .expect("the replica replays the committed rows");
+            Index::on_write_complete(&replica)
+                .await
+                .expect("the replace window commits");
+        }
+
+        assert_eq!(embedder.0.load(Ordering::SeqCst), 0, "no model call");
+        assert_eq!(stored_chunk_ids(&inner, 1), Vec::<u64>::new());
+        assert_eq!(stored_chunk_ids(&inner, 2), vec![0, 1]);
+        assert_eq!(stored_chunk_ids(&inner, 3), vec![0]);
+    }
+
     /// Off a replica the chunked index drops incoming vectors and embeds every chunk.
     #[tokio::test]
     async fn a_chunked_writer_embeds_even_when_the_batch_carries_vectors() {

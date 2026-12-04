@@ -584,6 +584,11 @@ async fn wait_for_writer_load(
     // retried every poll; report it once per interval rather than per retry.
     let warnings = SpacedTracer::new(REPLICA_FOLLOW_WARNING_INTERVAL);
 
+    // Read before the first look at the indexes: a deferred source (an embedding
+    // connector's) that resolves after this read attaches indexes the first look
+    // misses, so the loop below re-prepares and replays once it sees the source
+    // resolved, even when that happens during the catch-up.
+    let mut source_pending = refresher.source_pending();
     refresher.prepare_replica_indexes();
     let mut last_revision = if refresher.has_replica_following_indexes() {
         let revision = catch_up_replica_indexes(&refresher, &dataset_name, &warnings).await;
@@ -596,11 +601,12 @@ async fn wait_for_writer_load(
         // query runs. Readiness does not wait on the source.
         refresher.set_initial_load_completed(true);
         runtime_status.update_dataset(&dataset_name, status::ComponentStatus::Ready);
-        // An index layered over a deferred source (an embedding connector's)
-        // attaches only once that source resolves; follow it from then on.
-        if !refresher.resolve_deferred_source().await {
+        // Only indexes layered over a deferred source can attach later; follow
+        // them once that source resolves to a real provider.
+        if !source_pending || !refresher.resolve_deferred_source().await {
             return;
         }
+        source_pending = false;
         refresher.prepare_replica_indexes();
         if !refresher.has_replica_following_indexes() {
             return;
@@ -608,24 +614,28 @@ async fn wait_for_writer_load(
         catch_up_replica_indexes(&refresher, &dataset_name, &warnings).await
     };
 
-    // A deferred source that resolves later can attach more indexes; prepare
-    // and fill them on the first poll after it does.
-    let mut source_pending = refresher.source_pending();
+    // Set when a source that was pending resolves, and kept until a replay
+    // succeeds, so the indexes it attached are filled even if the follow or the
+    // replay on that tick fails.
+    let mut replay_due = false;
     loop {
         tokio::time::sleep(SHARED_LOAD_POLL).await;
-        let source_resolved = source_pending && !refresher.source_pending();
-        if source_resolved {
+        if source_pending && !refresher.source_pending() {
             source_pending = false;
+            replay_due = true;
             refresher.prepare_replica_indexes();
         }
         match refresher.follow_committed_revision().await {
-            Ok(next_revision) if next_revision == last_revision && !source_resolved => {}
+            Ok(next_revision) if next_revision == last_revision && !replay_due => {}
             Ok(next_revision) => match refresher.replace_sidecar_indexes_from_accelerator().await {
-                Ok(()) => last_revision = next_revision,
+                Ok(()) => {
+                    last_revision = next_revision;
+                    replay_due = false;
+                }
                 Err(error) => warn_spaced!(warnings, key = "replay", "{error}"),
             },
             // The head is unreadable, so a replay would scan it and roll back. Keep
-            // `last_revision`: the next follow that sees a changed revision replays.
+            // `last_revision` and `replay_due`: the next follow that succeeds replays.
             Err(error) => warn_spaced!(
                 warnings,
                 key = "follow",
