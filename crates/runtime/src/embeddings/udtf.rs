@@ -224,7 +224,7 @@ impl VectorSearchTableFunc {
     /// tie at a generator's cutoff and at the response's cutoff is broken by the same key.
     fn tie_break_keys(
         &self,
-        tbl: &TableReference,
+        tbl: &datafusion::common::TableReference,
         table_provider: &Arc<dyn TableProvider>,
     ) -> Vec<String> {
         get_primary_keys(table_provider)
